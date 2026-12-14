@@ -1154,7 +1154,8 @@ paths supplied by callers never reach the collector.
 `fullsend.mint.workflow_ref`, `fullsend.mint.target_org`,
 `fullsend.mint.cross_org`, and on success `fullsend.mint.app_id`,
 `fullsend.mint.installation_id`, and `fullsend.mint.repository_selection`.
-A 401 response also records `fullsend.mint.auth_failure_reason`, the
+A 401 response, and a 503 response for OIDC signing keys the mint could
+not fetch, also records `fullsend.mint.auth_failure_reason`, the
 reason category the mint logs with the rejection: `missing_bearer`,
 `malformed_token`, `issuer_mismatch`, `audience_mismatch`,
 `token_expired`, `token_not_yet_valid` (`iat` in the future beyond the
@@ -1162,10 +1163,14 @@ clock skew), `key_fetch` (OIDC discovery or JWKS fetch failed, or
 unknown `kid`), `signature_invalid`, `sts_exchange`, `not_enrolled`,
 `workflow_ref_denied`, `status_validator_rejected`, or `unknown`. A
 token missing a required claim, such as `repository_owner` or
-`job_workflow_ref`, is `malformed_token`. The response body never
+`job_workflow_ref`, is `malformed_token`. An OIDC discovery failure, a
+JWKS fetch failure, or a transient STS exchange failure answers 503
+instead of 401, with `key_fetch` or `sts_exchange` recorded. A 401 with
+`key_fetch` now means an unknown `kid`. The response body never
 includes the category: `POST /v1/token` returns `"missing or invalid
-Authorization header"` when the `Bearer` header is absent, and every
-other 401 returns `"authentication failed"`.
+Authorization header"` when the `Bearer` header is absent, every
+other 401 returns `"authentication failed"`, and the 503 returns
+`"OIDC signing key fetch failed; the token was not checked, retry later"`.
 The `mint.foreign_grant_check` span also records
 `fullsend.mint.foreign_grant_scope` (`repo` or `org`). Server spans get error status only for 5xx responses. Stage spans get
 error status plus an `exception` event when their stage fails.
