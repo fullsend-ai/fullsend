@@ -81,6 +81,11 @@ GitLab runners pull it anonymously, so the package must be public. GHCR
 creates a new package as private on its first push, so a `fullsend-ai` org
 owner must make it public before the first release that references it
 (release post-flight step B4 checks this).
+To check a published image, run
+`scripts/verify-published-images.sh --revision <sha> <image-ref>...`. It
+pulls each reference anonymously for `linux/amd64` and `linux/arm64`, as
+GitLab runners do, and fails if the image is missing or private, lacks an
+architecture, or was not built from `<sha>`.
 `images/control/smoke-test.sh <image> [version]` checks a built image: the
 binary's shared libraries, the CLI version, the tools the control job
 scripts call, that `install-fullsend-cli.sh` keeps the image's CLI instead
