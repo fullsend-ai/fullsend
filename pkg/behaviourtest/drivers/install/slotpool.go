@@ -9,9 +9,7 @@
 // This file provides the allocation layer; the shared install driver
 // (composed.go) leases through it for the behaviour and playback suite
 // runners. Slots left behind by crashed runners are reclaimed from the
-// claim path by the GC in slotgc.go. Until legacy runners that take the
-// exclusive e2e-lock have drained, each lease also holds the org's
-// e2e-lock in shared mode (orglock.go).
+// claim path by the GC in slotgc.go.
 //
 // The ensurer (ensure.go) only installs into a slot repo this allocator
 // created for the lease; it never creates, deletes or resets a slot repo,
@@ -66,7 +64,6 @@ const (
 	// harness polling and scenario cleanup stay forge.APICallerOther.
 	apiCallerClaim     = "claim"
 	apiCallerGC        = "gc"
-	apiCallerLock      = "lock"
 	apiCallerProvision = "provision"
 	apiCallerRelease   = "release"
 
@@ -221,9 +218,6 @@ type CapacityError struct {
 	// Failed maps orgs that hit transient or unclassified API failures
 	// to the last such error.
 	Failed map[string]error
-	// LockExcluded maps orgs whose e2e-lock did not admit a new holder
-	// (legacy lock, shared lock too old or closing) to the reason.
-	LockExcluded map[string]string
 	// Reclaimed counts slots freed by GC at the end of the pass (see
 	// slotgc.go); Acquire retries at once when it is positive.
 	Reclaimed int
@@ -252,14 +246,6 @@ func (e *CapacityError) Error() string {
 	if len(e.Failed) > 0 {
 		parts = append(parts, "failed: "+joinOrgErrors(e.Failed))
 	}
-	if len(e.LockExcluded) > 0 {
-		orgs := sortedKeys(e.LockExcluded)
-		items := make([]string, 0, len(orgs))
-		for _, org := range orgs {
-			items = append(items, fmt.Sprintf("%s (%s)", org, e.LockExcluded[org]))
-		}
-		parts = append(parts, "e2e-lock: "+strings.Join(items, ", "))
-	}
 	if e.Reclaimed > 0 {
 		parts = append(parts, fmt.Sprintf("%d slot(s) reclaimed by gc", e.Reclaimed))
 	}
@@ -287,9 +273,6 @@ type slotAllocator struct {
 	logf      func(string, ...any)
 	now       func() time.Time
 	shuffle   func([]Slot)
-	// orgLock is the shared e2e-lock bridge to legacy suite runners
-	// (orglock.go); nil disables it.
-	orgLock *sharedOrgLock
 	// gc reclaims abandoned slot repos (slotgc.go); nil disables it.
 	gc *slotCollector
 
@@ -338,9 +321,6 @@ type lease struct {
 	repoID int64
 	// description is the per-claim description carrying the nonce.
 	description string
-	// orgLock is the lease's shared e2e-lock membership; nil when the
-	// bridge is disabled.
-	orgLock *orgLockMembership
 }
 
 // owns reports whether repo is the repository this lease created. GitHub
@@ -391,8 +371,6 @@ func newSlotAllocator(layout PoolLayout, clientFor OrgClientFunc, logf func(stri
 		gcReports:    make(map[string]string),
 		gc:           newSlotCollector(),
 	}
-	a.orgLock = newSharedOrgLock(logf, func() time.Time { return a.now() })
-	a.orgLock.timeout = func() time.Duration { return claimCreateTimeout }
 	return a, nil
 }
 
@@ -412,31 +390,18 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 	a.shuffle(slots)
 
 	capErr := &CapacityError{
-		RateLimited:  map[string]time.Time{},
-		Denied:       map[string]error{},
-		Failed:       map[string]error{},
-		LockExcluded: map[string]string{},
+		RateLimited: map[string]time.Time{},
+		Denied:      map[string]error{},
+		Failed:      map[string]error{},
 	}
 	clients := map[string]forge.Client{}
 	listed := map[string]map[string]bool{}
-	// joined holds this pass's shared e2e-lock admissions, one per org,
-	// reused across that org's slots. A lease takes over its org's
-	// admission; the rest are given back when the pass ends.
-	joined := map[string]*orgLockMembership{}
-	defer func() {
-		for org, m := range joined {
-			a.leaveOrgLock(ctx, clients[org], m)
-		}
-	}()
 
 	for _, slot := range slots {
 		if err := ctx.Err(); err != nil {
 			return Slot{}, nil, fmt.Errorf("claiming pool slot: %w", err)
 		}
 		if _, denied := capErr.Denied[slot.Org]; denied {
-			continue
-		}
-		if _, excluded := capErr.LockExcluded[slot.Org]; excluded {
 			continue
 		}
 		if until, limited := a.orgBlockedUntil(slot.Org); limited {
@@ -507,22 +472,7 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 				l, own, ownErr := a.findOwn(ctx, client, slot, nonces)
 				switch own {
 				case ownMine:
-					// The adopted lease holds the org's shared e2e-lock
-					// like any other, so admit it first.
-					membership, admitted := joined[slot.Org]
-					if !admitted {
-						membership, admitted = a.joinOrgLock(ctx, slot, client, capErr)
-						if !admitted {
-							if err := ctx.Err(); err != nil {
-								return Slot{}, nil, fmt.Errorf("claiming pool slot: %w", err)
-							}
-							continue
-						}
-						joined[slot.Org] = membership
-					}
-					l.orgLock = membership
 					if a.adoptLease(slot, l, "") {
-						delete(joined, slot.Org)
 						a.logf("[slots] %s is our earlier ambiguous create; adopting it", slot)
 						return slot, client, nil
 					}
@@ -541,20 +491,6 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 			continue
 		}
 
-		// Hold the org's e2e-lock in shared mode before creating a slot
-		// repo there, so legacy runners keep out of the org.
-		membership, admitted := joined[slot.Org]
-		if !admitted {
-			membership, admitted = a.joinOrgLock(ctx, slot, client, capErr)
-			if !admitted {
-				if err := ctx.Err(); err != nil {
-					return Slot{}, nil, fmt.Errorf("claiming pool slot: %w", err)
-				}
-				continue
-			}
-			joined[slot.Org] = membership
-		}
-
 		// Each claim carries a unique description so that, if the create
 		// succeeds server-side but the response is lost (the client
 		// retries and then sees "already exists"), the claimer can tell
@@ -569,7 +505,7 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 		cancelCreate()
 		a.observeQuota(slot.Org, client)
 		if err == nil {
-			l := lease{client: client, description: desc, orgLock: membership}
+			l := lease{client: client, description: desc}
 			if repo != nil {
 				l.repoID = repo.ID
 			}
@@ -578,13 +514,10 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 				// held under another lease, e.g. its repo was deleted or
 				// renamed externally). The new repo has no lease, so it
 				// must not be returned as a claim; it is left for GC.
-				// The admission stays in joined and is given back when
-				// the pass ends.
 				a.logf("[slots] %s was created but the slot is already held; not claiming it", slot)
 				capErr.Occupied++
 				continue
 			}
-			delete(joined, slot.Org)
 			return slot, client, nil
 		}
 
@@ -596,9 +529,7 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 			l, own, ownErr := a.findOwn(ctx, client, slot, nonces)
 			switch own {
 			case ownMine:
-				l.orgLock = membership
 				if a.adoptLease(slot, l, desc) {
-					delete(joined, slot.Org)
 					a.logf("[slots] %s already existed after our create; adopting it", slot)
 					return slot, client, nil
 				}
@@ -635,9 +566,7 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 			}
 			switch own {
 			case ownMine:
-				l.orgLock = membership
 				if a.adoptLease(slot, l, desc) {
-					delete(joined, slot.Org)
 					a.logf("[slots] %s was created despite create timeout; adopting it", slot)
 					return slot, client, nil
 				}
@@ -665,9 +594,7 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 			}
 			switch own {
 			case ownMine:
-				l.orgLock = membership
 				if a.adoptLease(slot, l, desc) {
-					delete(joined, slot.Org)
 					a.logf("[slots] %s was created despite create error; adopting it: %v", slot, err)
 					return slot, client, nil
 				}
@@ -711,54 +638,6 @@ func (a *slotAllocator) Claim(ctx context.Context) (Slot, forge.Client, error) {
 	// the GC threshold, so a slot freed here is claimable on the next pass.
 	a.collectAfterPass(ctx, clients, capErr)
 	return Slot{}, nil, capErr
-}
-
-// joinOrgLock admits a new holder to slot's org's shared e2e-lock. It
-// reports false, after recording why under capErr, when the org is not
-// eligible or the lock could not be read. With the bridge disabled it
-// admits without a membership.
-func (a *slotAllocator) joinOrgLock(ctx context.Context, slot Slot, client forge.Client, capErr *CapacityError) (*orgLockMembership, bool) {
-	if a.orgLock == nil {
-		return nil, true
-	}
-	m, reason, err := a.orgLock.join(forge.WithAPICaller(ctx, apiCallerLock), client, slot.Org)
-	a.observeQuota(slot.Org, client)
-	switch {
-	case err != nil:
-		if m != nil {
-			// The admission write may have landed with only its response
-			// lost; leave it so the holder does not keep the lock occupied
-			// until stale reclaim. Leaving a holder that never joined is a
-			// no-op.
-			a.leaveOrgLock(ctx, client, m)
-		}
-		if ctx.Err() == nil {
-			a.recordOrgError(slot, client, err, capErr)
-		}
-		return nil, false
-	case m == nil:
-		a.logf("[slots] skipping %s: %s", slot.Org, reason)
-		capErr.LockExcluded[slot.Org] = reason
-		return nil, false
-	default:
-		return m, true
-	}
-}
-
-// leaveOrgLock returns an admission that ended up without a lease. It
-// runs even when ctx is done, bounded by claimCreateTimeout, so a
-// cancelled claim does not leave its holder in the lock. Failures are
-// logged: the lock is reclaimed by age at worst.
-func (a *slotAllocator) leaveOrgLock(ctx context.Context, client forge.Client, m *orgLockMembership) {
-	if a.orgLock == nil || m == nil {
-		return
-	}
-	leaveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimCreateTimeout)
-	defer cancel()
-	leaveCtx = forge.WithAPICaller(leaveCtx, apiCallerLock)
-	if err := a.orgLock.leave(leaveCtx, client, m); err != nil {
-		a.logf("[slots] warning: leaving shared e2e-lock on %s failed: %v", m.org, err)
-	}
 }
 
 // recordLease stores the lease of a repository this call just created.
@@ -939,8 +818,7 @@ func (a *slotAllocator) Acquire(ctx context.Context) (Slot, forge.Client, error)
 // client is re-resolved through the OrgClientFunc, since the claim-time
 // installation token may have expired; the claim-time client is the
 // fallback when that fails. Releasing a slot this allocator does not hold
-// is an error and deletes nothing. After the repository step, whatever
-// its outcome, the lease's holder leaves the org's shared e2e-lock.
+// is an error and deletes nothing.
 func (a *slotAllocator) Release(ctx context.Context, slot Slot) error {
 	ctx = forge.WithAPICaller(ctx, apiCallerRelease)
 	a.mu.Lock()
@@ -955,13 +833,7 @@ func (a *slotAllocator) Release(ctx context.Context, slot Slot) error {
 
 	client := a.releaseClient(ctx, slot, l)
 
-	err := a.deleteLeasedRepo(ctx, client, slot, l)
-	if a.orgLock != nil && l.orgLock != nil {
-		if leaveErr := a.orgLock.leave(forge.WithAPICaller(ctx, apiCallerLock), client, l.orgLock); leaveErr != nil {
-			err = errors.Join(err, fmt.Errorf("releasing pool slot %s: leaving shared e2e-lock: %w", slot, leaveErr))
-		}
-	}
-	return err
+	return a.deleteLeasedRepo(ctx, client, slot, l)
 }
 
 // releaseClient returns the client to use for slot's release: the one
