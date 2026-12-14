@@ -275,14 +275,20 @@ func TestRunAgent_UnderBudgetStillRetries(t *testing.T) {
 	outputBase := t.TempDir()
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	start := time.Now()
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+	wall := time.Since(start).Seconds()
 	require.ErrorContains(t, err, "validation failed after 3 iteration(s)")
 
 	assert.Equal(t, 3, countStubRuns(t, logPath), "all iterations should run while under budget")
 	m := readRunMetrics(t, outputBase)
 	assert.False(t, m.OverBudget)
 	assert.Equal(t, 3, m.Iterations)
+	// The loop feeds the time each runtime call took into duration_seconds,
+	// so a run that started agents has spent some, and no more than the run.
+	assert.Positive(t, m.DurationSeconds, "runAgent must pass the agent's elapsed time to the aggregate")
+	assert.Less(t, m.DurationSeconds, wall)
 }
 
 // The extraction-failure half of the contract: a failed repo extraction
