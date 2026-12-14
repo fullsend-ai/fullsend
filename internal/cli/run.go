@@ -3265,10 +3265,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// One best-effort writer for the aggregated behavioral metrics. The
 	// happy path calls it eagerly after the loop (post-scripts and
 	// downstream judges read the file); the deferred call catches every
-	// fatal exit once iterations have started — e.g. repository-extraction
-	// failures — so a completed iteration's cost/duration and the
-	// over_budget marker are never lost. Write failures are logged, not
-	// fatal: metrics are evidence, not the run.
+	// fatal exit after an agent has run, such as an agent failure on a
+	// later iteration, so a completed iteration's cost/duration and the
+	// over_budget marker are never lost. An exit before any agent ran
+	// writes no file: readers take metrics.json to mean an iteration ran.
+	// Write failures are logged, not fatal: metrics are evidence, not the
+	// run.
 	metricsWritten := false
 	writeAggMetrics := func() {
 		metricsWritten = true
@@ -3277,7 +3279,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 	defer func() {
-		if !metricsWritten {
+		if !metricsWritten && aggMetrics.Iterations > 0 {
 			writeAggMetrics()
 		}
 	}()
@@ -3392,6 +3394,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if h.SecurityEnabled() {
 			hooksSettings = security.SandboxHooksSettings
 		}
+		runStart := time.Now()
 		exitCode, runErr := rt.Run(agentCtx, agentruntime.RunParams{
 			SandboxName:       sandboxName,
 			AgentBaseName:     agentBaseName,
@@ -3417,6 +3420,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			OnEvent:           iterationEventHandler(renderer.Handle, collector, toolSpans),
 			ProgressVerbosity: progressVerbosity,
 		}, printer, agentStart, &metrics)
+		agentElapsed := time.Since(runStart)
 		close(heartbeatDone)
 		lastIterElapsed = time.Since(agentStart)
 
@@ -3439,8 +3443,17 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			}
 		}
 
+		// Runtime output is untrusted. A negative cost would lower the
+		// aggregate and a NaN would make the cap comparison always false,
+		// so a cost that is not a finite, non-negative number counts as
+		// unreported.
+		if !validReportedCost(metrics.TotalCostUSD) {
+			printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost (%v); counting it as unreported", metrics.TotalCostUSD))
+			metrics.TotalCostUSD = 0
+		}
+
 		// Accumulate behavioral metrics across iterations.
-		aggregateRunMetrics(&aggMetrics, &metrics, iteration, time.Since(agentStart))
+		aggregateRunMetrics(&aggMetrics, &metrics, iteration, agentElapsed)
 
 		if cancelled, cancelExitCode, cancelledErr := handleRunCancellation(
 			ctx, runErr, iteration, exitCode, genAISystem, rt.Name(),
@@ -3487,7 +3500,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// may still pass validation and break out, or be the last one, in
 		// which case nothing was skipped and over_budget stays unset. The
 		// two suppression sites announce that when it happens.
-		if !budgetExhausted && exceedsCostBudget(aggMetrics.TotalCostUSD, maxCostUSD) {
+		if !budgetExhausted && costBudgetReached(aggMetrics.TotalCostUSD, maxCostUSD) {
 			budgetExhausted = true
 			printer.StepWarn(fmt.Sprintf("Reached max_cost_usd budget ($%.4f of $%.4f) — any remaining retries will be skipped", aggMetrics.TotalCostUSD, maxCostUSD))
 		}
@@ -6071,9 +6084,8 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 // aggregateRunMetrics folds one iteration's metrics into the cross-iteration
 // aggregate: tokens/cost/turns/tool calls are summed; the last non-empty model
 // wins. iteration records the highest iteration reached. duration is the
-// iteration's wall-clock time (agent start to rt.Run return), summed across
-// iterations so the aggregate reflects total agent time, not sandbox/setup
-// overhead.
+// time rt.Run took for the iteration, summed across iterations so the
+// aggregate reflects total agent time, not sandbox/setup overhead.
 func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iteration int, duration time.Duration) {
 	agg.NumTurns += m.NumTurns
 	agg.TotalCostUSD += m.TotalCostUSD
@@ -6104,8 +6116,8 @@ func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iter
 	}
 }
 
-// costBudgetTolerance is the relative tolerance exceedsCostBudget allows at
-// the cap: one part per billion. The aggregate is a float64 running sum, so
+// costBudgetRelativeTolerance is the relative tolerance costBudgetReached
+// allows at the cap: one part per billion. The aggregate is a float64 running sum, so
 // costs that add up to exactly the cap can land a rounding unit under it
 // (0.1 + 0.7 is 0.7999999999999999), and a bare >= would call that budget
 // unspent. It is relative because float64 rounding is: each addition drifts
@@ -6114,18 +6126,24 @@ func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iter
 // totals (10,000 additions of 99.99 land 7.8e-8 under 999,900). A billionth
 // of the cap — $0.000000005 on a $5 cap — is not spend worth distinguishing;
 // rounding to cents would be, tripping up to half a cent early.
-const costBudgetTolerance = 1e-9
+const costBudgetRelativeTolerance = 1e-9
 
-// exceedsCostBudget reports whether totalCostUSD has reached the harness's
+// costBudgetReached reports whether totalCostUSD has reached the harness's
 // max_cost_usd cap. The cap is a hard budget: landing exactly on it means it
 // is spent, so >= — the aggregate is known before the next iteration starts,
 // and a retry at exactly the cap would be work the budget has already refused.
-// The comparison is made within costBudgetTolerance, so that summation error
-// in the aggregate cannot leave an exactly-spent budget unspent; the
-// threshold scales with the cap, so it stays positive and a zero total never
-// trips. A zero (or unset) cap means unlimited, so it never trips.
-func exceedsCostBudget(totalCostUSD, maxCostUSD float64) bool {
-	return maxCostUSD > 0 && totalCostUSD >= maxCostUSD*(1-costBudgetTolerance)
+// The comparison is made within costBudgetRelativeTolerance, so that
+// summation error in the aggregate cannot leave an exactly-spent budget
+// unspent; the threshold scales with the cap, so it stays positive and a zero
+// total never trips. A zero (or unset) cap means unlimited, so it never trips.
+func costBudgetReached(totalCostUSD, maxCostUSD float64) bool {
+	return maxCostUSD > 0 && totalCostUSD >= maxCostUSD*(1-costBudgetRelativeTolerance)
+}
+
+// validReportedCost reports whether a runtime-reported cost can be added to
+// the aggregate: a finite number that is not negative.
+func validReportedCost(costUSD float64) bool {
+	return costUSD >= 0 && !math.IsInf(costUSD, 1)
 }
 
 // resolveWorkItemID returns a stable cross-run correlation key for the work

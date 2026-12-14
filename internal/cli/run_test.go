@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -7514,9 +7515,50 @@ func TestWriteMetricsJSON_OverBudgetMarker(t *testing.T) {
 	var got aggregateMetrics
 	require.NoError(t, json.Unmarshal(data, &got))
 	assert.True(t, got.OverBudget)
+
+	// The marker is written only when set.
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{TotalCostUSD: 6}))
+	data, err = os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "over_budget")
 }
 
-func TestExceedsCostBudget(t *testing.T) {
+func TestWriteMetricsJSON_DurationSeconds(t *testing.T) {
+	dir := t.TempDir()
+
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{DurationSeconds: 12.5}))
+	data, err := os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"duration_seconds": 12.5`)
+
+	// Omitted when zero.
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{}))
+	data, err = os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "duration_seconds")
+}
+
+func TestValidReportedCost(t *testing.T) {
+	tests := []struct {
+		name string
+		cost float64
+		want bool
+	}{
+		{"zero", 0, true},
+		{"positive", 1.5, true},
+		{"negative", -0.01, false},
+		{"NaN", math.NaN(), false},
+		{"+Inf", math.Inf(1), false},
+		{"-Inf", math.Inf(-1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, validReportedCost(tt.cost))
+		})
+	}
+}
+
+func TestCostBudgetReached(t *testing.T) {
 	tests := []struct {
 		name         string
 		totalCostUSD float64
@@ -7538,7 +7580,7 @@ func TestExceedsCostBudget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, exceedsCostBudget(tt.totalCostUSD, tt.maxCostUSD))
+			assert.Equal(t, tt.want, costBudgetReached(tt.totalCostUSD, tt.maxCostUSD))
 		})
 	}
 }
@@ -7547,7 +7589,7 @@ func TestExceedsCostBudget(t *testing.T) {
 // exactly the cap can land a rounding unit under it. Accumulated the way
 // production accumulates them — through aggregateRunMetrics — those sums must
 // still trip the budget: "exactly spent is spent" is the normative boundary.
-func TestExceedsCostBudget_FloatSumLandsUnderAnExactlySpentCap(t *testing.T) {
+func TestCostBudgetReached_FloatSumLandsUnderAnExactlySpentCap(t *testing.T) {
 	tests := []struct {
 		name       string
 		costs      []float64
@@ -7567,7 +7609,7 @@ func TestExceedsCostBudget_FloatSumLandsUnderAnExactlySpentCap(t *testing.T) {
 			}
 			require.Less(t, agg.TotalCostUSD, tt.maxCostUSD,
 				"precondition: the float64 sum must land under the cap, or this case pins nothing")
-			assert.True(t, exceedsCostBudget(agg.TotalCostUSD, tt.maxCostUSD),
+			assert.True(t, costBudgetReached(agg.TotalCostUSD, tt.maxCostUSD),
 				"costs adding up to exactly the cap summed to %.17g and left the %v budget unspent", agg.TotalCostUSD, tt.maxCostUSD)
 		})
 	}
@@ -7581,7 +7623,8 @@ func TestExceedsCostBudget_FloatSumLandsUnderAnExactlySpentCap(t *testing.T) {
 // the status-comment defer closes over, and defers run LIFO, so budgetCancel
 // fired before the notifier — which then read ctx.Err() != nil and posted
 // "cancelled" for successful runs. The halt is a plain flag now; this test
-// pins that by rejecting any context cancellation at that scope.
+// pins that by rejecting any rebinding of that ctx to a cancellable context,
+// at body scope or by plain assignment from a nested block.
 //
 // It inspects the source AST because the failure is invisible at the package
 // boundary: the run still succeeds, only the reported status is wrong, and
@@ -7602,13 +7645,38 @@ func TestRunAgent_DoesNotCancelTheRunContext(t *testing.T) {
 	}
 	require.NotNil(t, fn, "runAgent not found in run.go")
 
-	// Body-scope statements only: a rebinding there is what the
-	// status-comment defer closes over. A derived context on its own
-	// variable, or a shadow inside a nested block, is fine.
+	for _, msg := range ctxRebindings(fset, fn) {
+		t.Error(msg)
+	}
+}
+
+// ctxRebindings returns one message per statement in fn that rebinds the
+// function-scope ctx to a cancellable context. Two forms do that: `:=` at
+// body scope, which reuses the ctx parameter, and plain `=` at any depth.
+// `:=` inside a nested block declares a new variable and is fine, and so is a
+// function literal with its own ctx parameter. The walk does not resolve
+// scopes, so a plain `=` to a nested shadow is reported too; renaming the
+// shadow clears it.
+func ctxRebindings(fset *token.FileSet, fn *ast.FuncDecl) []string {
+	bodyScope := make(map[ast.Node]bool, len(fn.Body.List))
 	for _, stmt := range fn.Body.List {
-		assign, ok := stmt.(*ast.AssignStmt)
-		if !ok {
-			continue
+		bodyScope[stmt] = true
+	}
+	var found []string
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			for _, field := range lit.Type.Params.List {
+				for _, name := range field.Names {
+					if name.Name == "ctx" {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || (assign.Tok == token.DEFINE && !bodyScope[assign]) {
+			return true
 		}
 		bindsCtx := false
 		for _, lhs := range assign.Lhs {
@@ -7617,7 +7685,7 @@ func TestRunAgent_DoesNotCancelTheRunContext(t *testing.T) {
 			}
 		}
 		if !bindsCtx {
-			continue
+			return true
 		}
 		for _, rhs := range assign.Rhs {
 			call, ok := rhs.(*ast.CallExpr)
@@ -7636,10 +7704,41 @@ func TestRunAgent_DoesNotCancelTheRunContext(t *testing.T) {
 			// does not cancel and stays legal.
 			switch sel.Sel.Name {
 			case "WithCancel", "WithCancelCause", "WithTimeout", "WithTimeoutCause", "WithDeadline", "WithDeadlineCause":
-				t.Errorf("run.go:%d: rebinding ctx via context.%s at runAgent's body scope makes the status defer report 'cancelled'",
-					fset.Position(assign.Pos()).Line, sel.Sel.Name)
+				found = append(found, fmt.Sprintf(
+					"run.go:%d: rebinding ctx via context.%s in runAgent makes the status defer report 'cancelled'",
+					fset.Position(assign.Pos()).Line, sel.Sel.Name))
 			}
 		}
+		return true
+	})
+	return found
+}
+
+// The guard above is only as good as its walk, so pin what it reports.
+func TestCtxRebindings(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"define at body scope", "ctx, cancel := context.WithCancel(ctx)\ndefer cancel()", 1},
+		{"assign in a nested block", "var cancel context.CancelFunc\nfor {\nctx, cancel = context.WithTimeout(ctx, 0)\ncancel()\n}", 1},
+		{"assign in a closure over ctx", "var cancel context.CancelFunc\n_ = func() { ctx, cancel = context.WithCancel(ctx) }\n_ = cancel", 1},
+		{"define in a nested block", "if true {\nctx, cancel := context.WithCancel(ctx)\ndefer cancel()\n_ = ctx\n}", 0},
+		{"derived context on its own variable", "runCtx, cancel := context.WithCancel(ctx)\ndefer cancel()\n_ = runCtx", 0},
+		{"function literal with its own ctx", "_ = func(ctx context.Context) {\nvar cancel context.CancelFunc\nctx, cancel = context.WithCancel(ctx)\ncancel()\n}", 0},
+		{"WithValue does not cancel", "ctx = context.WithValue(ctx, 0, 0)", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package p\n\nimport \"context\"\n\nfunc runAgent(ctx context.Context) {\n" + tt.body + "\n}\n"
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "run.go", src, 0)
+			require.NoError(t, err)
+			fn, ok := file.Decls[1].(*ast.FuncDecl)
+			require.True(t, ok)
+			assert.Len(t, ctxRebindings(fset, fn), tt.want)
+		})
 	}
 }
 
