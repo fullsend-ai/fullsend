@@ -74,13 +74,20 @@ CLI from source, which needs Go, and when every control runner tag is also
 an agent runner tag, because the sandbox runners' executor reads the
 OpenShell version from every job image.
 
-It is published under the same tags as the runner image, from the runner
-index just published. It must exist for a release before any scaffold that
-references it runs, so it ships from the same workflow as the runner image.
+It shares the runner image's tags. Each platform build job builds it from
+the runner image that job just built, and the `publish` job tags both
+images' indexes together.
+It must exist for a release before any scaffold that references it runs, so
+it ships from the same workflow as the runner image.
 GitLab runners pull it anonymously, so the package must be public. GHCR
 creates a new package as private on its first push, so a `fullsend-ai` org
 owner must make it public before the first release that references it
 (release post-flight step B4 checks this).
+To check a published image, run
+`scripts/verify-published-images.sh --revision <sha> <image-ref>...`. It
+pulls each reference anonymously for `linux/amd64` and `linux/arm64`, as
+GitLab runners do, and fails if the image is missing or private, lacks an
+architecture, or was not built from `<sha>`.
 `images/control/smoke-test.sh <image> [version]` checks a built image: the
 binary's shared libraries, the CLI version, the tools the control job
 scripts call, that `install-fullsend-cli.sh` keeps the image's CLI instead
@@ -143,8 +150,16 @@ publishes the multi-arch index. The jobs run in this order:
    except on PR and merge-queue runs. Merge-queue code builds and smoke tests
    consume the candidate base digest without publishing normal image tags.
 
-`runner-image.yml` follows the same pattern with `build-runner` and
-`merge-runner`.
+`runner-image.yml` builds the runner and control images in one
+`build-runner` job per platform. Each platform job smoke-tests the runner
+image, builds the control image from it, smoke-tests the control image,
+and pushes both images by digest. One `publish` job checks all four digests,
+tags both indexes, and then pulls the release version and commit SHA tags
+anonymously with `scripts/verify-published-images.sh`. A failed build leg
+therefore tags neither image, and a missing or private package fails
+the run. If the `publish` job itself fails, re-run it: the digests are kept
+for 7 days and re-tagging is idempotent. Pull requests build and smoke-test
+both images but push nothing.
 
 No QEMU is involved, and nothing is pulled from Docker Hub:
 [Docker Buildx](https://github.com/docker/setup-buildx-action) uses the
