@@ -223,6 +223,16 @@ const (
 	// stage.
 	VarGitLabAnalystUserID = "FULLSEND_GITLAB_ANALYST_USER_ID"
 
+	// VarGitLabBotUserIDs is the protected, unmasked, comma-separated list of
+	// numeric GitLab user IDs of the managed accounts whose notes the
+	// dispatcher driver always ignores as bot-authored: the Poller (the job's
+	// own credential) and the Analyst. `repos install` writes it on every run
+	// (#10174). The dispatcher job script reads it before the CLI install to
+	// end the job early for such a note create. It is a drop-only hint, never
+	// a routing or admission input: a missing, empty or malformed value drops
+	// nothing, and a trigger or pipeline variable can override it.
+	VarGitLabBotUserIDs = "FULLSEND_GITLAB_BOT_USER_IDS"
+
 	// VarGitLabRoleRegistry is the administrator-controlled GitLab role
 	// registry (JSON policy and credential *references*, never raw
 	// secret values). Absent or empty means built-in roles only. Must
@@ -506,6 +516,27 @@ func IsTransient(err error) bool {
 	// transient GCP/GitHub infrastructure issues.
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
+	}
+	return false
+}
+
+// IsDefinitiveRejection reports whether err shows the forge rejected a
+// request before acting on it (for example an HTTP 4xx response), so the
+// operation certainly did not happen. Any other failure of a mutating call
+// (a timeout, a dropped connection, a 5xx, an undecodable response) is
+// ambiguous: the forge may have completed the operation before the caller
+// lost the answer. Forge-specific error types implement
+// IsDefinitiveRejection() bool to report this.
+func IsDefinitiveRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	type rejectionReporter interface {
+		IsDefinitiveRejection() bool
+	}
+	var re rejectionReporter
+	if errors.As(err, &re) {
+		return re.IsDefinitiveRejection()
 	}
 	return false
 }
@@ -2075,6 +2106,20 @@ type GitHubExtensions interface {
 	// Returns forge.ErrNotFound when the user is not a member and has
 	// no pending invitation.
 	GetOrgMembership(ctx context.Context, org, username string) (OrgMembership, error)
+}
+
+// GitLabRunnerInspector reports whether a GitLab project has a runner that
+// can pick up untagged jobs. Callers type-assert to it; only the GitLab
+// client implements it.
+type GitLabRunnerInspector interface {
+	// ProjectHasUntaggedRunner reports whether an online, unpaused runner
+	// that accepts untagged jobs (run_untagged) is available to the
+	// project. Instance runners count only while the project has shared
+	// runners enabled, and group runners only while it has group runners
+	// enabled. It needs only project Maintainer access. Any lookup failure
+	// (API error, 403) is returned as an error so the caller can fall back
+	// to an advisory, not a verdict.
+	ProjectHasUntaggedRunner(ctx context.Context, owner, repo string) (bool, error)
 }
 
 // GitLabExtensions provides GitLab-specific operations that are not part

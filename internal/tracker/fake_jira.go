@@ -86,6 +86,11 @@ type FakeJiraClient struct {
 	CatalogLabels []string
 	CatalogError  error
 
+	// FieldState holds the field definitions, values, and issue entity
+	// properties the field API (ListFields, UpdateIssueFields, ...) reads
+	// and writes. See FakeJiraFields.
+	FieldState *FakeJiraFields
+
 	// IncompleteComments lists issue keys whose comment listing
 	// ListCommentsWithCompleteness reports as incomplete, as when the
 	// live client's page cap stops it.

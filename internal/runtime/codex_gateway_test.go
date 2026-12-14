@@ -290,7 +290,8 @@ func TestCodexRuntimeBootstrap_GatewayProvider(t *testing.T) {
 	assert.Contains(t, string(cfg), "[model_providers."+codexGatewayProviderID+"]")
 	assert.Contains(t, string(cfg), `base_url = "`+testCodexGatewayBaseURL+`"`)
 	assert.Equal(t, codexGatewayAuthScriptSH, storedUpload(t, storeDir, r.codexGatewayAuthScriptPath()))
-	assert.Contains(t, readFileString(t, logPath), "chmod 755 '"+r.codexGatewayAuthScriptPath()+"'")
+	assert.Equal(t, os.FileMode(0o755), storedUploadMode(t, storeDir, r.codexGatewayAuthScriptPath()), "executable through the archive mode")
+	assert.NotContains(t, readFileString(t, logPath), "chmod")
 
 	held, ok := lookupRunnerHeldDigests(sb)
 	require.True(t, ok)

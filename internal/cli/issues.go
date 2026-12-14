@@ -70,6 +70,8 @@ FULLSEND_JIRA_CLIENT_SECRET.`,
 	cmd.AddCommand(newIssuesListComponentsCmd())
 	cmd.AddCommand(newIssuesAddComponentCmd())
 	cmd.AddCommand(newIssuesRemoveComponentCmd())
+	cmd.AddCommand(newIssuesGetFieldsCmd())
+	cmd.AddCommand(newIssuesSetFieldsCmd())
 	return cmd
 }
 

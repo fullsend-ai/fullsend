@@ -232,6 +232,7 @@ export default defineConfig({
             { text: "fullsend agent", link: "/cli/agent" },
             { text: "fullsend github", link: "/cli/github" },
             { text: "fullsend inference", link: "/cli/inference" },
+            { text: "fullsend jira", link: "/cli/jira" },
             { text: "fullsend lint", link: "/cli/lint" },
             { text: "fullsend mint", link: "/cli/mint" },
             { text: "fullsend prepare", link: "/cli/prepare" },
@@ -362,6 +363,7 @@ export default defineConfig({
             { text: "Config Reference", link: "/reference/config-reference" },
             { text: "Harness Field Reference", link: "/reference/harness-reference" },
             { text: "Trace Context Reference", link: "/reference/trace-context" },
+            { text: "Platform Compatibility", link: "/reference/platform-compatibility" },
           ],
         },
         {

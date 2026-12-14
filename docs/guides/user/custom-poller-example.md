@@ -109,7 +109,7 @@ jobs:
 The poller reads the Jira site, project, and query from `tracker.jira` in
 `.fullsend/config.yaml`, and polls only when `poll.enabled` is `true`. It
 always scopes the query to the project and to the issues that changed within
-the last 24 hours, oldest change first:
+the backfill window (the last 24 hours by default), oldest change first:
 
 ```yaml
 tracker:

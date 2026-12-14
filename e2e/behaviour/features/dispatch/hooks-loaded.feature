@@ -1,3 +1,4 @@
+@layer:forge
 Feature: Sandbox security hooks are loaded via --settings
 
   Security hooks (SSRF, canary, secret redaction, etc.) are installed under

@@ -61,7 +61,10 @@ exit 0
 PODMAN
 printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/systemctl"
 printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/openshell"
-chmod +x "${SHIM_DIR}/podman" "${SHIM_DIR}/systemctl" "${SHIM_DIR}/openshell"
+# cleanup.sh writes its timing line to the journal (#10220); keep it out of
+# the host's.
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/logger"
+chmod +x "${SHIM_DIR}/podman" "${SHIM_DIR}/systemctl" "${SHIM_DIR}/openshell" "${SHIM_DIR}/logger"
 
 JOB_RESPONSE="${FAKE_HOME}/job-response.json"
 printf '{"id": 42, "token": "x"}\n' > "${JOB_RESPONSE}"

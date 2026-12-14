@@ -17,7 +17,8 @@ import (
 )
 
 // jiraTestEvent returns a valid Jira /fs-triage comment event targeting
-// projectPath, as the jira-poll CEL matcher embeds it in a dispatch record.
+// projectPath. The jira-poll matcher returns no record for a Jira comment
+// (ADR 0096), so only tests send one through the dispatch door.
 func jiraTestEvent(projectPath string) *normevent.Event {
 	return &normevent.Event{
 		Repo: projectPath,

@@ -632,6 +632,9 @@ func TestCheckGitLabTriggerDispatchGate_AgentAndDispatcherJobsMustRunShippedScri
 	const agentScript = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-agent-job.sh"`
 	const dispatcherScript = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-dispatcher-job.sh"`
 	const installLine = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/install-fullsend-cli.sh"`
+	// The dispatcher installs the CLI inside run-dispatcher-job.sh (#10174),
+	// so its before_script only clears the trace signing key.
+	const dispatcherBeforeLine = `    - unset FULLSEND_TRACE_SIGNING_KEY`
 	cases := map[string]struct {
 		mutate func(e *trigEnv)
 		want   string
@@ -657,7 +660,7 @@ func TestCheckGitLabTriggerDispatchGate_AgentAndDispatcherJobsMustRunShippedScri
 			want:   "the committed dispatcher job in " + fullsendDispatcherTemplatePath + " does not run " + gitlabDispatcherJobScriptPath,
 		},
 		"dispatcher before_script replaced": {
-			mutate: replaceIn(fullsendDispatcherTemplatePath, installLine, "    - echo replaced"),
+			mutate: replaceIn(fullsendDispatcherTemplatePath, dispatcherBeforeLine, "    - echo replaced"),
 			want:   "the committed dispatcher job in " + fullsendDispatcherTemplatePath + " does not run " + gitlabDispatcherJobScriptPath,
 		},
 	}

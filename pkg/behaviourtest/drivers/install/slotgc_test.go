@@ -273,6 +273,7 @@ func TestSlotGC_PolicyConstants(t *testing.T) {
 	assert.Equal(t, 24, a.gcThreshold(), "two full passes over a 12-slot org")
 	assert.Equal(t, time.Hour, slotReclaimAge)
 	assert.Equal(t, slotJobTimeLimit+slotReclaimMargin, slotReclaimAge)
+	assert.Equal(t, 100*time.Minute, 2*slotJobTimeLimit+slotJobOverhead, "job budget: two 45m attempts plus overhead")
 	assert.Less(t, gcLeaseSafetyMargin, gcLeaseDuration)
 	// The last action a collector starts (lease reread, identity recheck,
 	// DELETE) is bounded per request and must finish inside the margin.
@@ -284,12 +285,14 @@ func TestSlotGC_PolicyConstants(t *testing.T) {
 // execution limits of the suites that hold slot leases: the Makefile
 // targets' go test -timeout (the per-attempt bound that panics every
 // claiming process) and the CI jobs' timeout-minutes. The job budget may
-// reach two attempts because scripts/run-with-infra-retry.sh re-runs an
+// reach two attempts plus slotJobOverhead (setup, redaction and upload)
+// because scripts/run-with-infra-retry.sh re-runs an
 // infrastructure-classified failed suite once, sequentially; each attempt
 // keeps its own -timeout, so a slot repository's life stays bounded by
 // slotJobTimeLimit regardless of the larger job budget. Raising the
 // per-attempt -timeout past slotJobTimeLimit, or a job budget past the two
-// attempts it may run, would let GC reclaim a live slot.
+// attempts it may run plus slotJobOverhead, would let GC reclaim a live
+// slot.
 func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "..")
 
@@ -332,8 +335,9 @@ func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 		// Two attempts, not one: the infra-retry wrapper runs a second
 		// sequential go test process, each bounded by its own -timeout
 		// (asserted above against the Makefile), so the job budget may
-		// cover two attempts but no more.
-		assert.LessOrEqual(t, limit, 2*slotJobTimeLimit, "e2e.yml job %q timeout-minutes", j)
+		// cover two attempts plus the setup, redaction and upload
+		// overhead, but no more.
+		assert.LessOrEqual(t, limit, 2*slotJobTimeLimit+slotJobOverhead, "e2e.yml job %q timeout-minutes", j)
 	}
 }
 
