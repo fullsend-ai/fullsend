@@ -27,6 +27,7 @@ func TestDebugOutputRedactor_DebugPrintForms(t *testing.T) {
 		"json Authorization spaced":        `{"Authorization": "Bearer ` + opaque + `"}`,
 		"bun verbose header":               `[fetch] > authorization: Bearer ` + opaque,
 		"google token in inspect":          `{ access_token: '` + google + `' }`,
+		"inspect value with apostrophe":    `{ password: "ab'` + opaque + `", user: 'x' }`,
 		"google token bare":                `token ` + google,
 	} {
 		got := r.Scan(line)
@@ -51,6 +52,7 @@ func TestDebugOutputRedactor_DebugPrintFormsLeaveOrdinaryText(t *testing.T) {
 		`authorization: none`,
 		`HTTP 12: outgoing { host: 'example.invalid', method: 'POST' }`,
 		`max_tokens: 4096`,
+		`{ token: 'n/a', note: "don't retry this one" }`,
 	} {
 		if got := r.Scan(line); !got.Safe {
 			t.Errorf("ordinary text masked: %q -> %q", line, got.Sanitized)
