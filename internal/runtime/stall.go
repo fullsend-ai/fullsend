@@ -27,6 +27,11 @@ const (
 	stallMinPoll     = time.Millisecond
 )
 
+// stallKillWait bounds how long stalledErr waits for the kill to return. The
+// kill is stallKill, whose sweep exec is bounded by killStrayProcessesTimeout;
+// the margin covers the local openshell client around it.
+const stallKillWait = killStrayProcessesTimeout + 5*time.Second
+
 // StallDetectionLatency is how long after the silence threshold the watchdog
 // can take to notice it: it polls, so a stall crossing the threshold right
 // after a tick waits one full interval to be seen. Exported because the
@@ -184,11 +189,6 @@ func (w *stallWatchdog) stop() {
 	}
 	w.mu.Unlock()
 }
-
-// stallKillWait bounds how long stalledErr waits for the kill to return. The
-// kill is stallKill, whose sweep exec is bounded by killStrayProcessesTimeout;
-// the margin covers the local openshell client around it.
-var stallKillWait = killStrayProcessesTimeout + 5*time.Second
 
 // stalledErr returns a non-nil error wrapping ErrStalled when the watchdog
 // killed the run, and nil otherwise. It returns only once the kill has
