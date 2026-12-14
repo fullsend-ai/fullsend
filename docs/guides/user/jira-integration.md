@@ -1502,7 +1502,7 @@ typed pipeline inputs signed by the `FULLSEND_DISPATCH_SECRET` HMAC:
 | `originating_url` | The Jira browse URL |
 | `repo_full_name` | The full GitLab project path |
 | `is_fork` | `false` |
-| event payload | `{"type": ..., "_normalized_event": ...}`. The event carries no comment, because a comment starts no agent on Jira. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (entries past the bound are dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
+| event payload | `{"type": ..., "_normalized_event": ...}`. The event carries no comment, because a comment starts no agent on Jira. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (on overflow, one copy of each exact control label — both spellings of stop (`fullsend-no-fix`, `fs:fix:no-fix`), opt-in (`fullsend-fix`, `fs:fix:opt-in`), and skip (`skip-triage`, `fs:triage:skip`) — and the smallest valid fix budget across `fullsend-fix-budget/N` and `fs:fix:budget/N` are kept, then other valid budgets and an ordinary-label prefix fill any remaining space, and the rest are dropped), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
 
 `actor_id` and `status_iid` are empty: a Jira actor has no GitLab user ID, and
 a Jira issue has no GitLab IID.

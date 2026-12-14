@@ -385,11 +385,16 @@ func agentRunSuperseded(r agentRunRecord, t agentRunTarget, botUserID int, autho
 	if r.MR && r.SHA != "" && t.SHA != "" && t.SHA != r.SHA {
 		return "the merge request has a new head commit", nil
 	}
-	// /fs-fix-stop applies NoFixLabel, which the router's gate checks before
-	// a bot-triggered fix dispatch. A retry skips the router, so check it
-	// here. A run a human started with /fs-fix is exempt, as in routing.
-	if r.Stage == fixStage && r.BotTriggered && slices.Contains(t.Labels, dispatch.NoFixLabel) {
-		return "the " + dispatch.NoFixLabel + " label is set", nil
+	// /fs-fix-stop applies NoFixLabel (or its canonical twin), which the
+	// router's gate checks before a bot-triggered fix dispatch. A retry
+	// skips the router, so check both spellings here. A run a human started
+	// with /fs-fix is exempt, as in routing.
+	if r.Stage == fixStage && r.BotTriggered {
+		for _, stop := range []string{dispatch.NoFixLabel, "fs:fix:no-fix"} {
+			if slices.Contains(t.Labels, stop) {
+				return "the " + stop + " label is set", nil
+			}
+		}
 	}
 	cmd := "/fs-" + r.Stage
 	after := time.Unix(r.DispatchedAt, 0).Add(agentRunCommandGrace)

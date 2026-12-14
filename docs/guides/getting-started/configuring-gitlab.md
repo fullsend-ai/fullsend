@@ -169,8 +169,11 @@ alphabet and length; fixed code reconstructs the payload as data. Variable
 bridges disable expansion, and creator/HMAC authentication precedes caller
 link logging and credential selection. Non-command note bodies, such as bot
 review notes, are bounded to 270 Unicode characters with a truncation marker,
-the event's `state.labels` to a 1024-byte JSON prefix (fullsend's own
-control labels, `fullsend-fix` and `fullsend-no-fix`, are kept past it),
+the event's `state.labels` to 1024 JSON bytes (fitting lists stay unchanged;
+overflow reserves exact fix stop/opt-in and triage-skip labels, both legacy
+and canonical spellings, plus the smallest valid fix budget; other valid
+budgets and then an ordinary-label prefix fill remaining space, as specified by the
+[dispatch payload contract](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)),
 and each other
 attacker-shaped single string (branch refs, the head_repo/base_repo paths,
 logins, the label name) to a 258-byte JSON prefix — a same-project MR

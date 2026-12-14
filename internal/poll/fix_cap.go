@@ -32,6 +32,11 @@ const fixCommitScanLimit = 500
 // cap for that merge request, and never raises it.
 const fixBudgetLabelPrefix = "fullsend-fix-budget/"
 
+// fixBudgetLabelPrefixCanonical is the ADR 0103 spelling of the same
+// control. Readers accept both before writers switch, so a budget set with
+// either name reaches this gate; BoundTransportLabels reserves both.
+const fixBudgetLabelPrefixCanonical = "fs:fix:budget/"
+
 // fixCapReachedMarker identifies the poller's "bot fix cap reached" note,
 // so the note is posted once per merge request rather than on every
 // capped review.
@@ -50,14 +55,19 @@ func (p *Poller) fixBotCap() int {
 	}
 }
 
-// fixBudgetFromLabels returns the smallest valid fullsend-fix-budget/N
-// label value lower than botCap, or 0 when no label applies. It mirrors
+// fixBudgetFromLabels returns the smallest valid budget label value lower
+// than botCap, or 0 when no label applies. Both the legacy
+// fullsend-fix-budget/N and the canonical fs:fix:budget/N spellings are
+// read, and the smallest valid value wins across the two. It mirrors
 // fix_budget_from_labels in the agents repository's fix-ops library: N
 // must be a positive integer of at most 9 digits without leading zeros.
 func fixBudgetFromLabels(labels []string, botCap int) int {
 	best := 0
 	for _, label := range labels {
 		raw, ok := strings.CutPrefix(label, fixBudgetLabelPrefix)
+		if !ok {
+			raw, ok = strings.CutPrefix(label, fixBudgetLabelPrefixCanonical)
+		}
 		if !ok || raw == "" || len(raw) > 9 || raw[0] == '0' {
 			continue
 		}
