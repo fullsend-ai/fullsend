@@ -932,12 +932,18 @@ def _classify_fix_from_threads(
 ) -> Classification:
     """All unresolved threads are from the review bot → fix launch wait / trigger."""
     if "fullsend-no-fix" in classification_labels(item):
+        # Name the spelling actually on the PR: with only the canonical label
+        # present, pointing at "fullsend-no-fix" sends the reader looking for
+        # a label that is not there.
+        stop_label = (
+            "fs:fix:no-fix" if "fs:fix:no-fix" in (item.get("labels") or []) else "fullsend-no-fix"
+        )
         return Classification(
             status="needs_review_decision",
-            reason="Unresolved review-bot threads but fullsend-no-fix is set",
+            reason=f"Unresolved review-bot threads but {stop_label} is set",
             eliminated=False,
             suggested_actions=[
-                "comment:/fs-fix (fullsend-no-fix only blocks automatic bot runs), "
+                f"comment:/fs-fix ({stop_label} only blocks automatic bot runs), "
                 "or resolve threads yourself"
             ],
         )
@@ -1171,8 +1177,14 @@ def annotate_orphaned_blocked_label(
     Ownership: only suggest when the issue is unassigned or ``user`` is among
     assignees — never strip someone else's orphaned ``blocked`` label while
     walking a dependency chain.
+
+    Removal needs an authoritative zero-blockers answer. When the dependency
+    fetch failed, ``blockers`` is empty because it could not be read, not
+    because the issue is unblocked, so suggest nothing.
     """
     if item.get("kind") != "issue":
+        return classification
+    if item.get("blockers_unknown"):
         return classification
     assignees = item.get("assignees") or []
     if assignees and user not in assignees:
@@ -1742,7 +1754,13 @@ class GhFetcher:
         return item
 
     def _enrich_issue_dependencies(self, item: dict[str, Any]) -> None:
-        """Fetch blockedBy/sub-issues separately; leave empty on schema/API failure."""
+        """Fetch blockedBy/sub-issues separately; leave empty on schema/API failure.
+
+        An empty blockers list after a failed fetch is not a zero-blockers
+        verdict, so mark it unknown. Readiness still treats the issue as
+        unblocked (the pre-existing fail-open behavior), but cleanup that
+        removes a blocked label must not act on a list it could not read.
+        """
         owner, name = item["repo"].split("/", 1)
         data = gh_graphql_or_none(
             ISSUE_DEPENDENCIES_QUERY,
@@ -1750,6 +1768,7 @@ class GhFetcher:
             quiet=self.quiet,
         )
         if data is None:
+            item["blockers_unknown"] = True
             if not self.quiet:
                 print(
                     f"warning: issue dependencies unavailable for "
@@ -1760,6 +1779,7 @@ class GhFetcher:
             return
         issue = (data.get("repository") or {}).get("issue")
         if issue is None:
+            item["blockers_unknown"] = True
             return
         apply_issue_dependencies(item, issue, quiet=self.quiet)
 

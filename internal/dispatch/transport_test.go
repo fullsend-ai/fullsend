@@ -241,3 +241,57 @@ func TestLogBoundTransportLabels_WarnsOnDrop(t *testing.T) {
 		t.Errorf("LogBoundTransportLabels(over-bound) logged %q, want the one-line cut warning", msg)
 	}
 }
+
+// TestControlReservationFitsTransportLimit derives BoundTransportLabels'
+// worst-case reservation from the actual control strings instead of trusting
+// the 129-byte figure in its doc comment. The reservation is unconditional:
+// the first selection loop adds every control label without a cap check, so
+// if the control set ever grew past TransportLabelsLimit the bound would
+// return a list over the cap, failing open exactly where it matters.
+func TestControlReservationFitsTransportLimit(t *testing.T) {
+	size := 1 // brackets minus the last comma, matching BoundTransportLabels
+	for _, label := range ControlLabels() {
+		enc, err := json.Marshal(label)
+		if err != nil {
+			t.Fatalf("marshal %q: %v", label, err)
+		}
+		size += len(enc) + 1
+	}
+
+	// The reservation also holds one budget label: the longest valid
+	// spelling is the legacy prefix with the maximum nine digits.
+	longestBudget := "fullsend-fix-budget/" + strings.Repeat("9", 9)
+	if fixBudgetLabelValue(longestBudget) == 0 {
+		t.Fatalf("%q should parse as a valid budget", longestBudget)
+	}
+	enc, err := json.Marshal(longestBudget)
+	if err != nil {
+		t.Fatalf("marshal %q: %v", longestBudget, err)
+	}
+	size += len(enc) + 1
+
+	if size > TransportLabelsLimit {
+		t.Fatalf("control reservation is %d bytes, over TransportLabelsLimit %d: "+
+			"BoundTransportLabels would return a list past the cap", size, TransportLabelsLimit)
+	}
+	if size != 129 {
+		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 129. "+
+			"Update the comment (and check the bound still holds) when the control set changes.", size)
+	}
+}
+
+// TestControlLabelsMatchesIsControlLabel keeps the enumerable set and the
+// predicate in lockstep, so a control label added to one but not the other
+// cannot escape the reservation sizing above.
+func TestControlLabelsMatchesIsControlLabel(t *testing.T) {
+	for _, label := range ControlLabels() {
+		if !IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = false, want true", label)
+		}
+	}
+	for _, label := range []string{"", "fs:fix:budget/1", "fs:unknown:future", "ready-to-code", "FULLSEND-NO-FIX"} {
+		if IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = true, want false", label)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -28,16 +29,26 @@ const FixStopStage = "fix-stop"
 // triggers keyed on it see it).
 const fixOptInLabel = "fullsend-fix"
 
-// IsControlLabel reports membership in the finite set of exact control
-// labels reserved by the transport bound. Both spellings remain readable
+// ControlLabels is the finite set of exact control labels reserved by the
+// transport bound, in no significant order. Both spellings remain readable
 // during the ADR 0103 migration. Budget labels are handled separately by
 // BoundTransportLabels; arbitrary fs: labels receive no exemption.
-func IsControlLabel(label string) bool {
-	switch label {
-	case NoFixLabel, "fs:fix:no-fix", fixOptInLabel, "fs:fix:opt-in", "skip-triage", "fs:triage:skip":
-		return true
+//
+// BoundTransportLabels' worst-case reservation is derived from these exact
+// strings, so adding or lengthening one changes that bound;
+// TestControlReservationFitsTransportLimit pins that it stays inside
+// TransportLabelsLimit rather than silently failing open.
+func ControlLabels() []string {
+	return []string{
+		NoFixLabel, "fs:fix:no-fix",
+		fixOptInLabel, "fs:fix:opt-in",
+		"skip-triage", "fs:triage:skip",
 	}
-	return false
+}
+
+// IsControlLabel reports membership in ControlLabels.
+func IsControlLabel(label string) bool {
+	return slices.Contains(ControlLabels(), label)
 }
 
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event

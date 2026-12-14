@@ -45,8 +45,12 @@ const TransportLabelsLimit = 1024
 // serialization fits TransportLabelsLimit. On overflow it first reserves
 // one copy of each exact control label (IsControlLabel) and the smallest
 // valid fix budget across both spellings. These finite controls together
-// use at most 129 JSON bytes, so padding can never displace a stop label
-// or increase the effective bot budget. Other valid budgets fill remaining
+// use at most 129 JSON bytes (derived from ControlLabels and the longest
+// valid budget spelling, and pinned by
+// TestControlReservationFitsTransportLimit so a longer control label
+// cannot silently push the reservation past the cap), so padding can never
+// displace a stop label or increase the effective bot budget. Other valid
+// budgets fill remaining
 // space before the longest fitting prefix of ordinary labels. Retained
 // labels stay in input order. Labels are neither
 // renamed nor case-folded, and the result stays within the same byte cap.

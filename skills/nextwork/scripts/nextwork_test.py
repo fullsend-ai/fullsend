@@ -3272,17 +3272,34 @@ class TestCanonicalLabels(unittest.TestCase):
                     self.assertEqual(classify_pr(make_pr(labels=labels), "alice", 6, NOW), expected)
 
     def test_canonical_stop_preserves_manual_fix_suggestion(self):
+        # The author must be REVIEW_BOT_LOGIN exactly, or thread_is_bot_only
+        # is false and classification never reaches the stop-label branch.
         threads = [
             {
-                "author": "fullsend-ai-review[bot]",
+                "author": "fullsend-ai-review",
                 "body": "Please fix",
                 "created_at": "2024-01-09T00:00:00Z",
             }
         ]
         old = make_pr(labels=["fullsend-no-fix"], unresolved_threads=threads)
         new = make_pr(labels=["fs:fix:no-fix", "fullsend-fix"], unresolved_threads=threads)
-        self.assertEqual(classify_pr(new, "alice", 6, NOW), classify_pr(old, "alice", 6, NOW))
-        self.assertEqual(classify_pr(new, "alice", 6, NOW).status, "needs_review_decision")
+        old_result = classify_pr(old, "alice", 6, NOW)
+        new_result = classify_pr(new, "alice", 6, NOW)
+
+        # Both spellings reach the same decision and the same escape hatch.
+        self.assertEqual(new_result.status, "needs_review_decision")
+        self.assertEqual(new_result.status, old_result.status)
+        self.assertEqual(new_result.eliminated, old_result.eliminated)
+        self.assertTrue(
+            any(a.startswith("comment:/fs-fix") for a in new_result.suggested_actions)
+        )
+
+        # The text names the spelling actually on the PR, so the reader is not
+        # sent looking for a label that is not there.
+        self.assertIn("fs:fix:no-fix", new_result.reason)
+        self.assertIn("fs:fix:no-fix", new_result.suggested_actions[0])
+        self.assertIn("fullsend-no-fix", old_result.reason)
+        self.assertIn("fullsend-no-fix", old_result.suggested_actions[0])
 
     def test_orphaned_canonical_blocked_removes_actual_name(self):
         item = make_issue(labels=["fs:triage:blocked", "fs:triage:triaged"], assignees=["alice"])
@@ -3303,6 +3320,36 @@ class TestCanonicalLabels(unittest.TestCase):
             )
         )
         self.assertTrue(any(row["action"] == "remove-label:fs:triage:blocked" for row in applied))
+
+    def test_blocked_label_kept_when_blockers_are_live(self):
+        for label in ("blocked", "fs:triage:blocked"):
+            with self.subTest(label=label):
+                item = make_issue(labels=[label], assignees=["alice"])
+                item["blockers"] = [
+                    {"repo": "o/r", "number": 1, "state": "OPEN"},
+                    {"repo": "o/r", "number": 2, "state": "OPEN"},
+                ]
+                result = classify_item(item, "alice", 6, NOW)
+                self.assertNotIn(f"remove-label:{label}", result.suggested_actions)
+
+    def test_blocked_label_kept_when_dependency_fetch_failed(self):
+        # An empty blockers list after a failed fetch is not a zero-blockers
+        # verdict; removing the label there strips a live marker with no undo.
+        for label in ("blocked", "fs:triage:blocked"):
+            with self.subTest(label=label):
+                item = make_issue(labels=[label], assignees=["alice"])
+                item["blockers"] = []
+                item["blockers_unknown"] = True
+                result = classify_item(item, "alice", 6, NOW)
+                self.assertNotIn(f"remove-label:{label}", result.suggested_actions)
+
+    def test_enrich_issue_dependencies_marks_unknown_on_fetch_failure(self):
+        fetcher = GhFetcher(quiet=True)
+        item = make_issue(labels=["fs:triage:blocked"])
+        item["repo"] = "o/r"
+        with patch("nextwork.gh_graphql_or_none", return_value=None):
+            fetcher._enrich_issue_dependencies(item)
+        self.assertTrue(item.get("blockers_unknown"))
 
     def test_repository_label_prefixes_are_not_implicitly_owned(self):
         result = classify_issue(make_issue(labels=["fs:custom:needs-info"]), "alice", 6, NOW)
