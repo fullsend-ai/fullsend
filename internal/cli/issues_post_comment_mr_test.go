@@ -233,11 +233,10 @@ func TestRunIssuesPostComment_GitLabComMergeRequestURL(t *testing.T) {
 
 func TestRunIssuesPostComment_MergeRequestInvalidTargets(t *testing.T) {
 	tests := []struct {
-		name        string
-		cfg         func(srvURL string) *issuesPostCommentConfig
-		want        string
-		unsupported bool
-		denied      bool
+		name   string
+		cfg    func(srvURL string) *issuesPostCommentConfig
+		want   string
+		denied bool
 	}{
 		{
 			name: "--merge-request with a GitLab issue URL",
