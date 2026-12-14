@@ -100,7 +100,8 @@ section of
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
-**How to request:** Open a
+**How to request:** Read [Making your case](#making-your-case) for
+what your request should include, then open a
 [Triage Request](https://github.com/fullsend-ai/org/issues/new?template=triage-request.yml)
 issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
 [Requesting a role](#requesting-a-role) for what happens next.
@@ -167,7 +168,8 @@ and `fullsend-writers` in the `teams:` section of
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
-**How to request:** Open a
+**How to request:** Read [Making your case](#making-your-case) for
+what your request should include, then open a
 [Write Request](https://github.com/fullsend-ai/org/issues/new?template=write-request.yml)
 issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
 [Requesting a role](#requesting-a-role) for what happens next.
@@ -226,7 +228,8 @@ team in
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
-**How to request:** Open a
+**How to request:** Read [Making your case](#making-your-case) for
+what your request should include, then open a
 [Maintainer Request](https://github.com/fullsend-ai/org/issues/new?template=maintainer-request.yml)
 issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
 [Requesting a role](#requesting-a-role) for what happens next.
@@ -276,7 +279,8 @@ in
 [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
 in the [fullsend-ai/org](https://github.com/fullsend-ai/org) repository.
 
-**How to request:** Open an
+**How to request:** Read [Making your case](#making-your-case) for
+what your request should include, then open an
 [Admin Request](https://github.com/fullsend-ai/org/issues/new?template=admin-request.yml)
 issue in [fullsend-ai/org](https://github.com/fullsend-ai/org). See
 [Requesting a role](#requesting-a-role) for what happens next.
