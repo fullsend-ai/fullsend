@@ -855,6 +855,7 @@ everything else stays `scenario` — never retried, never masked.
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
 | GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
+| Suite deadline cut a wait short — a harness, workflow or artifact-run wait on GitHub Actions stops polling 5 minutes before the suite's `go test` deadline (`suiteDeadlineMargin`). The stuck scenario fails and is retried, instead of the whole suite hitting its timeout panic, which is never retried ([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)). A wait that times out on its own limit, such as the 20-minute harness wait, stays `scenario`, and so does a settled empty matrix (see below). | `behaviourfail.Mark` in `waitDeadline.timeout` and in `WaitForWorkflow`'s dispatch phase (`drivers/ci/githubactions/githubactions.go`); the deadline is `t.Deadline()`, passed to the driver by `newTemplateWorld` |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
@@ -922,7 +923,31 @@ decide from data whether to classify them.
 On GitHub Actions, a wait that ends because the org's core quota is
 exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
 quota error itself is marked `infrastructure` (see the table above): the
-step does not retry the wait, and the suite retries the scenario.
+step does not retry the wait, and the suite retries the scenario. A
+dispatch wait that the suite deadline cuts short works the same way.
+
+A `the harness "<agent>" workflow completes successfully` wait on GitHub
+Actions also ends early when it can never succeed. That happens when all
+of these hold:
+
+- At least one harness run since the trigger ran a job, and every such
+  run has completed: its `Harness dispatch` job succeeded, its matrix
+  job was skipped without expanding, and no job ran other than `Route`
+  and `Harness dispatch`.
+  Cancelled runs, and runs that ran no job, are left out.
+- No newer run has appeared for 2 minutes.
+- At least 5 minutes have passed since the trigger.
+
+The error carries the empty-matrix diagnosis, and the run's logs are
+saved. It stays `scenario`, even when the mint answered the bot-role
+lookup with a 5xx: an empty matrix is also how a real deny shows, so
+retrying it would hide real mint bugs
+([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)).
+
+If the suite deadline ends this wait before the 2 minutes with no newer
+run are up, the failure still stays `scenario`, as long as the wait's
+last check found the other two conditions met. In every other case, a
+wait the suite deadline cuts short is `infrastructure` and retried.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
