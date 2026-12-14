@@ -591,7 +591,7 @@ func GHACommandCommentLength(eventPath string) (int, error) {
 
 // commandTruncationNotice ends a /fs-* command body or instruction that
 // truncateRunesMarked had to cut, the same marker the GitLab dispatch door
-// and the Jira poller use. The dispatch command refuses such an event (see
+// uses. The dispatch command refuses such an event (see
 // CommandCommentLimit), so the marker is a second line of defence for any
 // other consumer of the event.
 const commandTruncationNotice = " […truncated]"

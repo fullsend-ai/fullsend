@@ -210,10 +210,8 @@ built-in agents and 4,096 for a custom agent. A longer one is not run: fullsend
 replies on the issue or pull request naming the agents that did not run and
 their limit. A command posted on GitHub is never cut and run on the first
 part. Post a shorter command, and put any extra detail in the issue or pull
-request and point to it. Commands posted on GitLab or Jira have their own,
-lower limits; see
-[Configuring GitLab](../getting-started/configuring-gitlab.md) and
-[Jira integration](jira-integration.md).
+request and point to it. Commands posted on GitLab have their own, lower
+limit; see [Configuring GitLab](../getting-started/configuring-gitlab.md).
 
 ### Taking over manually
 
