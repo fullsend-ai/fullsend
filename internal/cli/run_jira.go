@@ -330,21 +330,32 @@ func ensureJiraSiteProfile(ctx context.Context, cloudID string, printer *ui.Prin
 // belongs to, failing closed (ADR 0156) rather than leaving the gateway
 // unscoped. apiURL is the JIRA_API_URL resolveJiraRunEnv returned for a
 // Jira-sourced run ("" otherwise), which is reused; any other run looks
-// the gateway URL up from tracker.jira.base_url with discover. It is
+// the gateway URL up from the base_url of connections.jira (or
+// tracker.jira) with discover. It is
 // called only when the run mints. Errors never include a raw URL.
-func resolveJiraMintCloudID(ctx context.Context, apiURL string, tracking *config.TrackingConfig, offline bool, discover jiraGatewayDiscoverer) (string, error) {
+func resolveJiraMintCloudID(ctx context.Context, apiURL string, jc jiraConn, offline bool, discover jiraGatewayDiscoverer) (string, error) {
 	const what = "minting the Jira access token"
-	if tracking == nil || tracking.Jira == nil || tracking.Jira.BaseURL == "" {
-		return "", fmt.Errorf("%s: tracker.jira.base_url is not configured, so the Jira gateway cannot be limited to the run's own site", what)
+	conn := jc.conn
+	if jc.err == nil && conn.BaseURL == "" {
+		jc.err = config.ErrJiraConnectionNotConfigured
+	}
+	if errors.Is(jc.err, config.ErrJiraConnectionNotConfigured) {
+		return "", fmt.Errorf("%s: %w, so the Jira gateway cannot be limited to the run's own site", what, jc.err)
+	}
+	if jc.err != nil {
+		return "", fmt.Errorf("%s: invalid Jira connection settings: %w", what, jc.err)
 	}
 	// The profile host is fixed to api.atlassian.com.
-	if strings.TrimRight(tracking.Jira.EffectiveAPIURL(), "/") != jira.DefaultAPIURL {
-		return "", fmt.Errorf("%s: tracker.jira.api_url must be unset or %s, the gateway the fullsend-jira profile allows", what, jira.DefaultAPIURL)
+	if strings.TrimRight(conn.EffectiveAPIURL(), "/") != jira.DefaultAPIURL {
+		setting := "connections." + conn.Name + ".api_url"
+		if conn.Origin == config.EntryTranslated {
+			setting = "tracker.jira.api_url"
+		}
+		return "", fmt.Errorf("%s: %s must be unset or %s, the gateway the fullsend-jira profile allows", what, setting, jira.DefaultAPIURL)
 	}
 	if apiURL == "" {
-		conn := *tracking.Jira
 		conn.BaseURL = strings.TrimRight(conn.BaseURL, "/")
-		if err := conn.ValidateConnection(); err != nil {
+		if err := conn.ValidateJiraEndpoints(); err != nil {
 			return "", fmt.Errorf("%s: invalid Jira connection settings: %w", what, err)
 		}
 		if offline {

@@ -2,13 +2,16 @@ package steps
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/cucumber/godog"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
@@ -70,6 +73,46 @@ const createForkMaxAttempts = 15
 // stale name-collision error.
 const createForkPoll = 2 * time.Second
 
+// forkInProgressMaxAttempts is how many times awaitForkInProgress
+// repeats the fork-creation request while GitHub answers 403
+// "Repository is already being forked".
+const forkInProgressMaxAttempts = 24
+
+// forkInProgressPoll is the delay between fork-creation retries on
+// GitHub's 403 "Repository is already being forked" response.
+const forkInProgressPoll = 5 * time.Second
+
+// forkInProgressMessage is the message substring GitHub returns with a
+// 403 from POST /repos/{owner}/{repo}/forks when it reports a fork as
+// already in progress.
+const forkInProgressMessage = "Repository is already being forked"
+
+// forkRateLimitWaits is the pause awaitForkRateLimit takes before each
+// repeat of an actor's fork creation while it fails on a GitHub rate
+// limit. It grows about exponentially, as GitHub's REST guidance asks of
+// retries after a rate limit, and sums to forkRateLimitWaitsEndBy. The fork
+// request itself does not wait (forge.WithoutRateLimitWait): the
+// client's 5 retries about a minute apart did not outlast a secondary
+// limit that was still there about 15 minutes later (#10370), and
+// GitHub warns that requests sent while rate limited may get an
+// integration banned.
+var forkRateLimitWaits = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 14 * time.Minute}
+
+// forkRateLimitWaitsEndBy bounds those waits by the time since the test
+// binary started: no wait may end later than this. CI refuses the
+// infrastructure retry once attempt 1 has run 40 minutes
+// (INFRA_RETRY_MAX_ATTEMPT1_SECONDS), counted from before the test
+// binary is built, and go test stops the attempt at 45 minutes. After
+// the last wait come building the binary (about 1-3 minutes, before
+// processStart), up to 2 minutes of awaitForkInProgress, and about 5
+// minutes for the rest of the scenario. Scenarios run concurrently, so
+// every actor fork in the process shares this one deadline.
+const forkRateLimitWaitsEndBy = 28 * time.Minute
+
+// processStart is when the test process started, near enough: package
+// variables are set before any test runs.
+var processStart = time.Now()
+
 // givenFork creates a fork of the enrolled test repository if absent, or
 // reuses it if it already exists. The fork is created within the same
 // organization as the source repository.
@@ -79,6 +122,8 @@ const createForkPoll = 2 * time.Second
 // previous scenario's fork, but GitHub's uniqueness constraint can lag
 // the DeleteRepo 404, so a later scenario reusing the same target name
 // would otherwise fail even though GetRepo reports the name free.
+// A 403 "Repository is already being forked" is retried for a bounded
+// time (see awaitForkInProgress).
 //
 // After creation, givenFork polls GetBranchRef until the fork's
 // default-branch git ref is readable. GitHub's fork API returns before
@@ -101,7 +146,12 @@ func givenFork(w *world.World, forkName string) error {
 	resolved := resolveForkName(w, forkName)
 
 	ctx := context.Background()
-	forkRepo, err := createFork(ctx, w, w.RepoOwner, w.RepoName, resolved, createForkMaxAttempts, createForkPoll)
+	var forkRepo string
+	err := awaitForkInProgress(ctx, func() error {
+		var err error
+		forkRepo, err = createFork(ctx, w, w.RepoOwner, w.RepoName, resolved, createForkMaxAttempts, createForkPoll)
+		return err
+	}, forkInProgressMaxAttempts, forkInProgressPoll)
 	if err != nil {
 		return fmt.Errorf("creating fork %q: %w", resolved, err)
 	}
@@ -122,7 +172,9 @@ func givenFork(w *world.World, forkName string) error {
 // used. The actor's driver is recorded in World.ForkSCM so branch,
 // commit, and cleanup operations on the fork act as that actor: the e2e
 // installation token has no access to a personal account's
-// repositories.
+// repositories. A 403 "Repository is already being forked" is retried
+// for a bounded time (see awaitForkInProgress), and so is a rate limit
+// that outlasts the client's own retries (see awaitForkRateLimit).
 func givenActorFork(w *world.World, actor string) error {
 	if w.RepoOwner == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before fork operations")
@@ -133,7 +185,17 @@ func givenActorFork(w *world.World, actor string) error {
 	}
 
 	ctx := context.Background()
-	forkOwner, forkRepo, err := actorSCM.CreateUserFork(ctx, w.RepoOwner, w.RepoName)
+	var forkOwner, forkRepo string
+	// The fork request reports a rate limit at once instead of retrying
+	// it; awaitForkRateLimit paces the repeats.
+	forkCtx := forge.WithoutRateLimitWait(ctx)
+	err = awaitForkRateLimit(ctx, func() error {
+		return awaitForkInProgress(ctx, func() error {
+			var err error
+			forkOwner, forkRepo, err = actorSCM.CreateUserFork(forkCtx, w.RepoOwner, w.RepoName)
+			return err
+		}, forkInProgressMaxAttempts, forkInProgressPoll)
+	}, forkRateLimitWaits, processStart.Add(forkRateLimitWaitsEndBy))
 	if err != nil {
 		return fmt.Errorf("creating fork of %s/%s as the %s: %w", w.RepoOwner, w.RepoName, actor, err)
 	}
@@ -305,6 +367,94 @@ func createFork(ctx context.Context, w *world.World, owner, repo, forkName strin
 	)
 }
 
+// isForkInProgressError reports whether err is GitHub's 403
+// "Repository is already being forked" from the forks endpoint. Only
+// that message matches; a 403 with any other message (permissions, or
+// the rate limits failclass already recognises) does not.
+func isForkInProgressError(err error) bool {
+	var apiErr *gh.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusForbidden &&
+		strings.Contains(apiErr.Message, forkInProgressMessage)
+}
+
+// awaitForkInProgress calls create, the fork-creation request, and
+// while it fails with isForkInProgressError waits poll and calls it
+// again, up to maxAttempts calls. It also starts no new call once
+// another wait would end past maxAttempts*poll from the start, since
+// one call can itself spend time in the client's rate-limit backoff; a
+// call already in flight may still finish later. Any other error, or
+// success, returns at once.
+//
+// Exhaustion returns an unmarked error, so it stays classified
+// scenario rather than infrastructure: the cause of this 403 is not
+// established, and a persistent account-level fork problem must stay
+// visible instead of being masked behind the suite's retry (#10346).
+// maxAttempts and poll are explicit parameters so that unit tests can
+// pass small values to avoid real sleeps.
+func awaitForkInProgress(ctx context.Context, create func() error, maxAttempts int, poll time.Duration) error {
+	var lastErr error
+	deadline := time.Now().Add(time.Duration(maxAttempts) * poll)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		lastErr = create()
+		if !isForkInProgressError(lastErr) {
+			return lastErr
+		}
+		if poll > 0 && !time.Now().Add(poll).Before(deadline) {
+			return fmt.Errorf("fork still reported in progress after %s: %w", time.Duration(maxAttempts)*poll, lastErr)
+		}
+		if attempt < maxAttempts {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("context cancelled waiting for in-progress fork: %w", ctx.Err())
+			case <-time.After(poll):
+			}
+		}
+	}
+	return fmt.Errorf("fork still reported in progress after %d attempts: %w", maxAttempts, lastErr)
+}
+
+// awaitForkRateLimit calls create, the fork-creation request, and
+// while it fails with a GitHub rate limit (gh.IsRateLimitError) waits
+// and calls it again. Before repeat i it waits waits[i], or the error's
+// Retry-After when that is longer. Every outsider fork scenario forks
+// as the same personal account, and the fullsend-ai/agents behaviour
+// suite acts as that account too (#10370). Few, widely spaced requests
+// give a limit on that account time to clear instead of adding to it.
+//
+// No wait starts that would end after deadline. When the schedule is
+// used up, or the next wait would end after deadline, the error
+// returned wraps the last rate-limit error unchanged, so failclass
+// still classifies it infrastructure. Any other error, or success,
+// returns at once. waits and deadline are explicit parameters so that
+// unit tests can pass small values to avoid real sleeps.
+func awaitForkRateLimit(ctx context.Context, create func() error, waits []time.Duration, deadline time.Time) error {
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		err := create()
+		if !gh.IsRateLimitError(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt == len(waits) {
+			return fmt.Errorf("fork creation still rate limited after %s over %s: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), err)
+		}
+		wait := waits[attempt]
+		if retryAfter, ok := gh.RetryAfterFromError(err); ok && retryAfter > wait {
+			wait = retryAfter
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return fmt.Errorf("fork creation still rate limited after %s over %s; another %s wait would end after the rate-limit deadline: %w", attemptCount(attempt+1), time.Since(start).Round(time.Second), wait, err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context cancelled waiting out a rate limit on fork creation (%v): %w", ctx.Err(), err)
+		case <-time.After(wait):
+		}
+	}
+}
+
 // isReplicationError reports whether err looks like a GitHub fork
 // replication race — a 409 "Git Repository is empty" or a 422
 // "Object does not exist" / "Tree SHA does not exist". These are
@@ -382,7 +532,8 @@ func openForkPullRequest(w *world.World, opener scm.Driver) error {
 		return fmt.Errorf("no fork created: use 'Given a fork' first")
 	}
 
-	w.ScenarioStart = time.Now()
+	// Run created_at has second precision (#7957).
+	w.ScenarioStart = time.Now().Truncate(time.Second)
 	branch := fmt.Sprintf("behaviour-fork-pr-%d", time.Now().UnixNano())
 
 	ctx := context.Background()
@@ -418,7 +569,8 @@ func whenForkPullRequestLabeled(w *world.World, label string) error {
 	if w.ForkPRNumber == 0 {
 		return fmt.Errorf("no fork pull request opened")
 	}
-	w.ScenarioStart = time.Now()
+	// Run created_at has second precision (#7957).
+	w.ScenarioStart = time.Now().Truncate(time.Second)
 	// Fork PRs are opened against the base repo, so label on the base repo.
 	return w.SCM.AddIssueLabels(context.Background(), w.RepoOwner, w.RepoName, w.ForkPRNumber, label)
 }
@@ -430,7 +582,8 @@ func whenCommitPushedToForkPR(w *world.World) error {
 		return fmt.Errorf("no fork pull request opened")
 	}
 
-	w.ScenarioStart = time.Now()
+	// Run created_at has second precision (#7957).
+	w.ScenarioStart = time.Now().Truncate(time.Second)
 	ctx := context.Background()
 
 	msg := fmt.Sprintf("behaviour: push to fork PR #%d", w.ForkPRNumber)
@@ -439,4 +592,12 @@ func whenCommitPushedToForkPR(w *world.World) error {
 		return fmt.Errorf("pushing commit to fork PR: %w", err)
 	}
 	return nil
+}
+
+// attemptCount renders n as "1 attempt" or "n attempts".
+func attemptCount(n int) string {
+	if n == 1 {
+		return "1 attempt"
+	}
+	return fmt.Sprintf("%d attempts", n)
 }

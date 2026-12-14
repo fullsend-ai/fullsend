@@ -26,7 +26,7 @@ polls because an absent job may become visible later.
 
 **When reviewing PRs:** Flag any direct `exec.Command("gh", ...)`, raw GitHub API calls, or other forge-specific operations outside `internal/forge/github/` as a medium-severity or higher finding. This is an architectural violation, not a style preference.
 
-**Composite action (`action.yml`):** The forge abstraction extends to `action.yml` bash scripts. New GitHub API operations in action steps should be implemented as `fullsend` CLI subcommands (under `internal/cli/`) that use `forge.Client`, not as inline `gh api` calls. Existing `gh api` calls in `action.yml` that predate this rule are grandfathered but should be migrated when touched.
+**Composite action (`action.yml`):** The forge abstraction extends to `action.yml` bash scripts. New GitHub API operations in action steps should be implemented as `fullsend` CLI subcommands (under `internal/cli/`) that use `forge.Client`, not as inline `gh api` calls. Existing `gh api` calls in `action.yml` that predate this rule are grandfathered but should be migrated when touched. The startup-failure reporter is an explicit exception: it runs when installing the Fullsend CLI may itself have failed, so a CLI subcommand cannot be relied on to report that failure. It is limited to GitHub-originated events, validates its inputs, and uses the workflow token—or a separately supplied role token for an authorized cross-repository target—only for the target issue or pull request. The role token is passed through the dedicated reporting input and is not used for installation, cloning, provider credentials, or `fullsend run`.
 
 ## Security considerations for destructive operations
 
@@ -53,3 +53,23 @@ When the resource can be reached from more than one repo (for example fork-based
 - an ownership check whose result does not actually gate every subsequent related operation on that resource (check computed but not enforced)
 - a predictable-name occupancy check that matches by branch name and author without comparing repo identity (`owner/repo`)
 - a fail-closed skip that returns success (nil error) to a caller that treats nil as "delivered"
+
+## Conditional journal files
+
+`forge.Client.ReadVersionedFile` reads the complete file and its last-modifying
+revision. `WriteFileIfRevision` replaces that file once only if the supplied
+revision still matches. An empty revision permits creation only when the file
+is absent. The experimental GitLab adapter sends the file `last_commit_id` guard,
+which alone does not establish atomic replacement under concurrency. Trials
+require explicit opt-in and external single-writer serialization. GitHub control-journal storage returns `ErrNotSupported` until conformance is
+implemented. This does not restrict source repositories to GitLab.
+
+The journal keeps all ownership, budgets and effect receipts in one JSON file,
+so its conditional replacement is the complete transaction. A branch-tip read
+followed by an unconditional write is not equivalent. Callers authorize the
+control repository, branch and path before reading or writing; forge methods
+remain transport adapters. Journal checksums detect corruption, not writer
+authenticity; protected control storage and host authorization supply that
+boundary. The [journal reference](../cli/journal.md#protected-host-profile)
+says who is inside it. A failed or ambiguous write must not be retried
+blindly by the transport.

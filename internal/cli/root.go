@@ -78,17 +78,17 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newAgentCmd())
-	cmd.AddCommand(newAdminCmd())
-	cmd.AddCommand(newGitHubCmd())
 	cmd.AddCommand(newInferenceCmd())
 	cmd.AddCommand(newLockCmd())
-	cmd.AddCommand(newMintCmd())
+	cmd.AddCommand(newJournalCmd())
 	cmd.AddCommand(newFetchSkillCmd())
+	cmd.AddCommand(newBotRoleCmd())
 	cmd.AddCommand(newDispatchCmd())
 	cmd.AddCommand(newRunCmd())
+	cmd.AddCommand(newPrepareCmd())
 	cmd.AddCommand(newScanCmd())
-	cmd.AddCommand(newReposCmd())
 	cmd.AddCommand(newPostReviewCmd())
+	cmd.AddCommand(newReviewDedupCmd())
 	cmd.AddCommand(newFetchReviewThreadsCmd())
 	cmd.AddCommand(newIssuesCmd())
 	cmd.AddCommand(newPostCommentCmd())
@@ -98,8 +98,9 @@ func newRootCmd() *cobra.Command {
 	cmd.AddCommand(newPrepareArtifactsCmd())
 	cmd.AddCommand(newResolveMRSourceCmd())
 	cmd.AddCommand(newCheckProtectedBranchCmd())
+	cmd.AddCommand(newCICmd())
 	cmd.AddCommand(newLintCmd())
-	cmd.AddCommand(newSelfUpdateCmd())
+	addInstallerCommands(cmd)
 	return cmd
 }
 

@@ -258,7 +258,7 @@ jobs:
               code="$(curl -sS --connect-timeout 10 --max-time 20 -o /dev/null -w '%%{http_code}' -X DELETE \
                 -H "Authorization: Bearer ${token}" \
                 -H "Accept: application/vnd.github+json" \
-                https://api.github.com/installation/token)" || code=000
+                "${GITHUB_API_URL}/installation/token")" || code=000
               if [[ "${code}" == 204 ]]; then
                 token=''
                 return 0
@@ -267,19 +267,47 @@ jobs:
             done
             return 1
           }
-          trap 'revoke_token || true' EXIT
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}" || true; revoke_token || true' EXIT
+
+          # fetch STEP OUT CURL_ARGS... runs one request with the response
+          # body in OUT and prints STEP's HTTP status, so a failed exchange
+          # names the request that failed. A failed request also prints the
+          # error field of its JSON body, reduced to safe characters. A
+          # successful body holds a token and is never printed.
+          fetch() {
+            local step="$1" out="$2" code rc=0 detail
+            shift 2
+            code="$(curl -sS --fail-with-body -o "${out}" -w '%%{http_code}' "$@")" || rc=$?
+            [[ "${code}" =~ ^[0-9]{3}$ ]] || code=000
+            echo "${step}: HTTP ${code}"
+            if [[ "${rc}" -ne 0 || "${code}" != 2?? ]]; then
+              detail="$(jq -r '(.error // .message // empty) | tostring' "${out}" 2>/dev/null \
+                | tr -cd 'A-Za-z0-9 ._-' | cut -c1-200)" || detail=''
+              echo "${step} failed (curl exit ${rc}): ${detail:-no error detail}"
+              return 1
+            fi
+          }
 
           if [[ -z "${MINT_URL}" ]]; then
             echo "FULLSEND_MINT_URL is not set on the repository"
             exit 1
           fi
-          if [[ "${MINT_URL}" != https://* ]]; then
-            echo "FULLSEND_MINT_URL must start with https://"
+          # The mint is https, or plain http on this runner's loopback, as
+          # fullsend's mint client allows.
+          mint_proto='=https'
+          loopback_re='^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$)'
+          if [[ "${MINT_URL}" =~ ${loopback_re} ]]; then
+            mint_proto='=http'
+          elif [[ "${MINT_URL}" != https://* ]]; then
+            echo "FULLSEND_MINT_URL must start with https:// (or http:// on loopback)"
             exit 1
           fi
-          oidc_token="$(curl -sS --fail --retry 3 --retry-delay 2 --retry-all-errors \
+          fetch "OIDC token request" "${work}/oidc.json" --retry 3 --retry-delay 2 --retry-all-errors \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fullsend-mint" | jq -er '.value')"
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fullsend-mint"
+          oidc_token="$(jq -r '.value // empty' "${work}/oidc.json" 2>/dev/null)" || oidc_token=''
+          rm -f "${work}/oidc.json"
           if ! usable_token "${oidc_token}"; then
             echo "the OIDC token response is not a usable token"
             exit 1
@@ -288,11 +316,13 @@ jobs:
 
           request="$(jq -nc --arg role "${ROLE}" --arg repo "${REPO_NAME}" \
             '{role: $role, level: "write", repos: [$repo]}')"
-          minted="$(curl -sS --fail --proto '=https' --retry 2 --retry-delay 2 \
+          fetch "mint token request" "${work}/mint.json" --proto "${mint_proto}" --retry 2 --retry-delay 2 \
             -H "Authorization: Bearer ${oidc_token}" \
             -H "Content-Type: application/json" \
             -d "${request}" \
-            "${MINT_URL%%/}/v1/token" | jq -er '.token')"
+            "${MINT_URL%%/}/v1/token"
+          minted="$(jq -r '.token // empty' "${work}/mint.json" 2>/dev/null)" || minted=''
+          rm -f "${work}/mint.json"
           if ! usable_token "${minted}"; then
             echo "the mint token response is not a usable token"
             exit 1
@@ -302,15 +332,15 @@ jobs:
 
           case "${ACTION}" in
             comment)
-              url="https://api.github.com/repos/${REPO}/issues/${ISSUE}/comments"
+              url="${GITHUB_API_URL}/repos/${REPO}/issues/${ISSUE}/comments"
               payload="$(jq -nc --arg body "${VALUE}" '{body: $body}')"
               ;;
             label)
-              url="https://api.github.com/repos/${REPO}/issues/${ISSUE}/labels"
+              url="${GITHUB_API_URL}/repos/${REPO}/issues/${ISSUE}/labels"
               payload="$(jq -nc --arg label "${VALUE}" '{labels: [$label]}')"
               ;;
             review)
-              url="https://api.github.com/repos/${REPO}/pulls/${ISSUE}/reviews"
+              url="${GITHUB_API_URL}/repos/${REPO}/pulls/${ISSUE}/reviews"
               payload="$(jq -nc --arg body "${VALUE}" '{event: "COMMENT", body: $body}')"
               ;;
             *)
@@ -318,7 +348,7 @@ jobs:
               exit 1
               ;;
           esac
-          curl -sS --fail -o /dev/null -X POST \
+          fetch "GitHub ${ACTION} request" "${work}/action.json" -X POST \
             -H "Authorization: Bearer ${token}" \
             -H "Accept: application/vnd.github+json" \
             -d "${payload}" \

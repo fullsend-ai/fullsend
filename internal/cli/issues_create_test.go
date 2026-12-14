@@ -20,7 +20,7 @@ import (
 func TestNewIssuesCreateCmd_Flags(t *testing.T) {
 	cmd := newIssuesCreateCmd()
 
-	for _, name := range []string{"tracker", "project", "type", "parent", "title", "body", "token", "fullsend-dir"} {
+	for _, name := range []string{"tracker", "project", "type", "parent", "title", "body", "token", "fullsend-dir", "connection"} {
 		require.NotNil(t, cmd.Flags().Lookup(name), "flag %q should exist", name)
 	}
 }
@@ -53,6 +53,7 @@ func decodeCreateResult(t *testing.T, buf *bytes.Buffer) issueCreateResult {
 }
 
 func TestRunIssuesCreate_GitHub(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
 	fc := forge.NewFakeClient()
 	var buf bytes.Buffer
 
@@ -81,6 +82,7 @@ func TestRunIssuesCreate_GitHub(t *testing.T) {
 }
 
 func TestRunIssuesCreate_GitLabNestedProject(t *testing.T) {
+	setIssueSourceEnv(t, "", "group/subgroup/project")
 	fc := forge.NewFakeClient()
 	var buf bytes.Buffer
 
@@ -377,6 +379,7 @@ func TestRunIssuesCreate_JiraBodyLimit(t *testing.T) {
 }
 
 func TestRunIssuesCreate_TrackerError(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"CreateIssue": errors.New("boom")}
 	cfg := &issuesCreateConfig{

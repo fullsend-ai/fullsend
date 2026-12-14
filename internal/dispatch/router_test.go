@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -112,6 +113,96 @@ func TestHarnessRouter_LabelReadyForReview(t *testing.T) {
 	}
 	if len(stages) != 1 || stages[0] != "review" {
 		t.Fatalf("expected [review], got %v", stages)
+	}
+}
+
+func TestHarnessRouter_QueueAliasAuthorizationParity(t *testing.T) {
+	for stage, labels := range map[string][]string{
+		"code":   {"ready-to-code", "fs:code:ready"},
+		"review": {"ready-for-review", "fs:review:ready"},
+	} {
+		for _, label := range labels {
+			for _, tc := range []struct {
+				name   string
+				kind   string
+				role   string
+				action string
+				state  *ChangeProposalState
+				agents []string
+				want   bool
+			}{
+				{"issue writer", "work_item", "write", "added", nil, []string{stage}, true},
+				{"issue reader", "work_item", "read", "added", nil, []string{stage}, false},
+				{"issue triager", "work_item", "triage", "added", nil, []string{stage}, false},
+				{"same project MR", "change_proposal", "write", "added", &ChangeProposalState{}, []string{stage}, true},
+				{"fork MR", "change_proposal", "write", "added", &ChangeProposalState{IsFork: true}, []string{stage}, false},
+				{"unknown MR origin", "change_proposal", "write", "added", nil, []string{stage}, false},
+				{"removed", "work_item", "write", "removed", nil, []string{stage}, false},
+				{"uninstalled", "work_item", "write", "added", nil, nil, false},
+			} {
+				t.Run(label+"/"+tc.name, func(t *testing.T) {
+					event := &NormalizedEvent{
+						Entity:     Entity{Kind: tc.kind},
+						Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: label, Action: tc.action}},
+						Actor:      Actor{Role: tc.role},
+						State:      State{ChangeProposal: tc.state, Labels: labels},
+					}
+					got, err := NewHarnessRouter(tc.agents).Route(event)
+					if err != nil || (len(got) == 1 && got[0] == stage) != tc.want || len(got) > 1 {
+						t.Errorf("Route = %v, %v, want %s dispatched: %t", got, err, stage, tc.want)
+					}
+				})
+			}
+		}
+	}
+	// Compatibility does not introduce a GitLab triage-label route or
+	// turn case variants and lookalikes into queue requests.
+	for _, label := range []string{"ready-for-triage", "fs:triage:ready", "FS:CODE:READY", "fs:review:ready/extra"} {
+		event := &NormalizedEvent{
+			Entity:     Entity{Kind: "work_item"},
+			Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: label, Action: "added"}},
+			Actor:      Actor{Role: "write"},
+		}
+		if got, err := NewHarnessRouter([]string{"code", "review", "triage"}).Route(event); err != nil || len(got) != 0 {
+			t.Errorf("Route(%q) = %v, %v, want no route", label, got, err)
+		}
+	}
+}
+
+func TestHarnessRouter_FixControlAliasParity(t *testing.T) {
+	router := NewHarnessRouter([]string{"fix"})
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		for _, optIn := range []string{"fullsend-fix", "fs:fix:opt-in"} {
+			t.Run(stop+"/"+optIn, func(t *testing.T) {
+				event := &NormalizedEvent{
+					Entity:     Entity{Kind: "change_proposal"},
+					Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
+					Actor:      Actor{Kind: "bot", Role: "write"},
+					State:      State{ChangeProposal: &ChangeProposalState{}, Labels: []string{optIn, stop}},
+				}
+				if got, _, err := router.RouteWithReason(event); err != nil || len(got) != 0 {
+					t.Errorf("bot fix with stop and opt-in = %v, %v, want blocked", got, err)
+				}
+				event.Actor.Kind = "human"
+				event.Transition.Comment.Command = "/fs-fix"
+				if got, err := router.Route(event); err != nil || !slices.Equal(got, []string{"fix"}) {
+					t.Errorf("human /fs-fix with stop = %v, %v, want [fix]", got, err)
+				}
+			})
+		}
+	}
+	// GitLab still lacks author-based opt-in gating: canonical opt-in
+	// support must not add that unrelated behavior to the harness router.
+	for _, labels := range [][]string{nil, {"fullsend-fix"}, {"fs:fix:opt-in"}, {"FS:FIX:NO-FIX"}} {
+		event := &NormalizedEvent{
+			Entity:     Entity{Kind: "change_proposal"},
+			Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
+			Actor:      Actor{Kind: "bot"},
+			State:      State{ChangeProposal: &ChangeProposalState{}, Labels: labels},
+		}
+		if got, err := router.Route(event); err != nil || !slices.Equal(got, []string{"fix"}) {
+			t.Errorf("bot marker with %v = %v, %v, want [fix]", labels, got, err)
+		}
 	}
 }
 
@@ -1100,6 +1191,200 @@ func TestHasRole(t *testing.T) {
 	for _, tt := range tests {
 		if got := HasRole(tt.actor, tt.required); got != tt.want {
 			t.Errorf("HasRole(%q, %q) = %v, want %v", tt.actor, tt.required, got, tt.want)
+		}
+	}
+}
+
+func TestHarnessRouter_SlashCommandReviewOnForkMR(t *testing.T) {
+	forkState := State{ChangeProposal: &ChangeProposalState{IsFork: true}}
+	tests := []struct {
+		name   string
+		agents []string
+		cmd    string
+		actor  Actor
+		state  State
+		want   []string
+	}{
+		{name: "review by triage-role actor allowed", agents: []string{"review"}, cmd: "/fs-review", actor: Actor{ID: "alice", Role: "triage"}, state: forkState, want: []string{"review"}},
+		{name: "review by write-role actor allowed", agents: []string{"review"}, cmd: "/fs-review", actor: Actor{ID: "alice", Role: "write"}, state: forkState, want: []string{"review"}},
+		{name: "mixed-case review allowed", agents: []string{"review"}, cmd: "/fs-Review", actor: Actor{ID: "alice", Role: "triage"}, state: forkState, want: []string{"review"}},
+		{name: "review by read-only actor denied", agents: []string{"review"}, cmd: "/fs-review", actor: Actor{ID: "bob", Role: "read"}, state: forkState},
+		{name: "review by read-only MR author denied", agents: []string{"review"}, cmd: "/fs-review", actor: Actor{ID: "bob", Role: "read", IsEntityAuthor: true}, state: forkState},
+		{name: "review not installed denied", agents: []string{"code"}, cmd: "/fs-review", actor: Actor{ID: "alice", Role: "write"}, state: forkState},
+		{name: "review with unknown origin denied", agents: []string{"review"}, cmd: "/fs-review", actor: Actor{ID: "alice", Role: "write"}, state: State{}},
+		{name: "fix denied on fork", agents: []string{"review", "fix"}, cmd: "/fs-fix", actor: Actor{ID: "alice", Role: "admin"}, state: forkState},
+		{name: "code denied on fork", agents: []string{"review", "code"}, cmd: "/fs-code", actor: Actor{ID: "alice", Role: "admin"}, state: forkState},
+		{name: "triage denied on fork", agents: []string{"review", "triage"}, cmd: "/fs-triage", actor: Actor{ID: "alice", Role: "admin"}, state: forkState},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewHarnessRouter(tt.agents)
+			event := &NormalizedEvent{
+				Entity:     Entity{Kind: "change_proposal", ID: 10},
+				Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: tt.cmd, Body: tt.cmd}},
+				Actor:      tt.actor,
+				State:      tt.state,
+			}
+			stages, err := r.Route(event)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(stages, tt.want) {
+				t.Fatalf("Route() = %v, want %v", stages, tt.want)
+			}
+		})
+	}
+}
+
+func TestHarnessRouter_LabelReadyForReviewForkMRBlocked(t *testing.T) {
+	r := NewHarnessRouter([]string{"review"})
+
+	event := &NormalizedEvent{
+		Entity:     Entity{Kind: "change_proposal", ID: 10},
+		Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "added"}},
+		Actor:      Actor{ID: "alice", Role: "write"},
+		State:      State{ChangeProposal: &ChangeProposalState{IsFork: true}},
+	}
+
+	stages, err := r.Route(event)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(stages) != 0 {
+		t.Fatalf("expected no stages for ready-for-review label on fork MR, got %v", stages)
+	}
+}
+
+func TestHarnessRouter_RouteWithReason(t *testing.T) {
+	forkState := State{ChangeProposal: &ChangeProposalState{IsFork: true}}
+	sameState := State{ChangeProposal: &ChangeProposalState{IsFork: false}}
+	comment := func(cmd string) Transition {
+		return Transition{Kind: "comment_added", Comment: &TransitionComment{Command: cmd, Body: cmd}}
+	}
+	mr := Entity{Kind: "change_proposal", ID: 10}
+	issue := Entity{Kind: "work_item", ID: 3}
+	tests := []struct {
+		name       string
+		agents     []string
+		event      *NormalizedEvent
+		wantStages []string
+		wantReason string // substring; empty means the reason must be empty
+	}{
+		{name: "nil event", event: nil, wantReason: "nil event"},
+		{name: "unknown transition", event: &NormalizedEvent{Transition: Transition{Kind: "reopened"}}, wantReason: `transition kind "reopened" is not routed`},
+		{name: "nil comment", event: &NormalizedEvent{Transition: Transition{Kind: "comment_added"}}, wantReason: "has no comment"},
+		{name: "plain comment", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: "hi"}}, State: sameState}, wantReason: "not a slash command"},
+		{name: "non fs command", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/assign")}, wantReason: "not an /fs- command"},
+		{name: "empty fs command", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/fs-")}, wantReason: "empty /fs- command"},
+		{name: "fork code", agents: []string{"code"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-code"), Actor: Actor{Role: "write"}, State: forkState}, wantReason: "only /fs-review is allowed on forks"},
+		{name: "unknown origin", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "write"}}, wantReason: "unknown origin"},
+		{name: "agent missing", agents: []string{"code"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/fs-review"), Actor: Actor{Role: "write"}}, wantReason: `agent "review" is not installed`},
+		{name: "fix-stop writes label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}, State: sameState}, wantStages: []string{FixStopStage}},
+		{name: "fix-stop without fix agent installed", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}, State: sameState}, wantStages: []string{FixStopStage}},
+		{name: "fix-stop MR author without write", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "none", IsEntityAuthor: true}, State: sameState}, wantStages: []string{FixStopStage}},
+		{name: "fix-stop below write", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "read"}, State: sameState}, wantReason: `below the required "write" role`},
+		{name: "fix-stop on work item", agents: []string{"fix"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}}, wantReason: "applies only to merge requests"},
+		{name: "fix-stop with trailing question", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix-stop", Body: "/fs-fix-stop? should we use this"}}, Actor: Actor{Role: "write"}, State: sameState}, wantReason: "must be the only text"},
+		{name: "fix-stop with instruction", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix-stop", Body: "/fs-fix-stop please stop the bot"}}, Actor: Actor{Role: "write"}, State: sameState}, wantReason: "must be the only text"},
+		{name: "fix-stop with trailing punctuation", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix-stop", Body: "/fs-fix-stop."}}, Actor: Actor{Role: "write"}, State: sameState}, wantReason: "must be the only text"},
+		{name: "fix-stop on fork", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}, State: forkState}, wantStages: []string{FixStopStage}},
+		{name: "fix-stop with unknown origin", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}}, wantStages: []string{FixStopStage}},
+		{name: "fix-stop from bot", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write", Kind: "bot"}, State: sameState}, wantReason: "bot-authored comments cannot stop fix"},
+		{name: "fix-stop from bot author", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "none", Kind: "bot", IsEntityAuthor: true}, State: sameState}, wantReason: "bot-authored comments cannot stop fix"},
+		{name: "fix slash command ignores no-fix label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix"), Actor: Actor{Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{NoFixLabel}}}, wantStages: []string{"fix"}},
+		{name: "role too low", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "read"}, State: forkState}, wantReason: `actor role "read" is below the required "triage" role`},
+		{name: "fork review dispatched", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "triage"}, State: forkState}, wantStages: []string{"review"}},
+		{name: "changes requested on fork", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: forkState}, wantReason: "fix is not allowed"},
+		{name: "changes requested fix missing", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: sameState}, wantReason: "fix agent is not installed"},
+		{name: "changes requested no-fix label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{NoFixLabel}}}, wantReason: NoFixLabel},
+		{name: "label removed", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "removed"}}}, wantReason: "not a label addition"},
+		{name: "label other", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "bug", Action: "added"}}}, wantReason: `label "bug" does not trigger a stage`},
+		{name: "label fork", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "added"}}, Actor: Actor{Role: "write"}, State: forkState}, wantReason: "labels do not dispatch on forks"},
+		{name: "label role", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "added"}}, Actor: Actor{Role: "triage"}, State: sameState}, wantReason: `below the required "write" role`},
+		{name: "label agent missing", agents: []string{"code"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "added"}}, Actor: Actor{Role: "write"}, State: sameState}, wantReason: `agent "review" is not installed`},
+		{name: "merged work item", agents: []string{"retro"}, event: &NormalizedEvent{Entity: issue, Transition: Transition{Kind: "closed"}}, wantReason: "work_item closed is not routed"},
+		{name: "merged role", agents: []string{"retro"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "merged"}, Actor: Actor{Role: "read"}}, wantReason: `below the required "write" role`},
+		{name: "merged retro missing", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "merged"}, Actor: Actor{Role: "write"}}, wantReason: `agent "retro" is not installed`},
+		{name: "opened jira", agents: []string{"triage"}, event: &NormalizedEvent{Entity: issue, Source: Source{System: "jira"}, Transition: Transition{Kind: "opened"}}, wantReason: "opened jira work item is not routed"},
+		{name: "opened triage missing", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Source: Source{System: "gitlab"}, Transition: Transition{Kind: "opened"}}, wantReason: `agent "triage" is not installed`},
+		{name: "opened review missing", agents: []string{"triage"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "opened"}}, wantReason: `agent "review" is not installed`},
+		{name: "opened other entity", agents: []string{"review"}, event: &NormalizedEvent{Entity: Entity{Kind: "other"}, Transition: Transition{Kind: "opened"}}, wantReason: "opened other is not routed"},
+		{name: "synchronized work item", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Transition: Transition{Kind: "synchronized"}}, wantReason: "synchronized work_item is not routed"},
+		{name: "synchronized fork", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "synchronized"}, State: forkState}, wantReason: "use /fs-review"},
+		{name: "synchronized review missing", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "synchronized"}, State: sameState}, wantReason: `agent "review" is not installed`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewHarnessRouter(tt.agents)
+			stages, reason, err := r.RouteWithReason(tt.event)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(stages, tt.wantStages) {
+				t.Fatalf("stages = %v, want %v", stages, tt.wantStages)
+			}
+			if tt.wantReason == "" {
+				if reason != "" {
+					t.Fatalf("reason = %q, want empty", reason)
+				}
+				return
+			}
+			if !strings.Contains(reason, tt.wantReason) {
+				t.Fatalf("reason = %q, want substring %q", reason, tt.wantReason)
+			}
+		})
+	}
+}
+
+// TestIssueEventStages pins IssueEventStages to the stages HarnessRouter
+// actually routes an issue webhook event to (an opened issue, a closed issue,
+// and a label addition on an issue). `repos install` keeps the project webhook
+// subscribed to issue events only while one of these stages is enabled.
+func TestIssueEventStages(t *testing.T) {
+	builtins := []string{"triage", "code", "review", "fix", "retro", "prioritize"}
+	events := map[string]*NormalizedEvent{
+		"issue opened": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "opened"},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"issue closed": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "closed"},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"ready-to-code added": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-to-code", Action: "added"}},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+		"other label added": {
+			Entity:     Entity{Kind: "work_item", ID: 1},
+			Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "bug", Action: "added"}},
+			Actor:      Actor{ID: "alice", Role: "write"},
+			Source:     Source{System: "gitlab"},
+		},
+	}
+	routed := map[string]bool{}
+	for _, name := range builtins {
+		r := NewHarnessRouter([]string{name})
+		for desc, ev := range events {
+			stages, err := r.Route(ev)
+			if err != nil {
+				t.Fatalf("%s with only %q enabled: %v", desc, name, err)
+			}
+			if len(stages) > 0 {
+				routed[name] = true
+			}
+		}
+	}
+	want := IssueEventStages()
+	for _, name := range builtins {
+		if routed[name] != slices.Contains(want, name) {
+			t.Errorf("stage %q: routed by an issue webhook event = %v, but IssueEventStages = %v", name, routed[name], want)
 		}
 	}
 }

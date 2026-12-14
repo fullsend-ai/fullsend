@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -12,9 +13,14 @@ import (
 // GitLab note posting, poller retention, and routing stay in lockstep.
 const changesRequestedMarker = forge.ChangesRequestedMarker
 
-// noFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
+// NoFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
 // check-fix-eligibility.sh. Applied by /fs-fix-stop; see docs/agents/fix.md.
-const noFixLabel = "fullsend-no-fix"
+const NoFixLabel = "fullsend-no-fix"
+
+// FixStopStage is the control stage /fs-fix-stop routes to. It is not an
+// agent: the GitLab poller applies NoFixLabel instead of launching a
+// pipeline for it, matching the GitHub shim's stop-fix job.
+const FixStopStage = "fix-stop"
 
 // fixOptInLabel enables bot-triggered fix dispatch on human-authored PRs
 // and PRs from bots other than the fullsend code agent; see
@@ -23,20 +29,40 @@ const noFixLabel = "fullsend-no-fix"
 // triggers keyed on it see it).
 const fixOptInLabel = "fullsend-fix"
 
-// IsControlLabel reports whether label is one of fullsend's own control
-// labels — the labels the router's gates and the shipped agent triggers
-// evaluate as control flow rather than data (the fix gate's stop and
-// opt-in labels; docs/agents/fix.md's Control labels section). The
-// transport labels bound (transport.go in this package) keeps them even past its byte
-// cap: the router matches on the bounded list, and dropping a stop label
-// under padding labels would fail that gate open — a kill switch must
-// survive its own transport bound. Keeping a control label can only
-// suppress or enable what the gates already decided, never widen it:
-// anyone who can label the work item can also add or remove the label
-// itself.
-func IsControlLabel(label string) bool {
-	return label == noFixLabel || label == fixOptInLabel
+// ControlLabels is the finite set of exact control labels reserved by the
+// transport bound, in no significant order. Both spellings remain readable
+// during the ADR 0103 migration. Budget labels are handled separately by
+// BoundTransportLabels; arbitrary fs: labels receive no exemption.
+//
+// BoundTransportLabels' worst-case reservation is derived from these exact
+// strings, so adding or lengthening one changes that bound;
+// TestControlReservationFitsTransportLimit pins that it stays inside
+// TransportLabelsLimit rather than silently failing open.
+func ControlLabels() []string {
+	return []string{
+		NoFixLabel, "fs:fix:no-fix",
+		fixOptInLabel, "fs:fix:opt-in",
+		"skip-triage", "fs:triage:skip",
+	}
 }
+
+// IsControlLabel reports membership in ControlLabels.
+func IsControlLabel(label string) bool {
+	return slices.Contains(ControlLabels(), label)
+}
+
+// IssueEventStages lists the built-in stages that a GitLab issue webhook event
+// (issue opened, or a label added to an issue) can route to through
+// HarnessRouter: triage for a newly opened issue and code for the
+// ready-to-code label. `repos install` subscribes the project webhook to issue
+// events only while one of these stages is enabled (#10174). An issue close and
+// an issue label other than these map to no stage, and the review and fix
+// stages act on merge requests. The ready-for-review label would also route to
+// review on an issue, but that stage only acts on merge requests, so it does
+// not keep issue events subscribed; the poller's schedule is the backstop for
+// every issue event either way. Keep this in sync with routeOpened and
+// routeLabel; TestIssueEventStages pins it.
+func IssueEventStages() []string { return []string{"triage", "code"} }
 
 // HarnessRouter implements EventRouter by applying the default routing
 // rules from ADR 0067's event routing table. Slash commands (/fs-X)
@@ -64,29 +90,43 @@ func NewHarnessRouter(agentNames []string) *HarnessRouter {
 
 // Route determines which stages (if any) should handle the event.
 func (r *HarnessRouter) Route(event *NormalizedEvent) ([]string, error) {
-	if event == nil {
-		return nil, nil
-	}
-
-	switch event.Transition.Kind {
-	case "comment_added":
-		return r.routeComment(event)
-	case "label_changed":
-		return r.routeLabel(event)
-	case "merged", "closed":
-		return r.routeMerge(event)
-	case "opened":
-		return r.routeOpened(event)
-	case "synchronized":
-		return r.routeSynchronized(event)
-	default:
-		return nil, nil
-	}
+	stages, _, err := r.RouteWithReason(event)
+	return stages, err
 }
 
-func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, error) {
+// RouteWithReason implements ReasonRouter: it routes like Route and, when
+// no stage is selected, also returns a short human-readable reason so
+// callers (the GitLab poller) can log why an event was skipped.
+func (r *HarnessRouter) RouteWithReason(event *NormalizedEvent) ([]string, string, error) {
+	if event == nil {
+		return nil, "nil event", nil
+	}
+
+	var stages []string
+	var reason string
+	switch event.Transition.Kind {
+	case "comment_added":
+		stages, reason = r.routeComment(event)
+	case "label_changed":
+		stages, reason = r.routeLabel(event)
+	case "merged", "closed":
+		stages, reason = r.routeMerge(event)
+	case "opened":
+		stages, reason = r.routeOpened(event)
+	case "synchronized":
+		stages, reason = r.routeSynchronized(event)
+	default:
+		reason = fmt.Sprintf("transition kind %q is not routed", event.Transition.Kind)
+	}
+	if len(stages) > 0 {
+		return stages, "", nil
+	}
+	return nil, reason, nil
+}
+
+func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) {
 	if event.Transition.Comment == nil {
-		return nil, nil
+		return nil, "comment event has no comment"
 	}
 
 	// Slash command: /fs-{agent}
@@ -101,42 +141,86 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, error) {
 		event.Actor.Kind == "bot" &&
 		strings.Contains(event.Transition.Comment.Body, changesRequestedMarker) {
 		if isForkOrUnknown(event.State) {
-			return nil, nil
+			return nil, "changes-requested marker on a fork or unknown-origin merge request: fix is not allowed"
 		}
 		if !r.validAgents["fix"] {
-			return nil, nil
+			return nil, "changes-requested marker: fix agent is not installed"
 		}
-		// fullsend-no-fix suppresses bot-triggered fix runs, matching
+		// Either no-fix spelling suppresses bot-triggered fix runs, matching
 		// GitHub's check-fix-eligibility.sh gate. GitHub also requires
 		// a fullsend-fix opt-in label for non-coder-bot/human-authored
 		// PRs; State does not yet carry enough MR-author identity to
 		// replicate that half of the gate for GitLab, so it is deferred
 		// (see docs/agents/fix.md Control labels section).
-		if slices.Contains(event.State.Labels, noFixLabel) {
-			return nil, nil
+		for _, label := range event.State.Labels {
+			if label == NoFixLabel || label == "fs:fix:no-fix" {
+				return nil, "changes-requested marker: " + label + " label is set"
+			}
 		}
-		return []string{"fix"}, nil
+		return []string{"fix"}, ""
 	}
 
-	return nil, nil
+	return nil, "comment is not a slash command"
 }
 
-func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([]string, error) {
+func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([]string, string) {
 	if !strings.HasPrefix(cmd, "/fs-") {
-		return nil, nil
-	}
-
-	if event.Entity.Kind == "change_proposal" && isForkOrUnknown(event.State) {
-		return nil, nil
+		return nil, fmt.Sprintf("command %q is not an /fs- command", cmd)
 	}
 
 	stage := strings.ToLower(strings.TrimPrefix(cmd, "/fs-"))
 	if stage == "" {
-		return nil, nil
+		return nil, "empty /fs- command"
+	}
+
+	// /fs-fix-stop is a control command, not an agent: the poller applies
+	// NoFixLabel instead of dispatching. It is MR-only (the GitHub stop-fix
+	// job is pull_request-only), and the MR author may always stop fix on
+	// their own MR, matching that job's author escape hatch (ADR 0054).
+	// Handle it before the fork/origin gate: stopping fix needs no
+	// change-proposal origin metadata, and a kill switch must not depend on
+	// that lookup succeeding or on the MR not being a fork.
+	if stage == FixStopStage {
+		if event.Entity.Kind != "change_proposal" {
+			return nil, fmt.Sprintf("%q applies only to merge requests", cmd)
+		}
+		// Match GitHub's stop-fix job, which requires the comment body to
+		// be exactly the command. The shared parser trims trailing
+		// punctuation and ignores text after the first token, so without
+		// this a question such as "/fs-fix-stop? should we?" would engage
+		// the kill switch.
+		if body := strings.TrimSpace(event.Transition.Comment.Body); body != cmd {
+			return nil, fmt.Sprintf("%q: fix-stop must be the only text in the comment", cmd)
+		}
+		// GitHub's stop-fix job requires comment.user.type != 'Bot'; mirror
+		// that so bot-authored notes (including prompt-injected MR content
+		// that a review bot echoes) cannot engage the kill switch.
+		if event.Actor.Kind == "bot" {
+			return nil, fmt.Sprintf("%q: bot-authored comments cannot stop fix", cmd)
+		}
+		if HasRole(event.Actor.Role, "write") || event.Actor.IsEntityAuthor {
+			return []string{FixStopStage}, ""
+		}
+		return nil, fmt.Sprintf("%q: actor role %q is below the required %q role", cmd, event.Actor.Role, "write")
+	}
+
+	// Fork and unknown-origin MRs: an unknown origin (nil state) fails
+	// closed for every command. On a known fork MR only fork-safe stages
+	// (review) may run; write-capable stages stay denied because their
+	// post-scripts would push to the target project. Review still goes
+	// through the role check below, which is the safeguard the
+	// synchronized path lacks (it cannot tell who pushed).
+	if event.Entity.Kind == "change_proposal" {
+		if event.State.ChangeProposal == nil {
+			return nil, fmt.Sprintf("%q on merge request with unknown origin (no change_proposal state): denied", cmd)
+		}
+		if event.State.ChangeProposal.IsFork && !isForkSafeStage(stage) {
+			return nil, fmt.Sprintf("%q on fork merge request: only /fs-review is allowed on forks", cmd)
+		}
 	}
 
 	if !r.validAgents[stage] {
-		return nil, nil
+		return nil, fmt.Sprintf("%q: agent %q is not installed", cmd, stage)
 	}
 
 	// Observation stages (triage, review) accept the triage role;
@@ -151,11 +235,11 @@ func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([
 		// stages on their own work_item entities even with read-only
 		// access. Does not apply to change_proposal entities.
 		if !(isObservationStage(stage) && event.Entity.Kind == "work_item" && event.Actor.IsEntityAuthor) {
-			return nil, nil
+			return nil, fmt.Sprintf("%q: actor role %q is below the required %q role", cmd, event.Actor.Role, minRole)
 		}
 	}
 
-	return []string{stage}, nil
+	return []string{stage}, ""
 }
 
 // isObservationStage reports whether stage is a read-only observation
@@ -164,34 +248,43 @@ func isObservationStage(stage string) bool {
 	return stage == "triage" || stage == "review"
 }
 
-func (r *HarnessRouter) routeLabel(event *NormalizedEvent) ([]string, error) {
+// isForkSafeStage reports whether stage may be dispatched by slash
+// command on a fork MR. Only review qualifies: it reads the MR and posts
+// notes on the target project, and never pushes to the MR source.
+func isForkSafeStage(stage string) bool {
+	return stage == "review"
+}
+
+func (r *HarnessRouter) routeLabel(event *NormalizedEvent) ([]string, string) {
 	if event.Transition.Label == nil || event.Transition.Label.Action != "added" {
-		return nil, nil
+		return nil, "label event is not a label addition"
 	}
 
 	var stage string
 	switch event.Transition.Label.Name {
-	case "ready-to-code":
+	case "ready-to-code", "fs:code:ready":
 		stage = "code"
-	case "ready-for-review":
+	case "ready-for-review", "fs:review:ready":
 		stage = "review"
 	default:
-		return nil, nil
+		return nil, fmt.Sprintf("label %q does not trigger a stage", event.Transition.Label.Name)
 	}
 
+	// Labels never dispatch on fork MRs, matching GitHub, where labeling
+	// a fork PR does not start a review; /fs-review is the fork path.
 	if event.Entity.Kind == "change_proposal" && isForkOrUnknown(event.State) {
-		return nil, nil
+		return nil, fmt.Sprintf("label %q on fork or unknown-origin merge request: labels do not dispatch on forks (use /fs-review)", event.Transition.Label.Name)
 	}
 
 	if !HasRole(event.Actor.Role, "write") {
-		return nil, nil
+		return nil, fmt.Sprintf("label %q: actor role %q is below the required \"write\" role", event.Transition.Label.Name, event.Actor.Role)
 	}
 
 	if !r.validAgents[stage] {
-		return nil, nil
+		return nil, fmt.Sprintf("label %q: agent %q is not installed", event.Transition.Label.Name, stage)
 	}
 
-	return []string{stage}, nil
+	return []string{stage}, ""
 }
 
 // routeMerge dispatches retro for merged and closed-unmerged change
@@ -200,17 +293,17 @@ func (r *HarnessRouter) routeLabel(event *NormalizedEvent) ([]string, error) {
 // independently checks Developer access before running retro. Only change
 // proposals reach retro: a closed work item (issue close, which the GitLab
 // webhook builder can emit) is not a retro trigger.
-func (r *HarnessRouter) routeMerge(event *NormalizedEvent) ([]string, error) {
+func (r *HarnessRouter) routeMerge(event *NormalizedEvent) ([]string, string) {
 	if event.Entity.Kind != "change_proposal" {
-		return nil, nil
+		return nil, fmt.Sprintf("%s %s is not routed", event.Entity.Kind, event.Transition.Kind)
 	}
 	if !HasRole(event.Actor.Role, "write") {
-		return nil, nil
+		return nil, fmt.Sprintf("%s: actor role %q is below the required \"write\" role", event.Transition.Kind, event.Actor.Role)
 	}
 	if !r.validAgents["retro"] {
-		return nil, nil
+		return nil, fmt.Sprintf("%s: agent \"retro\" is not installed", event.Transition.Kind)
 	}
-	return []string{"retro"}, nil
+	return []string{"retro"}, ""
 }
 
 // routeOpened dispatches triage for a new GitLab work item and review for a
@@ -219,18 +312,23 @@ func (r *HarnessRouter) routeMerge(event *NormalizedEvent) ([]string, error) {
 // matching the previous native merge_request_event path. Review is
 // read-only, so fork MRs are allowed; the agent template skips write
 // stages on forks.
-func (r *HarnessRouter) routeOpened(event *NormalizedEvent) ([]string, error) {
+func (r *HarnessRouter) routeOpened(event *NormalizedEvent) ([]string, string) {
 	switch event.Entity.Kind {
 	case "work_item":
-		if event.Source.System == "gitlab" && r.validAgents["triage"] {
-			return []string{"triage"}, nil
+		if event.Source.System != "gitlab" {
+			return nil, fmt.Sprintf("opened %s work item is not routed", event.Source.System)
 		}
+		if r.validAgents["triage"] {
+			return []string{"triage"}, ""
+		}
+		return nil, "opened: agent \"triage\" is not installed"
 	case "change_proposal":
 		if r.validAgents["review"] {
-			return []string{"review"}, nil
+			return []string{"review"}, ""
 		}
+		return nil, "opened: agent \"review\" is not installed"
 	}
-	return nil, nil
+	return nil, fmt.Sprintf("opened %s is not routed", event.Entity.Kind)
 }
 
 // routeSynchronized dispatches review for a same-project change proposal
@@ -238,17 +336,20 @@ func (r *HarnessRouter) routeOpened(event *NormalizedEvent) ([]string, error) {
 // event actor is the MR author), so the pusher is never authorized here.
 // Fork and unknown-origin MRs are denied: a non-member with push access to
 // the fork could otherwise trigger repeated reviews under the author's
-// identity. Fork MR re-review is currently unsupported, since
-// routeSlashCommand also denies fork MRs. For a same-project MR any pusher
-// already holds project push access.
-func (r *HarnessRouter) routeSynchronized(event *NormalizedEvent) ([]string, error) {
-	if event.Entity.Kind != "change_proposal" || isForkOrUnknown(event.State) {
-		return nil, nil
+// identity. Fork MR re-review runs through /fs-review instead
+// (routeSlashCommand), which authorizes the commenting actor. For a
+// same-project MR any pusher already holds project push access.
+func (r *HarnessRouter) routeSynchronized(event *NormalizedEvent) ([]string, string) {
+	if event.Entity.Kind != "change_proposal" {
+		return nil, fmt.Sprintf("synchronized %s is not routed", event.Entity.Kind)
+	}
+	if isForkOrUnknown(event.State) {
+		return nil, "push to fork or unknown-origin merge request is not reviewed automatically (use /fs-review)"
 	}
 	if r.validAgents["review"] {
-		return []string{"review"}, nil
+		return []string{"review"}, ""
 	}
-	return nil, nil
+	return nil, "synchronized: agent \"review\" is not installed"
 }
 
 // isForkOrUnknown reports whether the event's change proposal state

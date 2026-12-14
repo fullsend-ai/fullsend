@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
@@ -28,9 +30,9 @@ var knownTrackers = []string{trackerGitHub, trackerGitLab, trackerJira}
 
 // Usage strings shared by the issues subcommands.
 const (
-	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project)"
+	projectFlagUsage     = "project identifier: owner/repo (GitHub/GitLab, required) or project key (Jira, default: tracker.jira.project, or the one project of the Jira sources on connections.jira)"
 	tokenFlagUsage       = "API token for GitHub/GitLab (default: env var per tracker; not accepted for Jira, which reads $FULLSEND_JIRA_TOKEN or $FULLSEND_JIRA_CLIENT_ID/$FULLSEND_JIRA_CLIENT_SECRET)"
-	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the tracker.jira connection settings from its config.yaml)"
+	fullsendDirFlagUsage = "path to .fullsend config directory (sources a default --tracker and, for Jira, the connections.jira or tracker.jira connection settings from its config.yaml)"
 )
 
 func newIssuesCmd() *cobra.Command {
@@ -45,21 +47,32 @@ Use --tracker to select the tracker backend. For GitHub and GitLab,
 (e.g. "PROJ") and the issue is addressed as PROJ-<number>.
 
 --tracker is required unless a default is supplied via config: set
-"tracker: {jira: {...}}" (or github/gitlab) in config.yaml and pass --fullsend-dir
-pointing at the directory containing it.
+"tracker: {jira: {...}}" (or github/gitlab), or declare exactly one of
+connections.github, connections.gitlab, or connections.jira, in config.yaml
+and pass --fullsend-dir pointing at the directory containing it.
 
-Jira connection settings come only from tracker.jira in that config.yaml
-(base_url, optional api_url, and project, which is the default
---project). Credentials come from the FULLSEND_JIRA_TOKEN environment
+Jira connection settings come only from connections.jira (or the legacy
+tracker.jira) in that config.yaml: base_url and optional api_url. The
+default --project is tracker.jira.project, or the one project of the Jira
+entity sources on connections.jira. Credentials come from the FULLSEND_JIRA_TOKEN environment
 variable and, for a bot user, FULLSEND_JIRA_EMAIL, or from a service
 account's OAuth 2.0 client credentials in FULLSEND_JIRA_CLIENT_ID and
 FULLSEND_JIRA_CLIENT_SECRET.`,
 	}
 	cmd.AddCommand(newIssuesGetCmd())
+	cmd.AddCommand(newIssuesFindDuplicatesCmd())
 	cmd.AddCommand(newIssuesCreateCmd())
+	cmd.AddCommand(newIssuesMoveCmd())
 	cmd.AddCommand(newIssuesPostCommentCmd())
 	cmd.AddCommand(newIssuesLinkCmd())
 	cmd.AddCommand(newIssuesTransitionCmd())
+	cmd.AddCommand(newIssuesAddLabelCmd())
+	cmd.AddCommand(newIssuesRemoveLabelCmd())
+	cmd.AddCommand(newIssuesListComponentsCmd())
+	cmd.AddCommand(newIssuesAddComponentCmd())
+	cmd.AddCommand(newIssuesRemoveComponentCmd())
+	cmd.AddCommand(newIssuesGetFieldsCmd())
+	cmd.AddCommand(newIssuesSetFieldsCmd())
 	return cmd
 }
 
@@ -71,11 +84,61 @@ type issueGetResult struct {
 	URL       string   `json:"url"`
 	Labels    []string `json:"labels"`
 	IssueType string   `json:"issue_type,omitempty"`
+	// Components holds the names of the issue's project components (Jira
+	// only). It is a pointer so a Jira issue without components still
+	// emits [], while GitHub and GitLab output omits the field.
+	Components *[]string `json:"components,omitempty"`
 	// CustomFields holds the --fields requested by the caller (Jira only).
 	// Every requested ID is present; a field the issue doesn't have, or
 	// whose value is unset, is emitted as null.
 	CustomFields map[string]json.RawMessage `json:"custom_fields,omitempty"`
 	Comments     []issueCommentGetResult    `json:"comments"`
+
+	// The fields below extend the output additively; every key above
+	// keeps its meaning. A field the tracker does not report is null (or
+	// omitted, for issue_type and components) and named in
+	// UnavailableFields, so null there never means "none".
+
+	// Key is the Jira issue key as Jira reports it (Jira only).
+	Key string `json:"key,omitempty"`
+	// Project is the project the issue belongs to: the Jira project key
+	// Jira reports (which can differ from --project after a move), or the
+	// GitHub/GitLab owner/repo the issue was read from.
+	Project string `json:"project"`
+	// State is "open" or "closed" (Jira: closed when the status category
+	// is done).
+	State *string `json:"state"`
+	// Status is the Jira workflow status name; GitHub and GitLab have none.
+	Status    *string            `json:"status"`
+	CreatedAt *string            `json:"created_at"`
+	UpdatedAt *string            `json:"updated_at"`
+	Reporter  *issuePersonResult `json:"reporter"`
+	// Assignees is [] when the issue is unassigned.
+	Assignees []issuePersonResult `json:"assignees"`
+	// Parent is null when the issue has no parent (Jira) or the tracker
+	// does not report parents (GitHub, GitLab: see UnavailableFields).
+	Parent *issueRefResult `json:"parent"`
+	// Links is [] when a Jira issue has no links, and null when the
+	// tracker does not report typed links (GitHub, GitLab).
+	Links []issueLinkResult `json:"links"`
+	// UnavailableFields names the fields this tracker does not report.
+	UnavailableFields []string `json:"unavailable_fields"`
+	// BodyTruncated reports that --max-body-chars clipped Body.
+	BodyTruncated bool `json:"body_truncated"`
+	// CommentsTotal is the number of comments read from the tracker, or
+	// the issue's comment count when --max-comments read the newest ones
+	// of an over-long listing directly.
+	CommentsTotal int `json:"comments_total"`
+	// CommentsOmitted is the number of oldest comments --max-comments
+	// left out of Comments.
+	CommentsOmitted int `json:"comments_omitted"`
+	// CommentsComplete reports that the tracker listing was read to the
+	// end; false when the tracker's pagination cap stopped it (Jira) and
+	// the newest-comments fallback did not retrieve every comment.
+	CommentsComplete bool `json:"comments_complete"`
+	// CommentsTruncated is true when Comments lacks any comment on the
+	// issue: CommentsOmitted > 0 or !CommentsComplete.
+	CommentsTruncated bool `json:"comments_truncated"`
 }
 
 type issueCommentGetResult struct {
@@ -84,16 +147,59 @@ type issueCommentGetResult struct {
 	Body      string `json:"body"`
 	CreatedAt string `json:"created_at"`
 	HTMLURL   string `json:"html_url,omitempty"`
+	// Truncated reports that --max-comment-chars clipped Body.
+	Truncated bool `json:"truncated"`
 }
+
+// issuePersonResult is an account in "fullsend issues get" output.
+type issuePersonResult struct {
+	// Name is the login (GitHub), username (GitLab), or display name (Jira).
+	Name string `json:"name"`
+	// AccountID is the stable Jira account ID (Jira only).
+	AccountID string `json:"account_id,omitempty"`
+}
+
+// issueRefResult is another issue (a parent or link target) in
+// "fullsend issues get" output.
+type issueRefResult struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	URL   string `json:"url"`
+}
+
+// issueLinkResult is a typed issue link in "fullsend issues get" output.
+type issueLinkResult struct {
+	// Type is the link type name (e.g. "Blocks").
+	Type string `json:"type"`
+	// Direction is "outward" (this issue blocks Key) or "inward" (Key
+	// blocks this issue).
+	Direction string `json:"direction"`
+	// Relation describes the link from this issue's side (e.g. "blocks"
+	// or "is blocked by").
+	Relation string `json:"relation"`
+	issueRefResult
+}
+
+// forgeUnavailableIssueFields are the "fullsend issues get" fields GitHub
+// and GitLab do not report.
+var forgeUnavailableIssueFields = []string{"issue_type", "components", "status", "parent", "links"}
 
 // issuesGetConfig holds the flags and test overrides for "fullsend issues get".
 type issuesGetConfig struct {
 	trackerName string
 	project     string
 	number      int
+	fromURL     string
 	token       string
 	fullsendDir string
 	fields      []string
+
+	// maxComments keeps only the newest maxComments comments (0: all).
+	// maxBodyChars and maxCommentChars clip the issue body and each
+	// comment body to that many characters (0: no limit).
+	maxComments     int
+	maxBodyChars    int
+	maxCommentChars int
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client. Not set by CLI flag parsing.
@@ -117,10 +223,39 @@ the Jira project key (e.g. "PROJ") and the issue number maps to
 PROJ-<number>; it defaults to tracker.jira.project.
 
 For Jira, the output always includes "issue_type" (e.g. "Bug",
-"Story"). Pass --fields with comma-separated Jira custom field IDs
+"Story") and "components", the names of the issue's project components
+([] when it has none). Pass --fields with comma-separated Jira custom field IDs
 (e.g. "customfield_10875") to include those fields' raw values under
 "custom_fields"; a requested field the issue does not have is emitted
-as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
+as null. --fields is ignored, with a warning, for GitHub and GitLab.
+
+The output also carries the issue's context: "project", "state" (open or
+closed; for Jira, closed when the status category is done), "status"
+(the Jira workflow status), "created_at" and "updated_at" (as the
+tracker reports them), "reporter", "assignees", "parent", and "links"
+(Jira typed links), plus "key" for Jira. A field the tracker does not
+report is null and listed in "unavailable_fields": GitHub and GitLab
+report no status, parent, or links.
+
+Comments are listed oldest first. --max-comments keeps only the newest N
+comments, still oldest first; --max-body-chars and --max-comment-chars
+clip the issue body and each comment body to N characters. The output
+reports what was left out: "body_truncated", each comment's
+"truncated", "comments_total" (comments read), "comments_omitted"
+(oldest comments dropped by --max-comments), "comments_complete" (false
+when the tracker's pagination cap stopped the listing), and
+"comments_truncated" (true when any comment on the issue is missing from
+"comments"). Without these flags every comment is printed in full.
+
+When Jira refuses a read of the issue or its comments with HTTP 403, the
+command exits with status 12. Other failures, including a GitHub or
+GitLab 403, exit with status 1.` + fromURLHelp(true),
+		Example: `  # Read an issue's full context
+  fullsend issues get --tracker github --project acme/widgets --number 42
+
+  # Bounded context for an agent: newest 50 comments, clipped text
+  fullsend issues get --tracker jira --fullsend-dir .fullsend --number 7 \
+    --max-comments 50 --max-body-chars 20000 --max-comment-chars 4000`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesGet(cmd.Context(), &cfg)
 		},
@@ -128,22 +263,41 @@ as null. --fields is ignored, with a warning, for GitHub and GitLab.`,
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringSliceVar(&cfg.fields, "fields", nil, "comma-separated Jira custom field IDs to include under custom_fields (e.g. customfield_10875; Jira only)")
-	_ = cmd.MarkFlagRequired("number")
+	cmd.Flags().IntVar(&cfg.maxComments, "max-comments", 0, "keep only the newest N comments, oldest first (0: all comments)")
+	cmd.Flags().IntVar(&cfg.maxBodyChars, "max-body-chars", 0, "clip the issue body to N characters (0: no limit)")
+	cmd.Flags().IntVar(&cfg.maxCommentChars, "max-comment-chars", 0, "clip each comment body to N characters (0: no limit)")
+	addFromURLFlag(cmd, &cfg.fromURL)
 
 	return cmd
 }
 
 func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:           "get",
+		fullsendDir:       cfg.fullsendDir,
+		reader:            cfg.testConfigReader,
+		allowPullRequests: true,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
 	fields, err := parseCustomFieldIDs(cfg.fields)
 	if err != nil {
 		return err
+	}
+	for _, f := range []struct {
+		name  string
+		value int
+	}{{"--max-comments", cfg.maxComments}, {"--max-body-chars", cfg.maxBodyChars}, {"--max-comment-chars", cfg.maxCommentChars}} {
+		if f.value < 0 {
+			return fmt.Errorf("%s must not be negative, got %d", f.name, f.value)
+		}
 	}
 
 	tc := cfg.testClient
@@ -165,31 +319,114 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		}
 	}
 
-	issue, err := tc.GetIssue(ctx, project, cfg.number)
-	if err != nil {
-		return fmt.Errorf("getting issue: %w", err)
+	// A Jira HTTP 403 on any read is a permission denial (exit code 12);
+	// every other failure stays an ordinary error.
+	_, isJira := tc.(*tracker.JiraClient)
+	ref := issueRef(trackerJira, project, cfg.number)
+	readErr := func(err error, action, prefix string) error {
+		if isJira && forge.IsForbidden(err) {
+			return jiraReadRefused(action, err)
+		}
+		return fmt.Errorf("%s: %w", prefix, err)
 	}
 
-	comments, err := tc.ListComments(ctx, project, cfg.number)
+	issue, err := tc.GetIssue(ctx, project, cfg.number)
 	if err != nil {
-		return fmt.Errorf("listing comments: %w", err)
+		return readErr(err, "read issue "+ref, "getting issue")
+	}
+
+	// A tracker whose listing can stop at a page cap reports whether it
+	// did; every other tracker either lists all comments or fails.
+	var comments []tracker.Comment
+	commentsComplete := true
+	if cl, ok := tc.(tracker.CompletenessCommentLister); ok {
+		comments, commentsComplete, err = cl.ListCommentsWithCompleteness(ctx, project, cfg.number)
+	} else {
+		comments, err = tc.ListComments(ctx, project, cfg.number)
+	}
+	if err != nil {
+		return readErr(err, "list comments of "+ref, "listing comments")
+	}
+	total := len(comments)
+	// An incomplete listing holds the oldest comments, so slicing it would
+	// not keep the issue's newest ones. Read those directly when bounded.
+	if !commentsComplete && cfg.maxComments > 0 {
+		if nl, ok := tc.(tracker.NewestCommentLister); ok {
+			comments, total, err = nl.ListNewestComments(ctx, project, cfg.number, cfg.maxComments)
+			if err != nil {
+				return readErr(err, "list comments of "+ref, "listing newest comments")
+			}
+			// The fallback knows the issue's real total, so completeness
+			// now means every comment was retrieved.
+			commentsComplete = len(comments) >= total
+		}
 	}
 
 	labels := issue.Labels
 	if labels == nil {
 		labels = []string{}
 	}
+	omitted := 0
+	if cfg.maxComments > 0 && len(comments) > cfg.maxComments {
+		comments = comments[len(comments)-cfg.maxComments:]
+	}
+	if cfg.maxComments > 0 {
+		omitted = max(total-len(comments), 0)
+	}
+	body, bodyTruncated := clipChars(string(issue.Body), cfg.maxBodyChars)
 	result := issueGetResult{
-		Number:    issue.Number,
-		Title:     issue.Title,
-		Body:      string(issue.Body),
-		URL:       issue.URL,
-		Labels:    labels,
-		IssueType: issue.IssueType,
-		Comments:  make([]issueCommentGetResult, len(comments)),
+		Number:            issue.Number,
+		Title:             issue.Title,
+		Body:              body,
+		URL:               issue.URL,
+		Labels:            labels,
+		IssueType:         issue.IssueType,
+		Comments:          make([]issueCommentGetResult, len(comments)),
+		Key:               issue.Key,
+		Project:           project,
+		State:             optionalString(issue.State),
+		Status:            optionalString(issue.Status),
+		CreatedAt:         optionalString(issue.CreatedAt),
+		UpdatedAt:         optionalString(issue.UpdatedAt),
+		Assignees:         []issuePersonResult{},
+		UnavailableFields: []string{},
+		BodyTruncated:     bodyTruncated,
+		CommentsTotal:     total,
+		CommentsOmitted:   omitted,
+		CommentsComplete:  commentsComplete,
+		CommentsTruncated: omitted > 0 || !commentsComplete,
+	}
+	if issue.ProjectKey != "" {
+		result.Project = issue.ProjectKey
+	}
+	if issue.Reporter != nil {
+		result.Reporter = &issuePersonResult{Name: issue.Reporter.Name, AccountID: issue.Reporter.AccountID}
+	}
+	for _, a := range issue.Assignees {
+		result.Assignees = append(result.Assignees, issuePersonResult{Name: a.Name, AccountID: a.AccountID})
+	}
+	if issue.Parent != nil {
+		result.Parent = &issueRefResult{Key: issue.Parent.Key, Title: issue.Parent.Title, URL: issue.Parent.URL}
+	}
+	if isJira {
+		result.Links = make([]issueLinkResult, len(issue.Links))
+		for i, l := range issue.Links {
+			result.Links[i] = issueLinkResult{
+				Type:           l.Type,
+				Direction:      l.Direction,
+				Relation:       l.Relation,
+				issueRefResult: issueRefResult{Key: l.Issue.Key, Title: l.Issue.Title, URL: l.Issue.URL},
+			}
+		}
+	} else {
+		result.UnavailableFields = slices.Clone(forgeUnavailableIssueFields)
+	}
+	if issue.Components != nil {
+		components := issue.Components
+		result.Components = &components
 	}
 	if len(fields) > 0 {
-		if _, isJira := tc.(*tracker.JiraClient); isJira {
+		if isJira {
 			result.CustomFields = make(map[string]json.RawMessage, len(fields))
 			for _, id := range fields {
 				// A missing key yields a nil RawMessage, which encodes as null.
@@ -204,12 +441,14 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 		}
 	}
 	for i, c := range comments {
+		commentBody, clipped := clipChars(string(c.Body), cfg.maxCommentChars)
 		result.Comments[i] = issueCommentGetResult{
 			ID:        c.ID,
 			Author:    c.Author,
-			Body:      string(c.Body),
+			Body:      commentBody,
 			CreatedAt: c.CreatedAt,
 			HTMLURL:   c.HTMLURL,
+			Truncated: clipped,
 		}
 	}
 
@@ -220,6 +459,25 @@ func runIssuesGet(ctx context.Context, cfg *issuesGetConfig) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(result)
+}
+
+// clipChars returns s cut to at most limit characters (runes), and
+// whether it was cut. A limit of 0 means no limit.
+func clipChars(s string, limit int) (string, bool) {
+	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
+		return s, false
+	}
+	runes := []rune(s)
+	return string(runes[:limit]), true
+}
+
+// optionalString returns nil for an empty s, so the JSON output carries
+// null rather than "" for a value the tracker did not report.
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // issueCreateResult is the JSON output of "fullsend issues create".
@@ -241,6 +499,7 @@ type issuesCreateConfig struct {
 	body        string
 	token       string
 	fullsendDir string
+	connection  string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client, reading os.Stdin, or writing os.Stdout. Not set by
@@ -249,6 +508,9 @@ type issuesCreateConfig struct {
 	testStdin        io.Reader
 	testWriter       io.Writer
 	testConfigReader config.PerRepoConfigReader
+	// testForgeClient, when non-nil, replaces newForgeTrackerClient for
+	// GitHub and GitLab, so tests can observe the connection's base URL.
+	testForgeClient func(trackerName, token, baseURL string) (tracker.Client, error)
 }
 
 func newIssuesCreateCmd() *cobra.Command {
@@ -260,10 +522,25 @@ func newIssuesCreateCmd() *cobra.Command {
 		Long: `Creates a new issue in the specified tracker (GitHub, GitLab, or
 Jira) and prints its number, URL, and (for Jira) key as JSON.
 
-For GitHub/GitLab, --project is "owner/repo". For Jira, --project is
-the Jira project key (e.g. "PROJ") and defaults to tracker.jira.project.
-A different Jira project is allowed only when it is listed in
-tracker.jira.allowed_targets.projects.
+For GitHub/GitLab, --project is "owner/repo" (GitLab: the full project
+path, including subgroups). For Jira, --project is the Jira project key
+(e.g. "PROJ") and defaults to tracker.jira.project.
+
+The destination must be allowed by the selected connection's
+allowed_targets, read from the config.yaml under --fullsend-dir (and the
+config.base.yaml it layers over). --connection selects a named
+connection of the --tracker kind; without it, the connection named after
+the tracker is used (connections.<tracker>, or the legacy
+tracker.<tracker> block). GitHub allows listed repos and every repo of a
+listed org; GitLab allows listed projects and every project in a listed
+group or its subgroups; Jira allows listed projects. For GitHub and
+GitLab the source repository ($GITHUB_REPOSITORY or $CI_PROJECT_PATH) is
+always allowed. The connection's base_url selects the GitHub or GitLab
+instance.
+
+A denied destination, whether refused by allowed_targets before any
+request is sent or refused by the tracker with HTTP 403, exits with
+status 12. Other failures exit with status 1.
 
 --type and --parent are Jira only. --type is required for Jira: an
 all-digit value is an issue type ID (e.g. "10003"), anything else an
@@ -286,6 +563,7 @@ stdin. For Jira it is converted to Atlassian Document Format.`,
 	cmd.Flags().StringVar(&cfg.body, "body", "", "issue description as Markdown, or '-' to read from stdin")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
+	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
 	_ = cmd.MarkFlagRequired("title")
 
 	return cmd
@@ -329,27 +607,49 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		return fmt.Errorf("Jira issue body exceeds maximum size of %d bytes", jira.MaxMarkdownBytes)
 	}
 
+	// The connection comes from the layered effective config: --connection
+	// when set, otherwise the connection named after the tracker (declared
+	// in connections or translated from the legacy tracker block).
+	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return err
+	}
+	conn, err := selectIssueConnection(ec, trackerName, cfg.connection)
+	if err != nil {
+		return err
+	}
+
+	// The destination is checked against the connection's allowed_targets
+	// before any client is built, so a denied create has no remote side
+	// effect.
 	project := cfg.project
 	if trackerName == trackerJira {
-		// Jira issues are created in the repository's primary project
-		// (tracker.jira.project, the default) or a project listed in
-		// tracker.jira.allowed_targets.projects; anything else is refused
-		// before a client is built.
-		settings, err := loadJiraTrackingSettings(cfg.fullsendDir, cfg.testConfigReader)
+		// An omitted --project defaults to tracker.jira.project (or the one
+		// project of the Jira sources on connections.jira). Jira issues are
+		// created only in a project listed in the Jira connection's
+		// allowed_targets.projects.
+		project, err = resolveIssueProject(trackerName, project, cfg.fullsendDir, cfg.testConfigReader)
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(project) == "" {
-			project = settings.Project
-		}
-		if err := checkJiraTargetProject(settings, project); err != nil {
+		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
+	} else if err := checkForgeIssueTarget(trackerName, conn, project); err != nil {
+		return err
 	}
 
 	tc := cfg.testClient
 	if tc == nil {
-		tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		if trackerName == trackerJira {
+			tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		} else {
+			newClient := newForgeTrackerClient
+			if cfg.testForgeClient != nil {
+				newClient = cfg.testForgeClient
+			}
+			tc, err = newClient(trackerName, cfg.token, conn.BaseURL)
+		}
 		if err != nil {
 			return err
 		}
@@ -360,6 +660,9 @@ func runIssuesCreate(ctx context.Context, cfg *issuesCreateConfig) error {
 		Parent:    cfg.parent,
 	})
 	if err != nil {
+		if forge.IsForbidden(err) {
+			return issueCreateRefused(trackerName, project, err)
+		}
 		return fmt.Errorf("creating issue: %w", err)
 	}
 
@@ -392,12 +695,12 @@ type issuesPostCommentConfig struct {
 	trackerName  string
 	project      string
 	number       int
+	fromURL      string
 	marker       string
 	result       string
 	token        string
 	dryRun       bool
 	onlyIfExists bool
-	keepHistory  *bool // nil = resolve from config; non-nil = explicit flag
 	fullsendDir  string
 
 	// Test overrides — when non-nil, used instead of creating a real
@@ -409,19 +712,15 @@ type issuesPostCommentConfig struct {
 }
 
 func newIssuesPostCommentCmd() *cobra.Command {
-	var (
-		cfg         issuesPostCommentConfig
-		keepHistory bool
-	)
+	var cfg issuesPostCommentConfig
 
 	cmd := &cobra.Command{
 		Use:   "post-comment",
-		Short: "Post or update a sticky comment on an issue",
-		Long: `Posts a comment with a sticky marker on an issue. On first
-run, creates a new comment. On re-runs, finds the existing comment
-by its marker and its own author and edits in-place, collapsing old
-content into <details> blocks. This prevents comment flooding on
-re-runs.
+		Short: "Post a marked comment on an issue",
+		Long: `Posts a comment carrying a hidden marker on an issue. Every run
+adds a new comment at the end of the thread: nothing is edited in
+place and there are no collapsed "Previous run" sections — the thread
+itself is the history.
 
 Works across GitHub, GitLab, and Jira via --tracker.
 
@@ -431,38 +730,46 @@ For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
 so marker character restrictions do not apply.
 
-Trust model: an existing comment is edited only when it carries the
-marker and its author is exactly the identity this command posts as
-(the login on GitHub and GitLab, the account ID on Jira). A comment
-anyone else wrote with the same marker is ignored, never edited. If
-that identity cannot be resolved after a short retry, the command fails
-without posting or editing anything; rerun it.
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+GitLab and Jira cannot minimize comments; other markers never do.
+
+With --only-if-exists, the comment is posted only when an earlier
+comment with this marker exists (written by the identity this
+command posts as — the login on GitHub and GitLab, the account ID on
+Jira), so an all-clear follows earlier findings instead of arriving
+unannounced. A comment anyone else wrote with the same marker is
+ignored. If that identity cannot be resolved after a short retry,
+the command fails without posting anything; rerun it.
 
 --tracker is required unless a default is supplied via config: set
 "tracker: {jira: {...}}" (or github/gitlab) in config.yaml and pass --fullsend-dir
 pointing at the directory containing it. For Jira, --project defaults
 to tracker.jira.project.
 
-The --result flag accepts a file path or "-" for stdin.`,
+The --result flag accepts a file path or "-" for stdin.` + fromURLHelp(true),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("keep-history") {
-				cfg.keepHistory = &keepHistory
-			}
 			return runIssuesPostComment(cmd.Context(), &cfg)
 		},
 	}
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
-	cmd.Flags().StringVar(&cfg.marker, "marker", "", "sticky marker to identify this agent's comments (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
+	cmd.Flags().StringVar(&cfg.marker, "marker", "", "marker identifying this agent's comments (required)")
 	cmd.Flags().StringVar(&cfg.result, "result", "-", "path to comment body file, or '-' for stdin")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
-	cmd.Flags().BoolVar(&cfg.dryRun, "dry-run", false, "print what would be posted without posting or editing anything")
-	cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "update an existing comment with this marker but never create one (for an all-clear that should replace earlier findings)")
-	cmd.Flags().BoolVar(&keepHistory, "keep-history", true, "append previous content as collapsed history blocks (set false to replace in-place)")
+	cmd.Flags().BoolVar(&cfg.dryRun, "dry-run", false, "print what would be posted without posting anything")
+	cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)")
+	addLegacyHistoryFlag(cmd)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", "path to .fullsend config directory (sources defaults, including the tracker.jira connection settings, from its config.yaml when flags are omitted)")
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("marker")
 
 	return cmd
@@ -474,6 +781,14 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		printer = ui.New(os.Stdout)
 	}
 
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:           "post-comment",
+		fullsendDir:       cfg.fullsendDir,
+		reader:            cfg.testConfigReader,
+		allowPullRequests: true,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
@@ -508,35 +823,30 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 
 	printer.Header("Post Comment")
 
-	keepHistory, err := resolveKeepHistory(cfg.keepHistory, cfg.fullsendDir, cfg.testConfigReader)
-	if err != nil {
-		printer.StepWarn(fmt.Sprintf("Warning: %v; defaulting to keep_history=true", err))
-	}
-
 	stickyCfg := sticky.Config{
-		Marker:      cfg.marker,
-		DryRun:      cfg.dryRun,
-		KeepHistory: keepHistory,
-	}
-	if trackerName == trackerJira {
-		// The Jira write path routes every body through
-		// jira.MarkdownToADF, which hard-rejects input over
-		// jira.MaxMarkdownBytes. Sticky's default max size (65000,
-		// derived from GitHub's comment cap) is well over that, so an
-		// accumulated sticky body that grows past the Jira limit would
-		// otherwise pass sticky's trim and only fail once it reaches
-		// Jira. Capping here keeps sticky's own trimming in charge of
-		// staying under the limit that will actually be enforced.
-		stickyCfg.MaxSize = jira.MaxMarkdownBytes
+		Marker:             cfg.marker,
+		DryRun:             cfg.dryRun,
+		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
 	}
 
-	// Jira stores sticky markers as comment entity properties instead
+	// Jira stores markers as comment entity properties instead
 	// of embedding them in the visible ADF body (Jira has no HTML
 	// comments — the marker would be visible to users). When the
 	// tracker.Client is a *tracker.JiraClient, use the property-based
 	// path; otherwise fall back to the body-embedded path used by
 	// GitHub/GitLab.
 	if jc, ok := tc.(*tracker.JiraClient); ok {
+		// The Jira write path routes every body through
+		// jira.MarkdownToADF, which hard-rejects input over
+		// jira.MaxMarkdownBytes — fullsend's own 32 KiB parse cap,
+		// not a verified Jira Cloud limit. Sticky's default max size
+		// (65000, derived from GitHub's comment cap) is well over
+		// that, so a body capped at the default would only fail once
+		// it reaches the conversion. Capping here keeps the
+		// pre-create truncation under the locally enforced limit; a
+		// body over Jira's own server-side limit (unverified) fails
+		// at post time with Jira's API error.
+		stickyCfg.MaxSize = jira.MaxMarkdownBytes
 		_, err = postJiraStickyComment(ctx, jc, project, cfg.number, body, stickyCfg, cfg.onlyIfExists, printer)
 	} else {
 		_, err = postTrackerStickyComment(ctx, tc, project, cfg.number, body, stickyCfg, cfg.onlyIfExists, printer)
@@ -544,16 +854,18 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	return err
 }
 
-// postJiraStickyComment implements the sticky comment lifecycle for Jira
-// using comment entity properties to store the marker, keeping it out
-// of the visible ADF body. Jira has no HTML comment equivalent, so
-// without this the marker would be visible to users.
+// postJiraStickyComment posts an agent result as a new Jira comment,
+// storing the marker as a comment entity property so it stays out of the
+// visible ADF body (Jira has no HTML comment equivalent, so an embedded
+// marker would be visible to users). Nothing is edited in place: sticky
+// comments were removed (#9334), every run appends a comment, and the
+// thread itself is the history.
 //
-// On create, the marker is stored as a comment property via the Jira
-// comment-create API's properties array. On lookup, comments are fetched
-// with ?expand=properties and matched by property value. On update, the
-// property is set only for a legacy comment matched by its body-embedded
-// marker, migrating it; a comment matched by property is left as is.
+// onlyIfExists gates the post on an earlier comment with this marker: an
+// all-clear then follows earlier findings at the end of the thread
+// instead of replacing them. The gate considers only the poster's own
+// comments, matched by exact account ID, so a marker another account
+// planted never controls it.
 func postJiraStickyComment(ctx context.Context, jc *tracker.JiraClient, project string, number int, body string, cfg sticky.Config, onlyIfExists bool, printer *ui.Printer) (string, error) {
 	if strings.TrimSpace(body) == "" {
 		return "", fmt.Errorf("comment body is empty")
@@ -566,63 +878,27 @@ func postJiraStickyComment(ctx context.Context, jc *tracker.JiraClient, project 
 	// GitHub/GitLab path does, in the form that stays escaped through
 	// the Markdown -> ADF -> Markdown round trip.
 	body = statuscomment.NeutralizeMarkersADF(body)
-
-	// Same rule as the GitHub/GitLab path: only the poster's own comments
-	// are candidates, matched by exact account ID. Filtering before the
-	// lookup covers both the marker property and the legacy body-text
-	// fallback, either of which another account can plant.
-	self, err := resolveTrackerSelf(ctx, jc)
-	if err != nil {
-		return "", unverifiedSelfError(err)
-	}
-
-	jiraComments, err := jc.ListJiraComments(ctx, project, number)
-	if err != nil {
-		return "", fmt.Errorf("listing comments: %w", err)
-	}
-
-	existing := jc.FindCommentByMarkerProperty(ownJiraComments(jiraComments, self), cfg.Marker)
-
-	if existing != nil {
-		printer.StepStart("Found existing comment, updating in-place")
-
-		// Build the updated body using sticky's history-collapsing
-		// logic. The old body is read from Jira as Markdown (via
-		// ADFToMarkdown). A legacy body-embedded marker is cut from the
-		// front of oldBody (the property-based path has none). The new
-		// body is passed without the marker prefix because the marker
-		// lives in a property, not the visible body.
-		//
-		// ADFToMarkdown decodes any escaped marker in the stored text
-		// back into a live one, so the old body is neutralized again
-		// after it is read back. The legacy marker is cut first so it
-		// is dropped rather than kept as escaped text in history.
-		// BuildUpdatedBody's own escaping uses "&lt;", which Jira would
-		// decode, so its result is neutralized once more as well.
-		oldBody := jira.ADFToMarkdown(existing.Body)
-		oldBody, _ = strings.CutPrefix(oldBody, cfg.Marker)
-		oldBody = statuscomment.NeutralizeMarkersADF(oldBody)
-		newBody := statuscomment.NeutralizeMarkersADF(sticky.BuildUpdatedBody(oldBody, body, cfg))
-
-		if cfg.DryRun {
-			printer.StepInfo("Dry run — would update comment " + existing.ID)
-			printer.StepInfo(fmt.Sprintf("Body length: %d", len(newBody)))
-			return "", nil
-		}
-
-		if err := jc.MigrateAndUpdateComment(ctx, project, number, *existing, tracker.Body(newBody), cfg.Marker); err != nil {
-			return "", fmt.Errorf("updating comment: %w", err)
-		}
-		printer.StepDone("Comment updated")
-		return "", nil // Jira has no stable comment permalink
-	}
+	// The create path has no history trimming, so cap the body at the
+	// configured size before creating: an oversized single result would
+	// otherwise fail the post.
+	body = truncateForPost(body, cfg)
 
 	if onlyIfExists {
-		printer.StepInfo("No existing comment with this marker; nothing to post (--only-if-exists)")
-		return "", nil
+		self, err := resolveTrackerSelf(ctx, jc)
+		if err != nil {
+			return "", unverifiedSelfError(err)
+		}
+		jiraComments, err := jc.ListJiraComments(ctx, project, number)
+		if err != nil {
+			return "", fmt.Errorf("listing comments: %w", err)
+		}
+		if jc.FindCommentByMarkerProperty(ownJiraComments(jiraComments, self), cfg.Marker) == nil {
+			printer.StepInfo("No existing comment with this marker; nothing to post (--only-if-exists)")
+			return "", nil
+		}
 	}
 
-	printer.StepStart("No existing comment found, creating new one")
+	printer.StepStart("Posting comment")
 
 	if cfg.DryRun {
 		printer.StepInfo("Dry run — would create new comment")
@@ -638,18 +914,22 @@ func postJiraStickyComment(ctx context.Context, jc *tracker.JiraClient, project 
 	return created.HTMLURL, nil
 }
 
-// postTrackerStickyComment implements the sticky comment lifecycle using
-// tracker.Client instead of forge.Client. It mirrors the behavior of
-// sticky.Post: find an existing comment bearing the marker, collapse
-// old content into history, and create or update in-place.
+// postTrackerStickyComment posts an agent result as a new comment using
+// tracker.Client instead of forge.Client. It mirrors sticky.Post: nothing
+// is edited in place — sticky comments were removed (#9334), every run
+// appends a comment, and the thread itself is the history.
 //
-// It never edits a comment it cannot verify as its own: an existing
-// comment matches only when it carries the marker and its author is
-// exactly the login this client posts as, so a comment anyone could plant
-// with the same marker is ignored. When that login cannot be resolved
-// (after a short retry) it returns an error and posts nothing, with or
-// without onlyIfExists, which updates an existing comment but never
-// creates one.
+// onlyIfExists gates the post on an earlier comment with this marker, so
+// an all-clear follows earlier findings at the end of the thread instead
+// of replacing them. The gate matches only the poster's own comments (the
+// author must be exactly the login this client posts as, so a comment
+// anyone could plant with the same marker is ignored). When that login
+// cannot be resolved (after a short retry) it returns an error and posts
+// nothing.
+//
+// With cfg.MinimizeSuperseded, a tracker implementing
+// tracker.SupersededMinimizer folds the poster's earlier comments with
+// this marker once the new one is created. Nothing posted, nothing folded.
 func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project string, number int, body string, cfg sticky.Config, onlyIfExists bool, printer *ui.Printer) (string, error) {
 	if strings.TrimSpace(body) == "" {
 		return "", fmt.Errorf("comment body is empty")
@@ -658,48 +938,30 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 		return "", fmt.Errorf("marker is empty")
 	}
 
-	// Without a verified identity nothing is posted at all: editing would
-	// trust an unverified comment, and creating a new one would orphan the
-	// earlier comment, whose stale content later runs would never update.
-	self, err := resolveTrackerSelf(ctx, tc)
-	if err != nil {
-		return "", unverifiedSelfError(err)
-	}
-
-	comments, err := tc.ListComments(ctx, project, number)
-	if err != nil {
-		return "", fmt.Errorf("listing comments: %w", err)
-	}
-
-	existing := findMarkedTrackerComment(comments, cfg.Marker, self)
 	// Escape marker syntax in the agent-written body before the runner's
 	// own marker is prepended, so the runner's marker is the only live one.
 	markedBody := cfg.Marker + "\n" + statuscomment.NeutralizeMarkers(body)
-
-	if existing != nil {
-		printer.StepStart("Found existing comment, updating in-place")
-
-		newBody := sticky.BuildUpdatedBody(string(existing.Body), markedBody, cfg)
-
-		if cfg.DryRun {
-			printer.StepInfo("Dry run — would update comment " + existing.ID)
-			printer.StepInfo(fmt.Sprintf("Body length: %d", len(newBody)))
-			return "", nil
-		}
-
-		if err := tc.UpdateComment(ctx, project, number, existing.ID, tracker.Body(newBody)); err != nil {
-			return "", fmt.Errorf("updating comment: %w", err)
-		}
-		printer.StepDone("Comment updated")
-		return existing.HTMLURL, nil
-	}
+	// The create path has no history trimming, so cap the body at the
+	// configured size before creating: an oversized single result would
+	// otherwise fail the post.
+	markedBody = truncateForPost(markedBody, cfg)
 
 	if onlyIfExists {
-		printer.StepInfo("No existing comment with this marker; nothing to post (--only-if-exists)")
-		return "", nil
+		self, err := resolveTrackerSelf(ctx, tc)
+		if err != nil {
+			return "", unverifiedSelfError(err)
+		}
+		comments, err := tc.ListComments(ctx, project, number)
+		if err != nil {
+			return "", fmt.Errorf("listing comments: %w", err)
+		}
+		if findMarkedTrackerComment(comments, cfg.Marker, self) == nil {
+			printer.StepInfo("No existing comment with this marker; nothing to post (--only-if-exists)")
+			return "", nil
+		}
 	}
 
-	printer.StepStart("No existing comment found, creating new one")
+	printer.StepStart("Posting comment")
 
 	if cfg.DryRun {
 		printer.StepInfo("Dry run — would create new comment")
@@ -712,6 +974,10 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 		return "", fmt.Errorf("creating comment: %w", err)
 	}
 	printer.StepDone("Comment created")
+	// Only trackers that can fold comments do; the rest leave them visible.
+	if m, ok := tc.(tracker.SupersededMinimizer); ok && cfg.MinimizeSuperseded {
+		m.MinimizeSuperseded(ctx, project, number, cfg.Marker, created, printer)
+	}
 	return created.HTMLURL, nil
 }
 
@@ -876,7 +1142,8 @@ func parseIssueKey(key string) (string, int, error) {
 // resolveTracker returns trackerFlag if it is non-empty (the --tracker
 // flag was set explicitly). Otherwise it looks for a default tracker
 // in the config.yaml under fullsendDir (the provider block under the
-// "tracker:" mapping), per
+// "tracker:" mapping, or the one connection named github, gitlab, or jira;
+// see config.EntityConfig.CommandDefaultTracker), per
 // fullsend-ai/fullsend#5991: --tracker is required unless a default is
 // supplied via config. testConfigReader, when non-nil, is used instead
 // of loading config from disk (for tests).
@@ -885,19 +1152,16 @@ func resolveTracker(trackerFlag, fullsendDir string, testConfigReader config.Per
 		return validateTrackerName(trackerFlag)
 	}
 
-	prc := testConfigReader
-	if prc == nil && fullsendDir != "" {
-		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
-		if err != nil {
-			return "", fmt.Errorf("loading config for default --tracker: %w", err)
-		}
-		prc, _ = reader.(config.PerRepoConfigReader)
+	ec, err := loadEntityConfig(fullsendDir, testConfigReader)
+	if err != nil {
+		return "", fmt.Errorf("resolving the default --tracker: %w", err)
 	}
-
-	if prc != nil {
-		if t := prc.ConfigTracker(); t != "" {
-			return validateTrackerName(t)
-		}
+	t, err := ec.CommandDefaultTracker()
+	if err != nil {
+		return "", fmt.Errorf("--tracker is required: %w", err)
+	}
+	if t != "" {
+		return validateTrackerName(t)
 	}
 
 	return "", fmt.Errorf("--tracker is required (no default tracker configured; set \"tracker: {jira: {}}\" (or github/gitlab) in config.yaml and pass --fullsend-dir, or pass --tracker explicitly)")
@@ -916,27 +1180,40 @@ func validateTrackerName(name string) (string, error) {
 	return normalized, nil
 }
 
-// resolveKeepHistory returns the explicit flag value if non-nil, otherwise
-// resolves the keep_history setting from config.yaml via fullsendDir. If
-// neither source provides a value, defaults to true (current behavior).
-// Returns an error when config loading fails so callers can surface it
-// (matching the pattern in resolveTracker).
-func resolveKeepHistory(flag *bool, fullsendDir string, testConfigReader config.PerRepoConfigReader) (bool, error) {
-	if flag != nil {
-		return *flag, nil
-	}
-	prc := testConfigReader
-	if prc == nil && fullsendDir != "" {
-		reader, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
-		if err != nil {
-			return true, fmt.Errorf("loading config for keep_history: %w", err)
-		}
-		prc, _ = reader.(config.PerRepoConfigReader)
-	}
-	if prc != nil {
-		return prc.ConfigKeepHistory(), nil
-	}
-	return true, nil
+// addLegacyHistoryFlag registers the removed --keep-history flag as a
+// hidden no-op on a posting command. Sticky comments were removed (#9334)
+// and the history folding with them (#9517); the flag stays accepted for a
+// release because post-scripts generated before #9334 pass
+// --keep-history=false unconditionally and are rendered once into each
+// repository, never regenerated — cobra would reject the unknown flag and
+// fail those runs under `set -euo pipefail`. Hidden, so --help (and the
+// generated scripts' probe) no longer lists it; delete it once those
+// scripts have aged out.
+func addLegacyHistoryFlag(cmd *cobra.Command) {
+	var legacy bool
+	cmd.Flags().BoolVar(&legacy, "keep-history", false, "deprecated: no effect (accepted so pre-cleanup post-scripts keep working)")
+	_ = cmd.Flags().MarkHidden("keep-history")
+}
+
+// addLegacyFullsendDirFlag registers --fullsend-dir as a hidden no-op on
+// a posting command. The only default it ever sourced there was the
+// keep-history setting, which #9517 removed. It stays accepted (and
+// hidden) so external callers passing it are not rejected; delete it
+// once those callers have moved off it.
+func addLegacyFullsendDirFlag(cmd *cobra.Command) {
+	var fullsendDir string
+	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", os.Getenv("FULLSEND_DIR"), "deprecated: no effect on this command (accepted for compatibility)")
+	_ = cmd.Flags().MarkHidden("fullsend-dir")
+}
+
+// truncateForPost caps a comment body at cfg's size limit before it is
+// created. The create path has no history trimming (the update path that
+// used to cap the assembled body is gone with sticky comments, #9334), so
+// an oversized single result would otherwise fail the post. The cap and
+// its default live in sticky.Config.EffectiveMaxSize, so this door and
+// sticky's own paths agree by construction.
+func truncateForPost(body string, cfg sticky.Config) string {
+	return sticky.TruncateBody(body, cfg.EffectiveMaxSize())
 }
 
 // ownJiraComments returns the comments whose author account ID is exactly

@@ -42,12 +42,14 @@ func fakeOpenshellPi(t *testing.T, logPath, storeDir, streamFixture string) {
 echo "$@" >> '` + logPath + `'
 if [ "$2" = "upload" ]; then
   case "$6" in /tmp/fs-upload-*/) cp -- "$5" "$6/"; exit $? ;; esac
+  ` + fakeUploadFilesUploadArm + `
   cp "$5" '` + storeDir + `'/"$(printf '%s' "$6" | tr '/' '_')"
   exit 0
 fi
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
+    ` + fakeUploadFilesExecArm(storeDir) + `
     "mkdir -m 700 -- /tmp/"*|"mkdir -m 700 -- '/tmp/"*|"rm -f -- '/tmp/fs-upload-"*) sh -c "$last"; exit $? ;;
     "test -f '/tmp/fs-upload-"*)
       sh -c 'mkdir() { :; }; mv() { shift; shift; cp -- "$1" '\''` + storeDir + `/'\''"$(printf "%s" "$2" | tr / _)"; }; '"$last"
@@ -57,7 +59,7 @@ if [ "$2" = "exec" ]; then
     "command -v pi"*) printf '%s\n' /usr/bin/pi '/usr/local/share/pi-extensions/anthropic-vertex'; exit 0 ;;
     *usage.jsonl*mv*) u='` + storeDir + `'/` + piFakeUsageFile + `; if [ -f "$u" ]; then cat "$u"; mv -f "$u" "$u.read"; fi; exit 0 ;;
     cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + storeDir + `'/"$f"; exit $? ;;
-    *"--print --mode json"*) cat '` + streamFixture + `'; exit 0 ;;
+    *"--print --mode json"*) ` + fakeAgentStderrArm + `cat '` + streamFixture + `'; exit 0 ;;
   esac
   exit 0
 fi
@@ -75,6 +77,30 @@ func storedUpload(t *testing.T, storeDir, remotePath string) []byte {
 	data, err := os.ReadFile(filepath.Join(storeDir, strings.ReplaceAll(remotePath, "/", "_")))
 	require.NoError(t, err, "expected an upload to %s", remotePath)
 	return data
+}
+
+// storedUploadMode is the permission bits of the file a fake openshell stored
+// for remotePath.
+func storedUploadMode(t *testing.T, storeDir, remotePath string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(filepath.Join(storeDir, strings.ReplaceAll(remotePath, "/", "_")))
+	require.NoError(t, err, "expected an upload to %s", remotePath)
+	return info.Mode().Perm()
+}
+
+// bootstrapFilesUploads counts the sandbox.UploadFiles archives uploaded and
+// extracted in a fake openshell log: the bootstrap files of a runtime must
+// take one of each, however many files there are.
+func bootstrapFilesUploads(log string) (uploads, extracts int) {
+	for line := range strings.SplitSeq(log, "\n") {
+		if strings.HasPrefix(line, "sandbox upload ") && strings.Contains(line, "/tmp/fs-upload-openshell-upload-") {
+			uploads++
+		}
+		if strings.HasPrefix(line, "sandbox exec ") && strings.Contains(line, "tar -xf '/tmp/fs-upload-openshell-upload-") {
+			extracts++
+		}
+	}
+	return uploads, extracts
 }
 
 type piHooksBootstrapInput struct {
@@ -217,6 +243,59 @@ func TestPiRuntimeBootstrap_NoSecurityNoHooks(t *testing.T) {
 	assert.Equal(t, "enforce", m.BashAllowlistMode, "FULLSEND_PI_BASH_ALLOWLIST=enforce opts into blocking")
 	_, err := os.Stat(filepath.Join(store, strings.ReplaceAll(PiRuntime{}.ConfigDir()+"/fullsend-hooks.js", "/", "_")))
 	assert.True(t, os.IsNotExist(err), "no hook extension without security config")
+}
+
+// Every file Bootstrap writes goes up in one archive and one exec: settings,
+// the system prompt and the manifest, plus the hook extension when hooks are
+// on. The hook scripts are installed by installHookScripts in their own
+// archive; the skills go up through their own upload.
+func TestPiRuntimeBootstrap_FilesInOneUpload(t *testing.T) {
+	cfg := PiRuntime{}.ConfigDir()
+
+	t.Run("plain", func(t *testing.T) {
+		work := t.TempDir()
+		logPath := filepath.Join(work, "openshell.log")
+		store := filepath.Join(work, "store")
+		fakeOpenshellPi(t, logPath, store, "/dev/null")
+
+		require.NoError(t, PiRuntime{}.Bootstrap(bootstrapInput{
+			sandboxName: "sb",
+			agentPath:   writeAgentFile(t, "---\nname: code\n---\nbody"),
+			agentName:   "code",
+		}))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		assert.Equal(t, 1, uploads)
+		assert.Equal(t, 1, extracts)
+		for _, name := range []string{"settings.json", "APPEND_SYSTEM.md", "fullsend-manifest.json"} {
+			assert.NotEmpty(t, storedUpload(t, store, cfg+"/"+name), name)
+			assert.Equal(t, os.FileMode(0o600), storedUploadMode(t, store, cfg+"/"+name), name)
+		}
+	})
+
+	t.Run("hooks", func(t *testing.T) {
+		work := t.TempDir()
+		logPath := filepath.Join(work, "openshell.log")
+		store := filepath.Join(work, "store")
+		fakeOpenshellPi(t, logPath, store, "/dev/null")
+
+		h := &harness.Harness{Security: &harness.SecurityConfig{SandboxHooks: &harness.SandboxHooks{}}}
+		require.NoError(t, PiRuntime{}.Bootstrap(piHooksBootstrapInput{
+			bootstrapInput: bootstrapInput{
+				sandboxName: "sb",
+				agentPath:   writeAgentFile(t, testAgentDef),
+				agentName:   "triage",
+			},
+			hooks: security.SandboxHookConfigFromHarness(h),
+		}))
+
+		uploads, extracts := bootstrapFilesUploads(readFileString(t, logPath))
+		assert.Equal(t, 2, uploads, "one archive for the hook scripts and one for every other file")
+		assert.Equal(t, 2, extracts)
+		for _, name := range []string{"settings.json", "fullsend-hooks.js", "APPEND_SYSTEM.md", "fullsend-manifest.json"} {
+			assert.NotEmpty(t, storedUpload(t, store, cfg+"/"+name), name)
+		}
+	})
 }
 
 func TestPiRuntimeBootstrap_AgentNameMismatch(t *testing.T) {
@@ -639,7 +718,7 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	out := filepath.Join(work, "transcripts")
-	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "triage", out))
+	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "triage", out, ""))
 	entries, err := os.ReadDir(out)
 	require.NoError(t, err)
 	var names []string
@@ -685,7 +764,7 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	out := filepath.Join(work, "transcripts")
-	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "review", out))
+	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "review", out, ""))
 	entries, err := os.ReadDir(out)
 	require.NoError(t, err)
 	var names []string
@@ -732,7 +811,7 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	out := filepath.Join(work, "artifacts", "transcripts")
-	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "../../escaped", out),
+	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "../../escaped", out, ""),
 		"a rejected name is reported and skipped, not an extraction failure")
 
 	// The usage file and a session transcript go through the same check,
@@ -835,8 +914,13 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 			"the publisher-qualified wire id the vendored extension registers, so xai-vertex/xai/grok-4.6 resolves and an invented Grok id does not")
 		hooksExt := cfg + "/fullsend-hooks.js"
 		editExt := cfg + "/fullsend-edit-repair.js"
-		require.Len(t, m.Agent.ExtensionDigests, 3,
+		require.Len(t, m.Agent.ExtensionDigests, 4,
 			"both child -e entries Bootstrap wrote into the config dir are digest-covered, so the extension can re-check them before every dispatch")
+		selector := cfg + "/" + piToolSelectionExtensionFile
+		assert.Equal(t, selector, m.Agent.ToolSelector)
+		assert.Equal(t, piToolSelectionDigest(), m.Agent.ExtensionDigests[selector])
+		assert.False(t, m.StrictTools)
+		assert.Empty(t, m.NativeTools)
 		require.NotEmpty(t, m.Agent.ExtensionDigests[hooksExt])
 		assert.Contains(t, piHooksGuard(hooksExt, cfg+"/fullsend-manifest.json"), m.Agent.ExtensionDigests[hooksExt],
 			"and against the same digest the launch guard checks, so the two cannot drift")
@@ -875,7 +959,7 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 		assert.Equal(t, []string{"read", "grep"}, m.Agent.Tools, "children get the built-ins only")
 		assert.Equal(t, "explicit", m.Agent.ToolMode)
 		assert.Equal(t, []string{piVertexExtensionPath}, m.Agent.Extensions, "no hook adapter without security")
-		require.Len(t, m.Agent.ExtensionDigests, 1, "the child loadout guard is always checked")
+		require.Len(t, m.Agent.ExtensionDigests, 2, "the child loadout guard is always checked")
 		assert.NotEmpty(t, m.Agent.ExtensionDigests[cfg+"/fullsend-agent.js"])
 		assert.Equal(t, piMCPResourceTools, m.Agent.MCPResourceTools)
 		assert.Empty(t, m.Agent.EditRepairExtension, "the tools: list names no edit")
@@ -891,7 +975,7 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 		assert.Equal(t, []string{"read", "edit"}, m.Agent.Tools, "children keep edit, minus the sub-agent tools")
 		assert.Equal(t, cfg+"/fullsend-edit-repair.js", m.Agent.EditRepairExtension, "a declared list naming Edit carries the extension")
 		assert.NotContains(t, m.Agent.Extensions, cfg+"/fullsend-edit-repair.js", "never in the shared list: a child without edit must not load it")
-		require.Len(t, m.Agent.ExtensionDigests, 2, "repair and child loadout guard are checked")
+		require.Len(t, m.Agent.ExtensionDigests, 3, "repair and child loadout guard are checked")
 		require.NotEmpty(t, m.Agent.ExtensionDigests[cfg+"/fullsend-edit-repair.js"])
 		assert.Equal(t, piEditRepairExtensionJS, storedUpload(t, store, cfg+"/fullsend-edit-repair.js"))
 	})
@@ -1249,8 +1333,8 @@ func forgetPiManifestHash(t *testing.T, sandboxName string) {
 
 // TestPiManifestHash covers the Bootstrap-to-Run seam: the digest is
 // recorded per sandbox and read back by name, and a sandbox this process
-// never bootstrapped yields "" so Run emits no guard rather than failing a
-// caller that bootstrapped elsewhere.
+// never bootstrapped yields an empty digest so Run can check whether the
+// manifest requires the strict selector.
 func TestPiManifestHash(t *testing.T) {
 	forgetPiManifestHash(t, "sb-hash")
 	assert.Empty(t, piManifestHash("sb-hash"), "not bootstrapped in this process")

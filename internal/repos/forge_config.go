@@ -2,16 +2,21 @@ package repos
 
 import (
 	"regexp"
+	"strings"
+	"sync"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 var (
+	// GitHub owner and repository names are case-insensitive, so the
+	// repository part of a uses: line matches in any case (a configured
+	// github.fullsend_repo such as Fullsend-AI/Fullsend renders verbatim).
 	ghWorkflowRefPattern = regexp.MustCompile(
-		`uses:\s+fullsend-ai/fullsend/\.github/workflows/[^@]+@(\S+)`,
+		`uses:\s+(?i:fullsend-ai/fullsend)/\.github/workflows/[^@]+@(\S+)`,
 	)
 	ghShimRefPattern = regexp.MustCompile(
-		`(uses:\s+` + shimOwner + `/` + shimRepo + `/[^@]+@)\S+([ \t]*#.*)?`,
+		`(uses:\s+(?i:` + shimOwner + `/` + shimRepo + `)/[^@]+@)\S+([ \t]*#.*)?`,
 	)
 	// \b anchors the match to a bare ref: token so it does not match a
 	// longer *_ref: key. The optional (?:\s+\(.*?\))? matches SHA
@@ -43,6 +48,11 @@ type ForgeConfig struct {
 	// ShimRefPattern matches all @ref occurrences in fullsend uses: lines
 	// within a workflow file, used by upgrade to rewrite refs.
 	ShimRefPattern *regexp.Regexp
+
+	// UpstreamRepo is the configured reusable workflow repository
+	// (github.fullsend_repo) set by ForUpstreamRepo when it differs from
+	// fullsend-ai/fullsend; empty otherwise.
+	UpstreamRepo string
 }
 
 // ForgeClientFactory creates ForgeConfig instances with a live Client.
@@ -66,6 +76,42 @@ func GitHubForgeConfig() ForgeConfig {
 		WorkflowRefPattern: ghWorkflowRefPattern,
 		ShimRefPattern:     ghShimRefPattern,
 	}
+}
+
+// githubUpstreamPatterns caches the compiled patterns of
+// ForUpstreamRepo, keyed by owner/repo slug.
+var githubUpstreamPatterns sync.Map
+
+type githubRefPatterns struct {
+	workflow *regexp.Regexp
+	shim     *regexp.Regexp
+}
+
+// ForUpstreamRepo returns fc with GitHub ref patterns that match uses:
+// lines naming either fullsend-ai/fullsend or the configured reusable
+// workflow repository slug (github.fullsend_repo), so status and upgrade
+// read and rewrite the refs of callers that use the configured repository
+// as well as those installed before it was configured. Content drift then
+// rewrites callers that still name the previous repository. fc is
+// returned unchanged for GitLab, or when slug is empty or names
+// fullsend-ai/fullsend.
+func (fc ForgeConfig) ForUpstreamRepo(forgeName, slug string) ForgeConfig {
+	if forgeName == ForgeGitLab || slug == "" || strings.EqualFold(slug, shimOwner+"/"+shimRepo) || ValidateFullsendRepo(slug) != nil {
+		return fc
+	}
+	p, ok := githubUpstreamPatterns.Load(slug)
+	if !ok {
+		repos := `(?i:` + regexp.QuoteMeta(shimOwner+"/"+shimRepo) + `|` + regexp.QuoteMeta(slug) + `)`
+		p, _ = githubUpstreamPatterns.LoadOrStore(slug, githubRefPatterns{
+			workflow: regexp.MustCompile(`uses:\s+` + repos + `/\.github/workflows/[^@]+@(\S+)`),
+			shim:     regexp.MustCompile(`(uses:\s+` + repos + `/[^@]+@)\S+([ \t]*#.*)?`),
+		})
+	}
+	patterns := p.(githubRefPatterns)
+	fc.WorkflowRefPattern = patterns.workflow
+	fc.ShimRefPattern = patterns.shim
+	fc.UpstreamRepo = slug
+	return fc
 }
 
 // GitLabForgeConfig returns the ForgeConfig for GitLab repositories.

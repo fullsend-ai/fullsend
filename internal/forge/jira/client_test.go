@@ -36,7 +36,10 @@ func writeJSON(t *testing.T, w http.ResponseWriter, status int, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	require.NoError(t, json.NewEncoder(w).Encode(v))
+	// assert, not require: this helper runs on the httptest server
+	// goroutine, where FailNow is not allowed (go-code.md §
+	// Assertions inside goroutines).
+	assert.NoError(t, json.NewEncoder(w).Encode(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +242,71 @@ func TestSearchIssues_Pagination(t *testing.T) {
 	assert.Equal(t, "PROJ-1", issues[0].Key)
 	assert.Equal(t, &IssueType{ID: "10001", Name: "Bug", Subtask: false}, issues[0].Fields.IssueType)
 	assert.Equal(t, "PROJ-120", issues[119].Key)
+}
+
+// A search that still has results after maxSearchPages pages returns what
+// it read with ErrSearchTruncated; one that ends on its last allowed page
+// does not.
+func TestSearchIssues_TruncatedAtPageCap(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		lastIsLast bool
+		wantErr    error
+	}{
+		{name: "more results remain", wantErr: ErrSearchTruncated},
+		{name: "ends on the last page", lastIsLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, mux := setupTest(t)
+			pages := 0
+			mux.HandleFunc("/rest/api/3/search/jql", func(w http.ResponseWriter, r *http.Request) {
+				pages++
+				writeJSON(t, w, http.StatusOK, SearchResult{
+					Issues:        []Issue{{ID: fmt.Sprintf("%d", pages), Key: fmt.Sprintf("PROJ-%d", pages)}},
+					NextPageToken: "more",
+					IsLast:        tc.lastIsLast && pages == maxSearchPages,
+				})
+			})
+
+			issues, err := client.SearchIssues(context.Background(), "project = PROJ", 0)
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Len(t, issues, maxSearchPages)
+			assert.Equal(t, maxSearchPages, pages)
+		})
+	}
+}
+
+// SearchIssues asks for the named entity properties on every page and
+// decodes them into Issue.Properties; without names it asks for none.
+func TestSearchIssues_Properties(t *testing.T) {
+	t.Parallel()
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	var asked [][]string
+	mux.HandleFunc("/rest/api/3/search/jql", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		var props []string
+		if raw, ok := body["properties"]; ok {
+			require.NoError(t, json.Unmarshal(raw, &props))
+		}
+		asked = append(asked, props)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"issues":[{"id":"1","key":"PROJ-1","fields":{},"properties":{"fullsend.poll.acme.platform.lastCheck":"2026-11-25T10:00:00Z"}},{"id":"2","key":"PROJ-2","fields":{}}],"isLast":true}`))
+	})
+
+	issues, err := client.SearchIssues(ctx, "project = PROJ", 0, "fullsend.poll.acme.platform.lastCheck")
+	require.NoError(t, err)
+	require.Len(t, issues, 2)
+	assert.JSONEq(t, `"2026-11-25T10:00:00Z"`, string(issues[0].Properties["fullsend.poll.acme.platform.lastCheck"]))
+	assert.Nil(t, issues[1].Properties)
+
+	_, err = client.SearchIssues(ctx, "project = PROJ", 0)
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{{"fullsend.poll.acme.platform.lastCheck"}, nil}, asked)
 }
 
 // ---------------------------------------------------------------------------
@@ -502,8 +570,9 @@ func TestCreateCommentWithProperties(t *testing.T) {
 			Properties []CommentProperty `json:"properties"`
 		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		require.Len(t, req.Properties, 1)
+		require.Len(t, req.Properties, 2)
 		assert.Equal(t, "fullsend.sticky-marker", req.Properties[0].Key)
+		assert.Equal(t, writeIDPropertyKey, req.Properties[1].Key, "every comment carries a write ID")
 
 		writeJSON(t, w, http.StatusCreated, Comment{
 			ID:      "10001",

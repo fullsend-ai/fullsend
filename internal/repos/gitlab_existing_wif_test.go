@@ -120,7 +120,7 @@ func TestApplyEffectiveInfrastructure_ExistingWIFOptionsInertOutsideGitLabVertex
 	for _, auth := range []string{InferenceAuthOpenAIAPIKey, InferenceAuthOpenAIWIF} {
 		t.Run(auth, func(t *testing.T) {
 			m := gitlabExistingWIFManifest(t, options)
-			m.Defaults.Inference.Auth = auth
+			m.Defaults.Inference.Auth = InferenceAuthSelection(auth)
 			rc, err := resolvedFor(t, m, "group", "project", "")
 			require.NoError(t, err)
 			assert.Empty(t, rc.DeclaredWIFAudience)
@@ -255,7 +255,7 @@ func TestBuildScaffoldFiles_GitLabAgentAudience(t *testing.T) {
 	shipped, err := scaffold.GitLabPerRepoFile(fullsendAgentTemplatePath)
 	require.NoError(t, err)
 	wantDefault := strings.ReplaceAll(string(shipped), "__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(nil))
-	wantDefault = scaffold.RenderRunnerImageTag(wantDefault, scaffold.ResolveRunnerImageTag("", ""))
+	wantDefault = scaffold.RenderRunnerImageTag(wantDefault, scaffold.ResolveRunnerImageTag("", ""), false)
 	assert.Equal(t, wantDefault, gitlabAgentTemplate(t, defaultFiles), "an unset audience keeps the shipped template byte for byte")
 
 	cfg.InferenceWIFAudience = testExistingAudience

@@ -82,12 +82,12 @@ The `event` variable has the following top-level fields:
 | `event.actor.bot_role` | string or null | Optional provider-resolved canonical bot role such as `review`; absent/null for humans and unrecognized bots |
 | `event.actor.role_verified` | boolean | Optional lookup status. For humans, true means `actor.role` is a trusted forge permission; for bots, true means bot-role lookup completed, including a successful no-match result |
 | `event.actor.is_entity_author` | boolean | True when the actor is the author of the work item, change proposal, or conversation |
-| `event.actor.is_entity_assignee` | boolean | True when the actor is one of the entity's current assignees on GitHub, GitLab or Jira; false when it is unassigned, the actor is not an assignee, or the assignees are unknown. Reviewers are not assignees |
+| `event.actor.is_entity_assignee` | boolean | True when the actor is one of the entity's current assignees on GitHub, GitLab, Forgejo or Jira; false when it is unassigned, the actor is not an assignee, or the assignees are unknown. Reviewers are not assignees |
 | `event.state.issue_type` | object | Optional current Jira issue type: `id` (string), `name` (string), `is_subtask` (boolean). Guard access with `has(event.state.issue_type)` |
-| `event.state.labels` | list | Label names on the entity at event time. On the GitLab and Jira dispatch transports the carried list is bounded to a 1024-byte JSON prefix (entries past the bound dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept) — see the caveat below |
+| `event.state.labels` | list | Label names on the entity at event time. On the GitLab and Jira dispatch transports the carried list is bounded to 1024 JSON bytes; fitting lists stay unchanged, while overflow reserves exact controls and the smallest valid fix budget — see the caveat below |
 | `event.state.change_proposal` | object | Present when a change proposal is involved (includes `is_fork`, `head_ref`, `base_ref`) |
 | `event.state.conversation` | object | Required when `entity.kind == "conversation"` (includes `category.name`; optional `category.id` / `slug` / `format`) |
-| `event.source.system` | string | `"github"`, `"gitlab"`, `"jira"`, `"manual"`, or `"schedule"` |
+| `event.source.system` | string | `"github"`, `"gitlab"`, `"forgejo"`, `"jira"`, `"manual"`, or `"schedule"` |
 
 > `actor.bot_role` and `actor.role_verified` are ADR 0107 fields. On GitHub,
 > `fullsend dispatch` sets them for bot actors (with `actor.role: "none"`)
@@ -115,8 +115,8 @@ This table covers the most common trigger fields. For the complete field list �
 | `closed` | Issue or PR closed |
 | `merged` | PR merged into target branch |
 | `marked_ready` | Draft PR marked ready for review |
-| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`) |
-| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands |
+| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`). On Jira the label whose add starts a run comes off when the run starts, so compare `.name` with exact names ([details](jira-integration.md#the-label-that-asks-for-a-run-comes-off)) |
+| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands. On Jira a comment starts no agent ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)) |
 | `review_submitted` | PR review submitted — check `event.transition.review.state` (`"approved"`, `"changes_requested"`, `"commented"`, `"dismissed"`) |
 
 On GitHub, empty-body `commented` review submissions remain available to custom
@@ -139,6 +139,13 @@ trigger: >
     && event.transition.label.name == "ready-for-my-agent"
     && event.transition.label.action == "added"
 ```
+
+On Jira, fullsend removes the label that started a run as the run starts. See
+[The label that asks for a run comes
+off](jira-integration.md#the-label-that-asks-for-a-run-comes-off). So on Jira,
+with a trigger that matches any added label, or any name that starts with a
+prefix, each label the trigger matches comes off. Name each label exactly, as
+this example does.
 
 **Run on a slash command (issues and non-fork PRs):**
 ```yaml
@@ -214,8 +221,10 @@ built-in agent such as `code` does not change GitHub stage routing (see
 [Coexistence with built-in agents](#coexistence-with-built-in-agents)). GitLab
 sets the field on its events, but its built-in router does not evaluate
 `trigger` expressions. The Jira poller evaluates harness triggers for
-built-in agents too, so a `code.yaml` override there can restrict `/fs-code`
-to the author or the assignee; see
+built-in agents too, so a `code.yaml` override there can start the code agent
+only when the author or the assignee adds the `ready-to-code` label. A comment
+starts no agent on Jira, so the override tests the label, not a command
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). See
 [Jira integration](jira-integration.md#letting-the-assignee-start-code).
 
 ### Guarding optional fields with `has()`
@@ -243,9 +252,13 @@ trigger: >
 ```
 
 > **Dispatch-transport bound caveat.** On the GitLab and Jira dispatch
-> transports, `event.state.labels` is bounded to a 1024-byte JSON prefix
-> (entries past the bound are dropped, except fullsend's own control labels,
-> `fullsend-fix` and `fullsend-no-fix`, which the bound keeps), and on the
+> transports, `event.state.labels` is bounded to 1024 JSON bytes. Fitting
+> lists stay unchanged. Overflow reserves exact fix stop/opt-in and
+> triage-skip controls (both legacy and canonical spellings), plus the
+> smallest valid fix budget across both spellings. Other valid budgets and
+> then an ordinary-label prefix fill remaining space, retaining input order;
+> arbitrary `fs:*` labels get no reservation.
+> On the
 > GitLab transport each other
 > attacker-shaped single string the event carries (branch refs, the
 > head_repo/base_repo paths, logins, the label name) is bounded to a
@@ -260,8 +273,8 @@ trigger: >
 > past the bound is invisible to the trigger, so a negative-label guard such
 > as `!("hold" in event.state.labels)` is unsafe on these transports: any
 > label the forge returns before the guarded one can push it past the bound
-> and make the guard match. The control labels `fullsend-fix` and
-> `fullsend-no-fix` are never dropped, so guards keyed on them stay safe. See the
+> and make the guard match. The finite exact control set is never dropped,
+> so guards keyed on those controls stay safe. Reservation keeps exact names from truncation, so custom negative guards must check both spellings during migration (for example, `fullsend-no-fix` and `fs:fix:no-fix`). See the
 > [GitLab dispatch payload](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
 > section of the normalized-event spec for the bounds and their rationale.
 
@@ -299,8 +312,8 @@ agent, see
 ### Choosing when review runs
 
 By default, the dispatch workflow decides when the review agent runs: when a
-pull request is opened, pushed to or marked ready, when the
-`ready-for-review` label is added, and on a `/fs-review` comment. To decide it
+same-repository pull request is opened, pushed to, marked ready or labeled
+`ready-for-review`, and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The review still
 runs in the same `Review` job; the trigger only decides whether that job
@@ -346,12 +359,24 @@ to CEL:
 
 | Your configuration | Who decides |
 |---|---|
-| No `review` entry, or one with only `runtime`, `model`, `effort` or `subagents` | The dispatch workflow, as before |
+| No `review` entry, or one with only `runtime`, `model`, `effort`, `subagents` or a `harness:` block | The dispatch workflow, as before |
 | `trigger` on the `review` entry | The trigger |
 | A `review` entry with `source:` whose harness sets or inherits `trigger:` | The dispatch workflow, as before |
 
+Neither path routes Dependabot pull request events on `pull_request`; review
+on those pull requests starts from a `/fs-review` comment (see
+[Required upgrade](../getting-started/repo-management.md#required-upgrade-shim-moves-from-pull_request_target-to-pull_request)).
+On GitHub, fork pull request events reach both paths through the managed
+`fullsend-fork-pr.yaml` workflow (see
+[Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)).
+The trigger then sees the pull request event rebuilt from the API: the
+action (`opened`, `synchronize`, `ready_for_review` or `closed`) and, as
+the actor, the pull request author or the closer. Labels on a fork pull
+request never reach a trigger this way.
+
 A harness `trigger:` field never changes when a built-in agent runs, whether
-your own harness writes it or inherits it through `base:`. To route review by
+your own harness writes it, inherits it through `base:`, or the entry's
+`harness:` block sets it. To route review by
 a trigger you keep in a harness, copy the expression into the `review` entry's
 `trigger` in `config.yaml`. The kill switch and `enabled: false` on the review
 entry keep working as before. The `Route`
@@ -371,7 +396,7 @@ the dispatch workflow's built-in rules:
 | Pull request opened or pushed by a bot without a registered fullsend role | Reviewed | Not reviewed |
 | Pull request pushed by the fix agent | Reviewed | Not reviewed until [#8329](https://github.com/fullsend-ai/fullsend/issues/8329) ships, so the review → fix → re-review loop stops |
 | Who is checked when a pull request is opened, pushed to or marked ready | The pull request author | The user who sent the event |
-| A maintainer's push to an outside contributor's fork pull request | Not reviewed | Reviewed |
+| A push by a user with triage access or higher to an outside contributor's fork pull request | Not reviewed (the pull request author is checked) | The actor is the pull request author, since the fork's event is rebuilt from the API: not reviewed unless the trigger ignores the actor's role |
 
 > [!WARNING]
 > Opt in only after
@@ -412,9 +437,9 @@ the review entry is disabled.
 
 ### Choosing when retro runs
 
-By default, the dispatch workflow starts the retro agent when a pull request
-is closed, merged or not, and on a `/fs-retro` comment on an issue or a pull
-request. To decide it yourself, give the `retro` entry in
+By default, the dispatch workflow starts the retro agent when a
+same-repository pull request is closed, merged or not, and on a `/fs-retro`
+comment on an issue or a pull request (on GitHub a fork pull request also gets it on close, through `fullsend-fork-pr.yaml`). To decide it yourself, give the `retro` entry in
 `.fullsend/config.yaml` a `trigger`. The retro still runs in the same `Retro`
 job; the trigger only decides whether that job starts. What opts a repository
 in, and how to check the decision, work as for review: see
@@ -450,13 +475,15 @@ and a bot's `/fs-retro` comment never starts a retro.
 
 A trigger decides which events start a retro, not who may start one:
 
-- **Closing a pull request:** the closing actor needs write access. If the
+- **Closing a pull request:** applies to same-repository pull requests, and
+  on GitHub to fork pull requests through `fullsend-fork-pr.yaml`. The
+  closing actor needs write access. If the
   permission lookup or CEL routing fails, the close event does not start retro.
   A custom retro harness role cannot lower this write requirement.
   Merge-queue events follow the same rule: the event sender needs write access.
   Other automated senders without write access are denied; a write user can
   run `/fs-retro` afterward. See the
-  [authorization contract](../../normative/authorization/v1/README.md#closed-pull-request-retro-pull_request_targetclosed).
+  [authorization contract](../../normative/authorization/v1/README.md#closed-pull-request-retro-pull_request-and-pull_request_target-closed).
 - **`/fs-retro`:** users with write access or above. A custom retro harness
   role cannot lower this fixed floor, and CEL cannot start retro when the Bash
   route denied the actor.

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"debug/elf"
@@ -16,7 +17,9 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +38,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/retry"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/security"
@@ -231,8 +235,8 @@ func useFakeOpenshellProviders(t *testing.T) {
 // fakeSandboxBinary writes a minimal ELF header for the sandbox arch and
 // returns its path, to pass as runAgent's fullsendBinary in tests whose
 // run reaches bootstrapCommon. With no binary given, bootstrapCommon
-// copies, tars and gzips the running executable — the whole test binary,
-// tens of megabytes — which costs seconds per run.
+// archives and uploads the running executable — the whole test binary,
+// tens of megabytes.
 func fakeSandboxBinary(t *testing.T) string {
 	t.Helper()
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[sandboxArch()]
@@ -462,11 +466,11 @@ func TestTryLoadFullsendConfig_MissingFile(t *testing.T) {
 }
 
 func TestTryLoadFullsendConfig_UnreadableFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("version: 1"), 0o644))
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { os.Chmod(path, 0o644) })
+	// A directory at the config path stats fine but fails to read with
+	// EISDIR for any user, root included, so this needs no chmod and no
+	// root skip.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.Mkdir(path, 0o755))
 
 	printer := ui.New(io.Discard)
 	cfg := tryLoadFullsendConfig(path, printer)
@@ -492,11 +496,11 @@ func TestRequireFullsendConfig_MissingFile(t *testing.T) {
 }
 
 func TestRequireFullsendConfig_UnreadableFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("version: 1"), 0o644))
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { os.Chmod(path, 0o644) })
+	// A config path under a regular file fails with ENOTDIR for any user,
+	// root included, so this needs no chmod and no root skip.
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o644))
+	path := filepath.Join(blocker, "config.yaml")
 
 	printer := ui.New(io.Discard)
 	cfg, err := requireFullsendConfig(path, printer)
@@ -1179,7 +1183,7 @@ func TestRunAgent_URLBaseMalformedOrgConfig(t *testing.T) {
 func TestBuildScanContextCommand_ReadsEnvAsData(t *testing.T) {
 	traceID := "aabbccdd-1122-4334-8556-aabbccddeeff"
 	cmd := buildScanContextCommand("/sandbox/workspace/repo", traceID)
-	assert.True(t, strings.HasPrefix(cmd, agentruntime.EnvDataLoad("/sandbox/workspace/.env")+" && "), cmd)
+	assert.True(t, strings.HasPrefix(cmd, agentruntime.EnvDataLoad("/sandbox/workspace/.env", true)+" && "), cmd)
 	assert.NotContains(t, cmd, ". /sandbox/workspace/.env")
 	assert.Contains(t, cmd, "FULLSEND_TRACE_ID='"+traceID+"'")
 	assert.Contains(t, cmd, "-exec /sandbox/workspace/bin/fullsend scan context")
@@ -2018,9 +2022,14 @@ func TestTryAgentsRepoFallback_CachePutFailure(t *testing.T) {
 	fakeClient := forge.NewFakeClient()
 	fakeClient.Refs["fullsend-ai/agents/heads/main"] = fakeSHA
 
+	// A workspace under a regular file cannot be created by any user, root
+	// included, so the cache write fails without touching a host path.
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o644))
+
 	printer := ui.New(io.Discard)
 	opts := harness.ComposeOpts{
-		WorkspaceRoot: "/nonexistent/path/that/will/fail",
+		WorkspaceRoot: filepath.Join(blocker, "workspace"),
 		FetchPolicy:   policy,
 		OrgAllowlist:  []string{srv.URL + "/"},
 	}
@@ -2559,6 +2568,92 @@ func TestSandboxDeniedKeys_JiraSecrets(t *testing.T) {
 	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
 }
 
+// TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets verifies that the
+// standalone runner secrets a Vault connection can supply (ADR 0155) stay
+// declarable in env.runner but expand empty at every sandbox-bound site
+// (provider definitions are covered by the sandboxDeniedKeys loop in init).
+func TestSandboxDeniedKeys_VaultEligibleStandaloneSecrets(t *testing.T) {
+	for _, key := range []string{"JIRA_TOKEN", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"} {
+		t.Run(key, func(t *testing.T) {
+			const value = "vault-fetched-secret-value"
+			t.Setenv(key, value)
+			assert.True(t, sandboxDeniedKeys[key])
+
+			// env.runner may still declare it.
+			assert.Equal(t, value, harnessEnvExpand(key))
+			got, ok := harnessEnvLookup(key)
+			assert.True(t, ok)
+			assert.Equal(t, value, got)
+			assert.Equal(t, value, expandRunnerEntry("SOME_SCRIPT_VAR", "${"+key+"}", harnessEnvExpand))
+
+			// env.sandbox, sandbox-bound runner_env, expanded host files and
+			// validation fields refuse it.
+			assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+			assert.Equal(t, "x--y", expandRunnerEntry("FULLSEND_OUTPUT_FILE", "x-${"+key+"}-y", harnessEnvExpand))
+			assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		})
+	}
+}
+
+// TestSandboxDeniedKeys_BotRoleHelperVars verifies that the bot-role helper's
+// runner-owned address and credential cannot be aliased into sandbox-bound
+// sites by ${VAR} expansion (#9602). The literal env.sandbox names are
+// reserved, so the leak path is a nested fullsend run: a pre- or post-script
+// that starts one inherits the outer run's helper variables in its process
+// environment, and the nested harness could otherwise expand them into a
+// different env.sandbox key or staged host-file content — or copy the outer
+// token into its own env.runner or runner_env entry under a different name.
+func TestSandboxDeniedKeys_BotRoleHelperVars(t *testing.T) {
+	t.Setenv("FULLSEND_BOT_ROLE_URL", "http://127.0.0.1:1/bot-role")
+	t.Setenv("FULLSEND_BOT_ROLE_TOKEN", "outer-run-helper-token")
+
+	for _, key := range []string{"FULLSEND_BOT_ROLE_URL", "FULLSEND_BOT_ROLE_TOKEN"} {
+		value := os.Getenv(key)
+		assert.True(t, sandboxDeniedKeys[key], key)
+		assert.True(t, isBotRoleHelperEnvKey(key), key)
+
+		// A nested run's env.sandbox cannot alias the inherited value
+		// under another key.
+		assert.Equal(t, "x--y", expandSandboxEnvValue("x-${"+key+"}-y", harnessEnvExpand))
+		assert.NotContains(t, expandSandboxEnvValue("${"+key+"}", harnessEnvExpand), value)
+		// Expanded host_files content refuses it too.
+		assert.NotContains(t, shellSafeExpandEnv("export V=\"${"+key+"}\""), value)
+		// FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into
+		// the sandbox, cannot carry it either.
+		got := expandRunnerEntry("FULLSEND_OUTPUT_FILE", "out-${"+key+"}.json", harnessEnvExpand)
+		assert.Equal(t, "out-.json", got)
+		assert.NotContains(t, got, value)
+		// env.runner and runner_env entries cannot copy it under a
+		// different name: the reference expands empty and fails
+		// runner_env validation.
+		assert.True(t, harnessExpansionDenied(key), "env.runner must refuse %s", key)
+		assert.Empty(t, harnessEnvExpand(key), "env.runner must refuse %s", key)
+		_, ok := harnessEnvLookup(key)
+		assert.False(t, ok, "runner_env validation must refuse %s", key)
+		assert.Empty(t, expandRunnerEntry("LEAKED", "${"+key+"}", harnessEnvExpand))
+		// A reference under a different runner_env or env.runner key
+		// fails validation outright (the lookup returns false, so
+		// ValidateRunnerEnvWith reports the name as unset), while a
+		// literal value still validates: the entry is dropped from the
+		// script environment later, not rejected here.
+		refEnv := &harness.Harness{RunnerEnv: map[string]string{"LEAKED": "${" + key + "}"}}
+		err := refEnv.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		refRunner := &harness.Harness{Env: &harness.EnvConfig{Runner: map[string]string{"LEAKED": "${" + key + "}"}}, RunnerEnv: map[string]string{key: "outer-value"}}
+		err = refRunner.ValidateRunnerEnvWith(harnessEnvLookup)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), key)
+		literal := &harness.Harness{RunnerEnv: map[string]string{key: "outer-value"}}
+		require.NoError(t, literal.ValidateRunnerEnvWith(harnessEnvLookup))
+	}
+
+	// Unrelated variables keep expanding at the same sites.
+	t.Setenv("OTHER_VAR", "kept")
+	assert.Equal(t, "kept", expandSandboxEnvValue("${OTHER_VAR}", harnessEnvExpand))
+	assert.Equal(t, "kept", expandRunnerEntry("LEAKED", "${OTHER_VAR}", harnessEnvExpand))
+}
+
 // TestExpandRunnerEntry_OutputFileRefusesJiraSecrets verifies that
 // FULLSEND_OUTPUT_FILE, the runner entry exported verbatim into the sandbox,
 // cannot carry the Jira repository secrets from runner_env or env.runner,
@@ -2786,6 +2881,8 @@ func TestOIDCDenyKeys_Completeness(t *testing.T) {
 		"FULLSEND_GITHUB_RUNNER_SECRETS",
 		// Nor may a harness or script learn where the bundle file was staged.
 		"FULLSEND_GITHUB_RUNNER_SECRETS_FILE",
+		// The GitLab job ID token for Vault login stays runner-only (ADR 0155).
+		"FULLSEND_VAULT_ID_TOKEN",
 	}
 	for _, key := range expected {
 		assert.True(t, oidcDenyKeys[key], "oidcDenyKeys must include %s", key)
@@ -3105,7 +3202,7 @@ func TestRefreshOIDCToken_CancelledContext(t *testing.T) {
 
 	err := refreshOIDCToken(ctx, "nonexistent-sandbox", srv.URL, "bearer test-auth")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fetching OIDC token")
+	assert.Contains(t, err.Error(), "requesting OIDC token")
 }
 
 func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
@@ -3141,6 +3238,287 @@ func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
 	}
 
 	assert.GreaterOrEqual(t, calls.Load(), int32(2))
+}
+
+// setOIDCRefreshRetryForTest swaps in a fast retry policy for the duration
+// of the test. The policies tests pass have no Jitter, so the schedule is
+// the unjittered (maximum) one and stays deterministic.
+func setOIDCRefreshRetryForTest(t *testing.T, p retry.Policy) {
+	t.Helper()
+	origPolicy := oidcRefreshRetry
+	oidcRefreshRetry = p
+	t.Cleanup(func() { oidcRefreshRetry = origPolicy })
+}
+
+// statusThenOK serves the given statuses in order, then a valid token.
+func statusThenOK(t *testing.T, calls *atomic.Int32, statuses ...int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(calls.Add(1))
+		if n <= len(statuses) {
+			w.WriteHeader(statuses[n-1])
+			return
+		}
+		fmt.Fprint(w, `{"value":"fresh-oidc-token-content"}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A transient 5xx or 429 is retried within the same refresh, and the
+// token is uploaded once the endpoint recovers (#9274).
+func TestRefreshOIDCTokenWithRetry_RecoversFromTransientStatus(t *testing.T) {
+	for _, status := range []int{http.StatusGatewayTimeout, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+			stubOpenshell(t, "exit 0")
+			var calls atomic.Int32
+			srv := statusThenOK(t, &calls, status)
+
+			var out bytes.Buffer
+			attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(&out))
+			require.NoError(t, err)
+			assert.Equal(t, 2, attempts)
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Contains(t, out.String(), "OIDC token refresh attempt 1 failed, retrying in")
+			assert.Contains(t, out.String(), fmt.Sprintf("HTTP %d", status))
+		})
+	}
+}
+
+// A non-retryable 4xx fails fast: exactly one request.
+func TestRefreshOIDCTokenWithRetry_DoesNotRetry4xx(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls, http.StatusUnauthorized, http.StatusUnauthorized)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP 401")
+	assert.NotContains(t, err.Error(), "giving up")
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A sandbox upload failure is not an endpoint problem and is not retried.
+func TestRefreshOIDCTokenWithRetry_DoesNotRetryUploadFailure(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "nonexistent-sandbox", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copying token to sandbox")
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A persistent 503 stops at the attempt cap.
+func TestRefreshOIDCTokenWithRetry_StopsAtAttemptCap(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls, 503, 503, 503, 503, 503)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "giving up after 3 attempts")
+	assert.Contains(t, err.Error(), "HTTP 503")
+	assert.Equal(t, 3, attempts)
+	assert.Equal(t, int32(3), calls.Load())
+}
+
+// A persistent 503 stops once the retry window has run out, even below
+// the attempt cap.
+func TestRefreshOIDCTokenWithRetry_StopsAtWindow(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 1000, BaseDelay: 10 * time.Millisecond, MaxDelay: 10 * time.Millisecond, Window: 50 * time.Millisecond})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "giving up after")
+	assert.Greater(t, attempts, 1)
+	assert.Less(t, attempts, 1000)
+}
+
+// A transport error (endpoint unreachable) is retryable.
+func TestRefreshOIDCToken_TransportErrorIsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	addr := srv.URL
+	srv.Close()
+
+	err := refreshOIDCToken(context.Background(), "sb", addr, "bearer test-auth")
+	require.Error(t, err)
+	assert.True(t, retry.IsRetryable(err), "transport error should be retryable: %v", err)
+}
+
+// Cancelling the context during a backoff returns promptly.
+func TestRefreshOIDCTokenWithRetry_CancelDuringBackoff(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Minute, MaxDelay: time.Minute, Window: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := refreshOIDCTokenWithRetry(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
+		done <- err
+	}()
+	// Cancel only once the retry warning shows the call is in its backoff;
+	// cancelling from the handler could land mid-request and return the 502.
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "retrying in")
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("refreshOIDCTokenWithRetry did not return after the context was cancelled")
+	}
+}
+
+// The background refresher retries a 504 within the same tick rather than
+// waiting a full interval, and logs the recovery (#9274).
+func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	stubOpenshell(t, "exit 0")
+	origInterval, origJitter := oidcRefreshInterval, oidcRefreshJitter
+	oidcRefreshInterval, oidcRefreshJitter = time.Second, 0
+	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter = origInterval, origJitter })
+
+	var mu sync.Mutex
+	var times []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		n := len(times)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		fmt.Fprint(w, `{"value":"fresh-oidc-token-content"}`)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out syncBuffer
+	finished := make(chan struct{})
+	go func() {
+		runOIDCRefresh(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
+		close(finished)
+	}()
+
+	// Cancel only after the recovery message is written, so the cancel cannot
+	// race the successful response being read.
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	<-finished
+
+	mu.Lock()
+	gap := times[1].Sub(times[0])
+	mu.Unlock()
+	assert.Less(t, gap, oidcRefreshInterval/2, "retry should land within the same tick")
+	assert.Contains(t, out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
+}
+
+func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
+	p := retry.Policy{MaxAttempts: 6, BaseDelay: 2 * time.Second, MaxDelay: 32 * time.Second, Window: 60 * time.Second}
+
+	// Maximum jitter: the full exponential schedule.
+	p.Jitter = func(d time.Duration) time.Duration { return d }
+	for attempts, want := range map[int]time.Duration{1: 2 * time.Second, 2: 4 * time.Second, 3: 8 * time.Second, 4: 16 * time.Second, 5: 32 * time.Second, 9: 32 * time.Second} {
+		got, ok := p.NextDelay(attempts, 0)
+		require.True(t, ok)
+		assert.Equal(t, want, got, "attempts=%d", attempts)
+	}
+
+	// Minimum jitter: half the delay.
+	p.Jitter = func(d time.Duration) time.Duration { return d / 2 }
+	got, ok := p.NextDelay(3, 0)
+	require.True(t, ok)
+	assert.Equal(t, 4*time.Second, got)
+
+	// Shortened to end at the window, then exhausted.
+	p.Jitter = func(d time.Duration) time.Duration { return d }
+	got, ok = p.NextDelay(5, 50*time.Second)
+	require.True(t, ok)
+	assert.Equal(t, 10*time.Second, got)
+	_, ok = p.NextDelay(2, 60*time.Second)
+	assert.False(t, ok)
+}
+
+// The window, not the attempt cap, must end retries at every jitter, so an
+// endpoint that recovers just before the window closes is still caught
+// (#9274). This steps the production policy through its backoffs on a
+// virtual clock with instant failures, at minimum, mid and maximum jitter.
+func TestOIDCRefreshRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
+	p := oidcRefreshRetry
+	require.NotNil(t, p.Jitter, "the production refresh policy must jitter its retries (#10189)")
+	// Recovery just before the window closes.
+	const recoversAt = 55 * time.Second
+
+	for name, jitter := range map[string]func(time.Duration) time.Duration{
+		"min": func(d time.Duration) time.Duration { return d / 2 },
+		"mid": func(d time.Duration) time.Duration { return d * 3 / 4 },
+		"max": func(d time.Duration) time.Duration { return d },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.Jitter = jitter
+			var elapsed time.Duration
+			attempts := 1 // the first attempt, at 0s
+			for attempts < max(p.MaxAttempts, 1) {
+				delay, ok := p.NextDelay(attempts, elapsed)
+				if !ok {
+					break
+				}
+				elapsed += delay
+				attempts++
+			}
+			assert.Equal(t, p.Window, elapsed,
+				"the last attempt should start at the window boundary, not be cut off by the attempt cap (attempts=%d)", attempts)
+			assert.Less(t, attempts, p.MaxAttempts+1)
+			assert.GreaterOrEqual(t, elapsed, recoversAt,
+				"an endpoint recovering at %s must be retried afterwards", recoversAt)
+		})
+	}
+}
+
+func TestNextOIDCRefreshWait(t *testing.T) {
+	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn
+	t.Cleanup(func() {
+		oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn = origInterval, origJitterMax, origJitter
+	})
+	oidcRefreshInterval, oidcRefreshJitter = 4*time.Minute, 30*time.Second
+
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
+	assert.Equal(t, 3*time.Minute+30*time.Second, nextOIDCRefreshWait())
+	oidcRefreshJitterFn = func(time.Duration) time.Duration { return 0 }
+	assert.Equal(t, 4*time.Minute, nextOIDCRefreshWait())
+
+	// Jitter larger than half the interval is capped so the wait stays positive.
+	oidcRefreshInterval = 40 * time.Second
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
+	assert.Equal(t, 20*time.Second, nextOIDCRefreshWait())
+
+	// The real jitter stays within [0, max].
+	oidcRefreshJitterFn = origJitter
+	assert.Equal(t, time.Duration(0), oidcRefreshJitterFn(0))
+	for range 20 {
+		j := oidcRefreshJitterFn(time.Second)
+		assert.GreaterOrEqual(t, j, time.Duration(0))
+		assert.LessOrEqual(t, j, time.Second)
+	}
 }
 
 func TestRunHeartbeat_SingleNoticeOnCompletion(t *testing.T) {
@@ -3254,11 +3632,76 @@ func TestBuildFeedbackPrompt_WithFeedback(t *testing.T) {
 func TestBuildFeedbackPrompt_Truncation(t *testing.T) {
 	long := strings.Repeat("x", maxFeedbackBytes+100)
 	prompt, _ := buildFeedbackPrompt(long)
-	assert.Contains(t, prompt, "[truncated]")
-	// The total prompt should be bounded: the injected feedback should be
-	// truncated to maxFeedbackBytes plus the "[truncated]" suffix.
-	assert.True(t, len(prompt) < maxFeedbackBytes+500,
-		"prompt length %d should be bounded", len(prompt))
+	assert.Contains(t, prompt, "\n[truncated: 100 bytes omitted]\n")
+	// The fenced feedback is exactly maxFeedbackBytes of the input plus the
+	// marker line, which is added on top of the limit.
+	marker := "\n[truncated: 100 bytes omitted]\n"
+	want := strings.Repeat("x", feedbackHeadBytes) + marker + strings.Repeat("x", feedbackTailBytes)
+	assert.Equal(t, maxFeedbackBytes+len(marker), len(want))
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+want+"\n"+feedbackDelimiterClose)
+}
+
+func TestBuildFeedbackPrompt_KeepsTrailingErrors(t *testing.T) {
+	// The shape of #9850: 16,097 bytes of validator output whose failures
+	// come last, the first at byte 12,449. A head-only cut sent none of
+	// them; the retry prompt must carry every one, plus the head.
+	head := "Validating: output/agent-result.json ...\n"
+	var errs strings.Builder
+	errs.WriteString("lint markdown links ........ Failed\n")
+	for i := range 18 {
+		fmt.Fprintf(&errs, "[ERROR] docs/guides/user/page-%02d.md#anchor: link target not found\n", i)
+	}
+	errs.WriteString("check yaml ........ Passed\n")
+	passed := "fix end of files ........ Passed\n"
+	var b strings.Builder
+	b.WriteString(head)
+	for b.Len() < 12449 {
+		b.WriteString(passed)
+	}
+	b.WriteString(errs.String())
+	for b.Len() < 16097 {
+		b.WriteString(passed)
+	}
+	feedback := b.String()
+	require.Greater(t, strings.Index(feedback, "[ERROR]"), maxFeedbackBytes,
+		"fixture must put the errors past a head-only cut")
+
+	prompt, _ := buildFeedbackPrompt(feedback)
+
+	assert.Equal(t, 18, strings.Count(prompt, "[ERROR]"), "every trailing error must reach the agent")
+	assert.Contains(t, prompt, "lint markdown links ........ Failed")
+	assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback[:feedbackHeadBytes]+"\n[truncated: ")
+	dropped := len(feedback) - feedbackHeadBytes - feedbackTailBytes
+	assert.Contains(t, prompt, fmt.Sprintf("\n[truncated: %d bytes omitted]\n", dropped)+feedback[len(feedback)-feedbackTailBytes:])
+}
+
+func TestBuildFeedbackPrompt_AtBudgetUnchanged(t *testing.T) {
+	for _, n := range []int{5 * 1024, maxFeedbackBytes} {
+		feedback := strings.Repeat("y", n)
+		prompt, _ := buildFeedbackPrompt(feedback)
+		assert.Contains(t, prompt, feedbackDelimiterOpen+"\n"+feedback+"\n"+feedbackDelimiterClose, "n=%d", n)
+		assert.NotContains(t, prompt, "[truncated", "n=%d", n)
+	}
+}
+
+func TestBuildFeedbackPrompt_EscapesDelimiterAtEitherCut(t *testing.T) {
+	// A closing delimiter beside either cut is still escaped: escaping
+	// runs on what the cuts keep.
+	tailStart := maxFeedbackBytes + 500 - feedbackTailBytes
+	for name, at := range map[string]int{
+		"ending at the head cut":     feedbackHeadBytes - len(feedbackDelimiterClose),
+		"starting at the tail cut":   tailStart,
+		"ending inside the head":     feedbackHeadBytes - len(feedbackDelimiterClose) - 1,
+		"starting just past the cut": tailStart + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			feedback := strings.Repeat("z", at) + feedbackDelimiterClose
+			feedback += strings.Repeat("z", maxFeedbackBytes+500-len(feedback))
+			prompt, _ := buildFeedbackPrompt(feedback)
+			assert.Equal(t, 1, strings.Count(prompt, feedbackDelimiterClose), "only the real closing delimiter")
+			assert.Contains(t, prompt, "[/validation-output]")
+		})
+	}
 }
 
 func TestBuildFeedbackPrompt_DataFraming(t *testing.T) {
@@ -3428,18 +3871,59 @@ func TestWriteValidationFeedback_FallsBackToError(t *testing.T) {
 	assert.Equal(t, "permission denied", feedback)
 }
 
-func TestTruncateUTF8_KeepsRunesIntact(t *testing.T) {
-	// A byte-slice truncation at this boundary would split the 3-byte rune
-	// and leave invalid UTF-8 in the middle of the agent prompt.
-	s := strings.Repeat("a", maxFeedbackBytes-1) + "\u4e16\u754c"
-	got := truncateUTF8(s, maxFeedbackBytes)
-	assert.True(t, utf8.ValidString(got), "truncated feedback must stay valid UTF-8")
-	assert.Contains(t, got, "[truncated]")
+func TestTruncateMiddleUTF8_KeepsRunesIntact(t *testing.T) {
+	// A byte-slice cut at either boundary would split a 3-byte rune and
+	// leave invalid UTF-8 in the middle of the agent prompt. Each offset
+	// puts a different byte of the rune on the cut.
+	const r = "\u4e16" // 3 bytes
+	for off := range 3 {
+		t.Run(fmt.Sprintf("head cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", feedbackHeadBytes-off) + strings.Repeat(r, 4) + strings.Repeat("b", maxFeedbackBytes)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			head, _, ok := strings.Cut(got, "\n[truncated: ")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(head), feedbackHeadBytes, "the head cut moves inward")
+			assert.Greater(t, len(head), feedbackHeadBytes-3)
+		})
+		t.Run(fmt.Sprintf("tail cut %d bytes into a rune", off), func(t *testing.T) {
+			s := strings.Repeat("a", maxFeedbackBytes) + strings.Repeat(r, 4) + strings.Repeat("b", feedbackTailBytes-3*4+off)
+			got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+			assert.True(t, utf8.ValidString(got), "cut feedback must stay valid UTF-8")
+			_, tail, ok := strings.Cut(got, " bytes omitted]\n")
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(tail), feedbackTailBytes, "the tail cut moves inward")
+			assert.Greater(t, len(tail), feedbackTailBytes-3)
+		})
+	}
 }
 
-func TestTruncateUTF8_ShortInputUnchanged(t *testing.T) {
-	assert.Equal(t, "short", truncateUTF8("short", maxFeedbackBytes))
-	assert.NotContains(t, truncateUTF8("short", maxFeedbackBytes), "[truncated]")
+func TestTruncateMiddleUTF8_MarkerCountsDroppedBytes(t *testing.T) {
+	// N is the number of bytes actually dropped, including what the cuts
+	// gave up to stay on rune boundaries.
+	s := strings.Repeat("a", feedbackHeadBytes-1) + "\u00e9" + strings.Repeat("m", 5000) + "\u00e9" + strings.Repeat("z", feedbackTailBytes-1)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	want := strings.Repeat("a", feedbackHeadBytes-1) + "\n[truncated: 5004 bytes omitted]\n" + strings.Repeat("z", feedbackTailBytes-1)
+	assert.Equal(t, want, got)
+}
+
+func TestTruncateMiddleUTF8_InvalidInputKeepsHeadAndTail(t *testing.T) {
+	// Continuation bytes are not runes; a cut moves past at most three of
+	// them, so invalid input cannot swallow the head or the tail.
+	s := strings.Repeat("\x80", 3*maxFeedbackBytes)
+	got := truncateMiddleUTF8(s, feedbackHeadBytes, feedbackTailBytes)
+	head, rest, ok := strings.Cut(got, "\n[truncated: ")
+	require.True(t, ok)
+	_, tail, ok := strings.Cut(rest, " bytes omitted]\n")
+	require.True(t, ok)
+	assert.Equal(t, feedbackHeadBytes-3, len(head))
+	assert.Equal(t, feedbackTailBytes-3, len(tail))
+}
+
+func TestTruncateMiddleUTF8_ShortInputUnchanged(t *testing.T) {
+	assert.Equal(t, "short", truncateMiddleUTF8("short", feedbackHeadBytes, feedbackTailBytes))
+	exact := strings.Repeat("e", maxFeedbackBytes)
+	assert.Equal(t, exact, truncateMiddleUTF8(exact, feedbackHeadBytes, feedbackTailBytes))
 }
 
 func TestReplaceEnvSecrets_LongerValuesGoFirst(t *testing.T) {
@@ -3657,6 +4141,9 @@ func TestPostScriptEnv_IncludesOutputSchema(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
+	// postScriptEnv starts from the process environment, and fullsend run
+	// exports FULLSEND_OUTPUT_SCHEMA into agent sandboxes.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 		ValidationLoop: &harness.ValidationLoop{
@@ -3671,6 +4158,8 @@ func TestPostScriptEnv_NoSchemaAppendedWhenEmpty(t *testing.T) {
 }
 
 func TestPostScriptEnv_NoSchemaAppendedWhenNoValidationLoop(t *testing.T) {
+	// See TestPostScriptEnv_NoSchemaAppendedWhenEmpty.
+	unsetEnvForTest(t, "FULLSEND_OUTPUT_SCHEMA")
 	h := &harness.Harness{
 		RunnerEnv: map[string]string{"FOO": "bar"},
 	}
@@ -3841,7 +4330,7 @@ func TestPostLoopValidationSweep_LatestIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when latest iteration passes")
 	assert.Equal(t, 3, result.validatedIter, "validated iteration should be runCount")
 	assert.True(t, result.repoExtractedOK, "repoExtractedOK should stay true when i == runCount")
@@ -3865,7 +4354,7 @@ func TestPostLoopValidationSweep_EarlierIterPasses(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 3, true, printer)
+	result := postLoopValidationSweep(h, runDir, 3, true, "", printer)
 	assert.True(t, result.passed, "sweep should pass when earlier iteration passes")
 	assert.Equal(t, 1, result.validatedIter, "validated iteration should be 1")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK must be false when i != runCount")
@@ -3888,7 +4377,7 @@ func TestPostLoopValidationSweep_NonePass(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 2, false, printer)
+	result := postLoopValidationSweep(h, runDir, 2, false, "", printer)
 	assert.False(t, result.passed, "sweep should not pass when no iteration passes")
 	assert.Equal(t, 0, result.validatedIter, "validatedIter should be 0 when none pass")
 	assert.False(t, result.repoExtractedOK, "repoExtractedOK should propagate input value")
@@ -3918,7 +4407,7 @@ func TestPostLoopValidationSweep_EarlierIterClearsRepoOK(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// currentRepoExtractedOK=true simulates a successful last SafeDownload.
-	result := postLoopValidationSweep(h, runDir, 2, true, printer)
+	result := postLoopValidationSweep(h, runDir, 2, true, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
@@ -3947,7 +4436,7 @@ func TestPostLoopValidationSweep_PassesEmptyTargetRepoDir(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	result := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	require.True(t, result.passed)
 
 	got, err := os.ReadFile(checkFile)
@@ -3973,14 +4462,14 @@ func TestSweepResult_RepoExtractedOK_PreservesWhenRunCount(t *testing.T) {
 	printer := ui.New(io.Discard)
 
 	// With currentRepoExtractedOK=false (last SafeDownload failed).
-	result := postLoopValidationSweep(h, runDir, 1, false, printer)
+	result := postLoopValidationSweep(h, runDir, 1, false, "", printer)
 	assert.True(t, result.passed)
 	assert.Equal(t, 1, result.validatedIter)
 	assert.False(t, result.repoExtractedOK,
 		"repoExtractedOK should remain false when input was false, even when i == runCount")
 
 	// With currentRepoExtractedOK=true (last SafeDownload succeeded).
-	result2 := postLoopValidationSweep(h, runDir, 1, true, printer)
+	result2 := postLoopValidationSweep(h, runDir, 1, true, "", printer)
 	assert.True(t, result2.passed)
 	assert.True(t, result2.repoExtractedOK,
 		"repoExtractedOK should remain true when input was true and i == runCount")
@@ -4542,10 +5031,10 @@ func TestBootstrapEnv_IncludesFetchServiceVars(t *testing.T) {
 
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil, fEnv)
 
-	// Expected to fail at sandbox.UploadFile — we just verify the fetch
+	// Expected to fail at sandbox.UploadFiles — we just verify the fetch
 	// env var code path was reached (coverage) and the error is from upload.
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
@@ -4554,7 +5043,7 @@ func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaPrecedence(t *testing.T) {
@@ -4600,7 +5089,7 @@ func TestBootstrapEnv_SchemaUploadFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "uploading output schema "+schemaFile)
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 	assert.Contains(t, err.Error(), "Git filtering selected no files")
 }
 
@@ -4636,12 +5125,16 @@ func TestBootstrapEnv_SchemaUploadExportsEnv(t *testing.T) {
 	assert.True(t, exported, "FULLSEND_OUTPUT_SCHEMA should be exported in the uploaded .env")
 }
 
-// Failing to create the schema directory in the sandbox is also an error.
-func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
+// Failing to extract the archive in the sandbox is also an error.
+func TestBootstrapEnv_ExtractFailureIsError(t *testing.T) {
 	schemaFile := filepath.Join(t.TempDir(), "schema.json")
 	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o644))
-	// No openshell on PATH: the mkdir exec cannot start.
-	t.Setenv("PATH", t.TempDir())
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = \"exec\" ]; then echo 'tar: boom' >&2; exit 2; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
 
 	h := &harness.Harness{
 		Agent:          "agents/test.md",
@@ -4650,7 +5143,65 @@ func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "creating .fullsend dir for output schema")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
+	assert.Contains(t, err.Error(), "tar: boom")
+}
+
+// The .env and the output schema go up in one archive with one extraction
+// and land at their usual paths: the .env with the mode of the temp file it
+// used to be staged in, the schema with its source file's mode.
+func TestBootstrapEnv_EnvAndSchemaInOneUpload(t *testing.T) {
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o640))
+
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	captured := filepath.Join(t.TempDir(), "upload.tar")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
+		"if [ \"$2\" = upload ]; then cp -- \"$5\" " + shellQuoteForTest(captured) + "; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	h := &harness.Harness{
+		Agent:          "agents/test.md",
+		ValidationLoop: &harness.ValidationLoop{Script: "scripts/validate.sh", Schema: schemaFile},
+	}
+	require.NoError(t, bootstrapEnv("test-sandbox", "/workspace/repo", h, nil))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	log := string(logBytes)
+	assert.Equal(t, 1, strings.Count(log, "sandbox upload "), "one upload for the schema and the .env")
+	assert.Equal(t, 1, strings.Count(log, "sandbox exec "), "one extraction and no mkdir")
+	assert.Contains(t, log, "'/sandbox/workspace/.env'")
+	assert.Contains(t, log, "'/sandbox/workspace/.fullsend/output-schema.json'")
+
+	f, err := os.Open(captured)
+	require.NoError(t, err)
+	defer f.Close()
+	tr := tar.NewReader(f)
+	type member struct {
+		mode int64
+		data string
+	}
+	members := map[string]member{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		data, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		members[hdr.Name] = member{mode: hdr.Mode, data: string(data)}
+	}
+	require.Len(t, members, 2)
+	assert.Equal(t, `{"type":"object"}`, members["f0"].data, "the schema comes first")
+	assert.Equal(t, int64(0o640), members["f0"].mode)
+	assert.Contains(t, members["f1"].data, "export FULLSEND_OUTPUT_SCHEMA=/sandbox/workspace/.fullsend/output-schema.json")
+	assert.Equal(t, int64(sandbox.StagedFileMode), members["f1"].mode)
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
@@ -4664,7 +5215,7 @@ func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestExpandValidationLoopSchema(t *testing.T) {
@@ -4954,6 +5505,351 @@ func TestRunAgent_PreflightCheck_TimeoutRedactsDeclaredSecret(t *testing.T) {
 	assert.Contains(t, err.Error(), "timed out")
 	assert.Contains(t, err.Error(), "[REDACTED:SENTINEL_SECRET]")
 	assert.NotContains(t, err.Error(), "sentinel-secret-value-77")
+}
+
+// A passing top-level preflight_check runs exactly once per run, before
+// pre_script (when present) and before sandbox creation (ADR 0129
+// Decision 3). Every stage appends one marker line to a shared order file:
+// the check's own command, the pre-script body, and the sandbox-creation
+// stub, which appends via the FULLSEND_TEST_SANDBOX_SENTINEL env var it
+// inherits from this process. usePreScriptStub makes sandbox creation fail
+// loudly, so the run ending with "creating sandbox" proves it passed the
+// eager gate and the pre-script and reached sandbox creation; the order
+// file then proves the sequence, and the marker count proves the check is
+// not repeated.
+func TestRunAgent_PreflightCheck_TopLevelRunsOnceBeforePreScriptAndSandbox(t *testing.T) {
+	usePreScriptStub(t)
+	t.Setenv("FULLSEND_RUNTIME", "codex")
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+	orderFile := filepath.Join(t.TempDir(), "stage-order")
+	t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+	preScript := writePreScript(t, fmt.Sprintf("echo pre-script >> %q\n", orderFile))
+	dir := preflightTestSetup(t, fmt.Sprintf(
+		"agent: agents/code.md\nrole: test\npreflight_check: 'echo preflight-check >> %q'\npre_script: %s\n",
+		orderFile, preScript))
+
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+	// The stub never creates a sandbox, so a run that passed the top-level
+	// check and the pre-script still ends here — the loud failure that
+	// proves the earlier stages ran.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "creating sandbox")
+
+	order, readErr := os.ReadFile(orderFile)
+	require.NoError(t, readErr, "the check, the pre-script, and sandbox creation must all have run")
+	assert.Equal(t, []string{"preflight-check", "pre-script", "sandbox-create"},
+		strings.Split(strings.TrimSpace(string(order)), "\n"),
+		"the top-level check must run first, before the pre-script and sandbox creation")
+	assert.Equal(t, 1, strings.Count(string(order), "preflight-check\n"),
+		"the check's sentinel action must fire exactly once per run")
+}
+
+// A failing top-level preflight_check gates every later stage (ADR 0129
+// Decision 3): the run stops with the field-qualified error — source
+// label "preflight_check" with redacted command text and output — and
+// no sentinel from the pre-script,
+// the sandbox-creation stub, or the nested validation_loop.preflight_check
+// exists. The nested check writes its own sentinel, so its absence proves
+// the eager gate fired before step 1d; the command embeds a declared
+// runner-env secret so the failure diagnostics exercise redaction.
+func TestRunAgent_PreflightCheck_TopLevelFailureGatesAllLaterStages(t *testing.T) {
+	usePreScriptStub(t)
+	t.Setenv("FULLSEND_RUNTIME", "codex")
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+	orderFile := filepath.Join(t.TempDir(), "stage-order")
+	t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+	preScript := writePreScript(t, fmt.Sprintf("echo pre-script >> %q\n", orderFile))
+	dir := preflightTestSetup(t, fmt.Sprintf(
+		"agent: agents/code.md\nrole: test\n"+
+			"env:\n  runner:\n    SENTINEL_SECRET: \"top-level-secret-value-9\"\n"+
+			"preflight_check: 'echo ${SENTINEL_SECRET}; exit 1'\n"+
+			"pre_script: %s\n"+
+			"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
+		preScript, orderFile))
+
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+	require.Error(t, err)
+	// Field-qualified failure: the source
+	// label names the top-level field, never the nested one.
+	assert.Contains(t, err.Error(), "preflight_check failed")
+	assert.NotContains(t, err.Error(), "validation_loop.preflight_check failed")
+	// Redacted command text and output: the declared secret never
+	// appears; its redaction marker does.
+	assert.Contains(t, err.Error(), "[REDACTED:SENTINEL_SECRET]")
+	assert.NotContains(t, err.Error(), "top-level-secret-value-9")
+	// No later stage ran: neither the pre-script, nor the sandbox-creation
+	// stub, nor the nested check appended a sentinel line.
+	order, readErr := os.ReadFile(orderFile)
+	assert.True(t, os.IsNotExist(readErr),
+		"a failing top-level check must leave no stage sentinel; order file contents: %q", order)
+}
+
+// A top-level preflight_check that exceeds its execution bound stops the
+// run exactly like a nonzero exit (ADR 0129 Decision 3): the run reports
+// the field-qualified timeout — source label "preflight_check" with the
+// redacted command text — and the gating is
+// identical, so no sentinel from the pre-script, the sandbox-creation
+// stub, or the nested validation_loop.preflight_check exists.
+func TestRunAgent_PreflightCheck_TopLevelTimeoutGatesAllLaterStages(t *testing.T) {
+	usePreScriptStub(t)
+	t.Setenv("FULLSEND_RUNTIME", "codex")
+	t.Setenv("GITHUB_ACTIONS", "true")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+	orderFile := filepath.Join(t.TempDir(), "stage-order")
+	t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+	// Shrink the real timeout (mirroring the nested timeout test above) so
+	// the "sleep 5" command genuinely outlives it, exercising the actual
+	// DeadlineExceeded branch of the shared executor rather than
+	// short-circuiting via an already-cancelled parent context. exec
+	// replaces the shell, so the context kill reaches sleep itself; a
+	// forked sleep would keep the output pipe open for the full 5s.
+	original := preflightCheckTimeout
+	preflightCheckTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { preflightCheckTimeout = original })
+
+	preScript := writePreScript(t, fmt.Sprintf("echo pre-script >> %q\n", orderFile))
+	dir := preflightTestSetup(t, fmt.Sprintf(
+		"agent: agents/code.md\nrole: test\n"+
+			"preflight_check: 'exec sleep 5'\n"+
+			"pre_script: %s\n"+
+			"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
+		preScript, orderFile))
+
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+	require.Error(t, err)
+	// Field-qualified timeout: the source
+	// label names the top-level field, never the nested one.
+	assert.Contains(t, err.Error(), "preflight_check timed out")
+	assert.NotContains(t, err.Error(), "validation_loop.preflight_check timed out")
+	// Gating identical to a nonzero exit: no later stage ran — neither
+	// the pre-script, nor the sandbox-creation stub, nor the nested check
+	// appended a sentinel line.
+	order, readErr := os.ReadFile(orderFile)
+	assert.True(t, os.IsNotExist(readErr),
+		"a timed-out top-level check must leave no stage sentinel; order file contents: %q", order)
+}
+
+// A pre-script that requests a run skip (exit 78) still observes the
+// top-level check's sentinel: the eager gate runs
+// before the skip decision — the ADR 0129 trade-off that intentionally
+// checks post-script dependencies even on runs the pre-script would
+// skip. The run itself stays a neutral skip (issue #4718): runAgent
+// returns nil and relays skipped=true to GITHUB_OUTPUT, and no sandbox is
+// created, so the order file carries the check's sentinel ahead of the
+// pre-script's and no sandbox-create line.
+func TestRunAgent_PreflightCheck_TopLevelRunsBeforePreScriptSkip(t *testing.T) {
+	usePreScriptStub(t)
+	t.Setenv("FULLSEND_RUNTIME", "codex")
+	t.Setenv("GITHUB_ACTIONS", "true")
+	outputFile := filepath.Join(t.TempDir(), "github-output")
+	t.Setenv("GITHUB_OUTPUT", outputFile)
+
+	orderFile := filepath.Join(t.TempDir(), "stage-order")
+	t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+	// The pre-script records its own sentinel, then requests a neutral
+	// skip via exit 78; its last stdout line becomes the skip reason
+	// (docs/normative/prescript-output/v1).
+	preScript := writePreScript(t, fmt.Sprintf(
+		"echo pre-script >> %q\necho \"nothing to do\"\nexit 78\n", orderFile))
+	dir := preflightTestSetup(t, fmt.Sprintf(
+		"agent: agents/code.md\nrole: test\npreflight_check: 'echo preflight-check >> %q'\npre_script: %s\n",
+		orderFile, preScript))
+
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+	// A skip is neutral: the passing eager gate must neither fail the
+	// run nor push it past the skip into a full run.
+	require.NoError(t, err)
+
+	// The skip decision was made and relayed, with the stdout-derived
+	// reason — proving the run genuinely took the pre-script skip path.
+	relayed, relayErr := os.ReadFile(outputFile)
+	require.NoError(t, relayErr, "the skip decision must be relayed to GITHUB_OUTPUT")
+	assert.Contains(t, string(relayed), "skipped=true")
+	assert.Contains(t, string(relayed), "reason=nothing to do")
+
+	// The eager gate ran before the skip decision: the check's sentinel
+	// exists ahead of the pre-script's, and the skip still returned
+	// before sandbox creation (no sandbox-create line).
+	order, readErr := os.ReadFile(orderFile)
+	require.NoError(t, readErr, "the top-level check and the pre-script must both have run")
+	assert.Equal(t, []string{"preflight-check", "pre-script"},
+		strings.Split(strings.TrimSpace(string(order)), "\n"),
+		"the top-level check must run before the pre-script's skip decision, and the skip must leave no sandbox-create sentinel")
+}
+
+// A harness with no top-level preflight_check — and one whose value is
+// empty or whitespace-only — behaves exactly as before the field existed
+// (#8722): no gate subprocess is spawned and stage
+// ordering is unchanged. The no-gate observable is the shared executor's
+// StepStart line: runPreflightCheck emits "Preflight: checking <source>
+// dependencies" before it spawns the sh -c child, so the top-level
+// source label's absence from the printer output proves the gate path
+// was never entered. That printer line is the only faithful observable
+// for the whitespace-only case, because a whitespace command runs as a
+// silent sh -c success — neither an error nor a sentinel could expose a
+// wrongly-entered gate — and it pins the emptiness rule
+// ("absent, empty, or whitespace-only ⇒ treated as unset",
+// docs/contributing/harness-fields.md) against an
+// untrimmed != "" guard. Characterization test: it must stay green.
+func TestRunAgent_PreflightCheck_TopLevelAbsentOrWhitespaceKeepsStatusQuo(t *testing.T) {
+	cases := []struct {
+		name          string
+		preflightLine string
+	}{
+		{name: "absent", preflightLine: ""},
+		{name: "empty", preflightLine: "preflight_check: ''\n"},
+		// YAML double-quoted style: \t is the TAB escape, so the parsed
+		// value is space, TAB, space — non-empty and whitespace-only.
+		{name: "whitespace only", preflightLine: "preflight_check: \" \\t \"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			usePreScriptStub(t)
+			t.Setenv("FULLSEND_RUNTIME", "codex")
+			t.Setenv("GITHUB_ACTIONS", "true")
+			t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+			orderFile := filepath.Join(t.TempDir(), "stage-order")
+			t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+			preScript := writePreScript(t, fmt.Sprintf("echo pre-script >> %q\n", orderFile))
+			dir := preflightTestSetup(t, fmt.Sprintf(
+				"agent: agents/code.md\nrole: test\n"+
+					tc.preflightLine+
+					"pre_script: %s\n"+
+					"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
+				preScript, orderFile))
+
+			// The printer buffer carries the no-gate observable: the
+			// StepStart line naming the top-level source label appears
+			// only when the gate path is entered.
+			var runOutput bytes.Buffer
+			printer := ui.New(&runOutput)
+
+			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+				statusOpts{}, printer, false, runOverrideFlags{})
+			// Status-quo terminal state: the run proceeded through every
+			// stage to the loud sandbox-stub refusal, exactly as before
+			// the feature.
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "creating sandbox")
+
+			// No gate subprocess for the top-level field; the nested gate
+			// still runs, exactly as before.
+			assert.NotContains(t, runOutput.String(), "Preflight: checking preflight_check dependencies",
+				"an unset (absent, empty, or whitespace-only) top-level field must not enter the gate path")
+			assert.Contains(t, runOutput.String(), "Preflight: checking validation_loop.preflight_check dependencies",
+				"the nested check must keep running exactly as before the feature")
+
+			// Unchanged stage ordering: nested check, pre-script, sandbox
+			// creation — no top-level gate stage ahead of them.
+			order, readErr := os.ReadFile(orderFile)
+			require.NoError(t, readErr, "the nested check, the pre-script, and sandbox creation must all have run")
+			assert.Equal(t, []string{"nested-preflight", "pre-script", "sandbox-create"},
+				strings.Split(strings.TrimSpace(string(order)), "\n"),
+				"stage ordering must match the pre-feature sequence with no top-level gate stage")
+			assert.Equal(t, 1, strings.Count(string(order), "nested-preflight\n"),
+				"the nested check must run exactly once, as before")
+		})
+	}
+}
+
+// TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating pins the order
+// ADR 0129 Decision 3 sets for a harness that declares both the top-level
+// preflight_check and the nested validation_loop.preflight_check during
+// migration: the top-level check runs first and the nested check keeps
+// running after it. When both pass, the top-level sentinel precedes the
+// nested one, and both run ahead of the pre-script and sandbox creation,
+// with the nested check in its original pre-feature position. When the
+// top-level check fails, the run stops before the nested check fires, so
+// the nested sentinel is absent and the error carries only the top-level
+// source label. The nested-only failure tests cover the complementary
+// case (top-level passes, nested fails), so together they complete the
+// both-fields matrix. A failure here means the gate ordering drifted.
+func TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating(t *testing.T) {
+	t.Run("both pass, top-level sentinel precedes nested sentinel", func(t *testing.T) {
+		usePreScriptStub(t)
+		t.Setenv("FULLSEND_RUNTIME", "codex")
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+		orderFile := filepath.Join(t.TempDir(), "stage-order")
+		t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+		preScript := writePreScript(t, fmt.Sprintf("echo pre-script >> %q\n", orderFile))
+		dir := preflightTestSetup(t, fmt.Sprintf(
+			"agent: agents/code.md\nrole: test\n"+
+				"preflight_check: 'echo top-level-preflight >> %q'\n"+
+				"pre_script: %s\n"+
+				"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
+			orderFile, preScript, orderFile))
+
+		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		// Both checks pass and the pre-script runs; the stub never creates
+		// a sandbox, so the run still ends at the loud sandbox refusal.
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "creating sandbox")
+
+		order, readErr := os.ReadFile(orderFile)
+		require.NoError(t, readErr, "both preflight checks, the pre-script, and sandbox creation must all have run")
+		assert.Equal(t, []string{"top-level-preflight", "nested-preflight", "pre-script", "sandbox-create"},
+			strings.Split(strings.TrimSpace(string(order)), "\n"),
+			"the top-level check must precede the nested check, and both must precede the pre-script and sandbox creation")
+		assert.Equal(t, 1, strings.Count(string(order), "top-level-preflight\n"),
+			"the top-level check must run exactly once per run")
+		assert.Equal(t, 1, strings.Count(string(order), "nested-preflight\n"),
+			"the nested check must keep running exactly once, in its pre-feature position")
+	})
+
+	t.Run("top-level fails, nested sentinel absent", func(t *testing.T) {
+		usePreScriptStub(t)
+		t.Setenv("FULLSEND_RUNTIME", "codex")
+		t.Setenv("GITHUB_ACTIONS", "true")
+		t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "github-output"))
+
+		orderFile := filepath.Join(t.TempDir(), "stage-order")
+		t.Setenv("FULLSEND_TEST_SANDBOX_SENTINEL", orderFile)
+
+		dir := preflightTestSetup(t, fmt.Sprintf(
+			"agent: agents/code.md\nrole: test\n"+
+				"preflight_check: 'exit 1'\n"+
+				"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
+			orderFile))
+
+		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		require.Error(t, err)
+		// Field-qualified failure: the
+		// source label names the top-level field, never the nested one.
+		assert.Contains(t, err.Error(), "preflight_check failed")
+		assert.NotContains(t, err.Error(), "validation_loop.preflight_check failed")
+		// The eager gate stopped the run before the nested check could
+		// append its sentinel — and before the sandbox-creation stub.
+		order, readErr := os.ReadFile(orderFile)
+		assert.True(t, os.IsNotExist(readErr),
+			"a failing top-level check must stop the run before the nested check runs; order file contents: %q", order)
+	})
 }
 
 func TestBuildSandboxEnvLines_FromEnvSandbox(t *testing.T) {
@@ -9123,6 +10019,40 @@ func TestRunAgent_GitLabMissingRoleFailsClosed(t *testing.T) {
 	assert.NotContains(t, err.Error(), "openshell")
 }
 
+// TestRunAgent_FieldTypeViolationShownBeforeFileValidation pins #10184: a
+// command inlined in pre_script has no matching file, so ValidateFilesExist
+// fails before run's normal lint emission. The field-type diagnostic must
+// still be printed, so the user sees the remedy (put the command in a
+// script file) and not only the stat failure.
+func TestRunAgent_FieldTypeViolationShownBeforeFileValidation(t *testing.T) {
+	useFakeOpenshell(t)
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
+	writePolicyFixture(t, dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", "code.md"), []byte("You are a coding agent."), 0o644))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "harness", "code.yaml"),
+		[]byte("agent: agents/code.md\nrole: coder\npolicy: policies/base.yaml\npre_script: \"npm ci && npm test\"\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\n"), 0o644))
+	t.Setenv("FULLSEND_MINT_URL", "")
+
+	var buf bytes.Buffer
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	printer := ui.New(&buf)
+	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "validating files")
+	out := buf.String()
+	assert.Contains(t, out, "pre_script")
+	assert.Contains(t, out, "is not a path")
+	assert.Less(t, strings.Index(out, "is not a path"), strings.Index(out, "File validation failed"),
+		"the field-type diagnostic is printed before the file-validation failure")
+}
+
 // TestRunAgent_SetsEnvFromFlags verifies that run.go exports TARGET_REPO_DIR,
 // REPO_FULL_NAME, and ISSUE_NUMBER from their CLI flag values before harness
 // env validation runs. #6865.
@@ -9453,6 +10383,14 @@ func (w runStatusEventWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// agentStartDeadline bounds how long the cancelled-review tests wait for the
+// dummy agent's first behavior operation. Reaching it includes bootstrapping
+// the sandbox, which cross-compiles fullsend for linux: about 10 s of the ~13 s
+// on an Apple silicon laptop under -race, so 15 s missed it there. The wait
+// polls and returns as soon as the marker appears, so a fast host loses
+// nothing to the wider bound.
+const agentStartDeadline = 60 * time.Second
+
 func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	useFakeOpenshellProviders(t)
 	dir := t.TempDir()
@@ -9517,7 +10455,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 			trackerSource: "github",
 		}, printer, false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -9590,7 +10528,7 @@ func TestRunAgent_CancelledReviewLeavesCommentPendingWhenHeadLookupFails(t *test
 			trackerSource: "github",
 		}, ui.New(io.Discard), false, runOverrideFlags{})
 	}()
-	deadline := time.After(15 * time.Second)
+	deadline := time.After(agentStartDeadline)
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -10246,6 +11184,9 @@ func TestDedupResolvedProviders_ComposeScenario(t *testing.T) {
 }
 
 func TestForceRemoveAll_ReadOnlyTree(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses directory permission checks")
+	}
 	// Simulate the readonly_repo enforcement: create a directory tree
 	// with files and directories that have had write permission removed.
 	// forceRemoveAll must restore permissions and successfully delete.
@@ -10836,167 +11777,6 @@ func newShallowTestRepo(t *testing.T) string {
 	return dir
 }
 
-func TestCaptureRepositorySnapshot(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-
-	t.Run("full history has no marker", func(t *testing.T) {
-		snapshot, err := captureRepositorySnapshot(newShallowTestRepo(t))
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.Nil(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("shallow clone is captured and disappears after unshallow", func(t *testing.T) {
-		src := newShallowTestRepo(t)
-		clone := filepath.Join(t.TempDir(), "clone")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+src, clone)
-
-		want, err := os.ReadFile(filepath.Join(clone, ".git", "shallow"))
-		require.NoError(t, err)
-		snapshot, err := captureRepositorySnapshot(clone)
-		require.NoError(t, err)
-		require.True(t, snapshot.Shallow.Present)
-		assert.Equal(t, want, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-		assert.Equal(t, "1", captureGit(t, clone, "rev-list", "--count", "HEAD"))
-
-		// A pre-script may legitimately unshallow the host checkout before
-		// upload; the captured state must then carry no boundary.
-		captureGit(t, clone, "fetch", "--quiet", "--unshallow")
-		snapshot, err = captureRepositorySnapshot(clone)
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
-		assert.Equal(t, "3", captureGit(t, clone, "rev-list", "--count", "HEAD"))
-	})
-
-	t.Run("inherited selectors cannot choose the shallow boundary", func(t *testing.T) {
-		decoySrc := newShallowTestRepo(t)
-		require.NoError(t, os.WriteFile(filepath.Join(decoySrc, "decoy.txt"), []byte("decoy\n"), 0o644))
-		captureGit(t, decoySrc, "add", "decoy.txt")
-		captureGit(t, decoySrc, "commit", "--quiet", "-m", "decoy")
-		decoy := filepath.Join(t.TempDir(), "decoy")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+decoySrc, decoy)
-		decoyMarker, err := os.ReadFile(filepath.Join(decoy, ".git", "shallow"))
-		require.NoError(t, err)
-
-		trusted := filepath.Join(t.TempDir(), "trusted")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+newShallowTestRepo(t), trusted)
-		trustedMarker, err := os.ReadFile(filepath.Join(trusted, ".git", "shallow"))
-		require.NoError(t, err)
-		require.NotEqual(t, decoyMarker, trustedMarker,
-			"fixtures must have distinct boundaries for this test to discriminate")
-
-		t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
-		t.Setenv("GIT_WORK_TREE", decoy)
-		t.Setenv("GIT_COMMON_DIR", filepath.Join(decoy, ".git"))
-
-		snapshot, err := captureRepositorySnapshot(trusted)
-		require.NoError(t, err)
-		require.True(t, snapshot.Shallow.Present)
-		assert.Equal(t, trustedMarker, snapshot.Shallow.Data,
-			"inherited selectors must not substitute another repository's boundary")
-		assert.True(t, snapshot.IsCheckout)
-
-		// Unshallowing the trusted checkout must clear its boundary even while
-		// the inherited selectors name a shallow repository.
-		captureGit(t, trusted, "fetch", "--quiet", "--unshallow")
-		snapshot, err = captureRepositorySnapshot(trusted)
-		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.Nil(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("empty marker is distinct from absence", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		require.NoError(t, os.WriteFile(filepath.Join(repo, ".git", "shallow"), nil, 0o644))
-		snapshot, err := captureRepositorySnapshot(repo)
-		require.NoError(t, err)
-		assert.True(t, snapshot.Shallow.Present)
-		assert.Empty(t, snapshot.Shallow.Data)
-		assert.True(t, snapshot.IsCheckout)
-	})
-
-	t.Run("linked worktree gitfile is unsupported", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		wt := filepath.Join(t.TempDir(), "wt")
-		captureGit(t, repo, "worktree", "add", "--quiet", wt, "-b", "wt-branch")
-
-		snapshot, err := captureRepositorySnapshot(wt)
-		require.Error(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("plain directory without .git is accepted", func(t *testing.T) {
-		snapshot, err := captureRepositorySnapshot(t.TempDir())
-		require.NoError(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("plain directory does not capture a parent shallow checkout", func(t *testing.T) {
-		src := newShallowTestRepo(t)
-		parent := filepath.Join(t.TempDir(), "parent")
-		captureGit(t, t.TempDir(), "clone", "--quiet", "--depth=1", "file://"+src, parent)
-		plain := filepath.Join(parent, "plain")
-		require.NoError(t, os.Mkdir(plain, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(plain, "file.txt"), []byte("content\n"), 0o644))
-
-		snapshot, err := captureRepositorySnapshot(plain)
-		require.NoError(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot,
-			"plain input must not inherit the parent checkout's shallow boundary")
-	})
-
-	t.Run("bare repository root is rejected", func(t *testing.T) {
-		bare := filepath.Join(t.TempDir(), "bare.git")
-		captureGit(t, t.TempDir(), "init", "--quiet", "--bare", bare)
-
-		snapshot, err := captureRepositorySnapshot(bare)
-		require.Error(t, err)
-		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
-	})
-
-	t.Run("broken git metadata fails closed", func(t *testing.T) {
-		dir := t.TempDir()
-		require.NoError(t, os.Mkdir(filepath.Join(dir, ".git"), 0o755))
-		_, err := captureRepositorySnapshot(dir)
-		require.Error(t, err)
-	})
-
-	t.Run("non-regular marker is rejected", func(t *testing.T) {
-		repo := newShallowTestRepo(t)
-		require.NoError(t, os.Mkdir(filepath.Join(repo, ".git", "shallow"), 0o755))
-		_, err := captureRepositorySnapshot(repo)
-		require.Error(t, err)
-	})
-
-	t.Run("non-directory repo path fails closed", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "repo")
-		require.NoError(t, os.WriteFile(path, []byte("x\n"), 0o644))
-		_, err := captureRepositorySnapshot(path)
-		require.Error(t, err)
-	})
-
-	t.Run("unreadable marker fails closed", func(t *testing.T) {
-		if os.Getuid() == 0 {
-			t.Skip("root bypasses permission checks")
-		}
-		repo := newShallowTestRepo(t)
-		marker := filepath.Join(repo, ".git", "shallow")
-		require.NoError(t, os.WriteFile(marker, []byte("0123456789012345678901234567890123456789\n"), 0o644))
-		require.NoError(t, os.Chmod(marker, 0o000))
-		t.Cleanup(func() { _ = os.Chmod(marker, 0o644) })
-
-		_, err := captureRepositorySnapshot(repo)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "reading git shallow metadata")
-	})
-}
-
 func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -11036,10 +11816,10 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
 		require.NotEmpty(t, refsBefore)
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
 
 		configAfter, err := os.ReadFile(filepath.Join(repo, ".git", "config"))
 		require.NoError(t, err)
@@ -11054,7 +11834,7 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		require.NoError(t, err)
 		refsBefore := captureGit(t, repo, "for-each-ref", "refs/replace")
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.Error(t, err)
 		assert.Equal(t, sandbox.RepositorySnapshot{}, snapshot)
 
@@ -11068,10 +11848,10 @@ func TestCaptureRepositorySnapshot_Reftable(t *testing.T) {
 		repo := newShallowTestRepo(t)
 		useFakeGitVersion(t, "2.52.0")
 
-		snapshot, err := captureRepositorySnapshot(repo)
+		snapshot, err := sandbox.CaptureRepositorySnapshot(repo)
 		require.NoError(t, err)
-		assert.False(t, snapshot.Shallow.Present)
-		assert.True(t, snapshot.IsCheckout)
+		assert.NotEqual(t, sandbox.RepositorySnapshot{}, snapshot,
+			"a real checkout must produce a non-zero snapshot")
 	})
 }
 

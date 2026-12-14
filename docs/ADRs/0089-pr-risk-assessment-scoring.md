@@ -154,6 +154,10 @@ reads the risk assessment from the result JSON, applies a `risk/*` label
 comment. Risk level is informational only — it does not gate the review outcome.
 The protected-path check remains the sole blocking mechanism.
 
+> **Note:** The `risk/*` label spelling is amended to
+> `fs:review:risk/<level>` by
+> [ADR 0103](0103-default-agent-label-naming-convention.md).
+
 **Feature flag:** `REVIEW_RISK_ASSESSMENT_ENABLED` env var, default `true`.
 
 ## Consequences

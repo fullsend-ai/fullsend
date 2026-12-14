@@ -155,7 +155,7 @@ func TestCodexGatewayAuthSeed_Concurrent(t *testing.T) {
 }
 
 // The gateway auth.command prints the seeded placeholder and nothing else;
-// every other content fails the model call with no fallback.
+// every other content exits non-zero, with no fallback.
 func TestCodexGatewayAuthScript_Executes(t *testing.T) {
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, codexGatewayAuthScriptFile)
@@ -290,7 +290,8 @@ func TestCodexRuntimeBootstrap_GatewayProvider(t *testing.T) {
 	assert.Contains(t, string(cfg), "[model_providers."+codexGatewayProviderID+"]")
 	assert.Contains(t, string(cfg), `base_url = "`+testCodexGatewayBaseURL+`"`)
 	assert.Equal(t, codexGatewayAuthScriptSH, storedUpload(t, storeDir, r.codexGatewayAuthScriptPath()))
-	assert.Contains(t, readFileString(t, logPath), "chmod 755 '"+r.codexGatewayAuthScriptPath()+"'")
+	assert.Equal(t, os.FileMode(0o755), storedUploadMode(t, storeDir, r.codexGatewayAuthScriptPath()), "executable through the archive mode")
+	assert.NotContains(t, readFileString(t, logPath), "chmod")
 
 	held, ok := lookupRunnerHeldDigests(sb)
 	require.True(t, ok)

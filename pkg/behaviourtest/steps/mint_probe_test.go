@@ -7,8 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,10 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/env"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -509,6 +509,15 @@ func TestCheckMintProbePermissions(t *testing.T) {
 	delete(optional.GrantedPermissions, "packages")
 	assert.NoError(t, checkMintProbePermissions(optional, "coder", "write"))
 
+	// review's contents:write may be granted as contents:read while
+	// installations catch up, but never above the requested level.
+	downgraded := mintedResult("review", "write", "h")
+	downgraded.GrantedPermissions["contents"] = "read"
+	assert.NoError(t, checkMintProbePermissions(downgraded, "review", "write"))
+	upgraded := mintedResult("review", "read", "h")
+	upgraded.GrantedPermissions["contents"] = "write"
+	assert.ErrorContains(t, checkMintProbePermissions(upgraded, "review", "read"), "contents is write, want read")
+
 	missing := mintedResult("coder", "write", "h")
 	delete(missing.GrantedPermissions, "contents")
 	assert.ErrorContains(t, checkMintProbePermissions(missing, "coder", "write"), "missing contents:write")
@@ -671,7 +680,7 @@ func TestThenMintProbeHSTS(t *testing.T) {
 			subject: withHSTS(deniedResult(403, "role not allowed", host), hsts+"; includeSubDomains; preload", hsts),
 			want:    hsts, wantErr: "includeSubDomains"},
 		{name: "health response without the header", control: minted(), subject: withHSTS(mintedResult("triage", "write", host), hsts, ""),
-			want: hsts, wantErr: `mint probe subject: /health response has Strict-Transport-Security ""`},
+			want: hsts, wantErr: `mint probe subject: /health response (no HTTP status) has Strict-Transport-Security ""`},
 		{name: "no mint response", control: minted(),
 			subject: &world.MintProbeResult{Outcome: "error", Error: "transport", HealthHSTS: hsts},
 			want:    hsts, wantErr: "no /v1/token response"},
@@ -688,6 +697,146 @@ func TestThenMintProbeHSTS(t *testing.T) {
 	}
 
 	assert.ErrorContains(t, thenMintProbeHSTS(mintProbeTestWorld(nil, nil), hsts), "no completed request")
+}
+
+// TestMintProbe_PreviewMintHTML5xx covers #10471: a Cloudflare HTML 5xx
+// from a preview mint fails the probe steps as infrastructure, with the
+// HTTP status, error code and Ray ID in the message. A JSON 5xx from the
+// Worker, a 4xx, a missing header on a 2xx response and a mint off
+// *.workers.dev stay scenario.
+func TestMintProbe_PreviewMintHTML5xx(t *testing.T) {
+	const (
+		host       = "test-repo-07-mint-host"
+		hsts       = "max-age=31536000"
+		previewURL = "https://fs-pr-1-mint.example.workers.dev"
+		cfSummary  = "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD"
+	)
+	withHealth := func(r *world.MintProbeResult, status int, html, healthHSTS string) *world.MintProbeResult {
+		r.TokenHSTS, r.HealthHSTS, r.HealthStatus, r.HealthHTML = hsts, healthHSTS, status, html
+		return r
+	}
+	minted := func() *world.MintProbeResult { return withHealth(mintedResult("triage", "write", host), 200, "", hsts) }
+	tokenError := func(status int, message, html string) *world.MintProbeResult {
+		return withHealth(&world.MintProbeResult{Outcome: "error", Error: "http", HTTPStatus: status, Message: message,
+			TokenHTML: html, OIDCVerified: true}, 200, "", hsts)
+	}
+	probeAt := func(mintURL string, control, subject *world.MintProbeResult) *world.World {
+		w := probeWorld("approved", control, subject)
+		w.MintURL = mintURL
+		return w
+	}
+
+	t.Run("health", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mintURL string
+			subject *world.MintProbeResult
+			class   behaviourfail.Class
+			msg     string
+		}{
+			{name: "cloudflare page on /health", mintURL: previewURL,
+				subject: withHealth(mintedResult("triage", "write", host), 500, cfSummary, ""),
+				class:   behaviourfail.Infrastructure, msg: `/health response (HTTP 500, HTML error page: ` + cfSummary + `) has Strict-Transport-Security ""`},
+			{name: "empty header on a 200 /health", mintURL: previewURL,
+				subject: withHealth(mintedResult("triage", "write", host), 200, "", ""),
+				class:   behaviourfail.Scenario, msg: `/health response (HTTP 200) has Strict-Transport-Security ""`},
+			{name: "worker JSON 500 on /health", mintURL: previewURL,
+				subject: withHealth(mintedResult("triage", "write", host), 500, "", ""),
+				class:   behaviourfail.Scenario, msg: `/health response (HTTP 500) has`},
+			{name: "HTML 5xx without a Cloudflare error code on /health", mintURL: previewURL,
+				subject: withHealth(mintedResult("triage", "write", host), 502, "no Cloudflare error code, Ray ID 8f1c2a3b4d5e6f70-IAD", ""),
+				class:   behaviourfail.Scenario, msg: "HTTP 502, HTML error page: no Cloudflare error code"},
+			{name: "4xx page on /health", mintURL: previewURL,
+				subject: withHealth(mintedResult("triage", "write", host), 404, "Cloudflare Error 1042", ""),
+				class:   behaviourfail.Scenario, msg: "HTTP 404, HTML error page"},
+			{name: "cloudflare page off workers.dev", mintURL: "https://mint.example.test",
+				subject: withHealth(mintedResult("triage", "write", host), 500, cfSummary, ""),
+				class:   behaviourfail.Scenario, msg: cfSummary},
+			{name: "cloudflare page on /v1/token", mintURL: previewURL,
+				subject: func() *world.MintProbeResult {
+					r := tokenError(502, "HTML error page ("+cfSummary+")", cfSummary)
+					r.TokenHSTS = ""
+					return r
+				}(),
+				class: behaviourfail.Infrastructure, msg: `/v1/token response (HTTP 502, HTML error page: ` + cfSummary + `)`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := thenMintProbeHSTS(probeAt(tc.mintURL, minted(), tc.subject), hsts)
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tc.msg)
+				assert.Equal(t, tc.class, failclass.Classify(err))
+			})
+		}
+
+		// A Cloudflare page on one job does not hide a real header
+		// regression on the other: both are reported, and the failure
+		// stays scenario.
+		cfControl := withHealth(mintedResult("triage", "write", host), 500, cfSummary, "")
+		regressed := withHealth(deniedResult(401, "authentication failed", host), 200, "", hsts)
+		regressed.TokenHSTS = ""
+		err := thenMintProbeHSTS(probeAt(previewURL, cfControl, regressed), hsts)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "mint probe control: /health response (HTTP 500, HTML error page: "+cfSummary+")")
+		assert.ErrorContains(t, err, `mint probe subject: /v1/token response (HTTP 401) has Strict-Transport-Security ""`)
+		assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err))
+
+		// A job with no /v1/token response is no Cloudflare page.
+		noResponse := &world.MintProbeResult{Outcome: "error", Error: "transport", HealthStatus: 200}
+		err = thenMintProbeHSTS(probeAt(previewURL, cfControl, noResponse), hsts)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "no /v1/token response")
+		assert.ErrorContains(t, err, `mint probe subject: /health response (HTTP 200) has Strict-Transport-Security ""`,
+			"the /health check still runs for a job with no /v1/token response")
+		assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err))
+
+		// An HTML 5xx on /v1/token without a Cloudflare error code stays
+		// scenario.
+		noCode := tokenError(502, "HTML error page (no Cloudflare error code)", "no Cloudflare error code, Ray ID 8f1c2a3b4d5e6f70-IAD")
+		noCode.TokenHSTS = ""
+		err = thenMintProbeHSTS(probeAt(previewURL, minted(), noCode), hsts)
+		require.Error(t, err)
+		assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err))
+		assert.False(t, mintProbeTokenHTML5xx(noCode))
+
+		// Cloudflare pages on both jobs are still infrastructure.
+		cfSubject := withHealth(mintedResult("triage", "write", host), 503, cfSummary, "")
+		err = thenMintProbeHSTS(probeAt(previewURL, cfControl, cfSubject), hsts)
+		require.Error(t, err)
+		assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	})
+
+	t.Run("outcome", func(t *testing.T) {
+		cfError := tokenError(500, "HTML error page ("+cfSummary+")", cfSummary)
+		for _, tc := range []struct {
+			name             string
+			mintURL          string
+			control, subject *world.MintProbeResult
+			class            behaviourfail.Class
+		}{
+			{name: "cloudflare page on the subject", mintURL: previewURL, control: minted(), subject: cfError, class: behaviourfail.Infrastructure},
+			{name: "cloudflare page on the control", mintURL: previewURL, control: cfError, subject: minted(), class: behaviourfail.Infrastructure},
+			{name: "worker JSON 500", mintURL: previewURL, control: minted(), subject: tokenError(500, "internal error", ""), class: behaviourfail.Scenario},
+			{name: "cloudflare page off workers.dev", mintURL: "https://mint.example.test", control: minted(), subject: cfError, class: behaviourfail.Scenario},
+			{name: "no mint URL", control: minted(), subject: cfError, class: behaviourfail.Scenario},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := thenMintProbeOutcome(probeAt(tc.mintURL, tc.control, tc.subject), mintProbeOutcomeMinted)
+				require.Error(t, err)
+				assert.ErrorContains(t, err, "infrastructure failure (server)")
+				assert.Equal(t, tc.class, failclass.Classify(err))
+				if tc.class == behaviourfail.Infrastructure {
+					assert.ErrorContains(t, err, "HTTP 500: HTML error page ("+cfSummary+")")
+				}
+			})
+		}
+
+		// A 4xx HTML page is not a mint policy answer, but it is no 5xx.
+		denied := &world.MintProbeResult{Outcome: "denied", HTTPStatus: 401, Message: "HTML error page (Cloudflare Error 1020)",
+			TokenHTML: "Cloudflare Error 1020", OIDCVerified: true}
+		err := thenMintProbeOutcome(probeAt(previewURL, minted(), denied), mintProbeOutcomeHostDenied)
+		require.Error(t, err)
+		assert.Equal(t, behaviourfail.Scenario, failclass.Classify(err))
+	})
 }
 
 // --- Given / When steps ---
@@ -932,7 +1081,7 @@ func TestCleanupScenario_DeletesMintProbeHosts(t *testing.T) {
 			CreatedRepos: []string{"test-repo-07-mint-host", "test-repo-07-mint-unapproved", "test-repo-07", ""},
 		},
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scmDriver.deletedRepos, 2, "the leased repo and empty names are never deleted")
 	assert.Equal(t, deletedRepoRecord{owner: "org", repo: "test-repo-07-mint-host"}, scmDriver.deletedRepos[0])
@@ -956,14 +1105,16 @@ for a in "$@"; do
   if [[ "$prev" == -D ]]; then dump="$a"; fi
   prev="$a"
 done
-# write_headers STATUS HSTS writes a CRLF header block to the -D file,
-# preceded by FAKE_RETRY_BLOCK (an earlier attempt's block) when set.
+# write_headers STATUS HSTS [CONTENT-TYPE [CF-RAY]] writes a CRLF header
+# block to the -D file, preceded by FAKE_RETRY_BLOCK (an earlier attempt's
+# block) when set.
 write_headers() {
   [[ -n "$dump" ]] || return 0
   {
     if [[ -n "${FAKE_RETRY_BLOCK}" ]]; then printf '%b' "${FAKE_RETRY_BLOCK}"; fi
-    printf 'HTTP/2 %s\r\ncontent-type: application/json\r\n' "$1"
+    printf 'HTTP/2 %s\r\ncontent-type: %s\r\n' "$1" "${3:-application/json}"
     if [[ -n "$2" ]]; then printf 'Strict-Transport-Security: %s\r\n' "$2"; fi
+    if [[ -n "${4:-}" ]]; then printf 'cf-ray: %s\r\n' "$4"; fi
     printf '\r\n'
   } >"$dump"
 }
@@ -971,7 +1122,11 @@ case "$url" in
   */health)
     echo health >>"${FAKE_LOG}"
     [[ "${FAKE_HEALTH_FAIL}" == 1 ]] && exit 7
-    write_headers 200 "${FAKE_HEALTH_HSTS}"
+    write_headers "${FAKE_HEALTH_STATUS:-200}" "${FAKE_HEALTH_HSTS}" "${FAKE_HEALTH_CTYPE}" "${FAKE_HEALTH_CFRAY}"
+    body="${FAKE_HEALTH_BODY}"
+    [[ -n "$body" ]] || body='{"status":"ok"}'
+    if [[ -n "$out" ]]; then printf '%s' "$body" >"$out"; fi
+    printf '%s' "${FAKE_HEALTH_STATUS:-200}"
     ;;
   *audience=*)
     printf '%s' "${FAKE_OIDC_RESPONSE}"
@@ -982,7 +1137,7 @@ case "$url" in
     ;;
   */v1/token)
     echo mint >>"${FAKE_LOG}"
-    write_headers "${FAKE_MINT_STATUS}" "${FAKE_MINT_HSTS}"
+    write_headers "${FAKE_MINT_STATUS}" "${FAKE_MINT_HSTS}" "${FAKE_MINT_CTYPE}" "${FAKE_MINT_CFRAY}"
     printf '%s' "${FAKE_MINT_BODY}" >"$out"
     printf '%s' "${FAKE_MINT_STATUS}"
     ;;
@@ -1008,6 +1163,13 @@ type probeScriptRun struct {
 	healthHSTS string // Strict-Transport-Security of the /health response; "" omits it
 	healthFail bool   // the /health request fails in transport
 	retryBlock string // an earlier attempt's header block written before each response's
+
+	mintCType    string // Content-Type of the /v1/token response; "" is application/json
+	mintCFRay    string // cf-ray header of the /v1/token response; "" omits it
+	healthStatus string // HTTP status of the /health response; "" is 200
+	healthBody   string // body of the /health response; "" is the mint's JSON
+	healthCType  string // Content-Type of the /health response; "" is application/json
+	healthCFRay  string // cf-ray header of the /health response; "" omits it
 }
 
 // probeOIDC shapes the signed OIDC token and the signing keys the fake
@@ -1021,7 +1183,6 @@ type probeOIDC struct {
 
 type probeKeys struct {
 	published, other *rsa.PrivateKey
-	cert             []byte // DER certificate of the published key
 }
 
 var probeTestKeys = sync.OnceValue(func() *probeKeys {
@@ -1032,19 +1193,7 @@ var probeTestKeys = sync.OnceValue(func() *probeKeys {
 		}
 		return k
 	}
-	k := &probeKeys{published: gen(), other: gen()}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "probe-test-signing-key"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.published.PublicKey, k.published)
-	if err != nil {
-		panic(err)
-	}
-	k.cert = der
-	return k
+	return &probeKeys{published: gen(), other: gen()}
 })
 
 // signedProbeOIDC returns a GitHub-style RS256 OIDC token and the JWKS that
@@ -1089,7 +1238,10 @@ func signedProbeOIDC(t *testing.T, o probeOIDC) (token, jwks string) {
 	if !o.noJWKS {
 		b, err := json.Marshal(map[string]any{"keys": []map[string]any{{
 			"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "probe-test-kid",
-			"x5c": []string{base64.StdEncoding.EncodeToString(keys.cert)},
+			// Modulus and exponent only, as GitHub's newest signing keys
+			// are published (no x5c certificate chain).
+			"n": base64.RawURLEncoding.EncodeToString(keys.published.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(keys.published.E)).Bytes()),
 		}}})
 		require.NoError(t, err)
 		jwks = string(b)
@@ -1147,6 +1299,12 @@ func runMintProbeScript(t *testing.T, tc probeScriptRun) (*world.MintProbeResult
 		"FAKE_HEALTH_HSTS="+tc.healthHSTS,
 		"FAKE_HEALTH_FAIL="+map[bool]string{true: "1", false: "0"}[tc.healthFail],
 		"FAKE_RETRY_BLOCK="+tc.retryBlock,
+		"FAKE_MINT_CTYPE="+tc.mintCType,
+		"FAKE_MINT_CFRAY="+tc.mintCFRay,
+		"FAKE_HEALTH_STATUS="+tc.healthStatus,
+		"FAKE_HEALTH_BODY="+tc.healthBody,
+		"FAKE_HEALTH_CTYPE="+tc.healthCType,
+		"FAKE_HEALTH_CFRAY="+tc.healthCFRay,
 	)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
@@ -1371,5 +1529,107 @@ func TestMintProbeWorkflowScript_RecordsHSTS(t *testing.T) {
 		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
 			mintHSTS: hsts + "; " + strings.Repeat("a", 200), healthHSTS: hsts})
 		assert.Empty(t, res.TokenHSTS)
+	})
+}
+
+// probeCloudflarePage is an excerpt of the error page Cloudflare serves in
+// front of a Worker that threw (#10471).
+const probeCloudflarePage = `<!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<head><title>Worker threw exception | fs-pr-1-mint.example.workers.dev | Cloudflare</title></head>
+<body>
+<h1><span data-translate="error">Error</span>
+<span class="cf-error-code">1101</span></h1>
+<span class="cf-footer-item">Cloudflare Ray ID: <strong class="font-semibold">8f1c2a3b4d5e6f70</strong></span>
+</body>
+</html>`
+
+// TestMintProbeWorkflowScript_RecordsHTMLErrors covers the /health status
+// and the summaries of HTML responses the probe records (#10471).
+func TestMintProbeWorkflowScript_RecordsHTMLErrors(t *testing.T) {
+	for _, tool := range []string{"jq", "openssl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	const hsts = "max-age=31536000"
+
+	t.Run("mint JSON responses", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			mintHSTS: hsts, healthHSTS: hsts})
+		assert.Equal(t, 200, res.HealthStatus)
+		assert.Empty(t, res.HealthHTML)
+		assert.Empty(t, res.TokenHTML)
+	})
+	t.Run("cloudflare page on /health", func(t *testing.T) {
+		res, _, out := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			mintHSTS: hsts, healthStatus: "500", healthBody: probeCloudflarePage, healthCType: "text/html; charset=UTF-8",
+			healthCFRay: "8f1c2a3b4d5e6f70-IAD"})
+		assert.Equal(t, "minted", res.Outcome)
+		assert.Equal(t, 500, res.HealthStatus)
+		assert.Equal(t, "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD", res.HealthHTML)
+		assert.Empty(t, res.HealthHSTS)
+		assert.NotContains(t, out, "8f1c2a3b4d5e6f70", "the summary is kept in the artifact, not the step log")
+	})
+	t.Run("page detected without content type, ray from the page", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "503", healthBody: "\n" + probeCloudflarePage, healthCType: "application/octet-stream"})
+		assert.Equal(t, 503, res.HealthStatus)
+		assert.Equal(t, "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70", res.HealthHTML)
+	})
+	t.Run("page without a code", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "502", healthBody: "<html><body>bad gateway</body></html>", healthCType: "text/html"})
+		assert.Equal(t, "no Cloudflare error code or Ray ID", res.HealthHTML)
+
+		res, _, _ = runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "502", healthBody: "<html><body>bad gateway</body></html>", healthCType: "text/html",
+			healthCFRay: "8f1c2a3b4d5e6f70-IAD"})
+		assert.Equal(t, "no Cloudflare error code, Ray ID 8f1c2a3b4d5e6f70-IAD", res.HealthHTML)
+		assert.False(t, mintProbeHealthHTML5xx(res), "an HTML 5xx without a Cloudflare error code stays scenario")
+	})
+	t.Run("text error code inside the page", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "500", healthBody: "<html><body>error code: 1102</body></html>", healthCType: "text/html"})
+		assert.Equal(t, "Cloudflare Error 1102", res.HealthHTML)
+		assert.True(t, mintProbeHealthHTML5xx(res))
+	})
+	t.Run("header form error code", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "500", healthBody: "<html><h1>Error 1101 Ray ID: 8f1c2a3b4d5e6f70</h1></html>", healthCType: "text/html"})
+		assert.Equal(t, "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70", res.HealthHTML)
+	})
+	t.Run("text/plain error code is not a page", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "500", healthBody: "error code: 1101", healthCType: "text/plain"})
+		assert.Equal(t, 500, res.HealthStatus)
+		assert.Empty(t, res.HealthHTML)
+	})
+	t.Run("unsafe cf-ray header falls back to the page", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok",
+			healthStatus: "500", healthBody: probeCloudflarePage, healthCType: "text/html", healthCFRay: "abc::error::x"})
+		assert.Equal(t, "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70", res.HealthHTML)
+	})
+	t.Run("health request failure", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "200", mintBody: probeMintedBody, revoke: "ok", healthFail: true})
+		assert.Zero(t, res.HealthStatus)
+		assert.Empty(t, res.HealthHTML)
+	})
+	t.Run("cloudflare page on /v1/token", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "500", mintBody: probeCloudflarePage, revoke: "ok",
+			mintCType: "text/html; charset=UTF-8", mintCFRay: "8f1c2a3b4d5e6f70-IAD"})
+		assert.Equal(t, "error", res.Outcome)
+		assert.Equal(t, "http", res.Error)
+		assert.Equal(t, 500, res.HTTPStatus)
+		assert.Equal(t, "Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD", res.TokenHTML)
+		assert.Equal(t, "HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD)", res.Message)
+		assert.True(t, mintProbeTokenHTML5xx(res))
+	})
+	t.Run("worker JSON 500 on /v1/token", func(t *testing.T) {
+		res, _, _ := runMintProbeScript(t, probeScriptRun{mintStatus: "500", mintBody: `{"error":"internal error"}`, revoke: "ok"})
+		assert.Equal(t, "http", res.Error)
+		assert.Empty(t, res.TokenHTML)
+		assert.Equal(t, "internal error", res.Message)
+		assert.False(t, mintProbeTokenHTML5xx(res))
 	})
 }

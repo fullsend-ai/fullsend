@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -86,6 +87,78 @@ func TestLoadRunnerSecrets_MalformedFileIsStillDeleted(t *testing.T) {
 	assert.NoFileExists(t, path)
 	_, present := os.LookupEnv(runnerSecretsFileEnv)
 	assert.False(t, present)
+}
+
+// A Vault-supplied bundle replaces the native one, so a malformed or
+// unreadable native bundle must not fail the run (ADR 0155). Taking the
+// bundle still removes the variables and file up front; only parse reports
+// the problem.
+func TestTakeRunnerSecretsBundle_DefersNativeFailures(t *testing.T) {
+	t.Run("malformed file", func(t *testing.T) {
+		path := writeRunnerSecretsFile(t, `not-json-secret-value`)
+		native := takeRunnerSecretsBundle()
+		assert.NoError(t, native.err)
+		assert.NoFileExists(t, path)
+		_, present := os.LookupEnv(runnerSecretsFileEnv)
+		assert.False(t, present)
+
+		got, err := applyVaultRunnerSecrets(map[string]string{runnerSecretsEnv: `{"DEPLOY_KEY":"vault-bundle-deploy-key"}`}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"DEPLOY_KEY": "vault-bundle-deploy-key"}, got)
+
+		_, err = native.parse()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), runnerSecretsFileEnv+" must hold a JSON object")
+	})
+	t.Run("unreadable file", func(t *testing.T) {
+		writeRunnerSecretsFile(t, `{}`)
+		t.Setenv(runnerSecretsFileEnv, filepath.Join(t.TempDir(), "absent.json"))
+		native := takeRunnerSecretsBundle()
+		require.Error(t, native.err)
+		_, present := os.LookupEnv(runnerSecretsFileEnv)
+		assert.False(t, present)
+		_, err := native.parse()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reading the "+runnerSecretsFileEnv+" file")
+	})
+	t.Run("conflicting variables", func(t *testing.T) {
+		path := writeRunnerSecretsFile(t, `{"JIRA_API_TOKEN":"jira-token-value"}`)
+		t.Setenv(runnerSecretsEnv, `{"OTHER_KEY":"other-token-value"}`)
+		native := takeRunnerSecretsBundle()
+		assert.NoFileExists(t, path)
+		_, present := os.LookupEnv(runnerSecretsEnv)
+		assert.False(t, present)
+		_, err := native.parse()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not both")
+	})
+	t.Run("nothing delivered", func(t *testing.T) {
+		t.Setenv(runnerSecretsEnv, "")
+		require.NoError(t, os.Unsetenv(runnerSecretsEnv))
+		got, err := takeRunnerSecretsBundle().parse()
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+}
+
+// A bundle file that cannot be deleted leaves plaintext secrets on disk, so
+// takeRunnerSecretsBundle records it as a cleanup failure, apart from the
+// content failures a Vault-supplied bundle may ignore.
+func TestTakeRunnerSecretsBundle_CleanupFailureIsSeparate(t *testing.T) {
+	// A non-empty directory cannot be read as a file or removed.
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "keep"), []byte("x"), 0o600))
+	t.Setenv(runnerSecretsFileEnv, dir)
+
+	native := takeRunnerSecretsBundle()
+	require.Error(t, native.cleanupErr)
+	assert.Contains(t, native.cleanupErr.Error(), "deleting the "+runnerSecretsFileEnv+" file")
+	_, present := os.LookupEnv(runnerSecretsFileEnv)
+	assert.False(t, present)
+
+	_, err := native.parse()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deleting the "+runnerSecretsFileEnv+" file")
 }
 
 func TestLoadRunnerSecrets_MissingFileFails(t *testing.T) {
@@ -357,6 +430,7 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		Name string            `yaml:"name"`
 		Env  map[string]string `yaml:"env"`
 		With map[string]any    `yaml:"with"`
+		Run  string            `yaml:"run"`
 	}
 	stepEnvKeys := func(steps []step, keep func(step) bool) []string {
 		var keys []string
@@ -366,6 +440,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 					keys = append(keys, k)
 				}
 			}
+		}
+		return keys
+	}
+	// githubEnvExportedNames returns the variable names a run script writes to
+	// $GITHUB_ENV, e.g. printf 'JIRA_BASE_URL=%s\n' ... >> "${GITHUB_ENV}".
+	// Those names are set on every later step in the same job, including the
+	// harness-run step, even though they do not appear in its literal env block.
+	githubEnvExport := regexp.MustCompile(`(?m)(?:echo|printf)\s+['"]?([A-Za-z_][A-Za-z0-9_]*)=[^\n]*>>\s*"?\$\{?GITHUB_ENV`)
+	githubEnvExportedNames := func(run string) []string {
+		var keys []string
+		for _, m := range githubEnvExport.FindAllStringSubmatch(run, -1) {
+			keys = append(keys, m[1])
 		}
 		return keys
 	}
@@ -380,7 +466,18 @@ func TestRunnerSecretNameRefused_CoversWorkflowSetNames(t *testing.T) {
 		}
 		require.NoError(t, yaml.Unmarshal(raw, &doc), wf)
 		for _, job := range doc.Jobs {
-			names = append(names, stepEnvKeys(job.Steps, func(st step) bool { _, ok := st.With["agent"]; return ok })...)
+			harnessRun := func(st step) bool { _, ok := st.With["agent"]; return ok }
+			names = append(names, stepEnvKeys(job.Steps, harnessRun)...)
+			// A step that exports a name to GITHUB_ENV sets it on every later
+			// step, so include exports from steps before the harness-run step.
+			for i, st := range job.Steps {
+				if !harnessRun(st) {
+					continue
+				}
+				for _, prev := range job.Steps[:i] {
+					names = append(names, githubEnvExportedNames(prev.Run)...)
+				}
+			}
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
@@ -494,6 +591,9 @@ func TestValidateRunnerSecretRefs(t *testing.T) {
 		"host_files[0].src":               {HostFiles: []harness.HostFile{{Src: "/tmp/${X}", Dest: "/d"}}},
 		"validation_loop.schema":          {ValidationLoop: &harness.ValidationLoop{Script: "s", Schema: "${X}"}},
 		"validation_loop.preflight_check": {ValidationLoop: &harness.ValidationLoop{Script: "s", PreflightCheck: "echo ${X}"}},
+		// The top-level preflight_check follows the same refusal rule
+		// (ADR 0136).
+		"preflight_check": {PreflightCheck: "echo ${X}"},
 	}
 	for source, h := range refused {
 		t.Run(source, func(t *testing.T) {
@@ -502,6 +602,20 @@ func TestValidateRunnerSecretRefs(t *testing.T) {
 			assert.Contains(t, err.Error(), source+" references runner secret X")
 		})
 	}
+
+	// The top-level refusal is field-qualified: it reports under the
+	// top-level field's own name — never the nested field's label — and
+	// names every refused secret, brace or bare form.
+	t.Run("preflight_check names every refused secret", func(t *testing.T) {
+		two := map[string]string{"X": "value-123456", "Y": "value-654321"}
+		h := &harness.Harness{PreflightCheck: "echo ${X} $Y"}
+		err := validateRunnerSecretRefs(h, two)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "preflight_check references runner secret X")
+		assert.Contains(t, err.Error(), "preflight_check references runner secret Y")
+		assert.NotContains(t, err.Error(), "validation_loop.preflight_check",
+			"the top-level gate reports under its own field name")
+	})
 
 	// A destination key with '=' would let the child read a different
 	// variable name than the one the reserved-name check saw.
@@ -649,15 +763,35 @@ func TestChildScriptEnv_StripsRunnerSecretsBundle(t *testing.T) {
 // declares harnessExtra and runs preScriptBody before skipping.
 func newRunnerSecretHarnessDir(t *testing.T, harnessExtra, preScriptBody string) string {
 	t.Helper()
+	return newRunnerSecretAgentHarnessDir(t, "code", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDir is newRunnerSecretHarnessDir with the agent
+// name parameterized, so a test can run its fixture harness under another
+// built-in agent name (retro, for instance) and still resolve it from the
+// local config instead of the fullsend-ai/agents fallback.
+func newRunnerSecretAgentHarnessDir(t *testing.T, agent, harnessExtra, preScriptBody string) string {
+	t.Helper()
+	return newRunnerSecretAgentHarnessDirWithRole(t, agent, "test", harnessExtra, preScriptBody)
+}
+
+// newRunnerSecretAgentHarnessDirWithRole is newRunnerSecretAgentHarnessDir
+// with the harness role parameterized, independent of the agent name:
+// dispatch keys its Jira credential forwarding on the role (matrix.role),
+// so a fixture must be able to register role: retro for the summary_only
+// exemption, or run an agent under a non-retro role to pin that the
+// exemption does not reach it (#9860 review).
+func newRunnerSecretAgentHarnessDirWithRole(t *testing.T, agent, role, harnessExtra, preScriptBody string) string {
+	t.Helper()
 	dir := t.TempDir()
 	writePolicyFixture(t, dir)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", "code.md"), []byte("You are a coding agent."), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/code.yaml\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agents", agent+".md"), []byte("You are a coding agent."), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/"+agent+".yaml\n"), 0o644))
 	body := preScriptBody + `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"` + "\n"
-	harnessYAML := "agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "code.yaml"), []byte(harnessYAML), 0o644))
+	harnessYAML := "agent: agents/" + agent + ".md\nrole: " + role + "\npolicy: policies/base.yaml\npre_script: " + writePreScript(t, body) + "\n" + harnessExtra
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", agent+".yaml"), []byte(harnessYAML), 0o644))
 	return dir
 }
 

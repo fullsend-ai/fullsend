@@ -3,7 +3,11 @@ package scaffold
 import (
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // InstallFile is a file to commit during install.
@@ -33,10 +37,67 @@ func PerRepoThinCallerPaths() []string {
 	return out
 }
 
-// CollectPerRepoInstallFiles gathers files for per-repo installation.
-func CollectPerRepoInstallFiles(vendored bool, upstreamRef, upstreamTag string) (InstallFiles, error) {
-	opts := RenderOptionsForInstall(vendored, upstreamRef, upstreamTag)
+// ForkPRStubPath is where a GitHub per-repo install puts the fork pull
+// request stub workflow. The stub runs on fork pull request events with no
+// permissions and no secrets; the shim's workflow_run trigger then resolves
+// the pull request from the default branch.
+const ForkPRStubPath = ".github/workflows/fullsend-fork-pr.yaml"
 
+// ForkPRStubTemplate is the stub's template in the fullsend-repo scaffold.
+const ForkPRStubTemplate = "templates/fork-pr-per-repo.yaml"
+
+// ForkPRStubWorkflowName is the stub's workflow name, which the shim's
+// workflow_run trigger lists.
+const ForkPRStubWorkflowName = "fullsend-fork-pr"
+
+// RenderForkPRStub renders the fork pull request stub template content for
+// installation at ForkPRStubPath, with the managed header.
+func RenderForkPRStub(raw []byte, opts RenderOptions) (InstallFile, error) {
+	rendered, err := RenderTemplate(ForkPRStubTemplate, raw, opts)
+	if err != nil {
+		return InstallFile{}, fmt.Errorf("rendering fork pull request stub: %w", err)
+	}
+	return InstallFile{
+		Path:    ForkPRStubPath,
+		Content: PrependManagedHeader(ForkPRStubPath, rendered),
+		Mode:    "100644",
+	}, nil
+}
+
+// ShimReferencesForkPRStub reports whether a shim workflow triggers on
+// workflow_run for the fork pull request stub. A shim from a release before
+// the stub existed does not, and such an install does not need the stub.
+// Content that does not parse does not reference it.
+func ShimReferencesForkPRStub(shim []byte) bool {
+	var doc struct {
+		On map[string]yaml.Node `yaml:"on"`
+	}
+	if err := yaml.Unmarshal(shim, &doc); err != nil {
+		return false
+	}
+	node, ok := doc.On["workflow_run"]
+	if !ok {
+		return false
+	}
+	var trigger struct {
+		Workflows []string `yaml:"workflows"`
+	}
+	if err := node.Decode(&trigger); err != nil {
+		return false
+	}
+	return slices.Contains(trigger.Workflows, ForkPRStubWorkflowName)
+}
+
+// CollectPerRepoInstallFiles gathers files for per-repo installation whose
+// non-vendored callers reference config.DefaultUpstreamRepo.
+func CollectPerRepoInstallFiles(vendored bool, upstreamRef, upstreamTag string) (InstallFiles, error) {
+	return CollectPerRepoInstallFilesWith(RenderOptionsForInstall(vendored, upstreamRef, upstreamTag))
+}
+
+// CollectPerRepoInstallFilesWith gathers files for per-repo installation
+// rendered with opts, including the reusable workflow repository
+// (opts.UpstreamRepo) non-vendored callers reference.
+func CollectPerRepoInstallFilesWith(opts RenderOptions) (InstallFiles, error) {
 	shimRaw, err := PerRepoShimTemplate()
 	if err != nil {
 		return nil, fmt.Errorf("loading per-repo shim template: %w", err)
@@ -51,6 +112,16 @@ func CollectPerRepoInstallFiles(vendored bool, upstreamRef, upstreamTag string) 
 		Content: PrependManagedHeader(".github/workflows/fullsend.yaml", shimRendered),
 		Mode:    "100644",
 	}}
+
+	stubRaw, err := FullsendRepoFile(ForkPRStubTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("loading fork pull request stub template: %w", err)
+	}
+	stub, err := RenderForkPRStub(stubRaw, opts)
+	if err != nil {
+		return nil, err
+	}
+	files = append(files, stub)
 
 	// Install thin caller workflows that are dispatched externally
 	// (e.g. prioritize.yml receives dispatches from the org-level
@@ -102,6 +173,7 @@ func CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags []strin
 	versionMarker := FormatVersionMarker(upstreamRef, upstreamTag)
 	fullsendVersion := ResolveFullsendVersion(upstreamRef, upstreamTag)
 	runnerImageTag := ResolveRunnerImageTag(upstreamRef, upstreamTag)
+	controlOnAgentRunners := ControlJobsOnAgentRunners(agentRunnerTags, controlRunnerTags)
 	var files InstallFiles
 	err := WalkGitLabPerRepo(func(path string, content []byte) error {
 		if path == ".fullsend/config.yaml" || path == ".gitignore" || path == ".gitlab-ci.yml" {
@@ -110,7 +182,7 @@ func CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags []strin
 		rendered := strings.ReplaceAll(string(content), "__AGENT_RUNNER_TAGS__", agentTagYAML)
 		rendered = strings.ReplaceAll(rendered, "__CONTROL_RUNNER_TAGS__", controlTagYAML)
 		rendered = strings.ReplaceAll(rendered, "__FULLSEND_VERSION__", fullsendVersion)
-		rendered = RenderRunnerImageTag(rendered, runnerImageTag)
+		rendered = RenderRunnerImageTag(rendered, runnerImageTag, controlOnAgentRunners)
 		// Embed a version marker in the pipeline wrapper so that
 		// extractWorkflowRef (via glWorkflowRefPattern) can detect
 		// the installed version for status and upgrade operations.
@@ -195,9 +267,17 @@ func ResolveFullsendVersion(upstreamRef, upstreamTag string) string {
 }
 
 // RunnerImageRepository is the image the GitLab CI templates run their
-// poll, dispatcher, and agent jobs in. Only Fullsend's runner-image
-// workflow publishes to it.
+// agent jobs in, and their control jobs when ControlImageRef selects it.
+// Only Fullsend's runner-image workflow publishes to it.
 const RunnerImageRepository = "ghcr.io/fullsend-ai/fullsend-runner"
+
+// ControlImageRepository is the slim image the GitLab CI templates run
+// their control jobs (the poll and webhook dispatcher jobs) in (#9527). It
+// carries the runner image's fullsend binary plus the few tools the control
+// job scripts call, so control jobs on runners that pull images cold do not
+// pull the full runner image. It is published under the same tags as
+// RunnerImageRepository, by the same workflow.
+const ControlImageRepository = "ghcr.io/fullsend-ai/fullsend-control"
 
 // Runner image tags that are not release versions. RunnerImageLatestTag
 // is published only for non-prerelease release tags, so it tracks
@@ -256,13 +336,105 @@ func IsRunnerImageTag(tag string) bool {
 	return runnerReleaseRefPattern.MatchString("v" + tag)
 }
 
-// RenderRunnerImageTag renders tag into the runner image references of a
-// GitLab CI template. Besides the placeholder, it rewrites the legacy
-// hardcoded ":dev" reference so templates fetched from an older pinned
-// ref also run the image matching that ref instead of tracking main.
-func RenderRunnerImageTag(content, tag string) string {
+// ControlJobsOnAgentRunners reports whether the GitLab control jobs can run
+// on the agent (sandbox) runners: every control runner tag is also an agent
+// runner tag. GitLab runs a job only on a runner that has all of the job's
+// tags, so when the control tags are a subset of the agent tags, control jobs
+// can land on the sandbox runner fleet. Like the repos install overlap
+// warning built on it, this sees only the configured tags and assumes the
+// sandbox runners carry no tags beyond the agent tags. Either set being empty
+// is false: an unset control_runner_tags renders tags: [] and never inherits
+// the agent tags.
+func ControlJobsOnAgentRunners(agentRunnerTags, controlRunnerTags []string) bool {
+	if len(agentRunnerTags) == 0 || len(controlRunnerTags) == 0 {
+		return false
+	}
+	agent := make(map[string]bool, len(agentRunnerTags))
+	for _, tag := range agentRunnerTags {
+		agent[tag] = true
+	}
+	for _, tag := range controlRunnerTags {
+		if !agent[tag] {
+			return false
+		}
+	}
+	return true
+}
+
+// ControlImageFirstRelease is the first release version (without the leading
+// v) that publishes ControlImageRepository. Release tags before it have no
+// control image, so a pin or upgrade to one keeps the runner image in the
+// control jobs. Prereleases of this version publish the image too.
+const ControlImageFirstRelease = "0.60.0"
+
+// controlImagePublishedFor reports whether ControlImageRepository has an
+// image at tag: "latest" and "dev" are decided by the caller, and a release
+// tag has one only from ControlImageFirstRelease on. A tag that is not a
+// release version is treated as published.
+func controlImagePublishedFor(tag string) bool {
+	m := runnerReleaseRefPattern.FindStringSubmatch("v" + tag)
+	if m == nil {
+		return true
+	}
+	return compareCoreVersions(tag, ControlImageFirstRelease) >= 0
+}
+
+// compareCoreVersions compares the X.Y.Z cores of two release versions,
+// ignoring any prerelease suffix. It returns -1, 0 or 1.
+func compareCoreVersions(a, b string) int {
+	pa, pb := coreVersionParts(a), coreVersionParts(b)
+	for i := range pa {
+		if pa[i] != pb[i] {
+			if pa[i] < pb[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func coreVersionParts(v string) [3]int {
+	core, _, _ := strings.Cut(v, "-")
+	var parts [3]int
+	for i, field := range strings.SplitN(core, ".", 3) {
+		n, err := strconv.Atoi(field)
+		if err == nil {
+			parts[i] = n
+		}
+	}
+	return parts
+}
+
+// ControlImageRef returns the image reference the GitLab control jobs run
+// for a runner image tag: the control image at the same tag, or the runner
+// image when the control image cannot run them:
+//
+//   - for a release before ControlImageFirstRelease: the control image was
+//     not published for it;
+//   - for RunnerImageDevTag: a branch or commit SHA pin makes
+//     install-fullsend-cli.sh build the CLI from source, which needs the Go
+//     toolchain that only the runner image carries;
+//   - when onAgentRunners (see ControlJobsOnAgentRunners): the sandbox
+//     runners' executor (hack/gitlab-runner-vm) reads the OpenShell version
+//     from every job's image and accepts only runner images.
+func ControlImageRef(tag string, onAgentRunners bool) string {
+	if tag == RunnerImageDevTag || onAgentRunners || !controlImagePublishedFor(tag) {
+		return RunnerImageRepository + ":" + tag
+	}
+	return ControlImageRepository + ":" + tag
+}
+
+// RenderRunnerImageTag renders tag into the runner and control image
+// references of a GitLab CI template; control image references take
+// ControlImageRef(tag, controlOnAgentRunners). Besides the placeholders, it
+// rewrites the legacy hardcoded ":dev" runner reference so templates fetched
+// from an older pinned ref also run the image matching that ref instead of
+// tracking main.
+func RenderRunnerImageTag(content, tag string, controlOnAgentRunners bool) string {
 	return strings.NewReplacer(
 		RunnerImageRepository+":"+runnerImageTagPlaceholder, RunnerImageRepository+":"+tag,
+		ControlImageRepository+":"+runnerImageTagPlaceholder, ControlImageRef(tag, controlOnAgentRunners),
 		legacyRunnerImageRef, RunnerImageRepository+":"+tag,
 	).Replace(content)
 }

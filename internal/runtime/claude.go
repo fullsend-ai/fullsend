@@ -37,8 +37,8 @@ const claudeNodeVar = "FULLSEND_CLAUDE_NODE"
 // harness-owned /sandbox/workspace/bin to PATH and sources harness .env.d
 // files, so neither a `claude` file there nor a PATH change in an env file
 // decides which binary the run starts.
-func claudeBinaryPin() string {
-	return binaryPin(claudeBinaryVar, claudeNodeVar, "claude")
+func claudeBinaryPin(hooksEnabled bool) string {
+	return binaryPin(claudeBinaryVar, claudeNodeVar, "claude", hooksEnabled)
 }
 
 // claudeLoaderEnvUnset clears, after .env, the variables that load code into
@@ -130,6 +130,15 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 	sandboxName := input.SandboxName()
 	configDir := r.ConfigDir()
 
+	// Persona routing (ADR 0104), only behind a live agents[].subagents
+	// entry: each persona becomes an agent file with the runner-resolved
+	// model, and the agent definition gains the runtime note naming them.
+	// Resolved before any sandbox call, so a config error fails fast.
+	personaFiles, agentData, err := claudePersonas(input, agentData, claudeGatewayRunFor(sandboxName) != nil)
+	if err != nil {
+		return err
+	}
+
 	// On the gateway route a gateway/ model in the frontmatter must reach
 	// Claude Code as an explicit --model without the prefix.
 	agentModel := AgentDefinitionModel(agentPath)
@@ -151,8 +160,20 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 
 	agentDest := agentDestName(input.AgentName(), agentPath)
 
-	if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s", configDir, agentDest), agentData); err != nil {
-		return fmt.Errorf("copying agent definition: %w", err)
+	// The agent definition and every persona file go up in one archive, so
+	// the cost does not grow with the number of personas.
+	agentFiles := []sandbox.FileUpload{{
+		Data:       agentData,
+		RemotePath: fmt.Sprintf("%s/agents/%s", configDir, agentDest),
+	}}
+	for _, p := range personaFiles {
+		agentFiles = append(agentFiles, sandbox.FileUpload{
+			Data:       p.Data,
+			RemotePath: fmt.Sprintf("%s/agents/%s.md", configDir, p.Name),
+		})
+	}
+	if err := sandbox.UploadFiles(sandboxName, agentFiles); err != nil {
+		return fmt.Errorf("copying agent definition and personas: %w", err)
 	}
 
 	if err := uploadHarnessSkills(sandboxName, configDir+"/skills", input.SkillDirs()); err != nil {
@@ -370,7 +391,7 @@ func claudeShouldFallBack(res claudeAttemptResult) bool {
 // abandoned for a fallback, within timeout. The transcript would otherwise
 // be extracted and reported as an error on a run that went on to succeed;
 // a failure to remove it is only reported.
-func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, timeout time.Duration, printer *ui.Printer) {
+func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, timeout time.Duration, progressVerbosity string, printer *ui.Printer) {
 	if !claudeSessionIDPattern.MatchString(sessionID) {
 		return
 	}
@@ -380,7 +401,7 @@ func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, tim
 		if cerr != nil {
 			msg = cerr.Error()
 		}
-		printer.StepWarn("Could not remove the abandoned attempt's transcript: " + sanitizeOutput(msg))
+		printer.StepWarn(detailWarning("Could not remove the abandoned attempt's transcript", sanitizeOutput(msg), progressVerbosity))
 	}
 }
 
@@ -411,7 +432,7 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 
 	handler := params.OnEvent
 	if handler == nil {
-		renderer := NewEventRenderer(printer)
+		renderer := newEventRendererAt(printer, params.ProgressVerbosity)
 		handler = renderer.Handle
 	}
 	// Always wrap handler to capture metrics regardless of custom/default path.
@@ -420,6 +441,11 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 		recordClaudeMetrics(metrics, evt)
 		innerHandler(evt)
 	}
+
+	// Every model attempt writes to the same stderr sink, so at quiet a
+	// fallback run keeps one file and prints one count line.
+	agentStderr, endAgentStderr := openAgentStderr(params, printer)
+	defer endAgentStderr()
 
 	chain := claudeModelChain(params, gw != nil)
 	// lastSession is the session of the attempt that just ended. It is
@@ -430,13 +456,13 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 		attemptParams := params
 		attemptParams.Model = model
 		attemptParams.Timeout = timeout
-		res := r.runAttempt(ctx, attemptParams, mayFallBack, handler, printer)
+		res := r.runAttempt(ctx, attemptParams, mayFallBack, agentStderr, handler, printer)
 		lastSession = res.sessionID
 		return res
 	}
 	onFallback := func(prev, next string, budget time.Duration) bool {
 		printer.StepWarn(modelFallbackWarning(prev, next, fallbackReasonNotServed))
-		r.claudeRemoveTranscript(params.SandboxName, lastSession, min(10*time.Second, budget), printer)
+		r.claudeRemoveTranscript(params.SandboxName, lastSession, min(10*time.Second, budget), params.ProgressVerbosity, printer)
 		return true
 	}
 	var result claudeAttemptResult
@@ -482,7 +508,7 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 // params.Timeout. When mayFallBack is set, its events are withheld until
 // the model produces output (see attemptGate), so an attempt abandoned
 // for a fallback leaves nothing behind in the run's output.
-func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFallBack bool, handler func(AgentEvent), printer *ui.Printer) (res claudeAttemptResult) {
+func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFallBack bool, agentStderr io.Writer, handler func(AgentEvent), printer *ui.Printer) (res claudeAttemptResult) {
 	// synthetic is set while the assistant message being read is one
 	// Claude Code wrote itself: the parser emits an InitEvent with the
 	// message's model ahead of its content, and text under
@@ -498,7 +524,7 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 	defer func() { res.model, res.held, res.answered = params.Model, gate.held, gate.answered }()
 
 	cmd := buildRunCommand(params)
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, os.Stderr)
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, agentStderr)
 	if err != nil {
 		return claudeAttemptResult{exitCode: -1, execErr: err}
 	}
@@ -558,7 +584,8 @@ func (r ClaudeRuntime) ClearIterationArtifacts(sandboxName string) error {
 	return err
 }
 
-func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir string) error {
+func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progressVerbosity string) error {
+	rep := newTranscriptReport(agentLabel, progressVerbosity)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating output dir: %w", err)
 	}
@@ -577,10 +604,11 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir str
 	if err != nil {
 		return fmt.Errorf("finding transcripts: %w", err)
 	}
+	defer rep.end()
 
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
-		fmt.Fprintf(os.Stderr, "  [%s] No transcripts found\n", agentLabel)
+		rep.noneFound("No transcripts found")
 		return nil
 	}
 
@@ -593,7 +621,7 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir str
 
 		f, createErr := root.Create(localName)
 		if createErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Skipping (path rejected): %s: %v\n", agentLabel, localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 			continue
 		}
 		f.Close()
@@ -601,10 +629,10 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir str
 		localPath := filepath.Join(outputDir, localName)
 		os.Remove(localPath)
 		if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Failed to copy transcript: %v\n", agentLabel, dlErr)
+			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "  [%s] Saved transcript: %s\n", agentLabel, localName)
+		rep.saved("Saved transcript: %s", localName)
 	}
 
 	return nil
@@ -725,15 +753,17 @@ func skillDestNames(skillDirs []string) []nameEntry {
 // skill.SandboxName (declared SKILL.md name, else basename) so nested forge
 // skills that share a leaf directory upload to distinct destinations.
 // Every destination name must be a single sandbox-safe path segment
-// (skill.ValidName) and collisions fail, both before any upload.
+// (skill.ValidName) and collisions fail, both before any upload. All skills
+// go up in one sandbox.UploadDirs call (one archive, one upload, one
+// extraction), so bootstrap cost does not grow with the skill count (#10219).
 func uploadHarnessSkills(sandboxName, skillsRoot string, skillDirs []string) error {
-	return uploadHarnessSkillsWith(sandbox.Upload, sandboxName, skillsRoot, skillDirs)
+	return uploadHarnessSkillsWith(sandbox.UploadDirs, sandboxName, skillsRoot, skillDirs)
 }
 
 // uploadHarnessSkillsWith is uploadHarnessSkills with the upload function
 // injected, so runtimes that stub sandbox uploads in tests (dummy) share
 // the same naming and collision rules.
-func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot string, skillDirs []string) error {
+func uploadHarnessSkillsWith(uploadDirs sandboxUploadDirsFunc, sandboxName, skillsRoot string, skillDirs []string) error {
 	entries := skillDestNames(skillDirs)
 	for _, e := range entries {
 		if !skill.ValidName(e.name) {
@@ -743,20 +773,29 @@ func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot s
 	if err := duplicateNameError("skill", entries); err != nil {
 		return err
 	}
-	for _, skillPath := range skillDirs {
-		if skillPath == "" {
+	if len(entries) == 0 {
+		return nil
+	}
+	// duplicateNameError lets the same path listed twice through; upload it
+	// once, as the per-skill loop's second upload just replaced the first.
+	dirs := make([]sandbox.NamedDir, 0, len(entries))
+	uploaded := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if uploaded[e.name] {
 			continue
 		}
-		name := skill.SandboxName(skillPath)
-		dest := skillsRoot + "/" + name
-		if err := upload(sandboxName, skillPath, dest); err != nil {
-			return fmt.Errorf("copying skill %q: %w", skillPath, err)
-		}
-		if base := filepath.Base(skillPath); base != name {
-			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, name)
+		uploaded[e.name] = true
+		dirs = append(dirs, sandbox.NamedDir{LocalPath: e.path, Name: e.name})
+	}
+	if err := uploadDirs(sandboxName, skillsRoot, dirs); err != nil {
+		return fmt.Errorf("copying skills to %q: %w", skillsRoot, err)
+	}
+	for _, d := range dirs {
+		if base := filepath.Base(d.LocalPath); base != d.Name {
+			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, d.Name)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", name)
+		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", d.Name)
 	}
 	return nil
 }
@@ -792,6 +831,23 @@ const (
 	claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
 	claudeNonessentialSettings   = `{"env":{"` + claudeNonessentialTrafficEnv + `":"1"}}`
 )
+
+// claudeHeadlessDeniedTools are the session-scheduling tools every run denies
+// with --disallowedTools (#9231). They only make sense in an interactive
+// session: in a one-shot --print run a pending ScheduleWakeup keeps the
+// process alive after the final result until the wakeup fires. A
+// command-line deny removes them from the model's tool list whatever the
+// agent definition's tools: or the repository's permissions allow, so an
+// agent definition without its own disallowedTools: is covered too.
+var claudeHeadlessDeniedTools = []string{
+	"ScheduleWakeup",
+	"CronCreate",
+	"CronDelete",
+	"CronList",
+	"Monitor",
+	"RemoteTrigger",
+	"PushNotification",
+}
 
 // buildRunCommand renders the in-sandbox command line. When sandbox hooks are
 // enabled (params.HooksSettingsPath set), the launch refuses to start claude
@@ -843,7 +899,7 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 		// either. With sandbox hooks the hooks guard runs on both sides of
 		// .env (claudeGuardedEnv).
 		fmt.Sprintf("cd %s && %s%s && %s%s && %s",
-			shellQuote(params.RepoDir), claudeBinaryPin(), preEnv,
+			shellQuote(params.RepoDir), claudeBinaryPin(params.HooksSettingsPath != ""), preEnv,
 			claudeGuardedEnv(envFile, params.HooksSettingsPath != "", gw == nil, hookDigests),
 			postEnv, cliLaunch(claudeBinaryVar, claudeNodeVar)),
 		"--print",
@@ -864,6 +920,9 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 		// exported value.
 		parts = append(parts, "--settings "+shellQuote(claudeNonessentialSettings))
 	}
+	// The option takes a variadic list, so it is followed by another flag,
+	// never by the positional prompt.
+	parts = append(parts, "--disallowedTools "+shellQuote(strings.Join(claudeHeadlessDeniedTools, ",")))
 
 	if params.Debug != "" {
 		parts = append(parts, fmt.Sprintf("--debug-file '%s/%s'", sandbox.SandboxWorkspace, claudeDebugLog))

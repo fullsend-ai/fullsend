@@ -17,12 +17,15 @@ import (
 // example, "workflow <file> (<event>) was not dispatched" (GitHub
 // Actions) or "pipeline (<event>) was not dispatched" (GitLab CI). The
 // timeout stays scenario-classified: whether the run arrives late or
-// never is not yet established (#9469). The details the dispatch
-// diagnostics use are carried only by *NotDispatchedError.
+// never is not yet established (#9469). The exception is a workflow that
+// the dispatch diagnostics find never ran in a repo installed fresh for
+// the scenario, which steps.CollectFailureLogs marks infrastructure
+// (#9779). The details the dispatch diagnostics use are carried only by
+// *NotDispatchedError.
 var ErrWorkflowNotDispatched = errors.New("was not dispatched")
 
-// NotDispatchedError is the GitHub Actions driver's WaitForWorkflow
-// timeout when no matching run appeared. It records the workflow file and
+// NotDispatchedError is the GitHub Actions and Forgejo Actions drivers'
+// WaitForWorkflow timeout when no matching run appeared. It records the workflow file and
 // event that were waited for, so the failure diagnostics, which run only
 // for this type, can look for exactly that run. It unwraps to
 // ErrWorkflowNotDispatched.
@@ -67,7 +70,11 @@ type Driver interface {
 	// (any event when empty) at or after the given time. A timeout with no
 	// matching run must wrap ErrWorkflowNotDispatched, so steps retry
 	// once with the clock-skew buffer. Only a *NotDispatchedError enables
-	// the dispatch diagnostics.
+	// the dispatch diagnostics. A driver may instead end the wait with an
+	// infrastructure-marked error (behaviourfail.Mark) when the forge
+	// quota cannot recover before the deadline, or when the suite's
+	// go test deadline cuts the wait short; that error does not wrap
+	// ErrWorkflowNotDispatched, so steps do not retry it.
 	WaitForWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time, event string) (*forge.WorkflowRun, error)
 	FindCompletedWorkflowRun(ctx context.Context, owner, repo, workflowFile string, after time.Time) (*forge.WorkflowRun, error)
 	AssertNoWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time) error
@@ -80,10 +87,11 @@ type Driver interface {
 	DownloadNamedArtifactFromRun(ctx context.Context, owner, repo string, runID int, artifactName string, destDir string) error
 	DownloadNamedArtifactAfter(ctx context.Context, owner, repo, artifactName string, after time.Time, destDir string) error
 	// WaitForHarnessAgent waits for the named agent's harness run to
-	// succeed. When the run concludes with a failure, the error is
-	// returned together with that run, so callers can collect its logs
-	// before the scenario's repository is torn down; on a timeout or
-	// context error the run is nil.
+	// succeed. When the run concludes with a failure, or a driver ends
+	// the wait early because the harness runs settled without
+	// dispatching anything, the error is returned together with that run,
+	// so callers can collect its logs before the scenario's repository is
+	// torn down; on a timeout or context error the run is nil.
 	WaitForHarnessAgent(ctx context.Context, owner, repo, agent string, after time.Time) (*forge.WorkflowRun, error)
 	// WaitForHarnessAgentRound is like WaitForHarnessAgent, but for
 	// scenarios where the same agent's harness is dispatched more than

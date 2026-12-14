@@ -6,11 +6,154 @@ End-to-end Gherkin tests under `e2e/behaviour/` validate **deterministic platfor
 |---|-----------------|-----------|------------|
 | **Target** | Platform workflows, sandbox, SCM | Prompts, models | Go functions |
 | **Inference** | Dummy runtime | Real LLM | N/A |
-| **Infrastructure** | Live GitHub + GHA | Varies | None |
+| **Infrastructure** | GitHub emulator on pull requests; live GitHub + GHA in the merge queue and on `main` | Varies | None |
 
 ## When to add a behaviour test
 
 Add one when a **user-visible workflow** must be verified end-to-end (dispatch → workflow → post-script → SCM state) and the assertion is **binary**. Prefer unit tests for pure Go logic.
+
+Pull requests run the scenarios on a GitHub emulator, and the merge queue and
+`main` run them on live GitHub. Write the scenario so it runs on the emulator,
+which lets every pull request run it; see
+[Adding a scenario](#adding-a-scenario).
+
+## On a pull request
+
+Every pull request runs the behaviour scenarios against the
+[GitHub emulator](#running-against-a-github-emulator), from
+[`behaviour-github-emulator.yml`](../../../.github/workflows/behaviour-github-emulator.yml).
+The run needs no repository secrets.
+
+### What runs, and what you see in Checks
+
+- **`behaviour-github-emulator`** is the required check. It passes only when
+  the 16 shard jobs, `behaviour-github-emulator (a)` to
+  `behaviour-github-emulator (p)`, and the `behaviour-github-emulator
+  (playback)` job all pass.
+- **`behaviour-github-emulator (agents)`** runs the agents repository's suite
+  against your change. It is advisory, not required: it shows whether a fullsend
+  change breaks the agents suite.
+- **`behaviour`** and **`playback`**, from `e2e.yml`, show as skipped. This is
+  expected, and a skipped job still satisfies these required checks.
+
+The live `behaviour` and `playback` suites run in the merge queue and on push
+to `main`. The merge queue runs `behaviour-github-emulator` as well. To run the
+live suites on a pull request before it is enqueued, see
+[Run the live suites on a pull request](e2e-testing.md#run-the-live-suites-on-a-pull-request).
+
+### When the check fails
+
+1. Open the failed job. Find the failing scenario in the log of its main step:
+   `Run behaviour features` for a shard, `Run the playback suite` or
+   `Run the agents suite`.
+2. Download the job's artifact from the **Artifacts** list on the run's
+   summary page. Every job uploads it, whether it passed or failed.
+
+   | Job | Artifact |
+   |-----|----------|
+   | A shard | `behaviour-github-emulator-logs-<shard>` (`a` to `p`, or `custom` for a [dispatch with features](#running-chosen-scenarios-in-ci)) |
+   | Playback | `behaviour-github-emulator-logs-playback` |
+   | Agents | `behaviour-github-emulator-logs-agents` |
+
+   The `Upload logs` step in `behaviour-github-emulator.yml` lists the paths.
+   Each artifact holds:
+
+   - the run's `*.log` files: `bt-run.log` (the suite output),
+     `stack/emulator.log` (the emulator) and `stack/runner-<n>.log` (one per
+     emulator runner);
+   - `phases.tsv`, with the time each phase of the job took;
+   - `emulator-profile.json`, a profile of the emulator process. Only the
+     shard artifacts hold it;
+   - `bt-artifacts/`, the per-scenario output, such as
+     `debug-scenario-<name>-<suffix>/failure-summary.txt` for a failed
+     scenario;
+   - `openshell-logs/`, the OpenShell logs of each agent run.
+3. Decide whether the failure comes from your change or from the emulator.
+   - It is likely an **emulator failure** when the emulator returns HTTP 4xx
+     or 5xx for an API call that GitHub supports, or when a workflow job never
+     starts because no emulator runner picks it up. Look for the call in
+     `bt-run.log` and `stack/emulator.log`, and for the job in
+     `stack/runner-<n>.log`.
+   - Otherwise, treat it as a failure in the code under test. A scenario
+     that fails on an assertion, or a fullsend command that exits with an
+     error, usually points at the change.
+4. Re-run the failed jobs once, with **Re-run failed jobs** on the run's
+   summary page.
+   Re-running needs write access to the repository. Without it, ask a
+   maintainer to re-run the jobs, or push a new commit.
+5. If the job fails again and the failure looks like an emulator bug, file an issue
+   at <https://github.com/fullsend-ai/github-emulator/issues>. Include the
+   run link, the scenario and the emulator log lines.
+
+#### Troubleshooting
+
+Each row is error text a failed run prints. `N.N` stands for the elapsed time in seconds.
+
+| Error text | What it means | What to do |
+|------------|---------------|------------|
+| `behaviour suite failed with status 1: scenario failure (0 infrastructure, 1 scenario); report: .../failure-class.json` | A summary line. The counts say how many failed scenarios were classified as infrastructure and how many as scenario failures. | Scroll up to the `Error:` line under `Failed steps:` for the cause. |
+| `harness agent "retro": workflow run 5 concluded with "failure" before producing artifact (url=https://ghemu.localhost/...)` | The agent's workflow ran on the emulator and failed. | Find the run's job in `stack/runner-<n>.log` and read the failing step. In past runs, the cause was in the change under test. |
+| `harness agent "pr-ping" did not complete successfully; no recent workflow runs found after trigger time; no repository artifacts listed` | The trigger started no workflow run. | Look in `stack/emulator.log` for the event and the run. If the emulator answered HTTP 4xx or 5xx to an API that GitHub supports, the bug is likely in the emulator. |
+| `"review" agent was not dispatched since <time>` | Playback: the expected agent dispatch did not happen. | Same checks as the row above. |
+| `the emulator did not start: no answer after N.Ns (CI_STACK_START_TIMEOUT=120); last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator was still starting when the 120 s start deadline ran out. No scenario ran. | In `stack/emulator.log`, each `Startup:` line gives the time one startup step took (app import, database init, admin user seed, SSH server). Use them to see which step was slow. Re-run the failed jobs once. If it happens again, file an emulator issue with the log lines and the `Startup:` lines. |
+| `port 9443 is already in use, so the emulator cannot listen on 0.0.0.0:9443; listeners on port 9443:` | The emulator listens on port 9443, and NAT rules forward port 443 to it. Another process already held port 9443, so the emulator didn't start. No scenario ran. If another process takes the port while the emulator starts, `ci-stack.sh` launches the emulator again, up to 3 launches in all. If the port stays in use, it prints `the emulator did not start: port 9443 stayed in use after N launch(es) in N.Ns, so it could not listen on 0.0.0.0:9443; listeners on port 9443:` instead. | Re-run the failed jobs once. If it happens again, file an issue in this repository with the lines below the message: each listener on port 9443 and, where `ss` can name it, its process. `EMU_LISTEN_PORT` in `e2e/behaviour/github-emulator/run-job.sh` sets the port. |
+| `the emulator did not start: it exited after N.Ns; last lines of /home/runner/work/_temp/bt-github-emulator/stack/emulator.log:` | The emulator process exited before it answered. No scenario ran. | Read the log lines printed below the message for the error. File an emulator issue with those log lines. |
+| `! [remote rejected] HEAD -> main (shallow update not allowed)` | The agents job pushes its checkout into the emulator, and the checkout was shallow. | Only seen when editing the workflow: the agents checkout needs `fetch-depth: 0`. |
+
+To run the job yourself, see
+[Running the emulator job on a VM](#running-the-emulator-job-on-a-vm).
+For the emulator version the job uses, see
+[Moving to a new emulator release](#moving-to-a-new-emulator-release).
+
+### Running chosen scenarios in CI
+
+`behaviour-github-emulator.yml` has a `workflow_dispatch` trigger with three
+inputs:
+
+| Input | Meaning |
+|-------|---------|
+| `features` | Space-separated feature paths under `e2e/behaviour`, each with an optional `:line`. They run as one shard named `custom`, and the playback and agents jobs are skipped. Empty runs the 16 shards, playback and agents. |
+| `workers` | Scenarios run in parallel: the slot pool size and the godog concurrency. Empty uses the shard's value from `shards.txt`, or `DEFAULT_WORKERS` (2) with `features`. |
+| `runners` | Real `actions/runner` processes on the emulator. Empty uses the shard's value from `shards.txt`, or `DEFAULT_RUNNERS` (4) with `features`. |
+
+Dispatching needs write access to the repository that runs the workflow. The job
+uses no repository secrets, so it runs the same way in your own fork:
+
+1. Sync your fork's default branch with `fullsend-ai/fullsend`, for example
+   with `gh repo sync <your-user>/fullsend`. GitHub only dispatches a workflow
+   that exists on the default branch. If the fork's **Actions** tab asks you
+   to enable workflows, enable them.
+2. Push your branch to your fork.
+3. Dispatch it there. With write access to `fullsend-ai/fullsend`, you can
+   also pass `--repo fullsend-ai/fullsend` with a branch in that repository.
+
+   ```console
+   $ gh workflow run behaviour-github-emulator.yml --repo <your-user>/fullsend \
+       --ref <your-branch> -f features=features/triage/triage.feature
+   https://github.com/<your-user>/fullsend/actions/runs/<run-id>
+   ```
+
+The run has a `behaviour-github-emulator (custom)` job, and the playback and
+agents jobs show as skipped. In the run above, the custom job's log ended
+with `1 scenarios (1 passed)`. `gh workflow run` prints the run URL.
+
+### Adding a scenario
+
+Prefer a scenario that uses the dummy runtime, with no real model, and runs on
+the emulator, so every pull request runs it. List it in
+`e2e/behaviour/github-emulator/shards.txt` (see
+[Checklist for new scenarios](#checklist-for-new-scenarios)).
+
+If the emulator lacks a GitHub behaviour that the scenario needs, add that
+behaviour to the emulator. Do not list the scenario in
+`e2e/behaviour/github-emulator/not-sharded.txt` for that reason. The
+emulator's
+[CONTRIBUTING.md](https://github.com/fullsend-ai/github-emulator/blob/main/CONTRIBUTING.md)
+and
+[development guide](https://github.com/fullsend-ai/github-emulator/blob/main/docs/guides/development.md)
+describe how to change it. `not-sharded.txt` is for scenarios that cannot run
+on the emulator for another reason, such as a real model behind a
+`@requires:capability:` tag.
 
 ## Layout
 
@@ -141,9 +284,8 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   `runner-secret-overlay-guard` by default (the two gateway capabilities and
   `runner-secret-overlay-guard` reach no real model; see [Wiring it into the
   behaviour tests](e2e-testing.md#wiring-it-into-the-behaviour-tests)) (a
-  `Makefile` variable, so a PR adding a gated scenario exercises it on its own
-  run — a fork PR's `/ok-to-test <sha>` run takes `e2e.yml` from `main`, while
-  the `Makefile` always comes from the PR head); `BEHAVIOUR_CAPABILITIES= make
+  `Makefile` variable, so a change adding a gated scenario exercises it on its
+  own `e2e.yml` run in the merge queue); `BEHAVIOUR_CAPABILITIES= make
   behaviour-test` skips them. See `features/runtime/pi.feature`.
   `features/runtime/pi-openai.feature` is the same shape on
   `openai/gpt-5.6-luna` with the `openai` provider instead of Vertex host files;
@@ -283,6 +425,13 @@ once `the pull request head branch matches` has found it.
 | `the pull request has been closed` | The pull request is closed, merged or not |
 | `a comment on the issue contains "<text>"` | Some issue comment contains the text, such as a sticky marker like `<!-- fullsend:agent-status:` |
 | `a comment on the pull request contains "<text>"` | Some pull request comment contains the text |
+| `no comment on the issue contains "<text>"` | No comment on the issue contains the text — the inverse of `a comment on the issue contains`, pinning that a re-run appended its result without folding anything into the earlier comments (`no comment on the pull request contains "<text>"` is the pull-request form) |
+| `the issue has <n> comments containing "<text>"` | Exactly <n> comments on the issue contain the text |
+| `the last comment on the issue contains "<text>"` | The last (newest) comment on the issue contains the text |
+| `the last comment on the issue containing "<marker>" contains "<text>"` | The newest comment on the issue carrying the marker (an agent's result marker) contains the text |
+| `a comment on the issue other than the last contains "<text>"` | Some comment before the last on the issue contains the text |
+| `the pull request has <n> visible comments containing "<text>"` | Exactly <n> comments on the pull request contain the text and are not minimized (issue form: `the issue has <n> visible comments containing "<text>"`). Requires an SCM driver that implements the optional `scm.CommentMinimizedReader`. The GitHub driver does. |
+| `every comment on the pull request containing "<text>" other than the last is minimized` | At least two comments on the pull request contain the text, all of them except the newest are minimized, and the newest is not. This is what an agent re-run leaves behind (issue form: `every comment on the issue containing ...`). Requires `scm.CommentMinimizedReader`. |
 | `the pull request body contains "<text>"` | The PR body contains the text. `<issue>` expands, so `"Closes #<issue>"` checks the closing reference |
 | `an issue with label "<label>" and title containing "<text>" exists` | An open issue other than the scenario's own carries the label and has a matching title, such as an issue an agent filed. `<issue>` expands; use it in the title so a leftover from an earlier run cannot match. The matched issue is closed at cleanup |
 
@@ -320,6 +469,47 @@ BEHAVIOUR_CAPABILITIES=applier-branch-namespace make behaviour-test
 
 This keeps CI green until the dependency ships; flip the capability on (locally or in the CI env) once the pinned dependency includes the behavior.
 
+### Tags that the compatibility matrix reads
+
+`make generate-compat-matrix` generates the [platform compatibility
+page](../../reference/platform-compatibility.md) from the feature files and the
+driver table in `pkg/behaviourtest/platforms.go`.
+`TestPlatformCompatibilityDocUpToDate` (run by
+`go test ./pkg/behaviourtest/compatmatrix/...`) fails when the committed page
+is out of date, so regenerate it whenever you change a tag, add a scenario,
+change a driver or change a CI capability list. The generator reads these tags:
+
+- `@skip:<platform>` marks a known gap on one platform, and `@skip:per-repo`
+  marks one on every platform. The generator rejects any other value. Platform
+  keys are `github`, `gitlab` and `forgejo` in the forge layer, and `github`,
+  `gitlab` and `jira` in the work-item tracker layer. The suite itself honours
+  only `@skip:gitlab` (and `@skip:per-repo`); the other keys affect the page
+  only.
+- `@only:<platform>` limits a scenario to one platform, such as `@only:jira` on
+  the Jira poller features. Other platforms of the layer show "not applicable".
+  A mock driver, such as the Jira mock, runs only the scenarios tagged
+  `@only:<platform>` with its own platform key, so every other scenario shows
+  "no driver" for that platform.
+- `@layer:forge` or `@layer:tracker` sets the layer of a whole feature. Put it
+  on the line above `Feature:`; the generator rejects it on a scenario or rule.
+  Features under `code/`, `review/`, `runtime/` and `platform/` default to the
+  forge layer, and features under `triage/` and `actors/` default to the tracker
+  layer. `dispatch/` mixes both layers, so every feature there needs a `@layer`
+  tag. The generator fails on a feature in a new directory until you add the
+  directory to `areaLayers` in `pkg/behaviourtest/compatmatrix/compatmatrix.go`.
+- `@requires:capability:<name>` and `@playback` appear in the page's Gate
+  column. A scenario that needs a capability no CI job declares shows "not run
+  in CI". The generator reads the declared capabilities from the
+  `BEHAVIOUR_CAPABILITIES` default in the `Makefile` and the
+  `BEHAVIOUR_CAPABILITIES` and `DEFAULT_CAPABILITIES` values in
+  `.github/workflows`, so regenerate the page when you change one.
+
+The suite ignores `@only` and `@layer` tags at run time. When you add a driver
+to `newSCMDriver` or `newCIDriver`, add its entry to
+`pkg/behaviourtest/platforms.go`; `TestPlatformsCoverDriverSelection` fails
+until you do. Mark a platform `DriverReal` only when the runner config accepts
+its drivers; `TestRealPlatformsPassRunnerValidation` checks this.
+
 ## Fixture authoring
 
 Every scenario that dispatches an agent stage must include a `write_fixture` row emitting `output/agent-result.json` with content that conforms to the stage's result schema. The harness post-script validates this file before performing any post-processing (labelling, commenting, PR creation). If the fixture is missing or invalid, the harness fails with `Validation failed: FAIL: output/agent-result.json not found`.
@@ -339,6 +529,15 @@ Before merging a scenario that dispatches an agent stage:
    And the agent will succeed to Emit <stage> JSON
    ```
 5. Verify that fixture field values satisfy downstream CLI validation, not just the JSON schema. For example, `head_sha` in `review-result` must be a full-length 40-character hex SHA (`abcdef0123456789abcdef0123456789abcdef01`), not a short prefix.
+6. List the scenario in `e2e/behaviour/github-emulator/shards.txt`, or in
+   `e2e/behaviour/github-emulator/not-sharded.txt` with the reason it cannot
+   run on the emulator (see [Adding a scenario](#adding-a-scenario)).
+   `e2e/behaviour/shards_test.go` fails when a scenario is in neither list.
+   It has no build tag, so plain `go test` runs it:
+   ```console
+   $ go test ./e2e/behaviour/
+   ok  	github.com/fullsend-ai/fullsend/e2e/behaviour	0.026s
+   ```
 
 ### Fixture inventory
 
@@ -379,18 +578,21 @@ The first row proves execution via an auxiliary file; the second row emits the s
 
 ## Prerequisites
 
-The procedures in this guide need the following before the first step:
+The procedures in this guide need the following before the first step. Items
+marked "(live suite only)" are not needed for an emulator run, which creates
+its own credentials (see
+[Running against a GitHub emulator](#running-against-a-github-emulator)).
 
 - **Go toolchain.** The repo's Go version (see `go.mod`), used by the
   `make behaviour-test`, `make playback-test`, and
   `make behaviour-test-unit` targets.
 - **`jq`.** `scripts/run-with-infra-retry.sh` reads the failure-class
   report with `jq` when deciding whether a failed attempt can be retried.
-- **GitHub credentials.** Locally, `gh auth login` or export
+- **GitHub credentials (live suite only).** Locally, `gh auth login` or export
   `GH_TOKEN`/`GITHUB_TOKEN` with access to the `halfsend` org pool. In
   CI, the suite mints per-org tokens through the mint service
   (`id-token: write` and `ACTIONS_ID_TOKEN_REQUEST_URL`).
-- **Driver credentials.** The install factories read the role PEM files
+- **Driver credentials (live suite only).** The install factories read the role PEM files
   (`TEST_*_PEM`) and Cloudflare credentials (`TEST_CLOUDFLARE_*`), and
   `E2E_GCP_*` configures the GCP side, as described in
   [Running the playback suite in CI](#running-the-playback-suite-in-ci).
@@ -459,12 +661,12 @@ The target runs `go test -tags playback -race -v -count=1 -timeout 45m ./e2e/beh
 The `playback` job mirrors the `behaviour` job in [`.github/workflows/e2e.yml`](../../../.github/workflows/e2e.yml), with these specifics:
 
 - **Target and environment.** Run `make playback-test` with `shell: bash`, teeing output (for example to `playback-test.log`) so `pipefail` propagates failures. Pass the same `env:` block as the behaviour job: `BEHAVIOUR_SCM=github`, `BEHAVIOUR_CI=githubactions`, `BEHAVIOUR_INSTALL_MODE=per-repo`, `E2E_GCP_*`, `TEST_*_PEM`, and the `TEST_CLOUDFLARE_*` credentials. Point `BEHAVIOUR_ARTIFACT_DIR` at a playback-specific directory (for example `${{ runner.temp }}/playback-artifacts`). You do not need to set `GODOG_TAGS` or `PLAYBACK_RUNTIME`, because `RunPlaybackSuite` sets them itself.
-- **Triggers, gate, and environment binding.** Use `needs: gate` with `!cancelled()` and run for an authorized same-repo `pull_request`, an `issue_comment` call from `e2e-ok-to-test.yml` (a fork PR's `/ok-to-test <sha>`, which passes the sha as `inputs.head_sha`), `merge_group`, and push to `main`; manual dispatch runs playback when `run_playback=true`. Bind to the same GitHub Environment (`stage` on push, `dev` otherwise) and set `ENVIRONMENT` to match. The job checks out and runs PR-head code with secrets, so the [CI Workflows security rules](../../contributing/ci-workflows.md#review-checklist-for-secrets-in-behaviourplayback-jobs) apply.
+- **Triggers, gate, and environment binding.** Use `needs: gate` with `!cancelled()` and run for `merge_group` and push to `main`; manual dispatch runs playback when `run_playback=true`. Skip pull requests: they get playback from the GitHub emulator ([`behaviour-github-emulator.yml`](../../../.github/workflows/behaviour-github-emulator.yml)), and a skipped job satisfies the required `playback` check. The exception is the `issue_comment` call from `e2e-ok-to-test.yml` after an authorized `/ok-to-test <sha> live`: it runs playback in `dev` on that sha, reported as the non-required `playback-live` check. Bind to the same GitHub Environment (`stage` on push, `dev` otherwise) and set `ENVIRONMENT` to match. The job checks out and runs the code under test with secrets, so the [CI Workflows security rules](../../contributing/ci-workflows.md#review-checklist-for-secrets-in-behaviourplayback-jobs) apply.
 - **Slot leasing.** Neither suite reserves a whole org. `RunPlaybackSuite` and `RunSuite` lease individual `(org, test-repo-NN)` slots through the same shared install driver and allocator (see [Repo allocation via the shared slot driver](#repo-allocation-via-the-shared-slot-driver)), so the two suites and other concurrent runs can share an org without resetting each other's repos. Neither suite takes the exclusive `e2e-lock` (`e2etest.AcquireOrg`) or runs the broad startup `e2etest.CleanupStaleResources`. Abandoned slot repos are reclaimed by the allocator's [repo-slot GC](#repo-slot-gc). The playback and behaviour jobs still share a job concurrency group within each stage workflow run, because the STAGE pool is the single `halfsend` org with only 12 slots. Dev jobs use distinct groups and run concurrently across the numbered orgs.
 - **Change detection.** Reuse the behaviour job's file filter (its `grep -qE` path list and the `push.paths` entries under the same `SYNC-WITH` comment). It already covers `e2e/behaviour/` (playback features, fixtures and results), `pkg/behaviourtest/`, `internal/runtime/` (the `dummy-playback` runtime), and `Makefile`. Keep the two filters in sync, and keep the behaviour job's fallback of running the tests when the file list cannot be fetched or may be truncated.
 - **Cancellation.** The job inherits the workflow-level `concurrency` group and `cancel-in-progress` expression. A cancelled or killed run cannot run `t.Cleanup`, so its slot repos stay occupied until the [repo-slot GC](#repo-slot-gc) reclaims them, exactly as for the behaviour job. Gate post-test steps on `always()` rather than `success()` so that redaction still runs after a failure.
 - **Artifacts.** Before uploading, redact the playback artifact directory with the base-branch `scripts/redact-behaviour-artifacts.sh`, run through `env -i` with the full secret list, as described in [Behaviour debug artifact redaction](../../contributing/ci-workflows.md#behaviour-debug-artifact-redaction). Upload only when `steps.redact.outcome == 'success'` and the suite step failed, with `if-no-files-found: ignore`. Use an artifact name distinct from `behaviour-artifacts-*`, for example `playback-artifacts-<pr-or-run-id>`.
-- **Timeout.** Set `timeout-minutes: 90` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
+- **Timeout.** Set `timeout-minutes: 100` and `INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"` so one infrastructure-classified retry fits: the target's second `go test` attempt keeps its own 45-minute `-timeout` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry) and [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 
 To run playback from a trusted PR branch before merging, dispatch the existing E2E workflow with that branch as the ref:
 
@@ -477,7 +679,162 @@ This runs the branch's workflow and test target in the dev environment. The regu
 
 In CI, the test runner mints cross-org `e2e` installation tokens via OIDC for GitHub API operations. Triage workflows on the pool org's `test-repo` mint same-org `triage` tokens from vendored reusable workflows; those require per-repo mint enrollment (`PER_REPO_WIF_REPOS`) on the hosted mint project. Pool `test-repo` repos are enrolled once by a GCP admin — not during CI install. Before `github setup`, the install driver resolves the repo-scoped inference WIF provider: it runs `fullsend inference status` and runs `fullsend inference provision` only when the provider is not healthy. Provisions are serialised across the process. A just-provisioned repo can briefly still report `not_provisioned`, so after a provision the driver re-reads `fullsend inference status` with a bounded backoff (up to 60 s of waiting) until the provider is healthy; the re-reads run after the provision lock is released, so a slow repo does not hold up other repos' provisions. The resolved provider is cached per repo name for the rest of the run, including after the repo is deleted and recreated, because the provider ID, its attribute condition and the Vertex AI grant are all keyed by `owner/repo`, not by repo ID (`Provisioner.ProvisionWIF` in `internal/dispatch/gcf/provisioner.go` creates the provider and the grant, and is the source of truth for these bindings). See [e2e-testing.md](e2e-testing.md#behaviour-tests-and-per-repo-mint-enrollment).
 
+### Running against a GitHub emulator
+
+`ENVIRONMENT=github-emulator` runs the suite against
+[fullsend-ai/github-emulator](https://github.com/fullsend-ai/github-emulator)
+instead of github.com. The emulator serves the GitHub REST API and runs
+workflows on the real `actions/runner`. Everything runs on one Linux VM:
+the emulator, its runners, its GitHub Apps, a standalone mint and every token.
+The run creates them all and discards them at the end, so it needs no
+repository secrets, no pool orgs and no cloud OIDC.
+
+In this mode the suite does the following:
+
+- **Forge.** It reads the emulator root from `BEHAVIOUR_GITHUB_URL` and sets
+  `GITHUB_SERVER_URL` to the root and `GITHUB_API_URL` to `<root>/api/v3`
+  (`e2etest.ConfigureGitHubEmulatorForge`). The harness and every fullsend
+  CLI it starts then address the emulator. The harness sets these variables
+  itself because an Actions runner already exports both for github.com.
+- **Token.** It uses only the token in `GH_TOKEN`, even on an Actions runner,
+  and fails at start when `GH_TOKEN` is empty. It never falls back to
+  `GITHUB_TOKEN` or `gh auth token`, because those hold github.com
+  credentials.
+- **Pool.** `install.NewRepoPoolGitHubEmulator` leases slots in one org,
+  `halfsend`, with `BEHAVIOUR_POOL_SIZE` slots. If the org does not exist yet,
+  the factory creates it through `POST /admin/organizations`, owned by the
+  token's user. Slot creation, Actions readiness, slot GC and the
+  rate-limit gate run unchanged.
+  The same factory backs the playback suite.
+- **Mint.** The pool deploys no mint. It uses the mint at `FULLSEND_MINT_URL`
+  and installs each slot vendored with the App set in `BEHAVIOUR_APP_SET`.
+- **Probes.** The bot identity and mint probe workflows call the runner's own
+  GitHub API (`GITHUB_API_URL`). When `GITHUB_SERVER_URL` is not github.com,
+  they verify OIDC tokens against that server's issuer. They accept a plain
+  `http://` mint only on loopback (`127.0.0.1` or `localhost`).
+
+The suite reads these variables:
+
+```
+ENVIRONMENT=github-emulator
+BEHAVIOUR_GITHUB_URL=           # emulator root, no path, e.g. https://ghemu.localhost [required]
+GH_TOKEN=                       # emulator token for the pool org [required]
+FULLSEND_MINT_URL=              # the mint, trusting the emulator's issuer and API [required]
+BEHAVIOUR_APP_SET=fullsend-test # App set the emulator was seeded with
+BEHAVIOUR_POOL_SIZE=            # slots in halfsend
+BEHAVIOUR_FEATURES=             # space-separated feature paths for TestBehaviourSuite; default: every feature
+BEHAVIOUR_RUN_POLL_INTERVAL=15s # how often a harness-run wait polls a detected run
+BEHAVIOUR_NEGATIVE_SETTLE=90s   # how long a negative (did-not-run) assertion waits
+```
+
+`BEHAVIOUR_FEATURES`, `BEHAVIOUR_RUN_POLL_INTERVAL` and
+`BEHAVIOUR_NEGATIVE_SETTLE` work in every environment. The two durations take
+Go duration strings, such as `3s` or `1m30s`. A value that does not parse, or
+is not positive, stops the suite at start. The defaults suit github.com. An
+emulator delivers events and starts runs at once, so the job script shortens
+them.
+
+#### Running the emulator job on a VM
+
+`e2e/behaviour/github-emulator/run-job.sh` runs the whole job on one Linux VM.
+It changes the VM: it installs Podman and OpenShell, sets sysctl and iptables
+rules, and replaces the local copy of the OpenShell supervisor image. Run it
+only on a throwaway VM. It needs Ubuntu 24.04 with sudo, Go and `uv`:
+
+```bash
+git clone https://github.com/fullsend-ai/github-emulator .emulator
+python3 -m venv /tmp/emu-venv
+uv export --frozen --no-dev --no-emit-project --format requirements-txt --project .emulator -o /tmp/emu-req.txt
+uv pip install --python /tmp/emu-venv/bin/python --require-hashes -r /tmp/emu-req.txt
+EMULATOR_DIR=$PWD/.emulator EMULATOR_PY=/tmp/emu-venv/bin/python \
+  e2e/behaviour/github-emulator/run-job.sh features/triage/triage.feature
+```
+
+The script does these steps:
+
+1. It sets the VM up as the sandbox host once (`sandbox-host.sh`), so agent
+   jobs skip their own Podman and OpenShell setup.
+2. It starts the emulator over https on `ghemu.localhost`, with real
+   `actions/runner` processes.
+3. It seeds one App per mint role, plus the harness's e2e App, and a token
+   for the suite.
+4. With `inference-gateway` in `BEHAVIOUR_CAPABILITIES`, it starts a test
+   inference gateway (`gateway-stub.sh`). The gateway serves the echo model
+   only and trusts the emulator's issuer. It renders its config with
+   `hack/setup-e2e-inference-gateway.sh --print-config`.
+5. It builds and starts the standalone mint on loopback port 18502, with
+   `MINT_GITHUB_API_URL` and `MINT_OIDC_ISSUER_URL` pointed at the emulator.
+6. It pushes this checkout into the emulator as `fullsend-ai/fullsend`, and
+   creates the human-like test actors and their tokens.
+7. It builds a supervisor image that trusts the run's CA
+   (`supervisor-ca-image.sh`) and samples VM load (`sample-vm.sh`).
+8. It runs the given features, the playback suite when
+   `BT_SUITE=playback`, or the agents repository's `make behaviour-test`
+   when `BT_SUITE=agents`. The agents suite needs `AGENTS_DIR`, an agents
+   checkout: its `HEAD` is pushed into the emulator as `fullsend-ai/agents`
+   main, and its suite is built against this checkout through a modfile in
+   the state directory, so the checkout's `go.mod` and `go.sum` are not
+   changed.
+
+The script header lists every setting. The main ones are `EMULATOR_DIR` and
+`EMULATOR_PY` (required), `STATE_DIR` (logs; default
+`$RUNNER_TEMP/bt-github-emulator`, or `/tmp/bt-github-emulator`), `BT_SUITE`,
+`AGENTS_DIR`, `AGENTS_SEED`, `AGENTS_REF`, `AGENTS_PRS` and
+`BEHAVIOUR_CAPABILITIES`. When
+the run passes, the suite's summary line shows the passed scenarios. The
+state directory holds the logs, `phases.tsv` (time per phase) and the
+suite's artifacts.
+
+`e2e/behaviour/github-emulator/shards.txt` splits the scenarios across CI VMs.
+Each line is `<shard> <workers> <runners> <feature[:line]>...`: the godog
+concurrency, the number of emulator runners, and the scenarios. The shards
+are balanced on measured scenario time, not on scenario count. When you add
+or move a scenario, update its line. List a Scenario Outline by its own line
+so all its rows stay on one shard.
+
+`e2e/behaviour/shards_test.go` enforces the list as part of the plain
+`go test ./...` unit run. It fails, naming each entry, when a scenario is in no
+shard, when an entry does not point at a `Scenario:` or `Scenario Outline:`
+header (for example after lines are added above it), or when a scenario is
+listed more than once. A scenario that cannot run on the emulator, such as one
+gated on a `@requires:capability:` tag, goes in
+`e2e/behaviour/github-emulator/not-sharded.txt` instead, one
+`<feature[:line]>` per line with a `#` comment giving the reason.
+
+On pull requests, `behaviour-github-emulator.yml` also runs the agents
+repository's suite (`BT_SUITE=agents`) against the PR and fullsend-ai/agents
+`main`, as the `behaviour-github-emulator (agents)` job. It is not part of the
+required `behaviour-github-emulator` check: it shows a fullsend change that
+breaks the agents suite before it merges.
+
+#### Moving to a new emulator release
+
+1. The pin is `EMULATOR_REPO` / `EMULATOR_REF` in
+   `.github/workflows/behaviour-github-emulator.yml`. `EMULATOR_REF` is written
+   like an action pin: `<full 40-character commit sha> # <release tag>`.
+   Releases are CalVer tags on fullsend-ai/github-emulator. The
+   [release notes](https://github.com/fullsend-ai/github-emulator/releases)
+   list behaviour changes.
+2. Make a branch from current fullsend `main` that changes only
+   `EMULATOR_REF`, to `<release commit sha> # <release tag>`, and open a draft
+   pull request from it: the workflow runs on `pull_request`. Run it a second
+   time with **Re-run all jobs** on the pull request's
+   `behaviour-github-emulator` run. Every shard, the playback job and the
+   `behaviour-github-emulator (agents)` job must pass both times.
+3. A writer or a maintainer opens or takes over the pull request that moves
+   the pin, since it edits a workflow file, and links the two validation runs
+   in it.
+
+The agents repository's emulator job reads the pin from the fullsend checkout it
+builds, so it follows this pin with no change in that repository.
+
 ### Failure classification and infrastructure retry
+
+This section applies to the live suite. For a failure in the
+`behaviour-github-emulator` check, see
+[When the check fails](#when-the-check-fails).
+The `behaviour-artifacts-*` artifact below belongs to the live `behaviour`
+job; the emulator jobs upload `behaviour-github-emulator-logs-*`.
 
 Behaviour tests run against live infrastructure — the GitHub API, Actions
 runners, GCP WIF and the mint — and historically about one required-check
@@ -497,14 +854,23 @@ everything else stays `scenario` — never retried, never masked.
 | Infrastructure mode | Recognized by |
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
+| GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
+| Suite deadline cut a wait short — a harness, workflow or artifact-run wait on GitHub Actions stops polling 5 minutes before the suite's `go test` deadline (`suiteDeadlineMargin`). The stuck scenario fails and is retried, instead of the whole suite hitting its timeout panic, which is never retried ([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)). A wait that times out on its own limit, such as the 20-minute harness wait, stays `scenario`, and so does a settled empty matrix (see below). | `behaviourfail.Mark` in `waitDeadline.timeout` and in `WaitForWorkflow`'s dispatch phase (`drivers/ci/githubactions/githubactions.go`); the deadline is `t.Deadline()`, passed to the driver by `newTemplateWorld` |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
 | Terminal setup-poll exhaustion — repo never visible after creation, or dispatch workflow never settles | `behaviourfail.Mark` in the install ensure path |
+| A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
+| An agent run's GitHub API pre-flight check gives up because its sandbox cannot resolve the API host: the log of any workflow run saved for the scenario that did not succeed contains `GitHub API unreachable from sandbox (DNS resolution failed)`. The fault can outlast the pre-flight's retries on one sandbox; retrying the scenario starts a fresh one ([#10334](https://github.com/fullsend-ai/fullsend/issues/10334)). The HTTP 403 proxy-allowlist and `connection not permitted` variants are policy errors and stay `scenario`, as does a failure joined with another error | `behaviourfail.Mark` in `CollectFailureLogs` (`markSandboxDNSPreflight` in `steps/debuglogs.go`), recorded by the After hook |
+| The Cloudflare preview-mint deploy still fails after 3 attempts (10 and 30 seconds apart, each under a new preview alias) with a transient Cloudflare API error: `[code: 10013]`, or no code but a failed Cloudflare API request or network error ([#10309](https://github.com/fullsend-ai/fullsend/issues/10309)). Any other error code (an auth error, for example), a credential problem, and in-repo failures (validation, the mint-wasm build, wrangler bundling) fail at once and stay `scenario` | `behaviourfail.Mark` in `deployCFMint` (`drivers/install/repopool_cfmint_previews.go`) |
+| A preview mint on `*.workers.dev` answers with Cloudflare's own HTML error page and a 5xx status instead of a response from the Worker ([#10471](https://github.com/fullsend-ai/fullsend/issues/10471)): `fullsend mint status` reports `status endpoint returned HTTP 5xx: HTML error page (Cloudflare Error NNNN, ...)`, or the mint probe records such a page for `/v1/token` or `/health`. The page must carry a Cloudflare error code (for example `Cloudflare Error 1101`): every response on `*.workers.dev` passes through Cloudflare, so HTML or a Ray ID alone does not tell Cloudflare's page from the Worker's. The failure message gives the HTTP status, the error code and the Ray ID, from the `cf-ray` header or the page. When the HSTS check finds several mismatches, all are reported, and the failure is `infrastructure` only if every one is such a page. A JSON response from the Worker, an HTML 5xx without a Cloudflare error code, a `text/plain` body, any 4xx, a missing header on a 2xx response, and a mint that is not on `*.workers.dev` stay `scenario` | `behaviourfail.Mark` in `markPreviewMintHTML5xx` (`steps/preview_mint_html.go`), from the mint status and mint probe steps |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
-| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 4xx or validation error for example, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
+| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
+| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
+| A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
 
 The bootstrap token mint is first-party, so a mint regression that answers
 5xx is also classified `infrastructure`. That trade-off is deliberate: the
@@ -522,8 +888,10 @@ Everything else classifies as `scenario`: assertion failures (expected
 state not observed), unrecognized API errors (a 4xx other than a rate
 limit, a typed GraphQL error such as `FORBIDDEN`, or an untyped GraphQL
 error whose message does not start with GitHub's "Something went wrong
-while executing your query" server-error prefix), lease races
-(`errLeaseLost`, `errForkReplaced`), unexplained failures of the test
+while executing your query" server-error prefix), provisioning-time
+lease races (the install path's `errLeaseLost`, `errForkReplaced`; a
+lease lost while a scenario holds it is in the table above), unexplained
+failures of the test
 repo's workflow runs, and errors whose message merely mentions a rate
 limit without a structural match. Unexplained workflow-run failures stay
 scenario deliberately: a dispatch workflow failing without its artifact
@@ -539,9 +907,10 @@ was not dispatched` on GitHub Actions, `pipeline (<event>) was not
 dispatched` on GitLab CI. A wait for any event drops the ` (<event>)` part,
 for example `pipeline was not dispatched`. The issue-open and dispatch-run
 waits retry it once, allowing 30 s of clock skew. If the retry also times
-out, the failure stays `scenario` and gets no infrastructure retry. Whether
-the run arrives late or never is not yet established. To see what happened
-in a failing GitHub Actions job:
+out, the failure stays `scenario` and gets no infrastructure retry. The one
+exception is a workflow that never ran at all in a repo installed fresh for
+the scenario (see the table above). To see what happened in a failing
+GitHub Actions job:
 
 1. Download the `behaviour-artifacts-*` artifact of the failing job.
 2. Open `debug-scenario-<name>-<suffix>/failure-summary.txt`.
@@ -550,6 +919,35 @@ in a failing GitHub Actions job:
 
 The per-failure report counts these timeouts so a follow-up (#9469) can
 decide from data whether to classify them.
+
+On GitHub Actions, a wait that ends because the org's core quota is
+exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
+quota error itself is marked `infrastructure` (see the table above): the
+step does not retry the wait, and the suite retries the scenario. A
+dispatch wait that the suite deadline cuts short works the same way.
+
+A `the harness "<agent>" workflow completes successfully` wait on GitHub
+Actions also ends early when it can never succeed. That happens when all
+of these hold:
+
+- At least one harness run since the trigger ran a job, and every such
+  run has completed: its `Harness dispatch` job succeeded, its matrix
+  job was skipped without expanding, and no job ran other than `Route`
+  and `Harness dispatch`.
+  Cancelled runs, and runs that ran no job, are left out.
+- No newer run has appeared for 2 minutes.
+- At least 5 minutes have passed since the trigger.
+
+The error carries the empty-matrix diagnosis, and the run's logs are
+saved. It stays `scenario`, even when the mint answered the bot-role
+lookup with a 5xx: an empty matrix is also how a real deny shows, so
+retrying it would hide real mint bugs
+([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)).
+
+If the suite deadline ends this wait before the 2 minutes with no newer
+run are up, the failure still stays `scenario`, as long as the wait's
+last check found the other two conditions met. In every other case, a
+wait the suite deadline cuts short is `infrastructure` and retried.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
@@ -678,9 +1076,9 @@ place and attempt 2 reads it from there, so the classification and the
 failed scenarios are not lost.
 
 When `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` is set, the wrapper refuses the
-retry if attempt 1 ran longer than that. CI sets it to 2400 (40 minutes),
+retry if attempt 1 ran longer than that. CI sets it to 3000 (50 minutes),
 so attempt 2, with its own 45-minute `-timeout`, still finishes, writes
-its report, and releases its repos inside the job's `timeout-minutes: 90`
+its report, and releases its repos inside the job's `timeout-minutes: 100`
 (see [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 The merge queue window is shorter than the job: a retry fits it only when
 attempt 1 plus the failed scenarios finish within 60 minutes.
@@ -730,9 +1128,15 @@ deletes the repository. The section shows, in this order:
   matching run also reads `no (inconclusive: the listing was truncated;
   ...)` when the run listing hit its limit.
 
-Whatever the verdict, the timeout stays a `scenario` failure; re-run the job
-as usual, and add the summary's verdict line to #9469 so the cause can be
-settled from data.
+The timeout stays a `scenario` failure, with one exception. If the verdict is
+`no` with no matching run, the waited-for workflow has no run for any event,
+and the leased repository was installed fresh for the scenario, then the
+failure is `infrastructure`. The section then ends with a
+`classification: infrastructure` line, and the suite's single retry reruns
+the scenario on another repo
+([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). Otherwise
+re-run the job as usual, and add the summary's verdict line to #9469 so the
+cause can be settled from data.
 
 Total grace wait time is bounded at about 6 minutes of wall-clock time per
 test process. Time already covered by another running wait is free, so a
@@ -762,19 +1166,23 @@ slot of the pool (264 on `dev`), and a concurrency above capacity only makes
 workers wait. The allocator logs each claim and release with its org/repo and
 that org's quota
 (`[slots] claimed halfsend-03/test-repo-05 (quota …)`). An exhausted pass logs
-the per-org breakdown: occupied, rate-limited until, denied, failed, e2e-lock
-excluded, and GC results. `Finalize` logs every org's last observed rate limit
+the per-org breakdown: occupied, rate-limited until, denied, failed, and GC
+results. `Finalize` logs every org's last observed rate limit
 (see [Rate-limit observability](#rate-limit-observability)).
 
 The After hook runs `CleanupScenario` (issues, PRs, ephemeral forks, hosting
 repos) and then `LeaseDriver.DeallocateLease(org, repo)`. Cleanup changes the
 slot repo and deletes repos by name, and the name may have been taken over by
-another holder (a lessee that outlived the slot GC deadline, for example). So
-the hook first sets `World.LeaseOwned` from the driver's `install.LeaseVerifier`
-(`StillOwnsLease`, the same ownership check the release uses). `CleanupScenario`
+another holder (a lessee that outlived the slot GC deadline, for example). The
+ownership check `World.LeaseOwned` (the driver's `install.LeaseVerifier`
+`StillOwnsLease`, the same ownership check the release uses) is installed when
+the scenario acquires its leased repository (`givenEnrolledTestRepository`), so
+guarded step-time mutations run with the check in place while the scenario
+runs, and the hook reinstalls it for cleanup. `CleanupScenario`
 checks it before every mutation and every cleanup retry, and the forge client
 checks it again before resending a request after a rate-limit wait. A lost
-lease, or one that cannot be verified, skips the mutation and logs why. A
+lease, or one that cannot be verified, fails a guarded step-time write, and
+skips a cleanup mutation, logging why. A
 `LeaseDriver` that does not implement `LeaseVerifier` is treated as
 unverifiable. Local cleanup (mock servers, artifact directories) still runs,
 and the lease is still released. `DeallocateLease` runs after
@@ -816,21 +1224,23 @@ Scenarios that never lease a repo (for example the CLI mint status scenarios) st
 
 **Credential context separation:** The suite's e2e installation token and dispatch's per-repo `GITHUB_TOKEN` are distinct credential contexts with independent permission propagation graphs. After a pool repo is deleted and recreated, the suite can confirm the repo exists (via `GetRepo`), but it **cannot** observe or predict when dispatch-side collaborator permissions will be ready. Do not add `GetCollaboratorPermission` polling to the suite-side readiness checks — the suite's token resolves permissions through a different GitHub subsystem than dispatch's token. See the [package doc comment](../../../pkg/behaviourtest/drivers/install/doc.go) for details and the empirical evidence from [#6701](https://github.com/fullsend-ai/fullsend/issues/6701).
 
-**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **90 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+**Suite duration:** Because each lease of `test-repo-NN` pays create + `github setup` (not only the first use in a run), serial godog suites take longer than a shared-repo model. CI budgets **45 minutes per `go test` attempt** and **100 minutes for the behaviour job** so one infrastructure-classified retry fits (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
 
 Runner env (defaults shown):
 
 ```
-BEHAVIOUR_SCM=github              # also: gitlab; future: forgejo
-BEHAVIOUR_CI=githubactions        # also: gitlabci; future: tekton
+BEHAVIOUR_SCM=github              # also: gitlab, forgejo (forgejo-dev only); default forgejo when ENVIRONMENT=forgejo-dev
+BEHAVIOUR_CI=githubactions        # also: gitlabci, forgejoactions (forgejo-dev only); default forgejoactions when ENVIRONMENT=forgejo-dev; future: tekton
 BEHAVIOUR_INSTALL_MODE=per-repo
 BEHAVIOUR_APP_SET=fullsend-test # app identities for both mint deployment and github setup; must match the supplied role PEMs
 BEHAVIOUR_ARTIFACT_DIR=        # CI upload-artifact root for debug logs and run artifacts; temp dir when unset
 BEHAVIOUR_FAILURE_CLASS_FILE=  # extra direct path for failure-class.json; the retry wrapper sets it to a private temp file when BEHAVIOUR_ARTIFACT_DIR is unset
 BEHAVIOUR_TRACE_COLLECTOR=     # job-scoped OTel Collector: unset = on in GitHub Actions when BEHAVIOUR_ARTIFACT_DIR is set; true/false to force
+BEHAVIOUR_OPENBAO=             # feature-scoped OpenBao for Vault scenarios: unset = on in GitHub Actions with Podman, else skipped; true = required; false = off
 BEHAVIOUR_CONFIG_PRESET=       # optional local path or HTTPS URL forwarded as github setup --config
 PLAYBACK_RUNTIME=              # unset: normal "dummy" runtime; "dummy-playback": install.PlaybackDriver's installation runtime
-ENVIRONMENT=dev               # mint/infra target: dev (default, local and PRs) or stage (push to main)
+ENVIRONMENT=dev               # mint/infra target: dev (default, local and PRs), stage (push to main), github-emulator (a GitHub emulator), or forgejo-dev (managed local Forgejo stack)
+DOCKER_HOST=                  # forgejo-dev only: unix:// engine socket (then CONTAINER_HOST, then the Docker/Podman default sockets)
 E2E_GCP_PROJECT_ID=...        # inference project; install resolves (and if needed provisions) inference WIF once per pool repo name
 E2E_GCP_WIF_PROVIDER=...      # CI job GCP auth (not written to pool test-repo secrets)
 TEST_ACTOR_WRITE_PAT=...      # write-level human-like actor PAT (CI: same-named repo secret)
@@ -838,7 +1248,7 @@ TEST_ACTOR_TRIAGE_PAT=...     # triage-level human-like actor PAT
 TEST_ACTOR_OUTSIDER_PAT=...   # outsider human-like actor PAT (no org write on base)
 ```
 
-`ENVIRONMENT` is `dev` or `stage`. Local runs default to `dev` when unset. CI sets it to match the GitHub Environment on the behaviour job (`dev` on pull requests and the merge queue, `stage` on push to `main`).
+`ENVIRONMENT` is `dev`, `stage`, `github-emulator`, or `forgejo-dev`. Local runs default to `dev` when unset. `github-emulator` runs the suite against a GitHub emulator instead of github.com (see [Running against a GitHub emulator](#running-against-a-github-emulator)). `forgejo-dev` selects the Forgejo SCM, CI, and install drivers. The install driver starts an isolated Forgejo 17.0.1 and Forgejo Runner 13.2.1 stack on the host's Docker or Podman engine for the run, waits until it is ready, and tears it down when the run ends (see [Managed forgejo-dev stack](behaviour-drivers.md#managed-forgejo-dev-stack)). The CI driver observes Forgejo Actions runs, but repository allocation and the SCM driver are still not-implemented stubs (see [Forgejo drivers](behaviour-drivers.md#forgejo-drivers)). The standard `behaviour` job sets it to match its GitHub Environment (`dev` in the merge queue and on an authorized `/ok-to-test <sha> live`, `stage` on push to `main`). The separate, non-required `forgejo-behaviour` job selects only `@forgejo` scenarios and always sets `ENVIRONMENT=forgejo-dev`; its GitHub Environment is `forgejo-stage` on push to `main` and `forgejo-dev` otherwise. Promotion to a required check is tracked in [#9656](https://github.com/fullsend-ai/fullsend/issues/9656).
 
 When `BEHAVIOUR_CONFIG_PRESET` is set to a local path or HTTPS URL, install drivers forward it as `fullsend github setup --config <value>` and omit `--runtime dummy` so the preset's `runtime: dummy` is inherited rather than pinned in the overlay. Unset (the default) leaves install behaviour unchanged.
 
@@ -849,58 +1259,6 @@ When `ENVIRONMENT=stage`, the suite selects the `RepoPoolCFMintStage` driver whi
 Triage scenarios apply the `ready-for-triage` label (not `/fs-triage` comments)
 because reusable dispatch filters bot-authored `/fs-triage` comments before
 starting the triage stage, and CI uses minted e2e installation tokens.
-
-### Shared org lock bridge (temporary)
-
-The repo-slot allocator
-([`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go),
-[#8578](https://github.com/fullsend-ai/fullsend/issues/8578)) leases
-individual `test-repo-NN` slots, so several suites can share an org. Suites
-built from older branches still reserve a whole org with the exclusive
-`e2e-lock` repository (`e2etest.AcquireOrg` / `e2etest.ReleaseLock`). Until
-those runners drain, the allocator holds the org's `e2e-lock` in shared mode
-for each lease
-([`orglock.go`](../../../pkg/behaviourtest/drivers/install/orglock.go),
-[#8620](https://github.com/fullsend-ai/fullsend/issues/8620)):
-
-- `README.md` keeps a UUID, the lock generation. Legacy runners treat it as
-  another holder's run ID, so they neither release the lock nor delete it as
-  invalid.
-- `SHARED_LOCK` is the shared-mode flag. A lock without it is a legacy
-  exclusive lock, and new runners skip that org.
-- `holders.json` records the generation, the holders, and whether admission
-  is closed. It changes only through `forge.Client.UpdateFileIfMatch`, a
-  write conditional on the file's blob SHA. Joins and leaves reread and
-  retry after a conflict. The last holder closes admission in the same
-  write that removes it, then deletes the lock. A release against a lock of
-  another generation, or a legacy lock, changes nothing.
-- A lease joins only a shared lock younger than 15 minutes, and otherwise
-  looks for another org. Any lock older than 30 minutes is reclaimed, the
-  same rule legacy runners apply.
-
-**Residual risk:** Legacy runners reclaim any lock older than 30 minutes by
-creation age alone, without checking holders. A lease admitted near the
-15-minute mark whose scenario plus cleanup runs past the lock's 30th minute
-can therefore share its org with a legacy suite that resets `test-repo-NN`
-repositories. The admission window reduces this risk but does not rule it
-out. Join logs record the lock age at admission. Leave logs record how long
-each holder ran and warn at 25 minutes and beyond 30 minutes.
-
-A second, narrower window exists while a lock is created. The new repository
-briefly shows the default non-UUID README, which a legacy runner deletes as
-invalid before recreating the lock with its own run ID. The allocator rechecks
-the repository ID right before its initial commit, and again after every wait
-inside that commit (repository-initialisation, rate-limit and stale-head
-retries, which can add up to several seconds), and does not join a lock that
-was replaced. The platform has no commit conditional on the repository ID, so
-a replacement between a check and the next request, or among the requests the
-commit sends back to back, can still let both suites use the org.
-
-**Removal:** Delete the bridge (and the shared files in `e2e-lock`) once no
-runner can still take the exclusive lock. That means every open PR branch
-and the merge queue contain the allocator wiring, and the last legacy run
-has finished or been reclaimed. Repo-slot GC (below) uses its own persistent
-coordination repository, not this temporary lock.
 
 ### Repo-slot GC
 
@@ -929,16 +1287,18 @@ single unsuffixed STAGE org use the same code path.
   leases plus a 15-minute margin. That limit is the Makefile `go test -timeout
   45m`, which panics the test binary, so a slot repository, which never
   outlives the process that claimed it, cannot be live 45 minutes past its
-  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 90` in
+  claim. The `behaviour` and `playback` jobs' `timeout-minutes: 100` in
   `e2e.yml` exceeds it because one [infrastructure-classified
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
   its own `-timeout`, and a job kill can only shorten a process, never
-  extend a slot repository past the per-attempt bound. A Godog context
-  deadline would not stop a step, so it is not the bound. The margin covers
+  extend a slot repository past the per-attempt bound. No godog deadline is
+  configured, and step work outside the guarded mutation path does not
+  observe one, so the `-timeout` is the bound. The margin covers
   requests still in flight when a job is killed, and clock skew.
   `TestSlotReclaimAgeCoversJobLimits` fails if the per-attempt `-timeout`
-  rises above 45 minutes, or a job budget past the two attempts it may run.
+  rises above 45 minutes, or a job budget past the two attempts it may run
+  plus 10 minutes of setup, redaction and upload overhead.
   Raise the bound in `slotgc.go` together with them, and do not run the
   suites with a longer or disabled `-timeout` against shared orgs.
 - **One collector per org.** The lease is `collector-lease.json` in the
@@ -984,6 +1344,133 @@ The tested fullsend workflows run on separate GitHub-hosted runners, so the suit
 
 To check the per-trace routing against the pinned Collector image, run `BT_OTELCOL_INTEGRATION=1 go test ./pkg/behaviourtest/drivers/install -run PerTraceFilesWithRealCollector` (requires Podman). The test sends interleaved spans of two trace IDs across several export requests and verifies that every span is preserved and each trace ID has its own file. The test is skipped otherwise.
 
+### Vault (OpenBao) server
+
+Behaviour scenarios for Vault-backed runner secrets
+([ADR 0155](../../ADRs/0155-configure-vault-backed-runner-secrets.md)) need a
+Vault server that the tested workflows can reach.
+`install.StartVaultServer` in `pkg/behaviourtest/drivers/install` provides one.
+A Vault feature starts the server once, reuses it across its scenarios and
+stops it at feature or job cleanup. Features that do not exercise Vault never
+start it.
+
+1. Generate a random root token. It is registered with the process secret
+   redactor and reaches the container only through Podman's environment, never
+   a command line. It stays on the CI worker.
+2. Start an OpenBao dev-mode server with Podman, published on `127.0.0.1` of
+   the CI worker. Dev mode keeps everything in memory and mounts KV v2 at
+   `secret/`.
+3. Enable JWT auth at the default `jwt` mount, bound to the GitHub Actions OIDC
+   issuer. OpenBao fetches the issuer's signing keys through OIDC discovery.
+   Then write a policy that grants `read` on `secret/data/fullsend-bt/*` and
+   nothing else.
+4. Start a Cloudflare quick tunnel to give the server a public HTTPS address,
+   as Vault connections require. The address goes into trusted base
+   configuration as the connection's `vault_address`.
+5. Enable a stdout audit device and record the `traceparent` and `tracestate`
+   request headers unhashed. OpenBao has no OpenTelemetry support, so this
+   is how a request is correlated with a trace: the Fullsend Vault client
+   sends the run's W3C trace context on every request. The audit log is
+   diagnostic. If OpenBao refuses the audit device, the server logs a
+   warning and starts without it.
+6. Log the startup time and the server container's memory use
+   (`podman stats`), so the cost on the behaviour-test runner is visible in
+   the job log.
+
+`Stop` saves the server log, audit entries included, and a
+`measurements.json` file under `openbao/<container>/` in
+`BEHAVIOUR_ARTIFACT_DIR`. `measurements.json` holds the startup time and the
+memory use at start and at stop. Both files have the root token masked and
+mode `0600`. The log is read before the container is removed. If reading it
+fails, the container is kept and the next `Stop` call retries.
+
+`AllowRepo` writes the default `fullsend-runner` role. The role binds the
+default Fullsend Vault audience (`https://fullsend.sh/vault`) and the job
+token's `repository` claim to every allowed leased repository, and attaches
+only the read policy. `PutSecret` writes a synthetic scenario secret under
+`secret/data/fullsend-bt/` and returns the KV v2 read path for a
+`vault_secrets` entry. `Stop` stops the tunnel, then the server, and removes
+both containers, which discards the root token and every secret. If removing
+a container fails, the next `Stop` call retries it. If a failed startup cannot
+remove its own containers, `StartVaultServer` returns the partially started
+server together with the error, so the caller can still retry `Stop` at feature
+or job cleanup.
+
+`BEHAVIOUR_OPENBAO` controls the server. When unset, Vault scenarios run only
+in GitHub Actions with Podman available, because the tested workflows need a
+job-issued OIDC token. Otherwise `StartVaultServer` returns a skip reason, so
+local runs skip them. Set it to `true` to make a missing prerequisite an error
+instead of a skip, or `false` to turn the scenarios off.
+
+The Cloudflare quick-tunnel service can be unavailable from GitHub-hosted
+runners for long stretches: it rate-limits the tunnel (`error code: 1015`) or
+returns no tunnel ID. `Start` tries up to 3 quick tunnels in total, each given
+2 minutes:
+
+- A tunnel that stalls without either line is replaced at once.
+- When the tunnel container logs either failure, `Start` removes the tunnel,
+  waits 15 seconds and starts one replacement tunnel. The replacement counts
+  toward the 3 attempts, so a service failure on the last attempt is not
+  retried.
+- If the replacement fails too, the start fails as a service failure however
+  the replacement failed: a second service failure, a stall on the remaining
+  attempts, or any other error. A working replacement starts the server as
+  usual.
+
+When the start fails with a service failure:
+
+- In auto mode (`BEHAVIOUR_OPENBAO` unset, what CI uses), `StartVaultServer`
+  makes sure the server and tunnel containers are removed and returns a skip
+  reason such as `the Cloudflare quick-tunnel service is unavailable from this
+  runner (rate limited); Vault scenarios skipped`. Every Vault scenario of the
+  feature skips with that reason. The suite prints one
+  `::warning title=Vault scenarios skipped::<reason>` annotation per feature
+  to stdout, so the skip shows on the workflow run summary. If the containers
+  cannot be removed, there is no skip: the `infrastructure` error is returned
+  with the server, so job cleanup can retry `Stop`.
+- With `BEHAVIOUR_OPENBAO=true`, the failure is returned as an
+  `infrastructure` error, as listed in the
+  [infrastructure table](#failure-classification-and-infrastructure-retry).
+
+This skip is a stopgap until the server is reached through a named tunnel
+([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). While it is
+in place, a run whose quick-tunnel service fails can pass without checking
+Vault. The annotation is the only sign on the workflow run summary that the
+Vault scenarios were skipped.
+
+`features/platform/vault-runner-secrets.feature` exercises the server. Its
+steps live in `pkg/behaviourtest/steps/vault.go`:
+
+- `Given the Vault test server is running` binds the feature's server to the
+  scenario. The registry is keyed by feature file. The first scenario of a
+  feature starts the server, and the feature's later scenarios reuse it.
+  `steps.StopVaultServers`, registered with `t.Cleanup` in the suite runner,
+  stops every server at job cleanup. The step skips the scenario when
+  `BEHAVIOUR_OPENBAO` disables the Vault scenarios, when a prerequisite is
+  missing in auto mode, or when the quick-tunnel service is unavailable in
+  auto mode. A failed start or a skip is remembered, so later scenarios do not
+  start the server again.
+- `the Vault test server holds a synthetic "<NAME>"` stores a random value
+  shaped for the secret's consumer, under a per-scenario prefix.
+  `the trusted base configuration selects the Vault test server for "<NAME>"`
+  declares the `bt-openbao` connection and selects that path in the leased
+  repository's `config.base.yaml`.
+- The scenarios commit a host-side `pre_script`
+  (`a Vault fingerprint script "<path>"`). For each secret it received through
+  `env.runner`, the script prints `vault-fingerprint <NAME>=<fp>`: the first 16
+  hex digits of `sha256("fullsend-bt-vault:" + value)`. The fingerprint steps
+  compare that line, so no secret value reaches the logs.
+- The trace scenario stores the trace collector's headers in OpenBao and
+  replaces the repository's native `OTEL_EXPORTER_OTLP_TRACES_HEADERS` secret
+  with a wrong token. It then waits for a trace file from the harness run.
+  It is skipped when no trace collector is running.
+
+The scenarios are listed in `github-emulator/not-sharded.txt`: the emulator
+issues no GitHub Actions job OIDC token, so they run only in the live
+behaviour job. To debug a failure, find the run's trace ID in its trace file
+or job log. Then search `openbao/<container>/openbao.log` for that ID in the
+`traceparent` header of each login and read request.
+
 ### Rate-limit observability
 
 When a pool org's installation token exhausts its GitHub API budget
@@ -1028,15 +1515,14 @@ are running totals from suite start:
 
 ```
 [driver] per-org API calls so far:
-halfsend-01: total=2150 claim=310 gc=24 lock=486 other=1190 provision=120 release=20
-halfsend-03: total=96 claim=40 lock=56
-all orgs: total=2246 claim=350 gc=24 lock=542 other=1190 provision=120 release=20
+halfsend-01: total=1664 claim=310 gc=24 other=1190 provision=120 release=20
+halfsend-03: total=40 claim=40
+all orgs: total=1704 claim=350 gc=24 other=1190 provision=120 release=20
 ```
 
 | Caller | Calls |
 |---|---|
 | `claim` | Slot claim passes: org listings, creates, and ownership lookups |
-| `lock` | Joining and leaving the shared `e2e-lock` |
 | `gc` | Slot GC |
 | `provision` | Preparing a leased slot, from this process |
 | `release` | Deleting a leased slot and its leftover state |
@@ -1073,7 +1559,7 @@ grouped by reset time:
 ```
 [driver] per-org quota counters at finalize:
 halfsend-01: reset=2026-10-25T18:00:00Z spread=1800 remaining=3200/5000 calls=1500 claim/GET=300 other/POST=1200
-halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 lock/GET=250 other/GET=500
+halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 claim/GET=250 other/GET=500
 ```
 
 `spread` is the gap between the highest and lowest `remaining` values in the
@@ -1216,7 +1702,9 @@ See [behaviour-drivers.md](behaviour-drivers.md) for driver configuration and [A
 
 ## Fork PR scenarios
 
-Fork dispatch scenarios test `pull_request_target` harness triggering from cross-fork pull requests.
+Fork dispatch scenarios test harness dispatch on cross-fork pull requests. The shim runs on `pull_request` and skips fork pull requests ([ADR 0164](../../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)), so fork pull request events (open, label, push) never dispatch a harness; each scenario dispatches through a maintainer's slash command on the fork pull request (`the <actor> posts "..." on the fork pull request`).
+
+The built-in review and retro reach fork pull requests through the `fullsend-fork-pr.yaml` stub and the shim's `workflow_run` trigger. The GitHub emulator sends no `workflow_run` event, so `fork-bash-routing.feature` keeps one emulator scenario (an outsider's fork PR, reviewed only after the write actor's `/fs-review`, which no automatic review can race) and one live-only scenario tagged `@requires:capability:fork-pr-workflow-run` (an org fork PR opened by the e2e identity, reviewed with no comment). The route job's unit tests (`internal/scaffold/fork_pr_workflow_run_test.go`) cover the guards: stale head SHA, unauthorized author, close window, closer permission.
 
 ### Logical fork name → leased base
 
@@ -1269,12 +1757,12 @@ The `fork-dispatch.feature` file defines the canonical fork-PR behaviour contrac
 
 | Scenario | Expected | How tested |
 |----------|----------|------------|
-| Fork PR matches CEL trigger; authorized actor | Agent runs via `harness-dispatch`; workflow completes | Positive dispatch + artifact assertion |
+| Fork PR label is skipped; a write actor's comment matches the CEL trigger | Label: agent did not run. Comment: agent runs via `harness-dispatch`; workflow completes | Negative check after the label, then positive dispatch + artifact assertion |
 | Kill switch active (`kill_switch: true`) on fork event | Empty matrix, exit 0 | Separate scenario; `the kill switch is active` step + assert agent did not run |
 | Disabled harness (`enabled: false`) on fork event | Empty matrix, exit 0 | Disabled harness in positive scenario; assert agent did not run |
-| Fork PR `synchronize` + label dispatches harness | Harness dispatched exactly 1 time; workflow completes | Separate scenario with sync commit + label |
+| Fork PR `synchronize` does not dispatch; a later comment does | Push: agent did not run. Comment: harness dispatched exactly 1 time; workflow completes | Separate scenario with sync commit, then a comment |
 | CEL `is_fork` exclusion (`!event.state.change_proposal.is_fork`) | Empty matrix, exit 0 | Harness with `is_fork` guard in positive scenario; assert agent did not run |
-| Fork PR matches CEL `trigger` on `pull_request_target`; unauthorized actor ([ADR 0054](../../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md)) | Empty matrix, exit 0 — no agent run | `platform/actor-authorization.feature`. The outsider opens a PR from its own fork; assert the harness dispatch completed with an empty matrix, the agent did not run, and it was dispatched exactly 0 times, then a label as the positive control |
+| Comment on a fork PR matches the CEL `trigger`; unauthorized actor ([ADR 0054](../../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md)) | Empty matrix, exit 0 — no agent run | `platform/actor-authorization.feature`. The outsider opens a PR from its own fork and comments on it; assert the harness dispatch completed with an empty matrix and was dispatched exactly 0 times, then the write actor's comment as the positive control |
 | Human actors at each permission level comment `/fs-do` and add a label | Each harness is dispatched or not by the actor's role: the write actor starts the triage-level and write-level harnesses, the triage actor only the triage-level one, the outsider none; the label harness runs for both labelers | `platform/actor-authorization.feature`, the `<actor> comments "/fs-do" and labels the issue` outline |
 | Bot actors (review, coder and triage role bots, the e2e bot) and the write actor as a control comment `/fs-do` and add a label | One harness per bot role triggers on `/fs-do` with `event.actor.bot_role == "<role>"`; one harness triggers on the label. The shim forwards `/fs-` comments from bots, so a comment reaches the bot-role lookup. Each registered role bot dispatches only the harness of its own role. The write actor (a human, so no bot role) and the unregistered e2e bot (denied by the lookup before CEL) dispatch no role harness. Every actor's label dispatches the label harness, because label-added events skip the lookup. The matrix counts the dispatches of each harness per actor | `platform/bot-actor-authorization.feature`, the `registered <actor> posts "/fs-do" and labels the issue "do-it"` outline and the `<actor> posts "/fs-do" and labels the issue "do-it" without a bot role` outline. See [Bot actor steps](#bot-actor-steps) |
 | The three role bots and the e2e bot submit a review comment on a pull request, with the write actor's review as a control | A pull request review is a bot transition the shim forwards, so it reaches the dispatch-time bot-role lookup. Each registered role bot dispatches the harness of its own role (`event.actor.bot_role`) and the unrestricted `on-review` harness. The unregistered e2e bot dispatches nothing, not even `on-review`, until the write actor's review dispatches it. A failed lookup cannot be induced against the deployed mint; the unit tests of the gate cover it | `platform/bot-actor-authorization.feature`, the `registered <actor> submits a review comment on a pull request` outline and the `unregistered e2e bot submits a review comment on a pull request` scenario |
@@ -1283,10 +1771,10 @@ The `fork-dispatch.feature` file defines the canonical fork-PR behaviour contrac
 
 **Consolidation pattern:** To conserve parallel execution slots, add negative-path harnesses (disabled agent, CEL exclusion) alongside the positive-path harness in a single scenario rather than creating separate scenarios. The positive harness wait acts as the settle window for negative assertions (piggyback pattern — see `negativeSettleDuration` in `dispatch.go`). The kill switch scenario cannot be consolidated because it blocks all harnesses.
 
-**Unauthorized-actor denial:** The row lives in `e2e/behaviour/features/platform/actor-authorization.feature`, the canonical default platform actor authorization matrix, rather than in `fork-dispatch.feature`. The dispatch gate (`harnessdispatch.IsEventAuthorized`, then the per-harness `role:` threshold from `IsHarnessAuthorized`) authorizes label-added events without any role. So the denial can only be exercised through a transition that needs one — for the `fork-auth-probe` harness (`role: triage`), the `triage` threshold: the PR `opened` event, sent by the outsider when it opens the PR from its own fork. The harness trigger matches both `opened` and a label, and the scenario orders its steps as follows:
+**Unauthorized-actor denial:** The row lives in `e2e/behaviour/features/platform/actor-authorization.feature`, the canonical default platform actor authorization matrix, rather than in `fork-dispatch.feature`. Fork pull request events never dispatch on `pull_request` (ADR 0164), and GitHub holds a first-time contributor's run for approval, so the denial is exercised through a comment on the fork pull request. The dispatch gate (`harnessdispatch.IsEventAuthorized`, then the per-harness `role:` threshold from `IsHarnessAuthorized`) applies the `fork-auth-probe` harness's `role: triage` threshold to the comment, and the scenario orders its steps as follows:
 
-1. The denial assertions (`the harness dispatch completes with an empty matrix`, then `agent did not run`, then `dispatched exactly 0 times`) run before the label is added. The first is the one that checks the required outcome: the other two also pass when the dispatch job errored or when no run was created, because neither counts a run without an agent job. `harness-run` uses a `cancel-in-progress` concurrency group per agent and PR, and the dispatch count excludes cancelled jobs. A leaked `opened` dispatch that the label run cancelled would therefore not be counted.
-2. The label, added afterwards by the e2e identity, must dispatch. This positive control shows that the harness is registered and its trigger matches the PR, so the denial cannot pass just because the harness never loaded.
+1. The outsider comments `/fs-fork-auth` on its own fork pull request. The denial assertions (`the harness dispatch completes with an empty matrix`, then `dispatched exactly 0 times`) follow. The first is the one that checks the required outcome: the count also passes when the dispatch job errored or when no run was created, because it does not count a run without an agent job.
+2. The write actor then comments `/fs-fork-auth`, which must dispatch. This positive control shows that the harness is registered and its trigger matches the comment, so the denial cannot pass just because the harness never loaded.
 
 ### Dispatch step reference
 
@@ -1332,9 +1820,9 @@ Reference: the slot allocator's `Claim` in [`slotpool.go`](../../../pkg/behaviou
 
 A slot repo that already exists is another holder's lease, possibly a concurrent suite's. A `CreateRepo` "already exists" on a slot name therefore means *occupied*. The allocator moves on to another slot and never deletes the repo to free the name. The only exception is a repo carrying one of the allocator's own pending claim nonces, which it adopts (see `slotpool.go`). The ensurer never creates, deletes or resets a slot repo. It waits for the claimed repo to become visible (`awaitCreation`) and fails the allocation if it never does. Slot repos abandoned by crashed runners are reclaimed only by the [repo-slot GC](#repo-slot-gc), under its age and ownership checks.
 
-GitHub's reads are not monotonic. A `GetRepo` right after a create can 404, and a `GetRepo` right after a delete can still return the deleted repo. So `awaitCreation` polls with backoff. The release path checks repository identity before and after its `DELETE` instead of trusting a single read.
+GitHub's reads are not monotonic. A `GetRepo` right after a create can 404, and a `GetRepo` right after a delete can still return the deleted repo. So `awaitCreation` polls with backoff, and the allocator's `StillOwns` retries a 404 with the same backoff for a lease claimed in the last two minutes. It reports the lease lost after a 404 on every attempt, or at once when a read returns a different repository (by ID or description nonce). Each time it reports a lease lost, it logs a `[slots]` line with the reason. The release path checks repository identity before and after its `DELETE` instead of trusting a single read.
 
-Reference: [`awaitCreation`](../../../pkg/behaviourtest/drivers/install/ensure.go), [`deleteLeftoverFork`](../../../pkg/behaviourtest/drivers/install/ensure.go), and the allocator's `Release` in [`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go).
+Reference: [`awaitCreation`](../../../pkg/behaviourtest/drivers/install/ensure.go), [`deleteLeftoverFork`](../../../pkg/behaviourtest/drivers/install/ensure.go), and the allocator's `StillOwns` and `Release` in [`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go).
 
 ### Fork name derivation depends on `World.RepoName`
 
@@ -1350,14 +1838,38 @@ GitHub's repository-name uniqueness constraint can lag `DeleteRepo`. `GetRepo` m
 
 Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries name-collision errors from `CreateFork`.
 
+### Actor forks share one account's rate limit
+
+Every `owned by the outsider` fork scenario creates its fork under the same personal account, `fstest-outsider`. The fullsend-ai/agents behaviour suite also uses that account, with its own token. GitHub does not document how it keys its secondary rate limits; this section assumes they apply per account, so every shard and merge group in fullsend and fullsend-ai/agents shares one limit for content creation.
+
+GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 that 403 carried no `Retry-After` and was still there when the infrastructure retry ran about 15 minutes later. GitHub warns that "continuing to make requests while you are rate limited may result in the banning of your integration", so the step sends few, widely spaced requests:
+
+- The fork request does not retry a rate limit itself (`forge.WithoutRateLimitWait`).
+- After a rate-limited request, the step waits 2, 4, 8 and then 14 minutes before each repeat: at most 5 rate-limited requests per fork. Setup runs before any fork, so the deadline below usually cuts the last wait. When `Retry-After`, or the reset of an exhausted core quota, is further off than the scheduled wait, the step waits that long instead.
+- No wait may end more than 28 minutes after the test binary started. CI refuses the infrastructure retry once attempt 1 has run 40 minutes (`INFRA_RETRY_MAX_ATTEMPT1_SECONDS`), counted from before `go test` builds the binary, and `go test` stops at 45 minutes. The 28 minutes leave room for the build (about 1 to 3 minutes), up to 2 minutes of "already being forked" polling, and about 5 minutes for the rest of the scenario. The step does not start a wait that would end later. A fork that is first rate limited after the deadline makes one request and fails; the client's old 5 retries over about 4 minutes did not outlast this limit either.
+
+When the schedule runs out or the deadline is near, the step fails with `fork creation still rate limited after N attempts over ...`, wrapping the client's `rate limit: not waiting to retry POST .../forks` error. That error is classified `infrastructure` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+
+Reference: [`awaitForkRateLimit`](../../../pkg/behaviourtest/steps/fork.go) — waits out rate limits on actor fork creation.
+
 ### Actions workflow readiness after repo creation
 
 After creating a repo and committing workflow files via `fullsend github setup`, GitHub Actions needs time to index the workflow before it can receive dispatch events. Events dispatched before the workflow is indexed are **silently dropped** — no error is returned, but the workflow never runs.
 
 The install driver's internal ensurer handles this by polling `GetWorkflow`
 until the workflow is visible and its state is `active`. Polls back off
-exponentially from 5 seconds to a 30-second cap, for up to 5 minutes. Indexing
-on a freshly created repo sometimes never finishes in that window, so a timeout
+exponentially from 5 seconds to a 30-second cap, for up to 5 minutes.
+`active` can come before Actions reacts to events
+([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). So the first
+`active` poll must be confirmed by a second poll 5 seconds later, and the
+ensurer then waits 15 seconds more before handing the repo to the scenario.
+A confirming poll that does not see `active` resumes normal polling. This
+gate is a heuristic. When the first event still starts no run, the failure
+is classified `infrastructure` (see
+[Failure classification](#failure-classification-and-infrastructure-retry)).
+
+Indexing on a freshly created repo sometimes never finishes within the 5
+minutes, so a timeout
 does not fail the allocation straight away: the driver releases the slot
 (deleting its repo), claims a fresh repo, installs, and waits again, up to 2
 claimed repos in total
@@ -1367,13 +1879,14 @@ than "not found" do not claim a fresh repo. When writing new provisioning code
 or modifying the install flow, always poll for workflow readiness before
 dispatching events that depend on the workflow.
 
-Reference: [`awaitWorkflowReady`](../../../pkg/behaviourtest/drivers/install/ensure.go) — polls `GetWorkflow` until the workflow is active; [`AllocateLease`](../../../pkg/behaviourtest/drivers/install/composed.go) claims a fresh repo when it times out.
+Reference: [`awaitWorkflowReady`](../../../pkg/behaviourtest/drivers/install/ensure.go) — polls `GetWorkflow` until two polls in a row see the workflow active, then waits a short settle time; [`AllocateLease`](../../../pkg/behaviourtest/drivers/install/composed.go) claims a fresh repo when it times out.
 
 ### CI timeout budgeting for lazy provisioning
 
 Each lease of a pool repo adds approximately 3–5 minutes of overhead (delete
-leftover state + create + `github setup` + Actions settle; the first lease of
-each name also resolves inference WIF), including when a later scenario reuses
+leftover state + create + `github setup` + Actions settle, which includes
+about 20 seconds to confirm the workflow is active and let it settle; the
+first lease of each name also resolves inference WIF), including when a later scenario reuses
 the same `test-repo-NN` name. A lease whose workflow Actions does not index in
 time can take about 10 minutes longer: up to two 5-minute settle waits plus one
 more claim and `github setup`
@@ -1387,7 +1900,7 @@ on top of the 2-minute log-collection budget. Total grace wait time across
 the test process is bounded at about 6 minutes
 ([Dispatch diagnostics](#dispatch-diagnostics)).
 
-Current budget: **45 minutes per `go test` attempt** and **90 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (2400 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
+Current budget: **45 minutes per `go test` attempt** and **100 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (3000 in CI), so attempt 2 always has 45 minutes left in the job. Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
 
 
 Reference: [`.github/workflows/e2e.yml`](../../../.github/workflows/e2e.yml) behaviour job `timeout-minutes` and `Makefile` `behaviour-test` target.
@@ -1474,7 +1987,7 @@ The leased repository is the OIDC `repository` claim (the shim) and the host rep
 
 ### Telling denials from failures
 
-Each probe job requests one token with the job's OIDC token, then masks and revokes any token it gets. It uploads a compact JSON result: the outcome (`minted`, `denied` or `error`), the mint's HTTP status and error message, the two claims, a minted token's `repository_selection`, granted repositories and granted permissions, and the `Strict-Transport-Security` values of the `/v1/token` and `/health` responses (`hsts_token`, `hsts_health`). No token is kept. The job exits 0 whatever the mint answers, and the upload requires the result file, so a missing result fails the run.
+Each probe job requests one token with the job's OIDC token, then masks and revokes any token it gets. It uploads a compact JSON result: the outcome (`minted`, `denied` or `error`), the mint's HTTP status and error message, the two claims, a minted token's `repository_selection`, granted repositories and granted permissions, and the `Strict-Transport-Security` values of the `/v1/token` and `/health` responses (`hsts_token`, `hsts_health`). It also records the `/health` HTTP status (`health_status`) and, for a `/v1/token` or `/health` response that is an HTML page rather than the mint's JSON, the page's Cloudflare error code and Ray ID (`token_html`, `health_html`). No token is kept. The job exits 0 whatever the mint answers, and the upload requires the result file, so a missing result fails the run.
 
 The steps report a policy denial separately from an infrastructure failure. These are infrastructure failures, and none can satisfy an expected denial:
 
@@ -1490,7 +2003,7 @@ A scope denial must be a 403 with one of the mint's repos-scope messages (`valid
 
 The control rules out an OIDC failure common to both requests, but not one specific to the subject's token. So each probe job also verifies its own OIDC token before it calls the mint: the RS256 signature against GitHub's published signing keys, the issuer, the `fullsend-mint` audience, and `exp`/`nbf`. A token that fails is reported as an OIDC failure and the mint is not called. The result carries `oidc_verified`, and a 401 `authentication failed` counts as a host denial only when it is `true`. The mint's 401 stays generic on purpose, so no mint-side denial reason is needed. The step log prints only the outcome, error class, HTTP status and `oidc_verified`; the mint's message is kept in the artifact alone.
 
-A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
+A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent, and ones it may downgrade (`review`'s `contents:write`) may be granted at a lower level. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
 
 ### Budget
 
@@ -1508,7 +2021,7 @@ The steps run the suite's CLI binary (`World.CLIBinary`) with only `--mint-url`,
 - every `fullsend-test` role is listed, and the summary's role count matches the list;
 - the workflow host repositories are exactly the mint group's configured hosts (or, for a driver that reports none, all in the scenario's org), and the scenario's own leased repository is one of them.
 
-A failure has one of four classes, and the step error starts with the class:
+A failure has one of four classes, and the step error starts with the class. A Cloudflare error page from a preview mint is the exception: the failure is marked infrastructure, so its message starts with `infrastructure failure (preview mint answered a Cloudflare HTML 5xx):` and the class follows:
 
 | Class | Meaning |
 |-------|---------|
@@ -1713,7 +2226,11 @@ suiteRunner := godog.TestSuite{
 
 **`install.MintProbeHostRepoSuffix` addition:** The suffix (`-mint-host`) of each pool slot's mint-probe host repository. The CF mint drivers add those names to the mint's `--workflow-host-repos`.
 
+**`install.SuiteBootstrap` optional interface ([#9724](https://github.com/fullsend-ai/fullsend/issues/9724)):** `DefaultConcurrency() int`, `Describe() string` and `DefaultOrg(ctx) (install.OrgAccess, error)` let the install driver supply the suite runner's default godog concurrency, log line and template-`World` org, token and client. `install.BootstrapFor(driver)` returns a fallback for drivers without it (concurrency `Capacity()`, no default org), so external `install.Driver` implementations keep compiling. The shared slot driver and `install.PlaybackDriver` implement it. `RunSuite` and `RunPlaybackSuite` no longer read `PoolConfig.Layout` or call `PoolConfig.TokenFor`, so a non-pool driver such as `forgejo-dev` never touches the GitHub test pool.
+
 **`install.MintURLReporter` optional interface and `install.MintStatusTeamSlug`:** `MintURL() string` reports the suite's mint URL. The [CLI mint status scenarios](#cli-mint-status-scenarios) use it to get the mint address. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The mint status steps fail with a `deployment` error on a driver without it. `MintStatusTeamSlug` (`mint-status`) names the team the CF mint drivers pass as `--status-github-group <org>/mint-status`.
+
+**`install.AgentSourceEnvReporter` optional interface and `forgejostack` agent-source exports:** `AgentSourceEnv() map[string]string` returns the environment variables that point `fullsend` at the agent definitions the driver's environment hosts, so built-in agents resolve there instead of from `fullsend-ai/agents` on GitHub. `RunSuite` sets the reported variables in the runner process, so the CLI processes it starts inherit them. It is a separate interface, not an `install.Driver` method, so external `install.Driver` implementations keep compiling. The `forgejo-dev` driver implements it. New `forgejostack` exports: `AgentsOwner` and `AgentsRepo` (the seeded repository), `AgentFixtureFiles()`, `(*Stack).AgentsRef()`, `(*Stack).AgentSourceEnv()` and `AgentSourceEnvFor(baseURL, ref)`. They are non-breaking additions. A repository config that uses the source must also list the `<canonical URL>fullsend-ai/agents/raw/` prefix in `allowed_remote_resources`.
 
 **`world.World.CLIBinary`, `world.World.WriteToken` and `world.World.MintStatus` additions:** `RunSuite` sets `CLIBinary` to the CLI it builds and `WriteToken` to `TEST_ACTOR_WRITE_PAT`. `MintStatus` (type `world.MintStatus`) holds the CLI mint status scenario state. All three are non-breaking additions. A custom bootstrap must set `CLIBinary` and `WriteToken` to run the mint status scenarios.
 
@@ -1760,5 +2277,77 @@ as a breaking change: no external suite is known to rely on a null labels
 field. The poller itself treats an issue served without a labels array as
 unlabeled — `state.labels` becomes an empty list — so neither shape an issue
 arrives in loses events; the unit tests serve each shape directly.
+
+**`jiramock` updated change:** an issue added with `AddIssue` now starts
+with `updated` equal to `created`, instead of the time of the call.
+`AddCommentFromActorAt` and `AddLabelChangeAt` (and so `AddComment`,
+`AddCommentFromActor` and `AddLabelChange`) move it forward to the activity
+time, never back; entity property calls leave it alone, as Jira does.
+`SetIssueLabels` leaves it alone too and adds no changelog entry, unlike a
+label edit in Jira, so use `AddLabelChange` when a label change should count
+as activity. The Jira poller skips an issue whose `updated` is not after its
+`lastCheck`, so the mock must serve it the way Jira does. This is
+deliberately not treated as a breaking change: no function or signature
+changed, and a scenario that adds activity after creating the issue sees
+`updated` move with it.
+
+**`jiramock` search properties change:** the search endpoint now returns the
+entity properties named in the request's `properties` list that an issue
+has, in each row's `properties` object, as Jira does. The Jira poller reads
+each candidate's `lastCheck` from there, so the mock must serve it. A search
+that names no properties is served as before.
+
+**Jira poll step change:** `the Jira poller runs` now matches events with the
+production Jira matcher over the harnesses the scenario registers with
+`a local harness "<name>" with role "<role>" and trigger:`, as
+`the Jira GitLab poller runs` does, instead of the built-in stage router. A
+scenario dispatches only the agents its triggers name, and each dispatch
+record carries the production payload, with the normalized event under
+`_normalized_event`. A Jira comment starts no agent
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)), so
+these steps are removed:
+`a comment "<body>" from Jira user "<id>" is added to Jira issue "<key>"` and
+`an oversized "<command>" command comment is added to Jira issue "<key>"`.
+This is deliberately not treated as a breaking change: no external suite is
+known to use the Jira poll steps.
+
+**`jiramock` search order change and Jira cycle limit steps:** the search
+endpoint now sorts its rows by `updated` when the first key of the query's
+`ORDER BY` is an unquoted `updated`: oldest change first for `ASC`, and
+newest first for `DESC` or no direction, which Jira sorts newest first. The
+mock ignores any second sort key: rows with the same `updated` come in byte
+order of the issue key, the mock's own choice. Any other query, including
+one that sorts by `"updated"` or `updatedDate`, still gets its rows in map
+order, which Go randomizes on every search.
+`the label "<label>" was added to Jira issue "<key>" <n> minutes ago` adds a
+label change in the past. The step refuses 60 minutes or more, because the
+mock creates each issue an hour ago. A scenario that polls more than once
+adds its labels this way, because a label added less than ten seconds
+before the poller reads the issue is found again by the next cycle.
+`the Jira poller runs with a limit of <n> dispatch records per cycle` runs a
+cycle with the poller's `MaxDispatchesPerCycle` option set to `<n>`. It
+refuses a value outside 1 to 250, the range
+`tracker.jira.poll.max_dispatches_per_cycle` accepts. The limit comes from
+the step, never from that key, so the step does not cover how the key
+reaches the poller.
+`the dispatch output holds <n> dispatch records` checks how many records the
+latest cycle wrote.
+Non-breaking changes.
+
+**`steps` cleanup-helper signature change (breaking change):** the exported helpers
+`steps.CleanupScenario`, `steps.DeactivateKillSwitch`,
+`steps.DeactivateKillSwitchBase`, `steps.DisableReactionNotifications`,
+`steps.RestoreRuntime`, `steps.RestoreAllowedResources` and
+`steps.RestoreAgents` now take a `ctx context.Context` first parameter —
+the `(ctx, w)` shape. Guarded mutations verify lease ownership and issue
+their writes on that context, so a cancelled or expired caller fails
+before the commit is sent, and After-hook cleanup mutates on a
+context detached from a cancelled scenario context, bounded by
+`cleanupContextTimeout` (ten minutes). Each ownership check is gated by
+that deadline at entry — a cleanup with no time left does not verify —
+and then bounded on its own by `leaseVerifyTimeout` (two minutes), so a
+check begun just before the cleanup deadline can finish up to that bound
+past it. The only non-test caller, `suite.afterScenario`, calls
+`steps.CleanupScenario` with the scenario's context unchanged.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

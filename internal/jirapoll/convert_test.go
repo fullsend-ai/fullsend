@@ -23,14 +23,17 @@ func TestToNormalizedEvent_MatchesFixture(t *testing.T) {
 		t.Fatalf("unmarshal fixture: %v", err)
 	}
 
+	// The commenter is a project Developer, but a comment starts no agent on
+	// Jira (ADR 0096), so it needs no role and the fixture's actor.role is
+	// none.
 	p := &Poller{
 		opts: Options{
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -116,9 +119,9 @@ func TestToNormalizedEvent_CommentWithSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -185,9 +188,9 @@ func TestToNormalizedEvent_CommentWithoutSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -224,9 +227,9 @@ func TestToNormalizedEvent_LabelAdded(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -271,7 +274,7 @@ func TestToNormalizedEvent_BotActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	event := JiraEvent{
@@ -484,9 +487,9 @@ func TestToNormalizedEvent_IsEntityAuthor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -520,11 +523,11 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"reporter-r": "Developers",
 			"assignee-a": "Developers",
 			"other-b":    "Developers",
-		},
+		}),
 	}
 	comment := func(author string, assignee jira.User) JiraEvent {
 		return JiraEvent{
@@ -554,8 +557,8 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ne := p.toNormalizedEvent(tc.event)
-			if ne.Actor.Role != normevent.RoleWrite {
-				t.Errorf("actor.role = %q, want write", ne.Actor.Role)
+			if ne.Actor.Role != normevent.RoleNone {
+				t.Errorf("actor.role = %q, want none (a comment needs no role)", ne.Actor.Role)
 			}
 			if ne.Actor.IsEntityAuthor != tc.wantAuthor {
 				t.Errorf("actor.is_entity_author = %v, want %v", ne.Actor.IsEntityAuthor, tc.wantAuthor)
@@ -851,9 +854,9 @@ func TestToNormalizedEvent_JSONRoundTrip(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -929,17 +932,17 @@ func TestResolveRole_ExternalActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"known-user": "Developers",
-		},
+		}),
 	}
 
 	// Actor not in membership map should resolve to "external".
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "unknown-user",
 			AccountType: "atlassian",
 		},
@@ -957,7 +960,7 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	// Event with no actor ID should resolve to "external".
@@ -978,25 +981,25 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 }
 
 func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
-	// roleMembership was loaded for PROJ1 only. An actor who is a Developer
+	// The roster was loaded for PROJ1 only. An actor who is a Developer
 	// there must not inherit that role on an issue from a different project
-	// matched by a multi-project --jql (see PR #5778 review).
+	// (see PR #5778 review).
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ2-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1011,20 +1014,20 @@ func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
 func TestResolveRole_SameProjectSucceeds(t *testing.T) {
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ1-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1042,16 +1045,16 @@ func TestResolveRole_AdminActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"admin-user": "Administrators",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "admin-user",
 			AccountType: "atlassian",
 		},
@@ -1080,9 +1083,9 @@ func TestToNormalizedEvent_CommandBodyCarriedWhole(t *testing.T) {
 			TargetForge: TargetForgeGitLab,
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	commandBody := "/fs-triage review the acceptance criteria\n" +
@@ -1147,9 +1150,9 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 			TargetForge: TargetForgeGitHub,
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	commandBody := "/fs-triage review the acceptance criteria\n" +

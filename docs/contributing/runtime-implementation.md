@@ -61,6 +61,13 @@ content that must be updated whenever a runtime is added or renamed.
   if the runtime is user-selectable).
 - [x] `internal/config/config_test.go` — update any assertion on
   `ValidRuntimes()` to include the new name.
+- [x] `internal/runtime/token_semantics.go` and
+  `internal/runtime/token_semantics_test.go` — say whether the runtime's
+  `RunMetrics.OutputTokens` leaves reasoning tokens out.
+  `OutputExcludesReasoning` decides whether the `agent` span adds reasoning
+  to `gen_ai.usage.output_tokens`, and
+  `TestOutputExcludesReasoning_ClassifiesEveryRuntime` fails until the new
+  name is classified.
 - [x] `internal/cli/env_manifest_collector_test.go` and
   `internal/cli/env_manifest_golden_test.go` — the runtime's `EnvExports()`
   names must land in the generated
@@ -155,8 +162,8 @@ flowchart TB
 
 | Feature | Where it runs | Claude Code | OpenCode | Pi | Codex | Notes for future runtimes |
 |---------|---------------|-------------|-----------------|----|-------|---------------------------|
-| **Host-side context injection scan** (unicode, SSRF patterns on repo context files) | Host + sandbox `scan context` | ✓ | ✗ — disabled by the required `security.enabled: false` workaround; the host scanner and `scan context` pass do not run until #515 lands (see [docs/runtimes/opencode.md](../runtimes/opencode.md)) | ✓ | ✓ — runner-side, so identical to Claude Code and pi | Harness `security.host_scanners`; heuristic scanners only — the DeBERTa ML model was removed from the sandbox in #6522 (its only consumer is the host-side `scan input`, not `scan context`) |
-| **Host-side runtime content scan** (agent def, SKILL.md, and every text file of each declared plugin — `node_modules` included — before upload) | Host (`scanRuntimeContent`) | ✓ | ✗ — disabled by the required `security.enabled: false` workaround; the pre-upload scan does not run until #515 lands (see [docs/runtimes/opencode.md](../runtimes/opencode.md)) | ✓ | ✓ — runner-side, so identical to Claude Code and pi | Uses `security.InputPipeline()`; not part of the `Runtime` interface. Extension files over 1 MiB are noted and skipped, and a tree above 20k files is refused in either `fail_mode` |
+| **Host-side context injection scan** (unicode, SSRF patterns on repo context files) | Host + sandbox `scan context` | ✓ | ✓ — security enabled for every role | ✓ | ✓ — runner-side, so identical to Claude Code and pi | Harness `security.host_scanners`; heuristic scanners only — the DeBERTa ML model was removed from the sandbox in #6522 (its only consumer is the host-side `scan input`, not `scan context`) |
+| **Host-side runtime content scan** (agent def, SKILL.md, and every text file of each declared plugin — `node_modules` included — before upload) | Host (`scanRuntimeContent`) | ✓ | ✓ — security enabled for every role | ✓ | ✓ — runner-side, so identical to Claude Code and pi | Uses `security.InputPipeline()`; not part of the `Runtime` interface. Extension files over 1 MiB are noted and skipped, and a tree above 20k files is refused in either `fail_mode` |
 | **Prompt injection (DeBERTa)** | Host `fullsend scan input` only | ✓ in the runner image (built `CGO_ENABLED=1 -tags ORT` with `libtokenizers.a` + ONNX Runtime >= 1.28); ✗ in the release tarballs, which stay `CGO_ENABLED=0` and untagged (#6522) | Same as Claude Code — host-side, not a runtime distinction | Same as Claude Code — host-side, not a runtime distinction | Same as Claude Code — host-side, not a runtime distinction | Shipped enabled only in `ghcr.io/fullsend-ai/fullsend-runner`; the release tarball the composite action downloads has it compiled out, so CI runs never reach it. **Not an active control on the `fullsend run` path either way**: `RunMLScan` is called only from `fullsend scan input`, which nothing in this repo or `fullsend-ai/agents` invokes. See #6506 (decision), #6522 (build constraints) |
 
 ### Sandbox tool hooks (per runtime)
@@ -164,12 +171,52 @@ flowchart TB
 How the shared PostToolUse chain reaches each runtime — the three sanitizer rows below share it:
 
 - **Claude Code:** `posttool_chain.py` runs on successful tool calls (#6357). On failed calls the same driver runs on `PostToolUseFailure`, where it detects, logs to `findings.jsonl` and warns the agent via `additionalContext` — Claude Code does not let a hook rewrite a failed call's output.
-- **OpenCode:** not wired yet; the plugin adapter is owned by unbound-force#515. Until it lands, OpenCode is limited to read-only agents.
+- **OpenCode 1.19.1:** native `tool.execute.before/after` plugin invokes `HookPlan` scripts.
+  Bootstrap uploads the embedded `plugins/fullsend-hooks.ts` and selected Python files under
+  `/sandbox/opencode-config/hooks`, following pi's existing deployment model. The runner captures
+  the plan, environment and expected digests. Guards run before agent verification and before
+  and after `.env`; each intercepted tool call also verifies the script directory. Hooks use the
+  bootstrap-captured Python interpreter with isolated mode and a fixed system PATH. Only selected
+  stage files are installed, so the shared chain retains its presence-based stage selection.
+  The message-transform hook also sanitizes native failed-tool parts before model sending;
+  canary/scanner failures stop the request. These controls cover nested Task sessions.
+  If adapter setup fails, the plugin returns lockdown hooks instead: `experimental.chat.system.transform`,
+  `chat.params` and `chat.headers` refuse every model request before it is sent, the message
+  transform and `tool.execute.before` refuse too, and no activation challenge is returned (exit 99).
+  Hooked runs start behind a barrier: `openCodeBarrierConfig` replaces the trusted config's
+  `enabled_providers` with a sentinel that matches no provider, and its `permission` with
+  `{"*":"deny"}` as defence in depth. Agent frontmatter permission merges after the barrier
+  permission, so the provider sentinel is the effective block. Only the active hooks' `config`
+  hook restores the trusted values, so a plugin that never loads (or locks down) leaves no usable
+  model (`load-failure` and `init-failure` probes). The native hook probe verifies on OpenCode
+  1.19.1 that OpenCode reads its config after plugin `config` hooks: the healthy scenarios run
+  behind the barrier and `load-failure` checks the fail-closed path. Re-verify on every OpenCode
+  upgrade. A missing or invalid restore locks down before activation (exit 99). The runner
+  rejects a top-level `tools` map, because OpenCode folds it into the barrier permission that the
+  restore replaces.
+  **Scope decision:** the adapter matches pi's bootstrap-and-hash-check pattern rather than
+  introducing image-owned enforcement storage. Files remain writable by the same sandbox user;
+  the verification-to-load race is explicitly unresolved. Stronger OS-backed storage is left for
+  separate cross-runtime review and is not claimed as part of #7824.
+  The runner passes the per-iteration activation challenge and hook settings to the plugin through
+  OpenCode's environment. The plugin clears that value from ordinary tool subprocesses, but it is
+  not confidential from same-UID processes that can inspect `/proc`; this is a disclosure residual,
+  not a security boundary.
+- **OpenCode migration:** harnesses that previously set `security.enabled: false` must remove that
+  workaround or set it to `true`. Additional native `OPENCODE_CONFIG_CONTENT.plugin` entries are
+  rejected; the runner supplies and verifies the required adapter itself.
 - **OpenCode runner-held environment:** Bootstrap reads the pristine harness-delivered
   `OPENCODE_CONFIG_CONTENT` and `GOOGLE_APPLICATION_CREDENTIALS` values before any agent iteration,
   stores them on the runner keyed by sandbox name, and Run restores them after reading the
   agent-writable `.env`. A missing entry fails closed. This requires Bootstrap and Run to share the
   same one-shot CLI process; a future long-lived runner must evict state when each sandbox finishes.
+  The launch drops all `OPENCODE_*` assignments from agent-writable environment
+  files and clears inherited names with that prefix. It then reconstructs the
+  runner-owned configuration and, on hooked runs, applies the startup barrier; the loaded
+  adapter's `config` hook restores the trusted `permission` and `enabled_providers`. No
+  agent-supplied names are allowlisted. Bootstrap still accepts the initial
+  trusted policy. Experimental modes, including background subagents, stay
+  disabled without changing foreground Task permissions.
 - **OpenCode agent permissions and reset:** OpenCode evaluates agent-level permission rules after
   the global policy (`findLast`), so Bootstrap intersects the translated agent record with the
   trusted `OPENCODE_CONFIG_CONTENT` policy: a declared tool gets every trusted rule that applies
@@ -180,27 +227,35 @@ How the shared PostToolUse chain reaches each runtime — the three sanitizer ro
   re-uploads the agent and re-runs `opencode debug agent`. After reading the agent-writable
   `.env`, the run prelude repeats the reset and fails with exit 98 if the agent file's SHA-256
   changed. A `Falling back to default agent` warning (stderr, or the debug log under `--debug`)
-  fails the iteration. `skills/` stays writable until #7824.
+  fails the iteration. `skills/` remain writable and are not restored or digest-checked before each
+  run ([#8899](https://github.com/fullsend-ai/fullsend/issues/8899)).
+- **OpenCode retry prompts:** Run uploads feedback to
+  `/sandbox/workspace/runner-state/opencode-prompt.txt` and checks its SHA-256 before launch.
+  OpenCode reads that file through stdin, preserving trailing newlines without putting feedback
+  into OpenShell's size-limited command argument. Missing or changed prompts fail with exit 96
+  and an error naming the prompt file; exit 98 remains specific to agent-file changes.
+  The digest check retains the same-user verification-to-read race described for other inputs.
 - **Pi:** `fullsend-hooks.js` `tool_result` → the same `posttool_chain.py` (sent `tool_response` + `tool_result`; `updatedToolOutput` applied to the result the model sees). pi's `tool_result` fires for failed calls too, so those are sanitized as well.
 - **Codex:** `fullsend-codex-hook.py` (a `PostToolUse` handler in `hooks.json`) → the same `posttool_chain.py`. codex's `PostToolUse` fires for a command that exited non-zero as well, so failed calls are covered without a second phase — but **the rewrite cannot be applied**: codex accepts only `additionalContext` and `updatedMCPToolOutput` there. The adapter uses the chain metadata to block and withhold results containing secrets, unsafe Unicode or an unclassified rewrite. It passes only context suppression and ANSI cleanup with known-safe metadata. Before suppressed output can pass, the original runs through the complete chain again with suppression disabled, preserving Unicode and NFKC-aware secret detection. The chain imports its stages itself, so before every chain spawn the adapter checks the whole hooks directory the way Run's guard does: every entry a regular file with its runner-held digest, and nothing else present, so neither a rewritten stage, a stage file for a disabled sanitizer, nor a `hook_io/` package shadowing `hook_io.py` can change what the chain runs. codex kills a hook at the 30 s handler timeout and a killed hook does not block, so each spawn's timeout is what remains of that budget and a spawn with under a second left is withheld instead. A canary block also withholds the output entirely, because a codex `PostToolUse` block replaces the tool result with the reason.
 
 | Feature | Where it runs | Claude Code | OpenCode | Pi | Codex | Notes for future runtimes |
 |---------|---------------|-------------|-----------------|----|-------|---------------------------|
-| **Tirith** (Bash command scanning) | Sandbox PreToolUse hook | ✓ (loaded via `--settings`, #6358) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ via `fullsend-hooks.js` (pi `tool_call` → `HookPlan` PreToolUse scripts) | ✓ via `fullsend-codex-hook.py` (a `PreToolUse` handler per `HookPlan` group in `$CODEX_HOME/hooks.json`; the script's `exit 1` + `decision:block` is translated to **exit 2 + reason on stderr**, the only reliable block on codex) | `tirith_check.py`; harness `security.sandbox_hooks.tirith`; fails open on missing binary/timeout unless `TIRITH_REQUIRED=1` |
-| **SSRF pre-tool** | Sandbox PreToolUse hook | ✓ (`hooks-loaded.feature` runs under the dummy runtime, which installs no hooks — it guards the sandbox egress boundary; the hook itself is unit-tested) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ via `fullsend-hooks.js` | ✓ via `fullsend-codex-hook.py`; the group's `WebFetch` tool is dropped from the matcher because codex has no such tool — it fetches through the shell, which the `Bash` matcher already covers | `ssrf_pretool.py`; default on; when DNS resolution fails for a host on the `FULLSEND_EGRESS_ALLOWLIST`, the hook defers to the L7 egress proxy instead of failing closed — all other SSRF checks (scheme, hostname blocklist, IP blocklist, DNS rebinding) still apply. On GitLab CI, the runner replaces the endpoints of every imported provider profile that issues `GITLAB_TOKEN` with the forge host and port alone (#8683), so the attached GitLab provider opens the L7 proxy for the forge API and the GitLab credential is bound only to the configured forge host. For when the run stops instead, see [Bind the GitLab credential profile to the GitLab host only](gitlab-role-credentials.md#bind-the-gitlab-credential-profile-to-the-gitlab-host-only). The auto-generated `fullsend-gitlab-forge` profile (#6615) is imported too, but it applies only when a provider names its type |
-| **Canary token detection** | Sandbox Pre/PostToolUse hooks | pre ✓; post-tool via `posttool_chain.py` on successful tool calls (`tool_response` / `updatedToolOutput`, #6357); failed calls: the same driver on `PostToolUseFailure` (detect + halt; the error text cannot be rewritten) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ pre via `tool_call`; post via `tool_result` (sequential chain, block withholds the result) | ✓ pre and post via `fullsend-codex-hook.py`. A post-tool hit **blocks**, which on codex replaces the tool result with the reason, so the flagged output never reaches the model — stronger than Claude Code. In the **artifacts** the canary is only pattern-redacted if it happens to look like a credential, not withheld: artifact filtering is redaction, not the chain. It does **not halt the session**: `continue:false` is unsupported on PreToolUse and inert on PostToolUse, so codex has no hook-driven stop ([ADR 0100](../ADRs/0100-codex-sandbox-hooks.md)) | `canary_pretool.py` / `canary_posttool.py`; both inert unless `FULLSEND_CANARY_TOKEN` is set — on Claude Code, pi and codex that value is read at bootstrap and re-exported after `.env`, so an agent cannot clear it for a later iteration. Post-tool canary is an in-process chain stage so it cannot race sanitizer rewrites. Claude Code `decision:block` does not hide PostToolUse output, so the chain also redacts the token in `updatedToolOutput` |
-| **Secret redaction** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ shared chain (above) | Model context: detect + withhold — codex cannot rewrite a built-in tool's output, so the adapter blocks the result instead of exposing the original secret. Artifacts: `output.jsonl` and the extracted rollout are filtered through the same Go `security.SecretRedactor` the progress parsers use, because codex's artifacts keep raw tool output where Claude Code's stream carries the post-hook result | `secret_redact_posttool.py` |
-| **Unicode normalization** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ shared chain (above) | Unsafe hidden Unicode and OSC: detect + withhold. ANSI-only cleanup passes the original result because codex cannot apply the benign rewrite. Plain `fullwidth` findings keep their text and do not block; NFKC escape reassembly has its own unsafe category | `unicode_posttool.py` |
-| **Context suppression** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✗ — not wired; adapter owned by unbound-force#515 | ✓ shared chain (above) | ✗ — it exists only to rewrite output, which codex does not allow for built-in tools; the stage still runs and its findings are logged, but nothing is condensed | `context_suppress_posttool.py` |
-| **Tool allowlist** | Sandbox PreToolUse hook | opt-in; ✓ when enabled | ✗ — not wired; adapter owned by unbound-force#515. Until then `Bash(a,b)` emits a warning and widens to bare `bash: "allow"`; #515 must preserve the command restriction | ✓ `tool_allowlist_pretool.py` via `tool_call` (names translated to Claude vocabulary first, #608) plus pi's native `--tools` from the agent `tools:` and the `Bash(a,b)` first-token allowlist enforced in the extension | opt-in; ✓ when enabled, via `fullsend-codex-hook.py` (names translated to Claude vocabulary first, #608). Unlike pi there is **no native allowlist**: codex has no `--tools`, so an agent's `tools:` frontmatter is documentation unless the harness enables this hook, and the `Bash(a,b)` first-token allowlist is recorded in the manifest but **not wired**. Note `apply_patch` arrives as `Edit`, so an agent allowlisted only for `Write` is blocked. The mapped multi-agent calls arrive as `Agent`, so an allowlist that permits `Agent` passes the V1 and V2 spawns and the spawn guard is their only name-level check | `tool_allowlist_pretool.py`; requires `FULLSEND_TOOL_ALLOWLIST` (fail-closed when unset) |
+| **Tirith** (Bash command scanning) | Sandbox PreToolUse hook | ✓ (loaded via `--settings`, #6358) | ✓ shared script via native before hook; pinned `TIRITH_REQUIRED` | ✓ via `fullsend-hooks.js` (pi `tool_call` → `HookPlan` PreToolUse scripts) | ✓ via `fullsend-codex-hook.py` (a `PreToolUse` handler per `HookPlan` group in `$CODEX_HOME/hooks.json`; the script's `exit 1` + `decision:block` is translated to **exit 2 + reason on stderr**, the only reliable block on codex) | `tirith_check.py`; harness `security.sandbox_hooks.tirith`; fails open on missing binary/timeout unless `TIRITH_REQUIRED=1` |
+| **SSRF pre-tool** | Sandbox PreToolUse hook | ✓ (`hooks-loaded.feature` runs under the dummy runtime, which installs no hooks — it guards the sandbox egress boundary; the hook itself is unit-tested) | ✓ shared script via native before hook | ✓ via `fullsend-hooks.js` | ✓ via `fullsend-codex-hook.py`; the group's `WebFetch` tool is dropped from the matcher because codex has no such tool — it fetches through the shell, which the `Bash` matcher already covers | `ssrf_pretool.py`; default on; when DNS resolution fails for a host on the `FULLSEND_EGRESS_ALLOWLIST`, the hook defers to the L7 egress proxy instead of failing closed — all other SSRF checks (scheme, hostname blocklist, IP blocklist, DNS rebinding) still apply. On GitLab CI, the runner replaces the endpoints of every imported provider profile that issues `GITLAB_TOKEN` with the forge host and port alone (#8683), so the attached GitLab provider opens the L7 proxy for the forge API and the GitLab credential is bound only to the configured forge host. For when the run stops instead, see [Bind the GitLab credential profile to the GitLab host only](gitlab-role-credentials.md#bind-the-gitlab-credential-profile-to-the-gitlab-host-only). The auto-generated `fullsend-gitlab-forge` profile (#6615) is imported too, but it applies only when a provider names its type |
+| **Canary token detection** | Sandbox Pre/PostToolUse hooks | pre ✓; post-tool via `posttool_chain.py` on successful tool calls (`tool_response` / `updatedToolOutput`, #6357); failed calls: the same driver on `PostToolUseFailure` (detect + halt; the error text cannot be rewritten) | ✓ shared pre/post scripts and failed-part transform; canary/scanner failures prevent the next model request, including in Task children | ✓ pre via `tool_call`; post via `tool_result` (sequential chain, block withholds the result) | ✓ pre and post via `fullsend-codex-hook.py`. A post-tool hit **blocks**, which on codex replaces the tool result with the reason, so the flagged output never reaches the model — stronger than Claude Code. In the **artifacts** the canary is only pattern-redacted if it happens to look like a credential, not withheld: artifact filtering is redaction, not the chain. It does **not halt the session**: `continue:false` is unsupported on PreToolUse and inert on PostToolUse, so codex has no hook-driven stop ([ADR 0100](../ADRs/0100-codex-sandbox-hooks.md)) | `canary_pretool.py` / `canary_posttool.py`; both inert unless `FULLSEND_CANARY_TOKEN` is set — on Claude Code, pi and codex that value is read at bootstrap and re-exported after `.env`, so an agent cannot clear it for a later iteration. Post-tool canary is an in-process chain stage so it cannot race sanitizer rewrites. Claude Code `decision:block` does not hide PostToolUse output, so the chain also redacts the token in `updatedToolOutput` |
+| **Secret redaction** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✓ shared chain rewrites model-visible text; alternate metadata and attachments cleared on a rewrite | ✓ shared chain (above) | Model context: detect + withhold — codex cannot rewrite a built-in tool's output, so the adapter blocks the result instead of exposing the original secret. Artifacts: `output.jsonl` and the extracted rollout are filtered through the same Go `security.SecretRedactor` the progress parsers use, because codex's artifacts keep raw tool output where Claude Code's stream carries the post-hook result | `secret_redact_posttool.py` |
+| **Unicode normalization** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✓ shared chain rewrites tool text | ✓ shared chain (above) | Unsafe hidden Unicode and OSC: detect + withhold. ANSI-only cleanup passes the original result because codex cannot apply the benign rewrite. Plain `fullwidth` findings keep their text and do not block; NFKC escape reassembly has its own unsafe category | `unicode_posttool.py` |
+| **Context suppression** | Sandbox PostToolUse hook | ✓ shared chain (above) | ✓ shared chain rewrites tool text | ✓ shared chain (above) | ✗ — it exists only to rewrite output, which codex does not allow for built-in tools; the stage still runs and its findings are logged, but nothing is condensed | `context_suppress_posttool.py` |
+| **Tool allowlist** | Sandbox PreToolUse hook | opt-in; ✓ when enabled | ✓ native permissions plus parent tool/Bash ceiling in the plugin; optional shared tool-allowlist script uses Claude names | ✓ `tool_allowlist_pretool.py` via `tool_call` (names translated to Claude vocabulary first, #608) plus pi's native `--tools` from the agent `tools:` and the `Bash(a,b)` first-token allowlist enforced in the extension | opt-in; ✓ when enabled, via `fullsend-codex-hook.py` (names translated to Claude vocabulary first, #608). Unlike pi there is **no native allowlist**: codex has no `--tools`, so an agent's `tools:` frontmatter is documentation unless the harness enables this hook, and the `Bash(a,b)` first-token allowlist is recorded in the manifest but **not wired**. Note `apply_patch` arrives as `Edit`, so an agent allowlisted only for `Write` is blocked. The mapped multi-agent calls arrive as `Agent`, so an allowlist that permits `Agent` passes the V1 and V2 spawns and the spawn guard is their only name-level check | `tool_allowlist_pretool.py`; requires `FULLSEND_TOOL_ALLOWLIST` (fail-closed when unset) |
 
 ### Bootstrap and artifacts (per runtime)
 
 | Feature | Where it runs | Claude Code | OpenCode | Pi | Codex | Notes for future runtimes |
 |---------|---------------|-------------|-----------------|----|-------|---------------------------|
-| **Sandbox tool hooks wiring** | `SandboxHooksBootstrap` type assert in `Bootstrap` | ✓ scripts at `claude-config/hooks/`, wiring at `claude-config/hooks.json` via `--settings` (#6358); both digest-checked before every launch, fail-closed on a missing or altered file (exit 97, #8259) | ✗ — **not wired**; the runner-owned, sha256-gated plugin adapter is owned by unbound-force#515. Until it lands, OpenCode installs no sandbox tool hooks and is limited to read-only agents | ✓ see [pi: hook adapter contract](#hook-adapter-contract) — scripts under `/sandbox/pi-config/hooks/`, `HookPlan` in `fullsend-manifest.json`, embedded `fullsend-hooks.js` loaded with `-e` under `--no-extensions`; fail-closed on a missing/altered adapter (exit 97) or a manifest without a hook plan (exit -1) | ✓ see [codex: hook adapter contract](#codex-hook-adapter-contract) — scripts under `/sandbox/codex-config/hooks/`, wiring in `$CODEX_HOME/hooks.json` rendered from `HookPlan`, embedded `fullsend-codex-hook.py` loaded with `--dangerously-bypass-hook-trust`; fail-closed on a missing or altered adapter, auth script or wiring (exit 97), on a tampered `config.toml` (exit 98) and on a manifest without a hook plan (exit -1) | Hook scripts and wiring plan are runtime-neutral (see [Sandbox hook contract](#sandbox-hook-contract)); a runtime that ignores `SandboxHooksBootstrap` installs **no** sandbox tool hooks — say so explicitly here |
+| **Sandbox tool hooks wiring** | `SandboxHooksBootstrap` type assert in `Bootstrap` | ✓ scripts at `claude-config/hooks/`, wiring at `claude-config/hooks.json` via `--settings` (#6358); both digest-checked before every launch, fail-closed on a missing or altered file (exit 97, #8259) | ✓ bootstrap-uploaded `plugins/fullsend-hooks.ts` and selected `hooks/` under `/sandbox/opencode-config`; runner-held plan/digests, launch guards (exit 97), per-call script checks | ✓ see [pi: hook adapter contract](#hook-adapter-contract) — scripts under `/sandbox/pi-config/hooks/`, `HookPlan` in `fullsend-manifest.json`, embedded `fullsend-hooks.js` loaded with `-e` under `--no-extensions`; fail-closed on a missing/altered adapter (exit 97) or a manifest without a hook plan (exit -1) | ✓ see [codex: hook adapter contract](#codex-hook-adapter-contract) — scripts under `/sandbox/codex-config/hooks/`, wiring in `$CODEX_HOME/hooks.json` rendered from `HookPlan`, embedded `fullsend-codex-hook.py` loaded with `--dangerously-bypass-hook-trust`; fail-closed on a missing or altered adapter, auth script or wiring (exit 97), on a tampered `config.toml` (exit 98) and on a manifest without a hook plan (exit -1) | Hook scripts and wiring plan are runtime-neutral (see [Sandbox hook contract](#sandbox-hook-contract)); a runtime that ignores `SandboxHooksBootstrap` installs **no** sandbox tool hooks — say so explicitly here |
 | **Transcript / debug artifacts** | `TranscriptHandler` (+ optional `DebugLogNamer`) | ✓ (stream-json, `claude-debug.log`) | ✓ interim `output.jsonl` tee (`ExtractTranscripts`), `opencode-debug.log` (`DebugLogNamer`; OpenCode's stderr when `--debug` is set). `ParseTranscriptFile` replays the tee'd `--format json` stream through `parseOpenCodeStream`; full-fidelity redesign is deferred to unbound-force#513 | ✓ session JSONL under `PI_CODING_AGENT_SESSION_DIR` (`ExtractTranscripts`), `pi-debug.log` (`DebugLogNamer`; pi's stderr when `--debug` is set), `ParseTranscriptFile` judges the tee'd `--mode json` stream and session files | ✓ rollout session JSONL under `$CODEX_HOME/sessions/` (`ExtractTranscripts`; plain `.jsonl` only, each validated as a rollout envelope and redacted before it is kept), `codex-debug.log` (`DebugLogNamer`; codex has no debug flag, so Run exports `RUST_LOG` and captures stderr — redacted too), `ParseTranscriptFile` judges the tee'd `exec --json` stream | Format-specific; not shared across runtimes. Debug-log filename defaults to `agent-debug.log` unless the runtime implements `DebugLogNamer` |
 | **Agent-writable `.env` at launch** | `envDataLoad` (`internal/runtime/env_data.go`) in the run command | ✓ read as data (#8498) | ✓ read as data (#8574); the run prelude still re-pins its exports, restores the trusted values and re-checks the agent file after it | ✓ read as data (#8498) | ✓ read as data (#8498) | Never `. .env` in the launch shell: code there runs before the launch checks finish and can `exec` the CLI itself. The runner's in-sandbox probes that read the run's environment (the pre-agent context scan, the GitHub preflight, codex's harness hook-variable read and OpenCode's trusted-env read) use the same loader (`runtime.EnvDataLoad` from `internal/cli`), so they see the values the launch does and run no `.env` or `.env.d` line either. `envDataLoad` runs a `python3` pinned before `.env` (the first one, resolved with a regular-file `readlink` held to the same rule, that sits in no directory the agent user owns or can write) with `-I -S`, takes only `[export ]NAME=value` lines (quoted values, `$NAME`/`${NAME}`, a leading `~`) plus the runner's own control lines (`EnvDataControlLines`: PATH capture and restore, the `.env.d` files, `iteration.env`), and prints single-quoted exports the launch `eval`s. Other lines are ignored and reported by file and line, never by content. `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, every `PYTHON*` variable, `BASH_ENV`, `ENV`, `IFS` and the launch's read-only pins are never taken from it. The post-`.env` unsets and the second guard passes stay as a second layer |
+| **Live progress level** ([ADR 0163](../ADRs/0163-repo-config-limits-live-progress-log.md)) | `Run`: default renderer and the agent CLI's stderr; `TranscriptHandler.ExtractTranscripts`: its `progressVerbosity` parameter | ✓ `newEventRendererAt`; stderr through `openAgentStderr` | ✓ same; `openCodeFallbackWatcher` wraps the stderr writer | ✓ same | ✓ same; `codexStderrDrops` wraps the stderr writer | Build the default renderer with `newEventRendererAt(printer, params.ProgressVerbosity)`. Pass the CLI's stderr through `openAgentStderr(params, printer)`, once per `Run` and shared by every model attempt, and wrap that writer, not `os.Stderr`, with any marker scan. At `quiet` the stderr goes to `RunParams.StderrPath`, never the job log. Warnings that quote stream or error text use the subtype only at `quiet` (`exitedZeroStreamError`), and warnings that end in sandbox stderr or an agent-writable file print their label only (`detailWarning`). `ExtractTranscripts` takes the level and reports through `newTranscriptReport`, which prints counts only at `quiet`; defer its `end` before the first `saved` or `skip` call, so a later failure still prints the count line |
 
 ### Fail modes
 
@@ -234,7 +289,7 @@ The hook scripts in `internal/security/hooks/*.py` are plain programs with no Cl
 
 ### Files and wiring
 
-- **Files:** `security.HookFiles(cfg)` returns `filename → script bytes` for the enabled hooks; `runtime.installHookScripts(sandbox, dir, cfg)` creates `dir` in the sandbox and uploads them there (executable) — any directory works. Claude uses `/sandbox/claude-config/hooks/` (`security.SandboxHooksDir`), with the wiring at `/sandbox/claude-config/hooks.json` (`security.SandboxHooksSettings`) loaded via `--settings`.
+- **Files:** `security.HookFiles(cfg)` returns `filename → script bytes` for the enabled hooks; `runtime.installHookScripts(sandbox, dir, cfg)` creates `dir` in the sandbox and uploads them there (executable) in one archive (`sandbox.UploadFiles`) — any directory works. Claude uses `/sandbox/claude-config/hooks/` (`security.SandboxHooksDir`), with the wiring at `/sandbox/claude-config/hooks.json` (`security.SandboxHooksSettings`) loaded via `--settings`.
 - **Claude integrity (#8259):** both files are written once at `Bootstrap` and stay agent-writable, so `ClaudeRuntime.Run` checks them before every launch (`internal/runtime/claude_integrity.go`). The scripts are checked against the embedded copies' digests and the directory must hold exactly those files (the codex `codexHookScriptsGuard`). `hooks.json` is checked against the digest `Bootstrap` recorded on the runner side. The check runs before the agent-writable `.env` and again after it behind `unset -f`, using `command -p` utilities, and exits 97 on a mismatch; `Run` refuses outright (exit -1) when no digests were recorded for the sandbox. The hook commands run `PATH='<trusted PATH>' '<absolute python3>' -E -s -B <script>`: `Bootstrap` resolves both from directories the agent cannot write (`hookPreflightInterpreter`, on a sandbox shell the agent has not touched, running the launch's own `envDataPin` lookup): the `PATH` is the sandbox `PATH` without the directories the agent user owns or can write (or that have such an ancestor) and without relative entries, and the interpreter is the first `python3` on it whose resolved file and parent directories the agent neither owns nor can write either, with the codex 3.11 floor. Both are rendered into `hooks.json`, so the digest covers them and a fake `python3` or `tirith` placed on a `PATH` set by `.env` is not resolved by a hook; `-E` ignores `PYTHONPATH`, `PYTHONHOME` and `PYTHONSTARTUP`, `-s` drops the user site, and the hooks directory the interpreter imports from is the digest-checked one, so it cannot hold a `sitecustomize.py`. `-I` is not used because it would drop the script directory from `sys.path` and the scripts import `hook_io` from it. `-B` keeps `__pycache__/` out of the checked directory. The launch also unsets `PYTHON*` after `.env`; it does not restore `PATH`, because `.env` prepends the workspace `bin` directory the agent needs. Not covered: a tool file such as `tirith` that the image makes agent-writable inside a directory the agent cannot write (only the interpreter's own file is checked). Also not covered: Claude Code's own `claude-config/settings.json` (plugin state), the target repo's `<repo>/.claude/settings.json`, and rewrites during an iteration (after the check, or by a process an earlier iteration left running).
 - **Plan:** `security.HookPlan(cfg)` returns ordered `HookGroup{Phase, Tools, Scripts}` entries. `GenerateHooksConfig` is rendered from `HookPlan`, so the two cannot diverge.
 - **Phases:** `PreToolUse`, `PostToolUse`, `PostToolUseFailure`. The last carries Claude Code's failed-call payload (`hook_event_name`, `tool_name`, `tool_input`, a string `error`) and allows no output rewrite, so the chain halts there on a canary and otherwise only detects — logging credential-shaped and control content and returning an `additionalContext` warning. Adapters whose post-tool event already fires for failed calls (pi) map it onto nothing.
@@ -322,7 +377,17 @@ pinning only `python3`.
 | Claude Code | `hookPreflightInterpreter` resolves the absolute `python3` via the launch's `envDataPin` at Bootstrap; `GenerateHooksConfigPinned` renders `PATH='<trusted>' <python> -E -s -B <script>` into `hooks.json`, protected by the digest check (#8261) | Baked into `hooks.json` at Bootstrap, covered by its digest | Bootstrap fails with an actionable error when no trusted `python3` exists or it is below the 3.11 floor |
 | Codex | Same `hookPreflightInterpreter` for the interpreter; written into `hooks.json` at Bootstrap | `FULLSEND_TRUSTED_PATH` (the launch `PATH` minus agent-writable directories), recorded read-only before `.env` by `envDataTrustedPin` within `codexBinaryPin` (post-#8633; at `bbe0ab242` it was recorded by `envDataLoad`), exported after it; the adapter sets its children's `PATH` from it | Adapter denies each hooked call when the trusted `PATH` is missing, empty, or has non-absolute entries; Codex itself still starts |
 | pi | `FULLSEND_PI_HOOK_PYTHON` (the launch's `envDataPin` result, #8589); exported after `.env`, on the loader drop list | `FULLSEND_PI_HOOK_PATH` (the trusted `PATH`, #8589); same export discipline | Adapter blocks each hook (fail closed) when either variable is missing or not an absolute path; pi still starts |
-| OpenCode | Not wired; installs no sandbox tool hooks (unbound-force#515) | — | — |
+| OpenCode | Bootstrap-pinned Python interpreter in `FULLSEND_OPENCODE_HOOK_CONFIG` | The trusted `PATH` returned with the Bootstrap interpreter probe, serialized in the same config (`Env.PATH`); no separate PATH variable is exported | Bootstrap fails when the trusted interpreter or PATH is unavailable; adapter blocks hooked calls when either is unavailable |
+
+**Agent user that owns `/` (rule 8).** When the launch user owns `/` (typically root), no directory
+can be kept out of the agent's reach. With sandbox hooks on, `envDataTrustedPath` stops the shell
+before anything is pinned, with exit 90 and
+`fullsend: sandbox hooks need a non-root agent user; no PATH directory can be protected from the agent`.
+This covers every launch, the hook interpreter probe (Claude Code and Codex Bootstrap fail with that
+reason) and the runner's probes. With hooks off, the launch prints that it uses its `PATH` as is and
+goes on: the trusted `PATH` keeps every absolute directory entry, and the `readlink`, CLI and
+`python3` lookups take their first match. Only the runner decides whether hooks are on; the
+`FULLSEND_PATH_UNPROTECTED` marker is read-only and on the loader drop list.
 
 Gaps against the rules are tracked in
 [#8763](https://github.com/fullsend-ai/fullsend/issues/8763) and
@@ -338,6 +403,135 @@ Gaps against the rules are tracked in
 | `posttool_chain.py` canary stage | fails **closed** whenever `FULLSEND_CANARY_TOKEN` is set: input the driver cannot read blocks (`exit 1`, `continue: false`) instead of skipping detection; with no canary token configured it stays fail-open | a scan that raises is treated as a hit; a hit whose redaction cannot be verified clean withholds the output entirely; `exit 1` is unconditional |
 
 Also: empty/whitespace-only stdin is treated as "no tool call" and allowed by every script; a payload without `tool_name` blocks only in the allowlist hook; adapters must not treat a sanitizer's empty stdout as an error; detection and redaction share one case-insensitive matcher (`hook_io.canary_pattern`), so a token that is detected is always one that can be redacted.
+
+### OpenCode native hook probe (#7824)
+
+The implementation target for #7824 is the sandbox-pinned **OpenCode 1.19.1**. The v2
+comparison below records exploratory findings only; v2-specific hook tests, plugin and tool
+migration, and a sandbox version upgrade are outside this PR's scope and belong in follow-up work.
+
+`TestOpenCodeNativeHooks` runs a real OpenCode binary with the embedded production adapter,
+shared hook scripts and a scripted local Anthropic endpoint. The endpoint supplies deterministic tool calls and records
+the subsequent model requests. No model credentials or live forge installation are needed.
+The subprocess uses temporary home, config, data and cache directories and does not inherit
+provider credentials or the developer's OpenCode configuration.
+
+CI runs it on every PR against the pinned release binary in the `test` job of `lint.yml`, and
+inside the candidate image in `sandbox-images.yml` when sandbox or runtime paths change.
+
+To run it locally on Linux x64, fetch the release pinned in the sandbox Containerfile and point
+the test at it, from the repository root. The probe expects Linux tool paths, so on macOS run it
+in a Linux container.
+
+```bash
+V=$(awk -F= '/^ARG OPENCODE_VERSION=/{print $2}' images/sandbox/Containerfile)
+SHA=$(awk -F= '/^ARG OPENCODE_SHA256_AMD64=/{print $2}' images/sandbox/Containerfile)
+curl -fsSL -o /tmp/opencode.tar.gz \
+  "https://github.com/anomalyco/opencode/releases/download/v${V}/opencode-linux-x64.tar.gz"
+echo "${SHA}  /tmp/opencode.tar.gz" | sha256sum -c
+tar xzf /tmp/opencode.tar.gz -C /tmp opencode
+
+OPENCODE_HOOK_PROBE_BINARY=/tmp/opencode \
+  go test ./internal/runtime -run '^TestOpenCodeNativeHooks$' -count=1 -v
+```
+
+Success ends with `--- PASS: TestOpenCodeNativeHooks`. The test skips under `-short` or when no
+binary path is supplied. With `FULLSEND_REQUIRE_OPENCODE_PROBE=1`, as in CI, it always runs and
+fails if the binary is missing. It also fails when the binary's version differs from
+`OPENCODE_VERSION`.
+
+For a version comparison, select another binary and its exact version explicitly:
+
+```bash
+OPENCODE_HOOK_PROBE_BINARY=/absolute/path/to/other/opencode \
+OPENCODE_HOOK_PROBE_VERSION='X.Y.Z' \
+  go test ./internal/runtime -run '^TestOpenCodeNativeHooks$' -count=1 -v
+```
+
+The probe checks a successful Bash control call, pre-tool denial with no file side effect,
+post-tool output replacement, and post-tool denial by throwing an error. It also repeats all
+three interception cases inside a Task child, checking that the parent Task and child Bash
+events have distinct session IDs. Original output markers must be absent from every captured
+model request; replacement and denial markers must appear in the continuations.
+
+The OpenCode **1.19.1** native-probe suite demonstrated the following behavior.
+A pre-tool exception prevented execution. A post-tool exception
+withheld the result and surfaced the denial reason as a tool error; mutating the post-tool
+output replaced what the model received. All three behaviors also held in a Task child session.
+
+The permission scenarios load the actual generated agent markdown, rather than inline agent
+permissions. An LS-only agent can list a directory but cannot read a file or write one. Bash
+tests cover bare commands, arguments, allowed composition, denied commands, denied composition,
+and a trusted pattern map whose later deny must win. Each Bash policy runs with the production
+adapter and with only the observation plugin, so native permission evaluation is verified
+independently of hook enforcement.
+
+The relative-path regression uses a repository symlink followed by `..` in a tool
+argument. It verifies that native write/edit calls preserve the protected workspace
+`.env` and that LS-only reads cannot expose a file hidden by the path mismatch.
+Adapter tests also cover patch targets and trusted path permissions. Write and
+permission checks inspect both the text-normalized destination and the physical
+symlink destination. LS-only checks inspect the path OpenCode's native read uses.
+
+The nested trusted-Bash scenario gives the child broader native permissions than
+the parent. Single commands, sequences, pipelines and quoted arguments must still
+obey the parent's trusted patterns. The adapter parses its restricted shell
+grammar, matches each command's unquoted words, and rejects parameter expansion
+when trusted argument patterns are active. Program-name-only allowlists still
+accept simple quoted parameter expansion.
+
+Bootstrap and both restricted adapter modes share the Bash builtin and
+reserved-word inventory in `internal/runtime/opencode_bash.go`. Only `cd`,
+`echo`, `false`, `printf`, `pwd`, and `true` are vetted builtin exceptions;
+`printf` keeps its option and format restrictions. Other builtins, including
+`compgen` and `complete`, cannot bypass command checks through quoted callbacks.
+The runner supplies this policy with the hook configuration; restricted Bash
+fails closed if it is missing. `TestOpenCodeBashBuiltinInventory` checks the
+inventory against the test environment's `compgen -b -k` output. Run it against
+the sandbox's Bash when updating the base image.
+
+Allowed-command assertions inspect successful tool-result content rather than
+matching text in the model's tool inputs. The SSRF probe uses an otherwise
+allowed `touch` followed by a blocked URL, so absence of the file proves the
+pre-tool chain ran before either command. SDK fixtures use the committed
+manifests with the image's read-only permissions and the production cache-restore
+command, including a repeated restore in the config-isolation scenario.
+
+Four failure scenarios use a test-only tool that genuinely throws without firing the after hook.
+They verify credential redaction, canary withholding, fail-closed scanner-error metadata, and
+nested Task errors at the model boundary. The repo-config isolation scenario verifies that a
+target repo's `.env` and `.opencode` files cannot inject an extra plugin during startup.
+
+Denial diagnostics use a separate bounded Python invocation of the verified shared redactor,
+not the PostToolUse chain. Canary detection, missing sanitizer files, timeout, malformed replies
+or interpreter failure retain a fixed generic diagnostic. Tests verify useful details reach
+the model while credentials, canaries, terminal controls and raw stderr do not.
+
+A separate startup check used the actual pinned SDK with distinct global/custom config paths.
+Seeding global SDK bookkeeping from that installation avoided a background registry download.
+The image smoke checks exercise the same dependency setup without model credentials.
+
+OpenCode **2.0.32** is publicly available as npm package `@opencode/cli`, rather than the v1
+package `opencode-ai`. A comparison on the same host stopped at the successful-control assertion:
+v2 rejected the scripted `bash` call because that tool is no longer available. V2 uses `shell`
+and `subagent` in place of `bash` and `task`, and its plugin API uses `Plugin.define` with
+`ctx.tool.hook` registrations rather than the v1 hook object. The probe accepts v2's version
+output and uses `--standalone` to avoid starting a persistent background service, but the
+adapter and scripted calls still target v1. Testing v2 hook enforcement requires a separate adapter and tool-call
+translation; this compatibility failure is not evidence that v2 fails to enforce hooks.
+
+The current v1 probe uses the production adapter and `HookPlan`: SSRF blocks a command before
+its file side effect, the shared chain redacts a credential-shaped marker, and a canary result
+is withheld. A second plugin only records session IDs and phases; it makes no policy decisions.
+Unit tests cover Bash restrictions, native write paths, environment isolation, bootstrap wiring,
+tampered scripts/plugins and the security-enabled gate. These tests do not establish sandbox
+isolation or transcript redaction. Native exceptions are now covered at the model boundary;
+stored session data and output artifacts still require the separate #7320 work.
+
+Deployment completion still requires a successful pinned-image build, the capability-gated
+`runtime-opencode` behaviour test against that image, and a write-capable run in the target
+OpenShell environment. Peer review must also cover the documented residual risks. The local
+native probe does not substitute for these checks.
 
 ### Tirith: accepted shell dialect
 
@@ -459,12 +653,28 @@ Net: after #6358 and #6357, both PreToolUse and PostToolUse halves of the contra
 
 | Binary | Pin | Re-check on bump |
 |--------|-----|------------------|
-| Claude Code | `ARG CLAUDE_CODE_VERSION` (npm, Renovate-tracked). The OpenShell base image ships its **own** unpinned Claude Code at `/usr/local/bin/claude` (whatever `curl claude.ai/install.sh` fetched when the base was built), and `/usr/local/bin` precedes npm's `/usr/bin` on the sandbox `PATH` — so the Containerfile replaces that file with a symlink to the npm install and fails the build unless `claude --version` equals the pin (#6612; before that fix the base image's 2.1.156 shadowed every pin). `TestSandboxImageClaudeCodePinWins` guards the step | the [tool-name vocabulary](#tool-name-vocabulary-608); the hook contract caveats above; the alias table — on Vertex, `opus`/`sonnet`/`haiku` resolve from the running CLI's default table, which `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` steers for the main model and for sub-agents (Agent-tool `model` argument and frontmatter alike); the fleet sets the sonnet pin in fullsend-ai/agents `env/gcp-vertex.env`. A harness or `agents:` entry that needs a specific generation can still name the id. Per-repo `models.aliases` remaps only the parent `--model` ([Claude Code](../runtimes/claude.md) already documents this) and sub-agents follow the env variable until #7031 makes persona models runner-resolved; the inference gateway route's `apiKeyHelper` rules ([Claude Code § Inference gateway route](../runtimes/claude.md#inference-gateway-route)): which headers carry the helper value, when the cache is re-read (TTL, 401/403), that `""` in `--settings` overrides a project helper and project `env`, and that a 500 is not re-read |
+| Claude Code | `ARG CLAUDE_CODE_VERSION` (npm, Renovate-tracked). The OpenShell base image ships its **own** unpinned Claude Code at `/usr/local/bin/claude` (whatever `curl claude.ai/install.sh` fetched when the base was built), and `/usr/local/bin` precedes npm's `/usr/bin` on the sandbox `PATH` — so the Containerfile replaces that file with a symlink to the npm install and fails the build unless `claude --version` equals the pin (#6612; before that fix the base image's 2.1.156 shadowed every pin). `TestSandboxImageClaudeCodePinWins` guards the step | the [tool-name vocabulary](#tool-name-vocabulary-608); the hook contract caveats above; the alias table — on Vertex, `opus`/`sonnet`/`haiku` resolve from the running CLI's default table, which `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` steers for the main model and for sub-agents (Agent-tool `model` argument and frontmatter alike); the fleet sets the sonnet pin in fullsend-ai/agents `env/gcp-vertex.env`. A harness or `agents:` entry that needs a specific generation can still name the id. Per-repo `models.aliases` remaps only the parent `--model` ([Claude Code](../runtimes/claude.md) already documents this), and sub-agents follow the env variable unless an `agents[].subagents` block makes persona models runner-resolved (`claude_personas.go`: personas written to `agents/<persona>.md` with the resolved `model:`, #9692); the inference gateway route's `apiKeyHelper` rules ([Claude Code § Inference gateway route](../runtimes/claude.md#inference-gateway-route)): which headers carry the helper value, when the cache is re-read (TTL, 401/403), that `""` in `--settings` overrides a project helper and project `env`, and that a 500 is not re-read |
 | pi | `ARG PI_VERSION` (npm, `--ignore-scripts`, Renovate-tracked; `TestSandboxImagePinsAreRenovateTracked`) | `parsePiStream` fixtures (`internal/runtime/testdata/pi/regen.sh`); the extension compatibility notes in [pi runtime internals](#pi-runtime-internals-6464); `piGoogleVertexModels` in `pi_bootstrap.go`, which is the bundled `google-vertex` catalog verbatim and is what the `Agent` tool accepts as a Gemini id — diff `dist/providers/data/google-vertex.json` between the old and new pin, not the generated wrapper, and add any new id; a missed entry makes the `Agent` tool reject a model the running pi serves. `internal/runtime/testdata/pi/check-vertex-catalog.sh` runs exactly that diff against the pinned `PI_VERSION`; the `retry` keys `piSettingsJSON` writes (`core/settings-manager.ts`) and the provider backoff they drive (pi-ai `utils/provider-retry.ts`), see #7191; the edit-repair stopgap, whose removal check is the comment above `ARG PI_VERSION` |
 | `pi-anthropic-vertex` | `ARG PI_ANTHROPIC_VERTEX_VERSION` + tarball SHA256, under `/usr/local/share/pi-extensions/anthropic-vertex` | the extension's own CI matrix (pinned `PI_VERSION` + latest pi); no compat file or SDK override to check |
 | `pi-xai-vertex` | `ARG PI_XAI_VERTEX_VERSION` + tarball SHA256, under `/usr/local/share/pi-extensions/xai-vertex` | its `peerDependencies` floor (it mirrors no pi internals; declared only — `--omit=peer` never installs it); `piXaiVertexModels` in `pi_bootstrap.go`, the ids it registers and what the `Agent` tool accepts as a Grok id |
 | `pi-inference-gateway` | `ARG PI_INFERENCE_GATEWAY_VERSION` + tarball SHA256, under `/usr/local/share/pi-extensions/inference-gateway` (no runtime dependencies, so no `npm ci`). Loaded when `run.go` registers a gateway run for a `gateway/` model (`PrepareGatewayRun`, which calls `SetPiGatewayRun`): the run then gets the `-e` load, the `INFERENCE_GATEWAY_*` clear, the `inference-gateway.json` guard (with the Agent extension's per-dispatch re-check of it) and `INFERENCE_GATEWAY_CONFIG_FILE` (v0.1.2 and later), which names the one config file the extension reads, so no other config-dir file or overlay is read | the extension's own CI matrix (pinned `PI_VERSION` + latest pi) |
 | Codex | `ARG CODEX_VERSION` (npm, Renovate-tracked; `TestSandboxImagePinsAreRenovateTracked`). The OpenShell base image already installs `@openai/codex` under the same npm prefix (`/usr`, binary `/usr/bin/codex`) — 0.117.0 on the base pinned today — so the pinned install replaces it in place. `/usr/local/bin/codex` is then symlinked at the npm install and the build fails unless `codex --version` reports `codex-cli <pin>`: nothing shadows the pin there today, and the symlink plus assertion make sure nothing can start to, the way the base image's Claude Code did in #6612. `TestSandboxImageCodexPinWins` guards the step | the codex stream parser fixtures (#6920); the JSONL event and hook wire shapes the codex runtime depends on |
+| OpenCode | `ARG OPENCODE_VERSION` + per-architecture SHA256 (Renovate-tracked). The checksum updater also updates the exact `@opencode-ai/plugin` package and lockfile pins and `openCodeHookRuntimeVersion`; independent SDK updates are disabled | the native hook probe in both image architectures; stream parser fixtures; tool aliases and plugin hook contracts in the [OpenCode runtime guide](../runtimes/opencode.md) |
+
+For OpenCode upgrades, use `scripts/renovate/update-opencode-checksums.sh` to
+update the binary checksums, SDK package and lockfile, and adapter version
+together. A Containerfile-only
+bump fails the SDK/binary version check during the image build. Keep the exact
+bootstrap compatibility check, and run the native hook probe on both image
+architectures before merging the upgrade.
+The probe runs its adapter scenarios behind the startup barrier and its `load-failure` scenario checks the fail-closed path, which re-verifies that OpenCode still reads its config after plugin `config` hooks.
+
+On any runtime bump, re-check how the new version reports output and reasoning
+tokens against `OutputExcludesReasoning` in
+`internal/runtime/token_semantics.go`. The `agent` span adds reasoning to
+`gen_ai.usage.output_tokens` only for the runtimes that function names, so
+a runtime that starts or stops counting reasoning inside output needs its
+entry changed.
 
 The run log's `Agent: <model> (vX.Y.Z)` line is the ground truth for which Claude Code version served a run; the Containerfile pin is a claim, the assertion at build time is what makes it true.
 
@@ -488,8 +698,18 @@ Record every applicable item in the PR description as `verified`, `blocked`, or 
 
 The inference profiles (`profiles/fullsend-vertex-ai.yaml` in this repo and in fullsend-ai/agents; `profiles/fullsend-openai.yaml`, which has no fleet copy — the runner imports the embedded scaffold) carry a `binaries:` list. OpenShell's OPA (`sandbox-policy.rego`, `binary_allowed`) matches each glob against the kernel-resolved `/proc/<pid>/exe` of the process that opens the connection **or of any of its ancestors**. That gives two kinds of runtime:
 
-- **Wrapped by node** (pi, codex): `**/node` admits them through the ancestor, so a pin bump cannot take them off the allowlist unless the wrapper disappears.
-- **Exec'd directly** (Claude Code, OpenCode): `claude` on PATH is a symlink to the npm package's `bin/claude.exe`, while OpenCode is the native `/usr/local/bin/opencode` binary. Neither has a wrapper ancestor, so only a glob on the real file name admits it. A renamed native binary breaks every run of that runtime on its first model call with `API Error: Error code policy_denied`, 0 tokens, and the only explanation is the gateway's `NET:OPEN … DENIED … binary '…' not allowed in policy '_provider_<name>'` line (#6971).
+- **Wrapped by node** (pi): `**/node` admits it, so a pin bump cannot take it
+  off the allowlist unless the wrapper disappears.
+- **Exec'd directly** (Claude Code, OpenCode, Codex): `claude` on PATH is a
+  symlink to the npm package's `bin/claude.exe`, OpenCode is the native
+  `/usr/local/bin/opencode` binary, and Codex's npm launcher `bin/codex.js`
+  replaces node with the native binary (`process.execve`). None has a wrapper
+  ancestor, so only a glob on the real file name admits it. A renamed native
+  binary breaks every run of that runtime on its first model call (Claude Code
+  reports `API Error: Error code policy_denied`, 0 tokens), and the only
+  explanation is the gateway's
+  `NET:OPEN … DENIED … binary '…' not allowed in policy '_provider_<name>'`
+  line (#6971).
 
 `TestScaffoldProfilesAllowRuntimeBinaries` (`internal/cli/runtime_binaries_test.go`) fails for any selectable runtime without a mapping and pins the ones below.
 
@@ -497,12 +717,12 @@ The inference profiles (`profiles/fullsend-vertex-ai.yaml` in this repo and in f
 |---------|-----------------------------------|-----------------|----------|
 | Claude Code | `bin/claude.exe` in the npm package — 2.1.2xx's `install.cjs` places the native binary there ("Always write to bin/claude.exe"); the Containerfile installs it *with* scripts so that runs | `**/claude`, `**/claude.exe` | gateway deny log in #6971; `npm view @anthropic-ai/claude-code@<pin> bin` |
 | pi | `node` (`bin = dist/bundle/cli.js`; no native network path in the package) | `**/node` | `images/sandbox/Containerfile`, `npm view @earendil-works/pi-coding-agent@<pin> bin` |
-| Codex | `vendor/<triple>/bin/codex`, spawned by the npm launcher `bin/codex.js` under node; codex also spawns `codex-code-mode-host` (default-enabled in 0.152.1), covered by ancestor matching, not by name | `**/node` (ancestor), `**/codex` (the process) | `npm pack --dry-run "@openai/codex@<pin>-linux-x64"` |
+| Codex | `vendor/<triple>/bin/codex`, which the npm launcher `bin/codex.js` execs in place of node (`process.execve`); codex also spawns `codex-code-mode-host` (default-enabled in 0.152.1), covered by ancestor matching, not by name | `**/codex` (the process) | `npm pack --dry-run "@openai/codex@<pin>-linux-x64"`, `bin/codex.js` in `@openai/codex@<pin>` |
 | OpenCode | `/usr/local/bin/opencode`, the per-architecture glibc release binary installed directly by the Containerfile | `**/opencode` | `images/sandbox/Containerfile`; `internal/cli/runtime_binaries_test.go` |
 
 ## Sandbox workspace layout
 
-The sandbox has two key directories that map to Claude Code's config levels (plus a runner-owned config directory per additional runtime, e.g. `pi-config/` for pi and `codex-config/` for codex):
+The sandbox has two key directories that map to Claude Code's config levels (plus a runner-owned config directory per additional runtime, e.g. `pi-config/` for pi, `codex-config/` for codex, and `opencode-config/` for OpenCode):
 
 ```
 /sandbox/
@@ -526,9 +746,15 @@ The sandbox has two key directories that map to Claude Code's config levels (plu
 │   └── agents/<role>.toml              Native sub-agent roles (skill personas plus default and explore), written only
 │                                       when the ADR 0126 gate holds; runner-held digests, checked by the spawn guard (#6970)
 │
+├── opencode-config/                 ← OPENCODE_CONFIG_DIR (OpenCode runtime)
+│   ├── plugins/fullsend-hooks.ts       Native security hook adapter, uploaded and digest-verified by Bootstrap
+│   └── hooks/*.py                      Selected shared security hook scripts, uploaded and digest-verified by Bootstrap
+│
 ├── claude-config/                   ← CLAUDE_CONFIG_DIR (personal level)
 │   ├── agents/
-│   │   └── <name>.md                   Agent definition (filename derived from the agent name)
+│   │   ├── <name>.md                   Agent definition (filename derived from the agent name)
+│   │   └── <persona>.md                Skill personas with the runner-resolved model, written only
+│   │                                   when agents[].subagents has a live entry (ADR 0104, #9692)
 │   ├── skills/
 │   │   ├── code-review/SKILL.md        Built-in skills (personal level — wins on collision)
 │   │   ├── pr-review/SKILL.md
@@ -803,7 +1029,8 @@ Parity with `claude -p --dangerously-skip-permissions`, verified against pi v0.8
 ### Process and exit codes
 
 - **Hardening levers in use**
-  - `Run` executes `pi --print --mode json --no-approve --no-extensions --no-prompt-templates --no-themes --session-dir /sandbox/pi-config/sessions [-e /usr/local/share/pi-extensions/anthropic-vertex | -e /usr/local/share/pi-extensions/xai-vertex] [-e /sandbox/pi-config/fullsend-hooks.js] [-e /sandbox/pi-config/fullsend-agent.js] [-e /sandbox/pi-config/fullsend-edit-repair.js] [--tools ...] --model <provider/id> --thinking <effort|high> '<RunParams.Prompt, default "Run the agent task">' </dev/null [2>>/sandbox/workspace/pi-debug.log]`.
+  - `Run` executes `pi --print --mode json --no-approve --no-extensions --no-prompt-templates --no-themes --session-dir /sandbox/pi-config/sessions [-e /usr/local/share/pi-extensions/anthropic-vertex | -e /usr/local/share/pi-extensions/xai-vertex] [-e /sandbox/pi-config/fullsend-hooks.js] [-e /sandbox/pi-config/fullsend-agent.js] [-e /sandbox/pi-config/fullsend-edit-repair.js] [-e <declared-extension> ...] [-e /sandbox/pi-config/fullsend-tools.js] [--tools ...] --model <provider/id> --thinking <effort|high> '<RunParams.Prompt, default "Run the agent task">' </dev/null [2>>/sandbox/workspace/pi-debug.log]`.
+  - When `tools:` is declared, `Run` loads `fullsend-tools.js` after the declared extensions and verifies its SHA-256 before and after loading `.env`. The second check follows `unset -f test [ command sha256sum cut`; a missing or changed selector exits 99 before inference. The selector also exits 99 when it cannot enforce the declared selection.
   - `settings.json` sets `defaultProjectTrust: never` (repo-owned `.pi/` never loaded) and `defaultTools: [read, bash, edit, write, grep, find, ls]` — pi alone activates only the first four; `--tools`, when emitted, replaces the set. The `grep` and `find` tools shell out to `rg` and `fd` (pi's `utils/tools-manager.ts`), which the sandbox image ships because `PI_OFFLINE=1` and the egress policy both stop pi's own GitHub-release download.
   - `settings.json` also raises pi's retry above its defaults (#7191). pi retries at two layers; the settings set both:
     - **Provider layer** — `retry.provider.maxRetries: 6`, `maxRetryDelayMs: 60000`. Retries a single HTTP request on 408/409/429/5xx and honours `Retry-After` (0.5 to 8 s backoff without it). pi leaves this layer off unless `maxRetries` is set, and it is the only layer that reads `Retry-After`. A `Retry-After` above 60 s fails that request at once.
@@ -819,7 +1046,7 @@ Parity with `claude -p --dangerously-skip-permissions`, verified against pi v0.8
   - `Run` unsets `OPENAI_BASE_URL`/`AZURE_OPENAI_API_KEY`/`OPENAI_API_KEY`/`NODE_OPTIONS`/`NODE_PATH` after `.env`, and fails the iteration with exit 91 (`piCredentialSeedFailedExit`) when the environment holds anything but a gateway placeholder at seed time (before `.env`).
   - A config-dir integrity guard exits 98 when `models.json` exists or `auth.json` is anything but pi's own `{}` or exactly the seeded placeholder entry — `models.json` is the only way to move the provider's base URL, a redirect to another allowed REST host is the placeholder-leak path ADR 0025 describes, and pi itself writes an empty `auth.json` on every start so only its content counts. The guard runs before the agent-writable `.env` is sourced and again after it behind `unset -f test command grep tr sed printf`, whether or not hooks are enabled.
   - When the agent's `tools:` allow sub-agents, `-e /sandbox/pi-config/fullsend-agent.js` is appended after the hook adapter and two more pre-`.env` guards join the block: the Agent extension must be byte-identical to the embedded copy (exit 94, its own code so `Run` names that extension rather than the hook adapter), and `fullsend-manifest.json` must be byte-identical to the one `Bootstrap` wrote (exit 95, re-checked after `.env` behind `unset -f test [ command sha256sum cut` — `[` is in that list because the guard uses it, and the sandbox's `sh` is dash, which accepts `unset -f [`). The digest is then exported as `FULLSEND_PI_MANIFEST_SHA256` so `fullsend-hooks.js` can re-verify the manifest whenever it loads, including inside a sub-agent started later in the iteration — see [Pi sub-agents](#pi-sub-agents-the-agent-tool-contract). Children are launched by that extension, not by `Run`: same flag set, prompt on stdin, own session dir, no `Agent` tool of their own.
-  - When the agent's tools include `edit` (no `tools:` frontmatter, or a list naming `Edit`), `-e /sandbox/pi-config/fullsend-edit-repair.js` is appended after the Agent extension, before the declared extensions, with its own pre-`.env` guard (exit 93). It re-registers pi's own edit tool (`createEditToolDefinition`) with `prepareArguments` wrapped by `parseJsonWithRepair`, because pi rejects a stringified `edits` holding raw control characters, and an array of stringified items (earendil-works/pi#8521, #8962; 46 redone calls in one run, #7231). `tool_call` carries the prepared, validated arguments, so the hook adapter's PreToolUse scripts see the edits that are applied. The parent's `edit` gate is a security boundary: under `--no-builtin-tools` with no `--tools`, pi does not filter extension tools, so loading it there would grant `edit` to an agent that has none. Children always get an explicit `--tools` list, including `--tools ''`, which filters extension tools too. They get edit-repair from the manifest's `editRepairExtension` only when their selection names `edit`, avoiding an unused extension and an unnecessary edit registration rather than relying on this gate to filter tools. It is a stopgap; the removal check is the comment above `ARG PI_VERSION`.
+  - When the agent's tools include `edit` (no `tools:` frontmatter, or a list naming `Edit`), `-e /sandbox/pi-config/fullsend-edit-repair.js` is appended after the Agent extension, before the declared extensions, with its own pre-`.env` guard (exit 93). It re-registers pi's own edit tool (`createEditToolDefinition`) with `prepareArguments` wrapped by `parseJsonWithRepair`, because pi rejects a stringified `edits` holding raw control characters, and an array of stringified items (earendil-works/pi#8521, #8962; 46 redone calls in one run, #7231). `tool_call` carries the prepared, validated arguments, so the hook adapter's PreToolUse scripts see the edits that are applied. An explicit `--tools` list, including `--tools ''`, filters extension tools for parents and children. The parent's `edit` gate avoids loading edit-repair when the selection excludes `edit`. Children always get an explicit `--tools` list. They get edit-repair from the manifest's `editRepairExtension` only when their selection names `edit`, avoiding an unused extension and an unnecessary edit registration rather than relying on this gate to filter tools. It is a stopgap; the removal check is the comment above `ARG PI_VERSION`.
 - **`--mode json` exits 0 on model error** — only text mode maps `stopReason: error|aborted` to exit 1. `parsePiStream` is the intended detector (assistant `stopReason` on `message_end.message` / last `agent_end.messages` entry) for the runner's exit-0-override (#2786/#5361). `Run` tees the stream to `output.jsonl`, `ParseTranscriptFile` reads it, and `Run` itself returns 1 on a stream-reported error, so the override and the runtime agree.
 - **Exit code** — `Run` returns 1 when pi exited 0 but the stream's single `ResultEvent` reports an error (model error, incomplete stream), so the runner's exit-0 override and this agree; `ParseTranscriptFile` gives the same verdict from the tee'd `output.jsonl`.
 - **Model fallback chain** (#7026, #8426) — when the requested model is an alias (`opus`, `sonnet`, `haiku`, `fable` or a `models.aliases` entry) and has a chain — `FULLSEND_FALLBACK_MODELS` when set, else the alias's built-in chain (`ImplicitFallbackModels` in `model_defaults.go`: `opus`/`sonnet`/`haiku` on their default, not retargeted) — `Run` builds an ordered, deduplicated chain via `piFallbackChain` (primary model + each fallback, all translated to `provider/id` specs). On a Vertex 404 ("Publisher model not found") or 403 ("data sharing not enabled") — detected by `isVertexModelUnavailable` — `Run` retries with the next model in the chain. All other errors (auth, quota, network, security guard) are terminal, and so is an attempt where the model already produced output. A fallback that resolves to a different pi provider than the primary is dropped with a warning, because provider credentials are set up from the primary model alone. While a later model could still replace an attempt, `attemptGate` (`model_defaults.go`, shared with Claude Code) holds back its events, and the abandoned attempt's session files are removed, so a run that succeeds on a fallback shows no error from the attempt before it. The whole chain shares one timeout. A pinned explicit id (`claude-opus-4-6`) or a `provider/id` spec (`anthropic-vertex/claude-opus-4-6`) returns `false` from `isPiAliasedModel` and produces a single-element chain — no fallback is attempted, and the model-not-served error propagates as a hard failure. `metrics.Model` is updated to reflect the model that actually answered, and `metrics.FallbackFrom` lists the models abandoned before it, with `not_served` at the same index of `metrics.FallbackReasons` (`RunMetrics.recordFallback` keeps the two aligned). Every fallback prints one warning, `modelFallbackWarning`. `fullsend-agent.js` runs the same retry per child (`childFallbacks`, `childModelNotServed`) from the manifest's `modelFallbacks`, `subagentDefaultFallbacks` and per-persona `fallbacks`, which `Bootstrap` fills only for a model configured as an alias with a built-in chain. `ClaudeRuntime.Run` has the same loop (`modelFallbackLoop`, `claudeShouldFallBack`). Claude Code (2.1.296) does not pass the Vertex 404 text through; it reports an error result with no output naming the model, `The model <id> is not available on your vertex deployment` for an id in its own model list or `There's an issue with the selected model (<id>)` for any other, and `claudeSelectedModelUnavailable` matches either when `<id>` is the attempt's model. The 403 data-sharing text does reach the result and is matched by `isVertexModelUnavailable`. The built-in chain is never passed as `--fallback-model`, so the runner retries itself and deletes the abandoned attempt's `<session_id>.jsonl` transcript once a retry starts. An explicit `FULLSEND_FALLBACK_MODELS` list is passed as `--fallback-model`, and Claude Code may then switch in-session; its `system/model_fallback` event (`original_model`, `fallback_model`, `trigger`) becomes a `ModelFallbackEvent`, which `recordClaudeMetrics` turns into `metrics.Model` and a `FallbackFrom` entry with the reason `claude_code:<trigger>`.
@@ -1030,7 +1257,7 @@ pi's `google-vertex` provider is Gemini-only and upstream's `anthropic-vertex` p
 |---|---|---|
 | Project | `GOOGLE_CLOUD_PROJECT`, then `GCLOUD_PROJECT`, then `ANTHROPIC_VERTEX_PROJECT_ID`, then `GOOGLE_CLOUD_PROJECT_ID` | `Run` pins `GOOGLE_CLOUD_PROJECT` to `ANTHROPIC_VERTEX_PROJECT_ID` when that is set, so pi cannot diverge from Claude Code |
 | Region | `CLOUD_ML_REGION`, then `GOOGLE_CLOUD_LOCATION`, default `us-east5` | Interpolated into the endpoint host (`{region}-aiplatform.googleapis.com`, or the `global`/`us`/`eu` hosts) |
-| Auth | `google-auth-library` reading `GOOGLE_APPLICATION_CREDENTIALS` | In CI: the WIF `external_account` config the runner delivers via `host_files` (ADR 0025), whose OIDC token file the runner refreshes every 4 minutes — the same path Claude Code uses, under the same `*.googleapis.com` egress allowlist |
+| Auth | `google-auth-library` reading `GOOGLE_APPLICATION_CREDENTIALS` | In CI: the WIF `external_account` config the runner delivers via `host_files` (ADR 0025), whose OIDC token file the runner refreshes about every 4 minutes, retrying transient endpoint failures — the same path Claude Code uses, under the same `*.googleapis.com` egress allowlist |
 
 **Credential hygiene — keep the unset.** The extension reads no `ANTHROPIC_*` variable except `ANTHROPIC_VERTEX_PROJECT_ID`, but pi's built-in `anthropic` provider runs in the same process and resolves `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` from the environment. So `Run` (and `childEnv` in `fullsend-agent.js` for sub-agents) unsets `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_OAUTH_TOKEN`/`ANTHROPIC_BASE_URL`/`ANTHROPIC_VERTEX_BASE_URL` for the `anthropic-vertex` provider and keeps them for a direct `anthropic` provider.
 
@@ -1093,18 +1320,15 @@ uses that loaded snapshot, not a mutable sidecar file. Changing the manifest
 resource names after load refuses the next dispatch.
 
 Child launch keeps registration permissions separate from activation. The
-registration allowlist retains the callable union, while a child-only mode of
-`fullsend-agent.js` restores only the inherited active subset at `session_start`,
-before any model request. Parse, validation or activation failures terminate the
-child nonzero: throwing alone is unsafe because pi logs extension-handler errors
-and continues. The guard reads back the active set and refuses any name outside
-the requested subset. Unregistered inherited names remain pending rather than
-killing the child. It reapplies the subset at `before_agent_start`,
-`agent_start` (after MCP startup handlers), and `turn_start`, so late
-registrations can become active without activating nested-only tools. Inactive
-codemode/deferred tools stay callable through an executor without being declared
-directly to the model. The dispatcher script is included in `extensionDigests`
-because children now load this guard too. The resource list is embedded in the
+registration allowlist retains the callable union. The dispatcher loads
+`-e /sandbox/pi-config/fullsend-tools.js --fullsend-selected-tools` with the
+resolved callable and active lists. The selector checks the runner-exported
+manifest digest and restores the active subset at `session_start`,
+`before_agent_start`, `agent_start`, and `turn_start`. An unregistered non-MCP
+selection, invalid payload, or activation mismatch exits 99 before inference.
+MCP tools may register late. Inactive codemode and deferred tools retain their
+nested-call permissions without becoming directly available to the model.
+The resource list is embedded in the
 binary and copied into the digest-covered manifest, not uploaded as a sidecar.
 The pinned-pi parity test reads the complete upstream resource category, so
 additions fail the test.
@@ -1114,26 +1338,34 @@ additions fail the test.
 | `enabled` | The tool is registered. `Run` also gates the `-e` and the integrity guard on it |
 | `piBin` | The `pi` binary the `Bootstrap` probe found (`command -v pi`); `pi` when it found nothing. Children do not start through it: the launch exports the `pi` and `node` it pinned before `.env` as `FULLSEND_PI_CHILD_BIN` and `FULLSEND_PI_CHILD_NODE`, and the extension starts children with those |
 | `sessionsDir` | Parent's session dir; child `<seq>` gets `--session-dir <sessionsDir>/agent-<seq>` |
-| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` separately adds `fullsend-agent.js` in child-only mode when it must restore the inherited active-tool subset |
+| `extensions` | The `-e` list every child gets, in order: the vendored provider extensions actually present in the image (`test -d` at `Bootstrap`) then the hook adapter when security is on. `childArgs` adds the strict selector from `toolSelector` separately |
 | `mcpResourceTools` | Required list of MCP resource names copied from the embedded shared data into the digest-covered manifest. The dispatcher uses the loaded snapshot rather than a mutable sidecar. Missing or malformed data rejects dispatch before launch |
 | `declaredExtensions` | Host-vetted harness pi plugins: name, sandbox path, tree SHA-256, arguments and environment metadata. Children append these paths and arguments with `-e`, inheriting the parent's extension environment. The dispatcher asynchronously re-hashes every tree before each launch and fallback retry; changed, missing or non-regular content refuses dispatch. No metadata-only cache is used |
-| `extensionDigests` | SHA-256 (hex) of each child `-e` entry `Bootstrap` itself wrote under the config dir — always `fullsend-agent.js`, plus the hook adapter and edit-repair extension when used, with the same bytes their launch guards check. Re-hashed before every dispatch; a mismatch refuses the dispatch naming the file. The vendored provider extensions are absent on purpose: root-owned and read-only in the image, outside anything the agent can write. Present for every enabled Agent manifest, including runs with hooks off and no `edit` tool |
+| `extensionDigests` | SHA-256 (hex) of runner-written files checked before child dispatch. Includes the dispatcher (`fullsend-agent.js`) and strict selector (`fullsend-tools.js`), plus the hook adapter and edit-repair extension when used, with the same bytes their launch guards check. Re-hashed before every dispatch; a mismatch refuses the dispatch naming the file. The vendored provider extensions are absent on purpose: root-owned and read-only in the image, outside anything the agent can write. Present for every enabled Agent manifest, including runs with hooks off and no `edit` tool |
 | `gatewayConfigDigest` | SHA-256 (hex) of the `inference-gateway.json` the runner rendered, the same digest `piGatewayConfigGuard` checks at launch. Present only when a gateway run is registered for the sandbox (`SetPiGatewayRun`); absent otherwise, and then nothing below applies. The Agent extension reads that file once, when it loads (just after the launch guard), and refuses every gateway dispatch unless it is a regular file (not a symlink) with this digest. It keeps those bytes and gives each child its own copy in a new `mkdtemp` directory (file mode 0400), named by `INFERENCE_GATEWAY_CONFIG_FILE` and removed when the child exits, so a child never reads the agent-writable file and a file swapped there after load cannot reach it. Parent and children run as one sandbox user, so the copy is not a permission boundary against a concurrent writer with that uid; it removes the shared, predictable path between verification and the child's read. Before every dispatch the extension also still refuses when `inference-gateway.json` no longer has this digest or an `inference-gateway.local.json` entry exists, which signals an agent writing there (#8280) |
 | `editRepairExtension` | The edit-repair extension's path, when the children's tool set has `edit`. Kept out of `extensions` because it registers the edit tool: the Agent extension adds it only for a child whose `--tools` names `edit`, and empty child selections use `--tools ''` to filter extension tools too |
 | `models` | `default` (the agent's model, translated) plus the Claude aliases on the Anthropic Vertex provider. The extension resolves a call's `model` through this table and **rejects** anything it cannot serve |
 | `providerModels` | Per provider a run can serve with no `models` entry, the model ids it can serve: `google-vertex` verbatim from the catalog the pinned pi bundles (`@earendil-works/pi-ai` `dist/providers/data/google-vertex.json`), and `xai-vertex` from the ids the vendored extension registers (`xai/grok-4.6`, the publisher-qualified wire form). `openai` is present only when the run-scoped OpenAI provider is attached, listing the ids that configured children resolve to (`subagents.<persona>`, `subagents.default`, a persona's frontmatter `model:`; `runtime.OpenAIChildren`), and its presence is what lets a non-openai parent dispatch to `openai` and turns on the OpenAI launch safeguards for the children (#7981). `gateway` is present only when a gateway run is registered, listing the ids of the rendered `inference-gateway.json`; it admits the `gateway` provider under any parent, since the extension's `-e` directory (`inference-gateway`) does not name the provider id (#8280). A `provider/id` call is accepted only when the full spec is in `models`, is the parent's own spec, or is listed here — a provider prefix alone is not enough, or an invented id would reach the API. A Grok spec is normalized to `xai-vertex/xai/<id>` first, exactly as `normalizeXaiVertexModel` does for the parent, and then goes through this same set |
 | `thinking` | Children's `--thinking`; `FULLSEND_PI_SUBAGENT_THINKING` (validated) else `medium` |
-| `tools` / `toolMode` / `exploreTools` | Parent selection and launch mode (`default` or `explicit`). Each launch and fallback retry queries `pi.getActiveTools()` and `pi.getAllTools()` for active names plus registered `codemode`/`deferred` tools: pi permits nested calls to the latter even when inactive. Inactive direct tools (including `defaultActive: false` direct tools) and other inactive registrations are not added. Default mode retains that callable set; explicit lists restrict names/patterns further. No built-in classification list is needed. Patterns are resolved against concrete callable names, then intersected with the persona's selection or Explore's read-only built-ins, always excluding `Agent`/`Task`. Missing `toolMode` retains explicit-list selection only; it does not guarantee compatibility with older manifests. Missing or malformed `mcpResourceTools` returns a structured `rejected` result before acquiring a child slot. An empty child selection becomes `--tools ''`, filtering both built-in and extension tools. For explicit nonempty parent and child selections without `mcp__` entries, `--exclude-tools` denies `mcp__*` plus each unselected resource tool (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), preserving selected resource names/patterns. The Go tool mapper translates Claude's `ListMcpResourcesTool` to both list resource tools and `ReadMcpResourceTool` to `read_mcp_resource`. It also accepts the three pi-native resource names and scoped `list_mcp_*`/`read_mcp_*` patterns in parent and persona configuration; those spellings are pi-only. Pi otherwise retains these registrations callable through codemode/deferred exposure even when inactive. Parents without `tools:` keep default behavior. Parents whose translated tools are empty still use `--no-builtin-tools`, but have no `Agent`/`Task`, so Bootstrap writes no child manifest |
+| `toolSelector` | Child extension path for the strict selector. The dispatcher loads it with the resolved child permissions before inference |
+| `strictTools` | Top-level manifest flag for explicit agent tool selection. The selector requires the runner-held manifest digest and enforces the selection at activation and on tool calls |
+| `nativeTools` | Top-level list of exact extension tool names. Each selected name must resolve to one visible registration supplied by a vetted harness extension |
+| `tools` / `toolMode` / `exploreTools` | Parent selection and launch mode (`default` or `explicit`). Each launch and fallback retry queries `pi.getActiveTools()` and `pi.getAllTools()` for active names plus registered `codemode`/`deferred` tools: pi permits nested calls to the latter even when inactive. Inactive direct tools (including `defaultActive: false` direct tools) and other inactive registrations are not added. Default mode retains that callable set; explicit lists restrict names/patterns further. No built-in classification list is needed. Patterns are resolved against concrete callable names, then intersected with the persona's selection or Explore's read-only built-ins, always excluding `Agent`/`Task`. Missing `toolMode` retains explicit-list selection only; it does not guarantee compatibility with older manifests. Missing or malformed `mcpResourceTools` returns a structured `rejected` result before acquiring a child slot. An empty child selection becomes `--tools ''`, filtering both built-in and extension tools. For explicit nonempty parent and child selections without `mcp__` entries, `--exclude-tools` denies `mcp__*` plus each unselected resource tool (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`), preserving selected resource names/patterns. The Go tool mapper translates Claude's `ListMcpResourcesTool` to both list resource tools and `ReadMcpResourceTool` to `read_mcp_resource`. It also accepts the three pi-native resource names and scoped `list_mcp_*`/`read_mcp_*` patterns in parent and persona configuration; those spellings are pi-only. Pi can retain inactive registrations for codemode/deferred calls. The strict selector blocks calls outside the selected names and MCP selectors. Parents without `tools:` keep default behavior. Parents whose translated tools are empty use `--tools ''`; both parent and child selections exclude unselected extension tools |
 | `personas` | Per-persona model/tools table, keyed by persona name. Present when `sub-agents/*.md` files were discovered under skill roots. The extension dispatches a `subagent_type` that names a persona using its resolved model and tool set; an unknown non-empty type is rejected when personas are registered. Model resolution: repo `subagents.<persona>` > frontmatter `model:` > `subagents.default` > the parent's live model. An entry carries **no** `model` for that last case, so the extension inherits the parent the same way an anonymous child does — writing the agent definition's model here instead would split the two apart whenever config or a flag overrode the parent. A persona's `tools` are intersected with the parent's at dispatch; a present-but-empty array means no tools, and Bootstrap refuses such a persona rather than letting it fall back to the parent's set. Each spec is canonicalised and checked against the trusted set before it enters the manifest, so a persona never widens the set that admits it (#7031) |
 | `subagentDefault` | The canonicalised `agents[].subagents.default` spec, carried separately from `personas` because it applies to children that name **no** persona — `retro` dispatches nothing else. It fills an empty `model` argument and outranks the parent's live model; an explicit argument still wins. A registered persona never reads it: its own frontmatter model comes first (#7031) |
 | `skippedPersonas` | Persona files that did not register, by name, with the reason. A dispatch naming one is rejected with that reason rather than run as an anonymous child (#7031) |
 | `maxConcurrent`, `timeoutSeconds` | Semaphore and per-child deadline (4, 900 s) |
 | `usageFile` | Where the extension appends one line per child; `Run` folds it into `RunMetrics` and `ExtractTranscripts` downloads it. A persona dispatch's line carries `persona`; aggregation stays keyed by model (#7031) |
 
-- Children conditionally load `fullsend-agent.js` in child-only mode to restore
-  active tools. That branch returns before registering Agent. Children also run
-  with `FULLSEND_SUBAGENT_DEPTH=1`; the normal branch refuses to register Agent
-  when that variable is set, providing a recursion backstop.
+- Children run the strict selector without registering Agent.
+  `FULLSEND_SUBAGENT_DEPTH=1` prevents Agent registration if the dispatcher
+  extension is loaded. A child selector requires the Bootstrap digest even
+  when the parent runs in default tool mode.
+- The selector uses exit 99 for integrity and selection failures. The shell
+  guard reports `fullsend: pi tool selector missing or modified; refusing to run`.
+  Selector startup logs the specific `[fullsend-tools]` error, and Run reports
+  `pi strict tool selection failed or selector changed; refusing inference` for
+  a strict parent launch.
 - The extension's code is SHA-256-checked against the embedded copy in the same pre-`.env` guard
   block as the hook adapter, under its own exit 94 so `Run` can name the artifact that actually
   failed, and **the manifest it reads is checked the same way**
@@ -1151,9 +1383,8 @@ additions fail the test.
   The launch guard checks it once; a parent with `write` can replace it mid-iteration, and a
   rewritten adapter simply drops its own `FULLSEND_PI_MANIFEST_SHA256` check, so verifying only
   the manifest would leave the adapter unprotected and every later child unhooked. `Bootstrap`
-  therefore records digests for every child extension file it writes under the
-  config dir: always `fullsend-agent.js`, plus the hook adapter and edit-repair
-  extension when used. This includes files outside `agent.extensions`. The
+  therefore records digests for the dispatcher and strict selector, along with
+  the hook adapter and edit-repair extension when used. This includes files outside `agent.extensions`. The
   dispatcher re-hashes them alongside the manifest before every dispatch,
   inside the slot the dispatch holds, and refuses changed files. The map is
   part of the manifest, so the manifest digest covers it. The vendored provider
@@ -1164,13 +1395,11 @@ additions fail the test.
   reopens the verified paths. A same-user background writer can race that load, as with the
   [hook and extension launch guards](#pi-extensions-adr-0094). Closing this TOCTOU requires a
   stronger filesystem isolation boundary, not just another hash or an owner-writable copy.
-- **`Bootstrap` and `Run` must run in one process** for any of the manifest guards to exist. The
-  digest lives in a package-level map keyed by sandbox name (`piManifestHashes`), recorded by
-  `Bootstrap` and read by `Run`; the CLI's `run` path does both in one process. A caller that
-  bootstrapped elsewhere gets no entry, and then neither the shell guard nor the
-  `FULLSEND_PI_MANIFEST_SHA256` export is emitted — silently, because failing closed there would
-  break every such caller. The per-dispatch checks above are unaffected: they compare against
-  bytes the extension read itself.
+- **`Bootstrap` and `Run` share a process for manifest verification.** Bootstrap
+  records the digest in `piManifestHashes` by sandbox name. Run requires that
+  entry when the parent declares tools or the Agent manifest configures a child
+  selector. Other runs may bootstrap in a separate process, in which case Run
+  omits the manifest guard and `FULLSEND_PI_MANIFEST_SHA256` export.
 - The hook adapter's `*` PreToolUse groups therefore see `Agent` calls, and the manifest's
   `hooks.toolNames` carries `Agent`/`Task` verbatim (they are already Claude vocabulary). Claude
   Code runs the same hooks on its own `Agent` tool.
@@ -1232,7 +1461,8 @@ re-checked on a `CODEX_VERSION` bump. The decisions are
 
 Everything below was read at tag `rust-v0.152.1`; the rows of
 [Re-check on a `CODEX_VERSION` bump](#re-check-on-a-codex_version-bump) were
-re-verified at `rust-v0.157.0`, at `rust-v0.159.3` and again at `rust-v0.166.0`.
+re-verified at `rust-v0.157.0`, at `rust-v0.159.3`, at `rust-v0.166.0` and
+again at `rust-v0.170.0`.
 Two of the findings are the reason the hook adapter exists at all, because
 forwarding the scripts' own convention would fail **open**.
 
@@ -1269,8 +1499,8 @@ flowchart TB
 - **The project is pinned untrusted.** `config.toml` carries
   `[projects."<repo>"] trust_level = "untrusted"` for the target repo, so its own `.codex/` layer —
   settings, instructions and repo-authored hooks — is never loaded. The entry has to be written:
-  codex records a trust level for a git checkout it starts in when none is set, and only skips
-  that when one already is. This is codex's equivalent of pi's `defaultProjectTrust: "never"`.
+  an unset trust level is not untrusted, and codex skips a project's own `AGENTS.md` only for an
+  explicit untrusted entry. This is codex's equivalent of pi's `defaultProjectTrust: "never"`.
 - **Config layering.** The sandbox image bakes a root-owned managed `/etc/codex/config.toml`; the
   runner's `$CODEX_HOME/config.toml` layers above it, and the `-c` SessionFlags above that. Only
   the `-c` layer is beyond an agent's reach between iterations, which is why the security-relevant
@@ -1285,15 +1515,16 @@ flowchart TB
   `Read`, `Glob`, `Grep`, `WebFetch` and `WebSearch` have no codex tool — codex does that work
   through the shell, so the `Bash` groups already cover it.
 - **Skills** come from `$CODEX_HOME/skills`, which `Bootstrap` populates. Codex also discovers a
-  repo's `.agents/skills`, and (verified live at 0.157.0; discovery source unchanged through
-  0.166.0) its `.codex/skills` even with the project untrusted; both are covered by the host-side
+  repo's `.agents/skills`, and (verified live at 0.157.0; the same skill roots through
+  0.170.0) its `.codex/skills` even with the project untrusted; both are covered by the host-side
   and in-sandbox context scans, which match `SKILL.md` anywhere in the repo. The agent reads those
   files through the shell, and Codex 0.157.0 truncates a single exec at 10,000 tokens (head and
   tail), so both runtime notes (`codexChunkedReadNote`) tell it to count lines with `awk 'END { print NR }'` (`wc -l`
   misses a last line with no trailing newline) then `sed -n` a long `SKILL.md` in at most
-  200-line ranges, one per tool call (#7831). A native child runs with its role's
+  200-line ranges, one per tool call (#7831), through the last line (#9657). A native child runs with its role's
   `developer_instructions` in place of the parent's, so every role file opens with
-  `codexChildNote`: the child contract pi gives every child, and the same rule.
+  `codexChildNote` (`codexChildNoteV2` under a V2 parent): the child contract pi gives every
+  child, and the same rule.
 - **AGENTS.md** — codex skips a project's own `AGENTS.md` while the project is untrusted
   (`codex-rs/core/src/agents_md.rs`), but always loads `$CODEX_HOME/AGENTS.md` as user
   instructions. The runner copies the repo's root `AGENTS.md` (or the injected org-level one) there
@@ -1305,7 +1536,9 @@ flowchart TB
 - `Run` executes `codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox
   [--dangerously-bypass-hook-trust] -C <repo> --model <id> -c model_provider=fullsend-openai
   -c approval_policy=never -c sandbox_mode=danger-full-access [-c model_reasoning_effort=<effort>]
-  -o <workspace>/output/last-message.txt -` with the prompt piped to stdin.
+  -` with the prompt piped to stdin. It passes no `-o` (`--output-last-message`): nothing in the
+  runner reads that file, and at 0.170.0 a failed open or write of it ends exec with exit 1, even
+  after a completed turn.
 - **The prompt is never on argv.** On a retry iteration it carries the previous failure's text
   (#1050/#6494), and argv is world-readable in the sandbox. `-` is codex's explicit
   read-from-stdin sentinel; the pipe closes when `printf` finishes, so there is none of the
@@ -1333,8 +1566,9 @@ flowchart TB
 - **Effort** maps 1:1 — every value `config.ValidEffortLevels()` accepts (`low`, `medium`, `high`,
   `xhigh`, `max`) is also a codex `ReasoningEffort`. An unset effort omits the override so the
   model's own default applies. `FallbackModels` is warned about and ignored; codex has no chain.
-- **Exit code**: `codex exec` exits 0 on a failed turn *and* on an interrupted one, so the stream's
-  verdict overrides it, exactly as for pi. Distinct guard exits: **97** (a runner-owned file is
+- **Exit code**: `codex exec` exits 1 on a failed turn and on an interrupted one, but it can exit 0
+  when its event stream closes before the turn completes, so the stream's verdict overrides a zero
+  exit, exactly as for pi. Distinct guard exits: **97** (a runner-owned file is
   missing or no longer matches its embedded copy) and **98** (`config.toml` no longer pins the
   provider endpoint or its auth command, or trusts the project).
 - **Cost is never reported** — the stream carries no cost field, so `total_cost_usd` stays 0. The
@@ -1350,12 +1584,15 @@ cannot be overridden, so it cannot follow the mid-run refresh a short-lived WIF 
   `auth.command` is an absolute path to the runner-written `openai-token.sh`.
 - Codex runs that command, uses its trimmed stdout verbatim as the bearer token, caches it for
   `refresh_interval_ms` (30 s here; codex's default is 300 s) and re-runs it on expiry and on the
-  401 retry path. A non-zero exit or empty stdout **fails the request with no fallback to the
-  environment**, which is what makes the path fail closed.
+  401 retry path. A non-zero exit, empty stdout or timeout gives codex no token from that run,
+  with **no fallback to the environment**: with no earlier token the request fails, and after a
+  success codex (0.170.0) keeps sending the last token the script printed until one of those
+  re-runs succeeds. Codex never sends a value the script refused, which is what makes the path
+  fail closed.
 - The script prints the placeholder from `$CODEX_HOME/openai-token`, which `CodexRuntime`'s
   `OpenAICredentialSeeder` implementation seeds at iteration start and the runner re-seeds through
-  `sandbox exec` after every refresh. Anything that is not a gateway placeholder fails the run
-  rather than being forwarded, and the script never echoes the value it rejects.
+  `sandbox exec` after every refresh. Anything that is not a gateway placeholder is refused
+  with a non-zero exit rather than forwarded, and the script never echoes the value it rejects.
 - `supports_websockets` is left unset: custom providers default to false, which keeps codex on
   HTTP/SSE `POST /v1/responses` — the only thing the `fullsend-openai` egress profile allows.
 - **Inference gateway route (ADR 0137, #8295).** `CodexRuntime` implements
@@ -1394,7 +1631,8 @@ Matcher translation, per group:
 | `Read`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch` | *dropped, with a note* | no codex tool; the `Bash` groups cover this work |
 | `*` (`security.AllTools`) | *matcher key omitted* | an absent matcher matches every tool |
 | `PostToolUseFailure` (any tools) | *not wired* | codex has no such event and does not need one — see below |
-| *(the spawn guard, not a plan group)* | `^(multi_agent_v1\|collaboration)\|(spawn\|resume)_agent$` — a regex (a character outside `[A-Za-z0-9_\|]` makes it one) that reaches both multi-agent namespaces plus the bare V1 `spawn_agent` | `PreToolUse` element 0; admits a V1 `spawn_agent` from the root thread of a registered role, with `fork_context: false` and no `model` or `reasoning_effort`, after re-checking the files in `FULLSEND_CODEX_SPAWN_DIGESTS`; passes the parent's wait, close and send-input calls through and denies them from a child (a payload carrying `agent_id` or `agent_type`); the V2 spawn, `wait_agent`, `list_agents` and `interrupt_agent` stay denied by name, and today Bootstrap declines a V2 parent, so no `collaboration*` call reaches the hook; everything else, its own errors included, exits 2 with a reason. Every admit and deny is logged to `security/findings.jsonl` |
+| *(the spawn guard, not a plan group)* | `^(multi_agent_v1\|collaboration)\|(spawn\|resume)_agent$` — a regex (a character outside `[A-Za-z0-9_\|]` makes it one) that reaches both multi-agent namespaces plus the bare V1 `spawn_agent` | `PreToolUse` element 0; admits a V1 `spawn_agent` from the root thread with `fork_context: false`, and a V2 `collaborationspawn_agent` from the root thread with `fork_turns: "none"` and no `fork_context` key, either one with no `model` or `reasoning_effort` key and a registered or absent `agent_type`, after re-checking the files in `FULLSEND_CODEX_SPAWN_DIGESTS`; passes the parent's V1 wait, close and send-input calls and V2 wait, list and interrupt calls through and denies them from a child (a payload carrying `agent_id` or `agent_type`); denies `send_message`, `followup_task`, the resume and every other name; everything else, its own errors included, exits 2 with a reason. Every admit and deny is logged to `security/findings.jsonl` |
+| *(the child-result gate, not a plan group)* | *matcher key omitted* (codex matches `SubagentStop` on `agent_type`) | on a run that delegates from a V2 parent, a `SubagentStop` handler for every `PostToolUse` group that covers `Agent` (`*`, `Agent` or `Task`), with that group's scripts. Codex runs it in a thread-spawned child on `last_assistant_message`, the text that becomes the child's result, before the parent is notified; the adapter presents it to the scripts as an `Agent` result. Every block on this phase, a failing script or the adapter's own error included, exits 2 with a fixed prompt to reply with exactly `RESULT WITHHELD BY FULLSEND` (`codexWithheldNotice`) in place of the reason, which goes to `findings.jsonl`, so the child continues instead of finishing; `continue: false` is never emitted, because codex would end the child and deliver the message. Once a block has set `stop_hook_active`, only that exact notice passes for the rest of the child's turn and the chain does not run. Before a block, an empty or null message passes and a missing one blocks |
 
 Tokens are joined with `|` and stay within `[A-Za-z0-9_|]`, which is the character set codex treats
 as an **exact alternation** rather than a regex, so there is no anchoring question and no substring
@@ -1500,8 +1738,9 @@ at `reserve_spawn_slot` after the guard admitted it and names no child), counted
 ids plus the items that name none; and the rollouts under the sessions directory whose
 `session_meta` parent is the primary thread or a counted child, plus any file whose first line is
 empty, cut before it names a parent, or not a `session_meta` record, under the thread id in its
-name, the run's own excepted; such a file is a parent only when the stream names it. A child writes
-its rollout at its first recorded item, so a spawn the stream lost is still counted; a previous
+name, the run's own excepted; such a file is a parent only when the stream names it. A V2 spawn
+emits no stream item (ADR 0159), so a V2 parent's children are counted from their rollouts alone. A
+child writes its rollout at its first recorded item, so a spawn the stream lost is still counted; a previous
 iteration's files and a root the agent's own `codex exec` writes under `CODEX_HOME` are not, unless
 their first line is empty, cut or 1 MiB or longer. The run fails (`codex_spawn_without_admission`)
 on a shortfall, a spawn not sent by the primary thread, a spawn item too long to read, an unknown
@@ -1666,8 +1905,16 @@ Two artefacts of the run are worth knowing about:
   and local smoke runs.
 - The rollout session files are archived as transcripts but not error-classified: only the tee'd
   `exec --json` capture yields a verdict, which is what the runner's exit-code override reads.
-- Native sub-agents (ADR 0126) have not completed a fleet-shaped run; `review`/`retro` stay on
-  Claude Code in the docs until one does.
+- Native sub-agents (ADR 0126) have run fleet-shaped only locally on macOS Apple Silicon,
+  natively and in a Fedora CoreOS (aarch64) podman VM
+  ([#6970](https://github.com/fullsend-ai/fullsend/issues/6970)), not through the fleet
+  workflows. In two of the three `review` runs on #6970 a persona the skill selects did not run,
+  and neither result said so ([#9073](https://github.com/fullsend-ai/fullsend/issues/9073),
+  [#9657](https://github.com/fullsend-ai/fullsend/issues/9657)). On collaboration V2 (ADR 0159),
+  `review` and `retro` have run natively on macOS only
+  ([#9085](https://github.com/fullsend-ai/fullsend/issues/9085#issuecomment-6920231259)), and there the
+  `review` parent dropped the challenger's kept findings after its own check of the repository
+  ([#9657](https://github.com/fullsend-ai/fullsend/issues/9657)).
 
 ### Re-check on a `CODEX_VERSION` bump
 
@@ -1677,21 +1924,67 @@ Two artefacts of the run are worth knowing about:
 | `async` and `can_apply_control_effects` | a synchronous-only rule that changed would alter what the wiring must omit | `codex-rs/hooks/src/engine/mod.rs` |
 | `PostToolUse` output fields | if `updatedToolOutput` ever lands, the sanitizers can start redacting again | `codex-rs/hooks/src/schema.rs` |
 | Hook payload shape (`tool_name`, `tool_input.command` as a string, `tool_response`, and `cwd`, which since 0.166.0 is the shell call's own `workdir` when it passes one and the session cwd otherwise) | the scripts read these keys directly; the secret redactor derives the checkout root from `cwd`, so a `workdir` inside a submodule narrows it, as its docstring already allows | `codex-rs/core/src/{hook_runtime.rs,tools/context.rs}`, `codex-rs/hooks/src/events/common.rs` (`command_input_cwd`) |
-| `auth.command` semantics (trimmed stdout, non-zero exit fails, no env fallback) | the whole credential path | `codex-rs/login/src/auth/external_bearer.rs` |
+| `auth.command` semantics (trimmed stdout; a non-zero exit, empty stdout or timeout fails that run, with no env fallback; after a success, a failed run keeps the last token until a later re-run, on expiry or on a 401, succeeds) | the whole credential path | `codex-rs/login/src/auth/external_bearer.rs`, `codex-rs/login/src/auth/manager.rs` (`AuthManager::load_auth`, `AuthManager::auth`) |
 | `supports_websockets` default for custom providers | a true default would take traffic off `POST /v1/responses` and break the egress profile | `codex-rs/model-provider-info/src/lib.rs` |
 | `[skills.bundled]` and skill discovery | the bundled skills are disabled by the runner-owned config; a renamed key would silently bring `skill-installer` and friends back into the agent's roster | `codex-rs/config/src/skills_config.rs` |
-| Exec output truncation (`DEFAULT_MAX_OUTPUT_TOKENS`, head+tail) | the runtime note's 200-line window is sized to stay under this cap; on bump, confirm 200 lines of a dense `SKILL.md` still fits under the new cap and that a truncated exec still emits a warning the split rule can detect | `codex-rs/core/src/unified_exec/mod.rs`, `codex-rs/core/src/tools/context.rs`, `codex-rs/utils/string/src/truncate.rs` |
+| Exec output truncation (`DEFAULT_MAX_OUTPUT_TOKENS`, and for a `code_mode_only` model such as `gpt-5.6-luna` the code-mode host's `DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL`; both 10,000 tokens at 0.170.0, head+tail) | the runtime note's 200-line window is sized to stay under this cap; on bump, confirm 200 lines of a dense `SKILL.md` still fits under the new cap and that a truncated exec still emits a warning the split rule can detect | `codex-rs/core/src/unified_exec/mod.rs`, `codex-rs/core/src/tools/context.rs`, `codex-rs/utils/string/src/truncate.rs`, `codex-rs/code-mode-protocol/src/runtime.rs`, `codex-rs/code-mode-runtime/src/output/output_render.rs`, `codex-rs/utils/output-truncation/src/lib.rs` |
 | The `plugins` feature and what it gates | `[features] plugins = false` is what stops the startup fetch of `github.com/openai/plugins.git`; a renamed key, or a sync no longer gated on it, would bring the fetch back | `codex-rs/features/src/lib.rs`, `codex-rs/core-plugins/src/manager.rs` (`maybe_start_plugin_startup_tasks_for_config`) |
-| The native binary's path inside the platform package (`vendor/<triple>/bin/codex` at 0.166.0) | the `fullsend-openai` profile names it as `**/codex`; the node ancestor still admits a renamed file, but the pin in `runtimeEgressBinaries` should follow the rename | `npm pack --dry-run "@openai/codex@<pin>-linux-x64"` |
-| Whether a custom provider still issues `GET /v1/models` at startup | the `fullsend-openai` egress profile denies it; if the request ever became fatal or retried, it would delay or fail every first turn | `codex-rs/models-manager/` |
+| The native binary's path inside the platform package (`vendor/<triple>/bin/codex` at 0.170.0), and the launcher's `process.execve` | the `fullsend-openai` and `fullsend-inference-gateway` profiles name it as `**/codex`; with no node ancestor, a renamed file is denied on every model call until the profiles and `runtimeEgressBinaries` follow the rename | `npm pack --dry-run "@openai/codex@<pin>-linux-x64"`, `codex-cli/bin/codex.js` |
+| Whether a custom provider still issues `GET /v1/models` at startup, every 4.5 minutes from the in-process models refresh and, at 0.170.0, before each sub-agent starts, and whether each denial stays non-fatal, unretried on a 403 and capped at 5 s | the `fullsend-openai` egress profile denies it; if the request ever became fatal or retried, it would delay or fail every first turn and every child start | `codex-rs/models-manager/` (`ensure_initialized`), `codex-rs/core/src/thread_manager/model_catalog.rs`, `codex-rs/app-server/src/models_refresh_worker.rs`, `codex-rs/model-provider/src/models_endpoint.rs` (`MODELS_REFRESH_TIMEOUT`) |
 | `models_cache.json` name and location, its TTL and the version/identity checks that decide whether it is used | `buildCodexRunCommand` deletes `$CODEX_HOME/models_cache.json` before launch so every run starts from the bundled catalog; a renamed or relocated file would need the deletion to follow it | `codex-rs/models-manager/src/manager.rs` (`MODEL_CACHE_FILE`, `DEFAULT_MODEL_CACHE_TTL`, `try_load_cache`), `codex-rs/models-manager/src/cache.rs` (`load_fresh_file`) |
 | `ConfigToml` keys and the `ReasoningEffort` enum | a renamed or removed key silently changes behaviour; `--strict-config` reports it | `codex-rs/config/src/config_toml.rs`, `codex-rs/protocol/src/openai_models.rs` |
-| Project trust and `AGENTS.md` | the pinned untrusted entry must still stop codex recording its own trust level, the repo's `.codex/` layer must stay unloaded, and `$CODEX_HOME/AGENTS.md` must still load while the project is untrusted, or the bridge stops reaching the agent | `codex-rs/app-server/src/request_processors/thread_processor.rs` (trust write), `codex-rs/config/src/loader/mod.rs`, `codex-rs/core/src/agents_md.rs`, `codex-rs/codex-home/src/instructions/mod.rs` |
+| Project trust and `AGENTS.md` | the pinned untrusted entry must keep the repo's `.codex/` layer and its own `AGENTS.md` unloaded, and `$CODEX_HOME/AGENTS.md` must still load while the project is untrusted, or the bridge stops reaching the agent; at 0.170.0 exec also prints a stderr warning naming `codex exec --trust` whenever it disables the repo's `.codex/` layer, and the runner must never pass that flag | `codex-rs/exec/src/lib.rs` (`--trust`), `codex-rs/config/src/loader/mod.rs`, `codex-rs/core/src/agents_md.rs`, `codex-rs/codex-home/src/instructions/mod.rs` |
 | JSONL event structs, rollout line types and rollout file naming | the stream parser and transcript extraction; a rollout line type missing from `codexRolloutEnvelopes` discards the whole transcript | `codex-rs/exec/src/exec_events.rs`, `codex-rs/history/src/rollout_payload.rs` (`RolloutItemWire`), `codex-rs/thread-store/src/local/helpers.rs` |
-| Stderr warning markers (`dropping in-process server notification (queue full)`, `thread/items/list failed during turn completion`, `thread/items/list returned a repeated cursor during turn completion`, and the prefix `thread/read failed while backfilling turn items`), their log targets and levels, and the `RUST_LOG` filter (`error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_exec=warn,codex_app_server::in_process=warn`; `info` with debug) | `codexStderrDrops` and the debug-log counts match these literals; changed text, targets, levels or filter semantics can silently stop the dropped-notification and failed-backfill warnings | `codex-rs/exec/src/lib.rs` (backfill `warn!` calls, `EXEC_DEFAULT_LOG_FILTER`), `codex-rs/app-server/src/in_process.rs` (drop `warn!` call) |
-| The multi-agent tool names (`multi_agent_v1*`, `collaboration*`, the bare V1 `spawn_agent`), the block contract (exit 2 with non-empty stderr blocks; a timeout kills the handler and lets the call through), `agent_id` and `agent_type` in a child's payload, the spawn arguments, and what a child start rereads (`hooks.json` and the role file) | the spawn guard's matcher, pass-through set, policy, digest set and deadline rest on them; a renamed tool is denied (loud), but a payload without `agent_id` or `agent_type`, a new model or effort argument, a changed block contract or a child that rereads another file turns a deny into a pass | `codex-rs/core/src/tools/handlers/multi_agents_spec.rs`, `codex-rs/core/src/tools/registry.rs` (`function_hook_tool_name`), `codex-rs/hooks/src/engine/command_runner.rs` (the timeout branch), `codex-rs/core/src/agent/role.rs` (the role file, read at spawn) |
-| The bundled catalog's `multi_agent_version`, `default_reasoning_level` and `supported_reasoning_levels` entries, the version codex supplies to an entry that carries none, and the floor model (`codex debug models --bundled`; at 0.166.0 `gpt-5.6-luna` is the listed model that selects `v1` and defaults to `medium`, and `gpt-5.5` carries no version, which the `multi_agent` feature, on by default, resolves to V1, and lists `low` to `xhigh`) | part two of the delegation gate, the child-model floor and the child-effort check rest on them: the floor must stay listed, or every delegating agent without `subagents.default` or `FULLSEND_CODEX_SUBAGENT_MODEL` fails Bootstrap, while the floor's own collaboration version does not matter for children (a child runs under its parent's; moving luna to V2 only stops luna parents from delegating); a bump that turns `multi_agent` off by default, or gives the null entry a version, changes which parents delegate; a changed level set changes which run efforts Bootstrap accepts; and the fixture `internal/runtime/testdata/codex/models-bundled-0.166.0.json` must be regenerated, never edited | `codex-rs/models-manager/models.json` in the bumped tag; regenerate the fixture with the one-liner in `codex_personas_test.go`'s `TestCodexCatalog` comment and run `go test ./internal/runtime/ -run 'TestCodexCatalog\|TestCodexParentCollabVersion\|TestResolveCodexChildModels_Effort'` |
+| Stderr warning markers (`dropping in-process server notification (queue full)`, `thread/items/list failed during turn completion`, `thread/items/list returned a repeated cursor during turn completion`, `thread/items/list returned an incomplete item during turn completion`, and the prefix `thread/read failed while backfilling turn items`), their log targets and levels, and the `RUST_LOG` filter (`error,opentelemetry_sdk=off,opentelemetry_otlp=off,codex_exec=warn,codex_app_server::in_process=warn`; `info` with debug) | `codexStderrDrops` and the debug-log counts match these literals; changed text, targets, levels or filter semantics can silently stop the dropped-notification and failed-backfill warnings | `codex-rs/exec/src/lib.rs` (backfill `warn!` calls, `EXEC_DEFAULT_LOG_FILTER`), `codex-rs/app-server/src/in_process.rs` (drop `warn!` call) |
+| The multi-agent tool names (`multi_agent_v1*`, `collaboration*`, the bare V1 `spawn_agent`), the block contract (exit 2 with non-empty stderr blocks; a timeout kills the handler and lets the call through), `agent_id` and `agent_type` in a child's payload, the spawn arguments, and what a child start rereads (`hooks.json` and the role file) | the spawn guard's matcher, pass-through set, policy, digest set and deadline rest on them; a renamed tool is denied (loud), but a payload without `agent_id` or `agent_type`, a new model or effort argument, a changed `fork_turns` reading, a changed block contract or a child that rereads another file turns a deny into a pass | `codex-rs/core/src/tools/handlers/multi_agents_spec.rs`, `codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs` (`SpawnAgentArgs::fork_mode`, which the hook's `_is_none_fork` mirrors), `codex-rs/core/src/tools/registry.rs` (`function_hook_tool_name`), `codex-rs/hooks/src/engine/command_runner.rs` (the timeout branch), `codex-rs/core/src/agent/role.rs` (the role file, read at spawn) |
+| The bundled catalog's `multi_agent_version`, `default_reasoning_level` and `supported_reasoning_levels` entries, the version codex supplies to an entry that carries none, and the floor model (`codex debug models --bundled`; at 0.170.0 `gpt-5.6-luna` is the listed model that selects `v1` and defaults to `medium`, and `gpt-5.5` carries no version, which the `multi_agent` feature, on by default (deprecated at 0.170.0, still on), resolves to V1, and lists `low` to `xhigh`) | part two of the delegation gate, the child-model floor and the child-effort check rest on them: the floor must stay listed, or every delegating agent without `subagents.default` or `FULLSEND_CODEX_SUBAGENT_MODEL` fails Bootstrap, while the floor's own collaboration version matters only under a V2 parent, which delegates only while no child model selects V2 (moving luna to V2 would stop every V2 parent on the default child model from delegating); a bump that turns `multi_agent` off by default, or gives the null entry a version, changes which parents delegate; a changed level set changes which run efforts Bootstrap accepts; and the fixture `internal/runtime/testdata/codex/models-bundled-0.170.0.json` must be regenerated, never edited | `codex-rs/models-manager/models.json` in the bumped tag; regenerate the fixture with the one-liner in `codex_personas_test.go`'s `TestCodexCatalog` comment and run `go test ./internal/runtime/ -run 'TestCodexCatalog\|TestCodexParentCollabVersion\|TestCodexV2ChildModelReason\|TestResolveCodexChildModels_Effort'` |
 | The `[agents]` keys codex reads (`enabled`, `max_concurrent_threads_per_session`, `max_depth`, `default_subagent_model`, `default_subagent_reasoning_effort`, and `[agents.<name>]` `description` and `config_file`) and the order of the child path: with no model argument a child takes `default_subagent_model` and, with no effort argument, `default_subagent_reasoning_effort`, else that model's catalog default; a role file applies after and its effort is checked against its own model | `codexAgentsBlock` writes the keys and Bootstrap checks the child efforts on that order; a renamed key or a changed order silently changes every child's model or effort | `codex-rs/config/src/config_toml.rs` (`AgentsToml`), `codex-rs/core/src/config/mod.rs`, `codex-rs/core/src/agent/child_config.rs` (`apply_requested_spawn_agent_model_overrides`, `apply_spawn_agent_role`), `codex-rs/core/src/agent/role.rs` |
 | What writes a rollout under the sessions directory in an exec run, rollout naming and the date layout, creation at a child's first recorded item, a PreToolUse block returning before the tool handler, and spawn-slot reservation before thread creation | the disk side of the admission cross-check (the four facts are in `internal/runtime/testdata/codex/README.md`) | `codex-rs/core/src/tools/registry.rs`, `codex-rs/core/src/agent/control/spawn.rs`, `codex-rs/rollout/src/rollout_file_name.rs`, `codex-rs/features/src/lib.rs` (the memories default) |
-| The `enabled`, `disable_direct_message`, `expose_spawn_agent_model_overrides` and `max_concurrent_threads_per_session` keys of the `[features.multi_agent_v2]` table (codex parses it with `deny_unknown_fields`) and how codex derives the V2 child cap: the table's own key, else `[agents] max_concurrent_threads_per_session + 1`, else 4, minus one at reservation | ADR 0159 keeps the four-child cap under `[agents]`; once V2 parents delegate, a changed derivation silently gives a V2 parent three or five children, and once the runner renders the table, a renamed table key fails every run's config | `codex-rs/core/src/config/mod.rs` (`resolve_multi_agent_v2_config`, `effective_agent_max_threads`), `codex-rs/features/src/feature_configs.rs` (`MultiAgentV2ConfigToml`), codex's test `multi_agent_v2_uses_agents_max_concurrent_threads_per_session` in `codex-rs/core/src/config/config_tests.rs` |
-| The V2 child-result delivery path: `notify_parent_of_terminal_turn` queues a terminal result to the parent, `record_inter_agent_communication` records it, and it reaches the parent's next model request as an `agent_message` item; at 0.166.0 no hook event, config key or app-server method reachable from `codex exec` withholds it before codex records it, and `SubagentStop` treats a deny as a request for the child to continue | ADR 0159 decision 4 requires every V2 child result to pass the ADR 0100 PostToolUse chain before it enters the parent's context, and Bootstrap declines V2 parents until a checked delivery path for those results is implemented and verified live; re-check on every bump whether codex offers a synchronous, fail-closed gate on this path | `codex-rs/core/src/agent/control/completion.rs`, `codex-rs/core/src/session/handlers.rs`, `codex-rs/core/src/hook_runtime.rs` (`inspect_pending_input`), `codex-rs/core/src/session/mod.rs` (`record_inter_agent_communication`), `codex-rs/hooks/src/events/stop.rs` |
+| The `enabled`, `disable_direct_message`, `max_wait_timeout_ms`, `expose_spawn_agent_model_overrides` and `max_concurrent_threads_per_session` keys of the `[features.multi_agent_v2]` table (codex parses it with `deny_unknown_fields`) and how codex derives the V2 child cap: the table's own key, else `[agents] max_concurrent_threads_per_session + 1`, else 4, minus one at reservation | ADR 0159 keeps the four-child cap under `[agents]`; a changed derivation silently gives a V2 parent three or five children, and the runner renders the table on every run (`enabled`, plus `disable_direct_message`, `max_wait_timeout_ms` and `expose_spawn_agent_model_overrides` for an admitted V2 parent), so a renamed key fails the config of every run that renders it; a changed `collab_tools_enabled` changes which children of a V2 parent get the multi-agent tools (at 0.170.0 only a child whose own model selects V2), and the V2 spawn's backstop, a V2 parent delegating only while no child model selects V2 (`codexV2ChildModelReason`), rests on it | `codex-rs/core/src/config/mod.rs` (`resolve_multi_agent_v2_config`, `effective_agent_max_threads`), `codex-rs/features/src/feature_configs.rs` (`MultiAgentV2ConfigToml`), `codex-rs/core/src/tools/spec_plan.rs` (`collab_tools_enabled`), codex's test `multi_agent_v2_uses_agents_max_concurrent_threads_per_session` in `codex-rs/core/src/config/config_tests.rs` |
+| The wait cap (`codexWaitTimeoutMaxMS`, 120000, #9657): the `max_wait_timeout_ms` key of `[features.multi_agent_v2]` (the table is `deny_unknown_fields`, so a renamed key fails config parsing), the V2 wait's check of `timeout_ms` against that max and the schema max it feeds, and V1's wait limits, which are constants with a max of 3600000 | on V2 the cap is Codex's own: the wait schema the parent reads carries the configured max and the wait returns an error to the model for a longer `timeout_ms`, so the parent waits again; the spawn guard passes a wait through unread (ADR 0126, ADR 0159). A renamed key fails the config of every run that renders the table with `disable_direct_message`; a V2 wait that stopped checking the max leaves only the dispatch note. V1 has no setting, its schema asks for longer waits, and the dispatch note's rule is the only cap there, so a changed V1 limit or wait default changes nothing the runner enforces | `codex-rs/core/src/config/mod.rs` (`max_wait_timeout_ms`, read in `resolve_multi_agent_v2_config` and validated in `load_config_with_layer_stack`), `codex-rs/core/src/tools/spec_plan.rs` (the V2 wait schema's max), `codex-rs/core/src/tools/handlers/multi_agents_v2/wait.rs` (the `timeout_ms` max check), `codex-rs/core/src/tools/handlers/multi_agents_common.rs` (V1's wait constants) |
+| The V2 child-result path: `SubagentStop` runs in a thread-spawned child with `last_assistant_message`, the text that becomes its result, before the turn completes and `notify_parent_of_terminal_turn` queues the result to the parent; exit 2 with a non-empty stderr makes the child continue with that stderr as its prompt (an empty one is ignored and the message delivered), `continue: false` ends the child and delivers the message, and the result reaches the parent's next model request as an `agent_message` item, which codex sends only from a thread on V2: the feature table must keep putting every thread of the run on V2, whatever the child's model | the child-result gate (ADR 0159 decision 4) rests on it: re-check on every bump that `SubagentStop` still runs before the result is delivered, that a block still continues the child, and that the hook runs after a block still carry `stop_hook_active: true` for the rest of the turn; if either of the first two changes, a flagged result reaches the parent unchecked, and if the third does, a blocked child can retry through the chain | `codex-rs/core/src/session/turn.rs` (the stop-hook block), `codex-rs/core/src/hook_runtime.rs` (`run_turn_stop_hooks`), `codex-rs/hooks/src/events/stop.rs`, `codex-rs/core/src/agent/control/completion.rs`, `codex-rs/core/src/session/mod.rs` (`record_inter_agent_communication`); run `go test ./internal/runtime/ -run 'TestCodexAdapter_SubagentStopGate'` |
+
+
+### Exact native Pi tool selections
+
+`piToolsFor` preserves exact native tool names alongside built-in translation
+and existing MCP selectors. Bootstrap installs `fullsend-tools.js`, records
+native selections in the pinned manifest and includes the selector digest in
+child integrity checks. Run checks the selector before and after environment
+loading and before each retry. The selector loads after vetted extensions,
+verifies native names and their source paths, restores the explicit active set
+at session, agent and turn boundaries, and blocks calls outside the selection.
+MCP patterns retain asynchronous registration and callable/active separation.
+Children receive concrete callable and active intersections through the
+runner-owned selector flag, alongside the same verified extension code.
+
+`parseClaudeToolSpecs` keeps every `name(args)` entry other than `Bash(...)`
+as written in `ToolArgSpecs`. pi's `--tools` selects tools by name, and the Pi
+runtime reads arguments only on Bash (the first-token allowlist, advisory
+unless `FULLSEND_PI_BASH_ALLOWLIST=enforce`). Pi Bootstrap sorts the entries
+with `piToolArgSpecs`. One whose name is an exact native selection fails
+Bootstrap, because it would grant the whole extension tool. Any other is
+warned about and runs without its arguments, as it did before the warning
+existed. That includes an `Agent(...)` type list: the Claude Code runtime
+applies it (`claudeAgentDispatchAllowlist`), and the pi dispatcher has no such
+check. `resolvePersonaModels` prints the same warning for a persona it
+registers, leaving out `Agent(...)` and `Task(...)`, which a child never gets.
+The other runtimes do not read `ToolArgSpecs`. Claude Code reads `tools:`
+itself, and Codex has no native tool restriction. OpenCode goes by the name
+alone (`openCodePermissionRecord`): a name it maps is allowed whole, with no
+warning about the arguments, and a name it does not map is dropped with a
+warning, as it is without arguments.
+
+Run the offline pinned-Pi acceptance tests with `FULLSEND_TEST_PI_BIN` pointing
+to Pi at `PI_VERSION` from `images/sandbox/Containerfile`:
+
+```bash
+node --test internal/runtime/pi_extension/fullsend-tools.test.mjs
+```
+
+Without the variable, the tests named `real Pi ...` are skipped. CI does not
+skip them. On every pull request and merge-queue run, the `test` job in
+`.github/workflows/lint.yml` installs that Pi version, sets
+`FULLSEND_TEST_PI_BIN`, and runs `make script-test` and
+`TestPiBootstrap_DirectMCPRealPi`. A pull request that changes `PI_VERSION`
+runs them against the new version.

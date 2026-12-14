@@ -22,7 +22,7 @@ import (
 )
 
 func TestValidateJiraGitLabPollArgs(t *testing.T) {
-	settings := jiraPollSettings{baseURL: "https://acme.atlassian.net", project: "PROJ", jql: `project = "PROJ"`, enabled: true}
+	settings := jiraPollSettings{baseURL: "https://acme.atlassian.net", projects: []string{"PROJ"}, query: "statusCategory != Done", enabled: true}
 	base := jiraPollGitLabFlags{
 		projectPath: "group/sub/project",
 		gitlabURL:   "https://gitlab.com",
@@ -146,7 +146,7 @@ func TestPollCmd_JiraPollGitLabPreflight(t *testing.T) {
 
 // TestPollCmd_JiraPollGitLabAuthFailure drives the GitLab target through
 // client construction to the GitLab identity preflight, which runs before
-// any Jira lock or checkpoint is touched.
+// any Jira issue property is touched.
 func TestPollCmd_JiraPollGitLabAuthFailure(t *testing.T) {
 	var gitlabCalls int
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -158,6 +158,7 @@ func TestPollCmd_JiraPollGitLabAuthFailure(t *testing.T) {
 	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600))
 
 	clearPollEnv(t)
+	stubJiraBuiltins(t, nil)
 	t.Setenv("CI_SERVER_TLS_CA_FILE", caFile)
 	t.Setenv(forge.SecretGitLabPollerToken, "bad-tok")
 	t.Setenv("CI_COMMIT_REF_NAME", "main")
@@ -191,7 +192,10 @@ func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage 
 }
 
 // jiraDispatchRecord builds a dispatch record the way the jira-poll CEL
-// matcher does, from the normative Jira example retargeted at projectPath.
+// matcher does, from the normative Jira comment example retargeted at
+// projectPath. The matcher itself returns no record for a Jira comment
+// (ADR 0096); these tests need only a valid record for the GitLab record
+// dispatcher.
 func jiraDispatchRecord(t *testing.T, projectPath string) jirapoll.DispatchRecord {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))

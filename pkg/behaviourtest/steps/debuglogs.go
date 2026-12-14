@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
@@ -58,7 +59,8 @@ const (
 // the repository's runs. A run that shows up during the grace period
 // measures a late dispatch; no run at all points to a lost event (#9469).
 // The diagnostics run only for a *ci.NotDispatchedError, which only the
-// GitHub Actions driver returns, so this applies to GitHub Actions only.
+// GitHub Actions and Forgejo Actions drivers return, so this applies to
+// those drivers only.
 // It runs outside failureLogBudget so it cannot starve the log collection
 // that follows, and is bounded per process by dispatchGraceBudget. It is
 // skipped when no verdict can be computed (the CI driver is not a
@@ -96,11 +98,15 @@ var (
 // when the test ends. It is the single reset entry point, also for tests
 // in other packages (such as the suite's After hook tests); tests that
 // call it must not run in parallel with other tests that use the grace
-// wait.
-func ResetDispatchGraceForTest(t testing.TB) {
+// wait. An optional grace replaces dispatchDiagnosticsGrace for the test,
+// so tests in other packages can run a full but short grace wait.
+func ResetDispatchGraceForTest(t testing.TB, grace ...time.Duration) {
 	t.Helper()
 	origBudget, origGrace := dispatchGraceBudget, dispatchDiagnosticsGrace
 	dispatchGraceBudget = newGraceBudget(dispatchGraceBudgetTotal)
+	if len(grace) > 0 {
+		dispatchDiagnosticsGrace = grace[0]
+	}
 	t.Cleanup(func() { dispatchGraceBudget, dispatchDiagnosticsGrace = origBudget, origGrace })
 }
 
@@ -274,8 +280,19 @@ func writeWorkflowRunLogs(ctx context.Context, w *world.World, label string, run
 }
 
 // writeFetchedWorkflowRunLogs is writeWorkflowRunLogs for the result of a
-// GetRunLogs call the caller already made.
+// GetRunLogs call the caller already made. Logs of a run that did not
+// succeed and that show the sandbox DNS pre-flight failure set
+// w.SandboxDNSPreflightFailed (see markSandboxDNSPreflight).
 func writeFetchedWorkflowRunLogs(w *world.World, label string, run *forge.WorkflowRun, logs string, fetchErr error) (string, error) {
+	// Checked before anything can fail, so a write error cannot lose the
+	// evidence. A successful run that merely contains the text says
+	// nothing about why the scenario failed, so it does not count. Any
+	// other conclusion does, including none yet: a harness wait returns
+	// as soon as the agent's job fails, while the run itself may still be
+	// in progress.
+	if fetchErr == nil && run.Conclusion != "success" && strings.Contains(logs, sandboxDNSPreflightMarker) {
+		w.SandboxDNSPreflightFailed = true
+	}
 	// Both forge clients return an empty string and no error when the run
 	// has no jobs to read (for example a run that has not started any job).
 	// Empty output is not a log snapshot: report it as unavailable, with an
@@ -557,26 +574,46 @@ func logRedacted(w *world.World, format string, args ...any) {
 // Like saveWorkflowRunLogs it is best-effort, a no-op when
 // BEHAVIOUR_ARTIFACT_DIR is unset, redacts everything it writes, and
 // writes files 0o600.
-func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) {
+//
+// It returns the error the caller should record for the scenario. That
+// is scenarioErr, except when the dispatch diagnostics find that the
+// waited-for workflow never ran at all in a repo installed fresh for
+// this scenario: the error is then marked infrastructure (see
+// markFreshRepoNoRun, #9779), or when a saved workflow run log shows the
+// agent run's GitHub API pre-flight check failing on DNS in its sandbox:
+// the error is then marked infrastructure too (see
+// markSandboxDNSPreflight, #10334). Without BEHAVIOUR_ARTIFACT_DIR no
+// diagnostics run and no logs are read, so scenarioErr is returned
+// unchanged.
+func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) error {
 	if w == nil {
-		return
+		return scenarioErr
 	}
 	RegisterRedactionLiterals(w)
 	artifactDir := strings.TrimSpace(os.Getenv("BEHAVIOUR_ARTIFACT_DIR"))
 	if artifactDir == "" {
 		logRedacted(w, "collect failure logs: BEHAVIOUR_ARTIFACT_DIR unset, skipping log collection for failed scenario %q", RedactText(w.ScenarioName))
-		return
+		return scenarioErr
 	}
 
 	// Dispatch diagnostics run first: the grace period gives a late run
 	// time to appear, so the run-log collection below also saves it. They
-	// need the details only *ci.NotDispatchedError (GitHub Actions)
-	// carries; another driver's not-dispatched timeout, which wraps only
+	// need the details only *ci.NotDispatchedError (GitHub Actions and
+	// Forgejo Actions) carries; another driver's not-dispatched timeout, which wraps only
 	// ci.ErrWorkflowNotDispatched, gets none.
 	var dispatch string
 	var waited *ci.NotDispatchedError
+	recordErr := scenarioErr
 	if errors.As(scenarioErr, &waited) {
-		dispatch = collectDispatchDiagnostics(ctx, w, waited)
+		var neverRan bool
+		dispatch, neverRan = collectDispatchDiagnostics(ctx, w, waited)
+		if neverRan {
+			var marked bool
+			recordErr, marked = markFreshRepoNoRun(w, scenarioErr)
+			if marked {
+				dispatch += "  classification: infrastructure: the workflow never ran in a repository installed fresh for this scenario, so Actions most likely dropped the first event\n"
+			}
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, failureLogBudget)
@@ -587,23 +624,112 @@ func CollectFailureLogs(ctx context.Context, w *world.World, scenarioErr error) 
 		repo = w.Org + "/" + w.RepoName
 	}
 
+	// Run-log collection records whether any saved log shows the sandbox
+	// DNS pre-flight failure, so the mark is decided after it.
+	runLogs := collectScenarioRunLogs(ctx, w)
+	var classification string
+	if w.SandboxDNSPreflightFailed {
+		var marked bool
+		recordErr, marked = markSandboxDNSPreflight(recordErr)
+		if marked {
+			classification = "  infrastructure: an agent run's GitHub API pre-flight check could not resolve the API host from the sandbox (DNS resolution failed), so the scenario is eligible for the suite's infrastructure retry on a fresh sandbox\n"
+		}
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "Scenario: %s\n", w.ScenarioName)
 	fmt.Fprintf(&b, "Error: %v\n", scenarioErr)
 	fmt.Fprintf(&b, "Repository: %s\n", repo)
 	b.WriteString("\nWorkflow runs:\n")
-	b.WriteString(collectScenarioRunLogs(ctx, w))
+	b.WriteString(runLogs)
 	if dispatch != "" {
 		b.WriteString("\nDispatch diagnostics:\n")
 		b.WriteString(dispatch)
+	}
+	if classification != "" {
+		b.WriteString("\nClassification:\n")
+		b.WriteString(classification)
 	}
 
 	summaryPath, err := writeFailureSummary(artifactDir, w.ScenarioName, b.String())
 	if err != nil {
 		logRedacted(w, "collect failure logs: %v", err)
-		return
+		return recordErr
 	}
 	logRedacted(w, "collect failure logs: failure summary for scenario %q saved to %s", RedactText(w.ScenarioName), summaryPath)
+	return recordErr
+}
+
+// freshRepoNoRunReason is the behaviourfail reason markFreshRepoNoRun
+// gives a not-dispatched failure on a freshly installed repo.
+const freshRepoNoRunReason = "dispatch: fresh repo started no run"
+
+// markFreshRepoNoRun marks err infrastructure when the scenario's
+// repository was installed fresh for this scenario (World.RepoFreshlyInstalled)
+// and is still the leased one. The caller has already established that
+// the waited-for workflow never ran there, for any event, after the full
+// grace wait. GetWorkflow can report the workflow active before Actions
+// reacts to events, and an event sent in that gap starts no run (#9779);
+// the suite's single retry then reruns the scenario on another repo. A
+// workflow that is broken for real fails the retry the same way, so the
+// mark cannot hide a regression for more than that one retry.
+//
+// An err with a joined branch anywhere in its chain is returned
+// unmarked: a mark on the whole error would override the classifier's
+// rule that an independent scenario cause keeps the error scenario.
+func markFreshRepoNoRun(w *world.World, err error) (error, bool) {
+	if !w.RepoFreshlyInstalled || w.LeasedRepoName == "" || w.RepoName != w.LeasedRepoName {
+		return err, false
+	}
+	if chainHasJoin(err) {
+		return err, false
+	}
+	return behaviourfail.Mark(err, freshRepoNoRunReason), true
+}
+
+// sandboxDNSPreflightMarker is the error text the fullsend CLI's GitHub
+// API pre-flight check (diagnosePreflightGitHubFailure in
+// internal/cli/preflight_github.go) writes to the agent run's log when
+// the sandbox cannot resolve the API host after every retry. Only this
+// variant is matched: the HTTP 403 proxy-allowlist and "connection not
+// permitted" variants are policy errors and stay scenario. The literal
+// is duplicated rather than imported, because internal/cli is outside
+// pkg/behaviourtest's build graph; a test pins it to the CLI source.
+const sandboxDNSPreflightMarker = "GitHub API unreachable from sandbox (DNS resolution failed)"
+
+// sandboxDNSPreflightReason is the behaviourfail reason
+// markSandboxDNSPreflight gives the scenario error.
+const sandboxDNSPreflightReason = "sandbox: GitHub API DNS resolution failed"
+
+// markSandboxDNSPreflight marks err infrastructure. The caller has
+// established that the logs of an unsuccessful workflow run of the scenario
+// show the agent run's GitHub API pre-flight check failing on DNS in its
+// sandbox (World.SandboxDNSPreflightFailed). The fault can last as long
+// as one sandbox, past the pre-flight's own retries, so the suite's
+// single retry reruns the scenario on a fresh sandbox (#10334). The mark
+// is scenario-wide, so like markFreshRepoNoRun it costs at most that
+// one retry for a scenario that also had another failure.
+//
+// An err already marked is returned as it is, and an err with a joined
+// branch anywhere in its chain is returned unmarked, for the same reason
+// as in markFreshRepoNoRun.
+func markSandboxDNSPreflight(err error) (error, bool) {
+	if err == nil || behaviourfail.Is(err) || chainHasJoin(err) {
+		return err, false
+	}
+	return behaviourfail.Mark(err, sandboxDNSPreflightReason), true
+}
+
+// chainHasJoin reports whether err or any error in its single-unwrap
+// chain is a joined error (errors.Join, or fmt.Errorf with multiple %w
+// verbs).
+func chainHasJoin(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if _, joined := e.(interface{ Unwrap() []error }); joined {
+			return true
+		}
+	}
+	return false
 }
 
 // collectScenarioRunLogs saves the logs of the scenario's runs that are
@@ -694,7 +820,7 @@ func collectScenarioRunLogs(ctx context.Context, w *world.World) string {
 }
 
 // collectDispatchDiagnostics records, for a scenario that failed because
-// no workflow run appeared (GitHub Actions only), what the repository
+// no workflow run appeared (GitHub Actions and Forgejo Actions only), what the repository
 // shows after a grace period: a note when the wait was skipped (no
 // budget left, or no verdict possible) or shortened, the time of the
 // listing and the real elapsed wait, the scenario's issue with its
@@ -704,9 +830,13 @@ func collectScenarioRunLogs(ctx context.Context, w *world.World) string {
 // runs before teardown deletes the repository, so the evidence survives
 // in the artifact. Every lookup is best-effort and reports its own
 // failure in place of its section.
-func collectDispatchDiagnostics(ctx context.Context, w *world.World, waited *ci.NotDispatchedError) string {
+//
+// neverRan reports describeDispatchRuns' verdict that the waited-for
+// workflow has no run at all in the repository; it is false whenever
+// the evidence is incomplete.
+func collectDispatchDiagnostics(ctx context.Context, w *world.World, waited *ci.NotDispatchedError) (_ string, neverRan bool) {
 	if w.RepoName == "" {
-		return "  none: the repository identity is unavailable, so dispatch diagnostics could not be collected\n"
+		return "  none: the repository identity is unavailable, so dispatch diagnostics could not be collected\n", false
 	}
 
 	budget := dispatchGraceBudget
@@ -763,8 +893,9 @@ func collectDispatchDiagnostics(ctx context.Context, w *world.World, waited *ci.
 		listedAt.UTC().Format(time.RFC3339), elapsed.Round(time.Second), graceStart.UTC().Format(time.RFC3339))
 	issueLine, issueCreated := describeDispatchIssue(ctx, w)
 	b.WriteString(issueLine)
-	b.WriteString(describeDispatchRuns(ctx, w, waited, graceStart, issueCreated, partialWait))
-	return b.String()
+	runs, neverRan := describeDispatchRuns(ctx, w, waited, graceStart, issueCreated, partialWait)
+	b.WriteString(runs)
+	return b.String(), neverRan
 }
 
 // describeDispatchIssue reports the scenario's issue with its creation
@@ -800,16 +931,21 @@ func describeDispatchIssue(ctx context.Context, w *world.World) (string, time.Ti
 // short; the verdict is then inconclusive rather than a lost event or a
 // clean "predates the wait". A missing run is also inconclusive when the
 // listing was truncated, since the run may be among the unlisted ones.
-func describeDispatchRuns(ctx context.Context, w *world.World, waited *ci.NotDispatchedError, graceStart, issueCreated time.Time, partialWait string) string {
+//
+// neverRan is true only for the conclusive "no matching run exists"
+// verdict when, in addition, no listed run is of the waited-for workflow
+// for any event, or of a workflow whose file the forge did not report:
+// the workflow has never reacted to an event in this repository.
+func describeDispatchRuns(ctx context.Context, w *world.World, waited *ci.NotDispatchedError, graceStart, issueCreated time.Time, partialWait string) (_ string, neverRan bool) {
 	lister, ok := w.CI.(ci.RunLister)
 	if !ok {
-		return "  workflow runs: not listed: the CI driver cannot list workflow runs (it does not implement ci.RunLister)\n"
+		return "  workflow runs: not listed: the CI driver cannot list workflow runs (it does not implement ci.RunLister)\n", false
 	}
 	listCtx, cancel := context.WithTimeout(ctx, logFetchTimeout)
 	defer cancel()
 	runs, err := lister.ListRecentRuns(listCtx, w.Org, w.RepoName, maxListedFailureRuns)
 	if err != nil {
-		return fmt.Sprintf("  workflow runs: listing failed: %v\n", err)
+		return fmt.Sprintf("  workflow runs: listing failed: %v\n", err), false
 	}
 
 	var b strings.Builder
@@ -829,7 +965,7 @@ func describeDispatchRuns(ctx context.Context, w *world.World, waited *ci.NotDis
 
 	if waited == nil || waited.WorkflowFile == "" {
 		b.WriteString("  matching run after the wait: unknown: the error does not record which workflow and event were waited for\n")
-		return b.String()
+		return b.String(), false
 	}
 	label := waited.WorkflowFile
 	if waited.Event != "" {
@@ -891,6 +1027,13 @@ func describeDispatchRuns(ctx context.Context, w *world.World, waited *ci.NotDis
 	case matching.Len() == 0:
 		fmt.Fprintf(&b, "  matching %s run created after the wait ended: no (%s): no matching run exists, which suggests the event produced no run\n",
 			label, skewNote)
+		neverRan = true
+		for _, run := range runs {
+			if run.Path == "" || filepath.Base(run.Path) == waited.WorkflowFile {
+				neverRan = false
+				break
+			}
+		}
 	case partialWait != "":
 		fmt.Fprintf(&b, "  matching %s run created after the wait ended: no (inconclusive: %s; %s): the matching runs listed above predate the end of the wait\n",
 			label, partialWait, skewNote)
@@ -898,7 +1041,7 @@ func describeDispatchRuns(ctx context.Context, w *world.World, waited *ci.NotDis
 		fmt.Fprintf(&b, "  matching %s run created after the wait ended: no (%s): the matching runs listed above predate the end of the wait\n",
 			label, skewNote)
 	}
-	return b.String()
+	return b.String(), neverRan
 }
 
 // formatSignedDuration renders d with an explicit sign, e.g. "+5m12s".

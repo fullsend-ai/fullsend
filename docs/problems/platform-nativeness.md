@@ -20,7 +20,7 @@ Fullsend used a centralized `.fullsend` config repo as the hub for agent pipelin
 
 - `workflow_dispatch` as the cross-repo trigger mechanism, because `workflow_call` would require the caller to have the App PEM ([ADR 0008](../ADRs/0008-workflow-dispatch-for-cross-repo-dispatch.md))
 - A fine-grained PAT (`FULLSEND_DISPATCH_TOKEN`) stored as an org secret with selected-repo visibility, so enrolled repos can trigger `.fullsend` workflows
-- `pull_request_target` in the shim workflow, so PR authors cannot rewrite the dispatch code to steal the token ([ADR 0009](../ADRs/0009-pull-request-target-in-shim-workflows.md))
+- `pull_request_target` in the shim workflow, so PR authors cannot rewrite the dispatch code to steal the token ([ADR 0009](../ADRs/0009-pull-request-target-in-shim-workflows.md); superseded by [ADR 0164](../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md), which runs the shim on `pull_request` for same-repo PRs)
 - Verification logic — the CLI dispatches `agent.yaml` with `event_type=verify` to confirm the token works
 
 gh-aw workflows are defined **in the repo itself** as markdown files. Events trigger Actions workflows directly. There is no cross-repo dispatch to set up, no dispatch token to manage, no shim to secure.
@@ -43,7 +43,7 @@ That weakens retriggering as its own justification for per-role Apps: it's solva
 
 ### Repository enrollment
 
-Fullsend must inject a shim workflow into each target repo. The CLI creates a branch (`fullsend/onboard`), writes `.github/workflows/fullsend.yaml` with the `pull_request_target` trigger, and opens a PR. A human must merge this PR to complete enrollment ([ADR 0013, proposed](../ADRs/0013-admin-install-repo-enrollment-v1.md)).
+Fullsend must inject a shim workflow into each target repo. The CLI creates a branch (`fullsend/onboard`), writes `.github/workflows/fullsend.yaml` with the `pull_request` trigger, and opens a PR. A human must merge this PR to complete enrollment ([ADR 0013, proposed](../ADRs/0013-admin-install-repo-enrollment-v1.md)).
 
 gh-aw enrollment is adding a markdown file to your repo. `gh aw compile` generates the corresponding `.lock.yml`; `gh aw run` is a separate command that executes a workflow immediately in Actions.
 
@@ -172,7 +172,7 @@ gh-aw's container isolation is strong for its use case, but the isolation bounda
 
 - **Should fullsend adopt gh-aw as its containment and execution layer?** Rather than building parallel infrastructure for cross-repo dispatch, credential isolation, and agent sandboxing, fullsend could use gh-aw directly for the containment layer and focus its engineering effort on the judgment layer (intent verification, review composition, merge authority). gh-aw workflows are markdown files — agents can author them, aided by gh-aw's own [documentation MCP server](https://github.github.com/gh-aw/reference/gh-aw-as-mcp-server/). The `gh aw` CLI already handles compilation, security scanning, and lock file generation. Fullsend would not need to replicate any of this.
 
-- **Is the forge abstraction worth the cost at this stage?** Fullsend's only concrete implementation is GitHub. If forge-neutrality is deferred to GitLab MVP, cross-forge orchestration, and Kubernetes/OpenShift work on the [roadmap](../roadmap.md), the current implementation could use GitHub-native primitives directly, simplifying the stack substantially.
+- **Is the forge abstraction worth the cost at this stage?** Fullsend's only concrete implementation is GitHub. If forge-neutrality is deferred to GitLab MVP, cross-forge orchestration, and Kubernetes/OpenShift work that earlier roadmap editions listed (for example the [archived September 2026 edition](../archived-roadmaps/2026-09.md); the [live roadmap](../roadmap.md) currently lists no priorities), the current implementation could use GitHub-native primitives directly, simplifying the stack substantially.
 
 - **Can gh-aw's safe-outputs model be extended for autonomous merge?** This is no longer hypothetical — gh-aw shipped an experimental `merge-pull-request` safe-output (introduced via [PR #27193](https://github.com/github/gh-aw/pull/27193), merged 2026-04-20, and refined further in the June 2026 v0.80.4/v0.81.0 releases), gated by required status checks, review decision, unresolved-thread state, labels, and branch allowlists, with default-branch merges always refused and `gh aw compile` flagging it as experimental. The open question is narrower now: whether/when it graduates to stable, how permissive its policy gates become, and whether it ever gates on anything beyond a prior human review decision (i.e., autonomous *judgment* about the change, not just mechanical merge-after-approval) — which is where fullsend's thesis remains differentiated.
 

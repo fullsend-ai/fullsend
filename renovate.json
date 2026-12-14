@@ -197,18 +197,25 @@
       }
     },
     {
-      "description": "OpenCode runtime (#8201): not automerged, for the same reason as pi and codex — a bump must re-verify the stream fixtures under internal/runtime/testdata/opencode. After a bump, refresh OPENCODE_SHA256_{AMD64,ARM64} in the sandbox Containerfile; opencode ships no checksum file, so the download is checked against the digest GitHub records for each release asset (#9121)",
+      "description": "OpenCode runtime (#8201): require review of stream fixtures and the native hook probe. The binary pin drives the SDK package/lockfile and Go adapter version; refresh release-verified checksums in the same update (#7824, #9121).",
       "matchPackageNames": ["anomalyco/opencode"],
       "automerge": false,
       "postUpgradeTasks": {
         "commands": ["bash scripts/renovate/update-opencode-checksums.sh"],
-        "fileFilters": ["images/sandbox/Containerfile"],
+        "fileFilters": ["images/sandbox/Containerfile", "images/sandbox/opencode-sdk/package*.json", "internal/runtime/opencode_hooks.go"],
         "executionMode": "branch"
       }
     },
     {
-      "description": "After an ONNX Runtime bump, refresh ORT_SHA256_{AMD64,ARM64} in the runner Containerfile. ONNX Runtime ships no checksum file, so the download is checked against the digest GitHub records for each release asset (#9121)",
-      "matchPackageNames": ["microsoft/onnxruntime"],
+      "description": "Update the OpenCode plugin SDK only through the binary pin's postUpgradeTasks so the native hook contract stays version-matched.",
+      "matchFileNames": ["images/sandbox/opencode-sdk/package.json"],
+      "matchPackageNames": ["@opencode-ai/plugin"],
+      "enabled": false,
+      "automerge": false
+    },
+    {
+      "description": "After an ONNX Runtime bump, refresh ORT_SHA256 in the runner Containerfile. The NuGet package is checked against the SHA512 NuGet records for it before its sha256 is written (#9121, #9759)",
+      "matchPackageNames": ["/^microsoft\\.ml\\.onnxruntime$/i"],
       "postUpgradeTasks": {
         "commands": ["bash scripts/renovate/update-ort-checksums.sh"],
         "fileFilters": ["images/runner/Containerfile"],
@@ -488,14 +495,13 @@
     },
     {
       "customType": "regex",
-      "description": "Track the ONNX Runtime pin in the runner image (must stay >= the ORT C API version onnxruntime_go requests; see the Containerfile comment). ORT_SHA256_{AMD64,ARM64} are updated automatically by postUpgradeTasks (scripts/renovate/update-ort-checksums.sh).",
+      "description": "Track the ONNX Runtime pin in the runner image (must stay >= the ORT C API version onnxruntime_go requests; see the Containerfile comment). The library comes from the Microsoft.ML.OnnxRuntime NuGet package since github.com/microsoft/onnxruntime went 404 (#9759). ORT_SHA256 is updated automatically by postUpgradeTasks (scripts/renovate/update-ort-checksums.sh).",
       "managerFilePatterns": ["/^images/runner/Containerfile$/"],
       "matchStrings": [
         "ARG ORT_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
       ],
-      "depNameTemplate": "microsoft/onnxruntime",
-      "datasourceTemplate": "github-releases",
-      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+      "depNameTemplate": "Microsoft.ML.OnnxRuntime",
+      "datasourceTemplate": "nuget"
     },
     {
       "customType": "regex",
@@ -518,6 +524,28 @@
       "depNameTemplate": "sigstore/gitsign",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the ruff pin in the code image (#10223). The depName matches the existing ruff packageRule, so this pin moves in the same PR as the ruff-pre-commit rev and the Makefile uvx ruff pin.",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG RUFF_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the mypy pin in the code image (#10223).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG MYPY_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "mypy",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
     }
   ]
 }

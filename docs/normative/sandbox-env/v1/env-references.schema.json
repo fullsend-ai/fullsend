@@ -154,20 +154,7 @@
                   "$ref": "#/$defs/always"
                 },
                 {
-                  "allOf": [
-                    {
-                      "$ref": "#/$defs/conditional"
-                    },
-                    {
-                      "not": {
-                        "enum": [
-                          "FULLSEND_EGRESS_ALLOWLIST",
-                          "TIRITH_FAIL_ON",
-                          "TIRITH_REQUIRED"
-                        ]
-                      }
-                    }
-                  ]
+                  "$ref": "#/$defs/conditional"
                 },
                 {
                   "$ref": "#/$defs/harness_delivered"
@@ -246,7 +233,7 @@
       "oneOf": [
         {
           "const": "FULLSEND_EGRESS_ALLOWLIST",
-          "description": "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "FULLSEND_FETCH_TOKEN",
@@ -281,12 +268,20 @@
           "description": "trace-ID injection succeeds; the run warns and continues when it fails"
         },
         {
+          "const": "GH_ENTERPRISE_TOKEN",
+          "description": "GITHUB_SERVER_URL points to a GitHub server other than github.com; it carries the same GH_TOKEN placeholder, since gh reads only GH_ENTERPRISE_TOKEN on such a host"
+        },
+        {
+          "const": "GH_HOST",
+          "description": "GITHUB_SERVER_URL points to a GitHub server other than github.com (GitHub Enterprise Server or a GitHub-compatible API)"
+        },
+        {
           "const": "TIRITH_FAIL_ON",
-          "description": "security.sandbox_hooks.tirith.fail_on is set; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "security.sandbox_hooks.tirith.fail_on is set; OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "TIRITH_REQUIRED",
-          "description": "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode"
+          "description": "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); OpenCode passes hook env to hook subprocesses through the plugin config"
         },
         {
           "const": "TRACEPARENT",
@@ -319,6 +314,8 @@
     "runtime_opencode": {
       "description": "Exported only when dispatch runs under opencode: its EnvExports plus the environment its launch command sets. Not reachable under other runtimes.",
       "enum": [
+        "BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+        "FULLSEND_OPENCODE_HOOK_CONFIG",
         "FULLSEND_RUNTIME",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_LOCATION",
@@ -326,7 +323,9 @@
         "HOME",
         "OPENCODE_CONFIG_CONTENT",
         "OPENCODE_CONFIG_DIR",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS",
         "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+        "OPENCODE_DISABLE_MODELS_FETCH",
         "OPENCODE_DISABLE_PROJECT_CONFIG"
       ]
     },
@@ -386,6 +385,8 @@
         "CURL_CA_BUNDLE",
         "DYLD_INSERT_LIBRARIES",
         "ENV",
+        "FULLSEND_BOT_ROLE_TOKEN",
+        "FULLSEND_BOT_ROLE_URL",
         "FULLSEND_FETCH_TOKEN",
         "FULLSEND_FETCH_URL",
         "FULLSEND_GCP_OIDC_AUTH_FILE",
@@ -412,6 +413,7 @@
         "FULLSEND_TIMEOUT_MINUTES",
         "FULLSEND_TRACE_SIGNING_KEY",
         "FULLSEND_TRIGGER_TOKEN",
+        "FULLSEND_VAULT_ID_TOKEN",
         "FULLSEND_WEBHOOK_SECRET",
         "GH_WORKFLOW_TOKEN",
         "GIT_ASKPASS",

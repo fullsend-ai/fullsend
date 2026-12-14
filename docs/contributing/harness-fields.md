@@ -22,10 +22,14 @@
 > `human_min_role` field at the top level and in guarded overlays, with its
 > overlay selected before actor admission and pinned through the run. Legacy
 > `forge:` blocks cannot set it; the tables below remain current behavior.
-> [ADR 0162](../ADRs/0162-agent-entries-may-carry-harness-overrides.md) lets an
-> `agents:` entry in `config.yaml` carry a `harness:` block, a harness layer
-> built on the agent's harness and merged by the `base:` composition rules
-> below. The ADR lists the few fields it does not take.
+
+An `agents:` entry in `config.yaml` may carry a `harness:` block
+([ADR 0162](../ADRs/0162-agent-entries-may-carry-harness-overrides.md)). The
+block is a harness layer built on the agent's harness. It merges by the
+`base:` composition rules below. It takes every field except `base`, `forge`
+and `runner_env`. It cannot add an `env` variable that the harness does not
+declare. See the [config reference](../reference/config-reference.md#agents)
+for the details.
 
 ## Field classification
 
@@ -78,9 +82,11 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `max_runtime_fetches` | Fetch cap                                       |
 | `allow_ci_variable_credential` | GitLab only: print the CI/CD-variable provider credential line as info instead of a warning; default `false` |
 | `trigger`          | CEL trigger expression, evaluated against normalized events (ADR-0061) |
+| `input_source`     | Who wrote the text the agent reads (`external` or `maintainer`); `fullsend run` falls back to `FULLSEND_INPUT_SOURCE`, then `maintainer` (#9509) |
+| `allow_forge_write` | Opt-in for an `external` run to attach a forge-write provider (type `fullsend-github`, `fullsend-gitlab-rw` or `fullsend-gitlab-forge`) or a provider with no definition (#9509) |
 | `privilege_levels` | Mint privilege per run-stage (ADR-0073)            |
 | `schema_version`   | Schema contract version (ADR-0127); absent = `1`; malformed, zero, negative or unsupported values fail load |
-| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Planned, not yet implemented** ([#8722](https://github.com/fullsend-ai/fullsend/issues/8722)) |
+| `preflight_check`  | Single host-dependency gate run once before sandbox creation for `pre_script`/`post_script`/`validation_loop`; a literal `sh -c` command, not a script path (ADR-0128, ADR-0129). **Top level only** |
 
 The config-level `allowed_remote_resources` (the `config.yaml` layer over
 `config.base.yaml`) bounds the harness-level field, and every command
@@ -109,14 +115,14 @@ references are scalar values, not shell commands.
 
 | Semantic type | Meaning | Fields |
 |---|---|---|
-| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` (planned) |
+| inline command | Executed via `sh -c` on the host against the allowlisted preflight environment (credential-safe), not resource-resolved | `validation_loop.preflight_check`; top-level `preflight_check` |
 | runtime local path | Path to a file or directory in the local configuration, not a command | `pre_script`, `post_script`, `validation_loop.script`, `validation_loop.schema`, `agent_input` (directory), `host_files[].src` (host path, optional `${VAR}` expansion), `api_servers[].script` (path resolved, server startup planned) |
 | resource reference | Local path or pinned URL resolved/fetched as applicable | `agent`, `base`, `policy`, `skills[].source`, `plugins[].path`, `openshell.profiles[]`; `providers[]` has additional identifier semantics below |
 | skill override | Key is a path within the skill; value is a local file, pinned URL, or `null` to remove the file | `skills[].overrides[<path>]` |
 | source metadata path | Describes a path in the source repository; not runtime-resolved or delivered | `doc` |
 | destination path | Names a location inside the sandbox, not a host file to resolve | `host_files[].dest` |
 | structural | Contains nested fields, lists, maps, or conditions | `forge`, `overlays[]`, `validation_loop`, `host_files[]`, `api_servers[]`, `skills[]`, `plugins[]`, `plugins[].pi`, `openshell`, `security` and its nested scanner/hook/escalation/trace blocks, `runner_env`, `env`, `env.runner`, `env.sandbox`, `privilege_levels`, `api_servers[].env`, `plugins[].env`, `allowed_remote_resources`, `providers` |
-| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression); all leaf values under `security` |
+| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`, `input_source`, `allow_forge_write`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression); all leaf values under `security` |
 
 For local harnesses, relative runtime paths resolve from the `.fullsend`
 configuration root (the parent of `harness/`), **not** from the YAML file's
@@ -127,13 +133,12 @@ hash verifies the harness YAML, not the relative files fetched alongside it.
 Use an immutable commit ref for a URL base whose relative resources will run on
 the host. For URL `base:` layers,
 relative `pre_script`, `post_script`, `validation_loop.script`/`schema`,
-`host_files[].src` (except `${VAR}` sources), `agent`, `policy`, skills
-(including overrides), `plugins[].path`, `openshell.profiles[]`, and path-form
-`providers[]` are fetched from the base repository and rewritten to cache
-paths. An inherited URL-base `agent_input` is **cleared**, because it is a
-directory and is not fetched. `doc` is source metadata, not a runtime dependency;
-`api_servers[].script` resolves as a local
-path, not a URL-base fetch, and server startup is planned. See
+`api_servers[].script`, `host_files[].src` (except `${VAR}` sources), `agent`,
+`policy`, skills (including overrides), `plugins[].path`,
+`openshell.profiles[]`, and path-form `providers[]` are fetched from the base
+repository and rewritten to cache paths. An inherited URL-base `agent_input` is
+**cleared**, because it is a directory and is not fetched. `doc` is source
+metadata, not a runtime dependency. See
 [ADR 0038](../ADRs/0038-universal-harness-access.md)
 for remote delivery and the [current-field reference](../reference/harness-reference.md)
 for implementation status.
@@ -155,6 +160,24 @@ composition layer at parse time — a load failure, not a `Harness.Lint()`
 finding — and mixed-version `base:` composition is rejected before any merge
 runs. Older pinned consumers must be upgraded before harness content using a
 new version is published to them.
+
+`Harness.Lint()` flags path-unshaped values in path-typed fields at
+`SeverityError`, per
+[ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)
+Decision 3. A value is path-unshaped when it contains whitespace, quotes,
+backticks, `$(`, or shell control characters (`;`, `&`, `|`, `<`, `>`): it
+cannot name a single-token file and is almost certainly an inlined command
+(`pre_script: "npm ci && npm test"`). Two declared types admit some of those
+characters. An `https://` URL may carry shell control characters in its query
+string (`?ref=main&raw=1`), and `host_files[].src` and `.dest` may contain
+spaces, as host and sandbox file names can. The diagnostic is non-fatal at
+load: `fullsend lock` and `fullsend run` print it and continue, and when
+`run` stops because the named file does not exist, it prints the diagnostic
+before the file-validation error. `fullsend lint` fails on it with no
+`--strict` required. A finding declared in a URL `base:` harness is a
+warning, because the consumer cannot edit upstream content. `base:` is exempt: composition clears it before `Lint()` runs, and
+its URL/pin shape is load-checked. See the [`fullsend lint` diagnostics
+table](../cli/lint.md#diagnostics) for the covered fields and the message.
 
 ## Merge and inheritance rules
 
@@ -183,7 +206,10 @@ Two independent precedence axes govern field resolution
 | `allow_ci_variable_credential` | Not inherited, and an exception to the Scalar row: the merged harness keeps the child's own value, so a base cannot silence the GitLab CI/CD-variable credential warning for its children. Top level only (not in `ForgeConfig`, so a key under `overlays:`/`forge:` is silently ignored) | Absent = `false` |
 | `skills`         | Merged with deduplication by skill identity (declared `SKILL.md` name, otherwise directory basename; `skill.SandboxName`). Relative entries are resolved against the fullsend directory before the merge, so a local override matches by declared name too. Two entries with one identity in a single list are both kept and fail at bootstrap. A relative entry reached through a symlink that leaves the fullsend directory, or that has an absolute target, at any component including the marker file, keeps its directory basename as its merge identity. Forge/child overrides a matching top-level/base entry, and the two entries' per-file override maps merge (`mergeOverrides`; forge/child keys win). A map-form forge/child entry whose path has no `SKILL.md` keeps the matched entry's source and adds only its overrides (#6158); If such an entry matches no key, it can match the one pinned-URL entry of its name (ignoring `#fragment` and `?query`); two or more candidates are an error that names them and asks for the full base URL as the map key (#8973). Sibling nested dirs that share a leaf name are kept. | Absent (nil) = inherit; `skills: []` = empty list merged with base (base entries are returned) |
 | `runner_env`     | Top-level/base map merged with forge/child map; forge/child keys win  | Absent (nil) = inherit; `runner_env: {}` = no forge-specific keys (top-level env still inherited) |
+| `input_source`   | Child wins if set. Top level only (not in `ForgeConfig`, so a key under `overlays:`/`forge:` is silently ignored) | Absent = inherit `external` from base (a base `maintainer` is not inherited); absent at every layer = `fullsend run` reads `FULLSEND_INPUT_SOURCE`, else `maintainer` |
+| `allow_forge_write` | Not inherited, like `allow_runtime_fetch`: a base cannot grant a child a forge-write provider. Top level only (a key under `overlays:`/`forge:` is silently ignored) | Absent = `false` |
 | `privilege_levels` | Top-level/base map merged with child map; child keys win (not in `ForgeConfig`, so no forge/overlay override) | Absent (nil) = inherit from base; omitted entirely at every layer defaults every run-stage to `write` |
+| `preflight_check` | Scalar merge: child's non-blank value replaces the base's; never appends or combines (ADR-0129). Not in `ForgeConfig`, so no forge/overlay override (a `preflight_check:` key under `forge:`/`overlays:` is ignored) | Absent, empty, or whitespace-only = inherit from base; there is no way to disable an inherited check |
 | `validation_loop`| Field-level merge; forge/child non-zero values win, base/top-level fills gaps | Absent (nil) = inherit from top level / base; `validation_loop: {}` inherits all fields (zero-value-as-unset). Post-merge `Validate()` still requires `script`. There is no way to disable an inherited validation loop. |
 | `providers`      | Concatenated (top-level/base + forge/child)           | Absent (nil) = inherit; `providers: []` = no forge-specific additions (top-level providers still apply) |
 | `openshell`      | `profiles` concatenated (top-level/base + forge/child) | Absent (nil) = inherit; empty `profiles: []` = no forge-specific additions |
@@ -307,9 +333,13 @@ same way for a non-command note (see
 complete event does not fit the budget fails the dispatch closed instead of
 falling back.
 In the complete form the
-event's `state.labels` is bounded to a 1024-byte JSON prefix; entries past
-the bound are dropped, except fullsend's own control labels (`fullsend-fix`,
-`fullsend-no-fix`), which the bound keeps so the fix kill switch survives it.
+event's `state.labels` is bounded to 1024 JSON bytes. Fitting lists stay
+unchanged. Overflow reserves the exact fix stop/opt-in and triage-skip
+controls, including legacy aliases, plus the smallest valid fix budget;
+other valid budgets and then an ordinary-label prefix fill remaining space,
+keeping retained labels in input order. Arbitrary `fs:*` labels
+get no reservation. The [dispatch payload contract](../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
+defines the finite control set and budget grammar.
 A non-command comment body is bounded to 270 runes.
 Each other attacker-shaped single string (branch refs, the
 head_repo/base_repo paths, logins, the label name) is bounded to a 258-byte

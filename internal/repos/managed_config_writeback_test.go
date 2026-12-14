@@ -132,6 +132,9 @@ func TestEnsureManagedConfigDefaults_ForgeSpecificTargets(t *testing.T) {
 	}
 }
 
+// A repository that only a glob covers gets its own entry, copied from the
+// glob, and progress names that entry and the glob, since later edits to
+// the glob no longer reach it.
 func TestEnsureManagedConfigDefaults_GlobCoveredGetsScopedEntry(t *testing.T) {
 	m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitHub: &PlatformConfig{
 		Repos: []RepoEntry{{Name: "acme/*", FullsendRef: "v1.2.3"}},
@@ -139,11 +142,14 @@ func TestEnsureManagedConfigDefaults_GlobCoveredGetsScopedEntry(t *testing.T) {
 	path := writebackManifestFile(t, m)
 	fc := newFakeClientForBatch("acme/api", "acme/web")
 
+	var msgs []string
 	names, err := EnsureManagedConfigDefaults(context.Background(), ManagedConfigWritebackConfig{
 		Manifest: m, ManifestPath: path, RepoFilter: []string{"acme/api"},
-	}, newTestClientFactory(fc), nil)
+	}, newTestClientFactory(fc), func(repo, _, msg string) { msgs = append(msgs, repo+": "+msg) })
 	require.NoError(t, err)
 	assert.Equal(t, []string{"acme/api"}, names)
+	assert.Equal(t, []string{"acme/api: Persisted config.tracker.github.allowed_targets.repos: [fullsend-ai/fullsend, fullsend-ai/agents] " +
+		"in the new manifest entry acme/api, copied from the glob entry acme/*"}, msgs)
 
 	require.Len(t, m.GitHub.Repos, 2)
 	assert.False(t, m.GitHub.Repos[0].Config.IsSet(), "the glob entry is unchanged so siblings are unaffected")
@@ -227,6 +233,9 @@ func TestEnsureManagedConfigDefaults_DoesNotOverrideDeclaredValues(t *testing.T)
 			for name, declaration := range map[string]string{
 				"explicit custom repository": "tracker:\n  github:\n    allowed_targets:\n      repos: [acme/custom-agents]\n",
 				"explicit empty targets":     "tracker:\n  github:\n    allowed_targets:\n      repos: []\n",
+				// A canonical connection declares the creation policy, and a
+				// tracker default would conflict with it.
+				"explicit canonical connection": "connections:\n  github:\n    allowed_targets:\n      repos: [acme/custom-agents]\n",
 			} {
 				t.Run(name, func(t *testing.T) {
 					m := newManifest()
@@ -349,8 +358,8 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("markerless overlay needs adoption without a config key", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.NoError(t, err, "adoption is a per-repository failure, not a run-level one (#8511)")
 		require.Len(t, adoption, 2, "every offending repo is reported")
@@ -365,7 +374,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("one repo needs adoption and the other is clean", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.NoError(t, err)
 		require.Len(t, adoption, 1)
@@ -375,7 +384,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
 		fc.FileContents["acme/api/"+preset.BasePath] = []byte("version: \"1\"\n")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
 		require.Error(t, err)
 		assert.Nil(t, adoption)
@@ -385,7 +394,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("filter limits the check", func(t *testing.T) {
 		m := newConvergeManifest("acme/api", "acme/web")
 		fc := newFakeClientForBatch("acme/api", "acme/web")
-		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/web/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), []string{"acme/api"})
 		require.NoError(t, err)
 		assert.Empty(t, adoption)
@@ -399,7 +408,7 @@ func TestPreflightManagedConfig(t *testing.T) {
 	t.Run("glob-covered filter name is checked", func(t *testing.T) {
 		m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitHub: &PlatformConfig{Repos: []RepoEntry{{Name: "acme/*"}}}}
 		fc := newFakeClientForBatch()
-		fc.FileContents["acme/fork/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/fork/"+preset.OverlayPath] = []byte("kill_switch: false\n")
 		adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), []string{"acme/fork"})
 		require.NoError(t, err)
 		require.Len(t, adoption, 1, "a glob-covered repo ListOrgRepos omits is still checked")

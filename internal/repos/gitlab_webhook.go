@@ -112,6 +112,11 @@ type GitLabWebhookResult struct {
 type gitlabWebhookTarget struct {
 	projectID     int64
 	defaultBranch string
+	// noIssueEvents turns the hook's issue event flags off because no enabled
+	// agent routes an issue webhook event (see gitlabIssueEventsNeeded). The
+	// zero value subscribes to issue events, so a target built without the
+	// probe keeps the full event set.
+	noIssueEvents bool
 }
 
 // gitlabWebhookState is the probed state of the fast-path components.
@@ -163,13 +168,17 @@ func gitlabWebhookTriggerURLPrefix(baseURL string, projectID int64) string {
 // desiredGitLabWebhook returns the full webhook configuration. Only the
 // event families the gitlab-webhook input driver understands are
 // enabled (issue, merge_request, note); confidential events stay off.
+// Note and merge request events are always on (slash commands, review, fix
+// and retro). Issue events follow the enabled agents (target.noIssueEvents);
+// confidential issue events are never subscribed, so ConfidentialIssuesEvents
+// stays off whatever the agents are.
 func desiredGitLabWebhook(baseURL string, target gitlabWebhookTarget, token, secret string, activeTriggerID int64) forge.ProjectHook {
 	return forge.ProjectHook{
 		URL:                   GitLabWebhookTriggerURL(baseURL, target.projectID, target.defaultBranch, token),
 		Name:                  GitLabWebhookName,
 		Description:           gitlabWebhookDescriptionFor(activeTriggerID),
 		Token:                 secret,
-		IssuesEvents:          true,
+		IssuesEvents:          !target.noIssueEvents,
 		MergeRequestsEvents:   true,
 		NoteEvents:            true,
 		EnableSSLVerification: true,
@@ -262,7 +271,11 @@ func probeGitLabWebhookState(ctx context.Context, client forge.Client, baseURL, 
 	if project.DefaultBranch == "" {
 		return st, errors.New("project has no default branch")
 	}
-	st.target = gitlabWebhookTarget{projectID: project.ID, defaultBranch: project.DefaultBranch}
+	st.target = gitlabWebhookTarget{
+		projectID:     project.ID,
+		defaultBranch: project.DefaultBranch,
+		noIssueEvents: !gitlabIssueEventsNeeded(ctx, client, owner, repo),
+	}
 
 	triggers, err := client.ListPipelineTriggerTokens(ctx, owner, repo)
 	if err != nil {
@@ -725,7 +738,7 @@ func definesDispatcherJob(content []byte) bool {
 //     rule list means protection is gone.
 //   - Trigger pipelines must run only the dispatcher: any other root job or
 //     include that is not excluded from trigger pipelines defers the fast
-//     path (see triggerExtraWorkProblem), as does inherited global
+//     path (see triggerExtraWorkProblems), as does inherited global
 //     execution configuration (see triggerGlobalExecProblem).
 //   - The project must use the standard .gitlab-ci.yml configuration path:
 //     a custom ci_config_path selects configuration that is never evaluated.
@@ -764,7 +777,7 @@ func gitlabTriggerProjectSafetyProblem(ctx context.Context, client forge.Client,
 	if err != nil {
 		return "", safeAPIError("reading ci_pipeline_variables_minimum_override_role", err)
 	}
-	if role != forge.PipelineVarOverrideNoOneAllowed {
+	if !gitlabPipelineVarRoleAccepted(ctx, owner, repo, role) {
 		return fmt.Sprintf("webhook fast-path deferred: ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed", displayPipelineVarRole(role)), nil
 	}
 	// A copied account trigger can start a pipeline on any ref. If job tokens

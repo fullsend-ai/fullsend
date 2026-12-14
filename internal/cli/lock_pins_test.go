@@ -78,7 +78,7 @@ func TestReadRunLock_PinsURLBaseFiles(t *testing.T) {
 // runLockPins returns the pins readRunLock builds for agentName.
 func runLockPins(t *testing.T, dir, agentName, harnessPath string) map[string]harness.LockedPin {
 	t.Helper()
-	st, err := readRunLock(dir, agentName, harnessPath)
+	st, err := readRunLock(dir, agentName, harnessPath, nil)
 	require.NoError(t, err)
 	return st.pins
 }
@@ -125,7 +125,7 @@ func TestReadRunLock_NoPins(t *testing.T) {
 
 	t.Run("no lock file", func(t *testing.T) {
 		dir, harnessPath := setup(t, nil)
-		st, err := readRunLock(dir, "code", harnessPath)
+		st, err := readRunLock(dir, "code", harnessPath, nil)
 		require.NoError(t, err)
 		assert.Equal(t, runLockState{}, st)
 	})
@@ -133,7 +133,7 @@ func TestReadRunLock_NoPins(t *testing.T) {
 	t.Run("unreadable lock file", func(t *testing.T) {
 		dir, harnessPath := setup(t, nil)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "lock.yaml"), []byte("version: [\n"), 0o644))
-		st, err := readRunLock(dir, "code", harnessPath)
+		st, err := readRunLock(dir, "code", harnessPath, nil)
 		require.NoError(t, err)
 		assert.Error(t, st.loadErr)
 		assert.Nil(t, st.pins)
@@ -141,14 +141,14 @@ func TestReadRunLock_NoPins(t *testing.T) {
 
 	t.Run("no entry for the agent", func(t *testing.T) {
 		dir, harnessPath := setup(t, entry(harnessHash))
-		st, err := readRunLock(dir, "other", harnessPath)
+		st, err := readRunLock(dir, "other", harnessPath, nil)
 		require.NoError(t, err)
 		assert.Equal(t, runLockState{}, st)
 	})
 
 	t.Run("stale entry", func(t *testing.T) {
 		dir, harnessPath := setup(t, entry(fetch.ComputeSHA256([]byte("older harness"))))
-		st, err := readRunLock(dir, "code", harnessPath)
+		st, err := readRunLock(dir, "code", harnessPath, nil)
 		require.NoError(t, err)
 		assert.True(t, st.stale)
 		assert.NotNil(t, st.entry)
@@ -157,7 +157,7 @@ func TestReadRunLock_NoPins(t *testing.T) {
 
 	t.Run("missing harness file", func(t *testing.T) {
 		dir, _ := setup(t, entry(harnessHash))
-		_, err := readRunLock(dir, "code", filepath.Join(dir, "harness", "missing.yaml"))
+		_, err := readRunLock(dir, "code", filepath.Join(dir, "harness", "missing.yaml"), nil)
 		assert.ErrorContains(t, err, "reading harness file for lock check")
 	})
 
@@ -369,10 +369,11 @@ func TestRunAgent_WarnsWhenLockEntryLeavesDependenciesUnpinned(t *testing.T) {
 	})
 }
 
-// TestRunAgent_UnpinnedWarningNamesForgePlatform checks that a thin child
-// over a base with forge.github files, locked without --forge, is told to
-// lock with --forge github when a github run composes those files (#8979).
-func TestRunAgent_UnpinnedWarningNamesForgePlatform(t *testing.T) {
+// TestRunAgent_PlainLockPinsThinChildBaseForgeFiles checks that a thin child
+// over a base with forge.github files, locked without --forge, has those
+// files pinned, so a github run does not warn about unpinned dependencies
+// (#8988; before it, the run asked for a --forge github lock, #8979).
+func TestRunAgent_PlainLockPinsThinChildBaseForgeFiles(t *testing.T) {
 	usePreScriptStub(t)
 	skip := []byte("#!/bin/bash\necho \"skipped=true\" >> \"${FULLSEND_PRESCRIPT_OUTPUT}\"\n")
 	baseContent := []byte("agent: agents/code.md\npolicy: policies/sandbox.yaml\nrole: test\npre_script: scripts/pre-code.sh\nforge:\n  github:\n    pre_script: scripts/gh.sh\n")
@@ -406,7 +407,8 @@ func TestRunAgent_UnpinnedWarningNamesForgePlatform(t *testing.T) {
 	}
 
 	out := run(t)
-	assert.Contains(t, out, "fullsend lock --update --forge github code")
+	assert.Contains(t, out, "Pinning 5 dependencies from lock file")
+	assert.NotContains(t, out, "does not pin")
 
 	require.NoError(t, runLock(context.Background(), "code", dir, "github", true, resolveFlags{}, ui.New(os.Stdout)))
 	assert.NotContains(t, run(t), "fullsend lock --update")

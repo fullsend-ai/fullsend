@@ -16,6 +16,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/env"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
@@ -103,7 +104,7 @@ func givenKillSwitchActive(w *world.World) error {
 // DeactivateKillSwitch sets kill_switch: false in the enrolled repo's
 // config.yaml. Exported so CleanupScenario (in package steps) can call
 // it during scenario teardown.
-func DeactivateKillSwitch(w *world.World) error {
+func DeactivateKillSwitch(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
@@ -121,7 +122,7 @@ func DeactivateKillSwitch(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: deactivate kill switch", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: deactivate kill switch", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -169,7 +170,7 @@ func givenKillSwitchActiveViaConfigBase(w *world.World) error {
 // delete-file operation, so this resets the key to false rather than
 // removing the file — matching DeactivateKillSwitch's approach for
 // config.yaml.
-func DeactivateKillSwitchBase(w *world.World) error {
+func DeactivateKillSwitchBase(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
@@ -190,7 +191,7 @@ func DeactivateKillSwitchBase(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: deactivate kill switch in config.base.yaml", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: deactivate kill switch in config.base.yaml", merged); err != nil {
 		return fmt.Errorf("updating base config: %w", err)
 	}
 	return nil
@@ -475,7 +476,9 @@ func thenHarnessWorkflowLogsContain(ctx context.Context, w *world.World, agent, 
 
 // defaultSettleDuration is the maximum time to wait for the dispatch
 // pipeline to settle before asserting artifact absence.
-const defaultSettleDuration = 90 * time.Second
+// BEHAVIOUR_NEGATIVE_SETTLE overrides it (a Go duration), for a local
+// forge that delivers events and starts runs at once.
+var defaultSettleDuration = env.MustDuration("BEHAVIOUR_NEGATIVE_SETTLE", 90*time.Second)
 
 // negativeSettleDuration returns how long to wait before a negative
 // (did-not-run) assertion.  When the scenario already completed a
@@ -594,6 +597,12 @@ func givenPullRequestChangingPath(w *world.World, path string) error {
 // author (and the sender of its opened event) is driver's identity. It
 // returns the head branch.
 func openPullRequest(w *world.World, driver scm.Driver, path, body string) (string, error) {
+	return openPullRequestWithContent(w, driver, path, body, []byte("behaviour test\n"))
+}
+
+// openPullRequestWithContent is openPullRequest with the committed file
+// content given.
+func openPullRequestWithContent(w *world.World, driver scm.Driver, path, body string, content []byte) (string, error) {
 	if w.RepoOwner == "" || w.RepoName == "" {
 		return "", fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before PR operations")
 	}
@@ -605,7 +614,7 @@ func openPullRequest(w *world.World, driver scm.Driver, path, body string) (stri
 		return "", err
 	}
 	msg := fmt.Sprintf("behaviour pr %s", branch)
-	if err := driver.CommitFileToBranch(ctx, w.RepoOwner, w.RepoName, branch, path, msg, []byte("behaviour test\n")); err != nil {
+	if err := driver.CommitFileToBranch(ctx, w.RepoOwner, w.RepoName, branch, path, msg, content); err != nil {
 		return branch, err
 	}
 	pr, err := driver.CreateChangeProposal(ctx, w.RepoOwner, w.RepoName, "Behaviour test PR", body, branch, "main")

@@ -53,6 +53,14 @@ type World struct {
 	// failure log collection in the After hook does not fetch them again.
 	SavedLogRunIDs map[int]bool
 
+	// SandboxDNSPreflightFailed records that the logs of one of the
+	// scenario's workflow runs that did not succeed, as saved under
+	// BEHAVIOUR_ARTIFACT_DIR, show the agent run's GitHub API pre-flight
+	// check failing because the sandbox could not resolve the API host. A
+	// failed scenario with this evidence is classified infrastructure
+	// (#10334).
+	SandboxDNSPreflightFailed bool
+
 	DummyOps           []runtime.BehaviourOperation
 	ArtifactDir        string
 	TriageTriggerEvent string // GitHub event for triage dispatch (issues for label path)
@@ -113,13 +121,24 @@ type World struct {
 	// slot with it. Empty when the driver leases by repo name only.
 	LeasedRepoOrg string
 
+	// RepoFreshlyInstalled is true when fullsend was installed into the
+	// leased repository for this scenario (install.RepoLease.FreshInstall),
+	// so the scenario sends the repository's first events. A
+	// not-dispatched failure whose workflow never ran there is classified
+	// infrastructure (#9779).
+	RepoFreshlyInstalled bool
+
 	// LeaseOwned reports whether the repository under the leased slot's
-	// name is still this scenario's lease (install.LeaseVerifier). The
-	// After hook sets it before scenario cleanup, which consults it before
-	// every name-based mutation (and before every retry of one) and skips
-	// the mutation when the lease is lost or ownership cannot be verified,
-	// because the name may by then belong to another holder. Nil means
-	// ownership is not tracked (no lease, or tests with bare worlds).
+	// name is still this scenario's lease (install.LeaseVerifier). It is
+	// installed when the scenario acquires its leased repository
+	// (givenEnrolledTestRepository) and reinstalled by the After hook for
+	// cleanup, so every guarded step-time and cleanup name-based mutation
+	// consults it (and every retry of one): a guarded step-time mutation
+	// fails, and cleanup skips the mutation, when the lease is lost or
+	// ownership cannot be verified, because the name may by then belong to
+	// another holder.
+	// Nil means ownership is not tracked (no lease, or tests with bare
+	// worlds).
 	LeaseOwned func(ctx context.Context) (bool, error)
 
 	// MintURL is the URL of the mint serving the leased repository's org
@@ -249,6 +268,20 @@ type World struct {
 	// CleanupScenario deletes it before the leased repo is deallocated.
 	RunnerSecretsSecretSet bool
 
+	// VaultServer is the feature-scoped OpenBao server the scenario's
+	// Vault steps use (ADR 0155). It is shared by the feature's
+	// scenarios and stopped at job cleanup, not by CleanupScenario.
+	VaultServer install.VaultServer
+	// VaultScenarioID prefixes the scenario's synthetic secret paths on
+	// the shared server, so scenarios never read each other's secrets.
+	VaultScenarioID string
+	// VaultSecrets maps a secret name to the synthetic value and KV v2
+	// read path the scenario stored, and VaultOverrideValues to the
+	// value an untrusted override pointed at. The values are registered
+	// with the redactor; steps compare their fingerprints only.
+	VaultSecrets        map[string]VaultSecret
+	VaultOverrideValues map[string]string
+
 	// OwnersAuthActivated records whether this scenario committed an
 	// OWNERS file and/or added owners_file to the authorization providers in config.yaml.
 	// CleanupScenario removes both.
@@ -272,11 +305,13 @@ type World struct {
 	JiraPollCLIExitCode   int
 	JiraPollCLIOutputPath string
 
-	// JiraTransport holds the GitLab-target transport-bounds scenario
-	// state (steps/jirapoll_transport.go): the local harnesses registered
-	// for the production CEL matcher, the target project, and the agent
-	// pipelines the fake GitLab transport recorded. Set by the "the Jira
-	// poller dispatches to the GitLab project" step; nil otherwise.
+	// JiraTransport holds the Jira poller scenario state
+	// (steps/jirapoll_transport.go): the local harnesses registered for the
+	// production CEL matcher, which both Jira poller steps match over, and,
+	// on the GitLab target, the target project and the agent pipelines the
+	// fake GitLab transport recorded. Created by the first "a local harness"
+	// step or by the "the Jira poller dispatches to the GitLab project" step;
+	// nil otherwise.
 	JiraTransport *JiraTransportState
 
 	// PlaybackEntries accumulates the ordered list of canned-result
@@ -344,12 +379,12 @@ type World struct {
 	BotRoleProbe *BotRoleProbe
 }
 
-// JiraTransportState is the GitLab-target transport-bounds scenario state
+// JiraTransportState is the Jira poller scenario state
 // (steps/jirapoll_transport.go). The scenarios run the real Jira poller
 // against the mock Jira server with the production CEL matcher over local
-// harness files, and dispatch through the real GitLab dispatch door
-// (poll.Poller.DispatchJiraEvent) onto a fake GitLab API that records the
-// agent pipelines it is asked to create.
+// harness files. On the GitLab target they dispatch through the real GitLab
+// dispatch door (poll.Poller.DispatchJiraEvent) onto a fake GitLab API that
+// records the agent pipelines it is asked to create.
 type JiraTransportState struct {
 	// Project is the GitLab project path the poller dispatches to.
 	Project string
@@ -362,7 +397,7 @@ type JiraTransportState struct {
 }
 
 // JiraTransportHarness is one local harness registered for a Jira
-// transport scenario: its agent name, role, and CEL trigger.
+// poller scenario: its agent name, role, and CEL trigger.
 type JiraTransportHarness struct {
 	Name    string
 	Role    string
@@ -558,13 +593,25 @@ type MintProbeResult struct {
 	// header or the response is missing.
 	TokenHSTS  string `json:"hsts_token,omitempty"`
 	HealthHSTS string `json:"hsts_health,omitempty"`
+
+	// HealthStatus is the HTTP status of the mint's /health response,
+	// zero when the request got no response.
+	HealthStatus int `json:"health_status,omitempty"`
+
+	// TokenHTML and HealthHTML summarize a /v1/token or /health response
+	// that was an HTML page rather than the mint's own response, such as
+	// Cloudflare's error page in front of a preview mint: its Cloudflare
+	// error code and Ray ID when found. Empty for a non-HTML response.
+	TokenHTML  string `json:"token_html,omitempty"`
+	HealthHTML string `json:"health_html,omitempty"`
 }
 
 // Clone creates a shallow copy of w. Drivers and shared state (SCM,
 // CI, Driver, Failures) are shared by reference — this is safe because
 // the shared types are safe for concurrent use:
 //   - scm/github.Driver holds only a forge.Client (concurrent-safe).
-//   - ci/githubactions.Driver holds a forge.Client and an immutable Token.
+//   - ci/githubactions.Driver holds a forge.Client and an immutable Token
+//     and SuiteDeadline.
 //   - install.Driver is concurrent-safe by contract.
 //   - behaviourfail.Recorder is mutex-protected.
 //
@@ -593,4 +640,11 @@ const BehaviourScriptRepoPath = "behaviour/current-scenario.yaml"
 // BT is per-repo only; config always lives under .fullsend/.
 func (w *World) BehaviourScriptPath() string {
 	return filepath.Join(".fullsend", BehaviourScriptRepoPath)
+}
+
+// VaultSecret is one synthetic secret a Vault scenario stored: the value
+// a consumer should receive and the KV v2 path it was written to.
+type VaultSecret struct {
+	Value string
+	Path  string
 }
