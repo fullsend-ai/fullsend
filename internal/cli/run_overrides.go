@@ -169,7 +169,7 @@ const subagentLivenessTick = 30 * time.Second
 const minStallTimeout = 2 * subagentLivenessTick
 
 // codexPollSilence mirrors codex's DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
-// (codex-rs/core/src/unified_exec/mod.rs, 300000 at rust-v0.166.0): an empty
+// (codex-rs/core/src/unified_exec/mod.rs, 300000 at rust-v0.170.0): an empty
 // write_stdin poll of a running command waits up to this long, and the exec
 // JSONL processor writes no line for it (its catch-all arm), so one poll is
 // that much silence on its own. Codex runs are floored at this plus

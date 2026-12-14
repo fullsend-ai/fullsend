@@ -391,7 +391,8 @@ func parseCodexStream(r io.Reader, onEvent func(AgentEvent)) (threadID string, e
 // catch-all arm (codex-rs/exec/src/event_processor_with_jsonl_output.rs);
 // the only other line a poll turn can add is a reasoning item, dropped when
 // its summary is empty, and the runner does not request summaries. Both
-// verified at rust-v0.152.1 and rust-v0.166.0. So a codex command is one
+// verified at rust-v0.152.1 and rust-v0.166.0; the poll ceiling and the
+// catch-all arm again at rust-v0.170.0. So a codex command is one
 // silent stretch from start to finish: one longer than FULLSEND_STALL_TIMEOUT
 // is killed as stalled, and the runner floors codex's timeout above one poll
 // (internal/cli/run_overrides.go, codexPollSilence).
