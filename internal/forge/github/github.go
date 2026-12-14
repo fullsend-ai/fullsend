@@ -337,8 +337,10 @@ type APIError struct {
 	Message    string
 	Errors     []APIErrorDetail
 	// RetryAfter is the wait the final response's Retry-After header
-	// asked for, uncapped. Zero when the header was absent or not a
-	// positive number of seconds.
+	// asked for, uncapped. Under WithoutRateLimitWait, when that header
+	// is absent and the primary quota is exhausted, it is instead the
+	// wait until the quota resets, capped at maxPrimaryResetWait. Zero
+	// otherwise, including on the give-up path after waited retries.
 	RetryAfter time.Duration
 	// cause is the context error that cut a rate-limit backoff short; it
 	// keeps errors.Is(err, context.DeadlineExceeded) working for callers
@@ -346,8 +348,9 @@ type APIError struct {
 	cause error
 }
 
-// RetryAfterFromError returns the Retry-After wait carried by an
-// APIError in err's chain. ok is false when err carries none.
+// RetryAfterFromError returns the RetryAfter wait carried by an
+// APIError in err's chain (see APIError.RetryAfter for where it comes
+// from). ok is false when err carries none.
 func RetryAfterFromError(err error) (d time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
@@ -711,7 +714,10 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		retryAfter := resp.Header.Get("Retry-After")
 
 		// The caller asked not to wait out rate limits: report the
-		// rejection now, whatever its Retry-After or reset time.
+		// rejection now, whatever its Retry-After or reset time. An
+		// exhausted primary quota sends no Retry-After, so its reset
+		// wait goes in RetryAfter instead: a caller that paces its own
+		// retries must not send another request before the reset.
 		if forge.RateLimitWaitDisabled(ctx) &&
 			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
 			apiErr := &APIError{
@@ -721,6 +727,8 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			}
 			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
 				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			} else if resetWait, exhausted := primaryResetWait(resp, time.Now()); exhausted {
+				apiErr.RetryAfter = resetWait
 			}
 			return nil, apiErr
 		}
