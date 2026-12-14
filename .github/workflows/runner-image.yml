@@ -197,7 +197,7 @@ jobs:
             FULLSEND_VERSION=${{ steps.version.outputs.value }}
             FULLSEND_COMMIT=${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.RUNNER_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          outputs: type=image,name=${{ env.RUNNER_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }},compression=zstd,force-compression=true,oci-mediatypes=true
           cache-from: type=gha,scope=runner-${{ matrix.arch }}
 
       - name: Export digest

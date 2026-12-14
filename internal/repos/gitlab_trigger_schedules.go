@@ -445,7 +445,7 @@ func (op *gitLabTriggerAccountOp) planAccountSchedules(ctx context.Context) ([]a
 	var creates []accountScheduleCreate
 	var removals []int64
 	removalTargets := map[int64]scheduleDeleteTarget{}
-	for _, spec := range PipelineScheduleSpecs() {
+	for _, spec := range PipelineScheduleSpecsFor(op.opts.Owner, op.opts.Repo) {
 		var mine, others []forge.PipelineSchedule
 		for _, s := range all {
 			if s.Description != spec.Description {
@@ -776,7 +776,7 @@ func (op *gitLabTriggerAccountOp) releaseSchedules(ctx context.Context, recreate
 	removalTargets := map[int64]scheduleDeleteTarget{}
 	for _, s := range owned {
 		var spec ScheduleSpec
-		for _, candidate := range PipelineScheduleSpecs() {
+		for _, candidate := range PipelineScheduleSpecsFor(op.opts.Owner, op.opts.Repo) {
 			if candidate.Description == s.Description {
 				spec = candidate
 				break

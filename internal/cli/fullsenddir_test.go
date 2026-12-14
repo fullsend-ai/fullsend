@@ -265,8 +265,8 @@ func TestLockUpdateHintGuardsLeadingDashName(t *testing.T) {
 		{"-all", "/tmp/d", "fullsend lock --update --fullsend-dir '/tmp/d' -- '-all'"},
 	}
 	for _, c := range cases {
-		if got := lockUpdateHint(c.name, c.dir, "", "", true); got != c.want {
-			t.Errorf("lockUpdateHint(%q, %q, true) = %q, want %q", c.name, c.dir, got, c.want)
+		if got := lockUpdateHint(c.name, c.dir, "", true); got != c.want {
+			t.Errorf("lockUpdateHint(%q, %q, \"\", true) = %q, want %q", c.name, c.dir, got, c.want)
 		}
 	}
 }
@@ -285,8 +285,21 @@ func TestLockUpdateHintOmitsUpdate(t *testing.T) {
 		{"-all", "/tmp/d", "fullsend lock --fullsend-dir '/tmp/d' -- '-all'"},
 	}
 	for _, c := range cases {
-		if got := lockUpdateHint(c.name, c.dir, "", "", false); got != c.want {
-			t.Errorf("lockUpdateHint(%q, %q, false) = %q, want %q", c.name, c.dir, got, c.want)
+		if got := lockUpdateHint(c.name, c.dir, "", false); got != c.want {
+			t.Errorf("lockUpdateHint(%q, %q, \"\", false) = %q, want %q", c.name, c.dir, got, c.want)
+		}
+	}
+}
+
+// TestLockUpdateHintRepeatsExplicitForge: lock's own advice repeats a --forge
+// the user passed, so the advised re-lock does not widen to every variant.
+func TestLockUpdateHintRepeatsExplicitForge(t *testing.T) {
+	for want, name := range map[string]string{
+		"fullsend lock code --update --forge github":      "code",
+		"fullsend lock --update --forge github -- '-all'": "-all",
+	} {
+		if got := lockUpdateHint(name, ".fullsend", "github", true); got != want {
+			t.Errorf("lockUpdateHint(%q) = %q, want %q", name, got, want)
 		}
 	}
 }
@@ -305,7 +318,7 @@ func TestLockUpdateArgsGuardsLeadingDashName(t *testing.T) {
 		{"-all", "/tmp/d", "--update --fullsend-dir '/tmp/d' -- '-all'"},
 	}
 	for _, c := range cases {
-		if got := lockUpdateArgs(c.name, c.dir, "", ""); got != c.want {
+		if got := lockUpdateArgs(c.name, c.dir); got != c.want {
 			t.Errorf("lockUpdateArgs(%q, %q) = %q, want %q", c.name, c.dir, got, c.want)
 		}
 	}
@@ -366,7 +379,7 @@ func TestAgentNewNextStepsKeepNonDefaultFullsendDir(t *testing.T) {
 // whole warning renders them as visible backslash sequences (the command
 // part already escapes its own arguments), so the line cannot be forged.
 func TestUnpinnedDepsWarningEscapesControlCharacters(t *testing.T) {
-	w := unpinnedDepsWarning("agent\x1b[31m", []string{"https://example.com/a\x00b", "https://example.com/c"}, "", "/harness/code.yaml", "")
+	w := unpinnedDepsWarning("agent\x1b[31m", []string{"https://example.com/a\x00b", "https://example.com/c"}, "")
 	for _, want := range []string{
 		"Lock entry for agent\\e[31m does not pin 2 dependencies (https://example.com/a\\x00b…)",
 		"run fullsend lock --update 'agent\\e[31m'",
@@ -382,7 +395,7 @@ func TestUnpinnedDepsWarningEscapesControlCharacters(t *testing.T) {
 // is guarded behind "--" in the command part of the warning, exactly as the
 // other lock-update hints guard it.
 func TestUnpinnedDepsWarningGuardsLeadingDashName(t *testing.T) {
-	w := unpinnedDepsWarning("--all.yaml", []string{"https://example.com/a"}, "", "/harness/code.yaml", "")
+	w := unpinnedDepsWarning("--all.yaml", []string{"https://example.com/a"}, "")
 	if !strings.Contains(w, "run fullsend lock --update --fullsend-dir '' -- '--all.yaml'") {
 		t.Errorf("warning does not guard the leading-dash name:\n%s", w)
 	}

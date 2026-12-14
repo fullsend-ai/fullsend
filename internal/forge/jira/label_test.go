@@ -114,3 +114,77 @@ func TestRemoveIssueLabel(t *testing.T) {
 		})
 	}
 }
+
+func TestLabelExists(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		label string
+		want  bool
+		pages int
+	}{
+		{"first page", "triaged", true, 1},
+		{"later page", "needs-info", true, 2},
+		{"exact match only", "Triaged", false, 2},
+		{"absent", "missing", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var starts []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/rest/api/3/label", r.URL.Path)
+				assert.Equal(t, "1000", r.URL.Query().Get("maxResults"))
+				start := r.URL.Query().Get("startAt")
+				starts = append(starts, start)
+				if start == "0" {
+					fmt.Fprint(w, `{"values":["bug","triaged"],"isLast":false}`)
+					return
+				}
+				assert.Equal(t, "2", start)
+				fmt.Fprint(w, `{"values":["needs-info"],"isLast":true}`)
+			}))
+			defer server.Close()
+			client, err := New("token", WithBaseURL(server.URL))
+			require.NoError(t, err)
+			got, err := client.LabelExists(context.Background(), tc.label)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			assert.Len(t, starts, tc.pages)
+		})
+	}
+}
+
+func TestLabelExists_Errors(t *testing.T) {
+	t.Run("refused", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"errorMessages":["denied"]}`)
+		}))
+		defer server.Close()
+		client, err := New("token", WithBaseURL(server.URL))
+		require.NoError(t, err)
+		_, err = client.LabelExists(context.Background(), "triaged")
+		require.Error(t, err)
+		assert.True(t, forge.IsForbidden(err))
+	})
+	t.Run("empty page ends the listing", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"values":[],"isLast":false}`)
+		}))
+		defer server.Close()
+		client, err := New("token", WithBaseURL(server.URL))
+		require.NoError(t, err)
+		got, err := client.LabelExists(context.Background(), "triaged")
+		require.NoError(t, err)
+		assert.False(t, got)
+	})
+	t.Run("pagination limit", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"values":["bug"],"isLast":false}`)
+		}))
+		defer server.Close()
+		client, err := New("token", WithBaseURL(server.URL))
+		require.NoError(t, err)
+		_, err = client.LabelExists(context.Background(), "triaged")
+		require.ErrorIs(t, err, forge.ErrPaginationLimit)
+	})
+}

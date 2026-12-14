@@ -51,6 +51,9 @@ openshell:                           # OpenShell sandbox profiles
   profiles:
     - https://example.com/profile.yaml#sha256=abc...
 
+# ── Preflight (host-dependency gate, ADR 0129) ────────────────
+preflight_check: 'python3 -c "import jsonschema"'  # Literal sh -c command (NOT a script path); host-dependency gate, runs once before pre_script and sandbox creation
+
 # ── Scripts (local paths only) ────────────────────────────────
 pre_script: scripts/pre-my-agent.sh
 post_script: scripts/post-my-agent.sh
@@ -66,7 +69,7 @@ privilege_levels:
 # ── Validation ────────────────────────────────────────────────
 validation_loop:
   script: scripts/validate-output-schema.sh
-  preflight_check: 'python3 -c "import jsonschema"'  # Literal sh -c command (NOT a script path); runs before sandbox creation in the allowlisted preflight environment
+  preflight_check: 'python3 -c "import jsonschema"'  # ⚠ Deprecated: use the top-level preflight_check. Literal sh -c command (NOT a script path); runs before sandbox creation in the allowlisted preflight environment
   max_iterations: 2
   feedback_mode: append              # "none" (default) or "append" — append the
                                      # previous validation feedback to the agent
@@ -118,8 +121,8 @@ overlays:
   env:
     runner:
       GH_TOKEN: "${GH_TOKEN}"
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
 - when: 'runtime.forge == "github"'
   pre_script: scripts/pre-gh.sh
   post_script: scripts/post-gh.sh
@@ -138,6 +141,7 @@ overlays:
 
 # ── Security ──────────────────────────────────────────────────
 security:
+  enabled: true                     # false disables sandbox security hooks
   fail_mode: closed                  # "closed" (default) or "open"
 ```
 
@@ -202,17 +206,72 @@ harness keeps the child's own declaration — an absent child stays absent
 (version `1`).
 See [ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md).
 
+**`preflight_check`** — A single eager host-dependency gate for `pre_script`,
+`post_script`, and `validation_loop`
+([ADR 0129](../ADRs/0129-extend-preflight-coverage-to-pre-and-post-scripts.md)).
+The value is a literal command, executed verbatim via `sh -c` on the host
+with no working directory set, so relative paths resolve against the
+runner's working directory. It is never fetched or staged the way
+`pre_script` is — a value like `scripts/check.sh` runs as command text, not
+as a delivered file; inline a self-contained probe such as
+`python3 -c "import jsonschema"` instead (lint flags a bare path-like
+value; [ADR 0128](../ADRs/0128-preflight-check-literal-command.md)). The
+check runs exactly once per run, before `pre_script` (when present), before
+sandbox creation and repository checkout, and before any nested
+`validation_loop.preflight_check`; a nonzero exit or a timeout (30 seconds)
+stops the run before all of them — and before a pre-script skip decision,
+so the gate intentionally probes post-script dependencies even on runs the
+pre-script would skip. An absent, empty, or whitespace-only value means no
+gate: run behavior is unchanged.
+
+The command runs in the same minimal allowlisted environment as the nested
+check: the host `PATH`, `HOME`, and `TMPDIR` (when set), the runner-forced
+`FULLSEND_DIR` and `PYTHONDONTWRITEBYTECODE`, and non-credential variables
+declared under `env.runner`/`runner_env` — nothing else is inherited from
+the process environment, and credential names (forge, mint, and provider
+tokens, runner secrets, and the OIDC/trigger names) are excluded even when
+declared. Plain `${VAR}` references are validated and expanded before any
+shell executes: a reference to a name outside that environment fails the
+run beforehand, naming the variable (never its value); a runner-secret
+name is refused at harness validation. On failure or timeout, diagnostics
+carry only redacted command text and output. The brace-form, bare-`$VAR`,
+and redaction semantics are those described under
+`validation_loop.preflight_check` below; the two fields share one executor.
+
+In `base:` composition the field merges as a scalar: a child's non-blank
+value replaces the base's, an absent, empty, or whitespace-only child
+inherits the base's, and values never append or combine. An overriding child check must therefore cover the
+dependencies of any inherited `pre_script`, `post_script`, or validation
+script still present in the composed harness, and of every script a
+matching overlay may select — the single top-level check gates whichever
+scripts the overlays selected. It is top level only — not a `ForgeConfig`
+field, so a `preflight_check:` key under `overlays:` or `forge:` is
+silently ignored.
+
+`validation_loop.preflight_check` is deprecated in favor of this field: the
+nested field still works, but lint emits a deprecation warning naming the
+top-level replacement, and removal is separately gated
+([ADR 0127](../ADRs/0127-harness-schema-versioning-and-field-types.md)).
+During migration, when both fields are set both checks run before `pre_script`
+and sandbox creation, sequentially: the top-level check first, then — only if
+it passed — the nested check in its previous position. A failing top-level
+check prevents the nested check from running at all. A harness that sets only
+the nested field behaves exactly as before: the nested check still runs
+immediately before sandbox creation, exactly where it ran before this field
+existed.
+
 **`validation_loop.feedback_mode`** — Controls how validation feedback reaches the agent for its next iteration. `none` (default): no feedback; `append`: the previous iteration's validation feedback is appended to the agent prompt on retry. See [Configuring agent behavior](../guides/user/customizing-agents.md) for examples.
 
 **`validation_loop.max_iterations`** — The maximum number of agent runs in one invocation (default 1). An unsuccessful iteration may be retried; an iteration the runner killed at `timeout_minutes` is not retried. See [`fullsend run` § Budget and deadline](../cli/run.md#budget-and-deadline) and [ADR 0105](../ADRs/0105-timed-out-iteration-ends-the-run.md).
 
-**`validation_loop.preflight_check`** — A host-dependency probe run before sandbox creation as a literal `sh -c` command ([ADR 0128](../ADRs/0128-preflight-check-literal-command.md)). It uses the host process's working directory and is not resolved through the resource-fetch pipeline. Prefer a self-contained probe such as `python3 -c "import jsonschema"`; a relative script command works only if its file is present in that host working directory. The probe runs in a minimal allowlisted environment: the host `PATH`, `HOME`, and `TMPDIR` (when set), the runner-forced `FULLSEND_DIR` and `PYTHONDONTWRITEBYTECODE`, and non-credential variables declared under `env.runner`/`runner_env` — nothing else is inherited from the process environment. Credential names (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, the minted role tokens `PUSH_TOKEN` and `REVIEW_TOKEN`, `FULLSEND_FORGE_TOKEN`, `FULLSEND_FETCH_TOKEN`, `FULLSEND_GITLAB_*` role tokens, `OPENAI_API_KEY`, `GH_WORKFLOW_TOKEN`, and the OIDC/trigger/runner-secret names) are excluded even when declared under `env.runner`. The runner-owned bot-role helper names `FULLSEND_BOT_ROLE_URL`, `FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are excluded the same way even though they are not all credentials: a harness-declared value for them must not reach a preflight command (see [Bring your own agent](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)). Plain `${VAR}` references are validated and expanded before the command runs: a plain reference to a name outside the allowlisted environment fails the run before any shell executes, naming the variable (never its value) and pointing to the allowlist and the `env.runner` declaration channel. Non-plain brace forms such as `${VAR:-default}` are not validated and silently expand to empty rather than failing the run. On failure or timeout, diagnostics carry only redacted command text and output. When the command contains no `${...}` reference, bare `$VAR` references are left to the shell, where every non-allowlisted name is unset; once a brace reference is present, bare references are also resolved against the preflight environment before the shell runs, and a bare reference to a name outside it expands to empty, matching the shell's unset semantics.
+**`validation_loop.preflight_check`** — **Deprecated:** use the top-level `preflight_check` above instead (see its entry for the deprecation warning, migration ordering, and removal gate). A host-dependency probe run before sandbox creation as a literal `sh -c` command ([ADR 0128](../ADRs/0128-preflight-check-literal-command.md)). It uses the host process's working directory and is not resolved through the resource-fetch pipeline. Prefer a self-contained probe such as `python3 -c "import jsonschema"`; a relative script command works only if its file is present in that host working directory. The probe runs in a minimal allowlisted environment: the host `PATH`, `HOME`, and `TMPDIR` (when set), the runner-forced `FULLSEND_DIR` and `PYTHONDONTWRITEBYTECODE`, and non-credential variables declared under `env.runner`/`runner_env` — nothing else is inherited from the process environment. Credential names (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`, the minted role tokens `PUSH_TOKEN` and `REVIEW_TOKEN`, `FULLSEND_FORGE_TOKEN`, `FULLSEND_FETCH_TOKEN`, `FULLSEND_GITLAB_*` role tokens, `OPENAI_API_KEY`, `GH_WORKFLOW_TOKEN`, and the OIDC/trigger/runner-secret names) are excluded even when declared under `env.runner`. The runner-owned bot-role helper names `FULLSEND_BOT_ROLE_URL`, `FULLSEND_BOT_ROLE_TOKEN` and `FULLSEND_ENTITY_ID` are excluded the same way even though they are not all credentials: a harness-declared value for them must not reach a preflight command (see [Bring your own agent](../guides/user/bring-your-own-agent.md#resolving-a-comments-bot-role)). Plain `${VAR}` references are validated and expanded before the command runs: a plain reference to a name outside the allowlisted environment fails the run before any shell executes, naming the variable (never its value) and pointing to the allowlist and the `env.runner` declaration channel. Non-plain brace forms such as `${VAR:-default}` are not validated and silently expand to empty rather than failing the run. On failure or timeout, diagnostics carry only redacted command text and output. When the command contains no `${...}` reference, bare `$VAR` references are left to the shell, where every non-allowlisted name is unset; once a brace reference is present, bare references are also resolved against the preflight environment before the shell runs, and a bare reference to a name outside it expands to empty, matching the shell's unset semantics.
 
 **`env.runner`** — Variables passed to host-side scripts (`pre_script`, `post_script`,
 and `validation_loop.script`), layered over the `fullsend run`
-process environment. (`validation_loop.preflight_check` also reads `env.runner`
-declarations, but atop its own allowlisted environment — see above, not the
-process environment.) These names are **not** inherited from that environment:
+process environment. (The preflight checks — top-level `preflight_check` and
+`validation_loop.preflight_check` — also read `env.runner` declarations, but
+atop their own allowlisted environment; see above, not the process
+environment.) These names are **not** inherited from that environment:
 
 - the Jira repository secrets `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL`,
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`;
@@ -228,7 +287,7 @@ process environment.) These names are **not** inherited from that environment:
 
 A script receives the Jira secrets, the reserved Jira names and the OTLP headers only when the
 harness declares them under `env.runner`, for example
-`FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
+`JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The bot-role helper names are the exception: an
 `env.runner` entry with a literal value for one is dropped, and `fullsend run` injects the names
 itself when it starts the helper, so declaring one delivers nothing. A `${...}` reference to
 `FULLSEND_BOT_ROLE_URL` or `FULLSEND_BOT_ROLE_TOKEN` also fails run validation (and
@@ -242,8 +301,32 @@ own Jira client and trace export. Earlier releases passed them to every script. 
 when the variable is unset, and an `env.runner` entry for it that resolves empty is omitted, so
 the script sees no variable rather than an empty one. `FULLSEND_JIRA_CLIENT_ID` and
 `FULLSEND_JIRA_CLIENT_SECRET` (a service account's OAuth 2.0 credential) are optional the same
-way, and `FULLSEND_JIRA_TOKEN` is optional too while the client credentials are set. A harness can
-therefore declare both credential types. Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
+way, and `FULLSEND_JIRA_TOKEN` is optional too while the complete client-credential pair is
+mapped under `env.runner`: a pair present only in the `fullsend run` process environment never
+reaches the pre-script and does not count. A harness can
+therefore declare both credential types. On a run that did not originate from
+Jira (GitHub, GitLab, Forgejo, or an unknown source), `FULLSEND_JIRA_TOKEN`
+is optional even without client credentials unless the harness opts in to filing results in Jira
+or the run is a retro run with a Jira issue `ORIGINATING_URL`. A Jira issue URL alone does not
+require credentials for other roles. The opt-in is either a `FULLSEND_TRACKER: jira` declared in
+`env.runner` (or the deprecated top-level `runner_env`), which always counts, or one inherited
+from the environment the scripts receive, such as a GitLab project CI/CD variable. An inherited
+opt-in counts only when the harness also maps a Jira credential under `env.runner`: an entry for
+`JIRA_TOKEN`, `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that maps no
+Jira credential is not gated by an inherited `FULLSEND_TRACKER=jira`, so a workflow- or
+GitLab-project-level variable does not make the token required for an unrelated agent. Where
+the token is optional, an absent reference resolves empty and the entry is dropped instead of
+aborting the run (#9860). The opt-in is checked against the
+script environment, so the credential must be mapped under `env.runner` — a `JIRA_TOKEN` entry,
+or both `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`; a `FULLSEND_JIRA_TOKEN` entry
+on its own does not satisfy it (the scripts pass only `JIRA_TOKEN` to their auth selector), and a
+value that exists only in the `fullsend run` process environment does not reach the pre-script. A
+harness with the retro role (`role: retro`, the field dispatch keys its Jira credential
+forwarding on) that also sets `RETRO_MODE: summary_only` files no issue and skips every Jira
+requirement on a run that originates from the forge, so it is not treated as a filing opt-in
+there and its `${JIRA_BASE_URL}` reference resolves empty instead of failing validation; a run
+that started from a Jira issue still posts its summary back to that issue and keeps the opt-in.
+Scripts always run with `PYTHONDONTWRITEBYTECODE=1`,
 overriding any `env.runner` value, so bytecode never breaks the hash-verified fetch cache.
 
 Outside `env.runner`, the Jira repository secrets expand as follows:
@@ -348,7 +431,23 @@ keys](../cli/run.md#reserved-envsandbox-keys).
 
 **`agent_input`** — A local directory, not a file. When a URL `base:` harness declares it, the inherited value is cleared rather than fetched; supply the directory in the child harness if needed. See [Harness field semantic types](../contributing/harness-fields.md#semantic-types-adr-0127).
 
-**`host_files[].dest`** — An absolute path under `/sandbox/` or `/tmp/`. Paths the runner writes or puts on `PATH` ahead of the image are refused when the harness loads: `/sandbox/workspace/.env`, the runner and runtime binaries in `/sandbox/workspace/bin` (`claude`, `codex`, `pi`, `opencode`, `fullsend`, `fullsend-check-output`), and anything under `/sandbox/claude-config`, `/sandbox/codex-config`, `/sandbox/pi-config`, `/sandbox/workspace/.fullsend`, `/sandbox/workspace/.security`, `/sandbox/.venv` or `/sandbox/go/bin`. A `dest` containing a `..` path component is refused as well. The same rule applies to `host_files` under `overlays:`, `forge:` and inherited from `base:`. On Claude and pi runs `/sandbox/workspace/bin` is last on the agent's `PATH`, so a file there adds a command but does not replace one the image provides. Codex and OpenCode runs restore the `PATH` from before `.env`, so `/sandbox/workspace/bin` and `.env.d` additions are not on the codex or OpenCode agent's `PATH`. See [Adding executables](../guides/user/customizing-agents.md#adding-executables).
+**`host_files[].dest`** — An absolute path under `/sandbox/` or `/tmp/`. Paths
+the runner writes or puts on `PATH` ahead of the image are refused when the
+harness loads: `/sandbox/workspace/.env`, the runner and runtime binaries in
+`/sandbox/workspace/bin` (`claude`, `codex`, `pi`, `opencode`, `fullsend`,
+`fullsend-check-output`), and anything under `/sandbox/claude-config`,
+`/sandbox/codex-config`, `/sandbox/pi-config`, `/sandbox/opencode-config`,
+`/sandbox/workspace/.fullsend`, `/sandbox/workspace/.security`,
+`/sandbox/.venv` or `/sandbox/go/bin`. A `dest` containing a `..` path
+component is refused as well. These reservations apply regardless of the selected
+runtime. The same rule applies to `host_files` under
+`overlays:`, `forge:` and inherited from `base:`. On Claude and pi runs
+`/sandbox/workspace/bin` is last on the agent's `PATH`, so a file there adds a
+command but does not replace one the image provides. Codex restores the `PATH`
+from before `.env`, so workspace-bin and `.env.d` additions are not on the
+Codex agent PATH. OpenCode Bash tool calls append `/sandbox/workspace/bin` to a
+fixed trusted system PATH but do not inherit `.env.d` PATH additions. See
+[Adding executables](../guides/user/customizing-agents.md#adding-executables).
 
 **`host_files[].allow_durable`** — Allows the entry to mount a credential that
 this run did not issue and cannot revoke. Once such a credential is in the
@@ -463,6 +562,8 @@ runtimes.
 **`policy`** — Path or pinned URL of the sandbox policy. Required at `fullsend run`; fullsend ships no default. A child that omits `policy:` still passes if it inherits one from `base:`. A local file that unmarshals to no fields (comments only) is rejected with the path named. Commit a copy of the fleet policy from [fullsend-ai/agents](https://github.com/fullsend-ai/agents), or set `policy:` to its URL with a `#sha256=` hash under `allowed_remote_resources`; `fullsend agent new` writes both the file and the field for a new agent.
 
 **`timeout_minutes`** — Wall-clock budget for one agent iteration, default 30. The runner ends the iteration and sweeps the processes the agent left running in the sandbox (best effort) when it is spent, and a killed iteration ends the run with `agent timed out after <elapsed> without completing (timeout: <budget>)` unless its output validates anyway. Before every iteration the runner writes the budget as `FULLSEND_TIMEOUT_MINUTES`, the kill time as `FULLSEND_ITERATION_DEADLINE` (Unix seconds), and the current agent span as `TRACEPARENT` into the agent's environment — see [`fullsend run` § Budget and deadline](../cli/run.md#budget-and-deadline). Those names are reserved: an `env.sandbox` entry with any of them is dropped. The full reserved set, and the inventory of what the runner injects, is the generated [sandbox environment contract](../normative/sandbox-env/v1/README.md).
+
+**`security.enabled`** — Enables sandbox security hooks. It defaults to `true`; `false` disables the hooks for runtimes that permit it. OpenCode requires `true` for every role because its native hook adapter enforces the shared security controls. See [OpenCode](../runtimes/opencode.md#troubleshooting) for migration guidance.
 
 **`security.fail_mode`** — Determines what happens when a pre-run security scan finds issues or fails to complete. `closed` (default): the run aborts on scan failure or critical findings. `open`: the run continues with a warning. Omitting the `security` block is equivalent to `fail_mode: closed`.
 
@@ -613,7 +714,7 @@ A pi-format entry must also satisfy pi's own loader rule:
 
 **`allow_ci_variable_credential`** — Set to `true` (default `false`) to print the GitLab CI/CD-variable credential line as info instead of a warning. Use it when a credential has no keyless replacement yet. Other forges ignore it. **Top level only**: a key under `overlays:`/`forge:` is silently ignored. **Not inherited** from `base:`, so a base harness cannot silence the warning for its children. For a stock agent, set it in a local child harness; see [Configuration with `base:` composition](../guides/user/customizing-agents.md#configuration-with-base-composition). For the message text and what counts, see [GitLab Role Credentials](../contributing/gitlab-role-credentials.md#provider-credentials-from-cicd-variables).
 
-**`api_servers`** — Planned host-side HTTP servers outside the sandbox, exposed to it via port forwarding; server startup is not yet implemented. The intended design would keep API credentials on the trusted runner rather than inside the sandbox.
+**`api_servers`** — Planned host-side HTTP servers outside the sandbox, exposed to it via port forwarding; server startup is not yet implemented. The intended design would keep API credentials on the trusted runner rather than inside the sandbox. A relative `script` resolves like the other host-side scripts: a local harness's entry resolves against the `.fullsend` configuration root, and a `base:` harness fetched via URL has its entry fetched from the base's source — under the same `allowed_remote_resources` and integrity rules as the other base paths — with the composed harness naming the cached copy. A harness fetched directly from a URL, with no `base:`, also has its `script` entry fetched from its own source under the same rules. `fullsend lock` records the script as a dependency and lock replay restores it.
 
 ## Reserved `env.sandbox` names
 
@@ -838,6 +939,7 @@ More-specific entries go last so they override broader defaults.
 | Scalars (`model`, `pre_script`, `policy`, `image`, etc.) | Child wins if non-empty |
 | `readonly_repo` | Child wins if set, including `false`; inherited when absent. Top-level only — a `readonly_repo` key under `overlays:`/`forge:` is silently ignored |
 | `schema_version` | NOT inherited — the merged harness keeps the child's own declaration (absent stays absent, version `1`). Every composed `base:` layer must share one effective version, or the load fails naming both versions and the layer. Top-level only — a `schema_version` key under `overlays:`/`forge:` is silently ignored |
+| `preflight_check` | Child wins if non-blank; an absent, empty, or whitespace-only child inherits the base value — never appended or combined. Top level only — not a `ForgeConfig` field, so this merge applies only to `base:` composition; an `overlays:`/`forge:` entry is silently ignored |
 | `skills` | Merged with deduplication by skill identity (declared `SKILL.md` name when on disk, otherwise basename). Child overrides a matching base entry; sibling nested dirs that share a leaf name are kept; two entries with one identity in a single list are both kept and fail at bootstrap; when a child entry replaces a base entry, their per-file override maps merge (child keys win); a map-form child entry whose path has no `SKILL.md` keeps the base entry's source (and, with no other match, the one pinned-URL base entry of its name; two or more such entries are an error that asks for the full base URL as the map key) |
 | `providers`, `openshell.profiles` | Concatenated (base + child); also applies per matched overlay |
 | `plugins`, `api_servers` | Concatenated (base + child); each entry keeps its own `env`/`pi` |
@@ -863,9 +965,9 @@ agent: agents/triage.md              # → {base}/agents/triage.md
 agent: https://raw.githubusercontent.com/org/repo/<sha>/agents/lint.md#sha256=abc...
 ```
 
-**Scripts are local-only** — `pre_script`, `post_script`, and `validation_loop.script` must be local paths (they run on the trusted runner). Exception: scripts declared in a `base` harness fetched via URL are allowed.
+**Scripts are local-only** — `pre_script`, `post_script`, `validation_loop.script`, and `api_servers[].script` must be local paths (they run on the trusted runner). Exception: scripts declared in a harness fetched via URL are allowed — the loader fetches them from the harness's source under the same allowlist and integrity rules, and the loaded harness names the cached copy.
 
-**`validation_loop.preflight_check` is a command, not a script resource** — The runner validates `${VAR}` references against the preflight allowlist environment (host `PATH`/`HOME`/`TMPDIR`, runner-forced `FULLSEND_DIR`/`PYTHONDONTWRITEBYTECODE`, and `env.runner` declarations), expands them, and passes the result to `sh -c` on the host; it does not fetch or stage a file named by the command. A reference outside that environment — including any credential name, whether inherited from the process environment or declared under `env.runner` — fails the run before the command executes. Do not interpolate untrusted values, even within shell quotes: on failure or timeout the diagnostics embed the command and output with declared secret values redacted.
+**`preflight_check` (top level) and `validation_loop.preflight_check` are commands, not script resources** — The runner validates `${VAR}` references against the preflight allowlist environment (host `PATH`/`HOME`/`TMPDIR`, runner-forced `FULLSEND_DIR`/`PYTHONDONTWRITEBYTECODE`, and `env.runner` declarations), expands them, and passes the result to `sh -c` on the host; it does not fetch or stage a file named by the command. A reference outside that environment — including any credential name, whether inherited from the process environment or declared under `env.runner` — fails the run before the command executes. Do not interpolate untrusted values, even within shell quotes: on failure or timeout the diagnostics embed the command and output with declared secret values redacted.
 
 ## See also
 

@@ -29,6 +29,11 @@ fullsend
 │       ├── --level <name>                   #   Privilege level (read or write; default: write)
 │       ├── --mint-url <url>                 #   Mint service URL ($FULLSEND_MINT_URL)
 │       └── --audience <string>              #   OIDC audience (default: fullsend-mint)
+├── journal <operation>                      # Explicit protected-host recovery journal
+│   ├── initialize                           # Create only on a pre-provisioned protected branch
+│   ├── read | admit | claim                  # Inspect or admit work and acquire ownership
+│   ├── renew | release | update | rebind     # Fenced lease and state transitions
+│   └── intent | effect | spend               # Record effects and persistent budget consumption
 ├── inference                                # Inference credentials (GCP Vertex, OpenAI)
 │   ├── provision    <org|owner/repo|group/project> # Create WIF pool/provider for Agent Platform
 │   │   ├── --forge <github|gitlab>          #   Forge whose CI identities the provider trusts (default: github)
@@ -165,11 +170,22 @@ fullsend
 │   ├── --version <tag>                      #   Release to install (default: latest)
 │   └── --dry-run                            #   Report the update without downloading
 ├── issues                                   # Read and write issue content across trackers
-│   ├── get                                  #   Read issue content (title, type, body, comments, labels, Jira custom fields)
+│   ├── get                                  #   Read issue content and context (title, type, body, comments, labels, state, status, people, parent, links, Jira custom fields)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
 │   │   ├── --number <int>                   #     Issue number
-│   │   └── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --fields <ids>                   #     Jira custom field IDs (customfield_<digits>) to include under custom_fields (Jira only)
+│   │   ├── --max-comments <int>             #     Keep only the newest N comments (0: all)
+│   │   ├── --max-body-chars <int>           #     Clip the body to N characters (0: no limit)
+│   │   └── --max-comment-chars <int>        #     Clip each comment body to N characters (0: no limit)
+│   ├── find-duplicates                      #   Find issues whose title exactly matches --title (exit 15 when incomplete without a match)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --project <project>              #     Project: owner/repo, GitLab project path, or Jira key
+│   │   ├── --title <string>                 #     Title to look for
+│   │   ├── --state <state>                  #     open, closed, or all (default all)
+│   │   ├── --max-candidates <int>           #     Most candidates to read (default 1000, max 10000)
+│   │   ├── --connection <name>              #     Named connection whose base_url applies (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, connection settings)
 │   ├── create                               #   Create an issue (prints number, key, URL as JSON)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -179,6 +195,14 @@ fullsend
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
+│   ├── move                                 #   Move an issue to another GitHub or GitLab repository (close-and-recreate)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github or gitlab
+│   │   ├── --source <owner/repo#n>          #     Source issue
+│   │   ├── --target <owner/repo>            #     Destination repository (must be an allowed destination)
+│   │   ├── --method <method>                #     close-and-recreate (default); native is not implemented
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply
+│   │   ├── --dry-run                        #     Print the plan as JSON without moving
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker and allowed_targets)
 │   ├── post-comment                         #   Post a marked comment on an issue
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
@@ -197,10 +221,13 @@ fullsend
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
 │   │   ├── --number <int>                   #     Issue number
 │   │   ├── --label <name>                   #     Label to add
+│   │   ├── --only-if-exists                 #     Add only a label the tracker already knows; otherwise exit 13 unchanged
+│   │   ├── --color <hex>                    #     Color for a label definition this command creates (GitHub/GitLab)
+│   │   ├── --description <text>             #     Description for a label definition this command creates (GitHub/GitLab)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
-│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); same flags as add-label
+│   ├── remove-label                         #   Remove a label, keeping the others (idempotent); add-label's flags without --only-if-exists, --color, --description
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
 │   │   ├── --number <int>                   #     Issue number
@@ -208,6 +235,36 @@ fullsend
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── list-components                      #   Print a Jira project's components as JSON (github/gitlab exit 14)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components
+│   │   ├── --project <key>                  #     Jira project key
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── add-component                        #   Add a defined Jira project component, keeping the others (idempotent)
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to add, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── remove-component                     #   Remove a Jira component, keeping the others (idempotent); same flags as add-component
+│   │   ├── --tracker <tracker>              #     Tracker backend; only jira has components (github/gitlab exit 14)
+│   │   ├── --project <key>                  #     An allowed Jira project key
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --component <name>               #     Component to remove, matched exactly
+│   │   ├── --token <token>                  #     Rejected for Jira; Jira uses runner credentials
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
+│   ├── get-fields                           #   Print typed issue fields as JSON, several per call (jira, github, gitlab)
+│   │   ├── --tracker <tracker>              #     Tracker backend: jira, github, or gitlab
+│   │   ├── --project <key|path>             #     Jira project key, GitHub owner/repo, or GitLab full project path
+│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, date, or string/select (default: the field's own type)
+│   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property; GitHub issue body block; GitLab description block)
+│   │   ├── --github-project <owner/n>       #     GitHub only: use this project's fields instead of native issue fields
+│   │   ├── --token <token>                  #     GitHub or GitLab token override; rejected for Jira (runner credentials)
+│   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
+│   ├── set-fields                           #   Set typed issue fields, several per call, keeping the others (idempotent); exit 15 undefined, 16 invalid
+│   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -217,9 +274,38 @@ fullsend
 │       ├── --transition <name>              #     Exact Jira transition name
 │       ├── --status <name>                  #     Exact Jira destination status
 │       ├── --resolution <id-or-name>        #     Jira resolution allowed by the transition
+│       ├── --if-issue-type <name-or-id,...>  #     Jira-only allowlist; a mismatch skips the transition and comment
 │       ├── --comment <text>                 #     Optional Markdown explanation
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
 │       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
+├── jira                                      # Jira project configuration for the Jira gateway
+│   ├── --jira-url <url>                      #   Jira site URL (persistent on the group, required by every subcommand; no config file is read)
+│   ├── grant                                 #   Manage the fullsend.grants project entity property
+│   │   ├── add <project-key>                 #     Grant a repository access to a Jira project (merges)
+│   │   │   ├── --property-key <key>          #       Grants property key (default fullsend.grants; must match the gateway's grants_property_key)
+│   │   │   ├── --repository <owner/name>     #       Granted repository (e.g. acme/widget)
+│   │   │   ├── --repository-id <id>          #       Repository's numeric database ID
+│   │   │   ├── --repository-owner-id <id>    #       Repository owner's numeric database ID
+│   │   │   ├── --level <read|write>          #       Access level through the gateway
+│   │   │   ├── --force                       #       Change a repository granted at other values, or overwrite an unreadable property
+│   │   │   └── --dry-run                     #       Print what would change without writing
+│   │   ├── show <project-key>                #     Print the project's grants, validating their shape
+│   │   │   └── --property-key <key>          #       Grants property key (default fullsend.grants)
+│   │   └── remove <project-key>              #     Remove one repository's grant
+│   │       ├── --property-key <key>          #       Grants property key (default fullsend.grants)
+│   │       ├── --repository <owner/name>     #       Granted repository to remove (required)
+│   │       └── --dry-run                     #       Print what would change without writing
+│   └── service-account                       #   Gateway service account's project role membership
+│       ├── add <project-key>                 #     Add the service account to a project role
+│       │   ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│       │   ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
+│       │   ├── --role <name>                 #       Project role (default Developers, matched case-insensitively; must grant Browse Projects, and write permissions for write grants)
+│       │   └── --dry-run                     #       Print what would change without writing
+│       └── remove <project-key>              #     Remove the service account from a project role
+│           ├── --email <email>               #       Service account's email, resolved to a Jira account (this or --account-id is required)
+│           ├── --account-id <id>             #       Service account's Jira account ID; skips the email lookup
+│           ├── --role <name>                 #       Project role holding the membership (default Developers, matched case-insensitively)
+│           └── --dry-run                     #       Print what would change without writing
 ├── post-review                              # Post PR/MR review comments (formal review is best-effort)
 │   ├── --forge <forge>                      #   Forge backend: github (default) or gitlab
 │   ├── --base-url <url>                     #   Forge instance URL (e.g. https://gitlab.example.com)
@@ -518,6 +604,18 @@ Linux binary resolution for `fullsend run` and vendoring lives in `internal/bina
 | `ResolveForVendor` | Cross-compile → matching release (released CLI only) → fail (no latest) |
 | `ResolveExplicit` | Validate linux/{arch} ELF for `--fullsend-binary` |
 
+Cross-compiled binaries are built with `-trimpath` and `-ldflags "-s -w"`.
+The vendoring cross-compile also sets the `fullsend_runner` build tag
+(`binary.RunnerBuildTag`). With that tag, `internal/cli/root_runner.go`
+leaves out the installer and admin commands (`admin`, `github`, `jira`, `mint`,
+`repos`, `self-update`), which workflows and agents never run from
+`.fullsend/bin/fullsend`. This keeps the vendored binary under the GitHub
+blob API's single-request size limit
+([#10287](https://github.com/fullsend-ai/fullsend/issues/10287)). A source
+tree that predates the tag builds the full CLI. The release-download
+fallback still vendors the full release binary. When an upload goes over
+the limit, `createBlobFromFile` reports the file size and the limit.
+
 `fullsend self-update` (`internal/selfupdate`) uses the release helpers in
 `internal/binary` (`ResolveLatestReleaseTag`, `FetchReleaseFile`,
 `ChecksumForAsset`, `ExtractFullsendFromTarGz`) for the current OS and
@@ -644,13 +742,14 @@ Vendoring commit messages use title + body (upload and stale delete). `admin ins
 │  │    --verbose                             │                   │
 │  │    --output-format stream-json           │                   │
 │  │    [--settings {hooksSettingsPath}]      │                   │
+│  │    --disallowedTools {deniedTools}       │                   │
 │  │    --model {model}                       │                   │
 │  │    --effort {effort}                     │                   │
 │  │    --agent {agent}                       │                   │
 │  │    --dangerously-skip-permissions        │                   │
 │  │    'Run the agent task'                  │                   │
 │  │                                          │                   │
-│  │ Background: OIDC token refresh every 4m  │                   │
+│  │ Background: OIDC refresh about every 4m  │                   │
 │  └──────────┬───────────────────────────────┘                   │
 │             ▼                                                   │
 │  ┌──────────────────┐                                           │
@@ -783,6 +882,8 @@ details, see [Agent runtimes](../../runtimes.md).
 | `ExecStreamReader()` | `openshell sandbox exec ...` | Streaming stdout reader |
 | `Upload()` | `openshell sandbox upload ...` | Copy files into sandbox |
 | `UploadDir()` | tar -czf + Upload + Exec extract | Copy directory preserving symlinks |
+| `UploadDirs()` | One archive + Upload + Exec extract | Copy several directories (the harness skills) in one round trip |
+| `UploadFiles()` | One uncompressed tar + Upload + Exec extract and `mv` | Copy several files to exact paths, with their modes, in one round trip (the fullsend binary, hook scripts, persona files, the `.env`, output schema and host files, and the Codex, pi and OpenCode bootstrap files) |
 | `Download()` | `openshell sandbox download ...` | Copy files out of sandbox |
 | `SafeDownload()` | Staged download + sanitize | Retry into a fresh staging directory, remove unsupported symlinks, hook entries and per-worktree config, rebuild Git configuration, remove ancestry overrides, restore host settings and the storage format, reject redirecting or unsupported Git layouts, then publish the sanitized tree |
 | `CollectLogs()` | Download logs dir | Extract sandbox logs |
@@ -1075,10 +1176,19 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/inference_openai.go` | ~900 | OpenAI WIF enrolment: request document, reply import, status/exchange |
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
-| `internal/cli/issues.go` | ~971 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`) |
-| `internal/cli/issues_label.go` | ~333 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
-| `internal/cli/issues_target.go` | ~250 | `issues create` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
+| `internal/cli/issues.go` | ~1250 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`; move is in `issues_move.go`; labels are in `issues_label.go`; components are in `issues_component.go`) |
+| `internal/cli/issues_move.go` | ~220 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab) |
+| `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
+| `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
+| `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
+| `internal/cli/issues_field.go` | ~570 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`), `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
+| `internal/cli/issues_target.go` | ~250 | `issues create` and `issues move` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
+| `internal/cli/issues_from_url.go` | ~420 | Shared `--from-url` resolution for the single-issue `issues` commands: URL shape to tracker/project/number, the configured-instance check (exit code 12 before any request), explicit-flag conflicts, and the pull/merge request refusal (exit code 14) |
+| `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |
+| `internal/cli/jira_grant.go` | ~315 | `fullsend jira grant add/show/remove` — the `fullsend.grants` project entity property, an object of grants keyed by repository |
+| `internal/cli/jira_serviceaccount.go` | ~200 | `fullsend jira service-account add/remove` — the gateway service account's project role membership |
 | `internal/cli/tracker_client.go` | ~122 | Tracker client factory (GitHub/GitLab/Jira) |
+| `internal/cli/journal.go` | ~170 | Explicit protected-host journal operations and conservative conflict recovery |
 | `internal/cli/run.go` | ~1923 | Agent execution lifecycle |
 | `internal/mint/main.go` | ~95 | GCF token mint entry point (wiring only) |
 | `cmd/mint/` | ~285 | Standalone mint server (no GCP dependency) |

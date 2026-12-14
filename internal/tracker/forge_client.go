@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -24,6 +25,9 @@ type ForgeClient struct {
 	// are case-insensitive, but GitLab allows labels that differ only by
 	// case, so a GitLab client must compare names exactly.
 	exactLabels bool
+	// githubProject, when set, selects the GitHub project whose fields are
+	// the issue's visible fields (see WithGitHubProject).
+	githubProject *forge.GitHubProjectRef
 }
 
 // NewForgeClient returns a tracker.Client backed by fc.
@@ -68,14 +72,57 @@ func (c *ForgeClient) GetIssue(ctx context.Context, project string, number int) 
 	if err != nil {
 		return nil, wrapNotFound(err)
 	}
+	var reporter *Person
+	if issue.Author != "" {
+		reporter = &Person{Name: issue.Author}
+	}
+	assignees := make([]Person, len(issue.Assignees))
+	for i, login := range issue.Assignees {
+		assignees[i] = Person{Name: login}
+	}
 	return &Issue{
-		ID:     issue.ID,
-		Number: issue.Number,
-		Title:  issue.Title,
-		Body:   Body(issue.Body),
-		URL:    issue.URL,
-		Labels: issue.Labels,
+		ID:            issue.ID,
+		Number:        issue.Number,
+		Title:         issue.Title,
+		Body:          Body(issue.Body),
+		URL:           issue.URL,
+		Labels:        issue.Labels,
+		IsPullRequest: issue.IsPullRequest,
+		Confidential:  issue.Confidential,
+		State:         issue.State,
+		CreatedAt:     issue.CreatedAt,
+		UpdatedAt:     issue.UpdatedAt,
+		Reporter:      reporter,
+		Assignees:     assignees,
 	}, nil
+}
+
+// SearchIssuesByTitle implements TitleSearcher by splitting project into
+// owner/repo for the forge's issue search.
+func (c *ForgeClient) SearchIssuesByTitle(ctx context.Context, project string, q TitleQuery) (*TitleSearchResult, error) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.forge.SearchIssuesByTitle(ctx, owner, repo, forge.IssueTitleQuery{
+		Terms:      q.Terms,
+		State:      q.State,
+		MaxResults: q.MaxResults,
+	})
+	if err != nil {
+		return nil, wrapNotFound(err)
+	}
+	out := &TitleSearchResult{Issues: make([]Issue, len(res.Issues)), Complete: res.Complete}
+	for i, issue := range res.Issues {
+		out.Issues[i] = Issue{
+			ID:     issue.ID,
+			Number: issue.Number,
+			Title:  issue.Title,
+			URL:    issue.URL,
+			State:  issue.State,
+		}
+	}
+	return out, nil
 }
 
 // CreateIssue implements Client by splitting project into owner/repo for
@@ -234,6 +281,40 @@ func (c *ForgeClient) RemoveIssueLabel(ctx context.Context, project string, numb
 	return err
 }
 
+// LabelExists implements LabelCatalog by asking the forge whether the
+// repository or project has the label definition.
+func (c *ForgeClient) LabelExists(ctx context.Context, project, label string) (bool, error) {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return false, err
+	}
+	return c.forge.LabelExists(ctx, owner, repo, label)
+}
+
+// EnsureLabel implements LabelCatalog. It creates the label definition
+// with spec's metadata only when the forge does not have it; an existing
+// label, including one created concurrently between the check and the
+// create, is left unchanged.
+func (c *ForgeClient) EnsureLabel(ctx context.Context, project, label string, spec LabelSpec) error {
+	owner, repo, err := splitProject(project)
+	if err != nil {
+		return err
+	}
+	exists, err := c.forge.LabelExists(ctx, owner, repo, label)
+	if err != nil || exists {
+		return err
+	}
+	err = c.forge.CreateLabel(ctx, owner, repo, forge.LabelDefinition{
+		Name:        label,
+		Color:       spec.Color,
+		Description: spec.Description,
+	})
+	if errors.Is(err, forge.ErrAlreadyExists) {
+		return nil
+	}
+	return err
+}
+
 // AddIssueReaction implements Reactor by splitting project into owner/repo
 // for the underlying forge call.
 func (c *ForgeClient) AddIssueReaction(ctx context.Context, project string, number int, content string) (int64, error) {
@@ -301,16 +382,6 @@ func (c *ForgeClient) MinimizeSuperseded(ctx context.Context, project string, nu
 		fc = &forge.IssueComment{ID: id, Author: newest.Author, Body: string(newest.Body), HTMLURL: newest.HTMLURL}
 	}
 	supersede.Minimize(ctx, c.forge, owner, repo, number, marker, fc, printer)
-}
-
-// MoveIssue implements Mover. Both forge-backed trackers have a native
-// move — GitHub's GraphQL transferIssue mutation, GitLab's
-// POST /projects/:id/issues/:iid/move — but neither is exposed on
-// forge.Client yet, so there is nothing for this adapter to delegate to.
-// It reports ErrNotSupported rather than reporting a move it did not
-// perform.
-func (c *ForgeClient) MoveIssue(_ context.Context, sourceProject string, number int, targetProject string) (*MoveResult, error) {
-	return nil, fmt.Errorf("move issue %s#%d to %s: %w", sourceProject, number, targetProject, ErrNotSupported)
 }
 
 // wrapNotFound translates a forge.ErrNotFound-satisfying error into one

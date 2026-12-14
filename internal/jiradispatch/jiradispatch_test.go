@@ -4,13 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -130,6 +138,46 @@ func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleNone))
 	require.NoError(t, err)
 	assert.Empty(t, records)
+
+	// The gate refuses a nil event too, before any check reads it.
+	records, err = m.Match(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, records)
+}
+
+func TestMatcher_MatchJiraCommentStartsNothing(t *testing.T) {
+	// ADR 0096: on Jira a person asks for an agent by adding a label. A
+	// comment starts nothing there, neither the typed command the
+	// built-in triage trigger reads nor text a custom rule reads, and an
+	// edited comment (raw_action "updated") is a comment too. The same
+	// comment from GitHub or GitLab still starts both, and a Jira label
+	// still starts its agent.
+	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "comment_added" && has(event.transition.comment.command) && event.transition.comment.command == "/fs-triage"`}},
+		{Name: "custom", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "comment_added" && event.transition.comment.body.contains("acceptance")`}},
+		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: `event.transition.kind == "label_changed" && event.transition.label.name == "ready-to-code"`}},
+	}}
+	comment := func(system normevent.SourceSystem, rawAction string) *normevent.Event {
+		ev := normativeExample(t, "jira-fs-triage-comment.json")
+		ev.Source.System = system
+		ev.Source.RawAction = rawAction
+		ev.Actor.Role = normevent.RoleWrite
+		return ev
+	}
+
+	for _, rawAction := range []string{"created", "updated"} {
+		records, err := m.Match(context.Background(), comment(normevent.SystemJira, rawAction))
+		require.NoError(t, err)
+		assert.Empty(t, records, "a Jira comment (%s) starts no agent", rawAction)
+	}
+	for _, system := range []normevent.SourceSystem{normevent.SystemGitHub, normevent.SystemGitLab} {
+		records, err := m.Match(context.Background(), comment(system, "created"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"triage", "custom"}, agents(records), "a %s comment still starts an agent", system)
+	}
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"code"}, agents(records), "a Jira label still starts an agent")
 }
 
 type fakeEventPipelineDispatcher struct {
@@ -189,4 +237,259 @@ func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
 			assert.Nil(t, fake.event, "no pipeline dispatch for an invalid payload")
 		})
 	}
+}
+
+// fakeWorkflowDispatcher records each workflow_dispatch call. It answers
+// with err, or with the context's error when the context has ended, as
+// the live client does.
+type fakeWorkflowDispatcher struct {
+	calls  int
+	owner  string
+	repo   string
+	file   string
+	ref    string
+	inputs map[string]string
+	err    error
+}
+
+func (f *fakeWorkflowDispatcher) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
+	f.calls++
+	f.owner, f.repo, f.file, f.ref, f.inputs = owner, repo, workflowFile, ref, inputs
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return f.err
+}
+
+func githubDispatcher(fake *fakeWorkflowDispatcher) GitHubDispatcher {
+	return GitHubDispatcher{Client: fake, Owner: "acme", Repo: "widgets", Workflow: "fullsend-jira-poll.yml", Ref: "main", Secret: "s3cret"}
+}
+
+func TestGitHubDispatcher_SendsSignedRecord(t *testing.T) {
+	fake := &fakeWorkflowDispatcher{}
+	record := dispatchRecord(t, "triage")
+	record.TriggerSource = "jira"
+	before := time.Now()
+	require.NoError(t, githubDispatcher(fake).Dispatch(context.Background(), record))
+	after := time.Now()
+
+	assert.Equal(t, []string{"acme", "widgets", "fullsend-jira-poll.yml", "main"}, []string{fake.owner, fake.repo, fake.file, fake.ref})
+	assert.Len(t, fake.inputs, 2)
+	got, err := VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, record.Agent, got.Agent)
+	assert.Equal(t, record.TriggerSource, got.TriggerSource)
+	assert.JSONEq(t, string(record.EventPayload), string(got.EventPayload))
+
+	// The signature verifies until RecordValidity after the send, to the
+	// second, and no longer.
+	assert.Equal(t, 25*time.Hour, RecordValidity, "docs/cli/README.md states this window")
+	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], before.Add(RecordValidity-time.Second))
+	assert.NoError(t, err, "the signature verifies until RecordValidity after the send")
+	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], after.Add(RecordValidity+time.Second))
+	assert.ErrorIs(t, err, ErrRecordExpired, "the signature expires RecordValidity after the send")
+}
+
+// TestGitHubDispatcher_InputBudgetBoundary is the card's T2 on this path:
+// a record whose inputs take exactly GitHub's limit is sent, and one byte
+// more is refused with dispatch.ErrTransportBudget before any call.
+func TestGitHubDispatcher_InputBudgetBoundary(t *testing.T) {
+	padded := func(n int) jirapoll.DispatchRecord {
+		return jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("x", n), EventPayload: json.RawMessage(`{}`)}
+	}
+	size := func(r jirapoll.DispatchRecord) int {
+		raw, err := json.Marshal(r)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now().Add(RecordValidity), raw)})
+		require.NoError(t, err)
+		return len(encoded)
+	}
+	n := maxDispatchInputs - size(padded(0))
+	require.Equal(t, maxDispatchInputs, size(padded(n)))
+
+	fake := &fakeWorkflowDispatcher{}
+	require.NoError(t, githubDispatcher(fake).Dispatch(context.Background(), padded(n)))
+	assert.Equal(t, 1, fake.calls)
+
+	err := githubDispatcher(fake).Dispatch(context.Background(), padded(n+1))
+	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
+	assert.Equal(t, 1, fake.calls, "a refused record makes no call")
+
+	// The budget counts bytes: a record of two-byte characters is refused
+	// with far fewer than 65,535 characters in its inputs.
+	wide := jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("é", 33000), EventPayload: json.RawMessage(`{}`)}
+	raw, err := json.Marshal(wide)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now(), raw)})
+	require.NoError(t, err)
+	require.Less(t, utf8.RuneCount(encoded), maxDispatchInputs)
+	require.Greater(t, len(encoded), maxDispatchInputs)
+	assert.ErrorIs(t, githubDispatcher(fake).Dispatch(context.Background(), wide), dispatch.ErrTransportBudget)
+	assert.Equal(t, 1, fake.calls)
+}
+
+func TestGitHubDispatcher_StopsOnRateLimitAndDeadline(t *testing.T) {
+	record := dispatchRecord(t, "triage")
+	oversized := jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("x", maxDispatchInputs), EventPayload: json.RawMessage(`{}`)}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, tc := range map[string]struct {
+		ctx      context.Context
+		deadline time.Time
+		record   *jirapoll.DispatchRecord
+		err      error
+		stop     bool
+		calls    int
+	}{
+		"rate limit":      {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusTooManyRequests, Message: "slow down"}, stop: true, calls: 1},
+		"deadline passed": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), stop: true},
+		"cycle cancelled": {ctx: cancelled, stop: true},
+		// The deadline comes first: past it, an oversized record stops the
+		// cycle, which holds its issue, rather than being refused, which
+		// would let the issue's lastCheck advance.
+		"deadline passed, oversized": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), record: &oversized, stop: true},
+		"workflow missing":           {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusNotFound, Message: "Not Found"}, calls: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeWorkflowDispatcher{err: tc.err}
+			d := githubDispatcher(fake)
+			d.Deadline = tc.deadline
+			r := record
+			if tc.record != nil {
+				r = *tc.record
+			}
+			err := d.Dispatch(tc.ctx, r)
+			require.Error(t, err)
+			assert.Equal(t, tc.stop, errors.Is(err, jirapoll.ErrStopDispatch), "stop: %v", err)
+			assert.NotErrorIs(t, err, dispatch.ErrTransportBudget)
+			assert.Equal(t, tc.calls, fake.calls)
+			if tc.err != nil {
+				assert.ErrorIs(t, err, tc.err)
+			}
+		})
+	}
+}
+
+// TestGitHubDispatcher_RateLimit runs the live client against GitHub's
+// rate-limit answers. A limit the client can wait out inside the deadline
+// is waited out and the record sent, so an issue with more records than one
+// burst still goes out whole in one cycle. One that outlasts the deadline,
+// or that the client gives up on after its retries, stops the cycle.
+func TestGitHubDispatcher_RateLimit(t *testing.T) {
+	limits := map[string]func(w http.ResponseWriter, retryAfter string){
+		"429": func(w http.ResponseWriter, retryAfter string) {
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(http.StatusTooManyRequests)
+		},
+		"secondary limit": func(w http.ResponseWriter, retryAfter string) {
+			w.Header().Set("Retry-After", retryAfter)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"You have exceeded a secondary rate limit. Please wait a few minutes before you try again."}`))
+		},
+	}
+	cases := map[string]struct {
+		limited    int32 // answers that are rate limits before GitHub accepts
+		retryAfter string
+		window     time.Duration // from the send to the deadline
+		stop       bool
+		requests   int32
+	}{
+		"waited out":          {limited: 1, retryAfter: "1", window: time.Minute, requests: 2},
+		"outlasts the window": {limited: 100, retryAfter: "30", window: time.Second, stop: true, requests: 1},
+		"client gives up":     {limited: 100, retryAfter: "1", window: time.Minute, stop: true, requests: 5},
+	}
+	for limit, respond := range limits {
+		for name, tc := range cases {
+			t.Run(limit+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				var requests atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if requests.Add(1) <= tc.limited {
+						respond(w, tc.retryAfter)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				defer srv.Close()
+				d := githubDispatcher(nil)
+				d.Client = gh.New("test-token").WithBaseURL(srv.URL)
+				d.Deadline = time.Now().Add(tc.window)
+
+				err := d.Dispatch(context.Background(), dispatchRecord(t, "triage"))
+				if tc.stop {
+					assert.ErrorIs(t, err, jirapoll.ErrStopDispatch)
+					assert.True(t, gh.IsRateLimitError(err), "err: %v", err)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tc.requests, requests.Load())
+			})
+		}
+	}
+}
+
+func TestGitHubDispatcher_RefusesBeforeSending(t *testing.T) {
+	fake := &fakeWorkflowDispatcher{}
+	d := githubDispatcher(fake)
+	d.Secret = ""
+	require.Error(t, d.Dispatch(context.Background(), dispatchRecord(t, "triage")))
+	assert.Zero(t, fake.calls, "an unsigned record is never sent")
+
+	err := githubDispatcher(fake).Dispatch(context.Background(), jirapoll.DispatchRecord{Agent: "triage", EventPayload: json.RawMessage(`{`)})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, jirapoll.ErrStopDispatch, "one bad record does not stop the cycle")
+	assert.Zero(t, fake.calls, "an unencodable record is never sent")
+}
+
+func TestVerifyRecord(t *testing.T) {
+	raw := `{"agent":"triage","event_type":"comment","event_payload":{}}`
+	expires := time.Unix(1765600000, 0)
+	sig := SignRecord("s3cret", "Acme/Widgets", expires, []byte(raw))
+	// Pins the signature: the expiry, a dot, and HMAC-SHA256 over
+	// "fullsend-jira-record-v1\n" + "acme/widgets\n" + "1765600000\n" +
+	// record. A poll and a record run on different CLI versions must agree
+	// on it.
+	require.Equal(t, "1765600000.835a5b2f2eee3b127096b3b050352852570d2a2607f79fcb5ea7f1347f3256e5", sig)
+
+	before := expires.Add(-time.Hour)
+	got, err := VerifyRecord("s3cret", "acme/widgets", raw, sig, before)
+	require.NoError(t, err)
+	assert.Equal(t, "triage", got.Agent)
+	_, err = VerifyRecord("s3cret", "Acme/WIDGETS", raw, SignRecord("s3cret", "acme/widgets", expires, []byte(raw)), before)
+	require.NoError(t, err, "the repository's case does not matter on either side")
+
+	_, err = VerifyRecord("s3cret", "acme/widgets", raw, sig, expires)
+	require.NoError(t, err, "a signature verifies up to its expiry")
+	_, err = VerifyRecord("s3cret", "acme/widgets", raw, sig, expires.Add(time.Second))
+	assert.ErrorIs(t, err, ErrRecordExpired)
+
+	_, mac, _ := strings.Cut(sig, ".")
+	for name, tc := range map[string]struct{ secret, repo, record, sig string }{
+		"other secret":      {"other", "acme/widgets", raw, sig},
+		"other repository":  {"s3cret", "acme/other", raw, sig},
+		"changed record":    {"s3cret", "acme/widgets", strings.Replace(raw, "triage", "code", 1), sig},
+		"later expiry":      {"s3cret", "acme/widgets", raw, "1765700000." + mac},
+		"expiry rewritten":  {"s3cret", "acme/widgets", raw, "+1765600000." + mac},
+		"no expiry":         {"s3cret", "acme/widgets", raw, mac},
+		"no signature":      {"s3cret", "acme/widgets", raw, ""},
+		"upper-case digest": {"s3cret", "acme/widgets", raw, strings.ToUpper(sig)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := VerifyRecord(tc.secret, tc.repo, tc.record, tc.sig, before)
+			assert.ErrorIs(t, err, ErrBadRecordSignature)
+		})
+	}
+
+	// An empty secret or repository is refused outright: an empty key
+	// would verify a signature anyone can make.
+	emptySig := SignRecord("", "", expires, []byte(raw))
+	for _, args := range [][2]string{{"", "acme/widgets"}, {"s3cret", ""}, {"", ""}} {
+		_, err := VerifyRecord(args[0], args[1], raw, emptySig, before)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrBadRecordSignature)
+	}
+
+	notJSON := "{"
+	_, err = VerifyRecord("s3cret", "acme/widgets", notJSON, SignRecord("s3cret", "acme/widgets", expires, []byte(notJSON)), before)
+	assert.ErrorContains(t, err, "parse signed record")
 }
