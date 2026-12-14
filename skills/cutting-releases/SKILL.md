@@ -4,7 +4,7 @@ description: >
   Use when the user wants to tag a release, cut a release candidate, or ship a
   new version. Also use when asking about release process, versioning, or how
   GoReleaser is configured.
-allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
+allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git show:*), Bash(git grep:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
 ---
 
 # Cutting Releases
@@ -296,30 +296,67 @@ summary highlighting the changes that matter most to end users.
    to get the auto-generated release body. For a final it is expected to
    span the previous final to this one, not just the RC.
 
-2. **Research the actual changes.** Do not rely on PR titles or one-line
-   summaries — they often undersell or misrepresent user impact. Launch an
-   `Agent` sub-agent to read the full body, diff, and comments of every merged
-   PR in the release (`gh pr view <number>`, `gh pr diff <number>`). The agent
-   should identify which changes affect user-visible behavior, CLI flags,
-   configuration, error messages, performance, or compatibility — and flag
-   anything that looks like a breaking change or notable upgrade, even if the
-   PR title doesn't say so.
-3. **Draft highlights.** Write one or more paragraphs of prose (not
-   bullet lists — use only one paragraph if only one is necessary)
-   focusing on *what changed for the user*, not internal refactors.
-   Bold the names of features or areas being discussed (e.g. **token mint**,
-   **`fullsend init`**). Use code fences where showing a command or config
-   snippet helps illustrate a change. Skip items that have no user-visible
-   effect. Full coverage of every change is a non-goal — clarity and impact
-   are the goals. A fix for a security advisory that is still a draft
-   (pre-flight step A6) is described by its user-visible effect only:
-   no advisory id and no security or vulnerability wording until the
-   advisory is published. If it is breaking, still list it as breaking.
-4. **Present the draft to the user.** Use `AskUserQuestion` to show the
-   proposed highlights text and ask:
+2. **Research the changes and draft from the code.** Launch an `Agent`
+   sub-agent to research the release and write the draft. The code at
+   the release tag is the source of truth. PR titles, bodies, and
+   comments only point to what changed. They often undersell or
+   misrepresent user impact, and their examples may be out of date by
+   the time the PR merges (v0.59.0's first draft copied an
+   `allowed_targets` example from a PR body in a format the code
+   rejects).
+   - Use the PRs to find what changed: read the full body, diff, and
+     comments of every merged PR in the release (`gh pr view <number>`,
+     `gh pr diff <number>`). Identify which changes affect user-visible
+     behavior, CLI flags, configuration, error messages, performance,
+     or compatibility. Flag anything that looks like a breaking change
+     or notable upgrade, even if the PR title doesn't say so.
+   - Take every exact detail from the code at `<tag>`, not from the PR
+     text: settings names and formats, defaults, accepted values, exit
+     codes, flag names, command syntax, and error messages. Read the
+     files with `git show <tag>:<path>` and search with
+     `git grep <pattern> <tag>`. The working tree may have moved past
+     the tag.
+   - Write the highlights as one or more paragraphs of prose (not
+     bullet lists — use only one paragraph if only one is necessary)
+     focusing on *what changed for the user*, not internal refactors.
+     Bold the names of features or areas being discussed (e.g.
+     **token mint**, **`fullsend init`**). Use code fences where
+     showing a command or config snippet helps illustrate a change.
+     Skip items that have no user-visible effect. Full coverage of
+     every change is a non-goal — clarity and impact are the goals. A
+     fix for a security advisory that is still a draft (pre-flight
+     step A6) is described by its user-visible effect only: no
+     advisory id and no security or vulnerability wording until the
+     advisory is published. If it is breaking, still list it as
+     breaking.
+   - Return the draft with, for each statement and snippet, the
+     `<path>` at `<tag>` that supports it.
+3. **Verify the draft against the code.** Before the user sees
+   anything, launch a second `Agent` sub-agent with the draft and its
+   sources. Ask it to check every statement and every copyable command
+   or config snippet against the code at `<tag>`
+   (`git show <tag>:<path>`, `git grep <pattern> <tag>`), not against
+   PR text:
+   - A snippet must be accepted by the code as written: right keys,
+     value format, flag names, and defaults.
+   - A statement must not claim more than the code does (for example
+     "always", "every", or "automatically" when the code has
+     conditions or exceptions).
+   - Correct each wrong or overstated statement to match the code, or
+     drop it if it cannot be supported.
+
+   Apply its corrections. If it changed a snippet or a statement's
+   meaning, run the check once more on the corrected draft, and drop
+   anything it still cannot confirm.
+4. **Present only the verified draft.** Use `AskUserQuestion` to show
+   the verified highlights text and ask:
 
    > Here are the draft release highlights I'd prepend to the release body.
    > Edit freely or say "looks good" to proceed.
+
+   Do not show the unverified draft or a comparison of the two drafts.
+   If the user's edits add or change exact details, check them against
+   the code at `<tag>` the same way before prepending.
 
 5. **Prepend to the release.** Once confirmed (with any edits applied), run
    the script with its repo-root-relative path, passing the confirmed
