@@ -703,9 +703,8 @@ In this mode the suite does the following:
 - **Pool.** `install.NewRepoPoolGitHubEmulator` leases slots in one org,
   `halfsend`, with `BEHAVIOUR_POOL_SIZE` slots. If the org does not exist yet,
   the factory creates it through `POST /admin/organizations`, owned by the
-  token's user. No other runner uses the emulator's orgs, so the pool leaves
-  out the [shared org lock bridge](#shared-org-lock-bridge-temporary). Slot
-  creation, Actions readiness, slot GC and the rate-limit gate run unchanged.
+  token's user. Slot creation, Actions readiness, slot GC and the
+  rate-limit gate run unchanged.
   The same factory backs the playback suite.
 - **Mint.** The pool deploys no mint. It uses the mint at `FULLSEND_MINT_URL`
   and installs each slot vendored with the App set in `BEHAVIOUR_APP_SET`.
@@ -867,7 +866,7 @@ everything else stays `scenario` — never retried, never masked.
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
 | The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
-| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as the shared-lock init commit or a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
+| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
 | A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
 
 The bootstrap token mint is first-party, so a mint regression that answers
@@ -1140,8 +1139,8 @@ slot of the pool (264 on `dev`), and a concurrency above capacity only makes
 workers wait. The allocator logs each claim and release with its org/repo and
 that org's quota
 (`[slots] claimed halfsend-03/test-repo-05 (quota …)`). An exhausted pass logs
-the per-org breakdown: occupied, rate-limited until, denied, failed, e2e-lock
-excluded, and GC results. `Finalize` logs every org's last observed rate limit
+the per-org breakdown: occupied, rate-limited until, denied, failed, and GC
+results. `Finalize` logs every org's last observed rate limit
 (see [Rate-limit observability](#rate-limit-observability)).
 
 The After hook runs `CleanupScenario` (issues, PRs, ephemeral forks, hosting
@@ -1233,58 +1232,6 @@ When `ENVIRONMENT=stage`, the suite selects the `RepoPoolCFMintStage` driver whi
 Triage scenarios apply the `ready-for-triage` label (not `/fs-triage` comments)
 because reusable dispatch filters bot-authored `/fs-triage` comments before
 starting the triage stage, and CI uses minted e2e installation tokens.
-
-### Shared org lock bridge (temporary)
-
-The repo-slot allocator
-([`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go),
-[#8578](https://github.com/fullsend-ai/fullsend/issues/8578)) leases
-individual `test-repo-NN` slots, so several suites can share an org. Suites
-built from older branches still reserve a whole org with the exclusive
-`e2e-lock` repository (`e2etest.AcquireOrg` / `e2etest.ReleaseLock`). Until
-those runners drain, the allocator holds the org's `e2e-lock` in shared mode
-for each lease
-([`orglock.go`](../../../pkg/behaviourtest/drivers/install/orglock.go),
-[#8620](https://github.com/fullsend-ai/fullsend/issues/8620)):
-
-- `README.md` keeps a UUID, the lock generation. Legacy runners treat it as
-  another holder's run ID, so they neither release the lock nor delete it as
-  invalid.
-- `SHARED_LOCK` is the shared-mode flag. A lock without it is a legacy
-  exclusive lock, and new runners skip that org.
-- `holders.json` records the generation, the holders, and whether admission
-  is closed. It changes only through `forge.Client.UpdateFileIfMatch`, a
-  write conditional on the file's blob SHA. Joins and leaves reread and
-  retry after a conflict. The last holder closes admission in the same
-  write that removes it, then deletes the lock. A release against a lock of
-  another generation, or a legacy lock, changes nothing.
-- A lease joins only a shared lock younger than 15 minutes, and otherwise
-  looks for another org. Any lock older than 30 minutes is reclaimed, the
-  same rule legacy runners apply.
-
-**Residual risk:** Legacy runners reclaim any lock older than 30 minutes by
-creation age alone, without checking holders. A lease admitted near the
-15-minute mark whose scenario plus cleanup runs past the lock's 30th minute
-can therefore share its org with a legacy suite that resets `test-repo-NN`
-repositories. The admission window reduces this risk but does not rule it
-out. Join logs record the lock age at admission. Leave logs record how long
-each holder ran and warn at 25 minutes and beyond 30 minutes.
-
-A second, narrower window exists while a lock is created. The new repository
-briefly shows the default non-UUID README, which a legacy runner deletes as
-invalid before recreating the lock with its own run ID. The allocator rechecks
-the repository ID right before its initial commit, and again after every wait
-inside that commit (repository-initialisation, rate-limit and stale-head
-retries, which can add up to several seconds), and does not join a lock that
-was replaced. The platform has no commit conditional on the repository ID, so
-a replacement between a check and the next request, or among the requests the
-commit sends back to back, can still let both suites use the org.
-
-**Removal:** Delete the bridge (and the shared files in `e2e-lock`) once no
-runner can still take the exclusive lock. That means every open PR branch
-and the merge queue contain the allocator wiring, and the last legacy run
-has finished or been reclaimed. Repo-slot GC (below) uses its own persistent
-coordination repository, not this temporary lock.
 
 ### Repo-slot GC
 
@@ -1541,15 +1488,14 @@ are running totals from suite start:
 
 ```
 [driver] per-org API calls so far:
-halfsend-01: total=2150 claim=310 gc=24 lock=486 other=1190 provision=120 release=20
-halfsend-03: total=96 claim=40 lock=56
-all orgs: total=2246 claim=350 gc=24 lock=542 other=1190 provision=120 release=20
+halfsend-01: total=1664 claim=310 gc=24 other=1190 provision=120 release=20
+halfsend-03: total=40 claim=40
+all orgs: total=1704 claim=350 gc=24 other=1190 provision=120 release=20
 ```
 
 | Caller | Calls |
 |---|---|
 | `claim` | Slot claim passes: org listings, creates, and ownership lookups |
-| `lock` | Joining and leaving the shared `e2e-lock` |
 | `gc` | Slot GC |
 | `provision` | Preparing a leased slot, from this process |
 | `release` | Deleting a leased slot and its leftover state |
@@ -1586,7 +1532,7 @@ grouped by reset time:
 ```
 [driver] per-org quota counters at finalize:
 halfsend-01: reset=2026-10-25T18:00:00Z spread=1800 remaining=3200/5000 calls=1500 claim/GET=300 other/POST=1200
-halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 lock/GET=250 other/GET=500
+halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 claim/GET=250 other/GET=500
 ```
 
 `spread` is the gap between the highest and lowest `remaining` values in the
