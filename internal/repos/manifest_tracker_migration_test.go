@@ -366,6 +366,58 @@ func TestMigrateManifestTracker_MigratesJiraPollingWithoutBindings(t *testing.T)
 	assert.NotContains(t, readFile(t, path), "entities")
 }
 
+func TestMigrateManifestTracker_KeepsJiraPollLimits(t *testing.T) {
+	const layer = `    tracker:
+      jira:
+        base_url: https://acme.atlassian.net
+        project: PROJ
+        poll:
+          enabled: true
+          max_dispatches_per_cycle: 25
+          backfill_window_hours: 48
+`
+	check := func(t *testing.T, path string) {
+		t.Helper()
+		poll := loadSetManifest(t, path).GitHub.Config.Writer().ConfigConnections()["jira"].Poll
+		require.NotNil(t, poll)
+		require.NotNil(t, poll.MaxDispatchesPerCycle)
+		require.NotNil(t, poll.BackfillWindowHours)
+		assert.Equal(t, 25, *poll.MaxDispatchesPerCycle)
+		assert.Equal(t, 48, *poll.BackfillWindowHours)
+	}
+
+	t.Run("with a repository entry", func(t *testing.T) {
+		before, path := assertMigrationPreservesBehavior(t, `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+`+layer+`  repos:
+    - name: acme/api
+`)
+		maxDispatches, backfill := before["github acme/api"].connections["jira"].JiraPollLimits()
+		assert.Equal(t, 25, maxDispatches)
+		assert.Equal(t, 48, backfill)
+		check(t, path)
+	})
+
+	t.Run("without repository entries", func(t *testing.T) {
+		path := writeSetManifest(t, `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+`+layer)
+		res, err := MigrateManifestTracker(context.Background(), path, TrackerMigrationOptions{Write: true})
+		require.NoError(t, err)
+		require.Empty(t, res.Blockers)
+		require.True(t, res.Written)
+		check(t, path)
+	})
+}
+
 func TestMigrateManifestTracker_KeepsJiraPollingDisabled(t *testing.T) {
 	for name, poll := range map[string]string{
 		"omitted":  "",

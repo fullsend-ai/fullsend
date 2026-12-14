@@ -62,6 +62,41 @@ func TestTrackerLayerReplacementFor_CompleteJira(t *testing.T) {
 	assert.Empty(t, rep.Source.Connection, "the source uses its same-named connection")
 }
 
+func TestTrackerLayerReplacementFor_KeepsJiraPollLimits(t *testing.T) {
+	limit, hours := 25, 48
+	rep, err := TrackerLayerReplacementFor(&TrackingConfig{Jira: &JiraTrackingConfig{
+		BaseURL: "https://acme.atlassian.net",
+		Project: "PROJ",
+		Poll:    &JiraPollConfig{MaxDispatchesPerCycle: &limit, BackfillWindowHours: &hours},
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, rep.Connection.Poll)
+	require.NotNil(t, rep.Connection.Poll.MaxDispatchesPerCycle)
+	require.NotNil(t, rep.Connection.Poll.BackfillWindowHours)
+	assert.Equal(t, 25, *rep.Connection.Poll.MaxDispatchesPerCycle)
+	assert.Equal(t, 48, *rep.Connection.Poll.BackfillWindowHours)
+
+	// Only one limit set: the other stays unset so its default still applies.
+	rep, err = TrackerLayerReplacementFor(&TrackingConfig{Jira: &JiraTrackingConfig{
+		BaseURL: "https://acme.atlassian.net",
+		Project: "PROJ",
+		Poll:    &JiraPollConfig{BackfillWindowHours: &hours},
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, rep.Connection.Poll)
+	assert.Nil(t, rep.Connection.Poll.MaxDispatchesPerCycle)
+	require.NotNil(t, rep.Connection.Poll.BackfillWindowHours)
+	assert.Equal(t, 48, *rep.Connection.Poll.BackfillWindowHours)
+
+	// No limits: no poll block is written.
+	rep, err = TrackerLayerReplacementFor(&TrackingConfig{Jira: &JiraTrackingConfig{
+		BaseURL: "https://acme.atlassian.net",
+		Project: "PROJ",
+	}})
+	require.NoError(t, err)
+	assert.Nil(t, rep.Connection.Poll)
+}
+
 func TestTrackerLayerReplacementFor_Errors(t *testing.T) {
 	_, err := TrackerLayerReplacementFor(&TrackingConfig{})
 	assert.ErrorContains(t, err, "selects no provider")

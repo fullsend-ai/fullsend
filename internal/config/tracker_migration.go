@@ -23,7 +23,7 @@ type TrackerLayerReplacement struct {
 // entity_sources entries equivalent to the tracker block t declared in one
 // configuration layer. It uses the same translation as runtime loading
 // (ResolveEntityConfig): the provider-named connection with the block's
-// endpoint, start label, and allowed_targets (plus Jira's primary project),
+// endpoint, start label, poll limits, and allowed_targets (plus Jira's primary project),
 // and, for a complete Jira block, the jira source with the block's project,
 // effective query, and poll setting. An incomplete Jira block has no
 // explicit equivalent, because an explicit Jira source needs a project and
@@ -54,6 +54,7 @@ func TrackerLayerReplacementFor(t *TrackingConfig) (*TrackerLayerReplacement, er
 			BaseURL:             conn.BaseURL,
 			APIURL:              conn.APIURL,
 			JiraAgentStartLabel: conn.JiraAgentStartLabel,
+			Poll:                conn.Poll.clone(),
 		},
 	}
 	if !isReservedProvider(provider) {
