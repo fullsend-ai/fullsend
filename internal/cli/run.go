@@ -6141,9 +6141,13 @@ func costBudgetReached(totalCostUSD, maxCostUSD float64) bool {
 }
 
 // validReportedCost reports whether a runtime-reported cost can be added to
-// the aggregate: a finite number that is not negative.
+// the aggregate: a finite number that is not negative. The finite check is
+// the one Harness.validate applies to max_cost_usd.
 func validReportedCost(costUSD float64) bool {
-	return costUSD >= 0 && !math.IsInf(costUSD, 1)
+	if math.IsNaN(costUSD) || math.IsInf(costUSD, 0) {
+		return false
+	}
+	return costUSD >= 0
 }
 
 // resolveWorkItemID returns a stable cross-run correlation key for the work
