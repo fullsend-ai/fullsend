@@ -122,25 +122,27 @@ func thenIssueDoesNotHaveReaction(w *world.World, content string) error {
 // set in the repo config. Used by cleanup to decide whether to reset;
 // the probe reads on ctx — cleanup's own bounded context — so a hung
 // forge read is cut at the cleanup ceiling instead of holding the
-// After hook (a failed read reports no reactions, leaving the disable
-// to the scenario that owns the slot next).
-func reactionsEnabledInConfig(ctx context.Context, w *world.World) bool {
+// After hook (a failed read still reports no reactions, leaving the
+// disable to the scenario that owns the slot next, and returns the
+// read error so the cleanup call site logs why the reset was skipped
+// instead of a cut probe passing silently).
+func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error) {
 	if w.SCM == nil || w.Org == "" || w.RepoName == "" {
-		return false
+		return false, nil
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
 	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("reading repo config for reaction notifications: %w", err)
 	}
 	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	sn := cfg.StatusNotifications()
 	if sn == nil {
-		return false
+		return false, nil
 	}
 	return (sn.Reaction.Start != "" && sn.Reaction.Start != "disabled") ||
-		(sn.Reaction.Completion != "" && sn.Reaction.Completion != "disabled")
+		(sn.Reaction.Completion != "" && sn.Reaction.Completion != "disabled"), nil
 }

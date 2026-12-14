@@ -312,7 +312,9 @@ func TestCleanupScenario_ReactionNotificationsNotDisabledOnReplacedSlot(t *testi
 		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
 		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
 	}
-	require.True(t, reactionsEnabledInConfig(context.Background(), w), "precondition: the config enables reactions")
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.NoError(t, probeErr, "precondition: the probe config read succeeds")
+	require.True(t, reactionsEnabled, "precondition: the config enables reactions")
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
 	CleanupScenario(context.Background(), w)

@@ -1,0 +1,100 @@
+package steps
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
+)
+
+// This file answers the reaction-probe review threads of PR #10458 on
+// top of the frozen acceptance scenario
+// (cleanup_context_prep_reads_test.go), whose outer assertions —
+// cleanup returns within the ceiling and commits nothing — hold
+// whether or not the probe read ran. Here the probe itself is pinned:
+// a recording wrapper around blockingCleanupSCM captures every config
+// read the cleanup context unblocks, so the test fails when cleanup
+// skips the probe entirely, and when it tries the disable's second
+// read after the probe was cut. The cut probe's log line is asserted
+// too: a failed read reports no reactions (fail-closed) but no longer
+// passes silently.
+
+// probeReadRecordingSCM wraps blockingCleanupSCM so every config read
+// is recorded with the error the cleanup context unblocked it with.
+// Only GetFileContent is intercepted; every other scm.Driver method
+// keeps blockingCleanupSCM's (and fakeCleanupSCM's) behaviour.
+type probeReadRecordingSCM struct {
+	*blockingCleanupSCM
+	mu    sync.Mutex
+	reads []error
+}
+
+// GetFileContent blocks until ctx is done (blockingCleanupSCM), then
+// records the error it returned before passing it on.
+func (f *probeReadRecordingSCM) GetFileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
+	data, err := f.blockingCleanupSCM.GetFileContent(ctx, owner, repo, path)
+	f.mu.Lock()
+	f.reads = append(f.reads, err)
+	f.mu.Unlock()
+	return data, err
+}
+
+// recordedReads snapshots the reads that have returned so far.
+func (f *probeReadRecordingSCM) recordedReads() []error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]error(nil), f.reads...)
+}
+
+// TestCleanupScenario_ReactionProbeReadRunsAndIsCutAtTheCeiling pins
+// the reaction probe itself, not just the cleanup's outer shape: with
+// the forge blocking every config read, the bound shrunk, and a bare
+// world whose only cleanup-time config read is the reaction probe,
+// exactly one read runs, the cleanup ceiling cuts it, the failure is
+// logged at the cleanup call site, and nothing is committed. Zero
+// reads means cleanup skipped the probe and would never detect
+// reaction settings a scenario left behind; a second read means
+// cleanup attempted the disable after the probe was cut.
+func TestCleanupScenario_ReactionProbeReadRunsAndIsCutAtTheCeiling(t *testing.T) {
+	prev := cleanupContextTimeout
+	cleanupContextTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { cleanupContextTimeout = prev })
+
+	// A config with reaction notifications on — the world the reaction
+	// cleanup section exists for. The blocking forge never serves it;
+	// what matters is that the probe reads at all, on the cleanup
+	// context.
+	scm := &probeReadRecordingSCM{blockingCleanupSCM: &blockingCleanupSCM{&fakeCleanupSCM{
+		fileContent: slotConfig(t, func(c config.PerRepoConfigWriter) {
+			c.SetStatusNotifications(&config.StatusNotificationConfig{
+				Comment:  config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+				Reaction: config.ReactionNotificationConfig{Start: "enabled", Completion: "enabled"},
+			})
+		}),
+	}}}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "repo", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+
+	elapsed := requireCompletesWithin(t, "CleanupScenario", 2*time.Second, func() {
+		CleanupScenario(context.Background(), w)
+	})
+	assert.Less(t, elapsed, time.Second, "the blocked probe read is cut at the ceiling, not waited out")
+	reads := scm.recordedReads()
+	require.Len(t, reads, 1,
+		"the reaction probe's config read must run exactly once: zero reads means cleanup skipped the probe and never detects reaction settings left by the scenario; more than one means cleanup tried another config read (the disable) after the probe was cut")
+	assert.ErrorIs(t, reads[0], context.DeadlineExceeded, "the probe's read is cut by the cleanup ceiling")
+	assert.False(t, scm.commitFileCalled, "the cut probe reads as no reactions; no disable is committed")
+	assert.Contains(t, strings.Join(logs, "\n"), "behaviour cleanup: probe reaction notifications",
+		"the cut probe is logged at the cleanup call site, not silent")
+}

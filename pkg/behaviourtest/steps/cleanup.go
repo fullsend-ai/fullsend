@@ -105,15 +105,19 @@ func ValidateSlotClean(w *world.World) error {
 
 // cleanupContextTimeout bounds the whole cleanup: the guarded cleanup
 // mutations, each ownership check at entry (a check is refused before
-// it starts once the cleanup context is done), and the cleanup-time
+// it starts once the cleanup context is done; a check already in
+// flight is the one exception — once started it runs detached on
+// leaseVerifyTimeout, which replaces the caller's deadline, so a
+// check begun just under this ceiling can finish past it, see
+// verifyLeaseCtx), and the cleanup-time
 // preparatory forge reads the mutations prepare — the reaction
 // notifications probe, the owners-auth, dispatch (kill-switch) and
 // runtime / allowed-resources / agents config reads — which run on
 // the cleanup context, so a hanging forge read is cut at the same
 // ceiling instead of holding the After hook past its bound (a read
 // cut there fails its guarded step, logged, fail-closed; the reaction
-// probe, cut there, reads as no reactions and skips the disable
-// silently).
+// probe, cut there, reads as no reactions and skips the disable with
+// the cut logged).
 // Cleanup detaches from the scenario's context (see CleanupScenario),
 // so it needs its own ceiling: a normal scenario's cleanup finishes in
 // seconds, and the bound — well under the behaviour suite's per-attempt
@@ -436,7 +440,11 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
 	// is not affected by sticky config state.
-	if reactionsEnabledInConfig(ctx, w) {
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(ctx, w)
+	if probeErr != nil {
+		worldLogf(w, "behaviour cleanup: probe reaction notifications: %v", probeErr)
+	}
+	if reactionsEnabled {
 		if err := verifyLease(ctx, w); err != nil {
 			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
 		} else if err := DisableReactionNotifications(ctx, w); err != nil {
