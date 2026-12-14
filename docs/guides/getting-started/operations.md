@@ -516,6 +516,14 @@ If `CI_SERVER_TLS_CA_FILE` is set but the file is missing, unreadable, or not a 
 
 Local `fullsend poll` / `fullsend run --forge gitlab` against a private-CA instance can set `CI_SERVER_TLS_CA_FILE` to a readable PEM path; the GitLab client will append it to the system pool.
 
+### Git settings every job clears
+
+GitLab exports every project, group, instance and trigger CI/CD variable into each job, so a job script cannot assume git's environment is clean. Every agent, poll and dispatcher job therefore clears, when it pins its job identity, the Git settings that can turn off TLS verification or admit another CA, point git at an askpass program or helper directory that receives the job token, or print the token or the fetched pack. Every job Git call uses HTTPS, so the SSH transport settings (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`) are not on the list. [`pin-ci-job-identity.sh`](https://github.com/fullsend-ai/fullsend/blob/main/internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/pin-ci-job-identity.sh) holds the list, and the job log names (never the values of) any of them the runner had set.
+
+A runner that reached a self-signed GitLab through `GIT_SSL_NO_VERIFY`, a CA directory in `GIT_SSL_CAPATH`, or an `http.sslCAInfo` in a config file named by `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` should trust its CA through `tls-ca-file` and `CI_SERVER_TLS_CA_FILE`, as described above, or the runner image's system trust store instead. A CA in the system trust store, or a private CA through `tls-ca-file`, keeps working everywhere. `http.sslCAInfo` in `~/.gitconfig` or `/etc/gitconfig` applies to the trusted-config fetch but not to the fix stage's merge request source fetch, which reads no Git config files.
+
+**Known limitation:** because the job clears `GIT_CONFIG_GLOBAL`, a runner that sets it to a config file it relies on, such as one that defines a credential helper or `safe.directory`, makes the trusted-config fetch fail (for example with an authentication or "dubious ownership" error); the job stops and nothing leaks.
+
 ### Sandbox hosts
 
 OpenShell sandboxes do **not** inherit `CI_SERVER_TLS_CA_FILE`. That path is
