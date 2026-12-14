@@ -198,9 +198,23 @@ func TestHarnessRouter_FixControlAliasParity(t *testing.T) {
 			})
 		}
 	}
-	// GitLab still lacks author-based opt-in gating: canonical opt-in
-	// support must not add that unrelated behavior to the harness router.
-	for _, labels := range [][]string{nil, {"fullsend-fix"}, {"fs:fix:opt-in"}, {"FS:FIX:NO-FIX"}} {
+	// The GitLab half of that gate (#7421): a bot marker on an MR whose
+	// author is not the configured coder identity needs the opt-in label,
+	// in either spelling (ADR 0103). An author the poller could not
+	// classify (ChangeProposalState.AuthorKind empty) fails closed, and a
+	// lookalike label is not a control label, so neither opts in.
+	for _, labels := range [][]string{nil, {"FS:FIX:NO-FIX"}} {
+		event := &NormalizedEvent{
+			Entity:     Entity{Kind: "change_proposal"},
+			Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
+			Actor:      Actor{Kind: "bot"},
+			State:      State{ChangeProposal: &ChangeProposalState{}, Labels: labels},
+		}
+		if got, _, err := router.RouteWithReason(event); err != nil || len(got) != 0 {
+			t.Errorf("bot marker with %v = %v, %v, want blocked", labels, got, err)
+		}
+	}
+	for _, labels := range [][]string{{"fullsend-fix"}, {"fs:fix:opt-in"}} {
 		event := &NormalizedEvent{
 			Entity:     Entity{Kind: "change_proposal"},
 			Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
