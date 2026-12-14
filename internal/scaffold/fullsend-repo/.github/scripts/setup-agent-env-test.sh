@@ -77,9 +77,12 @@ for good in "+5m" "1µs" "1μs" "1.5h" "0" "1h30m"; do
   out="$(run AGENT_PREFIX=TRIAGE_ FULLSEND_REPO_VARS="{\"FULLSEND_STALL_TIMEOUT\":\"${good}\"}")"
   check "duration ${good} forwarded" "FULLSEND_STALL_TIMEOUT=${good}" "$(grep '^FULLSEND_STALL_TIMEOUT=' <<<"${out}")"
 done
+# A sibling value in the same payload shows that the run itself worked: on the
+# count alone, a run that wrote nothing at all would pass as a rejection.
 for bad in "5m;rm -rf /" "ten minutes" "opus"; do
-  out="$(run AGENT_PREFIX=TRIAGE_ FULLSEND_REPO_VARS="{\"FULLSEND_STALL_TIMEOUT\":\"${bad}\"}")"
+  out="$(run AGENT_PREFIX=TRIAGE_ FULLSEND_REPO_VARS="{\"FULLSEND_STALL_TIMEOUT\":\"${bad}\",\"FULLSEND_EFFORT\":\"medium\"}")"
   check "duration [${bad}] rejected" "0" "$(grep -c '^FULLSEND_STALL_TIMEOUT=' <<<"${out}" || true)"
+  check "duration [${bad}] rejected, other overrides kept" "FULLSEND_EFFORT=medium" "$(grep '^FULLSEND_EFFORT=' <<<"${out}")"
 done
 
 exit "${fail}"
