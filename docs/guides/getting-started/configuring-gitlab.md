@@ -2093,10 +2093,9 @@ uploaded JWKS does not.
 
 ## Runner Configuration
 
-Agent jobs run on GitLab CI using the `fullsend-runner` image, and control
-jobs (the poll jobs and the webhook dispatcher) using the slim
-`fullsend-control` image (see
-[Runner image version](#runner-image-version)), with the
+Agent jobs run on GitLab CI using the `fullsend-runner` image. Control jobs
+(the poll jobs and the webhook dispatcher) use the slim `fullsend-control`
+image (see [Runner image version](#runner-image-version)). Both use the
 tags embedded in the scaffold. Empty tags (`[]`) match untagged runners;
 tagged jobs only match runners that carry those tags.
 
@@ -2309,20 +2308,31 @@ SHA.
 
 Use a CLI newer than v0.51.0 to install or upgrade. Earlier CLIs do not render
 the image tag, so they would commit the unrendered placeholder, which is not a
-valid image tag. The `:dev` rewrite for templates fetched from an older pin
-applies to releases from v0.32.0, the first release that published a runner
-image. Pins and upgrade targets before v0.60.0, the first release that
-publishes the control image, keep running the runner image in their control
-jobs, whether install renders the templates from the CLI or fetches them from
-the pinned ref.
+valid image tag. Likewise, use a CLI at v0.60.0 or later to install or
+upgrade to a v0.60.0 or later pin: earlier CLIs render only the runner image
+tag, so they would commit the control image with its placeholder tag. The
+`:dev` rewrite for templates fetched from an older pin applies to releases
+from v0.32.0, the first release that published a runner image. Pins and
+upgrade targets before v0.60.0, the first release that publishes the control
+image, keep running the runner image in their control jobs, whether install
+renders the templates from the CLI or fetches them from the pinned ref.
 
 Existing installs whose committed poll and dispatcher templates still run the
 runner image keep working: trigger activation accepts the runner image in
-control jobs as a legacy form. `fullsend repos status` reports them as content
-drift, because the current scaffold names the control image. Re-run
-`fullsend repos install` after upgrading the CLI to move them to the control
-image, and allow `ghcr.io/fullsend-ai/fullsend-control` on runners that
-restrict images before you do.
+control jobs as a legacy form. To move them to the control image:
+
+1. If your runners restrict images, allow
+   `ghcr.io/fullsend-ai/fullsend-control`.
+2. Upgrade the CLI to v0.60.0 or later.
+3. If `gitlab.fullsend_ref` pins a release before v0.60.0, set it to v0.60.0
+   or later. Until you do, the control jobs keep the runner image and
+   `fullsend repos status` reports no drift for them.
+4. Run `fullsend repos install`.
+
+Once the pin is v0.60.0 or later, `fullsend repos status` reports control jobs
+that still run the runner image as content drift, unless a branch or commit
+SHA pin or the runner tag overlap described earlier in this section keeps the
+runner image for them.
 
 ### GitLab.com Free compute minutes
 
@@ -2335,9 +2345,8 @@ alone use most of that quota:
   30 seconds of it pulling the image: about 38 minutes per day, so the quota
   lasted about 10 days.
 - With the control image, a poll job is expected to take about 20 seconds:
-  about 16 minutes per day, so the quota lasts about 25 days. This applies
-  when the poll jobs run on the shared runners, which is when they use the
-  quota at all.
+  about 16 minutes per day, so the quota lasts about 25 days. Poll jobs use
+  the quota only when they run on the shared runners.
 
 The quota can therefore **still run out within a month**, and once it does,
 every CI job in the namespace fails with `ci_quota_exceeded`, not only

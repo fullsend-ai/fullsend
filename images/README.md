@@ -77,6 +77,10 @@ OpenShell version from every job image.
 It is published under the same tags as the runner image, from the runner
 index just published. It must exist for a release before any scaffold that
 references it runs, so it ships from the same workflow as the runner image.
+GitLab runners pull it anonymously, so the package must be public. GHCR
+creates a new package as private on its first push, so a `fullsend-ai` org
+owner must make it public before the first release that references it
+(release post-flight step B4 checks this).
 `images/control/smoke-test.sh <image> [version]` checks a built image: the
 binary's shared libraries, the CLI version, the tools the control job
 scripts call, that `install-fullsend-cli.sh` keeps the image's CLI instead
