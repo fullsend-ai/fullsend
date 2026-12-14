@@ -60,21 +60,9 @@ type prepareOptions struct {
 	oidcRetry retry.Policy
 }
 
-// defaultOIDCRetry is the shared retry policy for the GitHub OIDC token
-// request (#8276, #9274): GitHub's OIDC endpoint has been seen returning
-// 503s for about a minute at a time, so retries span roughly that long.
-// With fast failures and no jitter, attempts start at 0, 1, 3, 7, 15, 23,
-// ..., 55 and a final one at 60s. Delays are jittered into [d/2, d]
-// (retry.HalfJitter) so concurrent jobs do not retry an outage in lockstep.
-// MaxAttempts sits above the ~19 attempts that minimum jitter on every delay
-// would fit in the window, so the window is what ends the retries.
-var defaultOIDCRetry = retry.Policy{
-	MaxAttempts: 20,
-	BaseDelay:   time.Second,
-	MaxDelay:    8 * time.Second,
-	Window:      60 * time.Second,
-	Jitter:      retry.HalfJitter,
-}
+// defaultOIDCRetry is the retry policy for the GitHub OIDC token request:
+// the schedule shared with the mint client (see oidcfetch.DefaultRetryPolicy).
+var defaultOIDCRetry = oidcfetch.DefaultRetryPolicy
 
 type oidcResponse struct {
 	Value string `json:"value"`

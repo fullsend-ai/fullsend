@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/oidcfetch"
 	"github.com/fullsend-ai/fullsend/internal/retry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -200,25 +201,16 @@ func TestFetchOIDCTokenOmitsRequestURLFromTransportErrors(t *testing.T) {
 	assert.NotContains(t, err.Error(), "request-secret")
 }
 
-// The default policy follows the schedule the other OIDC consumers use
-// (#8276, #9274): 1s doubling to 8s, no new attempt after 60s.
+// The default policy is the schedule shared with the mint client
+// (oidcfetch.DefaultRetryPolicy, which pins its values).
 func TestDefaultOIDCRetrySchedule(t *testing.T) {
-	p := defaultOIDCRetry
-	assert.Equal(t, time.Second, p.BaseDelay)
-	assert.Equal(t, 8*time.Second, p.MaxDelay)
-	assert.Equal(t, 60*time.Second, p.Window)
-	assert.NotNil(t, p.Jitter)
-	p.Jitter = nil
-	for attempts, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second} {
-		delay, ok := p.NextDelay(attempts+1, 0)
-		assert.True(t, ok)
-		assert.Equal(t, want, delay, "attempts=%d", attempts+1)
-	}
-	_, ok := p.NextDelay(10, 60*time.Second)
-	assert.False(t, ok)
-	got := retry.HalfJitter(8 * time.Second)
-	assert.GreaterOrEqual(t, got, 4*time.Second)
-	assert.LessOrEqual(t, got, 8*time.Second)
+	want := oidcfetch.DefaultRetryPolicy
+	got := defaultOIDCRetry
+	assert.Equal(t, want.MaxAttempts, got.MaxAttempts)
+	assert.Equal(t, want.BaseDelay, got.BaseDelay)
+	assert.Equal(t, want.MaxDelay, got.MaxDelay)
+	assert.Equal(t, want.Window, got.Window)
+	assert.NotNil(t, got.Jitter)
 }
 
 // The full preparation succeeds when GitHub's OIDC endpoint recovers from
