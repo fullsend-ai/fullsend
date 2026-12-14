@@ -1,0 +1,454 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/tracker"
+)
+
+func TestNewIssuesMoveCmd_Flags(t *testing.T) {
+	cmd := newIssuesMoveCmd()
+
+	for _, name := range []string{"tracker", "source", "target", "method", "token", "fullsend-dir", "connection", "dry-run"} {
+		require.NotNil(t, cmd.Flags().Lookup(name), "flag %q should exist", name)
+	}
+	for _, name := range []string{"source", "target"} {
+		f := cmd.Flags().Lookup(name)
+		assert.Equal(t, []string{"true"}, f.Annotations[cobra.BashCompOneRequiredFlag], "flag %q should be required", name)
+	}
+}
+
+func TestIssuesMoveCmd_RequiredFlags(t *testing.T) {
+	cmd := newIssuesMoveCmd()
+	cmd.SetArgs([]string{"--tracker", "github"})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "source")
+	assert.Contains(t, err.Error(), "target")
+}
+
+func moveFixture(t *testing.T) (*forge.FakeClient, tracker.Client) {
+	t.Helper()
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend[bot]"
+	fc.Repos = []forge.Repository{
+		{FullName: "acme/widgets", Private: true},
+		{FullName: "acme/gadgets", Private: true},
+		{FullName: "grp/sub/project", Private: true},
+		{FullName: "solo/src", Private: true},
+	}
+	fc.OpenIssues = map[string][]forge.Issue{
+		"acme/widgets": {{
+			Number: 42,
+			Title:  "Widget is broken",
+			Body:   "details",
+			URL:    "https://github.com/acme/widgets/issues/42",
+		}},
+		"solo/src": {{
+			Number: 3,
+			Title:  "From gitlab",
+			Body:   "nested",
+			URL:    "https://gitlab.example.com/solo/src/-/issues/3",
+		}},
+	}
+	return fc, tracker.NewForgeClient(fc)
+}
+
+func decodeMoveResult(t *testing.T, buf *bytes.Buffer) issueMoveResult {
+	t.Helper()
+	var result issueMoveResult
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &result))
+	return result
+}
+
+func TestRunIssuesMove_GitHub(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	var buf bytes.Buffer
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+
+	require.Len(t, fc.CreatedIssues, 1)
+	assert.Equal(t, "acme", fc.CreatedIssues[0].Owner)
+	assert.Equal(t, "gadgets", fc.CreatedIssues[0].Repo)
+	assert.Empty(t, fc.CreatedIssues[0].Labels)
+	require.Len(t, fc.ClosedIssues, 1)
+	assert.Equal(t, forge.ClosedIssueRecord{Owner: "acme", Repo: "widgets", Number: 42}, fc.ClosedIssues[0])
+
+	result := decodeMoveResult(t, &buf)
+	assert.Equal(t, "acme/widgets", result.SourceProject)
+	assert.Equal(t, 42, result.SourceNumber)
+	assert.Equal(t, "acme/gadgets", result.DestProject)
+	assert.Equal(t, 1, result.DestNumber)
+	assert.Equal(t, "https://github.com/acme/gadgets/issues/1", result.DestURL)
+	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), result.Method)
+	assert.False(t, result.DryRun)
+}
+
+func TestRunIssuesMove_GitLabNestedAllowedByGroup(t *testing.T) {
+	setIssueSourceEnv(t, "", "solo/src")
+	fc, tc := moveFixture(t)
+	var buf bytes.Buffer
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitLab,
+		source:           "solo/src#3",
+		target:           "grp/sub/project",
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, gitlabConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+
+	require.Len(t, fc.CreatedIssues, 1)
+	assert.Equal(t, "grp/sub", fc.CreatedIssues[0].Owner)
+	assert.Equal(t, "project", fc.CreatedIssues[0].Repo)
+	result := decodeMoveResult(t, &buf)
+	assert.Equal(t, "grp/sub/project", result.DestProject)
+}
+
+func TestRunIssuesMove_DryRun(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	var buf bytes.Buffer
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		dryRun:           true,
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+
+	assert.Empty(t, fc.CreatedIssues)
+	assert.Empty(t, fc.ClosedIssues)
+	assert.Empty(t, fc.IssueComments)
+	// Assert on the raw output so a renamed tag or a dropped omitempty
+	// fails; decoding into issueMoveResult would round-trip either.
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &raw))
+	assert.Equal(t, true, raw["dry_run"])
+	assert.Equal(t, "acme/widgets", raw["source_project"])
+	assert.EqualValues(t, 42, raw["source_number"])
+	assert.Equal(t, "acme/gadgets", raw["dest_project"])
+	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), raw["method"])
+	assert.NotContains(t, raw, "dest_number")
+	assert.NotContains(t, raw, "dest_url")
+	assert.NotContains(t, buf.String(), `"dest_number"`)
+	assert.NotContains(t, buf.String(), `"dest_url"`)
+}
+
+func TestRunIssuesMove_DeniedDestination(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "other/tools-extra",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Empty(t, fc.CreatedIssues)
+	assert.Empty(t, fc.ClosedIssues)
+}
+
+func TestRunIssuesMove_RepoAllowList(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Repos = append(fc.Repos, forge.Repository{FullName: "other/tools", Private: true})
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "other/tools",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	require.Len(t, fc.CreatedIssues, 1)
+	assert.Equal(t, "other", fc.CreatedIssues[0].Owner)
+	assert.Equal(t, "tools", fc.CreatedIssues[0].Repo)
+}
+
+func TestRunIssuesMove_SameProject(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "Acme/Widgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "same project")
+	assert.Empty(t, fc.CreatedIssues)
+}
+
+func TestRunIssuesMove_NativeNotImplemented(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		method:           string(tracker.MoveMethodNative),
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, tracker.ErrNotSupported)
+	assert.Contains(t, err.Error(), "native")
+	assert.Empty(t, fc.CreatedIssues)
+}
+
+func TestRunIssuesMove_ValidationErrors(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	tests := []struct {
+		name    string
+		cfg     issuesMoveConfig
+		wantErr string
+	}{
+		{
+			name:    "empty source",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: " ", target: "acme/gadgets"},
+			wantErr: "invalid --source",
+		},
+		{
+			name:    "empty target",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: "acme/widgets#42", target: " "},
+			wantErr: "--target must not be empty",
+		},
+		{
+			name:    "bad source form",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: "acme/widgets", target: "acme/gadgets"},
+			wantErr: "owner/repo#number",
+		},
+		{
+			name:    "zero number",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: "acme/widgets#0", target: "acme/gadgets"},
+			wantErr: "positive issue number",
+		},
+		{
+			name:    "github dest nested",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: "acme/widgets#42", target: "acme/team/gadgets"},
+			wantErr: "owner/repo",
+		},
+		{
+			name:    "unknown method",
+			cfg:     issuesMoveConfig{trackerName: trackerGitHub, source: "acme/widgets#42", target: "acme/gadgets", method: "teleport"},
+			wantErr: "--method",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc, tc := moveFixture(t)
+			cfg := tt.cfg
+			cfg.testClient = tc
+			cfg.testWriter = &bytes.Buffer{}
+			cfg.testConfigReader = parseTestConfig(t, githubConnectionsConfig)
+			err := runIssuesMove(context.Background(), &cfg)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Empty(t, fc.CreatedIssues)
+		})
+	}
+}
+
+func TestRunIssuesMove_ForbiddenIsDenied(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Errors = map[string]error{"CreateIssue": forge.ErrForbidden}
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Empty(t, fc.ClosedIssues)
+}
+
+func TestRunIssuesMove_ForbiddenCloseIsNotDenied(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Errors = map[string]error{"CloseIssue": forge.ErrForbidden}
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertNotIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Len(t, fc.CreatedIssues, 1)
+}
+
+func TestRunIssuesMove_TrackerError(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Errors = map[string]error{"CreateIssue": errors.New("boom")}
+
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assertNotIssueTargetDenied(t, err)
+	assert.Contains(t, err.Error(), "boom")
+}
+
+func TestParseForgeIssueRef(t *testing.T) {
+	project, number, err := parseForgeIssueRef("group/sub/project#12")
+	require.NoError(t, err)
+	assert.Equal(t, "group/sub/project", project)
+	assert.Equal(t, 12, number)
+
+	_, _, err = parseForgeIssueRef("owner/repo#")
+	require.Error(t, err)
+}
+
+func TestRunIssuesMove_DefaultMethodAndNoMover(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	_, tc := moveFixture(t)
+	var buf bytes.Buffer
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		method:           "  ",
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	assert.Equal(t, string(tracker.MoveMethodCloseAndRecreate), decodeMoveResult(t, &buf).Method)
+
+	cfg2 := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       struct{ tracker.Client }{tc},
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg2)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, tracker.ErrNotSupported)
+	assert.Contains(t, err.Error(), "does not support moving issues")
+}
+
+func TestRunIssuesMove_UnknownConnection(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	_, tc := moveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		connection:       "nope",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--connection")
+}
+
+func TestRunIssuesMove_InvalidSourceProject(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	_, tc := moveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/team/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid --source")
+}
+
+func TestRunIssuesMove_GitLabSourceHint(t *testing.T) {
+	setIssueSourceEnv(t, "", "solo/src")
+	_, tc := moveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitLab,
+		source:           "solo#3",
+		target:           "grp/sub/project",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, gitlabConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "full project path")
+}
+
+func TestRunIssuesMove_TestForgeClient(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	called := false
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+		testForgeClient: func(trackerName, token, baseURL string) (tracker.Client, error) {
+			called = true
+			assert.Equal(t, trackerGitHub, trackerName)
+			return tc, nil
+		},
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	assert.True(t, called)
+	assert.Len(t, fc.CreatedIssues, 1)
+}

@@ -2,12 +2,22 @@
 #
 # Extends the base fullsend sandbox image with tools needed by the code agent:
 #   - Go (compile + test target repos written in Go)
+#   - build-essential + Kerberos headers (build Python C extensions such
+#     as gssapi from source)
+#   - JDK + Maven (compile + test target repos written in Java)
+#   - ruff + mypy (common Python linters, pinned)
 #   - lychee (markdown link checker for pre-commit hooks)
 #   - scan-secrets (gitleaks wrapper for code-implementation skill)
 #
 # The base image already provides Claude Code, pi (pinned; stub runtime,
 # #6464), jq, gitleaks, tirith, pre-commit, and gitlint.
 # See images/sandbox/Containerfile in fullsend-ai/fullsend for the base definition.
+#
+# Layer order: steps run from least to most frequently bumped (CA bundle and
+# git config, Go, lychee, gitsign, scan-secrets, then gopls), so a pin bump
+# rebuilds only its own layer and the ones after it. Keep new steps in that
+# order; see "Layer order" in images/README.md. A rebuild of the base image
+# still rebuilds every layer here.
 #
 # This image is built AUTOMATICALLY by .github/workflows/sandbox-image.yml
 # (build-code job) on every push to main that touches images/code/.
@@ -34,9 +44,10 @@ ARG TARGETARCH
 # GIT_SSL_CAINFO env or http.sslCAInfo git config to find the CA bundle.
 #
 # The OpenShell sandbox does TLS termination for network policy and
-# injects its own CA at /etc/openshell-tls/ca-bundle.pem (NVIDIA/OpenShell#790).
-# The env file (code-agent.env) sets GIT_SSL_CAINFO dynamically at runtime.
-# The git system config below is a build-time fallback for the system bundle.
+# injects its own CA (NVIDIA/OpenShell#790). OpenShell sets
+# GIT_SSL_CAINFO to its runtime CA bundle for the sandbox process; the
+# base image deliberately does not pin a bundle path (NVIDIA/OpenShell#886).
+# The git system config below is a fallback to the system bundle.
 RUN if command -v apt-get >/dev/null 2>&1; then \
       apt-get update -qq && apt-get install -y -qq ca-certificates && rm -rf /var/lib/apt/lists/*; \
     elif command -v apk >/dev/null 2>&1; then \
@@ -45,8 +56,8 @@ RUN if command -v apt-get >/dev/null 2>&1; then \
       dnf install -y ca-certificates && dnf clean all; \
     fi \
     && update-ca-certificates 2>/dev/null || true
-# Set the system CA bundle as git's default sslCAInfo. At runtime, the
-# env file overrides this with the OpenShell bundle if present.
+# Set the system CA bundle as git's default sslCAInfo. At runtime,
+# GIT_SSL_CAINFO from OpenShell overrides this.
 RUN git config --system http.sslCAInfo /etc/ssl/certs/ca-certificates.crt 2>/dev/null || true
 
 # Configure Git to use gitsign for commit signing (keyless signing via Sigstore).
@@ -55,6 +66,26 @@ RUN git config --system http.sslCAInfo /etc/ssl/certs/ca-certificates.crt 2>/dev
 # not accessible or when signing is not needed.
 RUN git config --system gpg.format x509 \
     && git config --system gpg.x509.program gitsign
+
+# ---------------------------------------------------------------------------
+# Native build toolchain + JDK/Maven for non-Go target repos (#10223).
+#   - build-essential + libkrb5-dev: Python packages whose C extensions
+#     link Kerberos (e.g. gssapi) build from source during `uv sync` or
+#     `pip install`. Without the headers the build fails and the agent
+#     spends the run retrying.
+#   - default-jdk-headless + maven: without a JDK and Maven the agent
+#     skips tests on Java repos entirely.
+# --no-install-recommends keeps the JDK headless and the layer small.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+      build-essential \
+      libkrb5-dev \
+      default-jdk-headless \
+      maven \
+    && rm -rf /var/lib/apt/lists/* \
+    && krb5-config --version \
+    && java -version \
+    && mvn -version
 
 # ---------------------------------------------------------------------------
 # Go toolchain — needed to compile and run tests in Go-based target repos.
@@ -129,6 +160,19 @@ RUN case "$TARGETARCH" in \
 # pre-commit + gitlint are already installed in the base sandbox image
 # (pip install into /sandbox/.venv; the venv bin dir is on PATH).
 # See images/sandbox/Containerfile for the pinned versions.
+
+# ---------------------------------------------------------------------------
+# ruff + mypy — common Python linters, baked in so agents on Python repos
+# do not install them on every run (#10223). Installed the same way as
+# pre-commit in the base image (into /sandbox/.venv, which is on PATH).
+# Renovate tracks both pins (customManagers in renovate.json).
+ARG RUFF_VERSION=0.15.7
+ARG MYPY_VERSION=1.18.2
+RUN pip install --no-cache-dir --break-system-packages \
+      "ruff==${RUFF_VERSION}" \
+      "mypy==${MYPY_VERSION}" \
+    && ruff --version | grep -q "^ruff ${RUFF_VERSION}$" \
+    && mypy --version | grep -q "^mypy ${MYPY_VERSION} "
 
 # ---------------------------------------------------------------------------
 # scan-secrets — gitleaks wrapper used by the code-implementation skill.

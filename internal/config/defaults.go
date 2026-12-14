@@ -98,12 +98,6 @@ func (d *perRepoDefaults) ConfigInferenceWIFAudience() string { return "" }
 // impersonate (empty — direct federated identity, no impersonation).
 func (d *perRepoDefaults) ConfigInferenceServiceAccount() string { return "" }
 
-// ConfigKeepHistory returns the default keep-history state (true).
-// Deprecated: the setting has no effect — sticky comments were removed
-// (#9334); every result is a new comment. Kept until a cleanup removes
-// the field.
-func (d *perRepoDefaults) ConfigKeepHistory() bool { return true }
-
 // ConfigInferenceOpenAI returns the default OpenAI WIF identifiers (none —
 // set by `fullsend github setup --openai-*` or the FULLSEND_OPENAI_*
 // runner variables).

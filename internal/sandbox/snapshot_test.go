@@ -1051,7 +1051,7 @@ func TestRestoreTrustedShallow_RejectsOversizedMarker(t *testing.T) {
 	shallowPath := writeFile(t, gitDir, "shallow", "")
 	require.NoError(t, os.Truncate(shallowPath, maxShallowBytes+1))
 
-	err := restoreTrustedShallow(localDir, shallowState{})
+	err := restoreTrustedShallow(localDir, shallowState{}, "sha1")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrRepositoryRejected), "want ErrRepositoryRejected, got %v", err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("larger than %d bytes", maxShallowBytes))
@@ -1096,7 +1096,7 @@ func TestRestoreTrustedShallow_EntrySets(t *testing.T) {
 				require.NoError(t, os.WriteFile(shallowPath, []byte(tc.returned), 0o644))
 			}
 
-			err := restoreTrustedShallow(localDir, tc.trusted)
+			err := restoreTrustedShallow(localDir, tc.trusted, "sha1")
 			if tc.wantErr {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "unsupported sandbox shallow boundary change")
@@ -1123,7 +1123,7 @@ func TestRestoreTrustedShallow_ErrorPaths(t *testing.T) {
 		localDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(localDir, ".git"), []byte("gitdir: elsewhere\n"), 0o644))
 
-		err := restoreTrustedShallow(localDir, shallowState{})
+		err := restoreTrustedShallow(localDir, shallowState{}, "sha1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "inspecting git shallow metadata")
 	})
@@ -1132,7 +1132,7 @@ func TestRestoreTrustedShallow_ErrorPaths(t *testing.T) {
 		localDir := t.TempDir()
 		require.NoError(t, os.Symlink("missing", filepath.Join(localDir, ".git")))
 
-		err := restoreTrustedShallow(localDir, shallowState{Present: true, Data: []byte("0123456789012345678901234567890123456789\n")})
+		err := restoreTrustedShallow(localDir, shallowState{Present: true, Data: []byte("0123456789012345678901234567890123456789\n")}, "sha1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "is not a directory")
 	})
@@ -1151,7 +1151,7 @@ func TestRestoreTrustedShallow_PermissionFailures(t *testing.T) {
 		require.NoError(t, os.Chmod(gitDir, 0o555))
 		t.Cleanup(func() { _ = os.Chmod(gitDir, 0o755) })
 
-		err := restoreTrustedShallow(localDir, shallowState{})
+		err := restoreTrustedShallow(localDir, shallowState{}, "sha1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "removing untrusted git shallow metadata")
 	})
@@ -1165,7 +1165,7 @@ func TestRestoreTrustedShallow_PermissionFailures(t *testing.T) {
 		require.NoError(t, os.Chmod(shallowPath, 0))
 		t.Cleanup(func() { _ = os.Chmod(shallowPath, 0o644) })
 
-		err := restoreTrustedShallow(localDir, shallowState{})
+		err := restoreTrustedShallow(localDir, shallowState{}, "sha1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "reading downloaded git shallow metadata")
 	})
@@ -1176,7 +1176,7 @@ func TestRestoreTrustedShallow_PermissionFailures(t *testing.T) {
 		require.NoError(t, os.Mkdir(gitDir, 0o555))
 		t.Cleanup(func() { _ = os.Chmod(gitDir, 0o755) })
 
-		err := restoreTrustedShallow(localDir, shallowState{Present: true, Data: []byte("0123456789012345678901234567890123456789\n")})
+		err := restoreTrustedShallow(localDir, shallowState{Present: true, Data: []byte("0123456789012345678901234567890123456789\n")}, "sha1")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "writing trusted git shallow metadata")
 	})

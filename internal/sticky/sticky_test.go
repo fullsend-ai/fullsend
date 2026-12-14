@@ -14,12 +14,6 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-var testCfg = Config{
-	Marker:       "<!-- fullsend:test -->",
-	FooterMarker: "<!-- fullsend:test-footer -->",
-	KeepHistory:  true,
-}
-
 func TestFindMarkedComment(t *testing.T) {
 	comments := []forge.IssueComment{
 		{ID: 1, Body: "regular comment", Author: "human"},
@@ -60,167 +54,6 @@ func TestFindMarkedComment_Empty(t *testing.T) {
 	assert.Nil(t, found)
 }
 
-func TestBuildUpdatedBody_CollapsesOldContent(t *testing.T) {
-	oldBody := "<!-- fullsend:test -->\nOld findings."
-	newBody := "<!-- fullsend:test -->\nNew findings."
-
-	result := BuildUpdatedBody(oldBody, newBody, testCfg)
-
-	assert.Contains(t, result, "New findings.")
-	assert.Contains(t, result, "<details>")
-	assert.Contains(t, result, "<summary>Previous run</summary>")
-	assert.Contains(t, result, "Old findings.")
-}
-
-func TestBuildUpdatedBody_FlatHistory(t *testing.T) {
-	cfg := Config{Marker: "<!-- m -->", KeepHistory: true}
-
-	// Run 1 → Run 2
-	body1 := "<!-- m -->\nRun 1 content."
-	body2 := "<!-- m -->\nRun 2 content."
-	result2 := BuildUpdatedBody(body1, body2, cfg)
-
-	// Run 2 → Run 3
-	body3 := "<!-- m -->\nRun 3 content."
-	result3 := BuildUpdatedBody(result2, body3, cfg)
-
-	// Run 3 → Run 4
-	body4 := "<!-- m -->\nRun 4 content."
-	result4 := BuildUpdatedBody(result3, body4, cfg)
-
-	// Run 4 → Run 5
-	body5 := "<!-- m -->\nRun 5 content."
-	result5 := BuildUpdatedBody(result4, body5, cfg)
-
-	// 4 re-runs should produce 4 <details> blocks, all flat (not nested).
-	assert.Equal(t, 4, strings.Count(result5, "<details>"))
-	assert.Equal(t, 4, strings.Count(result5, "</details>"))
-
-	// All run contents should be present.
-	assert.Contains(t, result5, "Run 5 content.")
-	assert.Contains(t, result5, "Run 4 content.")
-	assert.Contains(t, result5, "Run 3 content.")
-	assert.Contains(t, result5, "Run 2 content.")
-	assert.Contains(t, result5, "Run 1 content.")
-
-	// No nested details — each </details> should not be inside another <details>.
-	// A simple proxy: no line should contain both </details> and <details>.
-	for _, line := range strings.Split(result5, "\n") {
-		if strings.Contains(line, "</details>") {
-			assert.NotContains(t, line, "<details>")
-		}
-	}
-}
-
-func TestBuildUpdatedBody_NestedDetailsInContent(t *testing.T) {
-	cfg := Config{Marker: "<!-- m -->", KeepHistory: true}
-
-	// Run 1 content contains a <details> block (common in GitHub review output).
-	body1 := "<!-- m -->\nReview findings:\n<details>\n<summary>Expanded diff</summary>\nsome diff content\n</details>\nEnd of review."
-	body2 := "<!-- m -->\nRun 2 content."
-	result2 := BuildUpdatedBody(body1, body2, cfg)
-
-	// Run 2 → Run 3 to verify content survives multiple collapses.
-	body3 := "<!-- m -->\nRun 3 content."
-	result3 := BuildUpdatedBody(result2, body3, cfg)
-
-	// All content should be preserved.
-	assert.Contains(t, result3, "Run 3 content.")
-	assert.Contains(t, result3, "Run 2 content.")
-	assert.Contains(t, result3, "some diff content")
-	assert.Contains(t, result3, "End of review.")
-}
-
-func TestBuildUpdatedBody_FooterStripping(t *testing.T) {
-	oldBody := "<!-- fullsend:test -->\nOld review.\n\n<!-- fullsend:test-footer -->\n_some footer info_"
-	newBody := "<!-- fullsend:test -->\nNew review."
-
-	result := BuildUpdatedBody(oldBody, newBody, testCfg)
-
-	assert.Contains(t, result, "New review.")
-	assert.Contains(t, result, "Old review.")
-	assert.Contains(t, result, "<!-- fullsend:test-footer -->")
-	assert.Contains(t, result, "_some footer info_")
-
-	// Footer should not be inside a <details> block.
-	footerIdx := strings.Index(result, "<!-- fullsend:test-footer -->")
-	lastDetailsClose := strings.LastIndex(result, "</details>")
-	if lastDetailsClose >= 0 {
-		assert.Greater(t, footerIdx, lastDetailsClose, "footer should come after all <details> blocks")
-	}
-}
-
-func TestBuildUpdatedBody_NoFooterMarker(t *testing.T) {
-	cfg := Config{Marker: "<!-- m -->", KeepHistory: true}
-	oldBody := "<!-- m -->\nOld content."
-	newBody := "<!-- m -->\nNew content."
-
-	result := BuildUpdatedBody(oldBody, newBody, cfg)
-
-	assert.Contains(t, result, "New content.")
-	assert.Contains(t, result, "Old content.")
-}
-
-func TestBuildUpdatedBody_NoHistory(t *testing.T) {
-	cfg := Config{
-		Marker:      "<!-- test -->",
-		KeepHistory: false,
-	}
-	oldBody := "<!-- test -->\nold content"
-	newBody := "<!-- test -->\nnew content"
-
-	got := BuildUpdatedBody(oldBody, newBody, cfg)
-
-	if strings.Contains(got, "<details>") {
-		t.Error("expected no history block when KeepHistory is false")
-	}
-	if !strings.Contains(got, "new content") {
-		t.Error("expected new content in result")
-	}
-	if strings.Contains(got, "old content") {
-		t.Error("expected old content to be discarded when KeepHistory is false")
-	}
-}
-
-func TestBuildUpdatedBody_NoHistory_PreservesFooter(t *testing.T) {
-	cfg := Config{
-		Marker:       "<!-- fullsend:test -->",
-		FooterMarker: "<!-- fullsend:test-footer -->",
-		KeepHistory:  false,
-	}
-	oldBody := "<!-- fullsend:test -->\nOld review.\n\n<!-- fullsend:test-footer -->\n_some footer info_"
-	newBody := "<!-- fullsend:test -->\nNew review."
-
-	got := BuildUpdatedBody(oldBody, newBody, cfg)
-
-	assert.Contains(t, got, "New review.")
-	assert.NotContains(t, got, "Old review.")
-	assert.NotContains(t, got, "<details>")
-	assert.Contains(t, got, "<!-- fullsend:test-footer -->")
-	assert.Contains(t, got, "_some footer info_")
-}
-
-func TestBuildUpdatedBody_NoHistory_MultipleRuns(t *testing.T) {
-	cfg := Config{Marker: "<!-- m -->", KeepHistory: false}
-
-	body1 := "<!-- m -->\nRun 1 content."
-	body2 := "<!-- m -->\nRun 2 content."
-	result2 := BuildUpdatedBody(body1, body2, cfg)
-
-	// After update, only run 2 should be present.
-	assert.Contains(t, result2, "Run 2 content.")
-	assert.NotContains(t, result2, "Run 1 content.")
-	assert.NotContains(t, result2, "<details>")
-
-	// Run 2 → Run 3
-	body3 := "<!-- m -->\nRun 3 content."
-	result3 := BuildUpdatedBody(result2, body3, cfg)
-
-	assert.Contains(t, result3, "Run 3 content.")
-	assert.NotContains(t, result3, "Run 2 content.")
-	assert.NotContains(t, result3, "<details>")
-}
-
 func TestTruncateBody_UnderLimit(t *testing.T) {
 	body := "short body"
 	assert.Equal(t, body, TruncateBody(body, DefaultMaxSize))
@@ -231,24 +64,6 @@ func TestTruncateBody_OverLimit(t *testing.T) {
 	result := TruncateBody(body, DefaultMaxSize)
 	assert.LessOrEqual(t, len(result), DefaultMaxSize+100)
 	assert.Contains(t, result, "truncated")
-}
-
-func TestBuildUpdatedBody_DropsOldestHistoryOnOverflow(t *testing.T) {
-	cfg := Config{Marker: "<!-- m -->", MaxSize: 500, KeepHistory: true}
-
-	body1 := "<!-- m -->\n" + strings.Repeat("A", 100)
-	body2 := "<!-- m -->\n" + strings.Repeat("B", 100)
-	result2 := BuildUpdatedBody(body1, body2, cfg)
-
-	body3 := "<!-- m -->\n" + strings.Repeat("C", 100)
-	result3 := BuildUpdatedBody(result2, body3, cfg)
-
-	body4 := "<!-- m -->\n" + strings.Repeat("D", 100)
-	result4 := BuildUpdatedBody(result3, body4, cfg)
-
-	assert.LessOrEqual(t, len(result4), 500, "combined body should not exceed maxSize")
-	assert.Contains(t, result4, strings.Repeat("D", 100), "current content must be preserved")
-	assert.NotContains(t, result4, "truncated", "should drop history blocks, not blind-truncate")
 }
 
 func TestTruncateBody_RuneSafe(t *testing.T) {

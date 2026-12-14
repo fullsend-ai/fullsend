@@ -726,7 +726,7 @@ func captureStoreConfigs(repoDir string) (map[string]storeSnapshot, error) {
 		if configErr != nil {
 			return fmt.Errorf("capturing trusted config of %s: %w", key, configErr)
 		}
-		shallow, shallowErr := captureShallowState(path)
+		shallow, shallowErr := captureShallowState(cwd, path)
 		if shallowErr != nil {
 			return fmt.Errorf("capturing trusted shallow boundary of %s: %w", key, shallowErr)
 		}
@@ -768,7 +768,7 @@ func restoreTrustedStoreConfigs(localDir string, stores map[string]storeSnapshot
 		if err := writeGitConfig(cwd, filepath.Join(dir, "config"), store.format, store.config); err != nil {
 			return fmt.Errorf("restoring trusted module store %s: %w", key, err)
 		}
-		if err := restoreTrustedShallowAt(dir, store.shallow); err != nil {
+		if err := restoreTrustedShallowAt(cwd, dir, store.shallow, store.format.objectFormat); err != nil {
 			return fmt.Errorf("restoring trusted module store %s: %w", key, err)
 		}
 	}
@@ -797,12 +797,26 @@ func restoreTrustedConfig(localDir string, snapshot RepositorySnapshot) error {
 	return nil
 }
 
-// shallowState is a repository's root git shallow state: whether a shallow
-// file exists and its exact bytes. Git treats the commits listed there as
+// shallowState is a repository's git shallow state: whether a shallow file
+// exists, its exact bytes, and (when it names cutoffs) the commits visible in
+// the trusted pre-upload repository. Git treats the commits listed there as
 // having no parents, so the file bounds the visible history.
+//
+// Invariants for Visible: a non-nil map holds the complete set of commits
+// visible in the trusted pre-upload repository (possibly empty). A nil map
+// means the trusted visible set is unknown, so any new cutoff returned by the
+// sandbox fails closed:
+//   - VisibleCapped == true: the repository exceeded maxShallowVisibleCommits.
+//   - VisibleErr != "": capturing the visible set failed (for example a
+//     dangling ref or timeout); VisibleErr holds the short reason.
+//   - Both zero: the visible set was not captured (for example a hand-built
+//     or non-cutoff snapshot).
 type shallowState struct {
-	Present bool
-	Data    []byte
+	Present       bool
+	Data          []byte
+	Visible       map[string]struct{}
+	VisibleCapped bool
+	VisibleErr    string
 }
 
 // RepositorySnapshot captures selected host repository state before upload for
@@ -818,19 +832,25 @@ type RepositorySnapshot struct {
 	stores     map[string]storeSnapshot
 }
 
-// restoreTrustedShallow replaces the downloaded repository's root .git/shallow
-// with the trusted snapshot. The sandbox may remove the boundary (unshallow),
-// but any boundary entry it added fails closed because only the host's
-// pre-upload cutoffs may survive. Non-regular entries are rejected rather than
-// written through, and a trusted marker without a real .git directory fails
-// closed rather than creating git metadata in a non-repository.
-func restoreTrustedShallow(localDir string, trusted shallowState) error {
-	return restoreTrustedShallowAt(filepath.Join(localDir, ".git"), trusted)
+// restoreTrustedShallow reconciles the downloaded repository's root
+// .git/shallow with the trusted snapshot. If the sandbox removes entries or
+// removes the file (unshallow), the trusted marker is restored. A boundary
+// entry the sandbox added survives only as a verified deepen: every new cutoff
+// must be an ancestor of a removed trusted cutoff that was not already visible
+// before upload, every exposed commit must pass hash verification, and the
+// file is then rewritten in a canonical host-built form. Any other added entry
+// fails closed. Non-regular entries are rejected rather than written through,
+// and a trusted marker without a real .git directory fails closed rather than
+// creating git metadata in a non-repository. objectFormat is the trusted
+// object format.
+func restoreTrustedShallow(localDir string, trusted shallowState, objectFormat string) error {
+	return restoreTrustedShallowAt(filepath.Dir(localDir), filepath.Join(localDir, ".git"), trusted, objectFormat)
 }
 
 // restoreTrustedShallowAt is restoreTrustedShallow for one explicit git dir:
-// the root .git or any module store.
-func restoreTrustedShallowAt(gitDir string, trusted shallowState) error {
+// the root .git or any module store. cwd is the working directory for host
+// Git and must be outside the downloaded tree.
+func restoreTrustedShallowAt(cwd, gitDir string, trusted shallowState, objectFormat string) error {
 	path := filepath.Join(gitDir, "shallow")
 
 	info, err := os.Lstat(path)
@@ -845,18 +865,37 @@ func restoreTrustedShallowAt(gitDir string, trusted shallowState) error {
 		if oversized {
 			return rejectRepository(fmt.Errorf("downloaded git shallow metadata %s is larger than %d bytes", path, maxShallowBytes))
 		}
-		// A sandbox fetch --depth may add cutoffs the host never trusted, so
-		// every returned boundary entry must already be in the trusted set.
+		// A sandbox fetch --depth may add cutoffs the host never trusted. When
+		// every returned entry is already trusted, the trusted bytes are
+		// restored below.
 		allowed := make(map[string]bool)
 		if trusted.Present {
 			for _, entry := range strings.Fields(string(trusted.Data)) {
 				allowed[entry] = true
 			}
 		}
+		added := false
 		for _, entry := range strings.Fields(string(returned)) {
 			if !allowed[entry] {
-				return rejectRepository(fmt.Errorf("unsupported sandbox shallow boundary change in %s: returned shallow cutoffs were not in the trusted snapshot; sandbox fetch --depth or --deepen must not introduce new boundaries", path))
+				added = true
+				break
 			}
+		}
+		if added {
+			// Without trusted cutoffs (a full clone, a plain input, or an
+			// untrusted module store) there is nothing to deepen from.
+			if len(allowed) == 0 {
+				return shallowBoundaryRejection(path, errors.New("returned shallow cutoffs were not in the trusted snapshot, which has no cutoffs to deepen"))
+			}
+			canonical, err := verifyShallowDeepen(cwd, gitDir, objectFormat, trusted, returned)
+			if err != nil {
+				var contentErr *shallowContentError
+				if errors.As(err, &contentErr) {
+					return shallowBoundaryRejection(path, contentErr)
+				}
+				return fmt.Errorf("verifying sandbox shallow boundary change in %s: %w", path, err)
+			}
+			return replaceFileContents(path, canonical)
 		}
 		if !trusted.Present {
 			if err := os.Remove(path); err != nil {
@@ -886,8 +925,13 @@ func restoreTrustedShallowAt(gitDir string, trusted shallowState) error {
 }
 
 // captureShallowState reads one git dir's shallow boundary: whether the file
-// exists and its exact bytes, bounded and regular like the root's.
-func captureShallowState(gitDir string) (shallowState, error) {
+// exists and its exact bytes, bounded and regular like the root's. When the
+// boundary names cutoffs, it also records the trusted visible commits so a
+// later deepen cannot introduce a cutoff the host could already see. If
+// capturing the visible set fails or hits the cap, capture still succeeds with
+// Visible == nil so runs that do not deepen are unaffected, while any new
+// cutoff fails closed.
+func captureShallowState(cwd, gitDir string) (shallowState, error) {
 	path := filepath.Join(gitDir, "shallow")
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -906,7 +950,17 @@ func captureShallowState(gitDir string) (shallowState, error) {
 	if oversized {
 		return shallowState{}, fmt.Errorf("git shallow metadata %s is larger than %d bytes", path, maxShallowBytes)
 	}
-	return shallowState{Present: true, Data: data}, nil
+	state := shallowState{Present: true, Data: data}
+	if len(strings.Fields(string(data))) > 0 {
+		visible, capped, err := captureTrustedVisibleCommits(cwd, gitDir)
+		if err != nil {
+			state.VisibleErr = err.Error()
+		} else {
+			state.Visible = visible
+			state.VisibleCapped = capped
+		}
+	}
+	return state, nil
 }
 
 // resolvedExcludes joins each upload exclude to the walk root, the form the
@@ -1095,15 +1149,6 @@ func CaptureRepositorySnapshot(repoDir string, excludes ...string) (RepositorySn
 		return RepositorySnapshot{}, rejectRepository(fmt.Errorf("checkout %s contains nested Git directory %s; a checkout target supports submodules through .git/modules, not nested checkouts", absRepo, nested))
 	}
 
-	// Validation proved .git is a real directory that resolves as itself, so
-	// the boundary lives directly there. Resolving it with a Git query would
-	// honour inherited selectors such as GIT_DIR or GIT_COMMON_DIR.
-	shallow, shallowErr := captureShallowState(filepath.Join(absRepo, ".git"))
-	if shallowErr != nil {
-		return RepositorySnapshot{}, shallowErr
-	}
-	snapshot.shallow = shallow
-
 	cwd := filepath.Dir(absRepo)
 	configPath := filepath.Join(absRepo, ".git", "config")
 	// A per-worktree config is read only when Git itself would read it, and its
@@ -1119,6 +1164,16 @@ func CaptureRepositorySnapshot(repoDir string, excludes ...string) (RepositorySn
 	if snapshot.format, err = captureGitConfigFormat(cwd, configPath); err != nil {
 		return RepositorySnapshot{}, fmt.Errorf("capturing trusted repository format: %w", err)
 	}
+	// Validation proved .git is a real directory that resolves as itself, so
+	// the boundary lives directly there. Resolving it with a Git query would
+	// honour inherited selectors such as GIT_DIR or GIT_COMMON_DIR. Capture
+	// runs after format checks so unsupported extensions (such as partial
+	// clones) fail before git rev-list runs.
+	shallow, shallowErr := captureShallowState(cwd, filepath.Join(absRepo, ".git"))
+	if shallowErr != nil {
+		return RepositorySnapshot{}, shallowErr
+	}
+	snapshot.shallow = shallow
 	if snapshot.stores, err = captureStoreConfigs(absRepo); err != nil {
 		return RepositorySnapshot{}, fmt.Errorf("capturing trusted module store config: %w", err)
 	}

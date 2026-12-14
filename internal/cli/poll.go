@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -40,6 +42,8 @@ func newPollCmd() *cobra.Command {
 		targetForge string
 		modeFlag    string
 
+		dispatchWorkflow string
+
 		printDispatchRoutes bool
 	)
 
@@ -57,6 +61,12 @@ func newPollCmd() *cobra.Command {
 				}
 				return nil
 			}
+			if dispatchWorkflow != "" && (inputDriver != "jira-poll" || targetForge != jirapoll.TargetForgeGitHub) {
+				return fmt.Errorf("--dispatch-workflow works only with --input-driver jira-poll --target-forge %s", jirapoll.TargetForgeGitHub)
+			}
+			if inputDriver == "jira-record" {
+				return runJiraRecord(outputPath, os.Getenv)
+			}
 			if inputDriver == "jira-poll" {
 				if targetForge == jirapoll.TargetForgeGitLab {
 					return runJiraPollGitLab(cmd, jiraPollGitLabFlags{
@@ -73,7 +83,7 @@ func newPollCmd() *cobra.Command {
 				if targetForge != jirapoll.TargetForgeGitHub {
 					return fmt.Errorf("--target-forge must be %q or %q (got %q)", jirapoll.TargetForgeGitHub, jirapoll.TargetForgeGitLab, targetForge)
 				}
-				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir)
+				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow, defaultJiraPollClients())
 			}
 
 			if inputDriver == "gitlab-webhook" {
@@ -81,7 +91,7 @@ func newPollCmd() *cobra.Command {
 			}
 
 			if forgeFlag != "gitlab" {
-				return fmt.Errorf("poll command supports --forge gitlab, --input-driver jira-poll, or --input-driver gitlab-webhook (got forge=%q, input-driver=%q)", forgeFlag, inputDriver)
+				return fmt.Errorf("poll command supports --forge gitlab, --input-driver jira-poll, --input-driver jira-record, or --input-driver gitlab-webhook (got forge=%q, input-driver=%q)", forgeFlag, inputDriver)
 			}
 
 			sel, forgeToken, err := resolveGitLabPollerCredential(os.Getenv)
@@ -149,6 +159,7 @@ func newPollCmd() *cobra.Command {
 				DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 				Mode:                  mode,
 				ChildDispatchJobToken: childJobToken,
+				FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
 			}
 
 			poller := poll.New(pollClient, router, projectPath, opts)
@@ -158,10 +169,10 @@ func newPollCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&printDispatchRoutes, "print-dispatch-routes", false, "Print the GitLab agent dispatch routes this CLI supports (one per line) and exit; used by the job scripts to detect an older CLI before selecting a route")
 	cmd.Flags().StringVar(&forgeFlag, "forge", "", "Forge platform (gitlab)")
-	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Poll input driver (jira-poll or gitlab-webhook)")
+	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Poll input driver (jira-poll, jira-record or gitlab-webhook)")
 	cmd.Flags().StringVar(&projectPath, "project", "", "GitLab project path (default: $CI_PROJECT_PATH for --forge gitlab and for --input-driver jira-poll --target-forge gitlab; required for --input-driver gitlab-webhook)")
 	cmd.Flags().StringVar(&gitlabURL, "gitlab-url", "https://gitlab.com", "GitLab instance URL")
-	cmd.Flags().StringVar(&outputPath, "output", "", "Path to write dispatches JSON (jira-poll only; required for --target-forge github, optional for --target-forge gitlab; ignored by --forge gitlab)")
+	cmd.Flags().StringVar(&outputPath, "output", "", "Path to write dispatches JSON (jira-poll and jira-record only; required for jira-record and for --target-forge github without --dispatch-workflow, optional for --target-forge gitlab; ignored by --forge gitlab)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", "", "path to the .fullsend configuration directory")
 	_ = cmd.MarkFlagRequired("fullsend-dir")
 	// --jira-url, --jira-project, and --jql are no longer supported: the
@@ -177,26 +188,36 @@ func newPollCmd() *cobra.Command {
 	cmd.Flags().StringVar(&targetRepo, "target-repo", "", "GitHub owner/repo slug where agents run, without '..' (default: $GITHUB_REPOSITORY; jira-poll with --target-forge github only)")
 	cmd.Flags().StringVar(&targetForge, "target-forge", jirapoll.TargetForgeGitHub, "Forge the jira-poll driver dispatches agents to: 'github' (write --output for reusable-dispatch.yml) or 'gitlab' (start the project's protected agent pipelines; uses --project and --gitlab-url)")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Poll mode: 'slash' (slash commands only) or 'events' (labels, merges, non-slash notes)")
+	// A workflow passes its github.workflow_ref here; each record run it
+	// starts reads its record with --input-driver jira-record.
+	cmd.Flags().StringVar(&dispatchWorkflow, "dispatch-workflow", "", "Send each dispatch record, signed with FULLSEND_DISPATCH_SECRET, to this workflow (github.workflow_ref) as a workflow_dispatch event instead of writing --output (jira-poll with --target-forge github only)")
+	_ = cmd.Flags().MarkHidden("dispatch-workflow")
 	cmd.MarkFlagsOneRequired("forge", "input-driver")
 
 	cmd.Hidden = true
 	return cmd
 }
 
-func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) error {
+func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow string, clients jiraPollClients) error {
 	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
 	}
-	args, err := validateJiraPollArgs(settings, targetRepo, outputPath, fullsendDir)
+	args, err := validateJiraPollArgs(settings, targetRepo, outputPath, fullsendDir, dispatchWorkflow)
 	if err != nil {
 		return err
 	}
 	if !settings.enabled {
 		return skipDisabledJiraPoll(cmd, args.outputPath)
 	}
+	var dispatcher jirapoll.RecordDispatcher
+	if args.workflow != (workflowRef{}) {
+		if dispatcher, err = newGitHubRecordDispatcher(args.workflow, os.Getenv, clients.dispatch); err != nil {
+			return err
+		}
+	}
 
-	jiraClient, err := buildJiraClient(args.jira, os.Getenv)
+	jiraClient, err := clients.jira(args.jira)
 	if err != nil {
 		return fmt.Errorf("create Jira client: %w", err)
 	}
@@ -206,7 +227,7 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 		return fmt.Errorf("build CEL matcher: %w", err)
 	}
 
-	poller := jirapoll.New(jiraClient, matcher, jiraPollOptions(args, matcher, os.Getenv))
+	poller := jirapoll.New(jiraClient, matcher, jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv))
 	return poller.Run(cmd.Context())
 }
 
@@ -281,6 +302,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
 		DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 		ChildDispatchJobToken: childJobToken,
+		FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
 	}
 
 	poller := poll.New(pollClient, router, projectPath, opts)
@@ -340,16 +362,22 @@ func gitlabChildDispatchJobToken(getenv func(string) string) (string, error) {
 
 // jiraPollSettings are the Jira connection and poll settings the jira-poll
 // driver reads from the canonical entity-source configuration
-// (config.ResolveEntityConfig): either the lookup scope translated from
-// tracker.jira, or explicit Jira entity sources bound to an agent's primary
-// source slot (#9884).
+// (config.ResolveEntityConfig): the Jira sources with discovery enabled,
+// whether translated from tracker.jira or declared under entity_sources.
+// Agent entity bindings do not select them (#9903).
 type jiraPollSettings struct {
 	baseURL  string   // the Jira connection's base_url: the Jira site URL
 	apiURL   string   // the Jira connection's api_url, or its default
 	projects []string // the selected sources' projects; the poller scopes the query to exactly this set
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
-	enabled  bool     // a selected source permits discovery (tracker.jira.poll.enabled is true)
+	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
+	// maxDispatches is the Jira connection's poll.max_dispatches_per_cycle,
+	// or its default. It is a setting of the poller, not of a source.
+	maxDispatches int
+	// backfillWindow is the Jira connection's poll.backfill_window_hours, or
+	// its default, as a duration. It is a setting of the poller too.
+	backfillWindow time.Duration
 }
 
 // loadJiraPollSettings resolves the Jira site, API gateway, project set, and
@@ -397,6 +425,11 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
+	// The per-cycle limit and the backfill window are the scope connection's.
+	// ResolveEntityConfig rejects out-of-range values on an explicit
+	// connection, and JiraDiscoveryScope above returns the error of a
+	// tracker.jira block with out-of-range values.
+	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -404,6 +437,9 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		query:    scope.Query,
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
+
+		maxDispatches:  maxDispatches,
+		backfillWindow: time.Duration(backfillHours) * time.Hour,
 	}, nil
 }
 
@@ -415,9 +451,6 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 // other Jira connection needs its own credential binding, which the poller
 // does not select yet (#9904).
 func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScope) error {
-	if err := ec.CheckUniformSourceBindings(scope.Sources); err != nil {
-		return err
-	}
 	for _, name := range scope.Sources {
 		if c := ec.Sources[name].Connection; c.Name != config.ConnectionKindJira {
 			return fmt.Errorf("entity source %q uses Jira connection %q: the jira-poll driver uses the default Jira credentials (%s) only for the default connection named %s, and does not yet select credentials for other Jira connections; use connections.%s or tracker.jira",
@@ -435,16 +468,17 @@ func checkJiraPollScope(ec *config.EntityConfig, scope *config.JiraDiscoveryScop
 	return scope.Connection.ValidateJiraEndpoints()
 }
 
-// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when
-// tracker.jira.poll.enabled is not true. When an output path is set it
-// writes an empty dispatch list, as a cycle with no dispatches does, so a
-// downstream dispatch step sees no work rather than a missing file.
+// skipDisabledJiraPoll ends a jira-poll run without contacting Jira when no
+// Jira source permits discovery (tracker.jira.poll.enabled is not true, or
+// every Jira entity source sets discovery: false). When an output path is
+// set it writes an empty dispatch list, as a cycle with no dispatches does,
+// so a downstream dispatch step sees no work rather than a missing file.
 func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
-	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and no Jira entity source with discovery is bound to an agent's source slot); skipping the poll cycle")
+	fmt.Fprintln(cmd.ErrOrStderr(), "Jira polling is disabled (tracker.jira.poll.enabled is not true in config.yaml, and every Jira entity source sets discovery: false); skipping the poll cycle")
 	if outputPath == "" {
 		return nil
 	}
-	if err := os.WriteFile(outputPath, []byte("[]\n"), 0o644); err != nil {
+	if err := jirapoll.WriteDispatchFile(outputPath, nil); err != nil {
 		return fmt.Errorf("write dispatches: %w", err)
 	}
 	return nil
@@ -456,18 +490,19 @@ type jiraPollArgs struct {
 	targetRepo  string
 	outputPath  string
 	fullsendDir string
+	workflow    workflowRef // --dispatch-workflow; zero without it
 }
 
 // validTargetRepo matches "owner/repo" slugs (subgroup segments allowed,
 // matching splitOwnerRepo). Validated up front because a slash-less value
-// would otherwise flow into a silently malformed Jira entity-property lock
+// would otherwise flow into a silently malformed Jira entity-property
 // namespace and into NormalizedEvent.Repo.
 var validTargetRepo = regexp.MustCompile(`^[^/\s]+(/[^/\s]+)+$`)
 
 // validateJiraPollArgs resolves the GITHUB_REPOSITORY fallback and
 // validates the operational arguments of the jira-poll input driver for a
 // GitHub target. It returns the resolved args or a validation error.
-func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, fullsendDir string) (jiraPollArgs, error) {
+func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, fullsendDir, dispatchWorkflow string) (jiraPollArgs, error) {
 	if targetRepo == "" {
 		targetRepo = os.Getenv("GITHUB_REPOSITORY")
 	}
@@ -484,7 +519,18 @@ func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, ful
 		return jiraPollArgs{}, fmt.Errorf("--target-repo %q must not contain '..'", targetRepo)
 	}
 
-	if outputPath == "" {
+	var workflow workflowRef
+	switch {
+	case dispatchWorkflow != "" && outputPath != "":
+		// The poll workflow sends the dispatch file itself, so both
+		// would start every agent twice.
+		return jiraPollArgs{}, fmt.Errorf("--output and --dispatch-workflow cannot be used together: the records go to the dispatch file or to the workflow, not both")
+	case dispatchWorkflow != "":
+		var err error
+		if workflow, err = parseWorkflowRef(dispatchWorkflow); err != nil {
+			return jiraPollArgs{}, err
+		}
+	case outputPath == "":
 		return jiraPollArgs{}, fmt.Errorf("--output is required: without it, a full poll cycle runs and checkpoints advance in Jira, but every dispatch is silently discarded")
 	}
 
@@ -493,6 +539,7 @@ func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, ful
 		targetRepo:  targetRepo,
 		outputPath:  outputPath,
 		fullsendDir: fullsendDir,
+		workflow:    workflow,
 	}, nil
 }
 
@@ -520,29 +567,45 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	seen := make(map[string]bool)
-	var names []string
-
-	entries := cfg.AgentEntries()
-	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].DerivedName()
-		lower := strings.ToLower(name)
-		if !seen[lower] {
-			seen[lower] = true
-			if entries[i].IsEnabled() {
-				names = append(names, name)
-			}
-		}
-	}
-
-	for name := range defaultAgentsRepoKnownAgents {
-		if !seen[name] && !config.IsAgentExplicitlyDisabled(entries, name) {
-			seen[name] = true
-			names = append(names, name)
-		}
-	}
+	names := config.RoutedAgentNames(cfg.AgentEntries())
 
 	return dispatch.NewHarnessRouter(names), nil
+}
+
+// gitlabFixBotIterationCap returns the poll.Options.FixBotIterationCap the
+// GitLab poller checks before dispatching a bot-triggered fix pipeline. The
+// shipped fix harness sets ITERATION_CAP to poll.DefaultFixBotIterationCap,
+// so 0 (the default) is returned for an installation that uses it as-is.
+// A local harness/fix.yaml or harness/fix.yml, or a config.yaml fix entry
+// with a source or harness block, can change the cap the job enforces, so
+// the pre-dispatch check is disabled (-1) there and the in-job check alone
+// decides; the same applies when the config cannot be read.
+func gitlabFixBotIterationCap(fullsendDir string) (int, string) {
+	for _, name := range []string{"fix.yaml", "fix.yml"} {
+		if _, err := os.Stat(filepath.Join(fullsendDir, "harness", name)); err == nil {
+			return -1, "harness/" + name + " customizes the fix harness"
+		}
+	}
+	cfg, err := config.LoadConfig(fullsendDir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return -1, fmt.Sprintf("config could not be loaded: %v", err)
+	}
+	if entry, ok := config.AgentSettingsFor(cfg.AgentEntries(), "fix"); ok {
+		if entry.Source != "" || len(entry.HarnessBlocks()) > 0 {
+			return -1, "config.yaml customizes the fix harness"
+		}
+	}
+	return 0, ""
+}
+
+// logGitLabFixBotIterationCap resolves gitlabFixBotIterationCap and logs
+// why the pre-dispatch check is disabled when it is.
+func logGitLabFixBotIterationCap(fullsendDir string) int {
+	limit, why := gitlabFixBotIterationCap(fullsendDir)
+	if why != "" {
+		log.Printf("Fix iteration cap is not checked before dispatch (%s); the fix job enforces it", why)
+	}
+	return limit
 }
 
 // celMatcher evaluates events against harness CEL triggers, replacing
@@ -707,6 +770,9 @@ func jiraPollOptions(args jiraPollArgs, matcher *celMatcher, getenv func(string)
 		JiraProjects: args.jira.projects,
 		JQL:          args.jira.query,
 		OutputPath:   args.outputPath,
+
+		MaxDispatchesPerCycle:   args.jira.maxDispatches,
+		FirstPollBackfillWindow: args.jira.backfillWindow,
 
 		Authorization: jiraPollAuthorization(matcher.jiraAuth, getenv),
 	}

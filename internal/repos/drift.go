@@ -251,6 +251,15 @@ func CheckOrphanVars(ctx context.Context, client forge.Client,
 		// Fullsend reserves the trace signing key's name (ADR 0154). The
 		// variable listing returns it, but it is managed, not an orphan.
 		managedNames[forge.SecretTraceSigningKey] = true
+		// Install writes the Jira polling credentials (convergeJiraPoll)
+		// outside installSecretsForForge and keeps them while polling is
+		// disabled, so they are managed, not orphans, regardless of the
+		// current Jira discovery setting. They stay out of
+		// requiredSecretsForForge, which would mark installs without Jira
+		// incomplete.
+		for _, name := range jiraManagedSecrets {
+			managedNames[name] = true
+		}
 		for _, name := range gitlabRetiredLegacyVars {
 			managedNames[name] = true
 		}

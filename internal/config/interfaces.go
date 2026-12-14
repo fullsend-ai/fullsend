@@ -77,7 +77,6 @@ type PerRepoConfigReader interface {
 	// "the file resolves to the default" (e.g. fullsend run's
 	// warn-and-skip-minting fallback) use this instead of ConfigMintURL.
 	ConfigMintURLFromFile() string
-	ConfigKeepHistory() bool
 	ConfigInferenceProvider() string
 	ConfigInferenceProject() string
 	ConfigInferenceRegion() string
@@ -146,7 +145,6 @@ type PerRepoConfigWriter interface {
 	SetRoles([]string)
 	SetRuntime(string)
 	SetMintURL(string)
-	SetKeepHistory(bool)
 	SetInferenceProvider(string)
 	SetInferenceProject(string)
 	SetInferenceRegion(string)
@@ -471,21 +469,6 @@ func (c *perRepoConfig) ConfigForge() string {
 	return ""
 }
 
-// ConfigKeepHistory reports the keep_history setting, which is deprecated
-// and has no effect on posting: sticky comments were removed (#9334);
-// every result is a new comment. The field stays until a cleanup removes
-// it. KeepHistory is a *bool: nil falls through to parent, non-nil is the
-// local decision. Code default is true.
-func (c *perRepoConfig) ConfigKeepHistory() bool {
-	if c.KeepHistory != nil {
-		return *c.KeepHistory
-	}
-	if c.parent != nil {
-		return c.parent.ConfigKeepHistory()
-	}
-	return true
-}
-
 // ConfigTracker returns the provider selected by the tracker mapping
 // ("github", "gitlab", "jira"), or "" when none is selected. It is the
 // default for `fullsend issues` commands' --tracker flag when that flag
@@ -702,11 +685,6 @@ func (c *perRepoConfig) SetRoles(roles []string) { c.Roles = roles }
 
 // SetRuntime replaces the configured agent runtime.
 func (c *perRepoConfig) SetRuntime(runtime string) { c.Runtime = runtime }
-
-// SetKeepHistory stores the deprecated keep_history setting, which has
-// no effect on posting (see ConfigKeepHistory). Stores a *bool so that
-// an explicit false is distinguishable from unset (nil) across layers.
-func (c *perRepoConfig) SetKeepHistory(v bool) { c.KeepHistory = &v }
 
 // SetMintURL sets the token mint URL.
 func (c *perRepoConfig) SetMintURL(mintURL string) { c.MintURL = mintURL }

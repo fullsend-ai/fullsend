@@ -13,7 +13,6 @@ func TestEffectiveYAML_LayersOverlayBaseAndDefaults(t *testing.T) {
 		"agents:\n  - name: review\n    harness: { timeout_minutes: 90 }\n  - name: code\n    effort: high\n"))
 	require.NoError(t, err)
 	base := []byte(`version: "1"
-keep_history: false
 mint_url: https://mint.example.com
 roles: [triage]
 runtime: claude
@@ -51,7 +50,6 @@ agents:
 
 	assert.Equal(t, true, got["kill_switch"], "overlay wins")
 	assert.Equal(t, "pi", got["runtime"], "overlay wins over the base")
-	assert.Equal(t, false, got["keep_history"], "base value")
 	assert.Equal(t, "https://mint.example.com", got["mint_url"])
 	assert.Equal(t, []any{"triage"}, got["roles"])
 	assert.Contains(t, got["allowed_remote_resources"], "https://example.com/", "base prefixes merge with the code defaults")
@@ -190,7 +188,6 @@ func TestEffectiveYAML_CodeDefaultsAndNil(t *testing.T) {
 	var got map[string]any
 	require.NoError(t, yaml.Unmarshal(data, &got))
 	assert.Equal(t, false, got["kill_switch"])
-	assert.Equal(t, true, got["keep_history"])
 	assert.NotContains(t, got, "agents")
 	assert.NotContains(t, got, "authorization")
 

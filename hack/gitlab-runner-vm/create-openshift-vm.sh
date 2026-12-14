@@ -68,6 +68,16 @@
 #   RUNNER_ACCESS_LEVEL   — not_protected (default) or ref_protected. Protected
 #                           runners only pick up jobs on protected branches and
 #                           tags, so merge-request pipelines never match.
+#   VM_CPU_CORES          — guest vCPUs (default: 4)
+#   VM_CPU_REQUEST        — virt-launcher CPU request, whole cores (2) or
+#                           millicores (1500m) (default: half of VM_CPU_CORES,
+#                           rounded up)
+#   VM_CPU_LIMIT          — virt-launcher CPU limit (default: VM_CPU_CORES).
+#                           Must be at least VM_CPU_CORES and VM_CPU_REQUEST.
+#                           Set explicitly so a namespace LimitRange default
+#                           cannot cap a multi-vCPU guest at one core.
+#   VM_MEMORY_GIB         — guest memory in GiB (default: 14). The pod requests
+#                           this plus 512Mi and is limited to this plus 1Gi.
 #
 # Arguments:
 #   [NUMBER]          — optional runner number (e.g. 01, 03). Auto-increments if omitted.
@@ -114,6 +124,13 @@ VM_USER="${VM_USER:-fedora}"
 # Merge-request pipelines run on the (unprotected) source ref, so the default
 # is not_protected; scoping comes from runner_type + locked/run_untagged settings.
 RUNNER_ACCESS_LEVEL="${RUNNER_ACCESS_LEVEL:-not_protected}"
+# VM size, substituted into vm.yaml. CPU requests/limits are always set
+# explicitly: otherwise a namespace LimitRange default (often limits.cpu: 1)
+# applies to the virt-launcher pod and the guest's vCPUs mostly sit in steal.
+VM_CPU_CORES="${VM_CPU_CORES:-4}"
+VM_CPU_REQUEST="${VM_CPU_REQUEST:-}"
+VM_CPU_LIMIT="${VM_CPU_LIMIT:-${VM_CPU_CORES}}"
+VM_MEMORY_GIB="${VM_MEMORY_GIB:-14}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Source the central gitlab-runner version pin (shared with setup.sh).
 _runner_version_sh="${SCRIPT_DIR}/gitlab-runner-version.sh"
@@ -219,6 +236,45 @@ if [[ "${RUNNER_ACCESS_LEVEL}" != "not_protected" && "${RUNNER_ACCESS_LEVEL}" !=
   exit 1
 fi
 
+# cpu_millicores QUANTITY — print a CPU quantity given as whole cores ("2")
+# or millicores ("1500m") in millicores; fail on anything else.
+cpu_millicores() {
+  if [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    echo "$(($1 * 1000))"
+  elif [[ "$1" =~ ^[1-9][0-9]{0,6}m$ ]]; then
+    echo "${1%m}"
+  else
+    return 1
+  fi
+}
+if ! [[ "${VM_CPU_CORES}" =~ ^[1-9][0-9]{0,2}$ ]]; then
+  echo "ERROR: VM_CPU_CORES must be a positive whole number of vCPUs (got: ${VM_CPU_CORES})" >&2
+  exit 1
+fi
+if [ -z "${VM_CPU_REQUEST}" ]; then
+  VM_CPU_REQUEST="$(((VM_CPU_CORES + 1) / 2))"
+fi
+if ! cpu_request_m=$(cpu_millicores "${VM_CPU_REQUEST}"); then
+  echo "ERROR: VM_CPU_REQUEST must be whole cores (e.g. 2) or millicores (e.g. 1500m) (got: ${VM_CPU_REQUEST})" >&2
+  exit 1
+fi
+if ! cpu_limit_m=$(cpu_millicores "${VM_CPU_LIMIT}"); then
+  echo "ERROR: VM_CPU_LIMIT must be whole cores (e.g. 4) or millicores (e.g. 4000m) (got: ${VM_CPU_LIMIT})" >&2
+  exit 1
+fi
+if [ "${cpu_limit_m}" -lt "$((VM_CPU_CORES * 1000))" ]; then
+  echo "ERROR: VM_CPU_LIMIT (${VM_CPU_LIMIT}) is below VM_CPU_CORES (${VM_CPU_CORES}) — the guest would see more vCPUs than it gets host CPU time for and spend the difference in steal" >&2
+  exit 1
+fi
+if [ "${cpu_request_m}" -gt "${cpu_limit_m}" ]; then
+  echo "ERROR: VM_CPU_REQUEST (${VM_CPU_REQUEST}) must not exceed VM_CPU_LIMIT (${VM_CPU_LIMIT})" >&2
+  exit 1
+fi
+if ! [[ "${VM_MEMORY_GIB}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo "ERROR: VM_MEMORY_GIB must be a positive whole number of GiB (got: ${VM_MEMORY_GIB})" >&2
+  exit 1
+fi
+
 # Preflight — every tool and file this run depends on. Without this, a missing
 # executor script or an absent `timeout` is discovered only after the VM has
 # booted and a runner has been registered, so the failure costs a rollback.
@@ -314,11 +370,22 @@ else
     exit 1
   fi
 
+  # Substitute every __PLACEHOLDER__ in one pass (values are never re-scanned)
+  # and refuse a template with a placeholder this script does not fill.
   python3 -c "
-import sys
+import re, sys
+keys = ['__VM_NAME__', '__SSH_PUBLIC_KEY__', '__VM_USER__', '__VM_CPU_CORES__',
+        '__VM_CPU_REQUEST__', '__VM_CPU_LIMIT__', '__VM_MEMORY_GUEST__',
+        '__VM_MEMORY_REQUEST__', '__VM_MEMORY_LIMIT__']
+values = dict(zip(keys, sys.argv[1:]))
 template = sys.stdin.read()
-print(template.replace('__VM_NAME__', sys.argv[1]).replace('__SSH_PUBLIC_KEY__', sys.argv[2]).replace('__VM_USER__', sys.argv[3]), end='')
-" "${vm_name}" "${SSH_PUBLIC_KEY}" "${VM_USER}" < "${TEMPLATE}" \
+unknown = sorted(set(re.findall(r'__[A-Z_]+__', template)) - set(values))
+if unknown:
+    sys.exit('ERROR: vm.yaml has placeholders create-openshift-vm.sh does not fill: ' + ' '.join(unknown))
+print(re.sub(r'__[A-Z_]+__', lambda m: values[m.group(0)], template), end='')
+" "${vm_name}" "${SSH_PUBLIC_KEY}" "${VM_USER}" "${VM_CPU_CORES}" \
+    "${VM_CPU_REQUEST}" "${VM_CPU_LIMIT}" "${VM_MEMORY_GIB}Gi" \
+    "$((VM_MEMORY_GIB * 1024 + 512))Mi" "$((VM_MEMORY_GIB + 1))Gi" < "${TEMPLATE}" \
     | oc create -n "${NAMESPACE}" -f -
 fi
 
@@ -599,9 +666,13 @@ echo "  OK: files copied"
 # ----------------------------------------------------------------------
 echo "==> Running setup.sh on ${vm_name}"
 
+# Recorded on the VM so prepare.sh can log which fullsend commit the executor
+# scripts come from.
+FULLSEND_COMMIT=$(fullsend_checkout_commit "${REPO_ROOT}")
+
 # Write env vars to a file on the VM to avoid exposing secrets in the process list.
 # Values are single-quoted to prevent interpretation of special characters.
-for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}"; do
+for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}" "${FULLSEND_COMMIT}"; do
   if [[ "${val}" == *"'"* ]] || [[ "${val}" == *\\* ]] || [[ "${val}" =~ [[:cntrl:]] ]]; then
     echo "ERROR: environment variable values must not contain single quotes, backslashes, or control characters" >&2
     cleanup_runner
@@ -623,6 +694,7 @@ done
   printf "RUNNER_IMAGE='%s'\n" "${RUNNER_IMAGE}"
   printf "OPENSHELL_VERSION='%s'\n" "${OPENSHELL_VERSION}"
   printf "GITLAB_RUNNER_VERSION='%s'\n" "${GITLAB_RUNNER_VERSION}"
+  printf "FULLSEND_COMMIT='%s'\n" "${FULLSEND_COMMIT}"
 } | timeout 1200 virtctl -n "${NAMESPACE}" ssh "${VM_USER}"@vm/"${vm_name}" \
   -t "-o StrictHostKeyChecking=no" -t "-o UserKnownHostsFile=/dev/null" \
   -c "trap 'rm -f ~/gitlab-runner-vm/.env' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; umask 077 && cat > ~/gitlab-runner-vm/.env && set -a && . ~/gitlab-runner-vm/.env && set +a && bash ~/gitlab-runner-vm/setup.sh"

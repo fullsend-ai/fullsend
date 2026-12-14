@@ -121,6 +121,23 @@ The fix agent enforces iteration caps to prevent infinite review-fix loops:
   `needs-human` label.
 - When the cap is exceeded, the run fails before the sandbox starts and the
   status comment shows the escalation message (a human can still `/fs-fix`).
+- On GitLab, the poller checks the bot cap before it dispatches a
+  bot-triggered fix pipeline. It counts the merge request's commits by the
+  `fullsend-fix` author, as the fix job does. It applies the default cap of 5,
+  or a lower `fullsend-fix-budget/N` label. When the next run would exceed the
+  cap, the poller starts no pipeline and records the review as handled. It
+  posts one note on the merge request saying a human needs to take over.
+  The poller treats a note as bot-authored when the API's `author.bot` flag
+  is set, or when the author is the poller itself, the registered Analyst, or
+  a project access token bot. The GitLab Notes API can omit `author.bot`, so
+  the poller sets `is_bot` in the dispatch payload from this same
+  classification. The fix job reads `is_bot` to choose the bot or human cap,
+  so the gate and the job agree.
+  Human `/fs-fix` commands are not gated by the poller. If the commit lookup
+  fails, the poller dispatches anyway. The in-job check stays the final guard.
+  The poller skips this check when the repository customizes the fix harness
+  (a local `harness/fix.yaml`, or a `config.yaml` fix entry with `source:` or
+  `harness:`), because the cap may differ from the default.
 - Each `/fs-fix` comment cancels any in-flight fix run for the same PR and
   starts a new one.
 
@@ -137,7 +154,13 @@ The fix agent enforces iteration caps to prevent infinite review-fix loops:
 | `/fs-fix` | PR comment | Triggers the fix agent on the PR |
 | `/fs-fix-stop` | PR comment | Disables the fix agent for this PR |
 
-Requires write-level repository permission (admin, maintain, or write).
+`/fs-fix` requires write-level repository permission (admin, maintain, or
+write). The PR/MR author may always run `/fs-fix-stop` on their own PR/MR;
+anyone else needs write-level permission or higher, and bot-authored
+comments cannot use it.
+
+The `/fs-fix-stop` comment must contain only the command — no other text and
+no trailing punctuation — and it applies to PRs/MRs only.
 
 The `/fs-fix` command accepts optional free-text instructions after the
 command. The text is passed to the agent as a human instruction, giving you
@@ -176,8 +199,9 @@ from pushing commits to your branch without your consent. You can still use
 automatic (bot-triggered) runs.
 
 `/fs-fix-stop` adds the `fullsend-no-fix` label to the PR, preventing any
-further bot-triggered fix runs. Human-triggered `/fs-fix` commands still work.
-Remove the label or use `/fs-fix` to re-engage.
+further bot-triggered fix runs. It does not cancel a fix run that is already
+in flight. Human-triggered `/fs-fix` commands still work. Remove the label or
+use `/fs-fix` to re-engage.
 
 **GitLab scope note:** on GitLab, the dispatch router enforces the
 `fullsend-no-fix` stop valve for the changes-requested MR-note path

@@ -185,3 +185,54 @@ func TestIsExemptJSONKey_MalformedMatch(t *testing.T) {
 	assert.False(t, isExemptJSONKey(""))
 	assert.False(t, isExemptJSONKey(`"author`))
 }
+
+// TestSecretRedactor_JSONFieldCRLFAndKeywordValues checks the text-path
+// json_field rule masks CRLF values and a short value that spells the next key.
+func TestSecretRedactor_JSONFieldCRLFAndKeywordValues(t *testing.T) {
+	cases := map[string]struct{ in, secret string }{
+		"crlf value followed by quoted prose": {"\"password\": \"firstpart\r\nsecondpart\" said \"hi\"", "firstpart"},
+		"crlf unterminated value":             {"\"password\": \"hunter2hunter2\r\n\"name\": \"bob\"", "hunter2hunter2"},
+		"short value spelling the next key":   {`"credential_type": "token": "abcdefghijklmnop"`, "abcdefghijklmnop"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			res := NewSecretRedactor().Scan(c.in)
+			assert.False(t, res.Safe)
+			assert.NotContains(t, res.Sanitized, c.secret)
+		})
+	}
+}
+
+// TestSecretRedactor_KeyBodySurvivesBrokenMarker checks the key body is masked
+// when a value mask eats a marker before the private_key pattern runs.
+func TestSecretRedactor_KeyBodySurvivesBrokenMarker(t *testing.T) {
+	begin := "-----BEGIN" + " PRIVATE KEY-----"
+	end := "-----END" + " PRIVATE KEY-----"
+	body := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"
+
+	t.Run("every copy of a whole body", func(t *testing.T) {
+		in := "dump:\n" + body + "\nPRIVATE_KEY=" + begin + "\n" + body + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, body[:16])
+		assert.NotContains(t, out, end, "the END marker beside the body is masked with it")
+	})
+
+	t.Run("each body line once a value mask changed the body", func(t *testing.T) {
+		line1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+		line3 := "BKcwggSjAgEAAoIBAQC7x9QkLmT8vRw2"
+		in := "PRIVATE_KEY=" + begin + "\n" + line1 + "\nTOKEN=abcdefghijklmnop\n" + line3 + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, line1)
+		assert.NotContains(t, out, line3)
+		assert.NotContains(t, out, "abcdefghijklmnop")
+	})
+
+	t.Run("a line carrying structure is left to the other patterns", func(t *testing.T) {
+		line1 := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+		structural := `notes","keep":"value-one`
+		in := "PRIVATE_KEY=" + begin + "\n" + line1 + "\nTOKEN=abcdefghijklmnop\n" + structural + "\n" + end
+		out := NewSecretRedactor().Scan(in).Sanitized
+		assert.NotContains(t, out, line1)
+		assert.Contains(t, out, structural)
+	})
+}

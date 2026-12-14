@@ -14,14 +14,12 @@ import (
 
 func newPostCommentCmd() *cobra.Command {
 	var (
-		repo        string
-		number      int
-		marker      string
-		result      string
-		token       string
-		dryRun      bool
-		keepHistory bool
-		fullsendDir string
+		repo   string
+		number int
+		marker string
+		result string
+		token  string
+		dryRun bool
 	)
 
 	cmd := &cobra.Command{
@@ -40,6 +38,16 @@ the thread itself is the history.
 
 The --marker flag identifies this agent's comments. Each agent should
 use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
+
+On GitHub, once the new comment is posted, this identity's earlier
+comments with the same marker are minimized as outdated (collapsed,
+still expandable) for these agent result markers:
+  "<!-- fullsend:review-agent -->"
+  "<!-- fullsend:review-skip -->"
+  "<!-- fullsend:triage-agent -->"
+  "<!-- fullsend:prioritize-agent -->"
+  "<!-- fullsend:risk-assessment -->"
+Other markers never minimize anything.
 
 The --result flag accepts a file path or "-" for stdin.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -70,26 +78,10 @@ The --result flag accepts a file path or "-" for stdin.`,
 
 			printer.Header("Post Comment")
 
-			// Resolve keep_history: explicit --keep-history flag takes
-			// precedence, otherwise fall back to config.yaml via
-			// --fullsend-dir (matching the pattern in issues post-comment
-			// and post-review).
-			resolvedKeepHistory := keepHistory
-			if cmd.Flags().Changed("keep-history") {
-				warnKeepHistoryDeprecated(cmd)
-			} else {
-				var khFlag *bool // nil = not explicitly set
-				resolved, resolveErr := resolveKeepHistory(khFlag, fullsendDir, nil)
-				if resolveErr != nil {
-					printer.StepWarn(fmt.Sprintf("Warning: %v (keep_history is deprecated and unused; every result is posted as a new comment)", resolveErr))
-				}
-				resolvedKeepHistory = resolved
-			}
-
 			cfg := sticky.Config{
-				Marker:      marker,
-				DryRun:      dryRun,
-				KeepHistory: resolvedKeepHistory,
+				Marker:             marker,
+				DryRun:             dryRun,
+				MinimizeSuperseded: supersedingResultMarkers[marker],
 			}
 			_, err = sticky.Post(cmd.Context(), client, owner, repoName, number, body, cfg, printer)
 			return err
@@ -102,8 +94,8 @@ The --result flag accepts a file path or "-" for stdin.`,
 	cmd.Flags().StringVar(&result, "result", "-", "path to comment body file, or '-' for stdin")
 	cmd.Flags().StringVar(&token, "token", "", "GitHub token (default: GH_TOKEN, GITHUB_TOKEN, or gh auth token)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print what would be posted without making API calls")
-	cmd.Flags().BoolVar(&keepHistory, "keep-history", true, "deprecated: no effect (every result is posted as a new comment; sticky comments were removed)")
-	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", os.Getenv("FULLSEND_DIR"), "path to .fullsend config directory (default: $FULLSEND_DIR; sources defaults from its config.yaml when flags are omitted)")
+	addLegacyHistoryFlag(cmd)
+	addLegacyFullsendDirFlag(cmd)
 	_ = cmd.MarkFlagRequired("repo")
 	_ = cmd.MarkFlagRequired("number")
 	_ = cmd.MarkFlagRequired("marker")
