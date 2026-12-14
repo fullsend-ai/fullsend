@@ -58,6 +58,20 @@ func TestIssuesComponentCmds_RequiredFlags(t *testing.T) {
 	}
 }
 
+// TestIssuesComponentCmds_MissingNumberKeepsLegacyMessage checks that
+// omitting both --number and --from-url reports the same error as before
+// --from-url existed.
+func TestIssuesComponentCmds_MissingNumberKeepsLegacyMessage(t *testing.T) {
+	for _, c := range []*cobra.Command{newIssuesAddComponentCmd(), newIssuesRemoveComponentCmd()} {
+		c.SetArgs([]string{"--tracker", "jira", "--component", "A"})
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		err := c.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `required flag(s) "number" not set`)
+	}
+}
+
 // newComponentJiraFake returns a Jira client over a fake holding issue 5
 // in projects PROJ, OPS and SEC, each with component "keep", and the
 // components each project defines.

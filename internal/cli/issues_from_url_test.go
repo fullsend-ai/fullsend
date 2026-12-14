@@ -395,7 +395,7 @@ func TestIssuesCmds_FromURLReplacesNumber(t *testing.T) {
 	c.SetErr(&bytes.Buffer{})
 	err := c.Execute()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "[number from-url] is required")
+	assert.Contains(t, err.Error(), `required flag(s) "number" not set`)
 }
 
 func TestIssuesCmds_FromURLRejectsExplicitNonPositiveNumber(t *testing.T) {

@@ -83,8 +83,16 @@ func addFromURLFlag(cmd *cobra.Command, target *string) {
 	// omitted --number once parsed, so the URL's number would silently
 	// replace it. Reject it here, where Changed is known, with the same
 	// error the commands give without --from-url.
+	//
+	// MarkFlagsOneRequired would report an omitted --number as "at least
+	// one of the flags in the group [number from-url] is required"; keep the
+	// wording that MarkFlagRequired("number") produced before --from-url
+	// existed, for callers that match the message.
 	prev := cmd.PreRunE
 	cmd.PreRunE = func(c *cobra.Command, args []string) error {
+		if !c.Flags().Changed("number") && !c.Flags().Changed("from-url") {
+			return fmt.Errorf(`required flag(s) "number" not set`)
+		}
 		if c.Flags().Changed("number") && c.Flags().Changed("from-url") {
 			if n, err := c.Flags().GetInt("number"); err == nil && n <= 0 {
 				return fmt.Errorf("--number must be a positive integer, got %d", n)
