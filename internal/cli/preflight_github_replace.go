@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,6 +66,22 @@ type sandboxReplacement struct {
 	// reseedFlags are cleared while the sandbox is gone. reseed sets them
 	// again.
 	reseedFlags []*atomic.Bool
+	// refreshLocks are the locks the refreshers hold from their readiness
+	// check to the end of their hand-off. The replacement holds them while
+	// it deletes and creates the sandbox, so it waits for a refresh that is
+	// still reading the old sandbox and holds off new ones until the new
+	// sandbox is up. They are released before reseed, which takes the Jira
+	// one itself.
+	refreshLocks []*sync.Mutex
+}
+
+// lockRefresh takes mu, if any, and returns the function that releases it.
+func lockRefresh(mu *sync.Mutex) func() {
+	if mu == nil {
+		return func() {}
+	}
+	mu.Lock()
+	return mu.Unlock
 }
 
 // newRunSandboxReplacement builds the replacement for runAgent's sandbox.
@@ -79,8 +96,9 @@ func newRunSandboxReplacement(ctx context.Context, sandboxName string, providers
 		create: func() error {
 			return replaceSandboxCreateFn(sandboxName, providers, image, policy, sandbox.DefaultMaxCreateAttempts, readyTimeout, false)
 		},
-		upFlags:     up,
-		reseedFlags: reseed,
+		upFlags:      up,
+		reseedFlags:  reseed,
+		refreshLocks: sandboxRefreshLocks(openAI, gateway, jira),
 	}
 	if len(jira) > 0 {
 		r.reseed = func() error {
@@ -109,26 +127,37 @@ func replaceRunSandbox(sandboxName, runDir string, n int, r sandboxReplacement, 
 	// run is not one.
 	printer.StepWarn(fmt.Sprintf("sandbox cannot look up the GitHub API host, replacing the sandbox (%d/%d)",
 		n, preflightGitHubMaxSandboxReplacements))
-	for _, f := range r.upFlags {
-		f.Store(false)
-	}
-	for _, f := range r.reseedFlags {
-		f.Store(false)
-	}
-	logsDir := ""
-	if runDir != "" {
-		logsDir = filepath.Join(runDir, fmt.Sprintf("replaced-sandbox-%d", n))
-	}
-	collectOpenshellLogsFn(sandboxName, logsDir, printer)
-	if err := deleteSandboxFn(sandboxName); err != nil {
-		return fmt.Errorf("deleting the sandbox: %w", err)
-	}
-	printer.StepStart("Recreating sandbox: " + sandboxName)
-	if err := r.create(); err != nil {
-		return fmt.Errorf("recreating the sandbox: %w", err)
-	}
-	for _, f := range r.upFlags {
-		f.Store(true)
+	// Wait for in-flight credential refreshes: one that already saw the
+	// sandbox up can still be polling it, and a read of a deleted sandbox
+	// would stop its refresher for good (#10474).
+	unlock := lockAllRefreshes(r.refreshLocks)
+	err := func() error {
+		defer unlock()
+		for _, f := range r.upFlags {
+			f.Store(false)
+		}
+		for _, f := range r.reseedFlags {
+			f.Store(false)
+		}
+		logsDir := ""
+		if runDir != "" {
+			logsDir = filepath.Join(runDir, fmt.Sprintf("replaced-sandbox-%d", n))
+		}
+		collectOpenshellLogsFn(sandboxName, logsDir, printer)
+		if err := deleteSandboxFn(sandboxName); err != nil {
+			return fmt.Errorf("deleting the sandbox: %w", err)
+		}
+		printer.StepStart("Recreating sandbox: " + sandboxName)
+		if err := r.create(); err != nil {
+			return fmt.Errorf("recreating the sandbox: %w", err)
+		}
+		for _, f := range r.upFlags {
+			f.Store(true)
+		}
+		return nil
+	}()
+	if err != nil {
+		return err
 	}
 	if r.reseed != nil {
 		if err := r.reseed(); err != nil {
@@ -137,6 +166,43 @@ func replaceRunSandbox(sandboxName, runDir string, n int, r sandboxReplacement, 
 	}
 	printer.StepDone("Sandbox recreated")
 	return nil
+}
+
+// sandboxRefreshLocks collects the locks of the credential refreshers: the
+// refresh lock of each OpenAI and gateway handle, and the rotation lock of
+// each Jira handle.
+func sandboxRefreshLocks(openAI []openAIProviderHandle, gateway []gatewayProviderHandle, jira []jiraProviderHandle) []*sync.Mutex {
+	var locks []*sync.Mutex
+	for _, h := range openAI {
+		if h.refreshMu != nil {
+			locks = append(locks, h.refreshMu)
+		}
+	}
+	for _, h := range gateway {
+		if h.refreshMu != nil {
+			locks = append(locks, h.refreshMu)
+		}
+	}
+	for _, h := range jira {
+		if h.state != nil {
+			locks = append(locks, &h.state.rotateMu)
+		}
+	}
+	return locks
+}
+
+// lockAllRefreshes takes every lock in order and returns the function that
+// releases them. Each refresher holds only its own lock, so the fixed order
+// cannot deadlock.
+func lockAllRefreshes(locks []*sync.Mutex) func() {
+	for _, mu := range locks {
+		mu.Lock()
+	}
+	return func() {
+		for _, mu := range locks {
+			mu.Unlock()
+		}
+	}
 }
 
 // sandboxCredentialFlags collects the sandboxUp flags replaceRunSandbox

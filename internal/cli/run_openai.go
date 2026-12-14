@@ -130,6 +130,12 @@ type openAIProviderHandle struct {
 	// launch seed will pick up the current placeholder); after it a refresh
 	// must also re-seed the runtime's credential file.
 	sandboxUp *atomic.Bool
+	// refreshMu is held for the whole of a refresh (refreshOpenAIProvider),
+	// from its readiness check to the end of its hand-off. A sandbox
+	// replacement takes it before deleting the sandbox, so no refresh is
+	// still reading the old sandbox when it goes (#10474). Nil in tests
+	// that build a handle by hand.
+	refreshMu *sync.Mutex
 	// authFile is that credential file inside the sandbox
 	// (runtime.OpenAICredentialSeeder.OpenAIAuthFile), checked after a
 	// re-seed.
@@ -982,6 +988,7 @@ func ensureOpenAIProvider(ctx context.Context, pd harness.ProviderDef, sandboxNa
 		authSeed:   authSeed,
 		ids:        ids,
 		sandboxUp:  &atomic.Bool{},
+		refreshMu:  &sync.Mutex{},
 		authFile:   authFile,
 		unrecorded: &seedGenerations{},
 		name:       name, keys: keys, source: cred.source, expiresAt: cred.expiresAt}, nil
@@ -1065,6 +1072,9 @@ func openAIRefreshRoundDelay(failedRounds int) time.Duration {
 // through the credential file its backend named. It returns the new expiry
 // and the placeholder the agent now holds.
 func refreshOpenAIProvider(ctx context.Context, h openAIProviderHandle, placeholder string, budget time.Duration, printer *ui.Printer) (time.Time, string, error) {
+	// A sandbox replacement waits for this refresh to finish, and a refresh
+	// that starts during one waits for the new sandbox.
+	defer lockRefresh(h.refreshMu)()
 	// The exchange and the provider update are bounded by what is left of
 	// the credential being renewed; the re-seed is not, because it waits
 	// for the sandbox to observe the new generation (~20 s measured, up to
