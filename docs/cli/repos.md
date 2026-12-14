@@ -419,6 +419,11 @@ Any other user token delivers from a fork: install reuses an existing fork, or
 creates one (interactive runs offer a choice; non-interactive runs fork by
 default; fine-grained PATs push to the repository instead).
 
+On GitLab, a token whose user has at least Developer access to the project,
+including access inherited from a group, pushes the branch to the project and
+opens the merge request there. Any other user token delivers from a fork as
+described above, as does a token whose project access level cannot be read.
+
 GitHub App installation tokens never fork. They push the branch and open the
 PR in the target repository, so the App needs the **Contents**, **Pull
 requests** and **Workflows** repository permissions set to read and write (the
