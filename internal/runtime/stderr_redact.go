@@ -112,7 +112,7 @@ var stderrWrappedFieldKeyRe = regexp.MustCompile(`(?i)(?:^|[\s{,("'])[A-Za-z0-9_
 // optional auth scheme word: a run of 8 or more characters up to whitespace,
 // a quote or a delimiter. stderrURLSchemeRe tells a URL from a value.
 var (
-	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*['"]([^'"\r\n]{8,})`)
+	stderrWrappedFieldQuotedRe = regexp.MustCompile(`^\s*(?:"((?:[^"\\\r\n]|\\.){8,})|'((?:[^'\\\r\n]|\\.){8,}))`)
 	stderrWrappedFieldBareRe   = regexp.MustCompile(`(?i)^\s*(?:(?:basic|bearer|token)\s+)?([^\s'",;}\]]{8,})`)
 	stderrURLSchemeRe          = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*://`)
 )
@@ -124,17 +124,24 @@ var (
 // as "minLength:"), so ordinary text after a field name stays readable.
 func maskWrappedFieldValue(line string) string {
 	if loc := stderrWrappedFieldQuotedRe.FindStringSubmatchIndex(line); loc != nil {
+		// The value runs to the quote that opened it, so a double-quoted
+		// value may hold an apostrophe and a single-quoted one a double quote;
+		// a backslash-escaped quote does not end it.
+		start, end := loc[2], loc[3]
+		if start < 0 {
+			start, end = loc[4], loc[5]
+		}
 		// A quoted name followed by a separator is a key with its value on
 		// the same line ('refresh_token': '...'); leave it for the shared
 		// patterns, which need the name to find the value.
-		rest := line[loc[3]:]
-		if rest != "" && rest[0] == line[loc[2]-1] {
+		rest := line[end:]
+		if rest != "" && rest[0] == line[start-1] {
 			rest = rest[1:]
 		}
 		if r := strings.TrimLeft(rest, " \t"); strings.HasPrefix(r, ":") || strings.HasPrefix(r, "=") {
 			return line
 		}
-		return line[:loc[2]] + stderrKeyRunMask + line[loc[3]:]
+		return line[:start] + stderrKeyRunMask + line[end:]
 	}
 	loc := stderrWrappedFieldBareRe.FindStringSubmatchIndex(line)
 	if loc == nil {

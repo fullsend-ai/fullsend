@@ -17,19 +17,23 @@ const wrappedOpaque = "opaqueValue7Hq2Zx9Lm4Pw"
 // there, whatever the write boundaries.
 func TestStderrRedactingWriter_WrappedFieldValue(t *testing.T) {
 	cases := map[string]string{
-		"inspected single quote": "{\n  access_token:\n    '" + wrappedOpaque + "',\n  expires_in: 3599\n}\n",
-		"inspected double quote": "  client_secret:\n    \"" + wrappedOpaque + "\"\n",
-		"yaml bare value":        "password:\n  " + wrappedOpaque + "\n",
-		"header with scheme":     "Authorization:\n  Bearer " + wrappedOpaque + "\n",
-		"cookie header":          "set-cookie:\n  " + wrappedOpaque + "; Path=/\n",
-		"equals separator":       "API_KEY =\n" + wrappedOpaque + "\n",
-		"quoted key":             "'x-goog-api-key':\n  '" + wrappedOpaque + "'\n",
-		"value ending in a dash": "password:\n  " + wrappedOpaque + "-\n",
-		"nested json keys":       "\"token\":\n  \"access_token\":\n    \"" + wrappedOpaque + "\"\n",
-		"nested yaml keys":       "credentials:\n  client_secret:\n    " + wrappedOpaque + "\n",
-		"crlf line ends":         "password:\r\n  " + wrappedOpaque + "\r\n",
-		"quoted nested key":      "'credentials':\n  'refresh_token': '" + wrappedOpaque + "'\n",
-		"quoted nested header":   "\"headers\":\n  \"Authorization\": \"Bearer " + wrappedOpaque + "\"\n",
+		"inspected single quote":                "{\n  access_token:\n    '" + wrappedOpaque + "',\n  expires_in: 3599\n}\n",
+		"inspected double quote":                "  client_secret:\n    \"" + wrappedOpaque + "\"\n",
+		"yaml bare value":                       "password:\n  " + wrappedOpaque + "\n",
+		"header with scheme":                    "Authorization:\n  Bearer " + wrappedOpaque + "\n",
+		"cookie header":                         "set-cookie:\n  " + wrappedOpaque + "; Path=/\n",
+		"equals separator":                      "API_KEY =\n" + wrappedOpaque + "\n",
+		"quoted key":                            "'x-goog-api-key':\n  '" + wrappedOpaque + "'\n",
+		"value ending in a dash":                "password:\n  " + wrappedOpaque + "-\n",
+		"nested json keys":                      "\"token\":\n  \"access_token\":\n    \"" + wrappedOpaque + "\"\n",
+		"nested yaml keys":                      "credentials:\n  client_secret:\n    " + wrappedOpaque + "\n",
+		"crlf line ends":                        "password:\r\n  " + wrappedOpaque + "\r\n",
+		"quoted nested key":                     "'credentials':\n  'refresh_token': '" + wrappedOpaque + "'\n",
+		"apostrophe in a double-quoted value":   "password:\n  \"ab'" + wrappedOpaque + "\"\n",
+		"double quote in a single-quoted value": "password:\n  'ab\"" + wrappedOpaque + "'\n",
+		"quoted nested header":                  "\"headers\":\n  \"Authorization\": \"Bearer " + wrappedOpaque + "\"\n",
+		"escaped double quote early":            "password:\n  \"p\\\"" + wrappedOpaque + "\"\n",
+		"escaped single quote early":            "password:\n  'it\\'s" + wrappedOpaque + "'\n",
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
