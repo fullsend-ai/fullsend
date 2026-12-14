@@ -24,6 +24,9 @@ Maintainers carry additional responsibilities:
 - **Uphold standards.** Enforce the project's
   [contributing guidelines](CONTRIBUTING.md),
   [commit conventions](COMMITS.md), and review etiquette.
+- **Host project meetings in rotation.** Maintainers, including new
+  ones, take turns hosting project meetings. See
+  [Team meetings and communication](#team-meetings-and-communication).
 
 ## Eligibility
 
@@ -56,9 +59,10 @@ familiarity needed for a maintainer role.
 
 Maintainership is a commitment to ongoing participation, not a one-time
 title. While there is no fixed hour-per-week requirement, maintainers
-are expected to remain active — reviewing PRs, responding to issues, and
-staying current with project direction. If you are unable to participate
-for an extended period, let the team know so coverage can be adjusted.
+are expected to remain active — reviewing PRs, responding to issues,
+taking their turn in the meeting host rotation, and staying current
+with project direction. If you are unable to participate for an
+extended period, let the team know so coverage can be adjusted.
 
 ## Inactivity and removal
 
@@ -140,6 +144,11 @@ new nomination through the normal [Process](#process).
 
 ## Team meetings and communication
 
+Maintainers take part in a rotation for hosting project meetings, and
+new maintainers are asked to join it. An existing maintainer can tell
+you which meetings the rotation covers and how turns are scheduled.
+
+Hosting project meetings is separate from access to internal spaces.
 Becoming a maintainer does not automatically include an invitation to
 internal team meetings or private communication channels (such as
 Slack). These spaces are managed separately. As the project's
