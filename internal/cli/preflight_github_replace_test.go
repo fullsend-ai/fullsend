@@ -134,6 +134,8 @@ func TestReplaceRunSandbox_RecreatesAndReseeds(t *testing.T) {
 	assert.True(t, up.Load())
 	assert.True(t, jira.Load())
 	assert.Contains(t, buf.String(), "replacing the sandbox (1/2)")
+	assert.NotContains(t, buf.String(), errPreflightGitHubDNS.Error(),
+		"the recovery warning must not carry the terminal failure text the behaviour suite matches")
 	assert.Contains(t, buf.String(), "Sandbox recreated")
 }
 

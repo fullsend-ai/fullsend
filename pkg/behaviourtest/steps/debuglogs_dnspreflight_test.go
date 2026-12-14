@@ -191,9 +191,35 @@ func TestMarkSandboxDNSPreflight_KeepsExistingMark(t *testing.T) {
 // TestSandboxDNSPreflightMarkerMatchesCLI pins the duplicated marker to
 // the message the CLI's pre-flight check writes, so a reworded CLI
 // message fails here rather than silently turning the DNS case back into
-// a scenario failure.
+// a scenario failure. It also pins that the sandbox-replacement warning
+// does not contain the marker, so only the terminal failure carries it.
 func TestSandboxDNSPreflightMarkerMatchesCLI(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "cli", "preflight_github.go"))
 	require.NoError(t, err)
-	assert.Contains(t, string(src), `"`+sandboxDNSPreflightMarker+`:`)
+	assert.Contains(t, string(src), `errors.New("`+sandboxDNSPreflightMarker+`")`)
+
+	replaceSrc, err := os.ReadFile(filepath.Join("..", "..", "..", "internal", "cli", "preflight_github_replace.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(replaceSrc), sandboxDNSPreflightMarker)
+}
+
+// TestCollectFailureLogs_RecoveredSandboxDNSStaysScenario pins that a run
+// whose sandbox was replaced after a DNS failure, and that then failed
+// for another reason, is not marked infrastructure: the replacement
+// warning in its log is not the terminal DNS failure (#10474).
+func TestCollectFailureLogs_RecoveredSandboxDNSStaysScenario(t *testing.T) {
+	t.Setenv("BEHAVIOUR_ARTIFACT_DIR", t.TempDir())
+
+	logs := "2026-12-11T05:00:01.0000000Z ✓ Pre-agent scan passed\n" +
+		"2026-12-11T05:00:18.0000000Z ⚠ sandbox cannot look up the GitHub API host, replacing the sandbox (1/2)\n" +
+		"2026-12-11T05:00:40.0000000Z ✓ Sandbox recreated\n" +
+		"2026-12-11T05:03:00.0000000Z Error: agent exited with code 1: policy denied the request\n"
+	w, _ := dnsPreflightWorld(logs)
+	scenarioErr := errors.New(`workflow run 48709856941 concluded with "failure"`)
+
+	got := CollectFailureLogs(context.Background(), w, scenarioErr)
+
+	assert.False(t, w.SandboxDNSPreflightFailed)
+	assert.Same(t, scenarioErr, got, "the error is returned unchanged")
+	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(got))
 }

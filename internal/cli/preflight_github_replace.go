@@ -103,7 +103,11 @@ func newRunSandboxReplacement(ctx context.Context, sandboxName string, providers
 // to runDir/replaced-sandbox-<n>, so the run's own log collection does not
 // overwrite them.
 func replaceRunSandbox(sandboxName, runDir string, n int, r sandboxReplacement, printer *ui.Printer) error {
-	printer.StepWarn(fmt.Sprintf("GitHub API unreachable from sandbox (DNS resolution failed) — replacing the sandbox (%d/%d)",
+	// The wording must not contain errPreflightGitHubDNS's text: the
+	// behaviour suite reads that text in a failed run's log as the
+	// terminal DNS failure (sandboxDNSPreflightMarker), and a recovered
+	// run is not one.
+	printer.StepWarn(fmt.Sprintf("sandbox cannot look up the GitHub API host, replacing the sandbox (%d/%d)",
 		n, preflightGitHubMaxSandboxReplacements))
 	for _, f := range r.upFlags {
 		f.Store(false)
