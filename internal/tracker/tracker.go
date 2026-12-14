@@ -104,6 +104,12 @@ type Issue struct {
 	// latter carries the key exactly as Jira returned it), and
 	// JiraClient.SearchIssuesByTitle; it is empty for other trackers.
 	Key string
+	// IsPullRequest is true when GitHub's issues API returned a pull
+	// request for this number. False for GitLab and Jira.
+	IsPullRequest bool
+	// Confidential is GitLab's per-issue restriction. False for GitHub
+	// and Jira, which have no equivalent field.
+	Confidential bool
 
 	// State is IssueStateOpen or IssueStateClosed: GitHub and GitLab
 	// report it directly, Jira derives it from the status category
@@ -517,8 +523,10 @@ type MoveResult struct {
 // location pointing at the new one, by redirect or by cross-link, so
 // callers generally need not care which ran.
 //
-// Implementations are currently stubs that return ErrNotSupported; the
-// per-tracker move operations land separately.
+// ForgeClient implements close-and-recreate through forge.Client (create
+// in the destination, provenance comments, close the source). Native
+// transfer is not wired yet. Other tracker clients may still return
+// ErrNotSupported.
 type Mover interface {
 	// MoveIssue relocates the issue (sourceProject, number) into
 	// targetProject and reports where it landed.

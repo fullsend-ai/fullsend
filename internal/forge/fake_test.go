@@ -956,8 +956,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
-		"GetIssue":       func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
-		"CloseIssue":     func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"GetIssue":   func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
+		"CloseIssue": func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"UpdateIssueBody": func(fc *FakeClient) []any {
+			return pack(fc.UpdateIssueBody(ctx, "o", "r", 1, "updated"))
+		},
 		"ListOpenIssues": func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
 		"SearchIssuesByTitle": func(fc *FakeClient) []any {
 			return pack(fc.SearchIssuesByTitle(ctx, "o", "r", IssueTitleQuery{Terms: []string{"x"}, State: IssueStateAll, MaxResults: 1}))
@@ -1108,7 +1111,8 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"GetCommentActor": func(fc *FakeClient) []any { return pack(fc.GetCommentActor(ctx, "node")) },
 
 		// GitLabExtensions
-		"GetNoteOnParent": func(fc *FakeClient) []any { return pack(fc.GetNoteOnParent(ctx, "o", "r", "issue", 1, 1)) },
+		"GetNoteOnParent":          func(fc *FakeClient) []any { return pack(fc.GetNoteOnParent(ctx, "o", "r", "issue", 1, 1)) },
+		"ProjectHasUntaggedRunner": func(fc *FakeClient) []any { return pack(fc.ProjectHasUntaggedRunner(ctx, "o", "r")) },
 		"UpdateNoteOnParent": func(fc *FakeClient) []any {
 			return pack(fc.UpdateNoteOnParent(ctx, "o", "r", "issue", 1, 1, "edited"))
 		},
@@ -1174,8 +1178,8 @@ func TestFakeClient_ThreadSafety(t *testing.T) {
 }
 
 // TestFakeClient_CoversAllMethods fails when an exported FakeClient method
-// (every forge.Client, GitHubExtensions, GitLabExtensions and ProjectLeaser
-// method) has no entry in fakeClientCalls, or when an entry names a method
+// (every forge.Client, GitHubExtensions, GitLabExtensions, ProjectLeaser and
+// GitLabRunnerInspector method) has no entry in fakeClientCalls, or when an entry names a method
 // that no longer exists.
 func TestFakeClient_CoversAllMethods(t *testing.T) {
 	calls := fakeClientCalls(context.Background())

@@ -36,7 +36,10 @@ func writeJSON(t *testing.T, w http.ResponseWriter, status int, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	require.NoError(t, json.NewEncoder(w).Encode(v))
+	// assert, not require: this helper runs on the httptest server
+	// goroutine, where FailNow is not allowed (go-code.md §
+	// Assertions inside goroutines).
+	assert.NoError(t, json.NewEncoder(w).Encode(v))
 }
 
 // ---------------------------------------------------------------------------
@@ -567,8 +570,9 @@ func TestCreateCommentWithProperties(t *testing.T) {
 			Properties []CommentProperty `json:"properties"`
 		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
-		require.Len(t, req.Properties, 1)
+		require.Len(t, req.Properties, 2)
 		assert.Equal(t, "fullsend.sticky-marker", req.Properties[0].Key)
+		assert.Equal(t, writeIDPropertyKey, req.Properties[1].Key, "every comment carries a write ID")
 
 		writeJSON(t, w, http.StatusCreated, Comment{
 			ID:      "10001",

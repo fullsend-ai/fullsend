@@ -762,8 +762,8 @@ func (c *LiveClient) GetFileContent(ctx context.Context, owner, repo, path strin
 }
 
 // UpdateFileIfMatch is not supported on GitLab: its file API has no
-// blob-SHA precondition. The only caller, the GitHub behaviour-test org
-// lock bridge, never runs against GitLab.
+// blob-SHA precondition. The only caller, the GitHub behaviour-test
+// repo-slot GC, never runs against GitLab.
 func (c *LiveClient) UpdateFileIfMatch(_ context.Context, _, _, _, _ string, _ []byte, _ string) error {
 	return fmt.Errorf("conditional file update: %w", forge.ErrNotSupported)
 }

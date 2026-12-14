@@ -1335,6 +1335,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1350,6 +1351,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
@@ -3753,7 +3755,8 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 }
 
 // DispatchWorkflow triggers a workflow_dispatch event on a workflow file.
-// GitHub returns 204 No Content on success (not 200 or 201).
+// GitHub answers 204 No Content, or 200 with the new run's details; both
+// mean it accepted the event.
 func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
 	dispatchInputs := make(map[string]string)
 	for k, v := range inputs {
@@ -3763,11 +3766,11 @@ func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflow
 		"ref":    ref,
 		"inputs": dispatchInputs,
 	}
-	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", owner, repo, workflowFile), payload)
+	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(workflowFile)), payload)
 	if err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
-	if err := checkStatus(resp, http.StatusNoContent); err != nil {
+	if err := checkStatus(resp, http.StatusNoContent, http.StatusOK); err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
 	resp.Body.Close()
@@ -3923,6 +3926,16 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
 	if err != nil {
 		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil

@@ -14,6 +14,11 @@ import (
 
 const openCodeEnvReadSeparator = "|fullsend-opencode-env-sep|"
 
+// openCodeToolsKeyError rejects OpenCode's top-level `tools` map on hooked
+// runs: OpenCode folds it into the barrier's permission at load, and the
+// adapter's config hook restores only the trusted `permission`.
+const openCodeToolsKeyError = `OPENCODE_CONFIG_CONTENT.tools is not supported with sandbox hooks; express the rule in "permission" (for example "webfetch":"deny")`
+
 type openCodeTrustedEnv struct {
 	ConfigContent   string
 	CredentialsPath string
@@ -25,6 +30,8 @@ type openCodeTrustedEnv struct {
 	// AgentModel is the agent definition's frontmatter model. A harness or
 	// CLI model wins over it (EffectiveModel), as on Claude Code and Codex.
 	AgentModel string
+	// Hooks is runner-owned policy and script digests, captured at Bootstrap.
+	Hooks *openCodeHookConfig
 }
 
 // openCodeRunnerEnv holds values Bootstrap reads before the first agent
@@ -61,7 +68,7 @@ func openCodeReadTrustedEnv(sandboxName string, hooksEnabled bool) (openCodeTrus
 		return openCodeTrustedEnv{}, fmt.Errorf("reading the trusted OpenCode environment: exited %d: %s",
 			exitCode, strings.TrimSpace(sanitizeOutput(stderr)))
 	}
-	return parseOpenCodeTrustedEnv(stdout)
+	return parseOpenCodeTrustedEnv(stdout, hooksEnabled)
 }
 
 // openCodeTrustedEnvReadCommand reads .env as data (envDataLoad, #8574), as
@@ -72,25 +79,40 @@ func openCodeTrustedEnvReadCommand(envFile string, hooksEnabled bool) string {
 		shellQuote(openCodeEnvReadSeparator) + ` "${GOOGLE_APPLICATION_CREDENTIALS-}"`
 }
 
-func parseOpenCodeTrustedEnv(output string) (openCodeTrustedEnv, error) {
+func parseOpenCodeTrustedEnv(output string, hooksEnabled bool) (openCodeTrustedEnv, error) {
 	configContent, credentialsPath, ok := strings.Cut(output, openCodeEnvReadSeparator)
 	if !ok {
 		return openCodeTrustedEnv{}, fmt.Errorf("reading the trusted OpenCode environment: malformed response")
 	}
 	env := openCodeTrustedEnv{ConfigContent: configContent, CredentialsPath: credentialsPath}
-	if err := validateOpenCodeTrustedEnv(env); err != nil {
+	if err := validateOpenCodeTrustedEnv(env, hooksEnabled); err != nil {
 		return openCodeTrustedEnv{}, err
 	}
 	return env, nil
 }
 
-func validateOpenCodeTrustedEnv(env openCodeTrustedEnv) error {
+func validateOpenCodeTrustedEnv(env openCodeTrustedEnv, hooksEnabled bool) error {
 	if strings.TrimSpace(env.ConfigContent) == "" {
 		return fmt.Errorf("reading the trusted OpenCode environment: OPENCODE_CONFIG_CONTENT is empty")
 	}
 	var config map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(env.ConfigContent), &config); err != nil {
 		return fmt.Errorf("reading the trusted OpenCode environment: OPENCODE_CONFIG_CONTENT is invalid JSON: %w", err)
+	}
+	if raw, ok := config["plugin"]; ok {
+		var plugins []json.RawMessage
+		if err := json.Unmarshal(raw, &plugins); err != nil || len(plugins) > 0 {
+			return fmt.Errorf("reading the trusted OpenCode environment: additional native plugins are not supported with sandbox hooks")
+		}
+	}
+	if raw, ok := config["mcp"]; ok {
+		var servers map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &servers); err != nil || len(servers) > 0 {
+			return fmt.Errorf("reading the trusted OpenCode environment: MCP servers are not supported with sandbox hooks")
+		}
+	}
+	if _, ok := config["tools"]; ok && hooksEnabled {
+		return fmt.Errorf("reading the trusted OpenCode environment: %s", openCodeToolsKeyError)
 	}
 	permission, ok := config["permission"]
 	if !ok {
