@@ -1001,15 +1001,12 @@ type dispatchTarget struct {
 	agent, role, sourceRepo string
 }
 
-// collapseIssueRecords keeps at most one of the records one issue produced
-// this cycle for each agent, role and source repository, so that several
-// events of the issue (a new issue's synthetic opened event and its request
-// label, say) start one run, not one each. The record kept is one whose
-// event added a label, because the run removes the Jira request label only
-// for that event (removeJiraRequestLabel in internal/cli); among equals it
-// is the one whose event is latest, then the later one in records. A record
-// produced by a comment is never collapsed. The records kept stay in the
-// order given, and one line names each agent with records collapsed.
+// collapseIssueRecords keeps one of an issue's records per agent, role and
+// source repository. It prefers a record whose event added a label, because
+// only that event makes the run remove the Jira request label
+// (removeJiraRequestLabel in internal/cli), then the latest event. Comment
+// records are never collapsed, and the kept records stay in order. It logs
+// one line per issue naming each agent and how many records it collapsed.
 func collapseIssueRecords(issueKey string, records []issueRecord) []issueRecord {
 	survivor := make(map[dispatchTarget]int)
 	collapsed := make(map[string]int) // agent → records collapsed
