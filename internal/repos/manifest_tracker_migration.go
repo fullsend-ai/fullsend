@@ -126,7 +126,9 @@ func MigrateManifestTracker(ctx context.Context, manifestPath string, opts Track
 	}
 	before, err := parseValidManifest(orig, sourceDir)
 	if err != nil {
-		return nil, fmt.Errorf("manifest %s is invalid: %w; fix it, then re-run the migration", requested, err)
+		// The error text is withheld: parse and validation errors can echo
+		// field values such as a credential-bearing github.url.
+		return nil, fmt.Errorf("manifest %s is invalid (%s); fix it, then re-run the migration", displayPresetSource(requested), manifestErrorDiagnostic(err))
 	}
 
 	res := &TrackerMigration{}
@@ -154,7 +156,15 @@ func MigrateManifestTracker(ctx context.Context, manifestPath string, opts Track
 	if len(res.Layers) == 0 {
 		return res, nil
 	}
-	if n := yamlDocumentCount(orig); n > 1 {
+	n, docErr := yamlDocumentCount(orig)
+	if docErr != nil {
+		// A later document that cannot be decoded may be dropped by a
+		// rewrite, so it blocks the migration. The first document was
+		// parsed above, so the failure is in a later one.
+		res.Blockers = append(res.Blockers, fmt.Sprintf("%s contains a YAML document after the manifest that cannot be parsed (%s); only the first document is the manifest, so move the other documents out of the file, then re-run the migration", displayPresetSource(requested), yamlErrorLocation(docErr)))
+		return res, nil
+	}
+	if n > 1 {
 		// Only the first document is loaded as the manifest, and a rewrite
 		// could drop or reorder the rest.
 		res.Blockers = append(res.Blockers, fmt.Sprintf("%s contains %d YAML documents, but only the first is the manifest; move the other documents out of the file, then re-run the migration", displayPresetSource(requested), n))
@@ -200,21 +210,40 @@ func MigrateManifestTracker(ctx context.Context, manifestPath string, opts Track
 	return res, nil
 }
 
-// yamlDocumentCount returns the number of YAML documents in data, or 1 when
-// it cannot be decoded (the manifest parse reports that failure).
-func yamlDocumentCount(data []byte) int {
+// yamlDocumentCount returns the number of YAML documents in data, or the
+// decode error of the first document that cannot be decoded.
+func yamlDocumentCount(data []byte) (int, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	n := 0
 	for {
 		var doc yaml.Node
 		if err := dec.Decode(&doc); err != nil {
 			if errors.Is(err, io.EOF) {
-				return n
+				return n, nil
 			}
-			return 1
+			return n, err
 		}
 		n++
 	}
+}
+
+// yamlErrorLocation reports a YAML error by line number only, because parser
+// errors can echo scalar values that contain secrets.
+func yamlErrorLocation(err error) string {
+	if m := yamlLineRE.FindStringSubmatch(err.Error()); m != nil {
+		return "near line " + m[1]
+	}
+	return "location unknown"
+}
+
+// manifestErrorDiagnostic describes a manifest parse or validation failure
+// without its error text, which can echo credentials (for example a
+// github.url with userinfo).
+func manifestErrorDiagnostic(err error) string {
+	if m := yamlLineRE.FindStringSubmatch(err.Error()); m != nil {
+		return "near line " + m[1] + "; the error text is withheld because it can echo credentials"
+	}
+	return "the error text is withheld because it can echo credentials; check the manifest against its documented fields"
 }
 
 // parseValidManifest parses and validates manifest bytes the way

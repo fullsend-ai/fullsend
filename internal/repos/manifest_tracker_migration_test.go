@@ -618,7 +618,7 @@ github:
 `
 	_, _, err := migrateTracker(t, manifest, TrackerMigrationOptions{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "must be a valid HTTPS URL or local file path")
+	assert.Contains(t, err.Error(), "is invalid")
 	for _, secret := range []string{"s3cretpw", "private", "user:"} {
 		assert.NotContains(t, err.Error(), secret)
 	}

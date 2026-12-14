@@ -206,3 +206,24 @@ func TestMigrateManifestTracker_URLManifestHidesCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateManifestTracker_RefusesMalformedLaterYAMLDocument(t *testing.T) {
+	manifest := trackerMigrationSafeManifest + "---\nnotes: [unterminated\n"
+	res := assertRefused(t, manifest, TrackerMigrationOptions{}, "cannot be parsed")
+	assert.False(t, res.Written)
+	assert.NotContains(t, blockersText(res), "unterminated")
+}
+
+func TestMigrateManifestTracker_InvalidManifestHidesCredentials(t *testing.T) {
+	for name, content := range map[string]string{
+		"credential-bearing github.url": "version: 1\ngithub:\n  url: https://user:s3cret@example.com\n  repos:\n    - name: acme/api\n",
+		"parse error echoing a value":   "version: 1\ndefaults:\n  inference:\n    auth: [s3cret\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, path, err := migrateTracker(t, content, TrackerMigrationOptions{Write: true})
+			require.ErrorContains(t, err, "is invalid")
+			assert.NotContains(t, err.Error(), "s3cret")
+			assert.Equal(t, content, readFile(t, path))
+		})
+	}
+}
