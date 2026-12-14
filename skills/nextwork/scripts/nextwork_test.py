@@ -3290,9 +3290,7 @@ class TestCanonicalLabels(unittest.TestCase):
         self.assertEqual(new_result.status, "needs_review_decision")
         self.assertEqual(new_result.status, old_result.status)
         self.assertEqual(new_result.eliminated, old_result.eliminated)
-        self.assertTrue(
-            any(a.startswith("comment:/fs-fix") for a in new_result.suggested_actions)
-        )
+        self.assertTrue(any(a.startswith("comment:/fs-fix") for a in new_result.suggested_actions))
 
         # The text names the spelling actually on the PR, so the reader is not
         # sent looking for a label that is not there.
