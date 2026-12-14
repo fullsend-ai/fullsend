@@ -1389,6 +1389,10 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		// exists for exactly that), so completed children's spend must
 		// survive the kill — fold it before returning, same as a clean run.
 		foldSubagentUsage()
+		// A stalled attempt is final (piShouldFallBack), so its model is the
+		// run's: fallback_from already lists the ones before it, and the fold
+		// above booked the spend under it.
+		metrics.Model = piBareModelID(result.modelSpec)
 		return result.exitCode, result.stallErr
 	}
 	// Return infrastructure/security errors.

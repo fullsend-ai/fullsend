@@ -553,6 +553,26 @@ func TestClaudeRuntime_Run_FrontmatterAliasRetarget(t *testing.T) {
 	assert.Contains(t, string(log), "--model 'claude-sonnet-5'")
 }
 
+// wrapOpenshellPiOpusNotServed puts a wrapper in front of the openshell on
+// PATH: a pi launch of anthropic-vertex/claude-opus-5-5 is logged to logPath
+// and answered with Vertex's not-served error, and every other call goes to
+// the openshell that was on PATH before.
+func wrapOpenshellPiOpusNotServed(t *testing.T, logPath string) {
+	t.Helper()
+	inner, err := exec.LookPath("openshell")
+	require.NoError(t, err)
+
+	wrapDir := t.TempDir()
+	notServed := filepath.Join(wrapDir, "not-served.ndjson")
+	msg := `{"role":"assistant","content":[],"model":"claude-opus-5-5","provider":"anthropic-vertex","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},"stopReason":"error","errorMessage":"404 Publisher model projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-5-5 not found."}`
+	require.NoError(t, os.WriteFile(notServed, []byte(`{"type":"agent_start"}`+"\n"+
+		`{"type":"message_end","message":`+msg+"}\n"+
+		`{"type":"agent_end","messages":[`+msg+"]}\n"), 0o644))
+	wrapper := "#!/bin/sh\ncase \"$*\" in\n  *\"--model 'anthropic-vertex/claude-opus-5-5'\"*) echo \"$@\" >> '" + logPath + "'; cat '" + notServed + "'; exit 0 ;;\nesac\nexec '" + inner + "' \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
+	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 // pi Run applies the alias's built-in chain with no FULLSEND_FALLBACK_MODELS
 // set, and records the fallback in the metrics.
 func TestPiRuntimeRun_ImplicitFallbackWhenNotServed(t *testing.T) {
@@ -564,18 +584,7 @@ func TestPiRuntimeRun_ImplicitFallbackWhenNotServed(t *testing.T) {
 	fixture, err := filepath.Abs(filepath.Join("testdata", "pi", "basic_run.ndjson"))
 	require.NoError(t, err)
 	fakeOpenshellPi(t, logPath, store, fixture)
-	inner, err := exec.LookPath("openshell")
-	require.NoError(t, err)
-
-	notServed := filepath.Join(work, "not-served.ndjson")
-	msg := `{"role":"assistant","content":[],"model":"claude-opus-5-5","provider":"anthropic-vertex","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},"stopReason":"error","errorMessage":"404 Publisher model projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-5-5 not found."}`
-	require.NoError(t, os.WriteFile(notServed, []byte(`{"type":"agent_start"}`+"\n"+
-		`{"type":"message_end","message":`+msg+"}\n"+
-		`{"type":"agent_end","messages":[`+msg+"]}\n"), 0o644))
-	wrapDir := t.TempDir()
-	wrapper := "#!/bin/sh\ncase \"$*\" in\n  *\"--model 'anthropic-vertex/claude-opus-5-5'\"*) echo \"$@\" >> '" + logPath + "'; cat '" + notServed + "'; exit 0 ;;\nesac\nexec '" + inner + "' \"$@\"\n"
-	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
-	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wrapOpenshellPiOpusNotServed(t, logPath)
 
 	require.NoError(t, PiRuntime{}.Bootstrap(bootstrapInput{
 		sandboxName: "sb", agentPath: writeAgentFile(t, testAgentDef), agentName: "triage",

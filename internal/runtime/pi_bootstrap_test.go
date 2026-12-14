@@ -558,6 +558,44 @@ func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
 	assert.Positive(t, metrics.InputTokens)
 }
 
+// TestPiRuntimeRun_StalledFallbackAttemptRecordsItsModel: the primary is not
+// served, the run falls back, and the fallback attempt stalls. A stalled
+// attempt is final, so metrics.Model must be the fallback: fallback_from
+// names the primary as abandoned, and the stall path books the folded spend
+// under the attempt's model. The timeout is seconds so that the wrapper,
+// slow to start on a loaded machine, is not killed before it has answered
+// for the primary.
+func TestPiRuntimeRun_StalledFallbackAttemptRecordsItsModel(t *testing.T) {
+	t.Setenv("FULLSEND_PI_MODEL", "")
+	t.Setenv(piProviderEnv, "")
+	t.Setenv(piAgentThinkingEnv, "")
+	work := t.TempDir()
+	store := filepath.Join(work, "store")
+	logPath := filepath.Join(work, "openshell.log")
+	fixture, err := filepath.Abs(filepath.Join("testdata", "pi", "basic_run.ndjson"))
+	require.NoError(t, err)
+	fakeOpenshellPi(t, logPath, store, fixture)
+	require.NoError(t, PiRuntime{}.Bootstrap(bootstrapInput{
+		sandboxName: "sb", agentPath: writeAgentFile(t, testAgentDef), agentName: "triage",
+	}))
+
+	// Every launch goes silent, except the primary's, which is not served.
+	fakeOpenshellPiStall(t, logPath, store)
+	wrapOpenshellPiOpusNotServed(t, logPath)
+
+	var metrics RunMetrics
+	_, err = PiRuntime{}.Run(context.Background(), RunParams{
+		SandboxName: "sb", AgentBaseName: "triage", RepoDir: "/sandbox/workspace/repo", Model: "opus",
+		Timeout:      60 * time.Second,
+		StallTimeout: 2 * time.Second,
+		OnEvent:      func(AgentEvent) {},
+	}, ui.New(os.Stderr), time.Now(), &metrics)
+
+	require.ErrorIs(t, err, ErrStalled, "the fallback attempt's silent stream must fail as stalled")
+	assert.Equal(t, []string{"claude-opus-5-5"}, metrics.FallbackFrom, "the run left the primary before it stalled")
+	assert.Equal(t, "claude-opus-4-6", metrics.Model, "the stalled attempt's model is the run's model")
+}
+
 // Without sub-agent usage the totals are exactly what the stream reported,
 // and the breakdown is the parent's single entry.
 func TestPiRuntimeRun_NoSubagentUsageLeavesMetricsAlone(t *testing.T) {
