@@ -200,7 +200,7 @@ and the time commitment.
 
 **Criteria:**
 
-- You have held the Write role for at least 2 months
+- You have held the Write role for at least 1 month
 - At least one of your merged changes or substantive reviews is in
   [the fullsend platform repository](https://github.com/fullsend-ai/fullsend)
 - **Review across the project.** You have given at least 12
