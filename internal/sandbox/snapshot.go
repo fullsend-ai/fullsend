@@ -543,7 +543,7 @@ func checkTrustedCAPaths(repoRoot string, entries []configEntry) error {
 				continue
 			}
 			if !filepath.IsAbs(value) {
-				return fmt.Errorf("trusted git config %q is a relative CA path %q, which Git resolves against the working tree; use an absolute path outside the repository", entry.Key, value)
+				return fmt.Errorf("trusted git config %q is a relative CA path %q: it is not an absolute path; use an absolute path outside the repository", entry.Key, value)
 			}
 			if root == nil {
 				var err error

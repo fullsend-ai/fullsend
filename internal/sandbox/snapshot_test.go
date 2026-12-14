@@ -440,13 +440,13 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 	rejected := []struct {
 		name  string
 		key   string
-		value func(r *gitRepo) string
+		value func(t *testing.T, r *gitRepo) string
 		want  string
 	}{
 		{
 			name: "relative file",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				writeFile(t, r.dir, "certs/ca.pem", "ca")
 				return "certs/ca.pem"
 			},
@@ -455,7 +455,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "relative directory",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				writeFile(t, r.dir, "certs/ca.pem", "ca")
 				return "certs"
 			},
@@ -464,31 +464,31 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name:  "home-relative file",
 			key:   caInfo,
-			value: func(r *gitRepo) string { return "~/ca.pem" },
+			value: func(t *testing.T, r *gitRepo) string { return "~/ca.pem" },
 			want:  "relative CA path",
 		},
 		{
 			name:  "absolute file inside the repository",
 			key:   caInfo,
-			value: func(r *gitRepo) string { return writeFile(t, r.dir, "certs/ca.pem", "ca") },
+			value: func(t *testing.T, r *gitRepo) string { return writeFile(t, r.dir, "certs/ca.pem", "ca") },
 			want:  "inside the target repository",
 		},
 		{
 			name:  "absolute missing file inside the repository",
 			key:   caInfo,
-			value: func(r *gitRepo) string { return filepath.Join(r.dir, "certs", "missing", "ca.pem") },
+			value: func(t *testing.T, r *gitRepo) string { return filepath.Join(r.dir, "certs", "missing", "ca.pem") },
 			want:  "inside the target repository",
 		},
 		{
 			name:  "repository root",
 			key:   caPath,
-			value: func(r *gitRepo) string { return r.dir },
+			value: func(t *testing.T, r *gitRepo) string { return r.dir },
 			want:  "inside the target repository",
 		},
 		{
 			name: "absolute path through a symlink into the repository",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				writeFile(t, r.dir, "certs/ca.pem", "ca")
 				link := filepath.Join(t.TempDir(), "link")
 				require.NoError(t, os.Symlink(filepath.Join(r.dir, "certs"), link))
@@ -499,7 +499,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "external dangling file symlink into the repository",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				link := filepath.Join(t.TempDir(), "host-ca.pem")
 				require.NoError(t, os.Symlink(filepath.Join(r.dir, "certs", "ca.pem"), link))
 				return link
@@ -509,7 +509,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "external dangling directory symlink into the repository",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				link := filepath.Join(t.TempDir(), "host-certs")
 				require.NoError(t, os.Symlink(filepath.Join(r.dir, "certs"), link))
 				return filepath.Join(link, "ca.pem")
@@ -519,7 +519,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "relative dangling symlink into the repository",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				dir := t.TempDir()
 				rel, err := filepath.Rel(dir, filepath.Join(r.dir, "certs", "ca.pem"))
 				require.NoError(t, err)
@@ -532,7 +532,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "path that enters the repository and leaves through dotdot",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				return filepath.Join(r.dir, "link") + "/../../ca.pem"
 			},
 			want: "inside the target repository",
@@ -540,7 +540,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "directory list with an in-repository element after an external one",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				return t.TempDir() + string(filepath.ListSeparator) + filepath.Join(r.dir, "certs")
 			},
 			want: "inside the target repository",
@@ -548,7 +548,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "directory list with a relative element",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				return t.TempDir() + string(filepath.ListSeparator) + "certs"
 			},
 			want: "relative CA path",
@@ -556,7 +556,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "directory entry symlinked into the repository",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				ca := writeFile(t, r.dir, "certs/ca.pem", "ca")
 				dir := t.TempDir()
 				require.NoError(t, os.Symlink(ca, filepath.Join(dir, "5d30f3c5.0")))
@@ -567,7 +567,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		{
 			name: "directory entry symlinked into the repository behind a symlink and dotdot",
 			key:  caPath,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				ca := writeFile(t, r.dir, "certs/ca.pem", "ca")
 				base := t.TempDir()
 				// base/link/../certs names other/certs, not base/certs, which
@@ -582,9 +582,40 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 			want: "resolves inside the target repository",
 		},
 		{
+			name: "external file symlink to the repository root",
+			key:  caInfo,
+			value: func(t *testing.T, r *gitRepo) string {
+				link := filepath.Join(t.TempDir(), "host-root")
+				require.NoError(t, os.Symlink(r.dir, link))
+				return link
+			},
+			want: "inside the target repository",
+		},
+		{
+			name: "external directory symlink to the repository root",
+			key:  caPath,
+			value: func(t *testing.T, r *gitRepo) string {
+				link := filepath.Join(t.TempDir(), "host-root")
+				require.NoError(t, os.Symlink(r.dir, link))
+				return link
+			},
+			want: "inside the target repository",
+		},
+		{
+			name: "directory entry symlinked to a directory in the repository",
+			key:  caPath,
+			value: func(t *testing.T, r *gitRepo) string {
+				writeFile(t, r.dir, "certs/ca.pem", "ca")
+				dir := t.TempDir()
+				require.NoError(t, os.Symlink(filepath.Join(r.dir, "certs"), filepath.Join(dir, "5d30f3c5.0")))
+				return dir
+			},
+			want: "resolves inside the target repository",
+		},
+		{
 			name: "symlink loop",
 			key:  caInfo,
-			value: func(r *gitRepo) string {
+			value: func(t *testing.T, r *gitRepo) string {
 				dir := t.TempDir()
 				require.NoError(t, os.Symlink(filepath.Join(dir, "b"), filepath.Join(dir, "a")))
 				require.NoError(t, os.Symlink(filepath.Join(dir, "a"), filepath.Join(dir, "b")))
@@ -597,7 +628,7 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newGitRepo(t)
 			r.commitFile("file.txt", "x")
-			r.git("config", tc.key, tc.value(r))
+			r.git("config", tc.key, tc.value(t, r))
 			_, err := CaptureRepositorySnapshot(r.dir)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
@@ -614,6 +645,19 @@ func TestCaptureRepositorySnapshot_RejectsInRepoCAPaths(t *testing.T) {
 		_, err := CaptureRepositorySnapshot(super.dir)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "relative CA path")
+	})
+
+	t.Run("module store absolute path into the outer checkout", func(t *testing.T) {
+		dep := newGitRepo(t)
+		dep.commitFile("dep.txt", "dependency")
+		super := newGitRepo(t)
+		super.commitFile("file.txt", "content")
+		super.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", dep.dir, "vendor/dep")
+		super.gitAt(filepath.Join(super.dir, "vendor", "dep"), "config", caInfo,
+			filepath.Join(super.dir, "certs", "ca.pem"))
+		_, err := CaptureRepositorySnapshot(super.dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "inside the target repository")
 	})
 
 	t.Run("differently-cased alias of the repository", func(t *testing.T) {

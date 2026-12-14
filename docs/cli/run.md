@@ -67,10 +67,12 @@ discards downloaded Git configuration and restores selected settings from the
 host checkout, including identity, remote destinations, submodule activation,
 sparse-checkout settings, and the `http.<url>.sslCAInfo` and `.sslCAPath`
 certificate authority paths CI runners write for private-CA instances. These
-two CA settings must be absolute paths outside the target repository; capture
-fails before the run when a value is relative (including `~/`) or resolves
-inside the repository, and that applies to every directory in a
+two CA settings must be absolute paths outside the target repository, and a
+non-empty value must never traverse the repository, not just end outside it;
+capture fails before upload when a value is relative (including `~/`) or
+resolves inside the repository, and that applies to every directory in a
 `sslCAPath` list and to the certificate symlinks inside those directories.
+A CA directory that cannot be read also fails capture.
 Settings outside the restored list, including `filter.lfs.*` and
 `core.sshCommand`, are discarded; an LFS checkout therefore comes back with
 its filters unset. Partial clones are rejected in both their forms, as is a
