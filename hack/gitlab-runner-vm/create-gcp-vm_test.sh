@@ -326,6 +326,11 @@ if [ ! -s "${STATE}/curl.log" ] && grep -qx "REGISTRATION_TOKEN='glrt-shared'" "
 else
   fail "shared-token create called the GitLab API or lost the token"
 fi
+if grep -Eqx "FULLSEND_COMMIT='([0-9a-f]{40}(-dirty)?|unknown)'" "${STATE}/env.0"; then
+  pass "create passes the checkout's fullsend commit to setup.sh"
+else
+  fail "setup.sh env has no FULLSEND_COMMIT: $(grep -v TOKEN "${STATE}/env.0" | tr '\n' '|')"
+fi
 if ! grep -q 'sudo -n -u' "${STATE}/ssh_raw.log" && [ "$(cat "${STATE}/setup_users")" = "alice" ] \
   && ! grep -Fq 'disks resize' "${STATE}/gcloud.log"; then
   pass "fresh create runs setup as the SSH login user and resizes no disk"

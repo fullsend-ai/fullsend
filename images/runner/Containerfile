@@ -41,7 +41,7 @@
 # version tags and on changes to images/runner/. UBI images pull anonymously
 # from registry.access.redhat.com — no Red Hat subscription required.
 # registry.access.redhat.com/ubi10/go-toolset:latest
-FROM registry.access.redhat.com/ubi10/go-toolset@sha256:b9f867772f02ef0c8167b1ac327b615c9c6b06be16f5a42ea322597633d1d25e AS build
+FROM registry.access.redhat.com/ubi10/go-toolset@sha256:b8590331e60e57bcacb9f191ea20634efdfac413ce7666041a80f6acd28e2d2e AS build
 
 USER 0
 WORKDIR /src
@@ -98,18 +98,56 @@ RUN CGO_ENABLED=1 CGO_LDFLAGS="-L/usr/lib" GOOS=linux GOARCH=${TARGETARCH} \
 # the composite action's runs on GitHub-hosted runners regardless of the
 # distro underneath.
 #
+# Layer order: frequently bumped pins go after large, rarely changed layers,
+# so a bump rebuilds (and every consumer re-pulls) only its own layer and the
+# ones after it. The ~740 MB ProtectAI model therefore comes first, and the
+# fullsend binary last. See "Layer order" in images/README.md.
+#
 # No USER directive — the image deliberately runs as root. It is a local
 # convenience wrapper, not a sandbox (agents never run inside it), and
 # under rootless podman container root maps to the invoking host user, so
 # bind-mounted configs and repos keep sane ownership without UID mapping.
 # registry.access.redhat.com/ubi10/ubi:latest
-FROM registry.access.redhat.com/ubi10/ubi@sha256:87ceab8634a53a36c75a8ba7282f09f11c46ab3e8906db6c6d2b3cd2a7dc4f4e
+FROM registry.access.redhat.com/ubi10/ubi@sha256:895f4775d73b4d6f7c58f8643b2d67a5000c035726247afbca09e8b3259b2446
 
 # NOTE: no SHELL directive — podman's default OCI image format ignores it,
 # so all RUN steps below stay POSIX-sh compatible for docker AND podman.
 
 # BuildKit automatic platform ARG — set by --platform during multi-arch builds.
 ARG TARGETARCH
+
+# ---------------------------------------------------------------------------
+# ProtectAI DeBERTa-v3 ONNX model, loaded by the ORT-enabled binary from the
+# MODEL_PATH default. /opt is fine here: this image is the host side of
+# `fullsend run`, not a sandbox, so the landlock filesystem policy that
+# forbids /opt inside sandbox images (#6504/#6505) does not apply — the
+# gcloud SDK below also lives under /opt for the same reason.
+#
+# To update: bump PROTECTAI_MODEL_REV and refresh the per-file checksums from
+#   https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2
+#
+# First step of the stage, so no tool bump rebuilds (and makes every
+# consumer re-pull) this ~740 MB layer; only a base image bump does. It runs
+# before the dnf step, so it uses only the base image's own curl,
+# mkdir and sha256sum.
+ARG PROTECTAI_MODEL_REV=e6535ca4ce3ba852083e75ec585d7c8aeb4be4c5
+ARG PROTECTAI_MODEL_DIR=/opt/fullsend/models/protectai-deberta-v3/onnx
+ARG PROTECTAI_MODEL_ONNX_SHA256=f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c
+ARG PROTECTAI_CONFIG_SHA256=3093743035223c46b1497a72e939e56fa0a50afbd7bafbf7eb8aad060b8d23f8
+ARG PROTECTAI_TOKENIZER_SHA256=752fe5f0d5678ad563e1bd2ecc1ddf7a3ba7e2024d0ac1dba1a72975e26dff2f
+ARG PROTECTAI_SPECIAL_TOKENS_SHA256=b2f1b2f15f29a6b6d9d6ea4eca1675d2c231a71477f151d48f79cc83a625ba21
+ARG PROTECTAI_TOKENIZER_CONFIG_SHA256=77d3dd1a9c30397a06545251ed9274bd92e4a85feb98497eeed50c920f962274
+RUN mkdir -p "${PROTECTAI_MODEL_DIR}" \
+    && for f in model.onnx config.json tokenizer.json special_tokens_map.json tokenizer_config.json; do \
+         curl -fsSL --retry 3 --retry-delay 5 \
+           "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/${PROTECTAI_MODEL_REV}/onnx/${f}" \
+           -o "${PROTECTAI_MODEL_DIR}/${f}"; \
+       done \
+    && echo "${PROTECTAI_MODEL_ONNX_SHA256}  ${PROTECTAI_MODEL_DIR}/model.onnx" | sha256sum -c - \
+    && echo "${PROTECTAI_CONFIG_SHA256}  ${PROTECTAI_MODEL_DIR}/config.json" | sha256sum -c - \
+    && echo "${PROTECTAI_TOKENIZER_SHA256}  ${PROTECTAI_MODEL_DIR}/tokenizer.json" | sha256sum -c - \
+    && echo "${PROTECTAI_SPECIAL_TOKENS_SHA256}  ${PROTECTAI_MODEL_DIR}/special_tokens_map.json" | sha256sum -c - \
+    && echo "${PROTECTAI_TOKENIZER_CONFIG_SHA256}  ${PROTECTAI_MODEL_DIR}/tokenizer_config.json" | sha256sum -c -
 
 # ---------------------------------------------------------------------------
 # Base packages. libstdc++ is a runtime dependency of the cgo/ONNX Runtime
@@ -163,37 +201,6 @@ RUN case "$TARGETARCH" in \
     && ln -s /opt/google-cloud-sdk/bin/gsutil /usr/local/bin/gsutil \
     && rm /tmp/gcloud.tar.gz \
     && gcloud --version
-
-# ---------------------------------------------------------------------------
-# OpenShell CLI — client only; the gateway and supervisor stay on the host.
-# The version pin is sourced from the same file the composite action and
-# Renovate use, so the image can never drift from the tested version.
-# The release ships a static musl binary, verified against the release
-# checksums file.
-# The pin file is a bash script; extract the value instead of sourcing it
-# so this step runs under plain sh.
-COPY .github/scripts/openshell-version.sh /tmp/openshell-version.sh
-RUN OPENSHELL_VERSION="$(sed -n 's/^OPENSHELL_VERSION=//p' /tmp/openshell-version.sh)" \
-    && test -n "$OPENSHELL_VERSION" \
-    && case "$TARGETARCH" in \
-         amd64) OS_TRIPLE="x86_64-unknown-linux-musl" ;; \
-         arm64) OS_TRIPLE="aarch64-unknown-linux-musl" ;; \
-         *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
-       esac \
-    && curl -fsSL \
-      "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/openshell-${OS_TRIPLE}.tar.gz" \
-      -o /tmp/openshell.tar.gz \
-    && curl -fsSL \
-      "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/openshell-checksums-sha256.txt" \
-      -o /tmp/openshell-checksums.txt \
-    && grep " openshell-${OS_TRIPLE}.tar.gz\$" /tmp/openshell-checksums.txt \
-      | sed "s| openshell-${OS_TRIPLE}.tar.gz\$| /tmp/openshell.tar.gz|" \
-      | sha256sum -c - \
-    && mkdir -p /tmp/openshell \
-    && tar xzf /tmp/openshell.tar.gz -C /tmp/openshell \
-    && install -m 0755 "$(find /tmp/openshell -type f -name openshell | head -1)" /usr/local/bin/openshell \
-    && rm -rf /tmp/openshell /tmp/openshell.tar.gz /tmp/openshell-checksums.txt /tmp/openshell-version.sh \
-    && openshell --version
 
 # ---------------------------------------------------------------------------
 # gh — GitHub CLI used by the scaffold pre/post scripts. GitHub-hosted
@@ -279,8 +286,6 @@ RUN pip install --no-cache-dir --break-system-packages \
       "pyyaml==${PYYAML_VERSION}"
 
 # ---------------------------------------------------------------------------
-# fullsend CLI, built in the build stage from this repo's source.
-# ---------------------------------------------------------------------------
 # ONNX Runtime shared library — dlopen'd by hugot at runtime from the
 # ORT_LIB_PATH default (/usr/lib). Pinned + SHA256-verified.
 #
@@ -314,33 +319,41 @@ RUN case "$TARGETARCH" in \
     && rm -f /tmp/ort.nupkg
 
 # ---------------------------------------------------------------------------
-# ProtectAI DeBERTa-v3 ONNX model, loaded by the ORT-enabled binary from the
-# MODEL_PATH default. /opt is fine here: this image is the host side of
-# `fullsend run`, not a sandbox, so the landlock filesystem policy that
-# forbids /opt inside sandbox images (#6504/#6505) does not apply — the
-# gcloud SDK above already lives under /opt for the same reason.
-#
-# To update: bump PROTECTAI_MODEL_REV and refresh the per-file checksums from
-#   https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2
-ARG PROTECTAI_MODEL_REV=e6535ca4ce3ba852083e75ec585d7c8aeb4be4c5
-ARG PROTECTAI_MODEL_DIR=/opt/fullsend/models/protectai-deberta-v3/onnx
-ARG PROTECTAI_MODEL_ONNX_SHA256=f0ea7f239f765aedbde7c9e163a7cb38a79c5b8853d3f76db5152172047b228c
-ARG PROTECTAI_CONFIG_SHA256=3093743035223c46b1497a72e939e56fa0a50afbd7bafbf7eb8aad060b8d23f8
-ARG PROTECTAI_TOKENIZER_SHA256=752fe5f0d5678ad563e1bd2ecc1ddf7a3ba7e2024d0ac1dba1a72975e26dff2f
-ARG PROTECTAI_SPECIAL_TOKENS_SHA256=b2f1b2f15f29a6b6d9d6ea4eca1675d2c231a71477f151d48f79cc83a625ba21
-ARG PROTECTAI_TOKENIZER_CONFIG_SHA256=77d3dd1a9c30397a06545251ed9274bd92e4a85feb98497eeed50c920f962274
-RUN mkdir -p "${PROTECTAI_MODEL_DIR}" \
-    && for f in model.onnx config.json tokenizer.json special_tokens_map.json tokenizer_config.json; do \
-         curl -fsSL --retry 3 --retry-delay 5 \
-           "https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2/resolve/${PROTECTAI_MODEL_REV}/onnx/${f}" \
-           -o "${PROTECTAI_MODEL_DIR}/${f}"; \
-       done \
-    && echo "${PROTECTAI_MODEL_ONNX_SHA256}  ${PROTECTAI_MODEL_DIR}/model.onnx" | sha256sum -c - \
-    && echo "${PROTECTAI_CONFIG_SHA256}  ${PROTECTAI_MODEL_DIR}/config.json" | sha256sum -c - \
-    && echo "${PROTECTAI_TOKENIZER_SHA256}  ${PROTECTAI_MODEL_DIR}/tokenizer.json" | sha256sum -c - \
-    && echo "${PROTECTAI_SPECIAL_TOKENS_SHA256}  ${PROTECTAI_MODEL_DIR}/special_tokens_map.json" | sha256sum -c - \
-    && echo "${PROTECTAI_TOKENIZER_CONFIG_SHA256}  ${PROTECTAI_MODEL_DIR}/tokenizer_config.json" | sha256sum -c -
+# OpenShell CLI — client only; the gateway and supervisor stay on the host.
+# The version pin is sourced from the same file the composite action and
+# Renovate use, so the image can never drift from the tested version.
+# The release ships a static musl binary, verified against the release
+# checksums file.
+# The pin file is a bash script; extract the value instead of sourcing it
+# so this step runs under plain sh.
+# Kept late: OPENSHELL_VERSION is the most frequently bumped pin in this
+# image, so a bump rebuilds only this small layer and the fullsend binary.
+COPY .github/scripts/openshell-version.sh /tmp/openshell-version.sh
+RUN OPENSHELL_VERSION="$(sed -n 's/^OPENSHELL_VERSION=//p' /tmp/openshell-version.sh)" \
+    && test -n "$OPENSHELL_VERSION" \
+    && case "$TARGETARCH" in \
+         amd64) OS_TRIPLE="x86_64-unknown-linux-musl" ;; \
+         arm64) OS_TRIPLE="aarch64-unknown-linux-musl" ;; \
+         *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL \
+      "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/openshell-${OS_TRIPLE}.tar.gz" \
+      -o /tmp/openshell.tar.gz \
+    && curl -fsSL \
+      "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/openshell-checksums-sha256.txt" \
+      -o /tmp/openshell-checksums.txt \
+    && grep " openshell-${OS_TRIPLE}.tar.gz\$" /tmp/openshell-checksums.txt \
+      | sed "s| openshell-${OS_TRIPLE}.tar.gz\$| /tmp/openshell.tar.gz|" \
+      | sha256sum -c - \
+    && mkdir -p /tmp/openshell \
+    && tar xzf /tmp/openshell.tar.gz -C /tmp/openshell \
+    && install -m 0755 "$(find /tmp/openshell -type f -name openshell | head -1)" /usr/local/bin/openshell \
+    && rm -rf /tmp/openshell /tmp/openshell.tar.gz /tmp/openshell-checksums.txt /tmp/openshell-version.sh \
+    && openshell --version
 
+# ---------------------------------------------------------------------------
+# fullsend CLI, built in the build stage from this repo's source. Last
+# content layer: it changes on every release.
 COPY --from=build /out/fullsend /usr/local/bin/fullsend
 
 ENV PATH="/usr/local/go/bin:${PATH}"

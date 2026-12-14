@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -56,6 +57,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
     poll:
       enabled: true
       query: 'labels = "fullsend" ORDER BY updated DESC'
+      max_dispatches_per_cycle: 40
+      backfill_window_hours: 72
 `)
 	got, err := loadJiraPollSettings(dir, "", "", "")
 	require.NoError(t, err)
@@ -66,6 +69,9 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 		query:    `labels = "fullsend" ORDER BY updated DESC`,
 		enabled:  true,
 		sources:  []string{config.ConnectionKindJira},
+
+		maxDispatches:  40,
+		backfillWindow: 72 * time.Hour,
 	}, got)
 
 	// The poller gets the project as a one-item set and the query before
@@ -74,6 +80,8 @@ func TestLoadJiraPollSettings_ReadsConfig(t *testing.T) {
 	assert.Equal(t, []string{"PROJ"}, opts.JiraProjects)
 	assert.Equal(t, `project = "PROJ" AND (labels = "fullsend") ORDER BY updated DESC`,
 		config.ScopeJQLToProjects(opts.JiraProjects, opts.JQL))
+	assert.Equal(t, 40, opts.MaxDispatchesPerCycle, "the configured limit reaches the poller")
+	assert.Equal(t, 72*time.Hour, opts.FirstPollBackfillWindow, "and so does the window")
 }
 
 func TestLoadJiraPollSettings_Defaults(t *testing.T) {
@@ -82,9 +90,11 @@ func TestLoadJiraPollSettings_Defaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, config.DefaultJiraAPIURL, got.apiURL)
 	assert.Equal(t, config.DefaultJiraPollQuery, got.query)
-	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`,
+	assert.Equal(t, `project = "PROJ" AND (statusCategory != Done)`,
 		config.ScopeJQLToProjects(got.projects, got.query))
 	assert.False(t, got.enabled, "an omitted poll mapping leaves polling disabled")
+	assert.Equal(t, 100, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 func TestLoadJiraPollSettings_QueryWithoutOrderBy(t *testing.T) {
@@ -143,6 +153,12 @@ func TestLoadJiraPollSettings_InvalidConfig(t *testing.T) {
 		"missing project":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n", "project is required"},
 		"missing base_url": {"tracker:\n  jira:\n    project: PROJ\n", "base_url is required"},
 		"unbalanced query": {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      query: 'a = b)'\n", "unbalanced parentheses"},
+		"limit too high":   {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      max_dispatches_per_cycle: 9999\n", "poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
+		"negative window":  {"tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    poll:\n      backfill_window_hours: -3\n", "poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)"},
+		"connection limit too high": {"connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n      max_dispatches_per_cycle: 9999\nentity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n",
+			"connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 9999)"},
+		"connection negative window": {"connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n      backfill_window_hours: -3\nentity_sources:\n  jira:\n    projects: [PROJ]\n    query: ''\n",
+			"connections.jira: poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got -3)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadJiraPollSettings(writeJiraPollConfig(t, tc.body), "", "", "")
@@ -248,7 +264,7 @@ func TestBuildJiraClient_OAuthClientCredentials(t *testing.T) {
 
 func TestRunJiraPoll_RejectsRemovedFlags(t *testing.T) {
 	dir := writeJiraPollConfig(t, enabledJiraPollConfig)
-	err := runJiraPoll(nil, "", "PROJ", "", "acme/repo", "out.json", dir)
+	err := runJiraPoll(nil, "", "PROJ", "", "acme/repo", "out.json", dir, "", defaultJiraPollClients())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--jira-project no longer supported")
 
@@ -276,7 +292,7 @@ func TestRunJiraPoll_DisabledSkipsCycle(t *testing.T) {
 			cmd := &cobra.Command{}
 			cmd.SetErr(&stderr)
 			out := filepath.Join(t.TempDir(), "dispatches.json")
-			require.NoError(t, runJiraPoll(cmd, "", "", "", "acme/repo", out, dir))
+			require.NoError(t, runJiraPoll(cmd, "", "", "", "acme/repo", out, dir, "", defaultJiraPollClients()))
 			data, err := os.ReadFile(out)
 			require.NoError(t, err)
 			assert.Equal(t, "[]\n", string(data), "a disabled cycle writes no dispatches")
@@ -396,6 +412,64 @@ agents:
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+// A connections.jira without a poll mapping polls with the default
+// per-cycle limit and backfill window.
+func TestLoadJiraPollSettings_NoTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "")), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
+}
+
+// connections.jira.poll sets the per-cycle limit and the backfill window
+// the way tracker.jira.poll does (#10192), at both ends of each range and
+// with one key left to its default.
+func TestLoadJiraPollSettings_ExplicitConnectionLimits(t *testing.T) {
+	for name, tc := range map[string]struct {
+		poll         string
+		limit, hours int
+	}{
+		"both":        {"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n", 40, 72},
+		"lowest":      {"      max_dispatches_per_cycle: 1\n      backfill_window_hours: 1\n", 1, 1},
+		"highest":     {"      max_dispatches_per_cycle: 250\n      backfill_window_hours: 2562047\n", 250, 2562047},
+		"limit only":  {"      max_dispatches_per_cycle: 40\n", 40, config.DefaultJiraPollBackfillWindowHours},
+		"window only": {"      backfill_window_hours: 72\n", config.DefaultJiraPollMaxDispatchesPerCycle, 72},
+	} {
+		t.Run(name, func(t *testing.T) {
+			legacy, err := loadJiraPollSettings(writeJiraPollConfig(t, enabledJiraPollConfig+tc.poll), "", "", "")
+			require.NoError(t, err)
+
+			got, err := loadJiraPollSettings(writeJiraPollConfig(t, "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    poll:\n"+
+				tc.poll+"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: 'statusCategory != Done'\n"), "", "", "")
+			require.NoError(t, err)
+			assert.Equal(t, legacy, got)
+			assert.Equal(t, tc.limit, got.maxDispatches)
+			assert.Equal(t, time.Duration(tc.hours)*time.Hour, got.backfillWindow)
+		})
+	}
+}
+
+// A tracker block with two provider mappings selects no provider, so it is
+// neither translated nor validated. Its poll limits must not reach the
+// poller: the config polls with the defaults, even when the values are out
+// of range.
+func TestLoadJiraPollSettings_IgnoresAnUntranslatedTrackerBlock(t *testing.T) {
+	got, err := loadJiraPollSettings(writeJiraPollConfig(t,
+		explicitDefaultJiraConnection("https://example.atlassian.net", "")+`tracker:
+  github: {}
+  jira:
+    poll:
+      max_dispatches_per_cycle: 1000
+      backfill_window_hours: 6000000
+`), "", "", "")
+	require.NoError(t, err)
+	assert.True(t, got.enabled)
+	assert.Equal(t, config.DefaultJiraPollMaxDispatchesPerCycle, got.maxDispatches)
+	assert.Equal(t, 24*time.Hour, got.backfillWindow)
 }
 
 // explicitDefaultJiraConnection is the canonical equivalent of a

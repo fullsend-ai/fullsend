@@ -1566,17 +1566,18 @@ func (c *LiveClient) IsProtectedBranch(ctx context.Context, owner, repo, branch 
 }
 
 type gitlabProtectedAccess struct {
-	ID          int  `json:"id"`
-	AccessLevel int  `json:"access_level"`
-	UserID      *int `json:"user_id"`
-	GroupID     *int `json:"group_id"`
-	DeployKeyID *int `json:"deploy_key_id"`
+	ID           int  `json:"id"`
+	AccessLevel  int  `json:"access_level"`
+	UserID       *int `json:"user_id"`
+	GroupID      *int `json:"group_id"`
+	DeployKeyID  *int `json:"deploy_key_id"`
+	MemberRoleID int  `json:"member_role_id"`
 }
 
 func convertProtectedAccess(levels []gitlabProtectedAccess) []forge.ProtectedBranchAccess {
 	out := make([]forge.ProtectedBranchAccess, 0, len(levels))
 	for _, l := range levels {
-		a := forge.ProtectedBranchAccess{ID: l.ID, AccessLevel: l.AccessLevel}
+		a := forge.ProtectedBranchAccess{ID: l.ID, AccessLevel: l.AccessLevel, MemberRoleID: l.MemberRoleID}
 		if l.UserID != nil {
 			a.UserID = *l.UserID
 		}
@@ -1606,16 +1607,18 @@ func userHasProtectedBranchAccess(rule *forge.ProtectedBranchRule, userID int) b
 }
 
 type gitlabProtectedBranchRaw struct {
-	Name              string                  `json:"name"`
-	PushAccessLevels  []gitlabProtectedAccess `json:"push_access_levels"`
-	MergeAccessLevels []gitlabProtectedAccess `json:"merge_access_levels"`
+	Name                  string                  `json:"name"`
+	PushAccessLevels      []gitlabProtectedAccess `json:"push_access_levels"`
+	MergeAccessLevels     []gitlabProtectedAccess `json:"merge_access_levels"`
+	UnprotectAccessLevels []gitlabProtectedAccess `json:"unprotect_access_levels"`
 }
 
 func (raw gitlabProtectedBranchRaw) toRule() *forge.ProtectedBranchRule {
 	return &forge.ProtectedBranchRule{
-		Name:              raw.Name,
-		PushAccessLevels:  convertProtectedAccess(raw.PushAccessLevels),
-		MergeAccessLevels: convertProtectedAccess(raw.MergeAccessLevels),
+		Name:                  raw.Name,
+		PushAccessLevels:      convertProtectedAccess(raw.PushAccessLevels),
+		MergeAccessLevels:     convertProtectedAccess(raw.MergeAccessLevels),
+		UnprotectAccessLevels: convertProtectedAccess(raw.UnprotectAccessLevels),
 	}
 }
 
@@ -1664,10 +1667,12 @@ func mergeProtectedBranchRules(branch string, exact *forge.ProtectedBranchRule, 
 	if exact != nil {
 		merged.PushAccessLevels = append(merged.PushAccessLevels, exact.PushAccessLevels...)
 		merged.MergeAccessLevels = append(merged.MergeAccessLevels, exact.MergeAccessLevels...)
+		merged.UnprotectAccessLevels = append(merged.UnprotectAccessLevels, exact.UnprotectAccessLevels...)
 	}
 	for _, w := range wildcards {
 		merged.PushAccessLevels = append(merged.PushAccessLevels, w.PushAccessLevels...)
 		merged.MergeAccessLevels = append(merged.MergeAccessLevels, w.MergeAccessLevels...)
+		merged.UnprotectAccessLevels = append(merged.UnprotectAccessLevels, w.UnprotectAccessLevels...)
 	}
 	return merged
 }

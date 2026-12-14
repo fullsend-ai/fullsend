@@ -8,6 +8,7 @@
 # installation identity's comments are bot comments, which never start retro.
 # A review trigger of "false" keeps the opened pull request from starting a
 # review this feature does not test.
+@layer:forge
 Feature: Retro routing by a config trigger
 
   Scenario: an on-demand retro trigger skips the retro on close and keeps /fs-retro

@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -86,6 +89,162 @@ func TestAddJiraRunLabel(t *testing.T) {
 			if tc.noRequests {
 				require.Zero(t, requests)
 			}
+		})
+	}
+}
+
+func TestRemoveJiraRequestLabel(t *testing.T) {
+	labelEvent := func(system, kind, action, name string) map[string]any {
+		return map[string]any{
+			"source":     map[string]any{"system": system},
+			"transition": map[string]any{"kind": kind, "label": map[string]any{"name": name, "action": action}},
+		}
+	}
+	added := labelEvent("jira", "label_changed", "added", "ready-to-code")
+	comment := map[string]any{"source": map[string]any{"system": "jira"}, "transition": map[string]any{"kind": "comment_added"}}
+	for _, tc := range []struct {
+		name, runLabel, want                string
+		event                               map[string]any
+		onIssue, fail                       bool
+		missingIdentity, missingCredentials bool
+		missingProject, nilTracking         bool
+		noRequests                          bool
+		writes                              int
+	}{
+		{name: "label request", event: added, onIssue: true, want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
+		{name: "run label stays", event: added, onIssue: true, runLabel: "fs-code-agent", want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
+		{name: "already gone", event: added, want: `✓ Jira request label "ready-to-code" removed`},
+		{name: "write failure", event: added, onIssue: true, fail: true, want: `! Failed to remove Jira request label "ready-to-code"`, writes: 1},
+		{name: "nil tracking", event: added, nilTracking: true, noRequests: true, want: `! Jira request label "ready-to-code" left on the issue: Jira requires connections.jira`},
+		{name: "same name as run label", event: added, runLabel: "ready-to-code", noRequests: true, want: `! Jira request label "ready-to-code" left on the issue: it is also the run label`},
+		{name: "missing identity", event: added, missingIdentity: true, noRequests: true, want: `! Jira request label "ready-to-code" left on the issue: missing work-item identity`},
+		{name: "missing project", event: added, missingProject: true, noRequests: true, want: `! Jira request label "ready-to-code" left on the issue: missing work-item identity`},
+		{name: "missing credentials", event: added, missingCredentials: true, noRequests: true, want: `! Jira request label "ready-to-code" left on the issue: jira: FULLSEND_JIRA_TOKEN is required`},
+		{name: "label removed", event: labelEvent("jira", "label_changed", "removed", "ready-to-code"), noRequests: true},
+		{name: "empty label name", event: labelEvent("jira", "label_changed", "added", ""), noRequests: true},
+		{name: "comment", event: comment, noRequests: true},
+		{name: "label on another transition", event: labelEvent("jira", "comment_added", "added", "ready-to-code"), noRequests: true},
+		{name: "github label", event: labelEvent("github", "label_changed", "added", "ready-to-code"), noRequests: true},
+		{name: "no event", noRequests: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests, writes := 0, 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.URL.Path == "/_edge/tenant_info" {
+					_, _ = fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
+					return
+				}
+				assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-7", r.URL.Path)
+				if r.Method == http.MethodGet {
+					labels := []string{"existing"}
+					if tc.runLabel != "" {
+						labels = append(labels, tc.runLabel)
+					}
+					if tc.onIssue {
+						labels = append(labels, "ready-to-code")
+					}
+					data, _ := json.Marshal(labels)
+					_, _ = fmt.Fprintf(w, `{"fields":{"labels":%s}}`, data)
+					return
+				}
+				assert.Equal(t, http.MethodPut, r.Method)
+				writes++
+				var body map[string]any
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				// Only the request label comes off; the run label and the rest stay.
+				assert.Equal(t, map[string]any{"update": map[string]any{"labels": []any{map[string]any{"remove": "ready-to-code"}}}}, body)
+				if tc.fail {
+					w.WriteHeader(403)
+					return
+				}
+				w.WriteHeader(204)
+			}))
+			defer server.Close()
+			old := jiraScopedTestOptions
+			jiraScopedTestOptions = []jira.Option{jira.WithHTTPClient(server.Client())}
+			defer func() { jiraScopedTestOptions = old }()
+			for _, key := range []string{jira.TokenEnvVar, jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar, "JIRA_TOKEN"} {
+				t.Setenv(key, "")
+			}
+			if !tc.missingCredentials {
+				t.Setenv(jira.TokenEnvVar, "test-token")
+			}
+			tracking := jiraTracking(server.URL, server.URL)
+			tracking.conn.JiraAgentStartLabel = tc.runLabel
+			if tc.nilTracking {
+				tracking = jiraConn{}
+			}
+			opts := statusOpts{trackerSource: "jira", trackerProject: "PROJ", statusNum: 7}
+			if tc.missingIdentity {
+				opts.statusNum = 0
+			}
+			if tc.missingProject {
+				opts.trackerProject = ""
+			}
+			var out bytes.Buffer
+			removeJiraRequestLabel(context.Background(), tracking, opts, tc.event, ui.New(&out))
+			if tc.want == "" {
+				require.Empty(t, out.String())
+			} else {
+				require.Contains(t, out.String(), tc.want)
+			}
+			require.Equal(t, tc.writes, writes)
+			if tc.noRequests {
+				require.Zero(t, requests)
+			}
+		})
+	}
+}
+
+// TestRunAgent_RemovesJiraRequestLabel runs a Jira run that a label add
+// started, until the fake openshell stops it at the sandbox check. By then
+// the run label, if one is set, is on and the label that asked for the run
+// is off.
+func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
+	remove := `{"update":{"labels":[{"remove":"ready-to-code"}]}}`
+	for _, tc := range []struct {
+		name, runLabel string
+		want           []string
+	}{
+		{name: "run label", runLabel: "fs-code-agent", want: []string{`{"update":{"labels":[{"add":"fs-code-agent"}]}}`, remove}},
+		{name: "no run label", want: []string{remove}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeOpenshell(t)
+			unsetWorkItemEnv(t)
+			t.Setenv("GITHUB_EVENT_PATH", "")
+			for _, key := range []string{jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar} {
+				t.Setenv(key, "")
+			}
+			t.Setenv(jira.TokenEnvVar, "test-token")
+			var updates []string
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/_edge/tenant_info" {
+					_, _ = fmt.Fprint(w, `{"cloudId":"`+testCloudID+`"}`)
+					return
+				}
+				assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-1", r.URL.Path)
+				if r.Method == http.MethodGet {
+					_, _ = fmt.Fprint(w, `{"fields":{"labels":["ready-to-code"]}}`)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				updates = append(updates, string(body))
+				w.WriteHeader(204)
+			}))
+			defer server.Close()
+			useJiraScopedTestClient(t, server)
+			dir := writeCodeHarnessFixture(t)
+			config := "agents:\n  - harness/code.yaml\ntracker:\n  jira:\n    base_url: " + server.URL + "\n    api_url: " + server.URL + "\n    project: PROJ\n"
+			if tc.runLabel != "" {
+				config += "    run_label: " + tc.runLabel + "\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0o644))
+			writeDispatchPayload(t, dir, `{"_normalized_event":{"repo":"org/repo","entity":{"kind":"work_item","id":10042,"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"},"transition":{"kind":"label_changed","label":{"name":"ready-to-code","action":"added"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":["ready-to-code"]},"source":{"system":"jira","raw_type":"changelog","raw_action":"updated"}}}`)
+
+			require.ErrorContains(t, runCodeAgentForWorkItemTest(t, dir), "openshell")
+			require.Equal(t, tc.want, updates)
 		})
 	}
 }
