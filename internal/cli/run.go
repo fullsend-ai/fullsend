@@ -3710,11 +3710,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepFail(failureLine("Output scan failed", scanErr, progressVerbosity))
 		}
 		outcome := postScanArtifactsOutcome(scanErr, auditErr)
-		if path := os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE"); path != "" && scanPermitsFullArtifact(outcome) {
-			if err := os.WriteFile(path, []byte(runDir), 0o600); err != nil {
-				printer.StepWarn("Could not record output scan clearance; a full artifact will not be uploaded")
-			}
-		}
+		recordArtifactScanClearance(os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE"), runDir, outcome, printer)
 		if err := outcome; err != nil {
 			// Join the terminal outcome rather than return the scan failure
 			// alone. A run whose agent also failed keeps its agentFailedError,

@@ -124,6 +124,8 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	prepare := s[prepareIdx:exitIdx]
 	assert.Contains(t, prepare, `--output-dir "${CI_PROJECT_DIR}/output"`)
 	assert.Contains(t, prepare, `--artifact-dir "${_FS_ARTIFACT_DIR}"`)
+	assert.Contains(t, prepare, `--scan-clearance "${_FS_SCAN_CLEARANCE}"`)
+	assert.Contains(t, s[:measureIdx], `FULLSEND_ARTIFACT_SCAN_CLEARANCE="${_FS_SCAN_CLEARANCE}"`+" \\\n"+`fullsend run`)
 	assert.Contains(t, prepare, "--fullsend-dir .fullsend")
 	assert.NotContains(t, prepare, "--forge", "the source never falls back to the forge platform")
 	assert.Contains(t, prepare, `${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}`)

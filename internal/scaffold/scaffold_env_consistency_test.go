@@ -102,6 +102,8 @@ var gitlabCIScaffoldLocalEnvVars = map[string]struct{}{
 	"FULLSEND_VAULT_ID_TOKEN": {},
 	// Harness/CLI: status comments target MRs rather than issues.
 	"FULLSEND_NOTE_TARGET": {},
+	// Runner-owned path carrying this invocation's scan clearance to staging.
+	"FULLSEND_ARTIFACT_SCAN_CLEARANCE": {},
 	// trust-ci-server-ca.sh idempotency flag.
 	"FULLSEND_CI_SERVER_CA_TRUSTED": {},
 	// pin-ci-job-identity.sh caller input and pinned job-record exports.

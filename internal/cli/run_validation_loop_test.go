@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -442,6 +443,7 @@ exec %s "$@"
 	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
 	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	clearance := filepath.Join(t.TempDir(), "clearance")
+	// This fixture is serial: the fake runner and the clearance path use t.Setenv.
 	t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
 	validation := fmt.Sprintf("#!/bin/sh\n: > %s\n", shellQuoteForTest(milestone))
 	dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
@@ -460,6 +462,49 @@ exec %s "$@"
 	cleared, err := os.ReadFile(clearance)
 	require.NoError(t, err)
 	assert.Equal(t, runDir, string(cleared))
+}
+
+func TestRunAgent_DeniedArtifactScanClearance(t *testing.T) {
+	for _, name := range []string{"broken audit chain", "clearance write fails"} {
+		t.Run(name, func(t *testing.T) {
+			repo := newShallowTestRepo(t)
+			useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
+			clearance := filepath.Join(t.TempDir(), "clearance")
+			validation := passingValidationScript
+			if name == "broken audit chain" {
+				if err := os.WriteFile(clearance, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fixture := t.TempDir()
+				writeAuditChain(t, fixture, true)
+				validation = fmt.Sprintf("#!/bin/sh\nset -eu\nmkdir -p ../security\ncp %s ../security/findings.jsonl\n", shellQuoteForTest(filepath.Join(fixture, "security", "findings.jsonl")))
+			} else {
+				clearance = filepath.Join(filepath.Dir(clearance), "missing-parent", "clearance")
+			}
+			t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
+			dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
+			enableValidationLoopSecurity(t, dir)
+			outputBase, dest := t.TempDir(), t.TempDir()
+			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
+			if name == "broken audit chain" {
+				if err == nil || !strings.Contains(err.Error(), "audit log integrity check failed") {
+					t.Fatalf("run error = %v, want failed audit verification", err)
+				}
+			} else if err != nil || !strings.Contains(out, "Could not record output scan clearance") {
+				t.Fatalf("run error = %v, want successful run with clearance write warning; output: %s", err, out)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("previous job"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := artifacts.PrepareClearedRun(outputBase, dest, clearance); !errors.Is(err, artifacts.ErrMissingScanClearance) {
+				t.Errorf("PrepareClearedRun error = %v, want %v", err, artifacts.ErrMissingScanClearance)
+			}
+			staged, err := os.ReadDir(dest)
+			if err != nil || len(staged) != 0 {
+				t.Errorf("denied staging left %v, err = %v; want empty directory", staged, err)
+			}
+		})
+	}
 }
 
 func enableValidationLoopSecurity(t *testing.T, dir string) {

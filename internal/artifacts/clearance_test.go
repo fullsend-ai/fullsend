@@ -1,12 +1,11 @@
 package artifacts
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestClearedRunStaging(t *testing.T) {
@@ -20,6 +19,7 @@ func TestClearedRunStaging(t *testing.T) {
 		{"missing clearance", "missing"},
 		{"empty clearance", "empty"},
 		{"wrong output root", "wrong-root"},
+		{"not a host run directory", "wrong-basename"},
 		{"run no longer exists", "no-run"},
 		{"oversized clearance", "oversized"},
 	} {
@@ -35,26 +35,42 @@ func TestClearedRunStaging(t *testing.T) {
 				data = []byte(filepath.Join(out, testRunDir))
 			case "wrong-root":
 				data = []byte(filepath.Join(t.TempDir(), testRunDir))
-				require.NoError(t, os.Mkdir(string(data), 0o755))
+				if err := os.Mkdir(string(data), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-basename":
+				writeTree(t, out, map[string]string{"unrelated/notes.txt": "not a host run"})
+				data = []byte(filepath.Join(out, "unrelated"))
 			case "no-run":
 				data = []byte(filepath.Join(out, "fs-cod-123abc"))
 			case "oversized":
 				data = make([]byte, 4097)
 			}
 			if tc.mode != "missing" {
-				require.NoError(t, os.WriteFile(clearance, data, 0o600))
+				if err := os.WriteFile(clearance, data, 0o600); err != nil {
+					t.Fatalf("write clearance: %v", err)
+				}
 			}
 			err := PrepareClearedRun(out, dest, clearance)
 			if tc.mode != "valid" {
-				require.ErrorIs(t, err, ErrMissingScanClearance)
-				assert.Empty(t, listTree(t, dest))
+				if !errors.Is(err, ErrMissingScanClearance) {
+					t.Errorf("PrepareClearedRun error = %v, want %v", err, ErrMissingScanClearance)
+				}
+				if got := listTree(t, dest); len(got) != 0 {
+					t.Errorf("denied staging left files: %v", got)
+				}
 				return
 			}
-			require.NoError(t, err)
-			assert.Equal(t, []string{note}, listTree(t, dest))
+			if err != nil {
+				t.Fatalf("stage cleared run: %v", err)
+			}
+			if got := listTree(t, dest); !slices.Equal(got, []string{note}) {
+				t.Errorf("staged files = %v, want [%s]", got, note)
+			}
 			got, err := os.ReadFile(filepath.Join(dest, note))
-			require.NoError(t, err)
-			assert.Equal(t, "cleared", string(got))
+			if err != nil || string(got) != "cleared" {
+				t.Errorf("staged note = %q, err = %v; want %q", got, err, "cleared")
+			}
 		})
 	}
 }

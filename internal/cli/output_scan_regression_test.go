@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/security"
@@ -33,7 +35,90 @@ func TestScanClearanceOutcome(t *testing.T) {
 		{"audit and scan failed", contained, chain, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, scanPermitsFullArtifact(postScanArtifactsOutcome(tc.scan, tc.audit)))
+			if got := scanPermitsFullArtifact(postScanArtifactsOutcome(tc.scan, tc.audit)); got != tc.want {
+				t.Errorf("scanPermitsFullArtifact = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestArtifactScanClearanceDenial(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		outcome    error
+		writeFails bool
+	}{
+		{name: "uncontained scan", outcome: postScanArtifactsOutcome(&outputScanError{err: errUncontainedOutput, files: 1}, nil)},
+		{name: "audit failure", outcome: postScanArtifactsOutcome(nil, errors.New("invalid audit chain"))},
+		{name: "clearance write fails", writeFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, dest := t.TempDir(), t.TempDir()
+			runDir := filepath.Join(out, "fs-cod-123abc")
+			if err := os.Mkdir(runDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeTestFiles(t, runDir, map[string]string{"notes.txt": "fixture output"})
+			writeTestFiles(t, dest, map[string]string{"stale.txt": "previous job"})
+			clearance := filepath.Join(t.TempDir(), "clearance")
+			if tc.writeFails {
+				clearance = filepath.Join(filepath.Dir(clearance), "missing-parent", "clearance")
+			} else if err := os.WriteFile(clearance, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var log bytes.Buffer
+			recordArtifactScanClearance(clearance, runDir, tc.outcome, ui.New(&log))
+			data, err := os.ReadFile(clearance)
+			if tc.writeFails {
+				if !errors.Is(err, os.ErrNotExist) || !strings.Contains(log.String(), "Could not record output scan clearance") {
+					t.Errorf("failed clearance write: read error = %v, log = %q", err, log.String())
+				}
+			} else if err != nil || len(data) != 0 {
+				t.Errorf("denied clearance = %q, err = %v; want empty file", data, err)
+			}
+			if err := artifacts.PrepareClearedRun(out, dest, clearance); !errors.Is(err, artifacts.ErrMissingScanClearance) {
+				t.Errorf("PrepareClearedRun error = %v, want %v", err, artifacts.ErrMissingScanClearance)
+			}
+			staged, err := os.ReadDir(dest)
+			if err != nil || len(staged) != 0 {
+				t.Errorf("denied staging left %v, err = %v; want empty directory", staged, err)
+			}
+		})
+	}
+	// Manual invocations need neither a clearance path nor a warning.
+	var log bytes.Buffer
+	recordArtifactScanClearance("", t.TempDir(), nil, ui.New(&log))
+	if log.Len() != 0 {
+		t.Errorf("without a clearance path, got log %q, want no output", log.String())
+	}
+}
+
+func TestPostScriptGateSecondaryResultVeto(t *testing.T) {
+	marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable)
+	if !ok {
+		t.Fatal("missing unwritable output marker")
+	}
+	const intact = `{"ok":true}`
+	for _, tc := range []struct {
+		name, secondary, veto string
+		scanFailed            bool
+	}{
+		{name: "intact", secondary: intact},
+		{name: "secondary was removed", secondary: string(marker), veto: "the output scan removed the result file"},
+		{name: "secondary scan failed", secondary: intact, scanFailed: true, veto: "the output scan could not redact the result file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTestFiles(t, dir, map[string]string{"agent-result.json": intact, "result.json": tc.secondary})
+			var runErr error
+			if tc.scanFailed {
+				scan := &outputScanError{err: os.ErrPermission, files: 1, failed: []string{filepath.Join(dir, "result.json")}}
+				runErr = postScanRunError(nil, postScanArtifactsOutcome(scan, nil))
+			}
+			got := postScriptGate(&harness.Harness{}, false, false, runErr, dir)
+			if got.run != (tc.veto == "") || (tc.veto != "" && !strings.Contains(got.message, tc.veto)) {
+				t.Errorf("gate run = %t, message = %q; want run = %t, veto = %q", got.run, got.message, tc.veto == "", tc.veto)
+			}
 		})
 	}
 }
@@ -58,17 +143,22 @@ func TestAgentResultFileContract(t *testing.T) {
 			if tc.reason != "" {
 				var ok bool
 				data, ok = security.OutputRemovalDocument(tc.reason)
-				require.True(t, ok)
+				if !ok {
+					t.Fatalf("missing marker for %q", tc.reason)
+				}
 			}
 			path := filepath.Join(dir, "report.json")
-			require.NoError(t, os.WriteFile(path, data, 0o600))
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			h := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_OUTPUT_FILE": "report.json"}}
 			got, ok := agentResultFile(h, dir)
-			assert.Equal(t, tc.want, ok)
+			wantPath := ""
 			if tc.want {
-				assert.Equal(t, path, got)
-			} else {
-				assert.Empty(t, got)
+				wantPath = path
+			}
+			if got != wantPath || ok != tc.want {
+				t.Errorf("agentResultFile = (%q, %t), want (%q, %t)", got, ok, wantPath, tc.want)
 			}
 		})
 	}
@@ -76,16 +166,18 @@ func TestAgentResultFileContract(t *testing.T) {
 
 func TestPostScriptGateTranscriptOverride(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "agent-result.json"), []byte(`{"ok":true}`), 0o600))
+	writeTestFiles(t, dir, map[string]string{"agent-result.json": `{"ok":true}`})
 	scan := &outputScanError{err: os.ErrPermission, files: 1, failed: []string{filepath.Join(dir, "notes.txt")}}
 	artifacts := postScanArtifactsOutcome(scan, nil)
 	ok := postScriptGate(&harness.Harness{}, false, false, postScanRunError(nil, artifacts), dir)
-	require.True(t, ok.run)
-	assert.True(t, ok.scanOnly)
+	if !ok.run || !ok.scanOnly {
+		t.Errorf("gate = %+v, want a permitted scan-only failure", ok)
+	}
 	terminal := &agentFailedError{exitCode: 1}
 	blocked := postScriptGate(&harness.Harness{}, false, true, postScanRunError(terminal, artifacts), dir)
-	assert.False(t, blocked.run)
-	assert.Contains(t, blocked.message, "transcript")
+	if blocked.run || !strings.Contains(blocked.message, "transcript") {
+		t.Errorf("gate = %+v, want a transcript-error veto", blocked)
+	}
 }
 
 func TestPostScanQuietCombinedStatus(t *testing.T) {

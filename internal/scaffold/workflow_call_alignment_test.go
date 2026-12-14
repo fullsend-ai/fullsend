@@ -1745,6 +1745,40 @@ func TestActionArtifactNameInput(t *testing.T) {
 		name, "upload must prefer the exact artifact-name and keep the legacy fallback")
 }
 
+func TestActionArtifactScanClearance(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var action struct {
+		Runs struct {
+			Steps []struct {
+				ID   string            `yaml:"id"`
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"runs"`
+	}
+	if err := yaml.Unmarshal(data, &action); err != nil {
+		t.Fatal(err)
+	}
+	var runExports, prepareUses bool
+	for _, step := range action.Runs.Steps {
+		if step.ID == "run" {
+			runExports = strings.Contains(step.Run, `export FULLSEND_ARTIFACT_SCAN_CLEARANCE`) &&
+				strings.Contains(step.Run, `echo "scan-clearance=${FULLSEND_ARTIFACT_SCAN_CLEARANCE}" >> "${GITHUB_OUTPUT}"`)
+		}
+		if step.Name == "Prepare fullsend artifacts" {
+			prepareUses = step.Env["SCAN_CLEARANCE"] == "${{ steps.run.outputs.scan-clearance }}" &&
+				strings.Contains(step.Run, `--scan-clearance "${SCAN_CLEARANCE}"`)
+		}
+	}
+	if !runExports || !prepareUses {
+		t.Errorf("action clearance wiring: run exports = %t, prepare uses = %t; want both true", runExports, prepareUses)
+	}
+}
+
 func TestReusableDispatchArtifactNamesUseCompactAgentList(t *testing.T) {
 	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
