@@ -250,7 +250,7 @@ fullsend
 │   │   ├── --tracker <tracker>              #     Tracker backend: jira, github, or gitlab
 │   │   ├── --project <key|path>             #     Jira project key, GitHub owner/repo, or GitLab full project path
 │   │   ├── --number <int>                   #     Issue number
-│   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, or date (default: the field's own type)
+│   │   ├── --field <spec>                   #     NAME or NAME:TYPE (repeatable); string, number, date, or string/select (default: the field's own type)
 │   │   ├── --hidden                         #     Use hidden storage for every field (Jira issue entity property; GitHub issue body block; GitLab description block)
 │   │   ├── --github-project <owner/n>       #     GitHub only: use this project's fields instead of native issue fields
 │   │   ├── --token <token>                  #     GitHub or GitLab token override; rejected for Jira (runner credentials)
