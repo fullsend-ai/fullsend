@@ -29,19 +29,26 @@ const FixStopStage = "fix-stop"
 // triggers keyed on it see it).
 const fixOptInLabel = "fullsend-fix"
 
-// IsControlLabel reports whether label is one of fullsend's own control
-// labels — the labels the router's gates and the shipped agent triggers
-// evaluate as control flow rather than data (the fix gate's stop and
-// opt-in labels; docs/agents/fix.md's Control labels section). The
-// transport labels bound (transport.go in this package) keeps them even past its byte
-// cap: the router matches on the bounded list, and dropping a stop label
-// under padding labels would fail that gate open — a kill switch must
-// survive its own transport bound. Keeping a control label can only
-// suppress or enable what the gates already decided, never widen it:
-// anyone who can label the work item can also add or remove the label
-// itself.
+// ControlLabels is the finite set of exact control labels reserved by the
+// transport bound, in no significant order. Both spellings remain readable
+// during the ADR 0103 migration. Budget labels are handled separately by
+// BoundTransportLabels; arbitrary fs: labels receive no exemption.
+//
+// BoundTransportLabels' worst-case reservation is derived from these exact
+// strings, so adding or lengthening one changes that bound;
+// TestControlReservationFitsTransportLimit pins that it stays inside
+// TransportLabelsLimit rather than silently failing open.
+func ControlLabels() []string {
+	return []string{
+		NoFixLabel, "fs:fix:no-fix",
+		fixOptInLabel, "fs:fix:opt-in",
+		"skip-triage", "fs:triage:skip",
+	}
+}
+
+// IsControlLabel reports membership in ControlLabels.
 func IsControlLabel(label string) bool {
-	return label == NoFixLabel || label == fixOptInLabel
+	return slices.Contains(ControlLabels(), label)
 }
 
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event
@@ -139,14 +146,16 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		if !r.validAgents["fix"] {
 			return nil, "changes-requested marker: fix agent is not installed"
 		}
-		// fullsend-no-fix suppresses bot-triggered fix runs, matching
+		// Either no-fix spelling suppresses bot-triggered fix runs, matching
 		// GitHub's check-fix-eligibility.sh gate. GitHub also requires
 		// a fullsend-fix opt-in label for non-coder-bot/human-authored
 		// PRs; State does not yet carry enough MR-author identity to
 		// replicate that half of the gate for GitLab, so it is deferred
 		// (see docs/agents/fix.md Control labels section).
-		if slices.Contains(event.State.Labels, NoFixLabel) {
-			return nil, "changes-requested marker: " + NoFixLabel + " label is set"
+		for _, label := range event.State.Labels {
+			if label == NoFixLabel || label == "fs:fix:no-fix" {
+				return nil, "changes-requested marker: " + label + " label is set"
+			}
 		}
 		return []string{"fix"}, ""
 	}
@@ -253,9 +262,9 @@ func (r *HarnessRouter) routeLabel(event *NormalizedEvent) ([]string, string) {
 
 	var stage string
 	switch event.Transition.Label.Name {
-	case "ready-to-code":
+	case "ready-to-code", "fs:code:ready":
 		stage = "code"
-	case "ready-for-review":
+	case "ready-for-review", "fs:review:ready":
 		stage = "review"
 	default:
 		return nil, fmt.Sprintf("label %q does not trigger a stage", event.Transition.Label.Name)
