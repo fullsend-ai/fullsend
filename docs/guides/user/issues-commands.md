@@ -1445,6 +1445,9 @@ workflow action:
 fullsend issues transition --tracker github --project owner/repo \
   --number 42 --state closed --comment "Triage complete."
 
+fullsend issues transition --tracker github --project owner/repo \
+  --number 42 --state closed --reason duplicate --comment "Duplicate of #17."
+
 fullsend issues transition --fullsend-dir .fullsend --tracker jira \
   --project PROJ --number 42 --state started
 
@@ -1467,6 +1470,7 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
 | `--if-issue-type NAME_OR_ID,...` | Jira-only allowlist of issue type names or IDs. Matching is exact and surrounding whitespace is ignored. A mismatch prints `skipped: true` and a reason in the JSON result, exits 0, and leaves the issue and comments untouched. |
 | `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
+| `--reason REASON` | GitHub only, with `--state closed`. Sets the GitHub close reason: `completed`, `not-planned`, or `duplicate` (sent as GitHub's `completed`, `not_planned`, or `duplicate`). See [Close reasons](#close-reasons). |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
 `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
@@ -1493,6 +1497,30 @@ already closed issue instead returns an error before posting a comment: no
 transition would run to apply that resolution. Explicit named actions can run as self-transitions when the type filter is
 omitted or matches. A mismatch skips before transition lookup. The command does not infer that an unavailable action
 means the issue is already at the desired destination.
+
+### Close reasons
+
+On GitHub, `--reason` records why the issue was closed. The accepted values
+are exactly `completed`, `not-planned` (with a hyphen), and `duplicate`; other
+spellings, such as `not planned` or `not_planned`, are rejected. Without
+`--reason`, the command closes the issue as before and GitHub applies its
+default reason. GitHub's `duplicate` reason does not link the canonical issue,
+so name it in `--comment`.
+
+`--reason` fails with exit code 1 before any request, so neither the close nor
+the comment is written, when:
+
+- the value is not one of the accepted reasons;
+- `--state closed` is not the selector (for example with `--state started`,
+  `--transition`, or `--status`);
+- the tracker is GitLab or Jira (a not-supported error). On Jira, use
+  `--resolution` instead.
+
+A successful close prints `{"changed":true,"status":"closed"}` and exits 0.
+When the issue is already closed, nothing is closed again and its existing
+close reason is kept, even if it differs from `--reason`. The command prints
+`{"changed":false,"status":"closed"}`, still posts a requested comment, and
+exits 0.
 
 Jira controls allowed source states and account permissions. The account needs
 issue visibility and Transition Issues permission (and permission to add a comment
