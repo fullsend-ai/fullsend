@@ -3,12 +3,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func TestReviewDedupHelpers(t *testing.T) {
@@ -56,13 +58,13 @@ func TestPublishReviewSkip_EverySkipAppendsNewComment(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{}
-	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "https://example.test/review"))
+	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "https://example.test/review", ui.New(io.Discard)))
 	require.Len(t, fc.IssueComments["o/r/1"], 1)
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "unchanged")
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "https://example.test/review")
 
 	fc.IssueComments["o/r/1"][0].AppClientID = "client"
-	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, ""))
+	require.NoError(t, publishReviewSkip(ctx, fc, "o", "r", 1, "", ui.New(io.Discard)))
 	require.Len(t, fc.IssueComments["o/r/1"], 2)
 	assert.Contains(t, fc.IssueComments["o/r/1"][1].Body, "unchanged")
 	assert.NotContains(t, fc.IssueComments["o/r/1"][1].Body, "https://example.test/review")
@@ -70,7 +72,7 @@ func TestPublishReviewSkip_EverySkipAppendsNewComment(t *testing.T) {
 	assert.Empty(t, fc.UpdatedComments)
 }
 
-func TestPublishReviewSkip_LeavesEarlierNotesUntouched(t *testing.T) {
+func TestPublishReviewSkip_LeavesEarlierNotesUnedited(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
 	fc.IssueComments = map[string][]forge.IssueComment{
@@ -80,12 +82,43 @@ func TestPublishReviewSkip_LeavesEarlierNotesUntouched(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, ""))
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
 	require.Empty(t, fc.UpdatedComments)
 	require.Len(t, fc.IssueComments["o/r/1"], 3)
 	assert.Contains(t, fc.IssueComments["o/r/1"][2].Body, "unchanged")
 	assert.Equal(t, reviewSkipMarker+"\nold", fc.IssueComments["o/r/1"][0].Body)
 	assert.Equal(t, reviewSkipMarker+"\nnewest", fc.IssueComments["o/r/1"][1].Body)
+}
+
+// Issue #9957: a new skip note folds the poster's earlier skip notes as
+// outdated and leaves other authors' notes and the review it links to
+// visible.
+func TestPublishReviewSkip_MinimizesOwnEarlierSkipNotes(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 10, NodeID: "IC_10", Author: "fullsend-ai-review[bot]", Body: reviewMarker + "\napproved review"},
+			{ID: 11, NodeID: "IC_11", Author: "fullsend-ai-review[bot]", Body: reviewSkipMarker + "\nold skip"},
+			{ID: 12, NodeID: "IC_12", Author: "someone-else", Body: reviewSkipMarker + "\nplanted"},
+		},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(&out)))
+	require.Len(t, fc.MinimizedComments, 1)
+	assert.Equal(t, "IC_11", fc.MinimizedComments[0].NodeID)
+	assert.Equal(t, "OUTDATED", fc.MinimizedComments[0].Reason)
+	assert.Contains(t, out.String(), "Minimizing 1 superseded comment(s)")
+}
+
+func TestPublishReviewSkip_MinimizeFailureStillPublishes(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
+	fc.Errors = map[string]error{"ListIssueComments": assert.AnError}
+
+	require.NoError(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
+	assert.Len(t, fc.IssueComments["o/r/1"], 1)
 }
 
 type reviewDedupInfoSequenceClient struct {
@@ -338,7 +371,7 @@ func TestPublishReviewSkip_FailsOpenOnPublicationErrors(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-ai-review[bot]"
 	fc.Errors = map[string]error{"CreateIssueComment": assert.AnError}
-	assert.Error(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, ""))
+	assert.Error(t, publishReviewSkip(context.Background(), fc, "o", "r", 1, "", ui.New(io.Discard)))
 }
 
 func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {

@@ -128,7 +128,7 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 
 	// Case 4: Secret token in object key, large integers (> 2^53), float precision, and HTML characters.
 	jsonFile4 := filepath.Join(dir, "key_and_numbers.json")
-	validJSON4 := `{"ghp_FAKEtesttoken000000000000000000000000": 12345678901234567891, "ratio": 1.0, "html": "<tag>&val</tag>"}`
+	validJSON4 := `{"ghp_FAKEtesttoken000000000000000000000000": 1, "count": 12345678901234567891, "ratio": 1.0, "html": "<tag>&val</tag>"}`
 	require.NoError(t, os.WriteFile(jsonFile4, []byte(validJSON4), 0o644))
 
 	// Case 5: Slices containing string secrets and colliding keys.
@@ -136,9 +136,8 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 	validJSON5 := `{"tokens":["ghp_FAKEtesttoken000000000000000000000001"],"ghp_FAKEtesttoken000000000000000000000002":1,"ghp_FAKEtesttoken000000000000000000000003":2}`
 	require.NoError(t, os.WriteFile(jsonFile5, []byte(validJSON5), 0o644))
 
-	// Structural findings plus a private-key marker spanning separate values
-	// must still be written as valid JSON, with the masked members carrying
-	// neither marker.
+	// Structural findings plus a private key spanning separate values must
+	// produce a valid JSON removal marker instead of partial redaction.
 	jsonFile8 := filepath.Join(dir, "private_key_and_password.json")
 	validJSON8 := `["see -----BEGIN RSA` + ` PRIVATE KEY----- marker", {"note": "and -----END RSA` + ` PRIVATE KEY----- marker", "password": "a-long-sensitive-value"}]`
 	require.NoError(t, os.WriteFile(jsonFile8, []byte(validJSON8), 0o644))
@@ -253,18 +252,19 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, json.Valid(content7), "cross-value private-key match must not corrupt JSON")
 	assert.NotContains(t, string(content7), "PRIVATE KEY-----", "both marker members must be masked")
-	assert.NotContains(t, string(content7), "output removed", "the document must be kept, not dropped")
+	assertSplitPrivateKeyRemoval(t, content7)
 	content8, err := os.ReadFile(jsonFile8)
 	require.NoError(t, err)
 	assert.True(t, json.Valid(content8), "backstop handling must preserve valid JSON")
 	assert.NotContains(t, string(content8), "PRIVATE KEY-----",
 		"masking a password member must not hide the private-key markers")
-	assert.NotContains(t, string(content8), "output removed", "the document must be kept, not dropped")
+	assertSplitPrivateKeyRemoval(t, content8)
 	content9, err := os.ReadFile(jsonFile9)
 	require.NoError(t, err)
 	assert.True(t, json.Valid(content9))
 	assert.NotContains(t, string(content9), "PRIVATE KEY-----", "split PEM-like material must be masked")
 	assert.NotContains(t, string(content9), "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
+	assertSplitPrivateKeyRemoval(t, content9)
 
 	// jq is the parser implicated by the original incident; exercise it when
 	// available, while keeping the Go validity assertions portable.
@@ -327,6 +327,13 @@ func TestScanOutputFiles_SingleRecordJSONL_PreservesLineCount(t *testing.T) {
 	assert.Len(t, lines, 1)
 }
 
+func assertSplitPrivateKeyRemoval(t *testing.T, doc []byte) {
+	t.Helper()
+	reason, removed := security.OutputRemoval(doc)
+	require.True(t, removed)
+	assert.Equal(t, security.RemovalReasonSplitPrivateKey, reason)
+}
+
 func TestScanOutputFiles_JSONLCrossValuePrivateKeyRemainsValid(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
@@ -340,7 +347,7 @@ func TestScanOutputFiles_JSONLCrossValuePrivateKeyRemainsValid(t *testing.T) {
 	assert.True(t, json.Valid([]byte(line)), "each JSONL record must remain valid JSON: %s", line)
 	assert.NotContains(t, line, "PRIVATE KEY-----", "the members carrying the markers must be masked")
 	assert.NotContains(t, line, "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
-	assert.NotContains(t, line, "output removed", "the record must be kept, not dropped")
+	assertSplitPrivateKeyRemoval(t, []byte(line))
 }
 
 func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
@@ -372,9 +379,7 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 // the line in the step log and the exit status stays 0.
 func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 	const secret = `"v1","k2"`
-	security.ResetRuntimeSecretsForTest()
 	require.True(t, security.RegisterRuntimeSecret(secret))
-	t.Cleanup(security.ResetRuntimeSecretsForTest)
 
 	for name, tc := range map[string]struct {
 		env  map[string]string
@@ -425,9 +430,7 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 // (#5705).
 func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	const secret = `"v1","k2"`
-	security.ResetRuntimeSecretsForTest()
 	require.True(t, security.RegisterRuntimeSecret(secret))
-	t.Cleanup(security.ResetRuntimeSecretsForTest)
 	t.Setenv("GITHUB_ACTIONS", "true")
 
 	dir := t.TempDir()
@@ -524,7 +527,9 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 
 	got, readErr := os.ReadFile(failing)
 	require.NoError(t, readErr)
-	assert.Equal(t, unwritableOutputMarker, string(got), "an unsanitizable file must be contained")
+	reason, removed := security.OutputRemoval(got)
+	assert.True(t, removed, "an unsanitizable file must be contained")
+	assert.Equal(t, security.RemovalReasonUnwritable, reason)
 	assert.NotContains(t, string(got), "ghp_FAKEtesttoken")
 
 	got, readErr = os.ReadFile(later)
@@ -638,7 +643,9 @@ func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.
 // purpose (#5705).
 func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
 	t.Setenv("GITHUB_ACTIONS", "true")
-	content := `{"error":"output removed because output contained a cross-record secret"}` + "\n" +
+	marker, ok := security.OutputRemovalDocument(security.RemovalReasonCrossRecord)
+	require.True(t, ok)
+	content := string(marker) + "\n" +
 		`{"event":"done"}` + "\n"
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transcript.jsonl")
@@ -737,9 +744,7 @@ func TestScanOutputFiles_CleanJSON(t *testing.T) {
 }
 
 func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
-	const secretNum = "123456789012"
-	security.ResetRuntimeSecretsForTest()
-	t.Cleanup(security.ResetRuntimeSecretsForTest)
+	const secretNum = "9617284530196743"
 	require.True(t, security.RegisterRuntimeSecret(secretNum))
 
 	dir := t.TempDir()
@@ -928,5 +933,5 @@ func TestScanOutputFiles_SanitizesBOMPrefixedJSONStructurally(t *testing.T) {
 	assert.True(t, json.Valid(body), "the sanitized document must stay valid JSON: %s", body)
 	assert.NotContains(t, string(body), "BEGIN RSA")
 	assert.NotContains(t, string(body), "MIIEpAIBAAKCAQEA")
-	assert.Contains(t, string(body), `"verdict":"approve"`, "a member outside the block must survive")
+	assertSplitPrivateKeyRemoval(t, body)
 }

@@ -311,6 +311,43 @@ func TestResolvePersonaModels_BashAllowlistRefused(t *testing.T) {
 	assert.Contains(t, err.Error(), "not supported yet")
 }
 
+// Arguments on a persona's other tools are not applied on the child: the
+// persona registers with the whole tools, as it always has, and the runner
+// now says so. Agent(...) is not mentioned, since a child never gets Agent.
+func TestResolvePersonaModels_ToolArgumentsWarned(t *testing.T) {
+	t.Setenv(piProviderEnv, "")
+
+	skill := t.TempDir()
+	writePersonaFile(t, skill, "scoped", "---\nname: scoped\ntools: Read(src/**), Grep, Agent(Explore)\n---\nReview one directory.\n")
+	writePersonaFile(t, skill, "dispatcher", "---\nname: dispatcher\ntools: Read, Agent(Explore)\n---\nRead and report.\n")
+	personas, skipped, err := discoverPersonas([]string{skill}, "code")
+	require.NoError(t, err)
+	require.Empty(t, skipped)
+	require.Len(t, personas, 2)
+	byName := map[string]piPersona{}
+	for _, p := range personas {
+		byName[p.Name] = p
+		assert.True(t, piPersonaRegistrable(p), p.Name)
+	}
+	assert.Equal(t, []string{"Read", "Grep", "Agent"}, byName["scoped"].Tools)
+	assert.Equal(t, []string{"Read(src/**)", "Agent(Explore)"}, byName["scoped"].ToolArgSpecs)
+
+	// subagents.default applies to both, so a skipped persona would fail the run.
+	trusted := map[string]string{"anthropic-vertex/claude-opus-4-6": "anthropic-vertex/claude-opus-4-6"}
+	var result map[string]piPersonaManifestEntry
+	var skippedOut map[string]string
+	stderr := captureStderr(t, func() {
+		result, _, skippedOut, err = resolvePersonaModels(personas, nil, map[string]*string{"default": strp("opus")}, testModels, nil, trusted)
+	})
+	require.NoError(t, err)
+	assert.Empty(t, skippedOut)
+	assert.Equal(t, []string{"read", "grep"}, result["scoped"].Tools)
+	assert.Equal(t, []string{"read"}, result["dispatcher"].Tools)
+	assert.Contains(t, stderr, `Warning: persona "scoped": arguments on ["Read(src/**)"] are not applied on the pi runtime`)
+	assert.NotContains(t, stderr, "Agent(Explore)")
+	assert.NotContains(t, stderr, `persona "dispatcher": arguments`)
+}
+
 // A persona-style "@suffix" resolves instead of failing the closed-set
 // check naming the wrong cause.
 func TestResolvePersonaModels_AtSuffixStripped(t *testing.T) {

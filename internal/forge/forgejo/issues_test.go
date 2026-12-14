@@ -488,6 +488,18 @@ func TestMinimizeComment_NotSupported(t *testing.T) {
 	assert.Zero(t, hits, "no request is sent for an unsupported operation")
 }
 
+func TestListCommentMinimizedStates_NotSupported(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	defer srv.Close()
+	c, err := New(srv.URL, "t", srv.Client())
+	require.NoError(t, err)
+	states, err := c.ListCommentMinimizedStates(context.Background(), "o", "r", 1)
+	assert.True(t, forge.IsNotSupported(err), "%v", err)
+	assert.Nil(t, states)
+	assert.Zero(t, hits, "no request is sent for an unsupported operation")
+}
+
 // stubServer answers every request with handler and returns a client for it.
 func stubServer(t *testing.T, handler http.HandlerFunc) *LiveClient {
 	t.Helper()
@@ -496,6 +508,21 @@ func stubServer(t *testing.T, handler http.HandlerFunc) *LiveClient {
 	c, err := New(srv.URL, "secret-token", srv.Client())
 	require.NoError(t, err)
 	return c
+}
+
+func TestIssues_AddMergeRequestLabels(t *testing.T) {
+	ctx := context.Background()
+	f, c := newFakeIssues(t, "")
+
+	issue, err := c.CreateIssue(ctx, "o", "r", "Fix", "body")
+	require.NoError(t, err)
+
+	require.NoError(t, c.AddMergeRequestLabels(ctx, "o", "r", issue.Number, "fullsend-no-fix"))
+	assert.Equal(t, 1, f.count("POST /api/v1/repos/o/r/issues/1/labels"))
+
+	got, err := c.GetIssue(ctx, "o", "r", issue.Number)
+	require.NoError(t, err)
+	assert.Contains(t, got.Labels, "fullsend-no-fix")
 }
 
 func TestIssues_APIErrorsOmitToken(t *testing.T) {

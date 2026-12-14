@@ -29,7 +29,9 @@ var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, required
 // It also deletes the Jira polling credentials (FULLSEND_JIRA_TOKEN,
 // FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID and
 // FULLSEND_JIRA_CLIENT_SECRET) that `repos install` provisions for repositories
-// whose effective tracker.jira.poll.enabled is true. Install deliberately
+// whose effective Jira discovery is enabled (a Jira entity source with
+// discovery enabled, including tracker.jira.poll.enabled: true normalized in
+// memory). Install deliberately
 // keeps them while polling is disabled, but teardown must not leave a
 // long-lived Jira credential behind.
 //
@@ -64,6 +66,7 @@ var gitlabUninstallVars = []string{
 	forge.VarLegacyWIFProvider,
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,

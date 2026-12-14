@@ -161,10 +161,21 @@ run_test "renovate bot without label skipped" 1 "true" "app/renovate-fullsend" "
 run_test "renovate bot with label proceeds" 0 "true" "app/renovate-fullsend" "review-bot[bot]" "fullsend-fix"
 
 # fullsend-no-fix label blocks even coder bot (exit 1)
-run_test "no-fix label blocks coder bot" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix" "has 'fullsend-no-fix' label"
+run_test "no-fix label blocks coder bot" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix" "has a stop label"
 
 # fullsend-no-fix takes priority over fullsend-fix (exit 1)
-run_test "no-fix priority over fix label" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix,fullsend-fix" "has 'fullsend-no-fix' label"
+run_test "no-fix priority over fix label" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix,fullsend-fix" "has a stop label"
+
+# Both stop spellings win over either opt-in, including mixed installations.
+for stop_label in fullsend-no-fix fs:fix:no-fix; do
+  for opt_in_label in fullsend-fix fs:fix:opt-in; do
+    run_test "${stop_label} overrides ${opt_in_label}" 1 "false" "some-user" "review-bot[bot]" "${stop_label},${opt_in_label}" "has a stop label"
+    run_test "human command bypasses ${stop_label} with ${opt_in_label}" 0 "false" "some-user" "human-user" "${stop_label},${opt_in_label}"
+  done
+  run_test "${stop_label} blocks coder bot" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "${stop_label}" "has a stop label"
+done
+run_test "canonical opt-in admits human PR" 0 "false" "some-user" "review-bot[bot]" "fs:fix:opt-in"
+run_test "canonical opt-in admits other bot PR" 0 "true" "app/renovate-fullsend" "review-bot[bot]" "fs:fix:opt-in"
 
 # null is_bot (old gh CLI) without label is skipped (exit 1)
 run_test "null is_bot without label skipped" 1 "null" "app/fullsend-ai-coder" "review-bot[bot]" "" "lacks 'fullsend-fix' label"

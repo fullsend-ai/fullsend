@@ -393,12 +393,12 @@ sanitized, or cut (head and tail, over `maxFeedbackBytes`) while holding
 compatibility characters or a URL `maskURLs` would mask, since the head
 cut can take the `@` that marks a password and the tail cut the `https://`
 before it (`promptHidesAlterations`) — is recorded `***` whole; the
-prompt the agent is sent is not changed, and the mask the first
-scan leaves for a connection-string password of ten or more bytes matches
-its own pattern, counts a finding, and is itself masked `***` —
-and sets `gen_ai.input.messages` on the span
-before the runtime starts, so each finalize path carries it. Its findings
-join the iteration's, and its encoded size is charged against
+prompt the agent is sent is not changed. The mask the first scan leaves
+for a connection-string password of ten or more bytes matches its own
+pattern, counts a finding, and is itself masked `***`. `attachInput` sets
+`gen_ai.input.messages` on the span before the runtime starts, so each
+finalize path carries it. Its findings join the iteration's, and its encoded
+size is charged against
 `maxEncodedContentBytes`: the two content attributes of one span together
 stay within the proven size.
 

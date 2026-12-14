@@ -3872,6 +3872,16 @@ fullsend-poll:
 	if len(fc.CreatedSchedules) == 0 {
 		t.Errorf("expected schedules to be created once compatible templates land, got %d", len(fc.CreatedSchedules))
 	}
+	// Converge creates each schedule with the project's staggered cron.
+	wantCron := map[string]string{}
+	for _, spec := range PipelineScheduleSpecsFor("acme", "api") {
+		wantCron[spec.Description] = spec.Cron
+	}
+	for _, s := range fc.CreatedSchedules {
+		if want := wantCron[s.Description]; s.Cron != want {
+			t.Errorf("schedule %q created with cron %q, want %q", s.Description, s.Cron, want)
+		}
+	}
 }
 
 // TestConverge_GitLab_MissingScheduleDeferredWhileInstalledWrapperIncompatible

@@ -11,6 +11,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/harness"
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -48,8 +49,12 @@ func TestScanOutputFiles_Oversized(t *testing.T) {
 	if !errors.Is(err, artifacts.ErrOutputFileTooLarge) || !errors.As(err, &scan) || scan.files != 1 || !scan.failedOn(oversized) || errors.Is(err, errUncontainedOversizedOutput) {
 		t.Fatalf("expected one contained oversized file, got %v", err)
 	}
-	if got, err := os.ReadFile(oversized); string(got) != unwritableOutputMarker || err != nil {
-		t.Fatalf("quarantine: got %d bytes, %v", len(got), err)
+	got, err := os.ReadFile(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason, removed := security.OutputRemoval(got); !removed || reason != security.RemovalReasonUnwritable {
+		t.Fatalf("quarantine: got %d bytes with removal reason %q", len(got), reason)
 	}
 	if got, err := os.ReadFile(sibling); err != nil || strings.Contains(string(got), "example-opaque-value") || !strings.Contains(string(got), "password") {
 		t.Fatalf("sibling should be redacted: got %q, %v", got, err)

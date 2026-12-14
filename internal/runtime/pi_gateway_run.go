@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 )
 
 // Runner-side wiring of the inference gateway route on pi (ADR 0137,
@@ -155,17 +157,14 @@ func piAgentProviderExtensions(probed []string, gateway bool) []string {
 	return exts
 }
 
-// piWriteGatewayConfig uploads the rendered inference-gateway.json when a
-// block applies for the sandbox; it is a no-op otherwise.
-func (r PiRuntime) piWriteGatewayConfig(sandboxName string) error {
+// piGatewayConfigUploads returns the rendered inference-gateway.json as an
+// upload when a block applies for the sandbox, and nothing otherwise.
+func (r PiRuntime) piGatewayConfigUploads(sandboxName string) []sandbox.FileUpload {
 	gw := piGatewayRunFor(sandboxName)
 	if gw == nil {
 		return nil
 	}
-	if err := uploadBytes(sandboxName, r.ConfigDir()+"/"+PiInferenceGatewayConfigFile, gw.Config); err != nil {
-		return fmt.Errorf("writing %s: %w", PiInferenceGatewayConfigFile, err)
-	}
-	return nil
+	return []sandbox.FileUpload{{Data: gw.Config, RemotePath: r.ConfigDir() + "/" + PiInferenceGatewayConfigFile}}
 }
 
 // piGatewayConfigGuard is the POSIX sh fragment that refuses to start pi

@@ -206,7 +206,7 @@ func TestPreflightManagedConfig_ReportsBothLayersAndAdoptionDetail(t *testing.T)
 	ctx := context.Background()
 	m := newConvergeManifest("acme/api")
 	fc := newFakeClientForBatch("acme/api")
-	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n# note\n")
+	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n# note\n")
 	fc.FileContents["acme/api/"+preset.BasePath] = []byte("version: \"1\"\n")
 
 	adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
@@ -218,7 +218,7 @@ func TestPreflightManagedConfig_ReportsBothLayersAndAdoptionDetail(t *testing.T)
 	assert.Contains(t, msg, "proposed repos.yaml entry", "the adoption proposal is part of the install failure")
 	assert.Contains(t, msg, "file settings difference")
 	assert.Contains(t, msg, "effective layered configuration change")
-	assert.Contains(t, msg, "keep_history")
+	assert.Contains(t, msg, "kill_switch")
 }
 
 func TestPreflightManagedConfig_MalformedLayers(t *testing.T) {
@@ -334,7 +334,7 @@ func TestStatus_BothLayersReportedBeforeInstall(t *testing.T) {
 
 		t.Run(f+"/overlay adoption and zero-byte undeclared base together", func(t *testing.T) {
 			m, fc := build()
-			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
+			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 			fc.FileContents["acme/api/"+preset.BasePath] = []byte{}
 			result, err := Status(ctx, m, newTestClientFactory(fc), 1, []string{"acme/api"})
 			require.NoError(t, err)

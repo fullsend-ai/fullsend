@@ -488,7 +488,7 @@ github:
   repos:
     - name: acme/managed
       config:
-        keep_history: false
+        kill_switch: true
     - name: acme/unmanaged
 `
 	var m Manifest
@@ -498,7 +498,7 @@ github:
 	managed, ok := m.ResolveConfig("acme", "managed")
 	require.True(t, ok)
 	assert.True(t, managed.ConfigManaged)
-	assert.False(t, managed.Managed.ConfigKeepHistory())
+	assert.True(t, managed.Managed.IsKillSwitchActive())
 
 	// Without a config key the repository is still managed, with an
 	// empty sparse configuration (#8218).
@@ -533,7 +533,6 @@ defaults:
     runtime: pi
     kill_switch: false
     roles: []
-    keep_history: false
 github:
   repos:
     - name: acme/app
@@ -549,7 +548,6 @@ github:
 	require.True(t, ok)
 	text := string(body)
 	assert.Contains(t, text, "kill_switch: false")
-	assert.Contains(t, text, "keep_history: false")
 	assert.Contains(t, text, "roles: []")
 	assert.Contains(t, text, "runtime: pi")
 	assert.Contains(t, text, "mint_url: https://mint.example.com")

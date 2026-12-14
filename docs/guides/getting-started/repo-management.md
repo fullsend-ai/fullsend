@@ -822,10 +822,21 @@ branch is unprotected, dispatches nothing on either path until then.
 
 For installed GitLab repos, status also scans the default-branch CI
 configuration for unrelated CI work across trigger, agent child
-(`source=pipeline`) and scheduled (`source=schedule`) pipelines, whatever the
+(`source=pipeline`), API-dispatched agent (`source=api`) and scheduled
+(`source=schedule`) pipelines, whatever the
 trigger account state. Results appear as a warning section in table output and
 as `gitlab_unrelated_ci_work` in `--json` output, and they add no drift. See
 [`repos status` output](../../cli/repos.md#output).
+
+Status also warns when every `gitlab.control_runner_tags` entry is also in
+`gitlab.agent_runner_tags`. The warning appears in `warnings` in `--json`
+output and adds no drift. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
+Status also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not and a project has no runner that accepts
+untagged jobs, because control-plane jobs then render untagged and never
+start. See
+[GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset).
 
 Use `--json` for machine-readable output:
 

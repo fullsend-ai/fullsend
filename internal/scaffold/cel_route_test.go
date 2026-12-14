@@ -1,9 +1,13 @@
 package scaffold
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -79,6 +83,91 @@ func requireYQ(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("yq"); err != nil {
 		t.Skip("yq not found in PATH")
+	}
+}
+
+func TestDetermineStageQueueAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	for stage, labels := range map[string][]string{
+		"triage": {"ready-for-triage", "fs:triage:ready"},
+		"code":   {"ready-to-code", "fs:code:ready"},
+		"review": {"ready-for-review", "fs:review:ready"},
+	} {
+		for _, label := range labels {
+			for _, tc := range []struct {
+				name, sender, role, isPR string
+			}{
+				{"writer", "writer", "write", "false"},
+				{"triager", "triager", "triage", "false"},
+				{"reader", "reader", "read", "false"},
+				{"bot", "handoff[bot]", "read", "false"},
+				{"PR", "reader", "read", "true"},
+			} {
+				t.Run(label+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "issues", "EVENT_ACTION": "labeled",
+						"TRIGGERING_LABEL": label, "EVENT_SENDER_LOGIN": tc.sender,
+						"ISSUE_IS_PR": tc.isPR, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if stage == "triage" || (stage == "code" && (tc.role == "write" || tc.name == "bot")) || (stage == "review" && tc.isPR == "true") {
+						want = stage
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+}
+
+func TestDetermineStageFixControlAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	for _, optIn := range []string{"fullsend-fix", "fs:fix:opt-in"} {
+		for _, stop := range []string{"", "fullsend-no-fix", "fs:fix:no-fix"} {
+			for _, tc := range []struct {
+				name, author, role, head string
+				allowed                  bool
+			}{
+				{"human writer", "writer", "write", "acme/widgets", true},
+				{"human triager", "triager", "triage", "acme/widgets", false},
+				{"human reader", "reader", "read", "acme/widgets", false},
+				{"bot", "coder[bot]", "read", "acme/widgets", true},
+				{"fork", "writer", "write", "fork/widgets", false},
+				{"unknown origin", "writer", "write", "", false},
+			} {
+				t.Run(optIn+"/"+stop+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "pull_request_review", "EVENT_ACTION": "submitted",
+						"REVIEW_STATE": "changes_requested", "REVIEW_USER_LOGIN": "fullsend-ai-review[bot]",
+						"ORG_NAME": "acme", "PR_USER_LOGIN": tc.author,
+						"PR_HEAD_REPO": tc.head, "PR_BASE_REPO": "acme/widgets",
+						"PR_LABELS": optIn + "," + stop, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if tc.allowed && stop == "" {
+						want = "fix"
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run("human manual/"+stop, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY": "/fs-fix", "COMMENT_USER_TYPE": "User",
+				"COMMENT_USER_LOGIN": "writer", "ISSUE_IS_PR": "true",
+				"ISSUE_LABELS": stop, "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/usr/bin/env bash\nprintf '%s\\n' write\n"})
+			assert.Equal(t, "fix", got.outputs["stage"])
+		})
 	}
 }
 
@@ -778,7 +867,7 @@ func TestReviewDedupWorkflowGlue(t *testing.T) {
 // TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings runs the route
 // job's yq "Validate agents config" step: an entry without a source is valid
 // when it sets any setting config.AgentEntry.HasSettings counts, including
-// trigger (the review routing opt-in) and subagents.
+// trigger (the review routing opt-in), subagents, and entities bindings.
 func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	requireYQ(t)
 	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
@@ -789,6 +878,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
+		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
 		{"name only", "agents:\n  - name: review\n", true},
 		{"unquoted boolean trigger", "agents:\n  - name: review\n    trigger: false\n", false},
@@ -798,6 +888,8 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		{"harness block as an alias", "agents:\n  - name: code\n    harness: &blk\n      timeout_minutes: 90\n  - name: fix\n    harness: *blk\n", false},
 		{"empty harness block", "agents:\n  - name: review\n    harness: {}\n", true},
 		{"null harness block", "agents:\n  - name: review\n    harness: ~\n", true},
+		{"empty entities block", "agents:\n  - name: code\n    entities: {}\n", true},
+		{"null entities block", "agents:\n  - name: code\n    entities: ~\n", true},
 		{"name only beside a bad merge key", "x: &s hello\nother:\n  <<: *s\nagents:\n  - name: review\n", true},
 	}
 	run := func(t *testing.T, base, config string) (string, error) {
@@ -820,6 +912,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -835,6 +928,9 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		wantErr bool
 	}{
 		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
+		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
+		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
 		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
 		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
 		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
@@ -847,6 +943,7 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
 				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
@@ -864,6 +961,92 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 		assert.Contains(t, out, "::warning::yq failed reading agent entries from config.base.yaml")
 	})
+}
+
+// TestValidateAgentsConfigStepTracksHasSettingsFields prevents the Route
+// workflow's yq precheck from drifting when AgentEntry.HasSettings gains a
+// new setting. The workflow must stay lightweight because it runs before the
+// dispatch CLI is installed, so parity is enforced by this repository test.
+func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "config.go"))
+	require.NoError(t, err)
+	file, err := parser.ParseFile(token.NewFileSet(), "config.go", content, 0)
+	require.NoError(t, err)
+
+	structFields := map[string]string{}
+	var hasSettings *ast.FuncDecl
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.TypeSpec:
+			if n.Name.Name != "AgentEntry" {
+				return true
+			}
+			st, ok := n.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if len(field.Names) == 0 || field.Tag == nil {
+					continue
+				}
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				yamlName := strings.Split(tag.Get("yaml"), ",")[0]
+				if yamlName != "" && yamlName != "-" {
+					structFields[field.Names[0].Name] = yamlName
+				}
+			}
+		case *ast.FuncDecl:
+			if n.Name.Name == "HasSettings" {
+				hasSettings = n
+			}
+		}
+		return true
+	})
+	require.NotNil(t, hasSettings)
+	require.Len(t, hasSettings.Recv.List, 1)
+	require.Len(t, hasSettings.Recv.List[0].Names, 1)
+	receiver := hasSettings.Recv.List[0].Names[0].Name
+
+	settings := map[string]bool{}
+	hasHarnessBlocks := false
+	ast.Inspect(hasSettings.Body, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if selector.Sel.Name == "HarnessBlocks" {
+			hasHarnessBlocks = true
+		}
+		base, ok := selector.X.(*ast.Ident)
+		if !ok || base.Name != receiver {
+			return true
+		}
+		if yamlName, ok := structFields[selector.Sel.Name]; ok {
+			settings[yamlName] = true
+		}
+		return true
+	})
+	if hasHarnessBlocks {
+		settings["harness"] = true
+	}
+	require.NotEmpty(t, settings)
+
+	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
+	checks := make(map[string]string, 2)
+	for _, marker := range []string{"BAD_SOURCE=$(yq", "BASE_ENTRIES=$(yq"} {
+		start := strings.Index(script, marker)
+		require.GreaterOrEqual(t, start, 0, "Route precheck must define %s", marker)
+		end := strings.IndexByte(script[start:], '\n')
+		if end < 0 {
+			end = len(script) - start
+		}
+		checks[marker] = script[start : start+end]
+	}
+	for yamlName := range settings {
+		for marker, expression := range checks {
+			assert.Contains(t, expression, "."+yamlName, "%s must account for AgentEntry.HasSettings field %q", marker, yamlName)
+		}
+	}
 }
 
 // TestCELRouteSanitizerCopiesMatch keeps the gha_text copies in the CEL

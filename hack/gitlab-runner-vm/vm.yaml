@@ -38,22 +38,38 @@ spec:
         vm.kubevirt.io/os: fedora
         vm.kubevirt.io/workload: server
       labels:
+        app: fullsend-gitlab-runner
         kubevirt.io/domain: __VM_NAME__
         kubevirt.io/size: medium
     spec:
       architecture: amd64
+      # Spread runner VMs across nodes. Soft (ScheduleAnyway), so VMs still
+      # schedule on small clusters with fewer nodes than VMs.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: fullsend-gitlab-runner
       domain:
         cpu:
-          cores: 4
+          cores: __VM_CPU_CORES__
           sockets: 1
           threads: 1
         memory:
-          guest: 14Gi
+          guest: __VM_MEMORY_GUEST__
+        # CPU must be set explicitly. Without it, a namespace LimitRange
+        # default (e.g. limits.cpu: 1) caps the virt-launcher pod and the
+        # guest's vCPUs spend most of their time in steal. The placeholders
+        # are filled by create-openshift-vm.sh (VM_CPU_* / VM_MEMORY_GIB).
         resources:
           requests:
-            memory: 14848Mi
+            cpu: "__VM_CPU_REQUEST__"
+            memory: __VM_MEMORY_REQUEST__
           limits:
-            memory: 15Gi
+            cpu: "__VM_CPU_LIMIT__"
+            memory: __VM_MEMORY_LIMIT__
         devices:
           disks:
             - disk:
