@@ -38,6 +38,11 @@ The `/fs-code` command accepts an optional `--force` flag. It can only be used
 on issues (not PRs). The code agent is also triggered automatically when the
 `ready-to-code` label is applied to an issue.
 
+On Jira, comments start no agent, so `/fs-code` starts nothing there. To ask
+for the code agent on a Jira issue, add the `ready-to-code` label, removing it
+first if the issue still has it, for example after triage added it. See
+[Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
+
 ## Control labels
 
 | Label | Meaning |

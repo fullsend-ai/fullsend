@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,10 +27,6 @@ type JiraClient interface {
 	// locale/workflow-specific status name substrings.
 	GetStatus(ctx context.Context, idOrName string) (*jira.Status, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
-	// CreateComment posts a comment on an issue. The poller uses it only to
-	// tell the commenter that a /fs-* command too long to dispatch to a
-	// GitLab target was not run.
-	CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error)
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error
@@ -59,12 +56,18 @@ type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
 }
 
+// ErrStopDispatch marks a dispatch failure that every later record would
+// meet too, such as a rate limit or a passed deadline. Run then sends
+// nothing more in the cycle, and every issue it did not finish keeps its
+// lastCheck.
+var ErrStopDispatch = errors.New("dispatching stopped for this cycle")
+
 // Options configures the Jira poller.
 type Options struct {
 	TargetRepo              string           // Repo where agents run: a GitHub owner/repo slug, or the full GitLab project path (nested groups allowed)
 	TargetForge             string           // TargetForgeGitHub (default when empty) or TargetForgeGitLab
 	GitLabURL               string           // GitLab instance URL when TargetForge is TargetForgeGitLab; part of the coordination namespace
-	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab)
+	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab, or GitHub with a dispatch workflow)
 	JiraBaseURL             string           // Jira instance base URL
 	JiraProjects            []string         // Jira project keys every search is scoped to; required, non-empty, no duplicates
 	JQL                     string           // JQL predicate (optionally with a trailing ORDER BY) scoped to JiraProjects; empty means config.DefaultJiraPollQuery
@@ -76,8 +79,16 @@ type Options struct {
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event
-	// through the Jira project role roster.
+	// but a comment through the Jira project role roster.
 	Authorization Authorization
+
+	// Credentials maps each Jira credential variable to its value. An
+	// issue with a dispatch record that contains one of the values is
+	// held: none of its records are sent, its lastCheck stays, and Run
+	// fails naming the issue and the variable. Set it only with a
+	// Dispatcher: without one, a later workflow step sends the dispatch
+	// file, and the failed run would stop that step.
+	Credentials map[string]string
 }
 
 // Values of Authorization.Labels. They match the config package's
@@ -100,7 +111,7 @@ type ActorList struct {
 type Authorization struct {
 	// Configured records that a jira provider entry is present in
 	// config.yaml; the zero value means no entry and selects the
-	// project-role model for every event.
+	// project-role model for every event but a comment.
 	Configured bool
 	Write      ActorList
 	Triage     ActorList
@@ -117,7 +128,8 @@ type Authorization struct {
 // HasLists reports whether the jira lists are authoritative: the provider
 // configured a write or triage list (ListsConfigured), or a list names at
 // least one group or account. When it does, the lists decide every event
-// that does not use the label rule, and an actor they do not name is denied.
+// that is not a comment and does not use the label rule, and an actor they
+// do not name is denied.
 func (a Authorization) HasLists() bool {
 	return a.ListsConfigured ||
 		len(a.Write.Groups)+len(a.Write.Accounts)+len(a.Triage.Groups)+len(a.Triage.Accounts) > 0

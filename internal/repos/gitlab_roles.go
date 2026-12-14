@@ -322,7 +322,7 @@ func IsGitLabRoleManagedVar(name string) bool {
 	case forge.SecretForgeToken, forge.VarGitLabRoleRegistry,
 		forge.VarGitLabRoleRotation, forge.VarGitLabPollerGenerations,
 		forge.VarGitLabTriggerAccount, forge.SecretGitLabTriggerAccountToken,
-		forge.VarGitLabDispatchActivation,
+		forge.VarGitLabDispatchActivation, forge.VarGitLabBotUserIDs,
 		forge.SecretGitLabPollerToken, forge.SecretGitLabAnalystToken,
 		forge.SecretGitLabCoderToken:
 		return true
@@ -363,6 +363,7 @@ func appendRegisteredRoleReadiness(status *RepoStatus, present map[string]bool, 
 var gitLabRoleUninstallVars = []string{
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,

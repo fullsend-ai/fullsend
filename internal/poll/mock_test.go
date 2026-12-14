@@ -162,6 +162,11 @@ type mockClient struct {
 	postedIssueNotes   map[int][]string
 	postedIssueNoteErr error
 
+	// pipelineJobs is ListPipelineJobs' response per pipeline ID (none
+	// configured reads as no jobs); pipelineJobsErr fails it per ID.
+	pipelineJobs    map[int64][]PipelineJob
+	pipelineJobsErr map[int64]error
+
 	authenticatedUser string
 	authErr           error
 
@@ -169,6 +174,10 @@ type mockClient struct {
 	pipelineErr      error
 	pipelineCalls    []pipelineCall
 	pipelineErrAfter int // fail after N successful calls (0 = always fail if pipelineErr set)
+	// pipelineCreatedDespiteErr makes a failing pipeline creation still
+	// consume a pipeline ID, as when the forge created the pipeline and the
+	// response was lost.
+	pipelineCreatedDespiteErr bool
 	// onPipeline, when set, runs at the start of every pipeline creation
 	// (before the mock lock is taken) so a test can inject a concurrent
 	// writer's change between a validation/load and the later persist.
@@ -218,6 +227,8 @@ func newMockClient() *mockClient {
 		mrLabels:         make(map[int][]string),
 		postedMRNotes:    make(map[int][]string),
 		postedIssueNotes: make(map[int][]string),
+		pipelineJobs:     make(map[int64][]PipelineJob),
+		pipelineJobsErr:  make(map[int64]error),
 	}
 }
 
@@ -328,6 +339,7 @@ func (m *mockClient) setBranchState(branch string, s persistedPollState) {
 			LastPollAtFast:     s.LastPollAtFast,
 			DispatchedKeysFast: s.DispatchedKeysFast,
 			FailedKeysFast:     s.FailedKeysFast,
+			AgentRunsFast:      s.AgentRunsFast,
 		}
 	} else {
 		s = persistedPollState{
@@ -338,6 +350,7 @@ func (m *mockClient) setBranchState(branch string, s persistedPollState) {
 			PendingLabels:      s.PendingLabels,
 			LegacyMirrors:      s.LegacyMirrors,
 			IssueOpenCutoff:    s.IssueOpenCutoff,
+			AgentRunsFull:      s.AgentRunsFull,
 		}
 	}
 	m.mu.Lock()
@@ -383,7 +396,7 @@ func (m *mockClient) getBranchState(branch string) (persistedPollState, bool) {
 			if err := json.Unmarshal(data, &s); err != nil {
 				return persistedPollState{}, true
 			}
-			return decodeIssueOpenCutoff(decodeLegacyMirrors(decodePendingLabels(decodeReplayKeys(s)))), true
+			return decodePollStateWire(s), true
 		}
 	}
 	// Fall back to a seeded-but-not-yet-force-committed document (see
@@ -665,6 +678,15 @@ func (m *mockClient) CreateIssueNote(_ context.Context, _, _ string, issueIID in
 	return nil
 }
 
+func (m *mockClient) ListPipelineJobs(_ context.Context, _, _ string, pipelineID int64) ([]PipelineJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.pipelineJobsErr[pipelineID]; err != nil {
+		return nil, err
+	}
+	return m.pipelineJobs[pipelineID], nil
+}
+
 func (m *mockClient) GetIssue(_ context.Context, _, _ string, issueIID int) (*Issue, error) {
 	if err, ok := m.issueErr[issueIID]; ok && err != nil {
 		return nil, err
@@ -785,6 +807,10 @@ func (m *mockClient) createPipelineWithInputs(owner, repo, ref, jobToken string,
 		JobToken:  jobToken,
 	})
 	if m.pipelineErr != nil && (m.pipelineErrAfter == 0 || len(m.pipelineCalls) > m.pipelineErrAfter) {
+		if m.pipelineCreatedDespiteErr {
+			// The forge created the pipeline, but the caller never got the answer.
+			m.pipelineCounter++
+		}
 		return 0, "", m.pipelineErr
 	}
 	m.pipelineCounter++

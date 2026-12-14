@@ -66,6 +66,7 @@ var gitlabUninstallVars = []string{
 	forge.VarLegacyWIFProvider,
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,

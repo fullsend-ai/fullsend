@@ -83,8 +83,15 @@ type GitLabClient interface {
 	// /fs-fix-stop control action uses it to confirm the label was applied.
 	CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error
 	// CreateIssueNote posts a note on an issue. The poller uses it to tell
-	// the commenter that a /fs-* command too long to dispatch was not run.
+	// the commenter that a /fs-* command too long to dispatch was not run,
+	// and to report an issue-targeted agent pipeline that failed before its
+	// job script ran (see reconcileAgentRuns).
 	CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error
+	// ListPipelineJobs returns every job of the given pipeline (the latest
+	// attempt of each, as the pipeline jobs API reports by default),
+	// exhausting pagination. The poller reads it to tell an agent pipeline
+	// that failed before its job script ran from one whose script ran.
+	ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]PipelineJob, error)
 	GetIssue(ctx context.Context, owner, repo string, issueIID int) (*Issue, error)
 	GetMergeRequest(ctx context.Context, owner, repo string, mrIID int) (*MergeRequest, error)
 	// GetMemberAccessLevel returns the access level for a project member.
@@ -181,6 +188,17 @@ type MergeRequestDiffVersion struct {
 type Commit struct {
 	ID         string `json:"id"`
 	AuthorName string `json:"author_name"`
+}
+
+// PipelineJob is a pipeline job as returned by the pipeline jobs API.
+// Only the fields the agent-run retry check reads are kept. StartedAt is
+// nil for a job no runner ever started.
+type PipelineJob struct {
+	ID            int64      `json:"id"`
+	Name          string     `json:"name"`
+	Status        string     `json:"status"`
+	FailureReason string     `json:"failure_reason"`
+	StartedAt     *time.Time `json:"started_at"`
 }
 
 // UserRef is a minimal user reference from the GitLab API.

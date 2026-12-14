@@ -221,16 +221,14 @@ cross-field equality.
 
 For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
-`comment.body` (a `/fs-*` command body is exempt on the GitLab target: the
-Jira source carries it whole past the cap there so the dispatch door can
-measure and refuse it, while on the GitHub target the Jira source refuses a
-command past the cap before dispatch and replies on the Jira issue; JSON
-Schema `maxLength` counts Unicode code points). When the Jira source cuts an
-instruction at the cap on the GitLab target, it ends the cut text with a
-` […truncated]` marker, counted within the cap. The `gha-event` driver does
-the same for a `/fs-*` command body and instruction, and `fullsend dispatch` then refuses to dispatch any agent on it:
-it writes an empty matrix and reports the refusal, and the workflow replies
-on the issue or pull request. This keeps slash-command routing and
+`comment.body` (on the GitLab target the Jira source carries a `/fs-*` command
+body whole past the cap, while the GitHub target keeps the cap for command
+bodies too: see [Jira poll adapter](jira-poll-adapter.md); JSON Schema
+`maxLength` counts Unicode code points). The `gha-event` driver ends a cut
+`/fs-*` command body and instruction with a ` […truncated]` marker, counted
+within the cap, and `fullsend dispatch` then refuses to dispatch any agent on
+it: it writes an empty matrix and reports the refusal, and the workflow
+replies on the issue or pull request. This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 The GitHub route job's own payload (`comment.body` in `reusable-dispatch.yml`,
@@ -560,13 +558,20 @@ two forms:
   `state.change_proposal` (including `head_sha` where the poller discovered
   it). `run-agent-job.sh` passes it to `fullsend run --event-file`, so
   overlays and root-span telemetry see the same fields as on GitHub — with
-  two bounds: `state.labels` is truncated to a 1024-byte JSON prefix
-  (entries past the bound are dropped, except fullsend's own control
-  labels, `fullsend-fix` and `fullsend-no-fix`, which the bound keeps
-  so the fix kill switch survives it), and each other attacker-shaped
+  two bounds: `state.labels` stays unchanged when its JSON fits 1024 bytes.
+  On overflow, the bound reserves one copy of each exact control label
+  (`fullsend-no-fix`, `fs:fix:no-fix`, `fullsend-fix`, `fs:fix:opt-in`,
+  `skip-triage`, `fs:triage:skip`) and the smallest valid budget across
+  `fullsend-fix-budget/N` and `fs:fix:budget/N`. Valid budgets are positive
+  one-to-nine-digit ASCII integers without leading zeroes. These controls
+  use at most 129 JSON bytes. Other valid budgets fill remaining space,
+  followed by the longest fitting prefix of ordinary labels; retained
+  labels keep their input order and never exceed 1024 bytes. No label
+  is renamed or case-folded, and arbitrary `fs:*` labels get no reservation.
+  Each other attacker-shaped
   single string the event carries (branch refs, the head_repo/base_repo
   paths, logins,
-  the label name) to a 258-byte JSON prefix — a same-project MR carries
+  the label name) is truncated to a 258-byte JSON prefix — a same-project MR carries
   the project's own path in head_repo/base_repo, and it stays cut there
   even though `repo` travels whole — both like the
   comment-body bound below, so a trigger or overlay keyed on a value past
@@ -604,10 +609,9 @@ as a full NormalizedEvent. Both forms carry the note body at
 the `/fs-fix` instruction and the retro comment.
 
 A body that starts with `/fs-` is carried untruncated through this door, and
-dispatch fails closed when the payload exceeds the chunk budget; the
-Jira-sourced GitHub target instead refuses a command body past the
-4096-code-point adapter cap before dispatch. Any other body is bounded to 270
-Unicode code points, with a truncation marker appended when it is cut. The
+dispatch fails closed when the payload exceeds the chunk budget. Any other
+body is bounded to 270 Unicode code points, with a truncation marker appended
+when it is cut. The
 bound came down from the 800 of earlier releases. The chunk budget is the sum
 of every attacker-controlled field plus the config: an escape-heavy body, a
 full labels bound and maximal — separately bounded — branch refs,

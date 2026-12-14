@@ -25,6 +25,13 @@ environments:
       protected_branches: false
       custom_branch_policies:
         - main
+  - name: prod
+    # Production mint secrets are configured in GitHub, not in safe-settings.
+    # Limit deployments to main while allowing automatic promotion.
+    deployment_branch_policy:
+      protected_branches: false
+      custom_branch_policies:
+        - main
   - name: site-preview
   - name: site-production
   - name: stage

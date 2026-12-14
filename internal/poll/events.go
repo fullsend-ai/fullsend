@@ -14,7 +14,9 @@ import (
 
 var routableLabels = map[string]bool{
 	"ready-to-code":    true,
+	"fs:code:ready":    true,
 	"ready-for-review": true,
+	"fs:review:ready":  true,
 }
 
 func filterRoutableLabels(labels []string) []string {

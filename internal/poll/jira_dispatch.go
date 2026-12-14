@@ -17,7 +17,7 @@ import (
 )
 
 // JiraEventTypePrefix prefixes the EVENT_TYPE of a Jira work-item dispatch
-// (#8919), for example "jira_comment". EVENT_TYPE is part of the signed
+// (#8919), for example "jira_changelog". EVENT_TYPE is part of the signed
 // dispatch message, so run-agent-job.sh can trust the prefix to select its
 // Jira handling once the HMAC has been verified.
 const JiraEventTypePrefix = "jira_"
@@ -125,7 +125,7 @@ func (p *Poller) DispatchJiraEvent(ctx context.Context, stage string, event *nor
 		return fmt.Errorf("jira dispatch for %s/%s: %w", stage, rk, err)
 	}
 
-	webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, stage, rk, variables)
+	_, webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, stage, rk, variables)
 	if err != nil {
 		return err
 	}

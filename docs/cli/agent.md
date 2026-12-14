@@ -214,6 +214,10 @@ file is written, so a mistake fails here rather than at the first event.
 Both `command:` and `pr-opened` refuse comments and pull requests from forks.
 That matters most for `--role coder`, which can write to the repository.
 
+The `command:` preset makes a comment trigger, and a comment starts no agent
+on a Jira issue. For an agent that runs on Jira issues, use `--on label:<label>`
+([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)).
+
 ### Spec files
 
 `-f` reads the same settings from a YAML document, so a local coding agent can

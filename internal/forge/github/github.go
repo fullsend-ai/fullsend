@@ -337,8 +337,10 @@ type APIError struct {
 	Message    string
 	Errors     []APIErrorDetail
 	// RetryAfter is the wait the final response's Retry-After header
-	// asked for, uncapped. Zero when the header was absent or not a
-	// positive number of seconds.
+	// asked for, uncapped. Under WithoutRateLimitWait, when that header
+	// is absent and the primary quota is exhausted, it is instead the
+	// wait until the quota resets, capped at maxPrimaryResetWait. Zero
+	// otherwise, including on the give-up path after waited retries.
 	RetryAfter time.Duration
 	// cause is the context error that cut a rate-limit backoff short; it
 	// keeps errors.Is(err, context.DeadlineExceeded) working for callers
@@ -346,8 +348,9 @@ type APIError struct {
 	cause error
 }
 
-// RetryAfterFromError returns the Retry-After wait carried by an
-// APIError in err's chain. ok is false when err carries none.
+// RetryAfterFromError returns the RetryAfter wait carried by an
+// APIError in err's chain (see APIError.RetryAfter for where it comes
+// from). ok is false when err carries none.
 func RetryAfterFromError(err error) (d time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
@@ -709,6 +712,26 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 
 		delay := retryDelay(resp, attempt)
 		retryAfter := resp.Header.Get("Retry-After")
+
+		// The caller asked not to wait out rate limits: report the
+		// rejection now, whatever its Retry-After or reset time. An
+		// exhausted primary quota sends no Retry-After, so its reset
+		// wait goes in RetryAfter instead: a caller that paces its own
+		// retries must not send another request before the reset.
+		if forge.RateLimitWaitDisabled(ctx) &&
+			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			apiErr := &APIError{
+				StatusCode: resp.StatusCode,
+				Message: fmt.Sprintf("rate limit: not waiting to retry %s %s (Retry-After: %q)", method, path, retryAfter) +
+					c.rateBudgetSuffix(resp),
+			}
+			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			} else if resetWait, exhausted := primaryResetWait(resp, time.Now()); exhausted {
+				apiErr.RetryAfter = resetWait
+			}
+			return nil, apiErr
+		}
 
 		// An exhausted primary quota only recovers at X-RateLimit-Reset,
 		// so wait for that instead of spending the retries on short
@@ -1320,6 +1343,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1335,6 +1359,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
@@ -3738,7 +3763,8 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 }
 
 // DispatchWorkflow triggers a workflow_dispatch event on a workflow file.
-// GitHub returns 204 No Content on success (not 200 or 201).
+// GitHub answers 204 No Content, or 200 with the new run's details; both
+// mean it accepted the event.
 func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
 	dispatchInputs := make(map[string]string)
 	for k, v := range inputs {
@@ -3748,11 +3774,11 @@ func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflow
 		"ref":    ref,
 		"inputs": dispatchInputs,
 	}
-	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", owner, repo, workflowFile), payload)
+	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(workflowFile)), payload)
 	if err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
-	if err := checkStatus(resp, http.StatusNoContent); err != nil {
+	if err := checkStatus(resp, http.StatusNoContent, http.StatusOK); err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
 	resp.Body.Close()
@@ -3908,6 +3934,16 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
 	if err != nil {
 		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
