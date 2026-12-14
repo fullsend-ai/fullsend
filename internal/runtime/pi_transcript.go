@@ -77,8 +77,9 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 	// un-renamed one is what is left when Run never got that far.
 	read := r.piAgentUsagePath() + piSubagentUsageReadSuffix
 	if remote, _, _, uerr := sandbox.Exec(sandboxName,
-		fmt.Sprintf("if [ -s %s ]; then echo %s; elif [ -s %s ]; then echo %s; fi",
-			shellQuote(read), shellQuote(read), shellQuote(r.piAgentUsagePath()), shellQuote(r.piAgentUsagePath())),
+		fmt.Sprintf("if %s; then echo %s; elif %s; then echo %s; fi",
+			piNonEmptyRegularFileTest(read), shellQuote(read),
+			piNonEmptyRegularFileTest(r.piAgentUsagePath()), shellQuote(r.piAgentUsagePath())),
 		10*time.Second,
 	); uerr == nil && strings.TrimSpace(remote) != "" {
 		remotePath := strings.TrimSpace(remote)
@@ -90,7 +91,7 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 		case createErr != nil:
 			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", localName, createErr)
 		default:
-			if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
+			if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
 				rep.skip("Failed to copy the sub-agent usage file: %v", dlErr)
 			} else {
 				rep.saved("Saved sub-agent usage: %s", localName)
@@ -99,7 +100,7 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 	}
 
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("find %s -name '*.jsonl' 2>/dev/null || true", shellQuote(r.piSessionsDir())),
+		fmt.Sprintf("find %s -type f -name '*.jsonl' 2>/dev/null || true", shellQuote(r.piSessionsDir())),
 		10*time.Second,
 	)
 	if err != nil {
@@ -121,13 +122,22 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 			continue
 		}
-		if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
+		if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
 			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}
 		rep.saved("Saved transcript: %s", localName)
 	}
 	return nil
+}
+
+// piNonEmptyRegularFileTest is a shell test for a non-empty regular file at
+// path that is not a symlink: `[ -s ]` alone is true for a directory and
+// follows a symlink. The downloads go through downloadSingleRegularFile all
+// the same, since the path can change between this test and the download.
+func piNonEmptyRegularFileTest(path string) string {
+	q := shellQuote(path)
+	return fmt.Sprintf("[ -f %s ] && [ ! -L %s ] && [ -s %s ]", q, q, q)
 }
 
 // reserveContainedFile checks localName against an os.Root opened on
@@ -149,12 +159,13 @@ func reserveContainedFile(root *os.Root, outputDir, localName string) (string, e
 	return localPath, nil
 }
 
-// ExtractDebugLog downloads pi's stderr capture written when --debug is set.
+// ExtractDebugLog downloads pi's stderr capture written when --debug is set,
+// redacted (downloadRedactedDebugLog).
 func (r PiRuntime) ExtractDebugLog(sandboxName, localPath, debug string) error {
 	if debug == "" {
 		return nil
 	}
-	return sandbox.DownloadFile(sandboxName, r.WorkspaceDir()+"/"+piDebugLogFile, localPath)
+	return downloadRedactedDebugLog(sandboxName, r.WorkspaceDir()+"/"+piDebugLogFile, localPath)
 }
 
 // ParseTranscriptErrors scans every JSONL file in transcriptDir (the

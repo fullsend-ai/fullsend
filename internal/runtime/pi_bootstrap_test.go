@@ -728,7 +728,7 @@ exit 0
 	assert.ElementsMatch(t, []string{"triage-2026-08-22T10-00-00_abc.jsonl", "triage-2026-08-22T11-00-00_def.jsonl"}, names)
 	log, err := os.ReadFile(logPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(log), "find '/sandbox/pi-config/sessions' -name '*.jsonl'")
+	assert.Contains(t, string(log), "find '/sandbox/pi-config/sessions' -type f -name '*.jsonl'")
 	assert.Empty(t, PiRuntime{}.ParseTranscriptErrors(out), "clean sessions produce no error annotations")
 }
 
@@ -746,7 +746,7 @@ echo "$@" >> '` + logPath + `'
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    if\ [\ -s\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
+    if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
     find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl' '/sandbox/pi-config/sessions/agent-1/2026-08-29T10-01-00_kid.jsonl' '/sandbox/pi-config/sessions/agent-12/repo/2026-08-29T10-01-00_kid.jsonl'; exit 0 ;;
   esac
   exit 0
@@ -796,7 +796,7 @@ func TestPiRuntime_ExtractTranscripts_UsageFileIsContained(t *testing.T) {
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    if\ [\ -s\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
+    if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
     find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl'; exit 0 ;;
   esac
   exit 0
