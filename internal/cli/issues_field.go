@@ -101,10 +101,14 @@ type issuesFieldConfig struct {
 const issuesFieldLongCommon = `
 Fields are named and typed: a type is string, number, or date (date
 values are YYYY-MM-DD). A tracker single-select field is read and written
-as a string holding the option's value. Name each field with a repeated
---field flag. All the fields of one command are either visible or hidden
-(--hidden), so one call handles one kind of storage. A field is named at
-most once.
+as a string holding the option's value. Write the type as string/select
+(e.g. "Confidence:string/select=High") to require a single-select field:
+a text or other field fails with a validation error, even when named by
+ID, and on Jira the single select is picked among custom fields sharing
+the name. Hidden fields cannot require a kind. Name each field with a
+repeated --field flag. All the fields of one command are either visible
+or hidden (--hidden), so one call handles one kind of storage. A field is
+named at most once.
 
 A visible field (the default) is a field shown in the tracker. On Jira it
 is an issue field looked up by display name, or by field ID such as
@@ -159,15 +163,16 @@ hidden value stored as another type. A Jira select option that cannot be
 checked because the field is missing from the issue's edit metadata is
 also reported as not valid.
 
-Each --field is NAME or NAME:TYPE. Without a type the field's own type is
-used. The text after the last colon is taken as the type only when it is
-string, number, or date, so a name may itself contain colons.
+Each --field is NAME or NAME:TYPE (TYPE may be string/select). Without a
+type the field's own type is used. The text after the last colon is taken
+as the type only when it is string, number, date, or string/select, so a
+name may itself contain colons.
 ` + issuesFieldLongCommon + fromURLHelp(false),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesGetFields(cmd.Context(), &cfg)
 		},
 	}
-	addIssuesFieldFlags(cmd, &cfg, "field to read, as NAME or NAME:TYPE (repeatable, required)")
+	addIssuesFieldFlags(cmd, &cfg, "field to read, as NAME or NAME:TYPE, where TYPE is string, number, date, or string/select (repeatable, required)")
 	return cmd
 }
 
@@ -185,9 +190,9 @@ resolved and every value validated before anything is written.
 
 Each --field is NAME:TYPE=VALUE: the text before the first "=" is the name
 and type, split at the last colon, so a name may contain colons but not
-"=". The value is everything after the first "=", parsed according to the
-type. Quote the flag so the shell keeps spaces, e.g.
---field "RICE Score:number=12.5".
+"=". TYPE may be string/select to require a single select. The value is
+everything after the first "=", parsed according to the type. Quote the
+flag so the shell keeps spaces, e.g. --field "RICE Score:number=12.5".
 
 Jira visible fields, GitHub issue fields, GitHub hidden fields, GitLab
 visible fields, and GitLab hidden fields are written in one request, so
@@ -212,7 +217,7 @@ project, whether refused by allowed_targets or by the tracker with HTTP
 			return runIssuesSetFields(cmd.Context(), &cfg)
 		},
 	}
-	addIssuesFieldFlags(cmd, &cfg, "field to write, as NAME:TYPE=VALUE (repeatable, required)")
+	addIssuesFieldFlags(cmd, &cfg, "field to write, as NAME:TYPE=VALUE, where TYPE is string, number, date, or string/select (repeatable, required)")
 	return cmd
 }
 
@@ -230,22 +235,25 @@ func addIssuesFieldFlags(cmd *cobra.Command, cfg *issuesFieldConfig, fieldUsage 
 	_ = cmd.MarkFlagRequired("field")
 }
 
-// parseGetFieldFlag parses a get-fields --field value, NAME or NAME:TYPE.
+// parseGetFieldFlag parses a get-fields --field value, NAME, NAME:TYPE, or
+// NAME:TYPE/KIND.
 func parseGetFieldFlag(s string, hidden bool) (tracker.FieldSpec, error) {
 	name := s
 	var typ tracker.FieldType
+	var kind tracker.FieldKind
 	if i := strings.LastIndex(s, ":"); i >= 0 {
-		if t, err := tracker.ParseFieldType(s[i+1:]); err == nil && t != "" {
-			name, typ = s[:i], t
+		if t, k, err := tracker.ParseFieldTypeKind(s[i+1:]); err == nil && t != "" {
+			name, typ, kind = s[:i], t, k
 		}
 	}
 	if err := tracker.ValidateFieldName(name); err != nil {
 		return tracker.FieldSpec{}, err
 	}
-	return tracker.FieldSpec{Name: name, Type: typ, Hidden: hidden}, nil
+	return tracker.FieldSpec{Name: name, Type: typ, Kind: kind, Hidden: hidden}, nil
 }
 
-// parseSetFieldFlag parses a set-fields --field value, NAME:TYPE=VALUE.
+// parseSetFieldFlag parses a set-fields --field value, NAME:TYPE=VALUE or
+// NAME:TYPE/KIND=VALUE.
 func parseSetFieldFlag(s string, hidden bool) (tracker.FieldAssignment, error) {
 	head, value, ok := strings.Cut(s, "=")
 	if !ok {
@@ -256,7 +264,7 @@ func parseSetFieldFlag(s string, hidden bool) (tracker.FieldAssignment, error) {
 		return tracker.FieldAssignment{}, fmt.Errorf("--field %q must be NAME:TYPE=VALUE; the type is missing: %w", s, tracker.ErrFieldInvalid)
 	}
 	name := head[:i]
-	typ, err := tracker.ParseFieldType(head[i+1:])
+	typ, kind, err := tracker.ParseFieldTypeKind(head[i+1:])
 	if err != nil {
 		return tracker.FieldAssignment{}, err
 	}
@@ -266,7 +274,7 @@ func parseSetFieldFlag(s string, hidden bool) (tracker.FieldAssignment, error) {
 	if err := tracker.ValidateFieldName(name); err != nil {
 		return tracker.FieldAssignment{}, err
 	}
-	return tracker.FieldAssignment{Spec: tracker.FieldSpec{Name: name, Type: typ, Hidden: hidden}, Value: value}, nil
+	return tracker.FieldAssignment{Spec: tracker.FieldSpec{Name: name, Type: typ, Kind: kind, Hidden: hidden}, Value: value}, nil
 }
 
 // issueFieldTarget is the resolved target of a field command.

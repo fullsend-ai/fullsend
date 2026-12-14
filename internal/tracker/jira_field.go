@@ -249,9 +249,10 @@ func resolvedFieldIDs(resolved []resolvedJiraField) []string {
 }
 
 // resolveJiraFieldSpecs finds the site field each spec names, with one
-// field listing, and checks that each can hold its spec.Type. The
-// spec.Type also picks among custom fields sharing a name. Two specs
-// naming the same field (e.g. by name and by ID) are invalid.
+// field listing, and checks that each can hold its spec.Type and is of
+// its spec.Kind. The spec.Type and spec.Kind also pick among custom fields
+// sharing a name. Two specs naming the same field (e.g. by name and by
+// ID) are invalid.
 func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []FieldSpec) ([]resolvedJiraField, error) {
 	fields, err := fc.ListFields(ctx)
 	if err != nil {
@@ -260,7 +261,7 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 	resolved := make([]resolvedJiraField, len(specs))
 	byID := map[string]string{}
 	for i, spec := range specs {
-		field, err := resolveJiraField(fields, spec.Name, spec.Type)
+		field, err := resolveJiraField(fields, spec.Name, spec.Type, spec.Kind)
 		if err != nil {
 			return nil, err
 		}
@@ -271,6 +272,10 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 		}
 		if spec.Type != "" && spec.Type != typ {
 			return nil, fmt.Errorf("field %q (%s) holds a %s, not a %s: %w", spec.Name, field.ID, typ, spec.Type, ErrFieldInvalid)
+		}
+		if !jiraFieldIsKind(field.Schema, spec.Kind) {
+			return nil, fmt.Errorf("field %q (%s) is not a %s (Jira type %q): %w",
+				spec.Name, field.ID, spec.Kind.label(), jiraSchemaLabel(field.Schema), ErrFieldInvalid)
 		}
 		if other, dup := byID[field.ID]; dup {
 			return nil, fmt.Errorf("fields %q and %q are the same Jira field (%s): %w", other, spec.Name, field.ID, ErrFieldInvalid)
@@ -285,11 +290,12 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 // whose display name is name. Exact name matches win over matches that
 // differ only in case. Among name matches a single native field wins over
 // custom fields; otherwise exactly one custom field must match. When
-// several custom fields match and typ is not empty, the one custom field
-// that can be read and written as typ wins. No match satisfies
-// ErrFieldUndefined; several matches, or none that can hold typ, satisfy
-// ErrFieldInvalid. A field named by ID is returned whatever its type.
-func resolveJiraField(fields []jira.Field, name string, typ FieldType) (jira.Field, error) {
+// several custom fields match and typ or kind is not empty, the one custom
+// field that can be read and written as typ and is of kind wins. No match
+// satisfies ErrFieldUndefined; several matches, or none that can hold typ
+// and kind, satisfy ErrFieldInvalid. A field named by ID is returned
+// whatever its type and kind.
+func resolveJiraField(fields []jira.Field, name string, typ FieldType, kind FieldKind) (jira.Field, error) {
 	for _, f := range fields {
 		if f.ID == name {
 			return f, nil
@@ -326,12 +332,13 @@ func resolveJiraField(fields []jira.Field, name string, typ FieldType) (jira.Fie
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
-	if len(native) == 0 && typ != "" {
+	if len(native) == 0 && (typ != "" || kind != "") {
 		// Several custom fields share the name: keep those that can be
-		// read and written as the explicit type.
+		// read and written as the explicit type and are of the explicit
+		// kind.
 		var typed []jira.Field
 		for _, f := range candidates {
-			if t, ok := jiraFieldType(f.Schema); ok && t == typ {
+			if t, ok := jiraFieldType(f.Schema); ok && (typ == "" || t == typ) && jiraFieldIsKind(f.Schema, kind) {
 				typed = append(typed, f)
 			}
 		}
@@ -343,8 +350,8 @@ func resolveJiraField(fields []jira.Field, name string, typ FieldType) (jira.Fie
 			for i, f := range candidates {
 				ids[i] = f.ID
 			}
-			return jira.Field{}, fmt.Errorf("no Jira field named %q holds a %s (matches %s): %w",
-				name, typ, strings.Join(ids, ", "), ErrFieldInvalid)
+			return jira.Field{}, fmt.Errorf("no Jira field named %q %s (matches %s): %w",
+				name, fieldConstraintLabel(typ, kind), strings.Join(ids, ", "), ErrFieldInvalid)
 		}
 		candidates = typed
 	}
@@ -376,6 +383,19 @@ func jiraFieldType(s jira.FieldSchema) (FieldType, bool) {
 		return FieldString, true
 	}
 	return "", false
+}
+
+// jiraFieldIsKind reports whether a Jira field with schema s is of kind
+// (any field is of the empty kind). A Jira single select has schema type
+// "option".
+func jiraFieldIsKind(s jira.FieldSchema, kind FieldKind) bool {
+	switch kind {
+	case "":
+		return true
+	case FieldKindSelect:
+		return s.Type == "option"
+	}
+	return false
 }
 
 func jiraSchemaLabel(s jira.FieldSchema) string {

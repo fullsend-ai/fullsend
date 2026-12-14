@@ -212,6 +212,29 @@ func TestGitLabIssueFields_Errors(t *testing.T) {
 	})
 }
 
+func TestGitLabIssueFields_SelectKind(t *testing.T) {
+	ctx := context.Background()
+	selectSpec := func(name string) FieldSpec {
+		return FieldSpec{Name: name, Type: FieldString, Kind: FieldKindSelect}
+	}
+	c, fake, _ := newGitLabFieldFake(t)
+	got, err := c.SetIssueFields(ctx, "grp/proj", 5, []FieldAssignment{{Spec: selectSpec("Confidence"), Value: "High"}}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, glConfidenceID, got[0].FieldID)
+	assert.Equal(t, 1, fake.CustomFieldWrites)
+
+	_, err = c.SetIssueFields(ctx, "grp/proj", 5, []FieldAssignment{
+		{Spec: selectSpec("Confidence"), Value: "Low"}, {Spec: selectSpec("Notes"), Value: "x"},
+	}, nil)
+	require.Error(t, err)
+	assert.True(t, IsFieldInvalid(err))
+	assert.Contains(t, err.Error(), `field "Notes" (`+glNotesID+`) is not a single select (GitLab type TEXT)`)
+	assert.Equal(t, 1, fake.CustomFieldWrites, "a text field blocks the whole write")
+
+	_, err = c.GetIssueFields(ctx, "grp/proj", 5, []FieldSpec{selectSpec(glNotesID)})
+	assert.ErrorContains(t, err, "is not a single select")
+}
+
 func TestGitLabIssueFields_NotSupportedWithoutWorkItemAPI(t *testing.T) {
 	c := NewGitLabFieldClient(forge.NewFakeClient())
 	_, err := c.GetIssueFields(context.Background(), "grp/proj", 5, []FieldSpec{{Name: "Reach"}})

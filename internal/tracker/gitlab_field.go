@@ -247,8 +247,8 @@ type resolvedGitLabField struct {
 }
 
 // resolveGitLabFieldSpecs finds the custom field of item each spec names
-// and checks that each can hold its spec.Type. Two specs naming the same
-// field (e.g. by name and by ID) are invalid. A work item without the
+// and checks that each can hold its spec.Type and is of its spec.Kind. Two
+// specs naming the same field (e.g. by name and by ID) are invalid. A work item without the
 // custom fields widget has no custom fields on this GitLab instance or
 // tier, which is reported as not supported.
 func resolveGitLabFieldSpecs(item *forge.GitLabWorkItem, ref string, specs []FieldSpec) ([]resolvedGitLabField, error) {
@@ -269,6 +269,9 @@ func resolveGitLabFieldSpecs(item *forge.GitLabWorkItem, ref string, specs []Fie
 		}
 		if spec.Type != "" && spec.Type != typ {
 			return nil, fmt.Errorf("field %q (%s) holds a %s, not a %s: %w", spec.Name, field.Field.ID, typ, spec.Type, ErrFieldInvalid)
+		}
+		if spec.Kind == FieldKindSelect && field.Field.FieldType != forge.GitLabCustomFieldSingleSelect {
+			return nil, fmt.Errorf("field %q (%s) is not a %s (GitLab type %s): %w", spec.Name, field.Field.ID, spec.Kind.label(), field.Field.FieldType, ErrFieldInvalid)
 		}
 		if other, dup := byID[field.Field.ID]; dup {
 			return nil, fmt.Errorf("fields %q and %q are the same GitLab custom field (%s): %w", other, spec.Name, field.Field.ID, ErrFieldInvalid)

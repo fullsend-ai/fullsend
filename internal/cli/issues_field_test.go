@@ -86,6 +86,8 @@ func TestParseFieldFlags(t *testing.T) {
 		{"RICE Score:number", spec("RICE Score", tracker.FieldNumber)},
 		{"Epic: Link", spec("Epic: Link", "")},
 		{"Epic: Link:date", spec("Epic: Link", tracker.FieldDate)},
+		{"Confidence:string/select", tracker.FieldSpec{Name: "Confidence", Type: tracker.FieldString, Kind: tracker.FieldKindSelect, Hidden: true}},
+		{"Odd:number/select", spec("Odd:number/select", "")},
 	} {
 		got, err := parseGetFieldFlag(tc.in, true)
 		require.NoError(t, err, tc.in)
@@ -104,6 +106,7 @@ func TestParseFieldFlags(t *testing.T) {
 		{"Notes:string=", spec("Notes", tracker.FieldString), ""},
 		{"Epic: Link:string=x:y", spec("Epic: Link", tracker.FieldString), "x:y"},
 		{"Due:date=2026-01-02", spec("Due", tracker.FieldDate), "2026-01-02"},
+		{"Confidence:string/select=100% (High)", tracker.FieldSpec{Name: "Confidence", Type: tracker.FieldString, Kind: tracker.FieldKindSelect, Hidden: true}, "100% (High)"},
 	} {
 		got, err := parseSetFieldFlag(tc.in, true)
 		require.NoError(t, err, tc.in)
@@ -115,6 +118,9 @@ func TestParseFieldFlags(t *testing.T) {
 		{"Reach:=8", "the type is missing"},
 		{"Reach:bool=8", `invalid field type "bool"`},
 		{":number=8", "must not be empty"},
+		{"Reach:number/select=8", `requires type string, not "number"`},
+		{"Confidence:string/radio=High", `invalid field kind "radio"`},
+		{"Confidence:/select=High", `requires type string, not ""`},
 	} {
 		_, err := parseSetFieldFlag(tc.in, false)
 		require.Error(t, err, tc.in)
@@ -281,6 +287,115 @@ func TestRunIssuesField_ExitCodes(t *testing.T) {
 			cfg := issuesFieldConfig{number: 1}
 			assertExitCode(t, run(context.Background(), &cfg), FieldInvalidExitCode)
 		}
+	})
+}
+
+// TestRunIssuesSetFields_JiraSelectKind runs set-fields with
+// "Confidence:string/select" against Jira field layouts, through the CLI
+// and the Jira backend's real validation.
+func TestRunIssuesSetFields_JiraSelectKind(t *testing.T) {
+	textConfidence := jira.Field{ID: "customfield_3", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}}
+	selectConfidence := jira.Field{ID: "customfield_3", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "option"}}
+	otherText := jira.Field{ID: "customfield_8", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}}
+	otherSelect := jira.Field{ID: "customfield_9", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "option"}}
+	// riceFields are the five fields of a prioritize RICE update.
+	riceFields := func(confidence string) []string {
+		return []string{"Reach:number=100", "Impact:number=2", confidence, "Effort:number=3", "RICE Score:number=66.7"}
+	}
+
+	run := func(t *testing.T, layout []jira.Field, fields ...string) (*tracker.FakeJiraClient, *bytes.Buffer, error) {
+		t.Helper()
+		client, fake := newFieldJiraFake(t)
+		defined := []jira.Field{
+			{ID: "customfield_1", Name: "Reach", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_20", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_21", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "option"}},
+			{ID: "customfield_22", Name: "Effort", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_23", Name: "RICE Score", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+		}
+		fake.FieldState.Defined = append(defined, layout...)
+		for _, f := range fake.FieldState.Defined {
+			fake.FieldState.EditMeta[f.ID] = jira.EditMetaField{Key: f.ID, AllowedValues: []jira.FieldOption{{ID: "10", Value: "100% (High)"}}}
+		}
+		var out bytes.Buffer
+		cfg := fieldCfg(client, &out, fields...)
+		cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+		return fake, &out, runIssuesSetFields(context.Background(), &cfg)
+	}
+
+	t.Run("a single select accepts an allowed option", func(t *testing.T) {
+		fake, out, err := run(t, []jira.Field{selectConfidence}, "Confidence:string/select=100% (High)")
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"fields":[{"name":"Confidence","type":"string","hidden":false,"storage":"jira-field",
+			"field_id":"customfield_3","value":"100% (High)","valid":true,"changed":true}]}`, out.String())
+		assert.Equal(t, 1, fake.FieldState.FieldWrites)
+	})
+	t.Run("text and select sharing the name resolve to the select", func(t *testing.T) {
+		fake, out, err := run(t, []jira.Field{otherText, selectConfidence}, "Confidence:string/select=100% (High)")
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), `"field_id": "customfield_3"`)
+		assert.JSONEq(t, `{"id":"10","value":"100% (High)"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+		assert.NotContains(t, fake.FieldState.Values["PROJ-5"], "customfield_8")
+	})
+	t.Run("five-field RICE update with a select Confidence", func(t *testing.T) {
+		fake, _, err := run(t, []jira.Field{otherText, selectConfidence}, riceFields("Confidence:string/select=100% (High)")...)
+		require.NoError(t, err)
+		assert.Equal(t, 1, fake.FieldState.FieldWrites, "all five fields in one update")
+		assert.Len(t, fake.FieldState.Values["PROJ-5"], 5)
+	})
+	t.Run("unconstrained string still writes a text field", func(t *testing.T) {
+		fake, _, err := run(t, []jira.Field{textConfidence}, "Confidence:string=100% (High)")
+		require.NoError(t, err)
+		assert.JSONEq(t, `"100% (High)"`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+	})
+
+	for _, tc := range []struct {
+		name   string
+		layout []jira.Field
+		fields []string
+		want   string
+	}{
+		{"plain-text field", []jira.Field{textConfidence}, []string{"Confidence:string/select=100% (High)"},
+			`field "Confidence" (customfield_3) is not a single select (Jira type "string")`},
+		{"two single selects", []jira.Field{selectConfidence, otherText, otherSelect}, []string{"Confidence:string/select=100% (High)"},
+			"ambiguous (matches customfield_3, customfield_9)"},
+		{"explicit ID of a text field", []jira.Field{textConfidence, otherSelect}, []string{"customfield_3:string/select=100% (High)"},
+			"is not a single select"},
+		{"invalid option", []jira.Field{selectConfidence}, []string{"Confidence:string/select=Huge"},
+			`"Huge" is not an allowed value of field "Confidence"`},
+		{"five-field RICE update with a text Confidence", []jira.Field{textConfidence}, riceFields("Confidence:string/select=100% (High)"),
+			"is not a single select"},
+		{"five-field RICE update with ambiguous selects", []jira.Field{selectConfidence, otherSelect}, riceFields("Confidence:string/select=100% (High)"),
+			"is ambiguous"},
+		{"kind on a number", []jira.Field{selectConfidence}, []string{"Reach:number/select=1"}, `requires type string`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, _, err := run(t, tc.layout, tc.fields...)
+			assertNotIssueTargetDenied(t, err)
+			assertExitCode(t, err, FieldInvalidExitCode)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Zero(t, fake.FieldState.FieldWrites, "a failing field blocks the whole write")
+			assert.Empty(t, fake.FieldState.Values["PROJ-5"])
+		})
+	}
+
+	t.Run("hidden fields cannot require a kind", func(t *testing.T) {
+		client, fake := newFieldJiraFake(t)
+		cfg := fieldCfg(client, &bytes.Buffer{}, "conf:string/select=High")
+		cfg.hidden = true
+		cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertExitCode(t, err, FieldInvalidExitCode)
+		assert.Contains(t, err.Error(), "a hidden field cannot require a field kind")
+		assert.Zero(t, fake.FieldState.PropertyWrites)
+	})
+	t.Run("get-fields checks the kind", func(t *testing.T) {
+		client, fake := newFieldJiraFake(t)
+		fake.FieldState.Defined = []jira.Field{textConfidence}
+		cfg := fieldCfg(client, &bytes.Buffer{}, "Confidence:string/select")
+		err := runIssuesGetFields(context.Background(), &cfg)
+		assertExitCode(t, err, FieldInvalidExitCode)
+		assert.Contains(t, err.Error(), "is not a single select")
 	})
 }
 
