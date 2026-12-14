@@ -16,6 +16,7 @@ var _ Client = (*FakeClient)(nil)
 var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
+var _ GitLabRunnerInspector = (*FakeClient)(nil)
 
 // fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
 // ref: the upstream fullsend-ai/fullsend repository declares the current
@@ -138,6 +139,19 @@ type CreatedIssueRecord struct {
 	Title, Body string
 	Labels      []string
 	Number      int
+}
+
+// ClosedIssueRecord records a CloseIssue call.
+type ClosedIssueRecord struct {
+	Owner, Repo string
+	Number      int
+}
+
+// UpdatedIssueBodyRecord records an UpdateIssueBody call.
+type UpdatedIssueBodyRecord struct {
+	Owner, Repo string
+	Number      int
+	Body        string
 }
 
 // MinimizedCommentRecord records a comment minimize call.
@@ -473,10 +487,18 @@ type FakeClient struct {
 	CreatedOrgVariables []OrgVariableRecord
 	DeletedOrgVariables []string // "org/name"
 	CreatedIssues       []CreatedIssueRecord
+	ClosedIssues        []ClosedIssueRecord
+	UpdatedIssueBodies  []UpdatedIssueBodyRecord
 	// TitleSearches records every SearchIssuesByTitle query, in call order.
-	TitleSearches           []IssueTitleQuery
-	UpdatedComments         []UpdatedCommentRecord
-	GetNoteOnParentCalls    []NoteOnParentRecord
+	TitleSearches        []IssueTitleQuery
+	UpdatedComments      []UpdatedCommentRecord
+	GetNoteOnParentCalls []NoteOnParentRecord
+	// UntaggedRunnerProjects maps "owner/repo" to the answer
+	// ProjectHasUntaggedRunner returns for it; a project not listed has no
+	// untagged runner. ProjectRunnerLookups records every lookup, in call
+	// order, as "owner/repo".
+	UntaggedRunnerProjects  map[string]bool
+	ProjectRunnerLookups    []string
 	UpdateNoteOnParentCalls []NoteOnParentRecord
 	MinimizedComments       []MinimizedCommentRecord
 	AddedReactions          []ReactionRecord
@@ -1826,10 +1848,38 @@ func (f *FakeClient) GetIssue(_ context.Context, owner, repo string, number int)
 	return nil, ErrNotFound
 }
 
-func (f *FakeClient) CloseIssue(_ context.Context, _, _ string, _ int) error {
+func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.err("CloseIssue")
+	if e := f.err("CloseIssue"); e != nil {
+		return e
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+	})
+	return nil
+}
+
+// UpdateIssueBody records the call and rewrites the body of a matching
+// open issue.
+func (f *FakeClient) UpdateIssueBody(_ context.Context, owner, repo string, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("UpdateIssueBody"); e != nil {
+		return e
+	}
+	f.UpdatedIssueBodies = append(f.UpdatedIssueBodies, UpdatedIssueBodyRecord{
+		Owner: owner, Repo: repo, Number: number, Body: body,
+	})
+	key := owner + "/" + repo
+	for i := range f.OpenIssues[key] {
+		if f.OpenIssues[key][i].Number == number {
+			f.OpenIssues[key][i].Body = body
+		}
+	}
+	return nil
 }
 
 func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, labels ...string) ([]Issue, error) {
@@ -1999,6 +2049,19 @@ func (f *FakeClient) GetNoteOnParent(_ context.Context, owner, repo, parentType 
 		}
 	}
 	return nil, fmt.Errorf("%w: comment %d", ErrNotFound, noteID)
+}
+
+// ProjectHasUntaggedRunner implements GitLabRunnerInspector from
+// UntaggedRunnerProjects.
+func (f *FakeClient) ProjectHasUntaggedRunner(_ context.Context, owner, repo string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := owner + "/" + repo
+	f.ProjectRunnerLookups = append(f.ProjectRunnerLookups, key)
+	if e := f.err("ProjectHasUntaggedRunner"); e != nil {
+		return false, e
+	}
+	return f.UntaggedRunnerProjects[key], nil
 }
 
 // UpdateNoteOnParent implements GitLabExtensions. See GetNoteOnParent.

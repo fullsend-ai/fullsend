@@ -1301,6 +1301,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	scriptFiles := map[string][]byte{"other.sh": []byte("#!/bin/sh\n")}
 	scriptHash := fetch.ComputeTreeHash(scriptFiles)
 	scriptURL := scriptsURL + "/missing.sh"
+	apiScriptURL := scriptsURL + "/other.sh"
 
 	pluginFiles := map[string][]byte{"plugin.json": []byte(`{"name": "broken"}`)}
 	pluginHash := fetch.ComputeTreeHash(pluginFiles)
@@ -1319,6 +1320,9 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 	tests := []struct {
 		name    string
 		failing lock.DependencyEntry
+		// extra entries are applied before the failing one; each must
+		// succeed, so the failure lands mid-replay, after a write.
+		extra   []lock.DependencyEntry
 		set     func(h *harness.Harness)
 		wantErr string
 	}{
@@ -1339,6 +1343,24 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			failing: scriptDep("validation_loop.script"),
 			set:     func(h *harness.Harness) { h.ValidationLoop.Script = scriptURL },
 			wantErr: "cached validation_loop.script",
+		},
+		{
+			name:    "api_servers script write then pre_script chmod",
+			failing: scriptDep("pre_script"),
+			extra:   []lock.DependencyEntry{{Field: "api_servers[0].script", URL: apiScriptURL, SHA256: scriptHash, Type: "directory"}},
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: apiScriptURL})
+				h.PreScript = scriptURL
+			},
+			wantErr: "cached pre_script",
+		},
+		{
+			name:    "api_servers script chmod",
+			failing: scriptDep("api_servers[0].script"),
+			set: func(h *harness.Harness) {
+				h.APIServers = append(h.APIServers, harness.APIServer{Name: "api", Script: scriptURL})
+			},
+			wantErr: "cached api_servers[0].script",
 		},
 		{
 			name:    "plugin chmodDirFiles",
@@ -1384,7 +1406,7 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 				return h
 			}
 
-			entry := &lock.HarnessLock{Dependencies: append(slices.Clone(commonDeps), tt.failing)}
+			entry := &lock.HarnessLock{Dependencies: append(append(slices.Clone(commonDeps), tt.extra...), tt.failing)}
 			h := newHarness()
 			_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.ErrorContains(t, err, tt.wantErr)
@@ -3947,4 +3969,40 @@ func TestIsTransitiveSkillLockField(t *testing.T) {
 	} {
 		assert.Equal(t, want, isTransitiveSkillLockField(field), field)
 	}
+}
+
+// An api_servers[N].script lock entry replaces a harness field that still
+// holds its URL with the cached, executable copy, and leaves any other value
+// alone (the replay write path itself — the LoadWithBase-based
+// replay tests resolve the script to a cache path before replay, so they never
+// reach the write).
+func TestResolveFromLock_APIServerScriptEntryReplacesURLHolder(t *testing.T) {
+	content := []byte("#!/bin/sh\necho base api\n")
+	hash := fetch.ComputeSHA256(content)
+	root := t.TempDir()
+	require.NoError(t, fetch.CachePut(root, "https://example.com/scripts/api.sh", content))
+
+	entry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
+		{Field: "api_servers[0].script", URL: "https://example.com/scripts/api.sh", SHA256: hash},
+	}}
+	newHarness := func(script string) *harness.Harness {
+		return &harness.Harness{
+			APIServers:             []harness.APIServer{{Name: "api", Script: script}},
+			AllowedRemoteResources: []string{"https://example.com/"},
+		}
+	}
+
+	h := newHarness("https://example.com/scripts/api.sh#sha256=" + hash)
+	_, err := resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.False(t, harness.IsURL(h.APIServers[0].Script), "the URL holder is replaced by the cached copy")
+	info, err := os.Stat(h.APIServers[0].Script)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&0o111, "a replaced api server script is executable")
+
+	h = newHarness("/work/scripts/api.sh")
+	_, err = resolveFromLock(h, entry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
+	require.NoError(t, err)
+	assert.Equal(t, "/work/scripts/api.sh", h.APIServers[0].Script,
+		"a local path the lock entry does not name is left alone")
 }

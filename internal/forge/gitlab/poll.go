@@ -252,6 +252,36 @@ func (pc *PollClient) ListMergeRequestDiffVersions(ctx context.Context, owner, r
 	return result, nil
 }
 
+// ListMergeRequestCommits returns every commit of the given merge request
+// in the order the merge request commits API returns them.
+func (pc *PollClient) ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]poll.Commit, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.Commit
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/merge_requests/%d/commits?per_page=%d&page=%d",
+			proj, mrIID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list merge request commits page %d: %w", page, err)
+		}
+
+		var raw []poll.Commit
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode merge request commits page %d: %w", page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
+}
+
 // ListResourceLabelEvents returns all resource label events for the
 // given issue in ascending ID order.
 func (pc *PollClient) ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]poll.ResourceLabelEvent, error) {
@@ -341,6 +371,46 @@ func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo st
 		return fmt.Errorf("create note on merge request !%d: %w", mrIID, err)
 	}
 	return nil
+}
+
+// CreateIssueNote posts a note on an issue, independent of the client's
+// WithNoteTarget configuration.
+func (pc *PollClient) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "issues", issueIID, body); err != nil {
+		return fmt.Errorf("create note on issue #%d: %w", issueIID, err)
+	}
+	return nil
+}
+
+// ListPipelineJobs returns every job of the given pipeline, with the raw
+// GitLab status, failure_reason and started_at the poller's agent-run
+// retry check reads. Results are paginated; all pages are fetched.
+func (pc *PollClient) ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]poll.PipelineJob, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.PipelineJob
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/pipelines/%d/jobs?per_page=%d&page=%d",
+			proj, pipelineID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		var raw []poll.PipelineJob
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
 }
 
 // GetIssue returns a single issue by its project-scoped IID.

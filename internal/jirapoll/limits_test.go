@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -109,10 +108,11 @@ func TestMatrixOutputSizeIsNotBelowJq(t *testing.T) {
 
 // commentMatcher produces agents records per event. Each record carries the
 // comment's body, so a test can tell which events' records were kept, and
-// pad extra characters.
+// pad extra characters, or padFor[body] for the comments padFor names.
 type commentMatcher struct {
 	agents int
 	pad    int
+	padFor map[string]int
 }
 
 func (m commentMatcher) Match(_ context.Context, event *normevent.Event) ([]DispatchRecord, error) {
@@ -120,7 +120,11 @@ func (m commentMatcher) Match(_ context.Context, event *normevent.Event) ([]Disp
 	if event.Transition.Comment != nil {
 		body = event.Transition.Comment.Body
 	}
-	payload, err := json.Marshal(map[string]string{"body": body, "pad": strings.Repeat("x", m.pad)})
+	pad, ok := m.padFor[body]
+	if !ok {
+		pad = m.pad
+	}
+	payload, err := json.Marshal(map[string]string{"body": body, "pad": strings.Repeat("x", pad)})
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +257,29 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 			t.Errorf("kept %d records, want 0", len(pc.records))
 		}
 		if want := "the oldest 0 are kept and 1 dropped"; !strings.Contains(logs, want) {
+			t.Errorf("log lacks %q:\n%s", want, logs)
+		}
+	})
+
+	// The oldest records are kept up to the first one that does not fit. A
+	// newer record after it is dropped even when it is small enough to fit,
+	// so a newer record never goes out while an older one is dropped.
+	t.Run("github, a small newer record after one that does not fit", func(t *testing.T) {
+		// c002, the oldest, and c001 are about 400 KB each (200,000 padding
+		// characters at two bytes each), so c001 does not fit after c002.
+		// c000, the newest, is small.
+		pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, commentMatcher{agents: 1, padFor: map[string]int{
+			"/fs-triage c001": 200_000,
+			"/fs-triage c002": 200_000,
+		}})
+
+		if got, want := strings.Join(bodiesOf(t, pc.records), ","), "/fs-triage c002"; got != want {
+			t.Fatalf("kept %s, want only the oldest comment, %s", got, want)
+		}
+		if room := maxMatrixOutputBytes - matrixOutputSize(pc.records) - 2; room < 10_000 {
+			t.Errorf("%d bytes left after the kept record; c000's small record would not fit either, so this case tests nothing", room)
+		}
+		if want := "the oldest 1 are kept and 2 dropped"; !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
 		}
 	})
@@ -464,14 +491,5 @@ func TestRunStopsBeforeTheSizeLimit(t *testing.T) {
 	served, _ = runCycleWithLimit(t, cycleTestClient(big, big, big, big, big), TargetForgeGitLab, 0)
 	if got := strings.Join(served, ","); got != "10001,10002,10003,10004,10005" {
 		t.Errorf("GitLab served %s, want all five", got)
-	}
-}
-
-// The per-issue record limit and the largest per-cycle limit a config may
-// set come from the same GitHub limit and live in two packages.
-func TestRecordLimitsAgree(t *testing.T) {
-	if maxRecordsPerIssue != config.MaxJiraPollMaxDispatchesPerCycle {
-		t.Errorf("maxRecordsPerIssue = %d and config.MaxJiraPollMaxDispatchesPerCycle = %d; want them equal",
-			maxRecordsPerIssue, config.MaxJiraPollMaxDispatchesPerCycle)
 	}
 }

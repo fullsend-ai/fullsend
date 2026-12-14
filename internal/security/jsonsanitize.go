@@ -2,11 +2,13 @@ package security
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -193,13 +195,24 @@ func SanitizeJSONDocument(doc []byte, p *Pipeline) ([]byte, []Finding, error) {
 	if !IsJSONDocument(doc) {
 		return doc, nil, nil
 	}
+	return sanitizeJSONDocument(doc, p, nil)
+}
+
+// sanitizeJSONDocument processes validated JSON. The JSONL caller can collect
+// the original decoded view and its leaf bounds without decoding and
+// normalizing each record twice.
+func sanitizeJSONDocument(doc []byte, p *Pipeline, collectDecoded func(string, [][2]int)) ([]byte, []Finding, error) {
 	// A BOM is framing rather than content: the token walk cannot parse it, and
 	// every return below puts it back, so it is stripped once here.
 	body := bytes.TrimPrefix(doc, utf8BOM)
 	// A private-key block whose markers sit in different leaves fails the
 	// document closed before the walk rewrites anything: the walk would mask a
 	// marker under a sensitive key and leave the body for the backstop to miss.
-	if precheckSplitPEM(body) {
+	view, bounds := decodedLeafView(body)
+	if collectDecoded != nil {
+		collectDecoded(view, bounds)
+	}
+	if precheckSplitPEM(view, bounds) {
 		return restoreBOM(doc, []byte(failClosedSplitPEMJSON)), []Finding{{
 			Scanner:  "secret_redactor",
 			Name:     "private_key",
@@ -255,6 +268,8 @@ var splitPEMBlockRe = regexp.MustCompile(privateKeyPattern)
 // marker, and normalized like the leaf scan, so a marker hidden with an
 // invisible or fullwidth character does too. The newline separator is one a
 // PEM block tolerates, and keeps unrelated leaves from gluing into a match.
+// This view does not reconstruct a marker split inside a fixed token. Once a
+// marker pair is recognized, body chunk size does not affect removal.
 func decodedLeafView(doc []byte) (string, [][2]int) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.UseNumber()
@@ -291,14 +306,217 @@ func decodedLeafView(doc []byte) (string, [][2]int) {
 // which the rebuilt-document backstop sees only the body, and a marker written
 // with a JSON escape or an invisible character only reads as a marker once
 // decoded and normalized. A block inside one leaf is left to the walk.
-func precheckSplitPEM(doc []byte) bool {
-	view, bounds := decodedLeafView(doc)
+//
+// Unlike the cross-record check, this pairs a stray BEGIN in one leaf with the
+// END of a complete block in another leaf, so such a document fails closed as
+// on main. Masking contained blocks here would let a decoy BEGIN and END in one
+// leaf hide the END that closes a real block started in another leaf, and main
+// fails that case closed.
+func precheckSplitPEM(view string, bounds [][2]int) bool {
 	for _, match := range splitPEMBlockRe.FindAllStringIndex(view, -1) {
 		if first, last := matchLeafRange(match, bounds); first < 0 || first != last {
 			return true
 		}
 	}
 	return false
+}
+
+// maskContainedPEMBlocks returns view with every private-key block that lies
+// inside one segment overwritten with spaces of the same length, so the
+// bounds stay valid. SanitizeJSONLines passes the leaves of JSON records and
+// whole text records as segments: the record's own scan already redacts a
+// block one leaf or text line contains. Masking it stops a stray marker
+// elsewhere, such as a truncated key or a BEGIN line quoted in prose, from
+// pairing with it and failing every clean record in between closed. Markers
+// outside a contained block stay visible, so a block that really crosses
+// records still matches, including when another complete block sits between
+// its markers. Segments are leaves, not whole JSON records, so a BEGIN in one
+// leaf is never absorbed into a "contained" match with a later leaf's block.
+//
+// A leaf or text record holding a decoy BEGIN followed by the END of a block
+// that started in an earlier record reads as one contained block, so the
+// earlier record's BEGIN is left unpaired. unterminatedKeyRecords covers that
+// case when key body lines follow the unpaired BEGIN.
+//
+// The result is a single copy of view, which the caller matches in place.
+func maskContainedPEMBlocks(view string, bounds [][2]int) []byte {
+	masked := []byte(view)
+	for _, b := range bounds {
+		for _, m := range splitPEMBlockRe.FindAllIndex(masked[b[0]:b[1]], -1) {
+			for i := b[0] + m[0]; i < b[0]+m[1]; i++ {
+				masked[i] = ' '
+			}
+		}
+	}
+	return masked
+}
+
+// pemBeginRe and pemEndRe match one private-key marker on its own.
+var (
+	pemBeginRe = regexp.MustCompile(pemBeginMarker)
+	pemEndRe   = regexp.MustCompile(pemEndMarker)
+)
+
+// hexOnlyLineRe matches a line of hex digits only, such as a git or SHA-256
+// hash. PEM base64 of 40 or more characters almost always holds a letter
+// outside a-f, so such a line is not counted as key body.
+var hexOnlyLineRe = regexp.MustCompile(`\A[0-9A-Fa-f]+\z`)
+
+// minUnterminatedKeyBodyLine and maxUnterminatedKeyBodyLine bound a line that
+// counts as private-key body after an unpaired BEGIN. PEM wraps the body at 64
+// characters (some tools at 76), so a real key has at least one line in this
+// range. A word in prose is shorter, and a signature, encrypted blob or image
+// in a tool record is longer, so neither counts.
+const (
+	minUnterminatedKeyBodyLine = 40
+	maxUnterminatedKeyBodyLine = 76
+)
+
+// opensshKeyMagic is the base64 opening of an OpenSSH private key body
+// ("openssh-key-v1").
+var opensshKeyMagic = []byte("b3BlbnNzaC1rZXktdjE")
+
+// maxDERKeyLength bounds the DER length looksLikeDERKey accepts; real private
+// keys are well under it.
+const maxDERKeyLength = 16 << 10
+
+// looksLikeDERKey reports whether a long base64 line opens like a private-key
+// body: the OpenSSH magic, or a DER SEQUENCE header whose declared length
+// covers the whole line. That covers every DER key form (RSA, EC of any curve,
+// PKCS#8, Ed25519) without a list of prefixes. A signature, encrypted blob or
+// image rarely decodes to such a header with a matching length, so it is not
+// counted.
+func looksLikeDERKey(line []byte) bool {
+	if bytes.HasPrefix(line, opensshKeyMagic) {
+		return true
+	}
+	var hdr [6]byte
+	if _, err := base64.StdEncoding.Decode(hdr[:], line[:8]); err != nil || hdr[0] != 0x30 {
+		return false
+	}
+	var total int
+	switch l := hdr[1]; {
+	case l < 0x80:
+		total = 2 + int(l)
+	case l == 0x81 && hdr[2] >= 0x80:
+		total = 3 + int(hdr[2])
+	case l == 0x82 && hdr[2] != 0:
+		total = 4 + (int(hdr[2])<<8 | int(hdr[3]))
+	default:
+		return false
+	}
+	// An unwrapped body decodes to the whole SEQUENCE; a first chunk of a body
+	// split across records decodes to less. Either way the declared length is
+	// at least what the line holds.
+	return total >= len(line)*3/4-2 && total <= maxDERKeyLength
+}
+
+// isKeyBodyLine reports whether line, already trimmed, reads as PEM body:
+// base64 only, not hex only, and at least minUnterminatedKeyBodyLine long.
+// A longer line than maxUnterminatedKeyBodyLine counts only when long is set
+// (a body right after BEGIN whose line breaks were removed, or a chunk that
+// continues a body already found) or when it opens like a key body
+// (looksLikeDERKey).
+func isKeyBodyLine(line []byte, long bool) bool {
+	if len(line) < minUnterminatedKeyBodyLine || !keyBodyLineRe.Match(line) || hexOnlyLineRe.Match(line) {
+		return false
+	}
+	return len(line) <= maxUnterminatedKeyBodyLine || long || looksLikeDERKey(line)
+}
+
+// hasKeyBodyLine reports whether segment holds a PEM-shaped body line. With
+// afterBegin set, segment starts right after a BEGIN marker, and its first
+// non-blank line may also be a joined body of any length. With continuing set,
+// a body was already found in an earlier record of the run, so any line of
+// body characters at least minUnterminatedKeyBodyLine long counts.
+func hasKeyBodyLine(segment []byte, afterBegin, continuing bool) bool {
+	first := true
+	for len(segment) > 0 {
+		end := bytes.IndexByte(segment, '\n')
+		if end < 0 {
+			end = len(segment)
+		}
+		line := bytes.TrimSpace(segment[:end])
+		if end < len(segment) {
+			segment = segment[end+1:]
+		} else {
+			segment = nil
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if isKeyBodyLine(line, continuing || (afterBegin && first)) {
+			return true
+		}
+		first = false
+	}
+	return false
+}
+
+// unterminatedKeyRecords returns, for each record holding a BEGIN marker left
+// unpaired in the masked view (no END after it pairs, and no contained block
+// absorbed it), the range of records from that record through the run of
+// consecutive records that carry key body. Such a block is not redacted by any
+// record's own scan, which needs both markers, so its body would otherwise
+// ship. The text after the BEGIN in its own record counts too. The scan goes
+// record by record, so object keys and other short fields around a body value
+// do not stop it, and it stops at the first record with no body line, which
+// bounds the records it can remove. A BEGIN with no body after it, such as a
+// quoted marker line, returns nothing, so clean records stay.
+//
+// A BEGIN inside a crossing match (crossing holds their spans, in order) is
+// skipped, since its END paired and those records are handled. The check is by
+// position, not by record, so a second key that starts after a crossing key's
+// END in the same record is still scanned. So is a BEGIN whose next
+// visible END is in the same record: with leaf-scope masking that END is in
+// another leaf, so the record's own check has already failed it closed with
+// the split-key reason. The run also stops before the record holding the next
+// visible END. Each record is scanned at most once.
+//
+// Out of scope: output shaped on purpose to slip past a pattern match, such as
+// a key cut into chunks shorter than minUnterminatedKeyBodyLine, records of
+// noise between body records, or a re-encoded key. main does not catch these
+// either, and widening the scan to do so would remove clean records again.
+func unterminatedKeyRecords(view []byte, records [][2]int, crossing [][2]int) [][2]int {
+	recordAt := func(pos int) int {
+		return sort.Search(len(records), func(i int) bool { return records[i][1] > pos })
+	}
+	// Collect END positions once, so the per-BEGIN lookup stays logarithmic
+	// on input with many markers.
+	ends := pemEndRe.FindAllIndex(view, -1)
+	var ranges [][2]int
+	scanned := -1
+	for _, m := range pemBeginRe.FindAllIndex(view, -1) {
+		first := recordAt(m[0])
+		if first >= len(records) || first <= scanned {
+			continue
+		}
+		if c := sort.Search(len(crossing), func(i int) bool { return crossing[i][1] > m[0] }); c < len(crossing) && crossing[c][0] <= m[0] {
+			continue
+		}
+		stop := len(records)
+		if next := sort.Search(len(ends), func(i int) bool { return ends[i][0] >= m[1] }); next < len(ends) {
+			if ends[next][0] < records[first][1] {
+				continue
+			}
+			stop = recordAt(ends[next][0])
+		}
+		last := -1
+		if hasKeyBodyLine(view[m[1]:records[first][1]], true, false) {
+			last = first
+		}
+		scanned = first
+		for r := first + 1; r < stop && r-first <= maxKeyBodyLines; r++ {
+			if !hasKeyBodyLine(view[records[r][0]:records[r][1]], false, last >= 0) {
+				break
+			}
+			scanned, last = r, r
+		}
+		if last >= 0 {
+			ranges = append(ranges, [2]int{first, last})
+		}
+	}
+	return ranges
 }
 
 // matchLeafRange returns the first and last leaf whose bounds overlap the
@@ -352,13 +570,20 @@ func redactJSONOutput(clean []byte, p *Pipeline) ([]byte, []Finding) {
 // preserving the record framing so every line stays independently parseable.
 // A secret that spans a record boundary cannot be redacted without rewriting
 // that framing, so the records it covers are replaced with valid fail-closed
-// markers and every other record is left as sanitized. The error is always nil,
-// as for SanitizeJSONDocument.
+// markers and every other record is left as sanitized. A private-key block
+// that one record fully contains is left to that record's scan and never pairs
+// with a marker in another record (see maskContainedPEMBlocks). A BEGIN and an
+// END that sit in different records with no contained block absorbing either
+// still pair, however far apart, and every record between them fails closed.
+// The error is always nil, as for SanitizeJSONDocument.
 func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	var (
-		out      bytes.Buffer
-		findings []Finding
-		spans    []recordSpan
+		out           bytes.Buffer
+		findings      []Finding
+		spans         []recordSpan
+		decoded       strings.Builder
+		decodedBounds [][2]int // one per nonblank record
+		maskBounds    [][2]int // leaves of JSON records, whole text records
 	)
 	for len(content) > 0 {
 		line := content
@@ -377,20 +602,27 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 		}
 		trimmed := bytes.TrimSpace(line)
 		start := out.Len()
+		decodedStart := decoded.Len()
 		switch {
 		case len(trimmed) == 0:
 			out.Write(line)
 		case IsJSONDocument(trimmed):
-			// SanitizeJSONDocument fails closed instead of returning an error.
-			record, recordFindings, _ := SanitizeJSONDocument(trimmed, p)
+			record, recordFindings, _ := sanitizeJSONDocument(trimmed, p, func(view string, leaves [][2]int) {
+				for _, leaf := range leaves {
+					maskBounds = append(maskBounds, [2]int{decodedStart + leaf[0], decodedStart + leaf[1]})
+				}
+				decoded.WriteString(view)
+			})
 			findings = append(findings, recordFindings...)
 			if len(recordFindings) > 0 {
 				out.Write(record)
 			} else {
 				out.Write(line)
 			}
-			spans = append(spans, recordSpan{start: start, end: out.Len()})
 		default:
+			// Use the original text, before the per-record scan rewrites it.
+			decoded.WriteString(decodedViewNormalizer.Scan(string(line)).Sanitized)
+			maskBounds = append(maskBounds, [2]int{decodedStart, decoded.Len()})
 			res := p.Scan(string(line))
 			if len(res.Findings) > 0 {
 				findings = append(findings, res.Findings...)
@@ -398,7 +630,11 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 			} else {
 				out.Write(line)
 			}
+		}
+		if len(trimmed) > 0 {
 			spans = append(spans, recordSpan{start: start, end: out.Len()})
+			decodedBounds = append(decodedBounds, [2]int{decodedStart, decoded.Len()})
+			decoded.WriteByte('\n')
 		}
 		if carriageReturn {
 			out.WriteByte('\r')
@@ -412,19 +648,72 @@ func SanitizeJSONLines(content []byte, p *Pipeline) ([]byte, []Finding, error) {
 	// Rescan the rebuilt stream only for whole-value secrets, the only kind
 	// that can cross a record boundary. Value patterns already ran per record;
 	// over encoded bytes they would match a placeholder plus escapes (#5705).
-	//
-	// The stream is scanned as encoded, so two cross-record cases are left to
-	// #10084's decoded view: a marker written as a JSON escape, and a marker
-	// under a sensitive key that its own record already masked.
 	stream := p.scanWholeValueSecrets(string(rebuilt))
-	if len(stream.Findings) == 0 {
+	affected := make([]bool, len(spans))
+	encodedChanged := len(stream.Findings) > 0 && !bytes.Equal(rebuilt, []byte(stream.Sanitized))
+	if encodedChanged {
+		original := make([]string, len(spans))
+		for i, span := range spans {
+			original[i] = string(rebuilt[span.start:span.end])
+		}
+		affected = affectedRecords(original, jsonlRecords([]byte(stream.Sanitized)))
+	}
+	findings = append(findings, stream.Findings...)
+
+	// Check the original decoded records too: an escaped marker is invisible
+	// to the encoded scan, and a sensitive field may have masked a marker.
+	// found drives the finding and added the output: an encoded match may
+	// already cover the same records, and the private key must still be
+	// reported then.
+	found, unterminated, added := false, false, false
+	var crossing [][2]int
+	view := maskContainedPEMBlocks(decoded.String(), maskBounds)
+	for _, match := range splitPEMBlockRe.FindAllIndex(view, -1) {
+		first := sort.Search(len(decodedBounds), func(i int) bool { return decodedBounds[i][1] > match[0] })
+		last := sort.Search(len(decodedBounds), func(i int) bool { return decodedBounds[i][0] >= match[1] }) - 1
+		if first < last {
+			crossing = append(crossing, [2]int{match[0], match[1]})
+			found = true
+			for i := first; i <= last; i++ {
+				added = added || !affected[i]
+				affected[i] = true
+			}
+		}
+	}
+	// A BEGIN left unpaired, for example because a later record's decoy
+	// block absorbed its END, still fails its body's records closed.
+	for _, r := range unterminatedKeyRecords(view, decodedBounds, crossing) {
+		for i := r[0]; i <= r[1]; i++ {
+			if !affected[i] {
+				unterminated, added = true, true
+				affected[i] = true
+			}
+		}
+	}
+	if unterminated {
+		findings = append(findings, Finding{
+			Scanner:  "secret_redactor",
+			Name:     "private_key",
+			Severity: "critical",
+			Detail:   "Unterminated private key block; output removed",
+		})
+	}
+	encodedPrivateKey := false
+	for _, f := range stream.Findings {
+		encodedPrivateKey = encodedPrivateKey || f.Name == "private_key"
+	}
+	if found && !encodedPrivateKey {
+		findings = append(findings, Finding{
+			Scanner:  "secret_redactor",
+			Name:     "private_key",
+			Severity: "critical",
+			Detail:   "Private key block spans JSON records; output removed",
+		})
+	}
+	if !encodedChanged && !added {
 		return rebuilt, findings, nil
 	}
-	// Every finding a single record could account for was handled above: a
-	// within-record whole-value secret is caught by SanitizeJSONDocument. What
-	// remains spans a record boundary.
-	findings = append(findings, stream.Findings...)
-	return failClosedRecordSpans(rebuilt, spans, stream), findings, nil
+	return failClosedRecordSpans(rebuilt, spans, affected), findings, nil
 }
 
 // recordSpan is the byte range of one non-empty JSONL record in the rebuilt
@@ -433,34 +722,18 @@ type recordSpan struct {
 	start, end int
 }
 
-// failClosedRecordSpans replaces the records a whole-stream redaction changed
-// with a fail-closed marker and copies the rest through unchanged. Each
-// remaining match spans a record boundary; aligning the original records with
-// the redacted stream (see alignRecords) finds the records it covered, so
-// clean records between two matches survive, duplicates included.
-func failClosedRecordSpans(stream []byte, spans []recordSpan, scan ScanResult) []byte {
-	sanitized := []byte(scan.Sanitized)
-	if bytes.Equal(stream, sanitized) {
-		// The scan reported a finding without changing a byte, so no record can
-		// be shown to be affected and none can be replaced without discarding
-		// content the scan itself kept.
-		return stream
-	}
-
-	original := make([]string, len(spans))
-	for i, span := range spans {
-		original[i] = string(stream[span.start:span.end])
-	}
-	affected := affectedRecords(original, jsonlRecords(sanitized))
-
+// failClosedRecordSpans replaces the affected records and copies the rest
+// through unchanged, including blank lines and newline framing.
+func failClosedRecordSpans(stream []byte, spans []recordSpan, affected []bool) []byte {
 	var out bytes.Buffer
 	cursor := 0
 	for i, span := range spans {
 		out.Write(stream[cursor:span.start])
+		record := stream[span.start:span.end]
 		if affected[i] {
-			out.WriteString(failClosedCrossRecordJSON)
+			out.Write(restoreBOM(bytes.TrimSpace(record), []byte(failClosedCrossRecordJSON)))
 		} else {
-			out.WriteString(original[i])
+			out.Write(record)
 		}
 		cursor = span.end
 	}

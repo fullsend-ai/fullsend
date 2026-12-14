@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -253,7 +254,7 @@ func githubClientTargetsServer(baseURL, server string) bool {
 	if api == "" {
 		api = "https://api.github.com"
 	}
-	return githubAPIURLForServer(server, api) != ""
+	return githubAPIURLForServer(server, normalizeInstanceURL(api)) != ""
 }
 
 // gitlabClientTargetsServer reports whether the GitLab client built for a
@@ -270,8 +271,21 @@ func gitlabClientTargetsServer(baseURL, server string) bool {
 	return normalizeInstanceURL(raw) == server
 }
 
-// normalizeInstanceURL lowercases an instance URL and drops trailing
-// slashes, so equivalent spellings compare equal.
+// normalizeInstanceURL lowercases an instance URL, drops trailing slashes,
+// and drops an explicit default port (:443 for https, :80 for http), so
+// equivalent spellings compare equal.
 func normalizeInstanceURL(u string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return u
+	}
+	if (parsed.Scheme == "https" && parsed.Port() == "443") || (parsed.Scheme == "http" && parsed.Port() == "80") {
+		parsed.Host = parsed.Hostname()
+		if strings.Contains(parsed.Host, ":") {
+			parsed.Host = "[" + parsed.Host + "]"
+		}
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	return u
 }

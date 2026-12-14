@@ -680,8 +680,10 @@ discovery setting: the managed config from `repos.yaml` layered over its
 Discovery is enabled by `tracker.jira.poll.enabled: true`, which is
 normalized in memory to the `jira` entity source, or by a Jira entity source
 with `discovery` enabled (the default). Agent `entities` bindings do not
-affect it: the `jira-poll` driver is an event poller that forwards each event
-to the agents whose triggers accept it. The Jira site, project, and query are
+affect it: the `jira-poll` driver is an event poller that forwards each event,
+except a comment, which starts no agent on Jira
+([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)), to the
+agents whose triggers accept it. The Jira site, project, and query are
 read only from that configuration. No flag or environment variable supplies
 them. Install does not rewrite the configuration: migrating `tracker` is a
 separate, explicit step.
@@ -925,6 +927,74 @@ No fullsend code reads the signing key yet. For the whole lifecycle, see
 fullsend repos install acme/api --rotate-trace-signing-key
 ```
 
+### GitLab runner tag overlap
+
+In short: if the control runner tags would also let a job run on the agent
+(sandbox) runners, `repos install` warns.
+
+`repos install` warns when every entry in `gitlab.control_runner_tags` is also
+in `gitlab.agent_runner_tags`. GitLab runs a job only on a runner that has all
+of the job's tags, so when the control tags are a subset of the agent tags,
+control-plane jobs (the polls and the dispatcher) can land on the sandbox runner
+fleet. Every control job then pays the full sandbox setup, and agent jobs queue
+behind polls. Point `control_runner_tags` at general-purpose runners or a
+separate control fleet.
+
+The check is a conservative heuristic. It compares only the configured tags and
+cannot see the tags each runner is registered with. It assumes the sandbox
+runners carry no tags beyond `agent_runner_tags`. A sandbox runner with extra
+tags (for example `[shared, sandbox, general]`) could also take control jobs
+when the control tags only partly overlap the agent tags, and no warning is
+printed in that case.
+
+A partial overlap does not warn. With control tags `[shared, general]` and agent
+tags `[shared, sandbox]`, a control job needs a runner tagged both `shared` and
+`general`, and the agent runners lack `general`. The warning names the control
+tags.
+
+The check is a warning, not an error, because some instances have no other
+runner pool. Install continues either way. No overlap warning is printed when
+either list is empty. An unset `control_runner_tags` renders `tags: []`
+(untagged) and never inherits the agent tags. [`repos status`](#repos-status)
+reports the same condition.
+
+### GitLab control runner tags unset
+
+`repos install` also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not. In that case the agent job keeps its tags,
+but control-plane jobs (the polls and the dispatcher) render with `tags: []`
+(untagged). On a runner fleet that is entirely tag-restricted with no untagged
+pool, those jobs never start, or they land on a shared runner without fullsend
+tooling. The agent job keeps working, so the failure is easy to miss. Set
+`control_runner_tags` to the tag of the runners that should run control jobs:
+
+```bash
+fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'
+```
+
+The check looks for a runner that can take untagged jobs, once per selected
+GitLab project, and warns only when there is none:
+
+1. It reads the project's `shared_runners_enabled` and `group_runners_enabled`
+   settings (`GET /projects/:id`).
+2. It lists the runners available to the project (`GET /projects/:id/runners`).
+   It skips runners that are offline or paused, instance runners while shared
+   runners are disabled, and group runners while group runners are disabled.
+3. It reads each remaining runner (`GET /runners/:id`) until one has
+   `run_untagged` set, and stops at the first.
+
+If such a runner exists, nothing is printed for the project. If none exists,
+the warning says that no runner available to that project accepts untagged
+jobs, so the poll and dispatcher jobs will never start. If the lookup fails
+(an API error or a 403), the warning falls back to the conditional text above,
+printed once. The calls need only project Maintainer access. When no GitLab
+project is selected, the conditional warning is printed without a lookup.
+
+The check is a warning, not an error, because untagged control jobs are the
+intended default on instances with a general-purpose untagged runner pool.
+Install continues either way. [`repos status`](#repos-status) runs the same
+check.
+
 ### Flags
 
 Install flags supply only secrets and sensitive provisioning inputs, local vendoring artifacts, and controls for one run. None of their values is written to `repos.yaml`. Persistent settings live in the manifest; the flags that used to set them were removed (see [Removed configuration flags](#removed-configuration-flags-breaking)).
@@ -996,8 +1066,13 @@ For GitLab repos, `repos install` also provisions the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path: a pipeline trigger token (`FULLSEND_TRIGGER_TOKEN`) and webhook secret
 (`FULLSEND_WEBHOOK_SECRET`), both stored as protected, masked CI/CD variables,
-plus a project webhook for issue, merge request, and comment events that
-triggers a pipeline on the protected default branch. The step is deferred (and
+plus a project webhook for merge request and comment events, and for issue
+events unless both triage and code are explicitly disabled
+([Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to)),
+that triggers a pipeline on the protected default branch. Install also writes
+the Poller and Analyst user IDs to the protected `FULLSEND_GITLAB_BOT_USER_IDS`
+variable on every run, which lets the dispatcher job end early for comments
+those accounts wrote. The step is deferred (and
 reported) until the dispatcher is on the default branch, that branch is
 protected, and `ci_pipeline_variables_minimum_override_role=no_one_allowed` is
 verified. The polling schedules stay in place as the backstop: they keep
@@ -1894,6 +1969,19 @@ reason, and its `.fullsend/config.yaml` is reported as drift rather than
 current. JSON output carries the same result in `config_compatibility`
 (`compatible`, `incompatible`, or `unknown`), `config_compatibility_reason`,
 and `config_schema_ref`.
+
+When every `gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`,
+status prints a `WARNING:` line naming the control tags (see
+[GitLab runner tag overlap](#gitlab-runner-tag-overlap)). JSON output carries
+it in `warnings`. The warning does not count as drift and does not change the
+exit code.
+
+When `gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not,
+status looks for a runner that accepts untagged jobs for each selected GitLab
+project and prints a `WARNING:` line for each project that has none, or the
+conditional warning once when the lookup fails (see
+[GitLab control runner tags unset](#gitlab-control-runner-tags-unset)). It is
+reported in `warnings` the same way and does not count as drift.
 
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 

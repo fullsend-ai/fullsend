@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -296,26 +297,35 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 }
 
 func TestNew(t *testing.T) {
+	wantMax := config.DefaultJiraPollMaxDispatchesPerCycle
+	wantWindow := time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	mc := newMockClient()
 	p := New(mc, nil, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if p.opts.MaxDispatchesPerCycle != 100 {
-		t.Errorf("MaxDispatchesPerCycle = %d, want default 100", p.opts.MaxDispatchesPerCycle)
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
+	}
 	// A limit below zero gets the default too. Otherwise every read would
 	// start past its deadline, and a cycle would stop before its first issue.
-	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second})
-	if p.opts.MaxDispatchesPerCycle != 100 {
-		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the default 100", p.opts.MaxDispatchesPerCycle)
+	// A window below zero would make a search Jira rejects, updated >= "--1h".
+	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour})
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow below zero = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 }
 
@@ -1707,7 +1717,18 @@ func TestWindowJQL(t *testing.T) {
 		{name: "newest change first", query: `project = "PROJ" ORDER BY updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated DESC`, warn: true},
 		{name: "newest change first, lowercase alias and a second key", query: `project = "PROJ" order by updatedDate desc, key`, want: `(project = "PROJ") AND updated >= "-24h" order by updatedDate desc, key`, warn: true},
 		{name: "oldest change first", query: `project = "PROJ" ORDER BY updated ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC`},
-		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`},
+		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`, warn: true},
+		{name: "updated without a direction and a second key", query: `project = "PROJ" ORDER BY updatedDate, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedDate, key`, warn: true},
+		{name: "oldest change first and a second key", query: `project = "PROJ" ORDER BY updated ASC, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC, key`},
+		{name: "a field whose name starts with updated", query: `project = "PROJ" ORDER BY updatedBy DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedBy DESC`},
+		{name: "a quoted field name", query: `project = "PROJ" ORDER BY "updated" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" DESC`, warn: true},
+		{name: "a single-quoted alias without a direction", query: `project = "PROJ" ORDER BY 'updatedDate'`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updatedDate'`, warn: true},
+		{name: "a single-quoted field name", query: `project = "PROJ" ORDER BY 'updated' DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updated' DESC`, warn: true},
+		{name: "a quoted alias with no space around it", query: `project = "PROJ" ORDER BY"updatedDate"DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY"updatedDate"DESC`, warn: true},
+		{name: "oldest change first, quoted", query: `project = "PROJ" ORDER BY "updated" ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" ASC`},
+		{name: "a quoted field whose name starts with updated", query: `project = "PROJ" ORDER BY "updatedBy" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updatedBy" DESC`},
+		{name: "a space before the comma", query: `project = "PROJ" ORDER BY updated , key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated , key`, warn: true},
+		{name: "tabs and newlines between the words", query: "project = \"PROJ\" ORDER\tBY\nupdated\nDESC", want: "(project = \"PROJ\") AND updated >= \"-24h\" ORDER\tBY\nupdated\nDESC", warn: true},
 		{name: "another order", query: `project = "PROJ" ORDER BY created DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY created DESC`},
 		{name: "updated as a later key", query: `project = "PROJ" ORDER BY priority, updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY priority, updated DESC`},
 		{name: "order by inside quotes", query: `summary ~ "order by updated desc"`, want: `(summary ~ "order by updated desc") AND updated >= "-24h" ORDER BY updated ASC`},
@@ -2109,6 +2130,47 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	// re-flood on cycle two.
 	if !result.maxSeen.Equal(recent) {
 		t.Errorf("maxSeen = %v, want %v (latest activity overall, regardless of backfill window)", result.maxSeen, recent)
+	}
+}
+
+// The window's length is a setting (ADR 0085, Decision item 2). With a
+// 72-hour window, a first poll reads a comment 48 hours old and a lastCheck
+// 48 hours old is kept; a lastCheck older than the window is floored at 72
+// hours. TestWindowJQL covers the search.
+func TestBackfillWindowLength(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	inside := now.Add(-48 * time.Hour)
+	mc := newMockClient()
+	mc.comments["PROJ-1"] = []jira.Comment{
+		{ID: "1", Created: inside.Format(jiraTimeLayout), Author: jira.User{AccountID: "human"}},
+	}
+	p := New(mc, nil, Options{
+		TargetRepo:              "acme/platform",
+		JiraBaseURL:             "https://acme.atlassian.net",
+		JiraProjects:            []string{"PROJ"},
+		FirstPollBackfillWindow: 72 * time.Hour,
+	})
+
+	issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Created: now.Add(-96 * time.Hour).Format(jiraTimeLayout)}}
+	result, err := p.detectChanges(context.Background(), issue, time.Time{})
+	if err != nil {
+		t.Fatalf("detectChanges() error: %v", err)
+	}
+	if len(result.events) != 1 || result.events[0].CommentID != "1" {
+		t.Errorf("first poll events = %+v, want only the comment 48 hours old", result.events)
+	}
+
+	for key, stored := range map[string]time.Time{"PROJ-2": inside, "PROJ-3": now.Add(-96 * time.Hour)} {
+		if err := p.advanceLastCheck(context.Background(), key, stored); err != nil {
+			t.Fatalf("seed lastCheck for %s: %v", key, err)
+		}
+	}
+	if got, err := p.readLastCheck(context.Background(), "PROJ-2"); err != nil || !got.Equal(inside) {
+		t.Errorf("lastCheck inside the window = %v, %v; want %v unchanged", got, err, inside)
+	}
+	floor := now.Add(-72 * time.Hour)
+	if got, err := p.readLastCheck(context.Background(), "PROJ-3"); err != nil || got.Sub(floor).Abs() > time.Minute {
+		t.Errorf("lastCheck before the window = %v, %v; want it floored at about %v", got, err, floor)
 	}
 }
 
@@ -2797,17 +2859,11 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "group-member-user",
-				AccountType: "atlassian",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "group-member-user", "ready-for-triage", now),
 	}
+	// Not a first poll, so the label is the issue's only new event.
+	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
 	dir := t.TempDir()
 	outputPath := filepath.Join(dir, "dispatches.json")
@@ -2844,8 +2900,8 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 	}
 
 	// The stub matcher produces an agent="triage" record for every event.
-	// Verify at least one dispatch was produced (the comment from
-	// group-member-user). Role verification is done above via
+	// Verify at least one dispatch was produced (the label
+	// group-member-user added). Role verification is done above via
 	// roleMembership; the matcher stub does not carry actor-level payload.
 	var foundTriage bool
 	for _, d := range dispatches {
@@ -2895,13 +2951,8 @@ func TestRunPerActorGroupResolution_HighestPriorityWins(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dual-group-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dual-group-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -2956,13 +3007,8 @@ func TestRunPerActorGroupResolution_DirectPlusGroupPriority(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dev-and-admin-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dev-and-admin-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3011,13 +3057,8 @@ func TestRunPerActorGroupResolution_NoGroupMatch(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "outsider-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "outsider-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3081,25 +3122,10 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "direct-user", AccountType: "atlassian"},
-		},
-		{
-			ID:      "2",
-			Body:    "/fs-triage go too",
-			Created: now.Add(1 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-fail", AccountType: "atlassian"},
-		},
-		{
-			ID:      "3",
-			Body:    "/fs-triage also go",
-			Created: now.Add(2 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-ok", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "direct-user", "ready-for-triage", now),
+		authTestLabelAdded("2", "group-user-fail", "ready-for-triage", now.Add(1*time.Second)),
+		authTestLabelAdded("3", "group-user-ok", "ready-for-triage", now.Add(2*time.Second)),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3148,13 +3174,8 @@ func TestRunPerActorGroupResolution_AllActorsAPIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "unknown-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "unknown-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3187,8 +3208,8 @@ func TestPoller_DispatchesStructuredEventPayload(t *testing.T) {
 		},
 	}
 
-	if err := p.writeDispatches(outputPath); err != nil {
-		t.Fatalf("writeDispatches: %v", err)
+	if err := WriteDispatchFile(outputPath, p.dispatches); err != nil {
+		t.Fatalf("WriteDispatchFile: %v", err)
 	}
 
 	content, err := os.ReadFile(outputPath)

@@ -2,6 +2,7 @@ package agentnew
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/harness"
+	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
@@ -273,19 +275,24 @@ func TestValidationLoopIsOptional(t *testing.T) {
 	}
 }
 
-// TestCheckOutputIsCalledByAbsolutePath is the #9943 pin: codex and OpenCode
-// runs do not have /sandbox/workspace/bin on PATH, so the generated agent
-// must call fullsend-check-output by absolute path in both the instruction
-// and the Bash allowlist, on every runtime, and mention it not at all
-// without --validation-loop.
-func TestCheckOutputIsCalledByAbsolutePath(t *testing.T) {
+// TestCheckOutputCommandPerRuntime is the #9943 pin: codex runs do not have
+// /sandbox/workspace/bin on PATH and pi matches allowlist paths as written, so
+// claude, codex and pi agents call fullsend-check-output by absolute path in
+// both the instruction and the Bash allowlist. OpenCode accepts only bare
+// program names and its hook adapter puts /sandbox/workspace/bin on PATH, so
+// OpenCode agents use the bare name. Without --validation-loop it is not
+// mentioned at all.
+func TestCheckOutputCommandPerRuntime(t *testing.T) {
 	const abs = "/sandbox/workspace/bin/fullsend-check-output"
 	for _, tc := range []struct {
 		name string
 		opts func() Options
+		want string
 	}{
-		{"claude", func() Options { return testOptions("lint-docs", "triage") }},
-		{"codex", func() Options { return testCodexOptions("lint-docs", "triage") }},
+		{"claude", func() Options { return testOptions("lint-docs", "triage") }, abs},
+		{"codex", func() Options { return testCodexOptions("lint-docs", "triage") }, abs},
+		{"pi", func() Options { o := testOptions("lint-docs", "triage"); o.Runtime = "pi"; return o }, abs},
+		{"opencode", func() Options { o := testOptions("lint-docs", "triage"); o.Runtime = "opencode"; return o }, "fullsend-check-output"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := tc.opts()
@@ -295,14 +302,21 @@ func TestCheckOutputIsCalledByAbsolutePath(t *testing.T) {
 				t.Fatal(err)
 			}
 			md := string(fileByPath(t, files, "agents/lint-docs.md").Data)
-			if !strings.Contains(md, "Bash(gh,jq,"+abs+")") {
-				t.Errorf("Bash allowlist must list %s:\n%s", abs, md)
+			if !strings.Contains(md, "Bash(gh,jq,"+tc.want+")") {
+				t.Errorf("Bash allowlist must list %s:\n%s", tc.want, md)
 			}
-			if !strings.Contains(md, "run `"+abs+" \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`") {
-				t.Errorf("instruction must call %s by absolute path:\n%s", abs, md)
+			if !strings.Contains(md, "run `"+tc.want+" \"$FULLSEND_OUTPUT_DIR/agent-result.json\"`") {
+				t.Errorf("instruction must call %s:\n%s", tc.want, md)
 			}
-			if n, m := strings.Count(md, "fullsend-check-output"), strings.Count(md, abs); n != m {
-				t.Errorf("found %d mentions of fullsend-check-output but only %d by absolute path:\n%s", n, m, md)
+			if n, m := strings.Count(md, "fullsend-check-output"), strings.Count(md, tc.want); n != m {
+				t.Errorf("found %d mentions of fullsend-check-output but only %d as %s:\n%s", n, m, tc.want, md)
+			}
+			if tc.want != abs {
+				for _, f := range files {
+					if strings.Contains(string(f.Data), abs) {
+						t.Errorf("%s must not name %s:\n%s", f.Path, abs, f.Data)
+					}
+				}
 			}
 
 			opts.ValidationLoop = false
@@ -314,6 +328,31 @@ func TestCheckOutputIsCalledByAbsolutePath(t *testing.T) {
 				t.Errorf("fullsend-check-output must not appear without --validation-loop:\n%s", md)
 			}
 		})
+	}
+}
+
+// TestRenderedAgentPassesRuntimeBootstrapChecks runs every runtime x
+// --validation-loop agent through the checks that runtime's Bootstrap applies,
+// so the generator cannot emit an agent its runtime refuses.
+func TestRenderedAgentPassesRuntimeBootstrapChecks(t *testing.T) {
+	for _, runtime := range []string{"claude", "codex", "pi", "opencode"} {
+		for _, loop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/validation-loop=%t", runtime, loop), func(t *testing.T) {
+				opts := testOptions("lint-docs", "triage")
+				if runtime == "codex" {
+					opts = testCodexOptions("lint-docs", "triage")
+				}
+				opts.Runtime = runtime
+				opts.ValidationLoop = loop
+				files, err := Render(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := agentruntime.ValidateAgentDefinition(runtime, fileByPath(t, files, "agents/lint-docs.md").Data); err != nil {
+					t.Errorf("%s Bootstrap would reject the generated agent: %v", runtime, err)
+				}
+			})
+		}
 	}
 }
 

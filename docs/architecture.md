@@ -61,6 +61,7 @@ sole supported installation model
 - Reusable workflows: each repository's `fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` (`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml`), which runs every agent stage as an inline job; the only standalone stage workflow is `reusable-prioritize.yml`, called by the explicit prioritize thin caller. The per-org thin stage callers and `reusable-{code,fix,review,retro,triage}.yml` were removed with per-org mode (the per-org architecture described in the linked ADRs is historical and deprecated). Infrastructure patches ship once upstream and propagate to all repositories without re-install ([ADR 0031](ADRs/0031-reusable-workflows-for-action-installed-distribution.md)). **Vendoring** (`vendor: true` in `repos.yaml` for `repos install`, `--vendor` for `github setup`; [ADR 0047](ADRs/0047-vendored-installs-with-vendor-flag.md)) commits workflows and agent content at install time; layered installs (default) fetch upstream at runtime.
 - Event-driven stage dispatch: eliminate `workflow_dispatch` + `gh workflow run` fan-out from the (now removed per-org) `dispatch.yml` in favor of synchronous `workflow_call` so the dispatched run stays linked to the caller ([ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
 - Multi-repo management: a `fullsend repos` subcommand group with a declarative `repos.yaml` manifest for managing per-repo installations at scale — install, convergence (provision, sync, upgrade), status, and uninstall across repos and orgs ([ADR 0057](ADRs/0057-repos-management.md), [ADR 0074](ADRs/0074-repos-command-consolidation.md)).
+- Apply of `repos.yaml` on merge (GitHub): `repos install` adds a managed workflow that calls a reusable workflow at the `fullsend_ref` of the repository, which must resolve to an immutable reviewed commit. The workflow writes a dry run on pull requests that change `repos.yaml`. On a default-branch push, it runs `repos install` with a token from a mint `installer` role. The mint gives `write` only to that upstream workflow, for the calling repository only. Privileged apply requires an enforcing branch protection rule or ruleset with code-owner review and stale-approval dismissal, and a trusted verifier outside the installer job confirms the effective bypass state before every write issuance; apply fails closed without either. A scheduled `repos status` shows drift. Install sends its own `repos.yaml` changes as a pull request, and secrets are not in git. GitLab token rotation and Forgejo are open. Decided, not yet implemented ([ADR 0101](ADRs/0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md)).
 - Declarative managed repository configuration: every repository in `repos.yaml` has a canonical managed `.fullsend/config.yaml` (no `config` key is needed), resolved from `defaults.config`, then `github.config` or `gitlab.config`, then the repository entry's `config` (each accepts every per-repo field, including `runtime` and `allowed_remote_resources`, except `trace_context`, which only a concrete repository entry accepts), and `.fullsend/config.base.yaml` is managed too: it must match the declared `config_base` preset, or not exist when none resolves. An undeclared base stops the run before any write; a markerless overlay stops only that repository (reported as failed, nothing written to it) while the other repositories converge. Every managed write compares the current effective configuration with the proposed overlay over the proposed preset through the runtime accessor chain and rejects an implicit relaxation ([ADR 0122](ADRs/0122-declarative-repo-configuration.md)).
 - Dispatch version-skew resolution: per-repo `reusable-dispatch.yml` inlines stage workflow jobs directly, eliminating `@v0` references to `reusable-{stage}.yml` ([ADR 0062](ADRs/0062-dispatch-version-skew.md)).
 - Ready-made configuration presets: `fullsend github setup --config <path-or-url>` commits the preset unchanged as `.fullsend/config.base.yaml` and writes any explicitly-passed persistent setup flags (`--runtime`, `--agents`, `--mint-url`, `--inference-*`) into `.fullsend/config.yaml`, overriding matching preset values; a stub overlay is written only when no persistent flags are passed. Setup warns when an explicit flag restates the inherited base or compiled default, because that overlay pin will not receive later lower-layer updates. `fullsend repos install` converges the same preset through `defaults.config_base` / per-repo `config_base` in `repos.yaml` (optional `sha256`, `none` to disable inheritance), replacing `.fullsend/config.base.yaml` wholesale without clobbering `.fullsend/config.yaml`; install separately converges `.fullsend/config.yaml` from the manifest for every manifest repository (ADR 0122). Shared-infrastructure presets will reduce per-adopter enrollment (target state): mint via `job_workflow_ref` trust per [ADR 0059](ADRs/0059-public-mint-mode-with-wildcard-allowlists.md); inference authorization model undecided ([ADR 0069](ADRs/0069-ready-made-configuration-presets.md); a preset can carry an inference gateway's `url` and `audience`, with per-repository enrollment enforced by the gateway, per [ADR 0137](ADRs/0137-inference-gateway-credential-route.md)); enrollment remains required until follow-on ADRs land.
@@ -394,7 +395,7 @@ flowchart TB
     CC["Claude Code\nclaude -p --agent\nhooks via --settings"]
     PI["pi\npi --print --mode json\nhooks via fullsend-hooks.js"]
     CX["codex\ncodex exec --json\nhooks via hooks.json + adapter"]
-    OC["opencode\nopencode run --format json\nno hooks yet (#7824)"]
+    OC["opencode\nopencode run --format json\nnative security-hook plugin"]
     DM["dummy\nscripted ops\n(behaviour tests)"]
     DP["dummy-playback\nplaylist replay\n(behaviour tests)"]
   end
@@ -422,7 +423,35 @@ flowchart TB
 
 **Decided (implementation):**
 
-- The `fullsend run` runner delegates in-sandbox agent execution to a `runtime.Runtime` interface; production orgs default to Claude Code, with [pi](https://github.com/earendil-works/pi) available as an opt-in second runtime (`runtime: pi`, Claude-on-Vertex through the same WIF credential path), [codex](https://github.com/openai/codex) as a third (`runtime: codex`, OpenAI models through a custom model provider whose bearer token comes from a runner-seeded file, or `gateway/` models through a runner-owned gateway provider ([ADR 0137](ADRs/0137-inference-gateway-credential-route.md)), with the sandbox tool hooks behind a translating adapter — [ADR 0099](ADRs/0099-codex-agent-runtime.md) and [ADR 0100](ADRs/0100-codex-sandbox-hooks.md)), and [OpenCode](https://github.com/anomalyco/opencode) as a fourth (`runtime: opencode`, Claude-on-Vertex through the same WIF credential path; read-only agents only until the security-hook plugin adapter in [unbound-force#515](https://github.com/unbound-force/unbound-force/issues/515) lands). Runtime selection is configured per repo with `runtime:` in `.fullsend/config.yaml` (per-agent `runtime`/`model`/`effort`/`subagents` on the agent's `agents:` entry sit above it and below the `--runtime`/`--model`/`--effort` flags and `FULLSEND_*` variables, [ADR 0091](ADRs/0091-per-agent-runtime-model-effort.md)) and resolved via `runtime.ResolveForAgent()`. Test-only runtimes — **dummy** (scripted operations) and **dummy-playback** (playlist-based replay of canned results) — execute in the real OpenShell sandbox for behaviour tests without inference. Bootstrap uses a portable `BootstrapInput` interface with optional extensions such as `SandboxHooksBootstrap` for the runtime-neutral sandbox tool hooks ([ADR 0090](ADRs/0090-runtime-neutral-sandbox-hooks-contract.md)); runtimes declare further capabilities through small optional interfaces (`DebugLogNamer`, `ContextBridger`) rather than `Name()` checks in the runner. Transcript and debug artifact handling use a separate `TranscriptHandler` interface. See [runtimes.md](runtimes.md) for the per-runtime security feature matrix required when adding a new backend.
+- The `fullsend run` runner delegates in-sandbox agent execution to a
+  `runtime.Runtime` interface; production orgs default to Claude Code, with
+  [pi](https://github.com/earendil-works/pi) available as an opt-in second
+  runtime (`runtime: pi`, Claude-on-Vertex through the same WIF credential
+  path), [codex](https://github.com/openai/codex) as a third (`runtime: codex`,
+  OpenAI models through a custom model provider whose bearer token comes from a
+  runner-seeded file, or `gateway/` models through a runner-owned gateway
+  provider ([ADR 0137](ADRs/0137-inference-gateway-credential-route.md)), with
+  the sandbox tool hooks behind a translating adapter — [ADR 0099](ADRs/0099-codex-agent-runtime.md)
+  and [ADR 0100](ADRs/0100-codex-sandbox-hooks.md)), and
+  [OpenCode](https://github.com/anomalyco/opencode) as a fourth
+  (`runtime: opencode`, Claude-on-Vertex through the same WIF credential path;
+  native security-hook plugin on version 1.19.1, with security enabled for
+  every role). Runtime selection is configured per repo with `runtime:` in
+  `.fullsend/config.yaml` (per-agent `runtime`/`model`/`effort`/`subagents` on
+  the agent's `agents:` entry sit above it and below the
+  `--runtime`/`--model`/`--effort` flags and `FULLSEND_*` variables,
+  [ADR 0091](ADRs/0091-per-agent-runtime-model-effort.md)) and resolved via
+  `runtime.ResolveForAgent()`. Test-only runtimes — **dummy** (scripted
+  operations) and **dummy-playback** (playlist-based replay of canned
+  results) — execute in the real OpenShell sandbox for behaviour tests without
+  inference. Bootstrap uses a portable `BootstrapInput` interface with optional
+  extensions such as `SandboxHooksBootstrap` for the runtime-neutral sandbox
+  tool hooks ([ADR 0090](ADRs/0090-runtime-neutral-sandbox-hooks-contract.md));
+  runtimes declare further capabilities through small optional interfaces
+  (`DebugLogNamer`, `ContextBridger`) rather than `Name()` checks in the runner.
+  Transcript and debug artifact handling use a separate `TranscriptHandler`
+  interface. See [runtimes.md](runtimes.md) for the per-runtime security feature
+  matrix required when adding a new backend.
 - Harness `overlays:` ([ADR 0088](ADRs/0088-cel-guarded-overlays.md)) will be
   able to set any harness field except `base`, `trigger`, `overlays`, `slug`,
   `role`, and `forge`. An overlay that sets a guarded field (any field except
@@ -443,6 +472,10 @@ flowchart TB
   ([ADR 0158](ADRs/0158-overlays-may-grant-runtime-fetch-within-the-config-allowlist.md)).
   Decided, not yet implemented.
 - Plugins are runtime-scoped harness resources: a harness declares `plugins:` as one list of directories in its own repository (same trust and fetch path as skills), and each entry's format decides which runtime loads it — a `plugin.json` bundle is Claude Code's, a directory pi's `-e` loader resolves is uploaded and loaded after a tree-hash preflight computed from the host copy. Each runtime names and skips the entries in the other format, so the list survives a runtime switch. Because `--no-extensions` plus explicit `-e` closes the set of code that can register tools, no per-tool declaration is needed ([ADR 0094](ADRs/0094-pi-extensions-are-harness-resources.md)).
+- Pi agents select native extension tools by exact registered name from vetted
+  harness extensions. Missing or ambiguous selections fail before inference;
+  empty selections exclude all extension tools. Child runs retain the parent's
+  permission intersection. See [Pi tool selection](runtimes/pi.md#extension-tools-and-tools).
 - The runner-owned native Codex child policy covers collaboration V1 and V2.
   Bootstrap requires the `Agent` tool, harness security and a direct-route
   parent selecting V1 or V2 in the bundled model catalog (absent means V1);
@@ -581,33 +614,35 @@ The existing design principle is that [the repo is the coordinator](problems/age
   as webhooks ([ADR 0063](ADRs/0063-polling-based-work-discovery.md)). Initial
   scope is per-repo mode only. The `jira-poll` driver no longer uses those
   locks (see the next item).
-- Jira poll candidate selection (target state): one poller per repository
-  reads every issue that changed within the backfill window
-  (`tracker.jira.poll.backfill_window_hours`, default 24), oldest change
+- Jira poll candidate selection: one poller per repository reads every issue
+  that changed within the backfill window (`poll.backfill_window_hours` on
+  `connections.jira` or `tracker.jira`, default 24), oldest change
   first unless the configured query sets its own order, skips issues whose
   Jira `updated` is not newer than their
   per-repository checkpoint, and dispatches up to
-  `tracker.jira.poll.max_dispatches_per_cycle` records per cycle (default 100,
+  `poll.max_dispatches_per_cycle` records per cycle (default 100,
   at most 250) within a five-minute cycle limit, with no row limit on the
   candidate pool, no random pick, and no per-issue lock
   ([ADR 0085](ADRs/0085-serve-every-changed-jira-issue.md), partially
   superseding [ADR 0063](ADRs/0063-polling-based-work-discovery.md) and
   [ADR 0160](ADRs/0160-spend-jira-poll-slots-only-on-candidates-with-new-activity.md)).
-- On Jira, a person asks for an agent by label only (target state): typed
-  commands do not start agents there for now, and fullsend removes the label
-  when it starts the run or refuses the request. Triage still starts by
-  itself when a person opens or edits an issue
+- On Jira, a person asks for an agent by label only: comments, typed
+  commands such as `/fs-code` included, do not start agents there for now.
+  Triage still starts by itself when a person opens or edits an issue.
+  Fullsend removes the label when it starts the run, so asking again is
+  adding the label again; in the target state it also removes the label when
+  it refuses the request
   ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
-  `authorization:`. With no `jira` entry, every Jira event resolves through the
-  admin-only project role roster. The entry lists Jira groups and account IDs
-  for the `write` and `triage` roles, which are authoritative for slash
-  commands and other non-label events, and Jira label-added events are
-  authorized by Jira's Edit Issues permission by default. With an entry, the
-  roster is loaded only for slash commands without lists or under
-  `labels: project_roles` (which, with no lists, resolves every event through
-  the roster, as with no entry)
+  `authorization:`. With no `jira` entry, every Jira event but a comment, which
+  needs no role, resolves through the admin-only project role roster. The entry
+  lists Jira groups and account IDs for the `write` and `triage` roles, which
+  are authoritative for the other non-label events, and Jira label-added events
+  are authorized by Jira's Edit Issues permission by default. With an entry,
+  the roster is loaded only under `labels: project_roles` (which, with no
+  lists, resolves every event but a comment through the roster, as with no
+  entry)
   ([ADR 0153](ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
   Running the `jira-poll` driver with no `jira` entry is deprecated: the
   poller warns at start, and a later release requires the entry, with the
@@ -880,8 +915,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   protocol.
 - Is GitHub's event system sufficient for forge-native duplicate protection, or
   do we need additional coordination beyond label/state conventions and agent
-  idempotency? (Jira polling per ADR 0063 uses entity-property locks and runner
-  lock refresh, which ADR 0085 removes for the `jira-poll` driver in favor of
+  idempotency? (Jira polling per ADR 0063 used entity-property locks and runner
+  lock refresh, which ADR 0085 removed for the `jira-poll` driver in favor of
   one poller per repository; ADR 0165 chooses an operation journal for
   recoverable effects, while adapter implementation and external-system
   guarantees remain open.)

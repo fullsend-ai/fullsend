@@ -58,6 +58,9 @@ func resourceKey(event RoutableEvent) string {
 // The /fs-fix-stop control stage returns early: the router has already
 // authorized the actor, and applyFixStop applies the fullsend-no-fix
 // label and posts a confirmation note instead of creating a pipeline.
+// A bot-triggered fix stage whose merge request has reached the bot
+// iteration cap also returns early, without a pipeline (see
+// fixBotCapReached).
 func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event RoutableEvent, ne *dispatch.NormalizedEvent) error {
 	// /fs-fix-stop routes to a control stage, not an agent. Applying the
 	// label here (rather than launching a pipeline) is what gives GitLab
@@ -66,7 +69,24 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		return p.applyFixStop(ctx, owner, repo, event)
 	}
 
-	payload, err := buildEventPayload(event, ne)
+	// A bot-triggered fix run past the bot iteration cap would only start a
+	// job that pre-fix.sh stops before the agent runs. Skip the pipeline,
+	// tell a human once, and return nil so the caller records the event as
+	// handled and does not replay it. pre-fix.sh stays the final guard.
+	if stage == fixStage {
+		if reached, limit, fixCommits := p.fixBotCapReached(ctx, owner, repo, event); reached {
+			log.Printf("  → skipping fix for !%d: %d fix-agent commit(s) reach the bot iteration cap of %d", event.IID, fixCommits, limit)
+			p.noteFixCapReached(ctx, owner, repo, event, limit, fixCommits)
+			return nil
+		}
+	}
+
+	// The payload's is_bot decides bot vs human trigger in the fix job. Use
+	// the same resolved classification as the cap gate above (isBotEvent),
+	// not the raw API flag, which the GitLab Notes API omits.
+	payloadEvent := event
+	payloadEvent.IsBot = p.isBotEvent(event)
+	payload, err := buildEventPayload(payloadEvent, ne)
 	if err != nil {
 		return fmt.Errorf("build event payload: %w", err)
 	}
@@ -142,10 +162,11 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		return fmt.Errorf("dispatch for %s/%s requires the typed pipeline-input contract in %s at ref %q; the legacy pipeline-variable dispatch path is no longer supported, so pin the repository's fullsend_ref to %s or later (or remove the pin) and rerun repos install", stage, rk, fullsendPipelineIncludePath, p.opts.PipelineRef, firstTypedDispatchRelease)
 	}
 
-	webURL, err := p.createAgentPipeline(ctx, owner, repo, stage, rk, variables)
+	pipelineID, webURL, err := p.createAgentPipeline(ctx, owner, repo, stage, rk, variables)
 	if err != nil {
 		return err
 	}
+	p.recordAgentRun(stage, event, ne, pipelineID, webURL, variables)
 
 	entityPrefix := "#"
 	if strings.HasPrefix(event.Type, "mr_") {
@@ -201,23 +222,24 @@ func (p *Poller) applyFixStop(ctx context.Context, owner, repo string, event Rou
 // pipeline inputs and creates the agent pipeline at p.opts.PipelineRef on
 // the selected route: the CI_JOB_TOKEN child-pipeline route when
 // ChildDispatchJobToken is set, otherwise the Poller API route. It returns
-// the created pipeline's web URL. Callers sign variables and confirm the
-// typed pipeline-input contract first.
-func (p *Poller) createAgentPipeline(ctx context.Context, owner, repo, stage, rk string, variables map[string]string) (string, error) {
+// the created pipeline's ID and web URL. Callers sign variables and confirm
+// the typed pipeline-input contract first.
+func (p *Poller) createAgentPipeline(ctx context.Context, owner, repo, stage, rk string, variables map[string]string) (int64, string, error) {
 	inputs, err := dispatchInputs(variables)
 	if err != nil {
-		return "", fmt.Errorf("build dispatch inputs for %s/%s: %w", stage, rk, err)
+		return 0, "", fmt.Errorf("build dispatch inputs for %s/%s: %w", stage, rk, err)
 	}
+	var pipelineID int64
 	var webURL string
 	if p.opts.ChildDispatchJobToken != "" {
-		_, webURL, err = p.client.CreateChildPipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, p.opts.ChildDispatchJobToken, inputs)
+		pipelineID, webURL, err = p.client.CreateChildPipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, p.opts.ChildDispatchJobToken, inputs)
 	} else {
-		_, webURL, err = p.client.CreatePipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, inputs)
+		pipelineID, webURL, err = p.client.CreatePipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, inputs)
 	}
 	if err != nil {
-		return "", fmt.Errorf("create pipeline for %s/%s: %w", stage, rk, err)
+		return 0, "", fmt.Errorf("create pipeline for %s/%s: %w", stage, rk, err)
 	}
-	return webURL, nil
+	return pipelineID, webURL, nil
 }
 
 // usesTypedDispatch reports whether the target repository's committed

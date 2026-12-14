@@ -152,8 +152,6 @@ func TestSlotAllocator_ReleaseReResolvesClient(t *testing.T) {
 		return p.clients[org], nil
 	}, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	s, _, err := a.Claim(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, a.Release(context.Background(), s), "release uses the freshly resolved client")
@@ -173,8 +171,6 @@ func TestSlotAllocator_ReleaseFallsBackToClaimClient(t *testing.T) {
 		return p.clients[org], nil
 	}, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	s, _, err := a.Claim(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, a.Release(context.Background(), s))
@@ -298,8 +294,6 @@ func TestSlotAllocator_LiveClientRateLimitDoesNotPinClaim(t *testing.T) {
 	client := gh.New("test-token").WithBaseURL(srv.URL)
 	a, err := newSlotAllocator(layout, func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	start := time.Now()
 	_, _, err = a.Claim(context.Background())
 	elapsed := time.Since(start)
@@ -334,8 +328,6 @@ func TestSlotAllocator_LiveClientTimeoutKeepsRetryAfter(t *testing.T) {
 	client := gh.New("test-token").WithBaseURL(srv.URL)
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	start := time.Now()
 	_, _, err = a.Claim(context.Background())
 	var capErr *CapacityError
@@ -371,7 +363,6 @@ func TestSlotAllocator_LiveClientThrottledListingMovesToNextOrg(t *testing.T) {
 	client := gh.New("test-token").WithBaseURL(srv.URL)
 	a, err := newSlotAllocator(layout, func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
 	a.shuffle = func([]Slot) {}
 
 	start := time.Now()
@@ -425,8 +416,6 @@ func TestSlotAllocator_LiveClientDeleteNotReplayedAfterServerError(t *testing.T)
 	client := gh.New("test-token").WithBaseURL(srv.URL)
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	s, _, err := a.Claim(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, a.Release(context.Background(), s))
@@ -507,8 +496,6 @@ func TestSlotAllocator_LiveClientRateLimitedDeleteRechecksOwnership(t *testing.T
 			})
 			a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 			require.NoError(t, err)
-			a.orgLock = nil
-
 			s, _, err := a.Claim(context.Background())
 			require.NoError(t, err)
 			require.NoError(t, a.Release(context.Background(), s), "a replaced repo counts as already released")
@@ -537,8 +524,6 @@ func TestSlotAllocator_LiveClientRateLimitedDeleteRetriesWhenStillOurs(t *testin
 	})
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	s, _, err := a.Claim(context.Background())
 	require.NoError(t, err)
 	require.NoError(t, a.Release(context.Background(), s))
@@ -580,8 +565,6 @@ func TestSlotAllocator_ReleaseGuardLookupFailureDeletesNothing(t *testing.T) {
 	})
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
-
 	s, _, err := a.Claim(context.Background())
 	require.NoError(t, err)
 	err = a.Release(context.Background(), s)

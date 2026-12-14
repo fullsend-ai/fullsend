@@ -1,0 +1,235 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/tracker"
+)
+
+// issueMoveResult is the JSON output of "fullsend issues move".
+type issueMoveResult struct {
+	SourceProject string `json:"source_project"`
+	SourceNumber  int    `json:"source_number"`
+	DestProject   string `json:"dest_project"`
+	DestNumber    int    `json:"dest_number,omitempty"`
+	DestURL       string `json:"dest_url,omitempty"`
+	Method        string `json:"method"`
+	DryRun        bool   `json:"dry_run,omitempty"`
+}
+
+// issuesMoveConfig holds the flags and test overrides for
+// "fullsend issues move".
+type issuesMoveConfig struct {
+	trackerName string
+	source      string
+	target      string
+	method      string
+	token       string
+	fullsendDir string
+	connection  string
+	dryRun      bool
+
+	testClient       tracker.Client
+	testWriter       io.Writer
+	testConfigReader config.PerRepoConfigReader
+	testForgeClient  func(trackerName, token, baseURL string) (tracker.Client, error)
+}
+
+func newIssuesMoveCmd() *cobra.Command {
+	var cfg issuesMoveConfig
+
+	cmd := &cobra.Command{
+		Use:   "move",
+		Short: "Move an issue to another GitHub or GitLab repository",
+		Long: `Moves an issue to another repository on the same tracker by
+creating a copy at the destination and closing the source with a
+cross-link (close-and-recreate). Comments and labels are not copied.
+
+Supported with --tracker github or gitlab. Native tracker transfers
+are not implemented; --method native is an error.
+
+--source is owner/repo#number (GitLab: the full project path, including
+subgroups). --target is the destination owner/repo.
+
+The destination must be allowed by the selected connection's
+allowed_targets, read from the config.yaml under --fullsend-dir (and the
+config.base.yaml it layers over). --connection selects a named
+connection of the --tracker kind; without it, the connection named after
+the tracker is used. GitHub allows listed repos and every repo of a
+listed org; GitLab allows listed projects and every project in a listed
+group or its subgroups. For GitHub and GitLab the source repository
+($GITHUB_REPOSITORY or $CI_PROJECT_PATH) is always allowed as a
+destination. A denied destination exits with status 12.
+
+A private issue is not moved into a public repository. A GitLab
+confidential issue is refused: destination create cannot preserve
+confidentiality. A GitHub pull request number is refused.
+
+--dry-run prints the plan as JSON without creating, commenting, or
+closing anything.`,
+		Example: `  fullsend issues move --tracker github --source acme/widgets#42 --target acme/gadgets --fullsend-dir .fullsend`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runIssuesMove(cmd.Context(), &cfg)
+		},
+	}
+
+	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github or gitlab (required unless a default is set via config)")
+	cmd.Flags().StringVar(&cfg.source, "source", "", "source issue as owner/repo#number (required)")
+	cmd.Flags().StringVar(&cfg.target, "target", "", "destination repository as owner/repo (required)")
+	cmd.Flags().StringVar(&cfg.method, "method", string(tracker.MoveMethodCloseAndRecreate), "move mechanism: close-and-recreate (default); native is not implemented")
+	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
+	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
+	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
+	cmd.Flags().BoolVar(&cfg.dryRun, "dry-run", false, "print the plan as JSON without moving the issue")
+	_ = cmd.MarkFlagRequired("source")
+	_ = cmd.MarkFlagRequired("target")
+
+	return cmd
+}
+
+func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
+	sourceProject, number, err := parseForgeIssueRef(cfg.source)
+	if err != nil {
+		return fmt.Errorf("invalid --source: %w", err)
+	}
+	targetProject := strings.TrimSpace(cfg.target)
+	if targetProject == "" {
+		return fmt.Errorf("--target must not be empty")
+	}
+
+	method, err := normalizeMoveMethod(cfg.method)
+	if err != nil {
+		return err
+	}
+
+	trackerName, err := resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return err
+	}
+	if trackerName != trackerGitHub && trackerName != trackerGitLab {
+		return fmt.Errorf("issues move is only supported with --tracker github or gitlab: %w", tracker.ErrNotSupported)
+	}
+	if !validForgeProject(trackerName, sourceProject) {
+		return fmt.Errorf("invalid --source project %q: %s", sourceProject, forgeProjectHint(trackerName))
+	}
+	if !validForgeProject(trackerName, targetProject) {
+		return fmt.Errorf("invalid --target %q: %s", targetProject, forgeProjectHint(trackerName))
+	}
+	if strings.EqualFold(sourceProject, targetProject) {
+		return fmt.Errorf("source and destination are the same project %q", sourceProject)
+	}
+
+	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return err
+	}
+	conn, err := selectIssueConnection(ec, trackerName, cfg.connection)
+	if err != nil {
+		return err
+	}
+	if err := checkForgeIssueTarget(trackerName, conn, targetProject); err != nil {
+		return err
+	}
+
+	if cfg.dryRun {
+		return writeMoveResult(cfg, issueMoveResult{
+			SourceProject: sourceProject,
+			SourceNumber:  number,
+			DestProject:   targetProject,
+			Method:        string(method),
+			DryRun:        true,
+		})
+	}
+
+	tc := cfg.testClient
+	if tc == nil {
+		newClient := newForgeTrackerClient
+		if cfg.testForgeClient != nil {
+			newClient = cfg.testForgeClient
+		}
+		tc, err = newClient(trackerName, cfg.token, conn.BaseURL)
+		if err != nil {
+			return err
+		}
+	}
+
+	mover, ok := tc.(tracker.Mover)
+	if !ok {
+		return fmt.Errorf("tracker %s client does not support moving issues: %w", trackerName, tracker.ErrNotSupported)
+	}
+
+	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)
+	if err != nil {
+		if tracker.IsDestCreateForbidden(err) {
+			return issueCreateRefused(trackerName, targetProject, err)
+		}
+		return fmt.Errorf("moving issue: %w", err)
+	}
+
+	return writeMoveResult(cfg, issueMoveResult{
+		SourceProject: moved.SourceProject,
+		SourceNumber:  moved.SourceNumber,
+		DestProject:   moved.DestProject,
+		DestNumber:    moved.DestNumber,
+		DestURL:       moved.DestURL,
+		Method:        string(moved.Method),
+	})
+}
+
+func writeMoveResult(cfg *issuesMoveConfig, result issueMoveResult) error {
+	w := cfg.testWriter
+	if w == nil {
+		w = os.Stdout
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(result)
+}
+
+func normalizeMoveMethod(method string) (tracker.MoveMethod, error) {
+	m := strings.TrimSpace(method)
+	if m == "" {
+		return tracker.MoveMethodCloseAndRecreate, nil
+	}
+	switch tracker.MoveMethod(m) {
+	case tracker.MoveMethodCloseAndRecreate:
+		return tracker.MoveMethodCloseAndRecreate, nil
+	case tracker.MoveMethodNative:
+		return "", fmt.Errorf("native issue move is not implemented; use --method %s: %w",
+			tracker.MoveMethodCloseAndRecreate, tracker.ErrNotSupported)
+	default:
+		return "", fmt.Errorf("--method %q must be %q or %q", method,
+			tracker.MoveMethodCloseAndRecreate, tracker.MoveMethodNative)
+	}
+}
+
+func forgeProjectHint(trackerName string) string {
+	if trackerName == trackerGitHub {
+		return "must be owner/repo for --tracker github"
+	}
+	return "must be a full project path (group/project) for --tracker gitlab"
+}
+
+// parseForgeIssueRef splits "owner/repo#number" (GitLab: the full project
+// path, then #number) into its project and a positive issue number.
+func parseForgeIssueRef(ref string) (string, int, error) {
+	ref = strings.TrimSpace(ref)
+	project, digits, ok := strings.Cut(ref, "#")
+	if !ok || strings.TrimSpace(project) == "" || digits == "" || strings.Contains(digits, "#") {
+		return "", 0, fmt.Errorf("issue ref %q must have the form owner/repo#number", ref)
+	}
+	number, err := strconv.Atoi(digits)
+	if err != nil || number <= 0 {
+		return "", 0, fmt.Errorf("issue ref %q must end in a positive issue number", ref)
+	}
+	return project, number, nil
+}

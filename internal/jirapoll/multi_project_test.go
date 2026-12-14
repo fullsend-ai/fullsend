@@ -275,13 +275,10 @@ func TestRun_MixedProjectRoleResolution(t *testing.T) {
 	mc.rosters["ALPHA"] = map[string]string{"dev": "Developers"}
 	mc.rosters["BETA"] = map[string]string{"dev": "Viewers", "lead": "Administrators"}
 	mc.searchResult = []jira.Issue{
-		multiProjectIssue("1", "ALPHA-1", now),
-		multiProjectIssue("2", "BETA-1", now),
-		multiProjectIssue("3", "ALPHA-2", now),
+		openedBy(multiProjectIssue("1", "ALPHA-1", now), "dev"),
+		openedBy(multiProjectIssue("2", "BETA-1", now), "dev"),
+		openedBy(multiProjectIssue("3", "ALPHA-2", now), "lead"),
 	}
-	mc.comments["ALPHA-1"] = []jira.Comment{authTestComment("10", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["BETA-1"] = []jira.Comment{authTestComment("20", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["ALPHA-2"] = []jira.Comment{authTestComment("30", "lead", "/fs-code go", now.Add(-10*time.Minute))}
 
 	m := newGateMatcher(harnessdispatch.AuthOptions{})
 	p := newTestPoller(mc, m, Options{
@@ -320,11 +317,9 @@ func TestRun_ProjectRosterFailureFailsClosedThenRetries(t *testing.T) {
 	mc.rosters["BETA"] = map[string]string{"dev": "Developers"}
 	mc.rosterErr["BETA"] = errAdminOnly
 	mc.searchResult = []jira.Issue{
-		multiProjectIssue("1", "ALPHA-1", now),
-		multiProjectIssue("2", "BETA-1", now),
+		openedBy(multiProjectIssue("1", "ALPHA-1", now), "dev"),
+		openedBy(multiProjectIssue("2", "BETA-1", now), "dev"),
 	}
-	mc.comments["ALPHA-1"] = []jira.Comment{authTestComment("10", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["BETA-1"] = []jira.Comment{authTestComment("20", "dev", "/fs-code go", now.Add(-10*time.Minute))}
 
 	opts := Options{
 		TargetRepo:   "acme/platform",
