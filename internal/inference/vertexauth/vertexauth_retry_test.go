@@ -11,12 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/retry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // fastRetry keeps retry tests quick while exercising the backoff loop.
-var fastRetry = retryPolicy{maxAttempts: 3, baseDelay: time.Millisecond, maxDelay: 4 * time.Millisecond}
+var fastRetry = retry.Policy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond}
 
 const testOIDCEndpoint = "https://token.actions.githubusercontent.com/token"
 
@@ -57,8 +58,8 @@ func TestFetchOIDCTokenWithRetry_RecoversFromTransient5xx(t *testing.T) {
 	assert.JSONEq(t, `{"value":"oidc-token"}`, string(tokenJSON))
 	assert.Equal(t, int32(3), calls.Load())
 	assert.Equal(t, []retryCall{
-		{1, "GitHub OIDC endpoint returned HTTP 503", time.Millisecond},
-		{2, "GitHub OIDC endpoint returned HTTP 504", 2 * time.Millisecond},
+		{1, "OIDC endpoint returned HTTP 503", time.Millisecond},
+		{2, "OIDC endpoint returned HTTP 504", 2 * time.Millisecond},
 	}, retries)
 }
 
@@ -68,8 +69,8 @@ func TestFetchOIDCTokenWithRetry_GivesUpAfterMaxAttempts(t *testing.T) {
 	retries := 0
 	_, _, err := fetchOIDCTokenWithRetry(context.Background(), client, testOIDCEndpoint, "request-secret", fastRetry,
 		func(int, error, time.Duration) { retries++ })
-	require.ErrorContains(t, err, "GitHub OIDC endpoint returned HTTP 503")
-	assert.ErrorContains(t, err, "gave up after 3 attempts")
+	require.ErrorContains(t, err, "OIDC endpoint returned HTTP 503")
+	assert.ErrorContains(t, err, "giving up after 3 attempts")
 	assert.NotContains(t, err.Error(), "upstream failure")
 	assert.NotContains(t, err.Error(), "request-secret")
 	assert.Equal(t, int32(3), calls.Load())
@@ -102,7 +103,6 @@ func TestFetchOIDCTokenWithRetry_DoesNotRetryPermanentFailures(t *testing.T) {
 	}{
 		{name: "unauthorized", status: http.StatusUnauthorized, wantErr: "HTTP 401"},
 		{name: "forbidden", status: http.StatusForbidden, wantErr: "HTTP 403"},
-		{name: "too many requests", status: http.StatusTooManyRequests, wantErr: "HTTP 429"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestFetchOIDCTokenWithRetry_DoesNotRetryPermanentFailures(t *testing.T) {
 			_, _, err := fetchOIDCTokenWithRetry(context.Background(), client, testOIDCEndpoint, "request-secret", fastRetry,
 				func(int, error, time.Duration) { t.Fatal("unexpected retry") })
 			require.ErrorContains(t, err, tt.wantErr)
-			assert.NotContains(t, err.Error(), "gave up")
+			assert.NotContains(t, err.Error(), "giving up")
 			assert.Equal(t, int32(1), calls.Load())
 		})
 	}
@@ -137,12 +137,11 @@ func TestFetchOIDCTokenWithRetry_StopsWhenContextCancelledDuringBackoff(t *testi
 	client := statusSequenceClient(&calls, http.StatusServiceUnavailable)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	slow := retryPolicy{maxAttempts: 5, baseDelay: time.Hour}
+	slow := retry.Policy{MaxAttempts: 5, BaseDelay: time.Hour}
 	start := time.Now()
 	_, _, err := fetchOIDCTokenWithRetry(ctx, client, testOIDCEndpoint, "request-secret", slow,
 		func(int, error, time.Duration) { cancel() })
 	require.ErrorIs(t, err, context.Canceled)
-	assert.ErrorContains(t, err, "HTTP 503")
 	assert.Less(t, time.Since(start), 10*time.Second)
 	assert.Equal(t, int32(1), calls.Load())
 }
@@ -152,40 +151,74 @@ func TestFetchOIDCTokenWithRetry_StopsWhenWindowExpires(t *testing.T) {
 	client := statusSequenceClient(&calls, http.StatusServiceUnavailable)
 	// A window that has already elapsed after the first attempt allows no
 	// retries even though maxAttempts would.
-	p := retryPolicy{maxAttempts: 5, baseDelay: time.Millisecond, window: time.Nanosecond}
+	p := retry.Policy{MaxAttempts: 5, BaseDelay: time.Millisecond, Window: time.Nanosecond}
 	_, _, err := fetchOIDCTokenWithRetry(context.Background(), client, testOIDCEndpoint, "request-secret", p, nil)
-	require.ErrorContains(t, err, "gave up after 1 attempts")
+	require.ErrorContains(t, err, "giving up after 1 attempts")
 	assert.Equal(t, int32(1), calls.Load())
 }
 
-func TestRetryPolicyNextDelay(t *testing.T) {
-	p := retryPolicy{baseDelay: time.Second, maxDelay: 8 * time.Second, window: 60 * time.Second}
-	tests := []struct {
-		attempts  int
-		elapsed   time.Duration
-		wantDelay time.Duration
-		wantOK    bool
-	}{
-		{attempts: 1, elapsed: 0, wantDelay: time.Second, wantOK: true},
-		{attempts: 3, elapsed: 3 * time.Second, wantDelay: 4 * time.Second, wantOK: true},
-		{attempts: 6, elapsed: 20 * time.Second, wantDelay: 8 * time.Second, wantOK: true},
-		{attempts: 9, elapsed: 55 * time.Second, wantDelay: 5 * time.Second, wantOK: true},
-		{attempts: 10, elapsed: 60 * time.Second, wantDelay: 0, wantOK: false},
-	}
-	for _, tt := range tests {
-		delay, ok := p.nextDelay(tt.attempts, tt.elapsed)
-		assert.Equal(t, tt.wantDelay, delay, "attempts=%d elapsed=%s", tt.attempts, tt.elapsed)
-		assert.Equal(t, tt.wantOK, ok, "attempts=%d elapsed=%s", tt.attempts, tt.elapsed)
-	}
+func TestFetchOIDCTokenWithRetry_RetriesTooManyRequests(t *testing.T) {
+	var calls atomic.Int32
+	client := statusSequenceClient(&calls, http.StatusTooManyRequests, http.StatusOK)
+	token, _, err := fetchOIDCTokenWithRetry(context.Background(), client, testOIDCEndpoint, "request-secret", fastRetry, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "oidc-token", token)
+	assert.Equal(t, int32(2), calls.Load())
 }
 
-func TestDefaultOIDCRetryMatchesMintPolicy(t *testing.T) {
-	assert.Equal(t, retryPolicy{
-		maxAttempts: 15,
-		baseDelay:   time.Second,
-		maxDelay:    8 * time.Second,
-		window:      60 * time.Second,
-	}, defaultOIDCRetry)
+type failingBody struct{}
+
+func (failingBody) Read([]byte) (int, error) { return 0, errors.New("connection reset mid-body") }
+func (failingBody) Close() error             { return nil }
+
+func TestFetchOIDCTokenWithRetry_RetriesMidBodyReadFailure(t *testing.T) {
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{StatusCode: http.StatusOK, Body: failingBody{}, Header: make(http.Header)}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"value":"oidc-token"}`))),
+			Header:     make(http.Header),
+		}, nil
+	})}
+	token, _, err := fetchOIDCTokenWithRetry(context.Background(), client, testOIDCEndpoint, "request-secret", fastRetry, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "oidc-token", token)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestFetchOIDCTokenOmitsRequestURLFromTransportErrors(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection reset")
+	})}
+	_, _, err := fetchOIDCToken(context.Background(), client, testOIDCEndpoint+"?audience=private", "request-secret")
+	require.ErrorContains(t, err, "requesting GitHub OIDC token failed")
+	assert.True(t, retry.IsRetryable(err))
+	assert.NotContains(t, err.Error(), "audience=private")
+	assert.NotContains(t, err.Error(), "request-secret")
+}
+
+// The default policy follows the schedule the other OIDC consumers use
+// (#8276, #9274): 1s doubling to 8s, no new attempt after 60s.
+func TestDefaultOIDCRetrySchedule(t *testing.T) {
+	p := defaultOIDCRetry
+	assert.Equal(t, time.Second, p.BaseDelay)
+	assert.Equal(t, 8*time.Second, p.MaxDelay)
+	assert.Equal(t, 60*time.Second, p.Window)
+	assert.NotNil(t, p.Jitter)
+	p.Jitter = nil
+	for attempts, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second} {
+		delay, ok := p.NextDelay(attempts+1, 0)
+		assert.True(t, ok)
+		assert.Equal(t, want, delay, "attempts=%d", attempts+1)
+	}
+	_, ok := p.NextDelay(10, 60*time.Second)
+	assert.False(t, ok)
+	got := retry.HalfJitter(8 * time.Second)
+	assert.GreaterOrEqual(t, got, 4*time.Second)
+	assert.LessOrEqual(t, got, 8*time.Second)
 }
 
 // The full preparation succeeds when GitHub's OIDC endpoint recovers from

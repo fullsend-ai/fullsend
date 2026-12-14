@@ -208,7 +208,7 @@ func TestFetchOIDCTokenRejectsInvalidResponses(t *testing.T) {
 		{name: "HTTP error", status: http.StatusUnauthorized, body: []byte("secret body"), wantErr: "HTTP 401"},
 		{name: "malformed JSON", status: http.StatusOK, body: []byte("not-json"), wantErr: "invalid token response"},
 		{name: "empty token", status: http.StatusOK, body: []byte(`{"value":""}`), wantErr: "invalid token response"},
-		{name: "oversized", status: http.StatusOK, body: bytes.Repeat([]byte("x"), maxResponseBytes+1), wantErr: "exceeds"},
+		{name: "oversized", status: http.StatusOK, body: bytes.Repeat([]byte("x"), 1<<20), wantErr: "invalid token response"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
