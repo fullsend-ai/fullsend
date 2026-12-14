@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -287,6 +289,24 @@ func TestRunStallTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSubagentLivenessTick_MatchesThePiExtension: the stall floor is built on
+// subagentLivenessTick, a copy of a constant in the pi Agent extension that no
+// compiler ties to it. Read the JavaScript, so that a bump on either side
+// alone fails here and not as a parent killed between ticks.
+func TestSubagentLivenessTick_MatchesThePiExtension(t *testing.T) {
+	t.Parallel()
+
+	src, err := os.ReadFile(filepath.Join("..", "runtime", "pi_extension", "fullsend-agent.js"))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^const DEFAULT_LIVENESS_MS = ([0-9_]+);`).FindSubmatch(src)
+	require.NotNil(t, m, "fullsend-agent.js no longer declares DEFAULT_LIVENESS_MS as a numeric constant")
+	ms, err := strconv.Atoi(strings.ReplaceAll(string(m[1]), "_", ""))
+	require.NoError(t, err)
+
+	assert.Equal(t, time.Duration(ms)*time.Millisecond, subagentLivenessTick,
+		"subagentLivenessTick must equal DEFAULT_LIVENESS_MS in fullsend-agent.js")
 }
 
 // TestNoteStalledRun: a stall verdict has to reach both the console and
