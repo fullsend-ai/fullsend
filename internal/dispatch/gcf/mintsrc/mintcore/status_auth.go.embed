@@ -58,10 +58,9 @@ func (h *Handler) authenticateStatus(ctx context.Context, r *http.Request) (*sta
 	if ghErr == nil {
 		return &statusAuthResult{}, nil
 	}
-	if !errors.Is(ghErr, errStatusAuthSkip) {
-		// Real rejection — 401 immediately, no fall-through.
+	rejected := !errors.Is(ghErr, errStatusAuthSkip)
+	if rejected {
 		log.Printf("GitHub status validator rejected request: %v", ghErr)
-		return nil, withAuthReason(authReasonStatusValidator, errors.New("authentication failed"))
 	}
 
 	if errors.Is(oidcErr, errOIDCKeysUnavailable) {
@@ -70,8 +69,13 @@ func (h *Handler) authenticateStatus(ctx context.Context, r *http.Request) (*sta
 		// user token never gets as far as the key fetch). Only a
 		// successful validator above authenticates the request; here it
 		// is refused with errOIDCKeysUnavailable so the handler answers
-		// 503 and the client retries.
+		// 503 and the client retries, even when the validator rejected
+		// the OIDC token as a GitHub user token.
 		return nil, withAuthReason(authFailureReason(oidcErr), fmt.Errorf("authentication failed: %w", errOIDCKeysUnavailable))
+	}
+	if rejected {
+		// Real rejection — 401 immediately, no fall-through.
+		return nil, withAuthReason(authReasonStatusValidator, errors.New("authentication failed"))
 	}
 	// No validator applied: the OIDC failure is the reason.
 	return nil, withAuthReason(authFailureReason(oidcErr), errors.New("authentication failed"))
