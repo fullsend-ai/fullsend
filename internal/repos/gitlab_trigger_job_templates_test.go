@@ -194,7 +194,7 @@ func TestTriggerExtraWork_ExtendsAndReferenceResolution(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got := triggerExtraWorkProblemForSource([]byte(tc.ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, tc.shared)
+			got := triggerExtraWorkProblemForSource([]byte(tc.ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, tc.shared, nil)
 			if tc.want == "" {
 				assert.Empty(t, got)
 				return
@@ -208,7 +208,7 @@ func TestTriggerExtraWork_ExtendsAndReferenceResolution(t *testing.T) {
 // The unevaluable diagnostic names the extends construct that blocked the
 // scan, instead of the generic "cannot be evaluated" text.
 func TestTriggerExtraWork_UnresolvedExtendsNamesTheConstruct(t *testing.T) {
-	got := triggerExtraWorkProblemForSource([]byte("test-tox:\n  script: [x]\n  extends: [.base]\n"), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil)
+	got := triggerExtraWorkProblemForSource([]byte("test-tox:\n  script: [x]\n  extends: [.base]\n"), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil, nil)
 
 	assert.Equal(t, `the committed .gitlab-ci.yml has job "test-tox" whose extends target ".base" is not defined in the same file (templates from includes are not resolved), so its exclusion from trigger pipelines cannot be established; add rules to it that reject $CI_PIPELINE_SOURCE == "trigger" pipelines (Fullsend does not edit user-owned jobs)`, got)
 }
@@ -308,7 +308,7 @@ func TestTriggerExtraWork_SharedExtendsDAGResolvesOnce(t *testing.T) {
 	ci := fanOutExtendsDAG(10, 10)
 	done := make(chan string, 1)
 	go func() {
-		done <- triggerExtraWorkProblemForSource([]byte(ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil)
+		done <- triggerExtraWorkProblemForSource([]byte(ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil, nil)
 	}()
 	select {
 	case got := <-done:
@@ -340,7 +340,7 @@ func TestTriggerExtraWork_SharedExtendsTemplateReachedTooDeep(t *testing.T) {
 	}
 	fmt.Fprintf(&b, "job:\n  script: [x]\n  extends: [%s, .c1]\n", prev)
 
-	got := triggerExtraWorkProblemForSource([]byte(b.String()), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil)
+	got := triggerExtraWorkProblemForSource([]byte(b.String()), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil, nil)
 
 	assert.Contains(t, got, "nested more than 11 levels")
 }
@@ -352,7 +352,7 @@ func TestTriggerExtraWork_SharedReferenceDAGFailsClosed(t *testing.T) {
 	ci := fanOutReferenceDAG(9, 10)
 	done := make(chan string, 1)
 	go func() {
-		done <- triggerExtraWorkProblemForSource([]byte(ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil)
+		done <- triggerExtraWorkProblemForSource([]byte(ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, nil, nil, nil, nil)
 	}()
 	select {
 	case got := <-done:

@@ -114,6 +114,7 @@ var gitlabCIScaffoldLocalEnvVars = map[string]struct{}{
 	"FULLSEND_PINNED_PIPELINE_RESPONSE": {},
 	"FULLSEND_PINNED_PROJECT_PATH":      {},
 	"FULLSEND_PINNED_GITLAB_URL":        {},
+	"FULLSEND_PINNED_SHA":               {},
 	// run-agent-job.sh / run-poll-job.sh script-local derivation
 	// (FULLSEND_PINNED_GITLAB_URL + "/api/v4") used to route every
 	// post-pin PAT-bearing call through the pinned API root instead of

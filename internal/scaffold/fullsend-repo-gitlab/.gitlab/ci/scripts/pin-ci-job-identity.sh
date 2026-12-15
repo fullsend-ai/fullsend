@@ -23,6 +23,17 @@
 #   FULLSEND_PINNED_JOB_USER_ID
 #   FULLSEND_PINNED_PROJECT_PATH  (path_with_namespace, e.g. group/project)
 #   FULLSEND_PINNED_GITLAB_URL     (validated API root with /api/v4 stripped)
+#   FULLSEND_PINNED_SHA            (the job record's .pipeline.sha: exactly 40
+#                                   lowercase hex characters; best-effort, see
+#                                   below)
+#
+# FULLSEND_PINNED_SHA is the commit the pinned pipeline runs, read from the
+# CI_JOB_TOKEN job record rather than the overridable CI_COMMIT_SHA or the
+# branch name (#10283). It is unset at the start of every pin, so an
+# inherited CI/CD variable of that name never survives. When the job record
+# has no valid .pipeline.sha, it stays unset and a warning is printed, but
+# the pin still succeeds: no current job consumes it, and a consumer must
+# fail closed on an empty value.
 #
 # FULLSEND_PINNED_PROJECT_PATH / FULLSEND_PINNED_GITLAB_URL exist so
 # callers can pass the fullsend CLI's --project/--status-repo and
@@ -77,7 +88,8 @@
 # CURL_HOME stripped), disable URL brace/bracket-range globbing
 # (--globoff, plus a CI_API_V4_URL character check below) so a
 # crafted API root cannot fan a single call out to an attacker host,
-# and pin CA from trust-ci-server-ca.sh (runner-provisioned
+# and pin CA from trust-ci-server-ca.sh (sourced from this script's own
+# directory, not a CI_PROJECT_DIR checkout; runner-provisioned
 # CI_SERVER_TLS_CA_FILE), after unsetting SSL_CERT_FILE/GIT_SSL_CAINFO/
 # CURL_CA_BUNDLE/REQUESTS_CA_BUNDLE/NODE_EXTRA_CA_CERTS/SSL_CERT_DIR/
 # SSLKEYLOGFILE (also stripped per-call by fullsend_gate_curl) so a
@@ -193,6 +205,10 @@ fullsend_gate_curl() {
 }
 
 fullsend_pin_ci_job_identity() {
+  # Never let an inherited FULLSEND_PINNED_SHA survive: it is set below
+  # only from the job record.
+  unset FULLSEND_PINNED_SHA
+
   case "${FULLSEND_ADMIT_SOURCE:-}" in
     api|schedule|trigger|"api pipeline") ;;
     *)
@@ -255,7 +271,21 @@ fullsend_pin_ci_job_identity() {
   unset FULLSEND_CI_SERVER_CA_TRUSTED
   unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
   unset SSL_CERT_DIR SSLKEYLOGFILE
-  _fs_trust="${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/trust-ci-server-ca.sh"
+  # trust-ci-server-ca.sh is a sibling of this file (#10283). Inside a
+  # function, BASH_SOURCE[0] names the file that defined the function.
+  # A BASH_SOURCE value in the process environment replaces bash's own
+  # array with the inherited string, so refuse anything but that array.
+  case "$(declare -p BASH_SOURCE 2>/dev/null)" in
+    "declare -a"*) ;;
+    *)
+      echo "ERROR: BASH_SOURCE is set in the job environment, which hides the path bash records for this script, so trust-ci-server-ca.sh cannot be located — remove that variable (fail-closed)" >&2
+      unset _fs_api
+      return 1
+      ;;
+  esac
+  _fs_trust="${BASH_SOURCE[0]%/*}"
+  [ "${_fs_trust}" != "${BASH_SOURCE[0]}" ] || _fs_trust=.
+  _fs_trust="${_fs_trust}/trust-ci-server-ca.sh"
   if [ ! -f "${_fs_trust}" ]; then
     echo "ERROR: ${_fs_trust} is missing — cannot pin transport for the identity gate (fail-closed)" >&2
     unset _fs_api _fs_trust
@@ -280,26 +310,37 @@ fullsend_pin_ci_job_identity() {
   # keeps the pipeline creator but runs as the retrier, so route selection
   # compares this, not the pipeline creator, with the trigger account.
   FULLSEND_PINNED_JOB_USER_ID=$(printf '%s' "${_fs_job_json}" | jq -r '.user.id // empty' 2>/dev/null || true)
+  # The commit the pinned pipeline runs. Not CI_COMMIT_SHA or the branch
+  # name, which a pipeline caller can override. jq keeps only a 40-character
+  # string, so a value that ends in a newline (which $(...) would strip)
+  # cannot pass the hex check below; the explicit class avoids locale ranges.
+  _fs_sha=$(printf '%s' "${_fs_job_json}" | jq -r '.pipeline.sha | strings | select(length == 40)' 2>/dev/null || true)
   unset _fs_job_json
+  if [[ "${_fs_sha}" =~ ^[0123456789abcdef]{40}$ ]]; then
+    FULLSEND_PINNED_SHA="${_fs_sha}"
+  else
+    echo "WARNING: CI_JOB_TOKEN job record has no valid pipeline.sha (40 lowercase hex characters) — leaving FULLSEND_PINNED_SHA unset" >&2
+  fi
+  unset _fs_sha
 
   case "${FULLSEND_PINNED_PROJECT_ID}" in
     ''|*[!0-9]*)
       echo "ERROR: CI_JOB_TOKEN job record is missing a numeric pipeline.project_id — aborting (fail-closed)" >&2
-      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF
+      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_SHA
       return 1
       ;;
   esac
   case "${FULLSEND_PINNED_PIPELINE_ID}" in
     ''|*[!0-9]*)
       echo "ERROR: CI_JOB_TOKEN job record is missing a numeric pipeline.id — aborting (fail-closed)" >&2
-      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF
+      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_SHA
       return 1
       ;;
   esac
   case "${FULLSEND_PINNED_REF}" in
     ''|*[$'\n\r']*|*'..'*|*' '*|*$'\t'*)
       echo "ERROR: CI_JOB_TOKEN job record ref is empty or unsafe — aborting (fail-closed)" >&2
-      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF
+      unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_SHA
       return 1
       ;;
   esac
@@ -328,7 +369,7 @@ fullsend_pin_ci_job_identity() {
     fi
     if [ "${_fs_fallback_ok}" -ne 0 ]; then
       echo "ERROR: cannot read pinned project ${FULLSEND_PINNED_PROJECT_ID} via JOB-TOKEN or the Poller-role PAT fallback — aborting (fail-closed)" >&2
-      unset _fs_api _fs_trust _fs_project_json _fs_fallback_ok FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF
+      unset _fs_api _fs_trust _fs_project_json _fs_fallback_ok FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_SHA
       return 1
     fi
     unset _fs_fallback_ok
@@ -339,17 +380,17 @@ fullsend_pin_ci_job_identity() {
   _fs_default_branch="${_fs_default_branch#refs/heads/}"
   if [ -z "${_fs_default_branch}" ]; then
     echo "ERROR: pinned project has no default_branch — aborting (fail-closed)" >&2
-    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
   if [ -z "${FULLSEND_PINNED_PROJECT_PATH}" ]; then
     echo "ERROR: pinned project has no path_with_namespace — aborting (fail-closed)" >&2
-    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
   if [ "${FULLSEND_PINNED_REF}" != "${_fs_default_branch}" ]; then
     echo "ERROR: job ref '${FULLSEND_PINNED_REF}' is not the enrolled default branch '${_fs_default_branch}' — refusing a protected-but-non-default ref (fail-closed)" >&2
-    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust _fs_default_branch FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
 
@@ -383,7 +424,7 @@ fullsend_pin_ci_job_identity() {
     fi
     if [ "${_fs_fallback_ok}" -ne 0 ]; then
       echo "ERROR: cannot read pinned branch '${FULLSEND_PINNED_REF}' via JOB-TOKEN or the Poller-role PAT fallback — aborting (fail-closed)" >&2
-      unset _fs_api _fs_trust _fs_default_branch _fs_ref_enc _fs_branch_json _fs_fallback_ok FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH
+      unset _fs_api _fs_trust _fs_default_branch _fs_ref_enc _fs_branch_json _fs_fallback_ok FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
       return 1
     fi
     unset _fs_fallback_ok
@@ -392,7 +433,7 @@ fullsend_pin_ci_job_identity() {
   unset _fs_branch_json _fs_ref_enc
   if [ "${_fs_protected}" != "true" ]; then
     echo "ERROR: enrolled default branch '${FULLSEND_PINNED_REF}' is not protected — aborting (fail-closed)" >&2
-    unset _fs_api _fs_trust _fs_default_branch _fs_protected FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust _fs_default_branch _fs_protected FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
   unset _fs_default_branch _fs_protected
@@ -402,7 +443,7 @@ fullsend_pin_ci_job_identity() {
     -H "JOB-TOKEN: ${CI_JOB_TOKEN}" \
     "${_fs_api}/projects/${FULLSEND_PINNED_PROJECT_ID}/pipelines/${FULLSEND_PINNED_PIPELINE_ID}"); then
     echo "ERROR: cannot read pinned pipeline ${FULLSEND_PINNED_PIPELINE_ID} — aborting (fail-closed)" >&2
-    unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PIPELINE_RESPONSE FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PIPELINE_RESPONSE FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
   FULLSEND_PINNED_PIPELINE_SOURCE=$(printf '%s' "${FULLSEND_PINNED_PIPELINE_RESPONSE}" | jq -r '.source // empty')
@@ -416,7 +457,7 @@ fullsend_pin_ci_job_identity() {
   if [ "${_fs_source_admitted}" != "true" ]; then
     unset _fs_source_admitted
     echo "ERROR: pinned pipeline source '${FULLSEND_PINNED_PIPELINE_SOURCE:-<empty>}' is not '${FULLSEND_ADMIT_SOURCE}' — disjoint allowlist deny (fail-closed)" >&2
-    unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PIPELINE_SOURCE FULLSEND_PINNED_PIPELINE_RESPONSE FULLSEND_PINNED_PROJECT_PATH
+    unset _fs_api _fs_trust FULLSEND_PINNED_PROJECT_ID FULLSEND_PINNED_PIPELINE_ID FULLSEND_PINNED_JOB_USER_ID FULLSEND_PINNED_REF FULLSEND_PINNED_PIPELINE_SOURCE FULLSEND_PINNED_PIPELINE_RESPONSE FULLSEND_PINNED_PROJECT_PATH FULLSEND_PINNED_SHA
     return 1
   fi
   unset _fs_source_admitted
@@ -428,6 +469,9 @@ fullsend_pin_ci_job_identity() {
   export FULLSEND_PINNED_PIPELINE_SOURCE
   export FULLSEND_PINNED_PIPELINE_RESPONSE
   export FULLSEND_PINNED_PROJECT_PATH
+  if [ -n "${FULLSEND_PINNED_SHA:-}" ]; then
+    export FULLSEND_PINNED_SHA
+  fi
   FULLSEND_PINNED_GITLAB_URL="${_fs_api%/api/v4}"
   export FULLSEND_PINNED_GITLAB_URL
   unset _fs_api _fs_trust

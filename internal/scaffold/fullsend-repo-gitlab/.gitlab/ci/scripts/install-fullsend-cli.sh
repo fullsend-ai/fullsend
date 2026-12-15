@@ -3,6 +3,7 @@
 #
 # Source this file from the generated poll and agent jobs' before_script
 # (do not execute it) so CA-trust exports persist into the job script.
+# It sources trust-ci-server-ca.sh from its own directory.
 # Installs the fullsend CLI at the version pinned during
 # `fullsend repos install`, unless the runner image already ships that
 # release. Mirrors the GitHub Actions install-fullsend-cli action (#6445).
@@ -27,7 +28,26 @@ unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
 # GitLab network operation (curl, git, or the fullsend Go client).
 # CI_SERVER_TLS_CA_FILE is a job-local path; it is not available on
 # a separately provisioned sandbox host. See operations.md.
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/trust-ci-server-ca.sh"
+# trust-ci-server-ca.sh is sourced from this script's own directory, not
+# from a CI_PROJECT_DIR checkout, so control jobs can run these scripts
+# from outside a repository clone (#10283).
+# Bash records each sourced file's path in its BASH_SOURCE array, but a
+# BASH_SOURCE value in the process environment replaces that array with the
+# inherited string. Refuse anything but bash's own array so an inherited
+# value can never choose which scripts are sourced.
+# The directory variable name is specific to this script because the
+# scripts source one another.
+case "$(declare -p BASH_SOURCE 2>/dev/null)" in
+  "declare -a"*) ;;
+  *)
+    echo "ERROR: BASH_SOURCE is set in the job environment, which hides the path bash records for this script, so its sibling scripts cannot be located — remove that variable (fail-closed)" >&2
+    exit 1
+    ;;
+esac
+_fs_install_cli_dir="${BASH_SOURCE[0]%/*}"
+[ "${_fs_install_cli_dir}" != "${BASH_SOURCE[0]}" ] || _fs_install_cli_dir=.
+. "${_fs_install_cli_dir}/trust-ci-server-ca.sh"
+unset _fs_install_cli_dir
 # Install fullsend CLI at the version pinned during
 # `fullsend repos install`. Mirrors the GitHub Actions
 # install-fullsend-cli action (#6445).

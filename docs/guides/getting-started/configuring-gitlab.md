@@ -629,14 +629,22 @@ pipeline variables:
 > `CI_PIPELINE_SCHEDULE_DESCRIPTION`,
 > `FULLSEND_POLL_MODE`, or the agent input bridge's `STAGE`. It also trusts
 > them not to override the execution-controlling variables the scheduled poll
-> job's bootstrap runs under, such as `PATH`, `LD_PRELOAD`, `BASH_ENV`,
-> `GIT_TEMPLATE_DIR`, `GIT_STRATEGY`, `GIT_CHECKOUT`, `GOROOT`, `GOFLAGS`,
+> job's and the webhook dispatcher job's bootstrap runs under, such as
+> `PATH`, `LD_PRELOAD`, `BASH_ENV`, `GIT_TEMPLATE_DIR`, `GIT_STRATEGY`, `GIT_CHECKOUT`, `GOROOT`, `GOFLAGS`,
 > `GOCACHEPROG`, or `PYTHONPATH`. An inherited
 > override of one of those runs code of the overrider's choosing in the poll
 > job's `before_script`, **before** the job verifies its creator or HMAC, and
 > with the trigger account's credentials and `CI_JOB_TOKEN` present. Fullsend
 > checks only the scopes the installing credential can read. It does not
 > verify the others and cannot prove that no override exists there.
+
+`GIT_STRATEGY` stays forbidden as a project, group, or instance CI/CD
+variable. Starting with a later release, the managed poll and dispatcher
+control jobs set `GIT_STRATEGY: empty` themselves so they skip the repository
+checkout. The committed-CI checks admit exactly that value, and only in those
+two jobs' own `variables:`. Any other value, any other location (root
+`variables:`, `default:`, a hidden job, `rules:` variables, or the agent
+template), and `GIT_CHECKOUT` or `GIT_CLEAN_FLAGS` anywhere still defers.
 
 GitLab gives instance and group CI/CD variables
 [precedence](https://docs.gitlab.com/ci/variables/#ci-cd-variable-precedence)
@@ -663,7 +671,8 @@ reserved variable is defined there. These checks still apply:
 
 * A collision found in any scope the credential **can** read defers the
   fast path and revokes existing managed credentials. So does a
-  collision in a project variable.
+  collision in a project variable. Both the dispatch values and the
+  execution-controlling variables listed above count as collisions.
 * Errors other than forbidden from those listings fail the step instead
   of being treated as unverified.
 * The committed-CI job and include exclusion checks, protected-ref

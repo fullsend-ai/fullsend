@@ -503,7 +503,7 @@ func TestGitLabJobScripts_UnsetWebhookCredentialsBeforePin(t *testing.T) {
 			s := gitlabPerRepoText(t, path)
 			unsetIdx := strings.Index(s, "unset FULLSEND_TRIGGER_TOKEN FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN FULLSEND_WEBHOOK_SECRET\n")
 			require.NotEqual(t, -1, unsetIdx, "expected the webhook credential unset")
-			pinIdx := strings.Index(s, ". \"${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/pin-ci-job-identity.sh\"")
+			pinIdx := gitlabSourceLineIndex(s, "pin-ci-job-identity.sh")
 			require.NotEqual(t, -1, pinIdx, "expected the identity pin to be sourced")
 			assert.Less(t, unsetIdx, pinIdx, "webhook credentials must be cleared before the identity pin")
 		})

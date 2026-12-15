@@ -231,6 +231,7 @@ export default defineConfig({
             { text: "Overview", link: "/cli/" },
             { text: "fullsend agent", link: "/cli/agent" },
             { text: "fullsend github", link: "/cli/github" },
+            { text: "fullsend gitlab-ci", link: "/cli/gitlab-ci" },
             { text: "fullsend inference", link: "/cli/inference" },
             { text: "fullsend jira", link: "/cli/jira" },
             { text: "fullsend lint", link: "/cli/lint" },

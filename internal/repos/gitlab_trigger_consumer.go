@@ -136,7 +136,7 @@ func gitlabWorkflowStageOverrideProblem(content []byte) string {
 	if workflow == nil {
 		return ""
 	}
-	if problem := triggerVariableOverrideProblem(workflow, map[string]*string{"STAGE": nil}, nil); problem != "" {
+	if problem := triggerVariableOverrideProblem(workflow, map[string]*string{"STAGE": nil}, nil, nil); problem != "" {
 		if strings.Contains(problem, "STAGE") {
 			return "workflow rules override STAGE, so the stage input bridge cannot be established"
 		}

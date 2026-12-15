@@ -877,7 +877,7 @@ func TestGitLabPollContent(t *testing.T) {
 	assert.Contains(t, s, "schedule")
 	assert.Contains(t, s, "CI_COMMIT_REF_PROTECTED")
 	assert.Contains(t, s, "FULLSEND_ADMIT_SOURCE=schedule")
-	assert.Contains(t, s, gitlabPinCIJobIdentityScriptPath)
+	assert.Contains(t, s, `. "${_fs_poll_job_dir}/pin-ci-job-identity.sh"`)
 	debugIdx := strings.Index(s, `$CI_DEBUG_TRACE =~ /^(1|t|true)$/i`)
 	require.NotEqual(t, -1, debugIdx)
 	admitIdx := strings.Index(s, `$CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_PROTECTED == "true"`)
@@ -1581,7 +1581,7 @@ func TestGitLabJobsSourceExtractedScripts(t *testing.T) {
 	assert.Contains(t, pollYAML, gitlabInstallCLIScriptPath)
 	assert.Contains(t, pollYAML, gitlabRunPollJobScriptPath)
 	assert.Contains(t, gitlabPerRepoText(t, gitlabRunAgentJobScriptPath), gitlabPinCIJobIdentityScriptPath)
-	assert.Contains(t, gitlabPerRepoText(t, gitlabRunPollJobScriptPath), gitlabPinCIJobIdentityScriptPath)
+	assert.Contains(t, gitlabPerRepoText(t, gitlabRunPollJobScriptPath), `. "${_fs_poll_job_dir}/pin-ci-job-identity.sh"`)
 
 	assert.NotContains(t, agentYAML, "set -euo pipefail")
 	assert.NotContains(t, pollYAML, "set -euo pipefail")

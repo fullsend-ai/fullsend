@@ -96,26 +96,30 @@ const triggerExtraWorkRemedy = "; add rules to it that reject $CI_PIPELINE_SOURC
 // returned (#9708), so a source=trigger finding does not hide the
 // source=pipeline, source=api or source=schedule finding for the same file. A
 // problem that reads the same for several sources is reported once.
-func triggerExtraWorkProblems(content []byte, file, defaultBranch string, agentChild bool, allowInclude func(*yaml.Node) bool, allowJob func(string) bool, sharedKey func(string) bool) []string {
+//
+// allowVars admits the listed job-level variable values in this file that
+// gitlabPreauthProtectedVariables would otherwise reject, for every source
+// (see allowedJobVariableKeys). Only the dispatcher template scan passes any.
+func triggerExtraWorkProblems(content []byte, file, defaultBranch string, agentChild bool, allowInclude func(*yaml.Node) bool, allowJob func(string) bool, sharedKey func(string) bool, allowVars []gitlabJobVariableAllowance) []string {
 	var problems []string
 	add := func(problem string) {
 		if problem != "" && !slices.Contains(problems, problem) {
 			problems = append(problems, problem)
 		}
 	}
-	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "trigger", allowInclude, allowJob, nil, sharedKey))
+	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "trigger", allowInclude, allowJob, nil, sharedKey, allowVars))
 	if !agentChild {
 		return problems
 	}
 	pipelineInclude := func(n *yaml.Node) bool {
 		return (allowInclude != nil && allowInclude(n)) || namesAgentInclude(n)
 	}
-	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "pipeline", pipelineInclude, allowJob, nil, sharedKey))
-	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "api", pipelineInclude, allowJob, nil, sharedKey))
+	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "pipeline", pipelineInclude, allowJob, nil, sharedKey, allowVars))
+	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "api", pipelineInclude, allowJob, nil, sharedKey, allowVars))
 	scheduleInclude := func(n *yaml.Node) bool {
 		return (allowInclude != nil && allowInclude(n)) || namesPollInclude(n)
 	}
-	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "schedule", scheduleInclude, allowJob, nil, sharedKey))
+	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "schedule", scheduleInclude, allowJob, nil, sharedKey, allowVars))
 	return problems
 }
 
@@ -163,6 +167,9 @@ func namesLocalInclude(item *yaml.Node, path string) bool {
 // run-agent-job.sh execute. The GitLab Runner checkout controls
 // (GIT_STRATEGY, GIT_CHECKOUT, GIT_CLEAN_FLAGS) can leave a stale or modified
 // workspace in place, so the scripts that run would not be the committed ones.
+// The only committed exception is gitlabControlJobVariableAllowances: the
+// managed control jobs may set GIT_STRATEGY to empty in their own variables
+// (#10283). A CI/CD variable never may.
 var gitlabPreauthProtectedVariables = []string{
 	"CI_API_V4_URL", "CI_PROJECT_DIR", "CI_JOB_TOKEN",
 	"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "BASH_ENV", "TAR_OPTIONS",
@@ -175,14 +182,123 @@ var gitlabPreauthProtectedVariables = []string{
 	"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
 }
 
+// gitlabJobVariableAllowance admits one variable that
+// gitlabPreauthProtectedVariables otherwise rejects: key set to exactly value
+// in the own variables: mapping of the top-level job named job (raw key) in
+// the committed file. allowedJobVariableKeys defines the exact shape.
+type gitlabJobVariableAllowance struct{ file, job, key, value string }
+
+// gitlabControlJobVariableAllowances let the managed poll and dispatcher jobs
+// skip the repository checkout (#10283). Those control jobs take their scripts
+// from the fullsend binary and read configuration through the API, so an
+// empty build directory runs no committed code. The agent job still checks
+// out the repository, and every other value or location of GIT_STRATEGY is
+// still rejected. The installer accepts this before the shipped templates set
+// it, so an installer of this release accepts the next release's templates.
+var gitlabControlJobVariableAllowances = []gitlabJobVariableAllowance{
+	{file: fullsendPollTemplatePath, job: fullsendPollJobName, key: "GIT_STRATEGY", value: "empty"},
+	{file: fullsendDispatcherTemplatePath, job: gitlabDispatcherJobName, key: "GIT_STRATEGY", value: "empty"},
+}
+
+// controlJobVariableAllowancesFor returns the gitlabControlJobVariableAllowances
+// entries for the committed file at path, or nil when there are none.
+func controlJobVariableAllowancesFor(path string) []gitlabJobVariableAllowance {
+	var out []gitlabJobVariableAllowance
+	for _, a := range gitlabControlJobVariableAllowances {
+		if a.file == path {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// allowedJobVariableKeys returns the variable key nodes under root that an
+// allowance admits. An entry is admitted only when it sits at root mapping ->
+// the exact top-level job key -> that job's own variables: mapping, so global
+// variables, default:, hidden jobs, workflow and rules[].variables never
+// match; when no node on that path is an alias, has an anchor or carries a
+// non-core tag, and neither the root, the job nor the variables mapping uses
+// a merge key; when the variable key is a plain, untagged scalar; and when
+// the value is a plain or quoted, untagged string scalar equal to the
+// allowance value (not the {value: ...} form). An explicit tag, even the core
+// !!str, is rejected.
+//
+// Anchors are rejected because triggerVariableOverrideProblemSeen visits each
+// node once: an alias of an admitted node elsewhere (for example the anchored
+// job reused as default: or a hidden job) would otherwise be skipped as
+// already seen, and the admitted entry would apply there unchecked.
+func allowedJobVariableKeys(root *yaml.Node, allowances []gitlabJobVariableAllowance) map[*yaml.Node]bool {
+	if len(allowances) == 0 || root == nil || root.Kind != yaml.MappingNode || !plainCoreNode(root) || mappingHasMergeKey(root) {
+		return nil
+	}
+	allowed := map[*yaml.Node]bool{}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		jobKey, job := root.Content[i], root.Content[i+1]
+		if jobKey.Kind != yaml.ScalarNode || !plainCoreNode(jobKey) || job.Kind != yaml.MappingNode || !plainCoreNode(job) || mappingHasMergeKey(job) {
+			continue
+		}
+		for j := 0; j+1 < len(job.Content); j += 2 {
+			varsKey, vars := job.Content[j], job.Content[j+1]
+			if varsKey.Kind != yaml.ScalarNode || !plainCoreNode(varsKey) || varsKey.Value != "variables" ||
+				vars.Kind != yaml.MappingNode || !plainCoreNode(vars) || mappingHasMergeKey(vars) {
+				continue
+			}
+			for k := 0; k+1 < len(vars.Content); k += 2 {
+				key, value := vars.Content[k], vars.Content[k+1]
+				for _, a := range allowances {
+					if jobKey.Value == a.job && allowedJobVariableEntry(key, value, a) {
+						allowed[key] = true
+					}
+				}
+			}
+		}
+	}
+	return allowed
+}
+
+// allowedJobVariableEntry reports whether key: value is exactly a.key: a.value
+// in the shape allowedJobVariableKeys admits.
+func allowedJobVariableEntry(key, value *yaml.Node, a gitlabJobVariableAllowance) bool {
+	if key.Kind != yaml.ScalarNode || !plainCoreNode(key) || key.Style != 0 || key.ShortTag() != "!!str" || key.Value != a.key {
+		return false
+	}
+	if value.Kind != yaml.ScalarNode || !plainCoreNode(value) || value.ShortTag() != "!!str" || value.Value != a.value {
+		return false
+	}
+	switch value.Style {
+	case 0, yaml.SingleQuotedStyle, yaml.DoubleQuotedStyle:
+		return true
+	}
+	return false
+}
+
+// plainCoreNode reports whether node is not an alias, has no anchor and
+// carries no non-core tag.
+func plainCoreNode(node *yaml.Node) bool {
+	return node.Kind != yaml.AliasNode && node.Anchor == "" && !hasNonCoreTag(node)
+}
+
+// mappingHasMergeKey reports whether a mapping has a merge key (<<), whose
+// merged entries would be derived from another node.
+func mappingHasMergeKey(node *yaml.Node) bool {
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if name, ok := classifyTopLevelKey(node.Content[i]); !ok || name == "<<" {
+			return true
+		}
+	}
+	return false
+}
+
 // allowJobRaw, when set, accepts a top-level key by its raw (unevaluated)
 // name before the interpolation guard rejects it. It is how the agent
 // child-pipeline scan admits the one agent job whose name interpolates the
 // stage input (fullsendAgentJobName); any other interpolated key still fails
 // closed as unevaluable. sharedKey, when set, reports top-level names that
 // another file loaded into the same pipeline also defines; extends: and
-// !reference do not resolve through them.
-func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, source string, allowInclude func(*yaml.Node) bool, allowJob func(string) bool, allowJobRaw func(string) bool, sharedKey func(string) bool) string {
+// !reference do not resolve through them. allowVars is passed to
+// triggerVariableOverrideProblem; only the poll and dispatcher template scans
+// pass their gitlabControlJobVariableAllowances entries.
+func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, source string, allowInclude func(*yaml.Node) bool, allowJob func(string) bool, allowJobRaw func(string) bool, sharedKey func(string) bool, allowVars []gitlabJobVariableAllowance) string {
 	docs, err := decodeGitLabDocuments(content)
 	if err != nil || len(docs) == 0 || docs[len(docs)-1].Kind != yaml.DocumentNode || len(docs[len(docs)-1].Content) == 0 {
 		return ""
@@ -228,7 +344,7 @@ func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, sourc
 	if source == "schedule" {
 		overrideEnv["CI_PIPELINE_SCHEDULE_DESCRIPTION"] = nil
 	}
-	if problem := triggerVariableOverrideProblem(root, overrideEnv, allowJobRaw); problem != "" {
+	if problem := triggerVariableOverrideProblem(root, overrideEnv, allowJobRaw, allowVars); problem != "" {
 		return file + ": " + problem
 	}
 	unevaluable := func(what string) string {
@@ -695,7 +811,7 @@ func gitlabExtraWorkProblems(ctx context.Context, client forge.Client, owner, re
 		if content == nil {
 			continue
 		}
-		add(triggerExtraWorkProblems(content, "the committed "+f.path, defaultBranch, agentChild, f.allowInclude, f.allowJob, sharedKey)...)
+		add(triggerExtraWorkProblems(content, "the committed "+f.path, defaultBranch, agentChild, f.allowInclude, f.allowJob, sharedKey, controlJobVariableAllowancesFor(f.path))...)
 		if f.path == fullsendDispatcherTemplatePath {
 			// The dispatcher job itself is skipped by the job checks above;
 			// its own job-level execution surfaces are checked here.
@@ -717,8 +833,8 @@ func gitlabExtraWorkProblems(ctx context.Context, client forge.Client, owner, re
 	if agentContent != nil {
 		agentFile := "the committed " + fullsendAgentTemplatePath
 		allowAgentJob := func(n string) bool { return n == fullsendAgentJobName }
-		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "pipeline", nil, nil, allowAgentJob, sharedKey))
-		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "api", nil, nil, allowAgentJob, sharedKey))
+		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "pipeline", nil, nil, allowAgentJob, sharedKey, nil))
+		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "api", nil, nil, allowAgentJob, sharedKey, nil))
 		add(triggerAgentExecProblem(agentContent, agentFile))
 		// Only the agent job's own inherit setting governs the agent template's
 		// global defaults; the dispatcher is not part of the agent child pipeline.
@@ -733,7 +849,7 @@ func gitlabExtraWorkProblems(ctx context.Context, client forge.Client, owner, re
 	if pollContent != nil {
 		pollFile := "the committed " + fullsendPollTemplatePath
 		allowPollJob := func(n string) bool { return n == fullsendPollJobName }
-		add(triggerExtraWorkProblemForSource(pollContent, pollFile, defaultBranch, "schedule", nil, nil, allowPollJob, sharedKey))
+		add(triggerExtraWorkProblemForSource(pollContent, pollFile, defaultBranch, "schedule", nil, nil, allowPollJob, sharedKey, controlJobVariableAllowancesFor(fullsendPollTemplatePath)))
 		add(triggerPollExecProblem(pollContent, pollFile))
 		// The poll job disabling default inheritance does not protect the other
 		// managed jobs: the dispatcher and agent jobs are exempt by name from
@@ -846,12 +962,15 @@ func gitlabDispatcherTemplateProblem(template []byte, defaultBranch string) stri
 // templates. Their applicability cannot safely be inferred using the very
 // predefined variables they can replace. allowKeyRaw, when set, tolerates a
 // specific interpolated key (the agent job name) whose subtree is still
-// walked; any other interpolated key is still unverifiable.
-func triggerVariableOverrideProblem(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool) string {
-	return triggerVariableOverrideProblemSeen(node, env, allowKeyRaw, map[*yaml.Node]bool{})
+// walked; any other interpolated key is still unverifiable. allowVars, when
+// set, admits the variable entries allowedJobVariableKeys finds under node,
+// which must then be the document's root mapping; any other reserved key in
+// the same variables: mapping is still rejected.
+func triggerVariableOverrideProblem(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, allowVars []gitlabJobVariableAllowance) string {
+	return triggerVariableOverrideProblemSeen(node, env, allowKeyRaw, allowedJobVariableKeys(node, allowVars), map[*yaml.Node]bool{})
 }
 
-func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, seen map[*yaml.Node]bool) string {
+func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, allowed, seen map[*yaml.Node]bool) string {
 	if node == nil {
 		return ""
 	}
@@ -860,7 +979,7 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 	}
 	seen[node] = true
 	if node.Kind == yaml.AliasNode {
-		return triggerVariableOverrideProblemSeen(node.Alias, env, allowKeyRaw, seen)
+		return triggerVariableOverrideProblemSeen(node.Alias, env, allowKeyRaw, allowed, seen)
 	}
 	if node.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(node.Content); i += 2 {
@@ -888,7 +1007,7 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 					if !keyOK || hasInterpolationSyntax(key) {
 						return "variable names cannot be verified, so predefined-variable overrides cannot be ruled out"
 					}
-					if _, reserved := env[key]; reserved || key == "<<" {
+					if _, reserved := env[key]; (reserved && !allowed[vars.Content[j]]) || key == "<<" {
 						return "predefined-variable override prevents trigger isolation: " + key
 					}
 				}
@@ -896,7 +1015,7 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 		}
 	}
 	for _, child := range node.Content {
-		if problem := triggerVariableOverrideProblemSeen(child, env, allowKeyRaw, seen); problem != "" {
+		if problem := triggerVariableOverrideProblemSeen(child, env, allowKeyRaw, allowed, seen); problem != "" {
 			return problem
 		}
 	}

@@ -3,6 +3,9 @@
 #
 # Source this file from fullsend-poll.yml (do not execute it) so
 # FULLSEND_JOB_TOKEN and sibling-secret unsets persist for `fullsend poll`.
+# The helper scripts it sources (pin-ci-job-identity.sh,
+# select-gitlab-role-token.sh) are found in this script's own directory,
+# not in a CI_PROJECT_DIR checkout (#10283).
 
 set -euo pipefail
 
@@ -37,6 +40,23 @@ if [ "${FULLSEND_POLL_MODE:-events}" != "jira" ]; then
   unset FULLSEND_JIRA_TOKEN FULLSEND_JIRA_EMAIL FULLSEND_JIRA_CLIENT_ID FULLSEND_JIRA_CLIENT_SECRET
 fi
 
+# Sibling helper scripts are sourced from this script's own directory.
+# Bash records each sourced file's path in its BASH_SOURCE array, but a
+# BASH_SOURCE value in the process environment replaces that array with the
+# inherited string. Refuse anything but bash's own array so an inherited
+# value can never choose which scripts are sourced.
+# The directory variable name is specific to this script because the
+# scripts source one another.
+case "$(declare -p BASH_SOURCE 2>/dev/null)" in
+  "declare -a"*) ;;
+  *)
+    echo "ERROR: BASH_SOURCE is set in the job environment, which hides the path bash records for this script, so its sibling scripts cannot be located — remove that variable (fail-closed)" >&2
+    exit 1
+    ;;
+esac
+_fs_poll_job_dir="${BASH_SOURCE[0]%/*}"
+[ "${_fs_poll_job_dir}" != "${BASH_SOURCE[0]}" ] || _fs_poll_job_dir=.
+
 # Pin job/pipeline/project identity to the CI_JOB_TOKEN job record
 # and admit only source=schedule. Disjoint from the agent (api) and
 # the dispatcher (trigger, #7771). Runs before any PAT-bearing call
@@ -44,7 +64,7 @@ fi
 # cannot reach the poller PAT.
 # shellcheck disable=SC2034  # consumed by sourced pin-ci-job-identity.sh
 FULLSEND_ADMIT_SOURCE=schedule
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/pin-ci-job-identity.sh"
+. "${_fs_poll_job_dir}/pin-ci-job-identity.sh"
 
 # The PAT-bearing fullsend_gate_curl call below targets this pinned API
 # root, not the overridable CI_API_V4_URL pipeline variable — same
@@ -62,7 +82,8 @@ FULLSEND_PINNED_API_V4_URL="${FULLSEND_PINNED_GITLAB_URL}/api/v4"
 # (ADR-0067 / gitlab-role-credentials.md).
 # shellcheck disable=SC2034  # consumed by sourced select-gitlab-role-token.sh
 FULLSEND_JOB_KIND=poller
-. "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/select-gitlab-role-token.sh"
+. "${_fs_poll_job_dir}/select-gitlab-role-token.sh"
+unset _fs_poll_job_dir
 
 # Export the registered Analyst's numeric user ID while its credential is
 # still present, so `fullsend poll` can retain the Analyst's

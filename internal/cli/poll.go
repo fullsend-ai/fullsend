@@ -44,6 +44,9 @@ func newPollCmd() *cobra.Command {
 
 		dispatchWorkflow string
 
+		configSource string
+		configRef    string
+
 		printDispatchRoutes bool
 	)
 
@@ -60,6 +63,10 @@ func newPollCmd() *cobra.Command {
 					fmt.Fprintln(cmd.OutOrStdout(), route)
 				}
 				return nil
+			}
+			src := pollConfigSource{kind: configSource, ref: configRef}
+			if err := validatePollConfigSource(cmd, src, fullsendDir, forgeFlag, inputDriver, targetForge); err != nil {
+				return err
 			}
 			if dispatchWorkflow != "" && (inputDriver != "jira-poll" || targetForge != jirapoll.TargetForgeGitHub) {
 				return fmt.Errorf("--dispatch-workflow works only with --input-driver jira-poll --target-forge %s", jirapoll.TargetForgeGitHub)
@@ -87,7 +94,7 @@ func newPollCmd() *cobra.Command {
 			}
 
 			if inputDriver == "gitlab-webhook" {
-				return runGitLabWebhook(cmd, projectPath, gitlabURL, fullsendDir)
+				return runGitLabWebhook(cmd, projectPath, gitlabURL, fullsendDir, src)
 			}
 
 			if forgeFlag != "gitlab" {
@@ -131,8 +138,17 @@ func newPollCmd() *cobra.Command {
 				return err
 			}
 
+			// With --config-source gitlab-api, every config read below uses
+			// the files fetched at the pinned commit; otherwise configDir is
+			// fullsendDir.
+			configDir, cleanup, err := resolvePollConfigDir(cmd.Context(), src, glClient, projectPath, fullsendDir)
+			if err != nil {
+				return wrapGitLabAuthFailure(sel, err)
+			}
+			defer cleanup()
+
 			// Build the event router from config + agents-repo known agents.
-			router, err := buildRouter(fullsendDir)
+			router, err := buildRouter(configDir)
 			if err != nil {
 				return fmt.Errorf("build event router: %w", err)
 			}
@@ -159,7 +175,7 @@ func newPollCmd() *cobra.Command {
 				DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 				Mode:                  mode,
 				ChildDispatchJobToken: childJobToken,
-				FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
+				FixBotIterationCap:    logGitLabFixBotIterationCap(configDir),
 			}
 
 			poller := poll.New(pollClient, router, projectPath, opts)
@@ -192,6 +208,8 @@ func newPollCmd() *cobra.Command {
 	// starts reads its record with --input-driver jira-record.
 	cmd.Flags().StringVar(&dispatchWorkflow, "dispatch-workflow", "", "Send each dispatch record, signed with FULLSEND_DISPATCH_SECRET, to this workflow (github.workflow_ref) as a workflow_dispatch event instead of writing --output (jira-poll with --target-forge github only)")
 	_ = cmd.Flags().MarkHidden("dispatch-workflow")
+	cmd.Flags().StringVar(&configSource, "config-source", pollConfigSourceLocal, "Where to read --fullsend-dir from: 'local' (the filesystem) or 'gitlab-api' (the GitLab Repository Files API at --config-ref, with the Poller credential; --forge gitlab or --input-driver gitlab-webhook only)")
+	cmd.Flags().StringVar(&configRef, "config-ref", "", "Full 40-character commit SHA to read config at (required with --config-source gitlab-api)")
 	cmd.MarkFlagsOneRequired("forge", "input-driver")
 
 	cmd.Hidden = true
@@ -241,7 +259,10 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 // cron poll path there is no CI_PROJECT_PATH fallback, because a trigger
 // caller can override that variable and the dispatcher job pins the
 // project from its CI_JOB_TOKEN job record instead.
-func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir string) error {
+//
+// With src set to the GitLab API source, config is read at the pinned
+// commit through the API rather than from fullsendDir on disk.
+func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir string, src pollConfigSource) error {
 	sel, forgeToken, err := resolveGitLabPollerCredential(os.Getenv)
 	if err != nil {
 		return err
@@ -284,7 +305,13 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 		return err
 	}
 
-	router, err := buildRouter(fullsendDir)
+	configDir, cleanup, err := resolvePollConfigDir(cmd.Context(), src, glClient, projectPath, fullsendDir)
+	if err != nil {
+		return wrapGitLabAuthFailure(sel, err)
+	}
+	defer cleanup()
+
+	router, err := buildRouter(configDir)
 	if err != nil {
 		return fmt.Errorf("build event router: %w", err)
 	}
@@ -302,7 +329,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
 		DispatchSecret:        os.Getenv("FULLSEND_DISPATCH_SECRET"),
 		ChildDispatchJobToken: childJobToken,
-		FixBotIterationCap:    logGitLabFixBotIterationCap(fullsendDir),
+		FixBotIterationCap:    logGitLabFixBotIterationCap(configDir),
 	}
 
 	poller := poll.New(pollClient, router, projectPath, opts)
