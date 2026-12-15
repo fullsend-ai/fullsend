@@ -173,7 +173,12 @@ func TestRunGitLabTarget_FailedDispatchKeepsCheckpoint(t *testing.T) {
 func TestRunGitLabTarget_TransportBudgetRefusalAdvancesCheckpoint(t *testing.T) {
 	mc := newMockClient()
 	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	d := &recordingDispatcher{errFor: refuseCode}
+	d := &recordingDispatcher{errFor: func(record DispatchRecord) error {
+		if err := refuseCode(record); err != nil {
+			return fmt.Errorf("%w: %w", ErrDiscardRecord, err)
+		}
+		return nil
+	}}
 	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-2": true}}, gitlabTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {

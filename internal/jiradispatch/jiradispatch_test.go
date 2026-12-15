@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -228,6 +229,18 @@ func TestGitLabDispatcher_ForwardsNormalizedEvent(t *testing.T) {
 	fake.err = errors.New("pipeline rejected")
 	err := d.Dispatch(context.Background(), record)
 	assert.ErrorIs(t, err, fake.err)
+	assert.NotErrorIs(t, err, jirapoll.ErrDiscardRecord)
+}
+
+func TestGitLabDispatcher_MarksBudgetRefusalDiscardable(t *testing.T) {
+	pipeline := &fakeEventPipelineDispatcher{err: dispatch.ErrTransportBudget}
+	var dispatcher jirapoll.RecordDispatcher = GitLabDispatcher{Poller: pipeline}
+	_, preflights := dispatcher.(jirapoll.RecordBudgetChecker)
+	assert.False(t, preflights, "the GitLab transport checks each record when sending")
+
+	err := dispatcher.Dispatch(context.Background(), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
+	assert.ErrorIs(t, err, jirapoll.ErrDiscardRecord)
 }
 
 func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
@@ -512,30 +525,35 @@ func TestVerifyRecord(t *testing.T) {
 	assert.ErrorContains(t, err, "parse signed record")
 }
 
-// TestDocsStateTheLimits keeps the CLI reference
-// and the Jira guide on the dispatcher's two limits: a change to either
-// constant fails here until both documents say the new number.
+// TestDocsStateTheLimits checks that the relevant sections state the
+// implementation's limits without imposing a particular sentence.
 func TestDocsStateTheLimits(t *testing.T) {
 	require.Zero(t, RecordValidity%time.Hour, "the documents state RecordValidity in whole hours")
-	inputs := fmt.Sprintf("may take at most %d,%03d bytes", maxDispatchInputs/1000, maxDispatchInputs%1000)
-	hours := int(RecordValidity / time.Hour)
-	for doc, phrases := range map[string][]string{
-		filepath.Join("..", "..", "docs", "cli", "README.md"): {
-			inputs, fmt.Sprintf("refuses a record signed more than %d hours earlier", hours),
-		},
-		filepath.Join("..", "..", "docs", "guides", "user", "jira-integration.md"): {
-			inputs,
-			fmt.Sprintf("%d hours after the poll signs the record", hours),
-			fmt.Sprintf("%d hours after the poll signs it", hours),
-			fmt.Sprintf("within %d hours of the poll", hours),
-		},
+	bytes := fmt.Sprintf("%d,%03d", maxDispatchInputs/1000, maxDispatchInputs%1000)
+	hours := fmt.Sprint(int(RecordValidity / time.Hour))
+	byteLimit := regexp.MustCompile(`\b` + regexp.QuoteMeta(bytes) + `\s+bytes\b`)
+	validity := regexp.MustCompile(`\b` + regexp.QuoteMeta(hours) + `\s+hours\b`)
+	nextSection := regexp.MustCompile(`(?m)^#{1,2} `)
+	cli := filepath.Join("..", "..", "docs", "cli", "README.md")
+	guide := filepath.Join("..", "..", "docs", "guides", "user", "jira-integration.md")
+	for _, tc := range []struct {
+		doc, heading string
+		limit        *regexp.Regexp
+		count        int
+	}{
+		{cli, "### Direct Jira polling", byteLimit, 1},
+		{cli, "### Direct Jira polling", validity, 1},
+		{guide, "## Poll coordination", byteLimit, 1},
+		{guide, "## Scheduled workflow", validity, 2},
+		{guide, "## Upgrading the Jira poller", validity, 1},
 	} {
-		raw, err := os.ReadFile(doc)
+		raw, err := os.ReadFile(tc.doc)
 		require.NoError(t, err)
-		// The guide wraps its lines, some of them in a block quote.
-		text := strings.Join(strings.Fields(strings.ReplaceAll(string(raw), "\n>", "\n")), " ")
-		for _, want := range phrases {
-			assert.True(t, strings.Contains(text, want), "%s does not say %q", doc, want)
+		_, section, found := strings.Cut(string(raw), "\n"+tc.heading+"\n")
+		require.True(t, found, "%s has no section %q", tc.doc, tc.heading)
+		if end := nextSection.FindStringIndex(section); end != nil {
+			section = section[:end[0]]
 		}
+		assert.Len(t, tc.limit.FindAllString(section, -1), tc.count, "%s %q should state %s", tc.doc, tc.heading, tc.limit)
 	}
 }

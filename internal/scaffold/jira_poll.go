@@ -65,6 +65,14 @@ func jiraPollSecretLine(name string) string {
 	return "      " + name + ": ${{ secrets." + name + " }}\n"
 }
 
+// JiraPollCallerMode selects the managed caller template.
+type JiraPollCallerMode string
+
+const (
+	JiraPollMatrix JiraPollCallerMode = "matrix"
+	JiraPollDirect JiraPollCallerMode = "direct"
+)
+
 // RenderJiraPollCaller renders the managed GitHub Jira poll caller. Its
 // reusable workflows are pinned to the upstream ref in opts; the caller
 // always references the upstream repository, so it does not depend on a
@@ -76,13 +84,16 @@ func jiraPollSecretLine(name string) string {
 // ref that predates OAuth support. authorizationSecrets lists the
 // JiraAuthorizationSecrets the poll job receives; the others are omitted for
 // the same reason, so a caller whose config reads none of them is unchanged.
-// Any other name is ignored: the caller cannot forward it. directDispatch
-// selects the caller of the direct path when both reusable workflows at
-// the pin support it.
-func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string, directDispatch bool) ([]byte, error) {
-	template := jiraPollCallerTemplate
-	if directDispatch {
+// Any other name is ignored: the caller cannot forward it.
+func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string, mode JiraPollCallerMode) ([]byte, error) {
+	var template string
+	switch mode {
+	case JiraPollMatrix:
+		template = jiraPollCallerTemplate
+	case JiraPollDirect:
 		template = jiraPollDirectCallerTemplate
+	default:
+		return nil, fmt.Errorf("unknown Jira poll caller mode %q", mode)
 	}
 	raw, err := FullsendRepoFile(template)
 	if err != nil {

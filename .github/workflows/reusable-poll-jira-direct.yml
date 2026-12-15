@@ -8,6 +8,9 @@
 # - FULLSEND_DISPATCH_SECRET signs the records. Jira credentials and
 #   authorization list secrets are the same as in reusable-poll-jira.yml.
 # - The calling job must grant contents: read and actions: write.
+# - Serialize poll cycles in the caller's poll job with cancel-in-progress
+#   disabled. Keep record runs outside that group so they can verify and
+#   dispatch while a poll is running.
 name: Jira poll and dispatch
 
 on:

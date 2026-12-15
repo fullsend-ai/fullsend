@@ -199,8 +199,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	var failed int
 	var withCredential []string // held issues, each with the credential its records hold
 	var recordErrors []error
-	gitlab := p.opts.TargetForge == TargetForgeGitLab
-	budgetChecker, _ := p.opts.Dispatcher.(recordBudgetChecker)
+	budgetChecker, _ := p.opts.Dispatcher.(RecordBudgetChecker)
 	batchSize := matrixEnvelopeSize
 reading:
 	for i, issue := range active {
@@ -263,7 +262,7 @@ reading:
 
 		// Check the complete issue before admitting any of its records.
 		// A corrected label list can make the original request fit next cycle.
-		if !gitlab && budgetChecker != nil {
+		if budgetChecker != nil {
 			for _, record := range pc.records {
 				if err := budgetChecker.CheckRecordBudget(record); err != nil {
 					hold := fmt.Errorf("holding %s: %w (none of its records were sent and its lastCheck was not advanced)", issue.Key, err)
@@ -345,10 +344,8 @@ reading:
 				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
 					stop := errors.Is(err, ErrStopDispatch)
 					budgetRefused := errors.Is(err, dispatch.ErrTransportBudget)
-					if budgetRefused && gitlab {
-						// GitLab drops the refused record. Its siblings
-						// still determine whether the checkpoint advances.
-						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
+					if !stop && errors.Is(err, ErrDiscardRecord) {
+						log.Printf("WARNING: dispatching %s for %s: %v (record permanently refused; lastCheck advances once the issue's other records dispatch)", record.Agent, pending[i].issueKey, err)
 						continue
 					}
 					pending[i].dispatchFailed = true

@@ -418,7 +418,11 @@ func requireJiraOAuthSecrets(resolved ResolvedConfig, source, ref, workflowPath 
 // Ensure makes the managed caller present and current.
 func (githubJiraPollReconciler) Ensure(ctx context.Context, req jiraPollRequest) ([]ComponentAction, error) {
 	forwarded, unforwarded := splitJiraAuthorizationEnv(req.AuthorizationEnv)
-	want, err := scaffold.RenderJiraPollCaller(req.Render, req.EmailConfigured, req.OAuthConfigured, forwarded, req.DirectDispatch)
+	mode := scaffold.JiraPollMatrix
+	if req.DirectDispatch {
+		mode = scaffold.JiraPollDirect
+	}
+	want, err := scaffold.RenderJiraPollCaller(req.Render, req.EmailConfigured, req.OAuthConfigured, forwarded, mode)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -475,12 +476,17 @@ func TestPollCmd_JiraRecordWorkflowStep(t *testing.T) {
 		t.Setenv(name, value)
 	}
 	t.Setenv("GITHUB_REPOSITORY", "acme/widgets")
-	t.Chdir(t.TempDir())
+	outputFlag := slices.Index(args, "--output")
+	require.GreaterOrEqual(t, outputFlag, 0, "the workflow must pass --output")
+	require.Greater(t, len(args), outputFlag+1, "the workflow must name the output file")
+	require.Equal(t, "dispatches.json", args[outputFlag+1])
+	output := filepath.Join(t.TempDir(), args[outputFlag+1])
+	args[outputFlag+1] = output
 
 	cmd := newPollCmd()
 	cmd.SetArgs(args)
 	require.NoError(t, cmd.ExecuteContext(context.Background()))
-	data, err := os.ReadFile("dispatches.json")
+	data, err := os.ReadFile(output)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"agent": "triage"`)
 }

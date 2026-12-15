@@ -292,6 +292,41 @@ func TestRunGitHubTarget_BudgetCheckHoldsWholeIssue(t *testing.T) {
 
 // A budget refusal at send time still holds the GitHub issue and stops
 // sending its remaining records, even without a local checker.
+func TestRunGitHubTarget_AllIssuesHeldByBudget(t *testing.T) {
+	for _, failedRead := range []bool{false, true} {
+		name := "both issues held"
+		if failedRead {
+			name = "one issue held beside a read error"
+		}
+		t.Run(name, func(t *testing.T) {
+			mc := newMockClient()
+			seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+			if failedRead {
+				mc.commentErr["PROJ-2"] = errors.New("comments unavailable")
+			}
+			d := budgetCheckingDispatcher{
+				recordingDispatcher: &recordingDispatcher{},
+				check:               func(DispatchRecord) error { return dispatch.ErrTransportBudget },
+			}
+			p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(d))
+
+			err := p.Run(context.Background())
+			if !errors.Is(err, dispatch.ErrTransportBudget) || !strings.Contains(err.Error(), "holding PROJ-1") {
+				t.Fatalf("Run() error = %v, want a budget refusal naming PROJ-1", err)
+			}
+			if !failedRead && !strings.Contains(err.Error(), "holding PROJ-2") {
+				t.Errorf("Run() error = %v, want it to name PROJ-2 as well", err)
+			}
+			if len(d.dispatched) != 0 {
+				t.Fatalf("attempted dispatches = %v, want none", sentKeys(d.dispatched))
+			}
+			if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); got["PROJ-1"] || got["PROJ-2"] {
+				t.Errorf("lastCheck advanced for a held issue: %v", got)
+			}
+		})
+	}
+}
+
 func TestRunGitHubTarget_BudgetRefusalFailsRun(t *testing.T) {
 	mc := newMockClient()
 	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
@@ -380,6 +415,13 @@ func TestRunGitHubTarget_JoinedFaults(t *testing.T) {
 	}{
 		"refusal and a stop": {
 			dispatch:  &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}, stopFor: map[string]bool{"PROJ-2": true}},
+			want:      []error{dispatch.ErrTransportBudget, ErrStopDispatch},
+			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": false},
+		},
+		"cycle stop takes precedence over discard": {
+			dispatch: &recordingDispatcher{errFor: func(DispatchRecord) error {
+				return errors.Join(ErrDiscardRecord, ErrStopDispatch, dispatch.ErrTransportBudget)
+			}},
 			want:      []error{dispatch.ErrTransportBudget, ErrStopDispatch},
 			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": false},
 		},

@@ -111,7 +111,11 @@ func (d GitLabDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	if err != nil {
 		return fmt.Errorf("event payload for %s: %w", record.Agent, err)
 	}
-	return d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	err = d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	if errors.Is(err, dispatch.ErrTransportBudget) {
+		return fmt.Errorf("%w: %w", jirapoll.ErrDiscardRecord, err)
+	}
+	return err
 }
 
 // WorkflowDispatcher is the GitHub dispatch surface the record dispatcher

@@ -172,7 +172,7 @@ func TestConverge_GitHubJiraPoll_EstablishedInstallAddsThenIsIdempotent(t *testi
 
 func TestConverge_GitHubJiraPoll_StaleManagedCallerUpdated(t *testing.T) {
 	fc := installedJiraRepo(forge.SecretJiraToken)
-	stale, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v0.9.0"}, true, false, nil, false)
+	stale, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v0.9.0"}, true, false, nil, scaffold.JiraPollMatrix)
 	require.NoError(t, err)
 	fc.FileContents[jiraCallerKey] = stale
 
@@ -199,7 +199,7 @@ func TestConverge_GitHubJiraPoll_DisabledRemovesManagedCaller(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			fc := installedJiraRepo(forge.SecretJiraToken, forge.SecretJiraEmail)
-			managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
+			managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, scaffold.JiraPollMatrix)
 			require.NoError(t, err)
 			fc.FileContents[jiraCallerKey] = managed
 			fc.FileContents[unrelatedKey] = []byte(unrelatedFlow)
@@ -266,7 +266,7 @@ func TestConverge_GitHubJiraPoll_DryRunStagesNothing(t *testing.T) {
 
 	t.Run("remove", func(t *testing.T) {
 		fc := installedJiraRepo()
-		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
+		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, scaffold.JiraPollMatrix)
 		require.NoError(t, err)
 		fc.FileContents[jiraCallerKey] = managed
 		cr, spy := runJiraConverge(t, fc, "", func(c *ConvergeConfig) { c.DryRun = true })
@@ -467,9 +467,12 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 	const dispatchUses = "    uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@main\n"
 	const oauthSecrets = "    secrets:\n      FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}\n      FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}\n"
 	forwarding := userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "main"}, false, true, nil, true)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "main"}, false, true, nil, scaffold.JiraPollDirect)
 	require.NoError(t, err)
 	userDirect := strings.Replace(string(managed), scaffold.JiraPollCallerMarker+"\n", "", 1)
+	const oauthSecretLine = "      FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}\n"
+	require.Equal(t, 2, strings.Count(userDirect, oauthSecretLine))
+	senderWithoutSecret := strings.Replace(userDirect, oauthSecretLine, "", 1)
 	tests := []struct {
 		name    string
 		caller  string
@@ -487,6 +490,7 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 		{name: "inherit accepted", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + "    secrets: inherit\n", cfg: oauth},
 		{name: "forwarding in both poll and dispatch accepted", caller: userJiraCaller + "jobs:\n  poll:\n" + pollUses + oauthSecrets + "  dispatch:\n" + dispatchUses + oauthSecrets, cfg: oauth},
 		{name: "user-owned copy of the direct caller accepted", caller: userDirect, cfg: oauth},
+		{name: "direct sender missing an OAuth secret is rejected", caller: senderWithoutSecret, cfg: oauth, wantErr: "does not forward"},
 		{name: "direct caller with a pre-OAuth dispatch pin rejected", caller: userDirect, cfg: oauth, dispatch: jiraPreOAuthWorkflowFixture, wantErr: "does not declare"},
 		{name: "unguarded record input can fall back to polling", caller: strings.Replace(userDirect, "    if: ${{ inputs.record != '' }}\n", "", 1), cfg: oauth, wantErr: "does not forward"},
 		{name: "guarded check that passes an empty record can poll", caller: strings.Replace(userDirect, "      record: ${{ inputs.record }}\n", "      record: ''\n", 1), cfg: oauth, wantErr: "does not forward"},
@@ -542,7 +546,7 @@ func TestCheckGitHubJiraPollWorkflowUserOwnedCallerOAuth(t *testing.T) {
 
 func TestGitHubJiraPollReconciler_RequiresScaffoldCommit(t *testing.T) {
 	fc := forge.NewFakeClient()
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, false)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, scaffold.JiraPollMatrix)
 	require.NoError(t, err)
 	req := jiraPollRequest{Client: fc, Owner: "acme", Repo: "api"}
 
@@ -557,7 +561,7 @@ func TestGitHubJiraPollReconciler_RequiresScaffoldCommit(t *testing.T) {
 }
 
 func TestUninstall_RemovesManagedJiraPollCaller(t *testing.T) {
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, true, false, nil, false)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, true, false, nil, scaffold.JiraPollMatrix)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -615,7 +619,7 @@ func TestUninstall_RemovesManagedJiraPollCaller(t *testing.T) {
 }
 
 func TestUninstall_PreservesPreExistingGitHubDispatchKey(t *testing.T) {
-	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, true)
+	managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{}, false, false, nil, scaffold.JiraPollDirect)
 	require.NoError(t, err)
 	for name, caller := range map[string][]byte{
 		"managed caller":    managed,
@@ -762,7 +766,7 @@ func TestConverge_GitHubJiraPoll_WarnsAboutListVariableItCannotForward(t *testin
 	})
 
 	t.Run("user-owned copy of the direct caller", func(t *testing.T) {
-		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v1.0.0"}, false, false, scaffold.JiraAuthorizationSecrets, true)
+		managed, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v1.0.0"}, false, false, scaffold.JiraAuthorizationSecrets, scaffold.JiraPollDirect)
 		require.NoError(t, err)
 		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
 		fc.FileContents[jiraCallerKey] = []byte(strings.Replace(string(managed), scaffold.JiraPollCallerMarker+"\n", "", 1))
@@ -817,6 +821,27 @@ func TestConverge_GitHubJiraPoll_DirectDispatch(t *testing.T) {
 		assert.Contains(t, caller.Jobs, "check", "the direct caller checks each record's run")
 		assert.Contains(t, caller.Jobs["poll"].Secrets, forge.SecretDispatch)
 		assert.Contains(t, string(f.Content), "/reusable-poll-jira-direct.yml@v1.0.0")
+	})
+
+	t.Run("upgrading a managed matrix caller provisions a key and switches to direct", func(t *testing.T) {
+		fc := directJiraRepo(installedJiraRepo(forge.SecretJiraToken))
+		old, err := scaffold.RenderJiraPollCaller(scaffold.RenderOptions{UpstreamRef: "v0.9.0"}, false, false, nil, scaffold.JiraPollMatrix)
+		require.NoError(t, err)
+		fc.FileContents[jiraCallerKey] = old
+
+		cr, spy := runJiraConverge(t, fc, jiraPollEnabledConfig, nil)
+		require.NoError(t, cr.Error)
+		require.Len(t, dispatchSecretWrites(fc), 1)
+		action, found := findAction(cr.Actions, jiraPollComponent)
+		require.True(t, found)
+		assert.Equal(t, "update", action.Action)
+		file, found := stagedJiraCaller(t, spy)
+		require.True(t, found)
+		assert.Contains(t, string(file.Content), "/reusable-poll-jira-direct.yml@v1.0.0")
+		var caller renderedJiraPollCaller
+		require.NoError(t, yaml.Unmarshal(file.Content, &caller))
+		assert.Contains(t, caller.Jobs["poll"].Secrets, forge.SecretDispatch)
+		assert.Contains(t, caller.Jobs["check"].Secrets, forge.SecretDispatch)
 	})
 
 	t.Run("an existing key is kept", func(t *testing.T) {

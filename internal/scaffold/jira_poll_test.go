@@ -19,12 +19,16 @@ import (
 )
 
 func TestRenderJiraPollCaller(t *testing.T) {
+	t.Run("unknown mode", func(t *testing.T) {
+		_, err := RenderJiraPollCaller(RenderOptions{}, false, false, nil, "unknown")
+		require.ErrorContains(t, err, "unknown Jira poll caller mode")
+	})
 	pinned := RenderOptions{UpstreamRef: "0123456789abcdef0123456789abcdef01234567", UpstreamTag: "v1.2.3"}
 
 	t.Run("configured upstream repository", func(t *testing.T) {
 		fork := pinned
 		fork.UpstreamRepo = "myorg/fullsend-fork"
-		out, err := RenderJiraPollCaller(fork, true, true, nil, false)
+		out, err := RenderJiraPollCaller(fork, true, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		s := string(out)
 		assert.Contains(t, s, "uses: myorg/fullsend-fork/.github/workflows/reusable-poll-jira.yml@"+pinned.UpstreamRef+"  # v1.2.3\n")
@@ -33,7 +37,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("with email", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, true, true, nil, false)
+		out, err := RenderJiraPollCaller(pinned, true, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		s := string(out)
 
@@ -84,7 +88,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("without email", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, false, true, nil, false)
+		out, err := RenderJiraPollCaller(pinned, false, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		assert.Contains(t, string(out), "FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}")
 		var wf callerWorkflow
@@ -99,7 +103,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("token only omits the OAuth client credentials", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, true, false, nil, false)
+		out, err := RenderJiraPollCaller(pinned, true, false, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		assert.NotContains(t, string(out), "FULLSEND_JIRA_CLIENT_ID")
 		assert.NotContains(t, string(out), "FULLSEND_JIRA_CLIENT_SECRET")
@@ -116,7 +120,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("authorization list secrets", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, true, false, []string{"FULLSEND_JIRA_WRITE_GROUPS", "FULLSEND_JIRA_TRIAGE_ACCOUNTS"}, false)
+		out, err := RenderJiraPollCaller(pinned, true, false, []string{"FULLSEND_JIRA_WRITE_GROUPS", "FULLSEND_JIRA_TRIAGE_ACCOUNTS"}, JiraPollMatrix)
 		require.NoError(t, err)
 		var wf callerWorkflow
 		require.NoError(t, yaml.Unmarshal(out, &wf))
@@ -132,7 +136,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("default ref and vendored install", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(RenderOptions{Vendored: true}, true, true, nil, false)
+		out, err := RenderJiraPollCaller(RenderOptions{Vendored: true}, true, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		s := string(out)
 		assert.Contains(t, s, "uses: fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml@main\n",
@@ -143,7 +147,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("direct path", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, true, true, JiraAuthorizationSecrets, true)
+		out, err := RenderJiraPollCaller(pinned, true, true, JiraAuthorizationSecrets, JiraPollDirect)
 		require.NoError(t, err)
 		s := string(out)
 		assert.True(t, strings.HasPrefix(s, ManagedHeader(jiraPollDirectCallerTemplate)), "managed header comes first")
@@ -215,7 +219,7 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("direct path trims credentials like the matrix caller", func(t *testing.T) {
-		out, err := RenderJiraPollCaller(pinned, false, false, nil, true)
+		out, err := RenderJiraPollCaller(pinned, false, false, nil, JiraPollDirect)
 		require.NoError(t, err)
 		var wf callerWorkflow
 		require.NoError(t, yaml.Unmarshal(out, &wf))
@@ -228,9 +232,9 @@ func TestRenderJiraPollCaller(t *testing.T) {
 	})
 
 	t.Run("idempotent", func(t *testing.T) {
-		a, err := RenderJiraPollCaller(pinned, true, true, nil, false)
+		a, err := RenderJiraPollCaller(pinned, true, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
-		b, err := RenderJiraPollCaller(pinned, true, true, nil, false)
+		b, err := RenderJiraPollCaller(pinned, true, true, nil, JiraPollMatrix)
 		require.NoError(t, err)
 		assert.Equal(t, a, b)
 	})
@@ -245,8 +249,8 @@ func TestJiraPollCallerDispatchAlignment(t *testing.T) {
 	var reusable reusableWorkflow
 	require.NoError(t, yaml.Unmarshal(content, &reusable))
 
-	for _, direct := range []bool{false, true} {
-		out, err := RenderJiraPollCaller(RenderOptions{}, true, true, JiraAuthorizationSecrets, direct)
+	for _, mode := range []JiraPollCallerMode{JiraPollMatrix, JiraPollDirect} {
+		out, err := RenderJiraPollCaller(RenderOptions{}, true, true, JiraAuthorizationSecrets, mode)
 		require.NoError(t, err)
 		var caller callerWorkflow
 		require.NoError(t, yaml.Unmarshal(out, &caller))
@@ -305,20 +309,20 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 	// The matrix caller's poll job returns the matrix; in the direct
 	// caller, the poll job sends the records and the check job returns it.
 	for _, tc := range []struct {
-		direct     bool
+		mode       JiraPollCallerMode
 		jobs       []string
 		matrixFrom string
 	}{
-		{direct: false, jobs: []string{"poll"}, matrixFrom: "poll"},
-		{direct: true, jobs: []string{"poll", "check"}, matrixFrom: "check"},
+		{mode: JiraPollMatrix, jobs: []string{"poll"}, matrixFrom: "poll"},
+		{mode: JiraPollDirect, jobs: []string{"poll", "check"}, matrixFrom: "check"},
 	} {
-		out, err := RenderJiraPollCaller(RenderOptions{}, true, true, JiraAuthorizationSecrets, tc.direct)
+		out, err := RenderJiraPollCaller(RenderOptions{}, true, true, JiraAuthorizationSecrets, tc.mode)
 		require.NoError(t, err)
 		var caller callerWorkflow
 		require.NoError(t, yaml.Unmarshal(out, &caller))
 		for _, job := range tc.jobs {
 			name, contract := "reusable-poll-jira.yml", matrixContract
-			if tc.direct && job == "poll" {
+			if tc.mode == JiraPollDirect && job == "poll" {
 				name, contract = "reusable-poll-jira-direct.yml", directContract
 			}
 			assert.Contains(t, caller.Jobs[job].Uses, "/"+name+"@", job)
@@ -354,6 +358,26 @@ func TestJiraPollCallerPollAlignment(t *testing.T) {
 
 // Permissions must be declared by the reusable jobs themselves. Otherwise
 // a custom caller can lend the poller permissions beyond its job's needs.
+// These workflows use different grants but install the CLI at the same pin.
+func TestJiraPollWorkflowCLISetupParity(t *testing.T) {
+	setup := func(file string) []map[string]any {
+		var workflow struct {
+			Jobs map[string]struct {
+				Steps []map[string]any `yaml:"steps"`
+			} `yaml:"jobs"`
+		}
+		require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/"+file)(t), &workflow))
+		steps := workflow.Jobs["poll"].Steps
+		names := []string{"Checkout caller repository", "Detect CLI install mode", "Checkout upstream install action", "Install fullsend CLI"}
+		require.GreaterOrEqual(t, len(steps), len(names))
+		for i, name := range names {
+			assert.Equal(t, name, steps[i]["name"], file)
+		}
+		return steps[:len(names)]
+	}
+	assert.Equal(t, setup("reusable-poll-jira.yml"), setup("reusable-poll-jira-direct.yml"))
+}
+
 func TestJiraPollWorkflowPermissionCeilings(t *testing.T) {
 	for _, tc := range []struct {
 		workflow string
@@ -387,6 +411,9 @@ func TestJiraPollWorkflowPermissionCeilings(t *testing.T) {
 // hidden by resolver tests that supply a token themselves. Exercise both
 // the matrix workflow and the direct workflow (#9746).
 func TestJiraPollWorkflowBuiltinToken(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a workflow step in Bash")
+	}
 	const ref = "acme/api/.github/workflows/fullsend-poll-jira.yml@refs/heads/main"
 	for _, tc := range []struct {
 		workflow, workflowRef, wantArgs string
@@ -456,6 +483,9 @@ func TestJiraPollWorkflowCheckRecord(t *testing.T) {
 // The check step must find a Jira credential that JSON escaped inside
 // event_payload, an object as the poller writes it.
 func TestJiraPollWorkflowCheckDispatches(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a workflow step in Bash")
+	}
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not found in PATH")
 	}
