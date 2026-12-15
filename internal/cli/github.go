@@ -235,6 +235,7 @@ func runGitHubSetupPerRepo(ctx context.Context, client forge.Client, printer *ui
 		existingCfg = nil
 		existingBase = nil
 	}
+	warnSetupLegacyTracker(owner, repo, cfg.configPreset, presetData, existingCfg, existingBase)
 	configFlagsChanged := setupConfigFlagsChanged(cfg)
 	keepExistingConfig := existingCfg != nil && !configFlagsChanged
 
@@ -634,6 +635,28 @@ func loadExistingPerRepoConfig(ctx context.Context, client forge.Client, owner, 
 		return nil, nil, fmt.Errorf("existing .fullsend/config.yaml in %s/%s: %w — fix or remove it before re-running setup", owner, repo, err)
 	}
 	return parsed, baseData, nil
+}
+
+// warnSetupLegacyTracker reports the legacy tracker blocks that setup
+// loads: the --config preset (presetData, from presetSource) and the
+// repository's installed .fullsend/config.yaml and config.base.yaml
+// (existing, or existingBase alone when there is no overlay). Each is
+// reported on the diagnostic stream with its location and migration step;
+// nothing is changed.
+func warnSetupLegacyTracker(owner, repo, presetSource string, presetData []byte, existing config.PerRepoConfigReader, existingBase []byte) {
+	if len(presetData) > 0 {
+		if r, err := config.ParsePerRepoConfig(presetData); err == nil {
+			config.WarnLegacyTrackerLayers(r, config.LegacyTrackerLayer{
+				Location: "preset " + presetSource,
+				NextStep: config.PresetTrackerMigrationStep,
+			})
+		}
+	}
+	if existing == nil && len(existingBase) > 0 {
+		existing = inheritedSetupReader(existingBase)
+	}
+	prefix := owner + "/" + repo + ":"
+	config.WarnLegacyTrackerLayers(existing, config.PerRepoTrackerLayers(prefix+".fullsend/config.yaml", prefix+preset.BasePath)...)
 }
 
 // readExistingPerRepoBase fetches the repo's config.base.yaml, returning

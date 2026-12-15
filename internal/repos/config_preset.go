@@ -50,6 +50,9 @@ func (c *presetCache) Load(ctx context.Context, source, hash string) ([]byte, er
 	// intended single-flight behavior) rather than on the cache-wide lock.
 	e.once.Do(func() {
 		e.data, e.err = loadConfigPreset(ctx, source, hash)
+		if e.err == nil {
+			warnPresetLegacyTracker(source, e.data)
+		}
 	})
 	return e.data, e.err
 }

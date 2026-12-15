@@ -2284,6 +2284,12 @@ The command reads the managed `config:` layers: `defaults.config`,
 `github.config`, `gitlab.config`, and the `config` of every concrete or glob
 repository entry.
 
+Until the manifest is migrated, every `fullsend repos` command that loads it
+warns on stderr about each layer that sets `tracker` and points to this
+command. A `config_base` preset that sets `tracker` is reported with its
+source. The command cannot rewrite a preset, so edit the preset source. See
+[Deprecation warnings](../reference/config-reference.md#legacy-tracker-translation).
+
 ### Prerequisites
 
 Deploy compatible Fullsend and agent versions **before** you run
