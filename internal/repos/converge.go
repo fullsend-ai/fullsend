@@ -2469,7 +2469,7 @@ func convergeVariables(ctx context.Context,
 				Action:    action,
 				Detail:    fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected),
 			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would %s variable %s", action, varName))
+			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.Actual, expected))
 			continue
 		}
 
@@ -2495,6 +2495,20 @@ func convergeVariables(ctx context.Context,
 	}
 
 	return actions
+}
+
+// dryRunVariableMessage returns the dry-run progress line for a managed
+// repository variable that would change, naming its current and new value
+// so a reviewer can see the effect before it is applied. Only variables
+// use it: managed variables hold configuration (URLs, region, client and
+// service account identifiers, app set) that is already readable on the
+// forge and declared in the reviewed configuration. Secrets are reported by
+// name only and must never go through this helper.
+func dryRunVariableMessage(name string, present bool, current, next string) string {
+	if !present {
+		return fmt.Sprintf("Would add variable %s: %s", name, next)
+	}
+	return fmt.Sprintf("Would update variable %s: %s → %s", name, current, next)
 }
 
 // convergeSecrets converges the inference secrets for the repo's
@@ -2543,7 +2557,7 @@ func convergeSecrets(ctx context.Context,
 				Action:    "add",
 				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
 			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would add variable %s", forge.VarGCPRegion))
+			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, "", region))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
 			actions = append(actions, ComponentAction{
 				Component: "var:" + forge.VarGCPRegion,
