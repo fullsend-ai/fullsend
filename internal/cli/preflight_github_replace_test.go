@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -41,6 +42,22 @@ func TestDiagnosePreflightGitHubFailure_MarksOnlyDNS(t *testing.T) {
 	}
 	for _, output := range []string{"HTTP 403 Forbidden", "HTTP 401 Unauthorized", "HTTP 404", preflightConnectDenied, "Connection refused", "mystery"} {
 		assert.NotErrorIs(t, diagnosePreflightGitHubFailure(1, nil, output), errPreflightGitHubDNS, output)
+	}
+}
+
+// An auth or config failure beside a DNS error is not one a fresh sandbox
+// clears: it takes precedence, as in isRetryablePreflightGitHubFailure.
+func TestDiagnosePreflightGitHubFailure_AuthBeatsDNS(t *testing.T) {
+	for _, output := range []string{
+		"HTTP 401: Bad credentials\n" + preflightGhDNSError,
+		preflightGhDNSError + "\nHTTP 404: Not Found",
+		"Unauthorized\nCould not resolve host",
+	} {
+		err := diagnosePreflightGitHubFailure(1, nil, output)
+		assert.NotErrorIs(t, err, errPreflightGitHubDNS, output)
+		assert.NotContains(t, err.Error(), "DNS resolution failed", output)
+		assert.False(t, isRetryablePreflightGitHubFailure(1, nil, output), output)
+		assert.False(t, shouldReplaceSandboxAfterPreflight(err, 0, false), output)
 	}
 }
 
@@ -256,12 +273,51 @@ func TestPreflightReplacementFailure(t *testing.T) {
 	cause := diagnosePreflightGitHubFailure(1, nil, preflightGhDNSError)
 
 	err := preflightReplacementFailure(cause, 1, errors.New("deleting the sandbox: gateway down"))
-	assert.ErrorIs(t, err, errPreflightGitHubDNS)
-	assert.Contains(t, err.Error(), "pre-flight connectivity check: GitHub API unreachable from sandbox (DNS resolution failed)")
+	assert.Contains(t, err.Error(), "pre-flight connectivity check: GitHub API unreachable from sandbox (cannot resolve the API host)")
 	assert.Contains(t, err.Error(), "(replacing the sandbox failed: deleting the sandbox: gateway down)")
+	// The behaviour suite reads the DNS marker as the terminal DNS
+	// failure; this failure is joined with another error, so it must not
+	// carry it (behaviour-testing.md).
+	assert.NotContains(t, err.Error(), errPreflightGitHubDNS.Error())
 
 	err = preflightReplacementFailure(cause, 2, errors.New("boom"))
 	assert.Contains(t, err.Error(), "(after 1 sandbox replacement(s))")
+	assert.NotContains(t, err.Error(), errPreflightGitHubDNS.Error())
+}
+
+// The replacement glue in runAgent cannot run without a gateway, so pin
+// its shape from the source: the call sequence, and that no defer sits
+// between bootstrapSandbox and the goto back to it, which would register
+// it once per replacement.
+func TestRunAgentSandboxReplacementGlue(t *testing.T) {
+	b, err := os.ReadFile("run.go")
+	require.NoError(t, err)
+	src := string(b)
+
+	for _, call := range []string{
+		"shouldReplaceSandboxAfterPreflight(connectErr, sandboxReplacements, keepSandbox)",
+		"newRunSandboxReplacement(ctx, sandboxName, allProviderNames, h.Image, h.Policy, readyTimeout,",
+		"replaceRunSandbox(sandboxName, runDir, sandboxReplacements, r, printer)",
+		"preflightReplacementFailure(connectErr, sandboxReplacements, err)",
+		"preflightGitHubFailure(connectErr, sandboxReplacements)",
+	} {
+		assert.Contains(t, src, call)
+	}
+	assert.Less(t, strings.Index(src, "sandboxReplacements := 0"), strings.Index(src, "\nbootstrapSandbox:\n"),
+		"the counter must be declared before the label, or each jump resets it")
+
+	start := strings.Index(src, "\nbootstrapSandbox:\n")
+	end := strings.Index(src, "goto bootstrapSandbox")
+	require.True(t, start >= 0 && end > start, "label and goto must both exist, label first")
+	for i, line := range strings.Split(src[start:end], "\n") {
+		code := strings.TrimSpace(line)
+		if strings.HasPrefix(code, "//") {
+			continue
+		}
+		assert.False(t, strings.HasPrefix(code, "defer ") || strings.Contains(code, " defer "),
+			"line %d after bootstrapSandbox registers a defer that every replacement would register again: %s", i, code)
+	}
+	assert.Equal(t, 1, strings.Count(src, "goto bootstrapSandbox"))
 }
 
 // useFakeReplaceSandboxCreate records the replacement's create call

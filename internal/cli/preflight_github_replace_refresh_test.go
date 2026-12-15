@@ -148,3 +148,29 @@ func TestLockRefresh_NilIsNoop(t *testing.T) {
 	unlock()
 	assert.True(t, mu.TryLock())
 }
+
+// The re-seed runs under the rotation lock the replacement already holds,
+// so a rotation queued during the replacement cannot slip in between the
+// new sandbox and its token file.
+func TestReplaceRunSandbox_ReseedsJiraUnderRotationLock(t *testing.T) {
+	var calls []string
+	useFakeSandboxLifecycle(t, &calls, nil)
+	var got []any
+	useFakeReplaceSandboxCreate(t, &got)
+
+	h := jiraProviderHandle{name: "jira-abc", sandbox: "sb", sandboxUp: &atomic.Bool{}, state: &jiraSeedState{}, unrecorded: &seedGenerations{}}
+	prevSeed := seedJiraTokenFileFn
+	t.Cleanup(func() { seedJiraTokenFileFn = prevSeed })
+	var heldDuringSeed bool
+	seedJiraTokenFileFn = func(context.Context, jiraProviderHandle, *ui.Printer) error {
+		heldDuringSeed = !h.state.rotateMu.TryLock()
+		return nil
+	}
+
+	r := newRunSandboxReplacement(context.Background(), "sb", nil, "img", "", 0, nil, nil, []jiraProviderHandle{h}, ui.New(&bytes.Buffer{}))
+	require.NoError(t, replaceRunSandbox("sb", "", 1, r, ui.New(&bytes.Buffer{})))
+	assert.True(t, heldDuringSeed, "the Jira re-seed must run with the rotation lock held")
+	assert.True(t, h.sandboxUp.Load())
+	require.True(t, h.state.rotateMu.TryLock(), "the replacement left the rotation lock held")
+	h.state.rotateMu.Unlock()
+}

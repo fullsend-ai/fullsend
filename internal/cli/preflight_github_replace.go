@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,9 +48,15 @@ func preflightGitHubFailure(err error, replacements int) error {
 }
 
 // preflightReplacementFailure is the run's error when replacement n could
-// not be made. It keeps the DNS diagnosis that started the replacement.
+// not be made. It keeps the diagnosis that started the replacement but
+// not its marker text (errPreflightGitHubDNS): the behaviour suite reads
+// that text as the terminal DNS failure, and a run that also failed to
+// replace its sandbox is a failure joined with another error, which stays
+// a scenario failure (docs/guides/dev/behaviour-testing.md).
 func preflightReplacementFailure(preflightErr error, n int, replaceErr error) error {
-	return fmt.Errorf("%w (replacing the sandbox failed: %v)", preflightGitHubFailure(preflightErr, n-1), replaceErr)
+	cause := strings.ReplaceAll(preflightGitHubFailure(preflightErr, n-1).Error(),
+		errPreflightGitHubDNS.Error(), "GitHub API unreachable from sandbox (cannot resolve the API host)")
+	return fmt.Errorf("%s (replacing the sandbox failed: %v)", cause, replaceErr)
 }
 
 // sandboxReplacement is what replaceRunSandbox needs from the run.
@@ -57,7 +64,8 @@ type sandboxReplacement struct {
 	// create creates the sandbox again under the same name.
 	create func() error
 	// reseed writes the credential files a fresh sandbox lacks and marks
-	// their handles up again. Nil when there are none.
+	// their handles up again. It runs with refreshLocks held, so it must
+	// not take them itself. Nil when there are none.
 	reseed func() error
 	// upFlags are the sandboxUp flags of credential handles whose
 	// refreshers re-seed the sandbox. They are cleared while the sandbox
@@ -70,8 +78,9 @@ type sandboxReplacement struct {
 	// check to the end of their hand-off. The replacement holds them while
 	// it deletes and creates the sandbox, so it waits for a refresh that is
 	// still reading the old sandbox and holds off new ones until the new
-	// sandbox is up. They are released before reseed, which takes the Jira
-	// one itself.
+	// sandbox is up. They are held through reseed, so a rotation cannot
+	// slip in between the new sandbox and its token file and leave the file
+	// one generation behind the provider.
 	refreshLocks []*sync.Mutex
 }
 
@@ -103,7 +112,7 @@ func newRunSandboxReplacement(ctx context.Context, sandboxName string, providers
 	if len(jira) > 0 {
 		r.reseed = func() error {
 			for _, jh := range jira {
-				if err := seedJiraAndMarkReady(ctx, jh, printer); err != nil {
+				if err := seedJiraAndMarkReadyLocked(ctx, jh, printer); err != nil {
 					return fmt.Errorf("seeding the sandbox's Jira token file: %w", err)
 				}
 			}
@@ -154,15 +163,13 @@ func replaceRunSandbox(sandboxName, runDir string, n int, r sandboxReplacement, 
 		for _, f := range r.upFlags {
 			f.Store(true)
 		}
+		if r.reseed != nil {
+			return r.reseed()
+		}
 		return nil
 	}()
 	if err != nil {
 		return err
-	}
-	if r.reseed != nil {
-		if err := r.reseed(); err != nil {
-			return err
-		}
 	}
 	printer.StepDone("Sandbox recreated")
 	return nil
@@ -209,7 +216,7 @@ func lockAllRefreshes(locks []*sync.Mutex) func() {
 // clears while the sandbox is gone. The OpenAI and gateway flags are set
 // again once the sandbox is recreated, as after the first create. The
 // Jira flags are set again by the re-seed of their token files
-// (seedJiraAndMarkReady).
+// (seedJiraAndMarkReadyLocked).
 func sandboxCredentialFlags(openAI []openAIProviderHandle, gateway []gatewayProviderHandle, jira []jiraProviderHandle) (up, reseed []*atomic.Bool) {
 	for _, h := range openAI {
 		if h.sandboxUp != nil {
