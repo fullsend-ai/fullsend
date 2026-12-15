@@ -156,11 +156,15 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 		cpState, err := p.buildChangeProposalState(ctx, event)
 		if err != nil {
 			// A synchronized event routes only with a known same-project
-			// origin, so a lookup failure must fail the event (recording
-			// the failure and holding the watermark) rather than be
-			// silently routed to no stages and consumed. An unreadable
-			// fork source does not reach here: it yields a fork state.
-			if event.Type == "mr_event" && event.Action == "synchronized" {
+			// origin, and a marker note is the fix gate's input, so a
+			// lookup failure must fail the event (recording the failure
+			// and holding the watermark for retry) rather than be
+			// silently routed to no stages and consumed — the same
+			// fail-the-event rule resolveActorRole's caller applies. An
+			// unreadable fork source does not reach here: it yields a
+			// fork state.
+			if event.Type == "mr_note" ||
+				(event.Type == "mr_event" && event.Action == "synchronized") {
 				return dispatch.NormalizedEvent{}, 0, fmt.Errorf("build change proposal state: %w", err)
 			}
 			log.Printf("WARNING: buildChangeProposalState for %s IID %d: %v", event.Type, event.IID, err)
@@ -411,6 +415,11 @@ func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEve
 		return nil, fmt.Errorf("resolve base repo: %w", err)
 	}
 
+	authorRole, err := p.mrAuthorRole(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+
 	return &dispatch.ChangeProposalState{
 		ID:         event.IID,
 		HeadRepo:   headRepo,
@@ -420,6 +429,7 @@ func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEve
 		HeadSHA:    p.changeProposalHeadSHA(ctx, event),
 		AuthorID:   event.MRAuthorLogin,
 		AuthorKind: p.mrAuthorKind(event),
+		AuthorRole: authorRole,
 		IsFork:     event.MRSource == 0 || event.MRTarget == 0 || event.MRSource != event.MRTarget,
 	}, nil
 }
@@ -456,6 +466,33 @@ func (p *Poller) mrAuthorKind(event RoutableEvent) string {
 		return "bot"
 	}
 	return "human"
+}
+
+// mrAuthorRole resolves the MR author's project membership role for the
+// router's fullsend-fix opt-in gate (#7421) by delegating to
+// resolveActorRole after the gate's two guards, so both lookups share one
+// resolution chain: the poller resolves (the author's project access
+// level), the normalized state carries it
+// (ChangeProposalState.AuthorRole), the router decides. The configured
+// coder identity skips the lookup — the router exempts it from the label
+// and role gates, matching GitHub's bot path, and the lookup must not be
+// able to fail the coder's own review→fix loop. A missing author ID also
+// returns "" (unknown): the router keeps the fullsend-fix label as that
+// author's explicit consent, the same fail-closed default an empty
+// AuthorKind gets. A confirmed non-member (forge.ErrNotFound) resolves to
+// "none" — an author removed from the project, the case the gate exists
+// for. Any other lookup failure propagates out of buildChangeProposalState
+// and fails the event, mirroring resolveActorRole: the marker never
+// dispatches on an unresolved role (fail closed), instead of routing as a
+// role the author may not hold.
+func (p *Poller) mrAuthorRole(ctx context.Context, event RoutableEvent) (string, error) {
+	if event.MRAuthorID == 0 {
+		return "", nil
+	}
+	if p.opts.CoderUserID != 0 && event.MRAuthorID == p.opts.CoderUserID {
+		return "", nil
+	}
+	return p.resolveActorRole(ctx, event.MRAuthorID)
 }
 
 // changeProposalHeadSHA returns the head commit for an MR event's

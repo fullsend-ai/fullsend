@@ -179,15 +179,33 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		// fullsend coder identity re-enters fix label-free. A human, a
 		// non-coder bot, or an author the poller could not classify
 		// (ChangeProposalState.AuthorKind empty) must opt in with the
-		// fix label — matching GitHub, where human-authored
-		// and non-coder-bot PRs need it. Either spelling satisfies the
-		// gate (ADR 0103), like the no-fix spellings above. Unknown
-		// fails closed, like the fork gate above. Human slash commands
-		// (/fs-fix) are not gated here.
-		if event.State.ChangeProposal.AuthorKind != AuthorKindCoder &&
-			!slices.Contains(event.State.Labels, fixOptInLabel) &&
-			!slices.Contains(event.State.Labels, legacyFixOptInLabel) {
-			return nil, "changes-requested marker: MR author is not the fullsend coder identity and carries no " + fixOptInLabel + " label (opt in with the label)"
+		// fix label — matching GitHub's changes-requested
+		// dispatch gate, where human-authored PRs need the label
+		// (check-fix-eligibility.sh) plus write access
+		// (reusable-dispatch.yml checks the PR author's permission on
+		// top of it) and [bot]-suffixed PR authors dispatch label-free
+		// with no permission check; GitLab applies the write check to
+		// every non-coder author. The GitLab gate mirrors that second check whenever
+		// the poller resolved the MR author's project membership role
+		// (ChangeProposalState.AuthorRole, Developer maps to write): an
+		// author removed from the project or dropped below Developer
+		// must not start a write-capable run on their branch just
+		// because any Reporter can add the label, and HasRole fails
+		// closed on every role below write. An unresolved role keeps
+		// the label as the author's explicit consent, the same fail-
+		// closed default an unclassifiable author gets (the poller fails
+		// the change-proposal state when the lookup errors, so the
+		// GitLab adapters never emit one). Either spelling satisfies
+		// the gate (ADR 0103), like the no-fix spellings above. Human
+		// slash commands (/fs-fix) are not gated here.
+		if event.State.ChangeProposal.AuthorKind != AuthorKindCoder {
+			if !slices.Contains(event.State.Labels, fixOptInLabel) &&
+				!slices.Contains(event.State.Labels, legacyFixOptInLabel) {
+				return nil, "changes-requested marker: MR author is not the fullsend coder identity and carries no " + fixOptInLabel + " label (opt in with the label)"
+			}
+			if role := event.State.ChangeProposal.AuthorRole; role != "" && !HasRole(role, "write") {
+				return nil, "changes-requested marker: MR author has " + role + " access, below the Developer (write) access the gate requires; the " + fixOptInLabel + " label alone does not opt in (run /fs-fix as the author instead)"
+			}
 		}
 		return []string{"fix"}, ""
 	}

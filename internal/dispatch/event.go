@@ -126,6 +126,20 @@ type ChangeProposalState struct {
 	// treat that as unknown and fail closed for author-sensitive gates,
 	// the same way nil ChangeProposal fails fork-sensitive gates.
 	AuthorKind string `json:"author_kind,omitempty"`
+	// AuthorRole is the MR author's project membership role as the poller
+	// resolved it (#7421), in Actor.Role's normalized vocabulary (GitLab
+	// access levels map through it: Developer → write). The GitLab
+	// cron-poll and webhook adapters resolve it for every author they
+	// could classify except the configured coder identity (exempt from
+	// the fix gate's role check, matching GitHub's bot path) and map a
+	// confirmed non-member to none — an author removed from the project,
+	// the case the gate exists for; a lookup failure fails the whole
+	// change-proposal state instead of emitting an unresolved value, so
+	// empty means a producer that did not resolve it, and the router
+	// treats the fullsend-fix label as that author's explicit consent
+	// exactly as it does for an unclassifiable author. It is a resolved
+	// routing fact, not authorization.
+	AuthorRole string `json:"author_role,omitempty"`
 }
 
 // Source records event provenance.

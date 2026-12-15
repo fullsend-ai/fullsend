@@ -349,6 +349,9 @@ func TestBuildEventPayload_WorstCaseFitsTransportBudget(t *testing.T) {
 		// The closed author_kind enum's longest value (#7421); it
 		// travels whole past the string bound.
 		cp.AuthorKind = "human"
+		// The closed author_role enum's longest value (#7421); it
+		// travels whole past the string bound too.
+		cp.AuthorRole = "maintain"
 	}
 	ne.Actor.ID = strings.Repeat("<", 255)
 	// The config-derived repo, entity.url and
@@ -687,6 +690,9 @@ func TestBoundTransportEventStrings_CoversEveryStringField(t *testing.T) {
 		// the poller's own author classification (#7421): a closed
 		// coder/bot/human enum, not an event-author-chosen value.
 		"state.change_proposal.author_kind": true,
+		// the poller's own membership-role resolution (#7421):
+		// actor.role's closed enum, not an event-author-chosen value.
+		"state.change_proposal.author_role": true,
 	}
 	// configDerived: the operator's config, not the event author, picks the
 	// value, so these travel whole past transportStringRefLimit; a config

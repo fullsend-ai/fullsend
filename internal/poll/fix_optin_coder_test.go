@@ -132,6 +132,103 @@ func TestFixOptIn_ClassifiesAuthorKindOnTheWire(t *testing.T) {
 	}
 }
 
+// TestFixOptIn_ResolvesAuthorRoleOnTheWire pins the membership role the
+// poller writes into state.change_proposal.author_role (#7421): GitLab
+// access levels map through actor roles' vocabulary (Developer → write),
+// asserted on the dispatched pipeline payload's _normalized_event — the
+// complete form fullsend run parses with the same validation — so the
+// wire form the normative spec documents cannot regress silently. The
+// none value (a confirmed non-member) never reaches the wire through a
+// dispatch: the gate refuses the labeled marker, so it is pinned by the
+// dispatch-count table in fix_optin_gate_test.go instead.
+func TestFixOptIn_ResolvesAuthorRoleOnTheWire(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		level int
+		want  string
+	}{
+		{name: "Developer author", level: 30, want: "write"},
+		{name: "Maintainer author", level: 40, want: "maintain"},
+		{name: "Owner author", level: 50, want: "admin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, humanMRAuthor, []string{"fullsend-fix"}, now)
+			mc.memberLevel[humanMRAuthor.ID] = tc.level
+
+			if err := optInEventsPoller(mc).Run(context.Background()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != 1 {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want 1 with the fullsend-fix opt-in label", len(calls), mc.pipelineCalls)
+			}
+			raw, err := base64.StdEncoding.DecodeString(calls[0].Variables["EVENT_PAYLOAD_B64"])
+			if err != nil {
+				t.Fatalf("decode EVENT_PAYLOAD_B64: %v", err)
+			}
+			ev := payloadEvent(t, raw)
+			if ev.State.ChangeProposal == nil {
+				t.Fatalf("payload _normalized_event carries no state.change_proposal: %s", raw)
+			}
+			if got := ev.State.ChangeProposal.AuthorRole; got != tc.want {
+				t.Fatalf("payload state.change_proposal.author_role = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFixOptIn_CoderAuthorRoleOmittedOnTheWire: the configured coder
+// identity skips the membership lookup (the gate exempts it, matching
+// GitHub's bot path), so its label-free dispatch carries no author_role
+// key at all — the omitempty wire form the normative schema documents,
+// asserted on the raw payload because the decoded string is
+// indistinguishable from a validation that zeroed it.
+func TestFixOptIn_CoderAuthorRoleOmittedOnTheWire(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	// The label is irrelevant to the coder (exempt from both gates) and
+	// only seeds a complete normalized event on the wire, the way the
+	// author_kind wire test's coder case does.
+	seedOptInMarker(mc, distinctCoder, []string{"fullsend-fix"}, now)
+
+	p := New(mc, fixRouter(), "group/project", withTestSecret(Options{
+		Mode:          "events",
+		BotUserID:     distinctPoller.ID,
+		AnalystUserID: distinctAnalyst.ID,
+		CoderUserID:   distinctCoder.ID,
+	}))
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	calls := fixStageCalls(mc)
+	if len(calls) != 1 {
+		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want 1 with no fullsend-fix label", len(calls), mc.pipelineCalls)
+	}
+	raw, err := base64.StdEncoding.DecodeString(calls[0].Variables["EVENT_PAYLOAD_B64"])
+	if err != nil {
+		t.Fatalf("decode EVENT_PAYLOAD_B64: %v", err)
+	}
+	var payload struct {
+		Norm map[string]any `json:"_normalized_event"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	state, ok := payload.Norm["state"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload _normalized_event carries no state object: %s", raw)
+	}
+	cp, ok := state["change_proposal"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload _normalized_event carries no state.change_proposal: %s", raw)
+	}
+	if _, ok := cp["author_role"]; ok {
+		t.Fatalf("payload state.change_proposal carries author_role = %v, want the key absent (the coder skips the lookup): %s", cp["author_role"], raw)
+	}
+}
+
 // TestFixOptIn_UnknownCoderConfigFailsClosed pins the fail-closed default
 // for the unconfigured edge: with no registered Coder identity configured, an
 // MR authored by a bot IS the coder as far as any installation can tell —
@@ -215,6 +312,9 @@ func TestFixOptIn_UnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire(t *testing
 			if _, ok := cp["author_kind"]; ok {
 				t.Fatalf("payload state.change_proposal carries author_kind = %v, want the key absent (omitempty unknown wire form): %s", cp["author_kind"], raw)
 			}
+			if _, ok := cp["author_role"]; ok {
+				t.Fatalf("payload state.change_proposal carries author_role = %v, want the key absent (no author identity to resolve a role for): %s", cp["author_role"], raw)
+			}
 			// The validated parse fullsend run applies must see the same
 			// thing: a change_proposal with no classification, not an
 			// empty-string one a validator could have zeroed.
@@ -224,6 +324,9 @@ func TestFixOptIn_UnknownAuthorFailsClosedAndOmitsAuthorKindOnTheWire(t *testing
 			}
 			if ev.State.ChangeProposal.AuthorKind != "" {
 				t.Fatalf("payload state.change_proposal.author_kind = %q, want empty (unknown, omitted on the wire)", ev.State.ChangeProposal.AuthorKind)
+			}
+			if ev.State.ChangeProposal.AuthorRole != "" {
+				t.Fatalf("payload state.change_proposal.author_role = %q, want empty (unknown, omitted on the wire)", ev.State.ChangeProposal.AuthorRole)
 			}
 		})
 	}

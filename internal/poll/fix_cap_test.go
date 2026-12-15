@@ -217,7 +217,9 @@ func testRunFixBotIterationCap(t *testing.T, analyst UserRef) {
 	mc.projectPaths[7] = "group/project"
 	// fullsend-fix is the bot-fix opt-in label: without it the #7421 gate
 	// stops the Analyst marker before the cap is consulted, so the MR opts
-	// in to keep this test about the cap.
+	// in to keep this test about the cap. The MR author (alice) is a
+	// Developer so the gate's access half passes too.
+	mc.memberLevel[alice.ID] = 30
 	mc.mrs = []MergeRequest{{
 		IID: 3, State: "opened", Labels: []string{"bug", "fullsend-fix"},
 		SourceProjectID: 7, TargetProjectID: 7,
@@ -257,11 +259,13 @@ func testRunWebhookFixBotIterationCap(t *testing.T, analyst UserRef) {
 	t.Helper()
 	mc := newMockClient()
 	// The fullsend-fix opt-in label lets the Analyst marker through the
-	// #7421 gate so this test still reaches the cap check.
+	// #7421 gate so this test still reaches the cap check, and the MR
+	// author (alice) is a Developer so the access half passes too.
 	mr := sameProjectMR(3, "opened")
 	mr.Labels = append(mr.Labels, "fullsend-fix")
 	mc.mr[3] = mr
 	mc.projectPaths[7] = "group/project"
+	mc.memberLevel[alice.ID] = 30
 	mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: analyst, CreatedAt: recent}}
 	mc.mrCommits = map[int][]Commit{3: fixCommits(5)}
 

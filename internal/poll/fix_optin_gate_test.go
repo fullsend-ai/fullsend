@@ -2,6 +2,8 @@ package poll
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +40,15 @@ func optInEventsPoller(mc *mockClient) *Poller {
 
 // seedOptInMarker queues an events-mode cycle: MR !3 authored by author
 // with the given labels, and the Analyst's changes-requested marker note
-// on it.
+// on it. The author is seeded as a project Developer (access level 30 →
+// role write) so the label-half scenarios below stay about the label;
+// TestFixOptIn_LabelRequiresAuthorWriteAccess varies the level.
 func seedOptInMarker(mc *mockClient, author UserRef, labels []string, now time.Time) {
 	mc.setPollState(persistedPollState{LastPollAtFull: now.Add(-20 * time.Minute).Format(time.RFC3339)})
 	mc.projectPaths[7] = "group/project"
+	if author.ID != 0 {
+		mc.memberLevel[author.ID] = 30
+	}
 	mc.mrs = []MergeRequest{{
 		IID: 3, State: "opened", Labels: labels,
 		SourceProjectID: 7, TargetProjectID: 7,
@@ -114,6 +121,56 @@ func TestFixOptIn_NonCoderBotAuthoredMRRequiresLabel(t *testing.T) {
 	}
 }
 
+// TestFixOptIn_LabelRequiresAuthorWriteAccess: the access half of the
+// gate (#7421), mirroring the write-permission check GitHub's
+// changes-requested dispatch path adds on top of the label: a labeled
+// marker dispatches fix only while the MR author still holds at least
+// Developer access. A Reporter (access level 20 → triage) is refused
+// with the label present, a Developer (30 → write), Maintainer (40) and
+// Owner (50) dispatch, a confirmed non-member resolves to none and is
+// refused — an author removed from the project, the case the gate
+// exists for — and a failed lookup fails the event (the change-proposal
+// state build error holds the note for retry), so the marker never
+// dispatches on an unresolved role (fail closed).
+func TestFixOptIn_LabelRequiresAuthorWriteAccess(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(mc *mockClient)
+		want    int
+		wantErr bool
+	}{
+		{name: "label + Reporter author suppresses fix", setup: func(mc *mockClient) { mc.memberLevel[humanMRAuthor.ID] = 20 }, want: 0},
+		{name: "label + Developer author dispatches", setup: func(mc *mockClient) { mc.memberLevel[humanMRAuthor.ID] = 30 }, want: 1},
+		{name: "label + Maintainer author dispatches", setup: func(mc *mockClient) { mc.memberLevel[humanMRAuthor.ID] = 40 }, want: 1},
+		{name: "label + Owner author dispatches", setup: func(mc *mockClient) { mc.memberLevel[humanMRAuthor.ID] = 50 }, want: 1},
+		{name: "label + removed author suppresses fix", setup: func(mc *mockClient) { delete(mc.memberLevel, humanMRAuthor.ID) }, want: 0},
+		{name: "label + failed lookup fails closed", setup: func(mc *mockClient) {
+			mc.memberErr[humanMRAuthor.ID] = errors.New("gitlab 5xx")
+		}, want: 0, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			seedOptInMarker(mc, humanMRAuthor, []string{"fullsend-fix"}, now)
+			tc.setup(mc)
+
+			err := optInEventsPoller(mc).Run(context.Background())
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "build change proposal state") {
+					t.Fatalf("Run error = %v, want a change-proposal state failure that fails the event", err)
+				}
+			} else if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			calls := fixStageCalls(mc)
+			if len(calls) != tc.want {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want %d", len(calls), mc.pipelineCalls, tc.want)
+			}
+		})
+	}
+}
+
 // TestFixOptIn_NoFixLabelTakesPriority: fullsend-no-fix keeps
 // priority over the new gate — the stop valve suppresses fix even with
 // the fullsend-fix label present, whichever kind authored the MR.
@@ -165,6 +222,48 @@ func TestFixOptIn_WebhookHumanAuthoredMRRequiresLabel(t *testing.T) {
 	}
 	if calls := fixStageCalls(mc); len(calls) != 0 {
 		t.Fatalf("fix dispatches = %d (pipeline calls %+v), want none without the fullsend-fix opt-in label", len(calls), mc.pipelineCalls)
+	}
+}
+
+// TestFixOptIn_WebhookLabelNeedsAuthorWriteAccess (webhook entry
+// point): the webhook dispatcher resolves the MR author's membership
+// role too — the same labeled marker dispatches fix for a Developer
+// author and nothing for a Reporter, matching the cron-poll access
+// table above.
+func TestFixOptIn_WebhookLabelNeedsAuthorWriteAccess(t *testing.T) {
+	cases := []struct {
+		name  string
+		level int
+		want  int
+	}{
+		{name: "Developer author dispatches", level: 30, want: 1},
+		{name: "Reporter author suppresses fix", level: 20, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := newMockClient()
+			mc.memberLevel[alice.ID] = tc.level
+			mr := sameProjectMR(3, "opened") // author: alice (human)
+			mr.Labels = append(mr.Labels, "fullsend-fix")
+			mc.mr[3] = mr
+			mc.projectPaths[7] = "group/project"
+			mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: distinctAnalyst, CreatedAt: recent}}
+
+			p := New(mc, fixRouter(), "group/project", Options{
+				BotUserID:      distinctPoller.ID,
+				AnalystUserID:  distinctAnalyst.ID,
+				GitLabURL:      "https://gitlab.example.com",
+				PipelineRef:    "main",
+				DispatchSecret: testDispatchSecret,
+			})
+			p.now = func() time.Time { return webhookTestNow }
+			if err := p.RunWebhook(context.Background(), notePayload(t, "MergeRequest", distinctAnalyst.ID, 21, 3)); err != nil {
+				t.Fatalf("RunWebhook: %v", err)
+			}
+			if calls := fixStageCalls(mc); len(calls) != tc.want {
+				t.Fatalf("fix dispatches = %d (pipeline calls %+v), want %d", len(calls), mc.pipelineCalls, tc.want)
+			}
+		})
 	}
 }
 

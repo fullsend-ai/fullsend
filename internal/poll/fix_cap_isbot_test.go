@@ -109,6 +109,9 @@ func TestRun_FixPayloadIsBot(t *testing.T) {
 		mc := newMockClient()
 		mc.setPollState(persistedPollState{LastPollAtFull: now.Add(-20 * time.Minute).Format(time.RFC3339)})
 		mc.projectPaths[7] = "group/project"
+		// Developer → write: the MR author (alice) passes the #7421
+		// access half so the is_bot payload path is reached.
+		mc.memberLevel[alice.ID] = 30
 		mc.mrs = mrs
 		mc.mrNotes[3] = []Note{{ID: 31, Body: markerBody, Author: unflagged, CreatedAt: now}}
 		mc.mrCommits = map[int][]Commit{3: fixCommits(DefaultFixBotIterationCap - 1)}
@@ -176,11 +179,13 @@ func TestRunWebhook_FixPayloadIsBot(t *testing.T) {
 		unflagged.Bot = false
 		mc := newMockClient()
 		// The fullsend-fix opt-in label lets the marker through the #7421
-		// gate so the is_bot payload path is reached.
+		// gate so the is_bot payload path is reached, and the MR author
+		// (alice) is a Developer so the access half passes too.
 		mr := sameProjectMR(3, "opened")
 		mr.Labels = append(mr.Labels, "fullsend-fix")
 		mc.mr[3] = mr
 		mc.projectPaths[7] = "group/project"
+		mc.memberLevel[alice.ID] = 30
 		mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: unflagged, CreatedAt: recent}}
 		mc.mrCommits = map[int][]Commit{3: fixCommits(DefaultFixBotIterationCap - 1)}
 
