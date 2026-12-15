@@ -84,6 +84,16 @@ func TestFixOptIn_ClassifiesAuthorKindOnTheWire(t *testing.T) {
 		want   string
 	}{
 		{name: "non-coder bot author", author: unrelatedBot, want: "bot"},
+		// GitLab's nested MR author object can omit the bot flag on any
+		// bot, per instance (the gap GetUserBot and enrichIssueOpenBot
+		// document), so mrAuthorKind must classify through the poller's
+		// other bot signals, not the flag alone: a project access token
+		// author, the registered Poller identity on a username that
+		// defeats the access-token pattern, and the Analyst provisioned
+		// as a service account, all unflagged.
+		{name: "unflagged project access token author", author: UserRef{ID: 51, Username: "project_7_bot_deploy"}, want: "bot"},
+		{name: "unflagged registered Poller identity", author: UserRef{ID: distinctPoller.ID, Username: "fullsend-poller"}, want: "bot"},
+		{name: "unflagged Analyst service account", author: analystServiceAccount, want: "bot"},
 		{name: "human author", author: humanMRAuthor, want: "human"},
 		{name: "coder author", author: distinctCoder, want: "coder"},
 	} {
