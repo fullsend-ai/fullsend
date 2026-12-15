@@ -41,9 +41,9 @@ func (f *transitionJira) DefaultResolution(context.Context) (*jira.Resolution, e
 func (f *transitionJira) ListTransitions(context.Context, string) ([]jira.Transition, error) {
 	return f.transitions, f.listErr
 }
-func (f *transitionJira) ApplyTransition(_ context.Context, key, id string, fields map[string]any, comment string) error {
+func (f *transitionJira) ApplyTransition(_ context.Context, key string, tr jira.Transition, fields map[string]any, comment string) error {
 	f.calls++
-	f.key, f.id, f.fields, f.comment = key, id, fields, comment
+	f.key, f.id, f.fields, f.comment = key, tr.ID, fields, comment
 	return f.applyErr
 }
 

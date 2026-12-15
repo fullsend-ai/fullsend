@@ -731,6 +731,49 @@ if [ "${INSTALL_RC}" -eq 0 ] && printf '%s' "${INSTALL_OUT}" | grep -Fq -- '--re
 else
   fail "held-runner hint missing: ${INSTALL_OUT}"
 fi
+rm -f "${INSTALL_STATE}/os-update.hold"
+
+# create-*-vm.sh run setup.sh under umask 077 and sudo keeps it, so units
+# written with `sudo tee` and no mode come out root-only and a non-root
+# `systemctl cat gitlab-runner` cannot show the ExecCondition= drop-in
+# (#10437). Start from root-only files (tee keeps an existing file's mode):
+# the re-run must leave every unit 0644 and the drop-in dir 0755.
+unit_mode_errors() {
+  local spec path want got
+  for spec in "${OVERRIDE_DIR}:755" "${DROPIN}:644" "${SERVICE}:644" \
+    "${TIMER}:644" "${RESUME}:644"; do
+    path="${spec%:*}"
+    want="${spec##*:}"
+    got="$(stat -c '%a' "${path}" 2>/dev/null || echo missing)"
+    if [ "${got}" != "${want}" ]; then
+      printf '%s=%s (want %s) ' "${path#"${WORK_DIR}"}" "${got}" "${want}"
+    fi
+  done
+}
+chmod 0600 "${DROPIN}" "${SERVICE}" "${TIMER}" "${RESUME}"
+chmod 0700 "${OVERRIDE_DIR}"
+saved_umask=$(umask)
+umask 077
+run_install
+umask "${saved_umask}"
+mode_errors="$(unit_mode_errors)"
+if [ "${INSTALL_RC}" -eq 0 ] && [ -z "${mode_errors}" ]; then
+  pass "install_os_update under umask 077 repairs root-only units to 0644"
+else
+  fail "install_os_update left root-only units (rc=${INSTALL_RC}): ${mode_errors}"
+fi
+
+# Fresh install under umask 077: new files and the drop-in dir are readable.
+rm -rf "${SYS_DIR}" "${OVERRIDE_DIR}"
+umask 077
+run_install
+umask "${saved_umask}"
+mode_errors="$(unit_mode_errors)"
+if [ "${INSTALL_RC}" -eq 0 ] && [ -z "${mode_errors}" ]; then
+  pass "install_os_update under umask 077 writes 0644 units in a 0755 drop-in dir"
+else
+  fail "install_os_update fresh install left unreadable units (rc=${INSTALL_RC}): ${mode_errors}"
+fi
 
 echo "== setup.sh restore_drain_shutdown_timeout (#10211) =="
 RESTORE_STATE="${WORK_DIR}/restore-state"

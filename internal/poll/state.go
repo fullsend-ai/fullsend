@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -88,6 +89,15 @@ type persistedPollState struct {
 	// an in-memory view only: on the wire it is an encoded key in
 	// FailedKeysFull (see encodeIssueOpenCutoff). Zero means not yet set.
 	IssueOpenCutoff time.Time `json:"-"`
+	// AgentRunsFast / AgentRunsFull hold the slash and events polls' records
+	// of the agent pipelines they (or the webhook driver on their branch)
+	// dispatched, keyed by stage and target, for the retry of a pipeline
+	// that failed before its job script ran (see agent_run_retry.go). Like
+	// PendingLabels they are in-memory views only: on the wire each record
+	// is an encoded key in the matching failed-keys map (see
+	// encodeAgentRuns), which an older writer round-trips untouched.
+	AgentRunsFast map[string]agentRunRecord `json:"-"`
+	AgentRunsFull map[string]agentRunRecord `json:"-"`
 
 	// HMAC is an HMAC-SHA256 signature (hex-encoded) over the rest of
 	// this document, computed with the HMAC field cleared and prefixed
@@ -133,6 +143,7 @@ func pollStateForMode(slash bool, state persistedPollState) persistedPollState {
 			LastPollAtFast:     state.LastPollAtFast,
 			DispatchedKeysFast: state.DispatchedKeysFast,
 			FailedKeysFast:     state.FailedKeysFast,
+			AgentRunsFast:      state.AgentRunsFast,
 		}
 	}
 	return persistedPollState{
@@ -143,6 +154,7 @@ func pollStateForMode(slash bool, state persistedPollState) persistedPollState {
 		PendingLabels:      state.PendingLabels,
 		LegacyMirrors:      state.LegacyMirrors,
 		IssueOpenCutoff:    state.IssueOpenCutoff,
+		AgentRunsFull:      state.AgentRunsFull,
 	}
 }
 
@@ -419,11 +431,11 @@ func hasKeyPrefix(failed map[string]int, prefix string) bool {
 	return false
 }
 
-// signPollState encodes state's pending labels, replay-evidence mirrors, and
-// issue-open recovery cutoff into the wire document and fills in state.HMAC
-// over it.
+// signPollState encodes state's pending labels, replay-evidence mirrors,
+// issue-open recovery cutoff, and agent-run records into the wire document
+// and fills in state.HMAC over it.
 func signPollState(secret, domain string, state persistedPollState) (persistedPollState, error) {
-	state, err := encodePendingLabels(encodeLegacyMirrors(encodeReplayKeys(encodeIssueOpenCutoff(state))))
+	state, err := encodePendingLabels(encodeLegacyMirrors(encodeReplayKeys(encodeIssueOpenCutoff(encodeAgentRuns(state)))))
 	if err != nil {
 		return state, err
 	}
@@ -495,7 +507,14 @@ func (p *Poller) loadPollStateAtRef(ctx context.Context, owner, repo, ref string
 		}
 		return persistedPollState{}, fmt.Errorf("%w on %s; discarded branch", errPollStateTampered, branch)
 	}
-	return p.modeDocument(decodeIssueOpenCutoff(decodeLegacyMirrors(decodePendingLabels(decodeReplayKeys(state))))), nil
+	return p.modeDocument(decodePollStateWire(state)), nil
+}
+
+// decodePollStateWire moves every in-memory view signPollState encodes into
+// the failed-keys maps (replay evidence, pending labels, legacy mirrors,
+// issue-open cutoff, agent-run records) back out of them.
+func decodePollStateWire(state persistedPollState) persistedPollState {
+	return decodeAgentRuns(decodeIssueOpenCutoff(decodeLegacyMirrors(decodePendingLabels(decodeReplayKeys(state)))))
 }
 
 func (p *Poller) discardPollState(ctx context.Context, owner, repo, branch string) error {
@@ -567,6 +586,10 @@ type persistDeltas struct {
 	// on a document that has none (an earlier one is kept; see
 	// applyPersistDeltas).
 	issueOpenCutoff *time.Time
+	// agentRuns upserts agent-run records into the mode's records (a newer
+	// state wins per key; see mergeAgentRuns). Records past their retention
+	// are pruned on every persist.
+	agentRuns map[string]agentRunRecord
 }
 
 // PendingLabel is a label addition whose webhook dispatch failed, kept
@@ -783,6 +806,9 @@ func (p *Poller) applyPersistDeltas(state persistedPollState, deltas persistDelt
 	if deltas.issueOpenCutoff != nil && !p.slashCommandsOnly &&
 		(state.IssueOpenCutoff.IsZero() || deltas.issueOpenCutoff.Before(state.IssueOpenCutoff)) {
 		state.IssueOpenCutoff = *deltas.issueOpenCutoff
+	}
+	if existing := p.modeAgentRuns(state); len(existing) > 0 || len(deltas.agentRuns) > 0 {
+		p.setModeAgentRuns(&state, mergeAgentRuns(existing, deltas.agentRuns, p.clock()))
 	}
 	if deltas.labels != nil {
 		if deltas.labelsBase != nil {
@@ -1912,12 +1938,15 @@ func (p *Poller) readPendingLabels(ctx context.Context, owner, repo string) (map
 // its ownership ledger entry is visible alongside it), so they must not be
 // loaded through separate branch-tip reads that another cycle's prune or
 // clear can interleave. The returned maps and set are private to the caller
-// where it extends them: the mirror set is a clone.
+// where it extends them: the mirror set is a clone. The same snapshot's
+// agent-run records are kept in p.knownAgentRuns for the cycle's retry
+// check, saving another state read.
 func (p *Poller) readDedupState(ctx context.Context, owner, repo string) (map[string]int64, map[string]int, mirrorSet, error) {
 	state, err := p.loadPollState(ctx, owner, repo)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("read dedup state: %w", err)
 	}
+	p.knownAgentRuns = maps.Clone(p.modeAgentRuns(state))
 	dispatched := state.DispatchedKeysFull
 	failed := state.FailedKeysFull
 	if p.slashCommandsOnly {

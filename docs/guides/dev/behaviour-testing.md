@@ -703,9 +703,8 @@ In this mode the suite does the following:
 - **Pool.** `install.NewRepoPoolGitHubEmulator` leases slots in one org,
   `halfsend`, with `BEHAVIOUR_POOL_SIZE` slots. If the org does not exist yet,
   the factory creates it through `POST /admin/organizations`, owned by the
-  token's user. No other runner uses the emulator's orgs, so the pool leaves
-  out the [shared org lock bridge](#shared-org-lock-bridge-temporary). Slot
-  creation, Actions readiness, slot GC and the rate-limit gate run unchanged.
+  token's user. Slot creation, Actions readiness, slot GC and the
+  rate-limit gate run unchanged.
   The same factory backs the playback suite.
 - **Mint.** The pool deploys no mint. It uses the mint at `FULLSEND_MINT_URL`
   and installs each slot vendored with the App set in `BEHAVIOUR_APP_SET`.
@@ -822,8 +821,9 @@ breaks the agents suite before it merges.
    time with **Re-run all jobs** on the pull request's
    `behaviour-github-emulator` run. Every shard, the playback job and the
    `behaviour-github-emulator (agents)` job must pass both times.
-3. A maintainer opens or takes over the pull request that moves the pin, since
-   it edits a workflow file, and links the two validation runs in it.
+3. A writer or a maintainer opens or takes over the pull request that moves
+   the pin, since it edits a workflow file, and links the two validation runs
+   in it.
 
 The agents repository's emulator job reads the pin from the fullsend checkout it
 builds, so it follows this pin with no change in that repository.
@@ -855,6 +855,7 @@ everything else stays `scenario` — never retried, never masked.
 |---------------------|---------------|
 | GitHub API rate limit: 429 or secondary-rate-limit 403 | `gh.IsRateLimitError` on the forge client's `APIError` |
 | GitHub core quota exhausted — remaining 0 until after the deadline of a harness, workflow or artifact-run wait ([#10310](https://github.com/fullsend-ai/fullsend/issues/10310)) | `behaviourfail.Mark` in `quotaExhaustedError` (`drivers/ci/githubactions/githubactions.go`) |
+| Suite deadline cut a wait short — a harness, workflow or artifact-run wait on GitHub Actions stops polling 5 minutes before the suite's `go test` deadline (`suiteDeadlineMargin`). The stuck scenario fails and is retried, instead of the whole suite hitting its timeout panic, which is never retried ([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)). A wait that times out on its own limit, such as the 20-minute harness wait, stays `scenario`, and so does a settled empty matrix (see below). | `behaviourfail.Mark` in `waitDeadline.timeout` and in `WaitForWorkflow`'s dispatch phase (`drivers/ci/githubactions/githubactions.go`); the deadline is `t.Deadline()`, passed to the driver by `newTemplateWorld` |
 | GitHub server error: a REST 500–504 the client did not retry further (its retries were used up, or it did not resend because the request may already have been applied; the suite then retries the scenario, it does not resend the request), or an untyped GraphQL error whose message starts with GitHub's generic "Something went wrong while executing your query" | `gh.IsServerError` on the forge client's `APIError` or GraphQL error |
 | Pool capacity exhausted — every org rate-limited, denied or failed | `install.CapacityError` (all causes), when it reaches the classifier on its own |
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
@@ -862,12 +863,13 @@ everything else stays `scenario` — never retried, never masked.
 | A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
 | An agent run's GitHub API pre-flight check gives up because its sandbox cannot resolve the API host: the log of any workflow run saved for the scenario that did not succeed contains `GitHub API unreachable from sandbox (DNS resolution failed)`. The fault can outlast the pre-flight's retries on one sandbox; retrying the scenario starts a fresh one ([#10334](https://github.com/fullsend-ai/fullsend/issues/10334)). The HTTP 403 proxy-allowlist and `connection not permitted` variants are policy errors and stay `scenario`, as does a failure joined with another error | `behaviourfail.Mark` in `CollectFailureLogs` (`markSandboxDNSPreflight` in `steps/debuglogs.go`), recorded by the After hook |
 | The Cloudflare preview-mint deploy still fails after 3 attempts (10 and 30 seconds apart, each under a new preview alias) with a transient Cloudflare API error: `[code: 10013]`, or no code but a failed Cloudflare API request or network error ([#10309](https://github.com/fullsend-ai/fullsend/issues/10309)). Any other error code (an auth error, for example), a credential problem, and in-repo failures (validation, the mint-wasm build, wrangler bundling) fail at once and stay `scenario` | `behaviourfail.Mark` in `deployCFMint` (`drivers/install/repopool_cfmint_previews.go`) |
+| A preview mint on `*.workers.dev` answers with Cloudflare's own HTML error page and a 5xx status instead of a response from the Worker ([#10471](https://github.com/fullsend-ai/fullsend/issues/10471)): `fullsend mint status` reports `status endpoint returned HTTP 5xx: HTML error page (Cloudflare Error NNNN, ...)`, or the mint probe records such a page for `/v1/token` or `/health`. The page must carry a Cloudflare error code (for example `Cloudflare Error 1101`): every response on `*.workers.dev` passes through Cloudflare, so HTML or a Ray ID alone does not tell Cloudflare's page from the Worker's. The failure message gives the HTTP status, the error code and the Ray ID, from the `cf-ray` header or the page. When the HSTS check finds several mismatches, all are reported, and the failure is `infrastructure` only if every one is such a page. A JSON response from the Worker, an HTML 5xx without a Cloudflare error code, a `text/plain` body, any 4xx, a missing header on a 2xx response, and a mint that is not on `*.workers.dev` stay `scenario` | `behaviourfail.Mark` in `markPreviewMintHTML5xx` (`steps/preview_mint_html.go`), from the mint status and mint probe steps |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
 | The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
-| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as the shared-lock init commit or a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
+| A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
 | A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
 
 The bootstrap token mint is first-party, so a mint regression that answers
@@ -921,7 +923,31 @@ decide from data whether to classify them.
 On GitHub Actions, a wait that ends because the org's core quota is
 exhausted does not wrap `ci.ErrWorkflowNotDispatched`. Instead, the
 quota error itself is marked `infrastructure` (see the table above): the
-step does not retry the wait, and the suite retries the scenario.
+step does not retry the wait, and the suite retries the scenario. A
+dispatch wait that the suite deadline cuts short works the same way.
+
+A `the harness "<agent>" workflow completes successfully` wait on GitHub
+Actions also ends early when it can never succeed. That happens when all
+of these hold:
+
+- At least one harness run since the trigger ran a job, and every such
+  run has completed: its `Harness dispatch` job succeeded, its matrix
+  job was skipped without expanding, and no job ran other than `Route`
+  and `Harness dispatch`.
+  Cancelled runs, and runs that ran no job, are left out.
+- No newer run has appeared for 2 minutes.
+- At least 5 minutes have passed since the trigger.
+
+The error carries the empty-matrix diagnosis, and the run's logs are
+saved. It stays `scenario`, even when the mint answered the bot-role
+lookup with a 5xx: an empty matrix is also how a real deny shows, so
+retrying it would hide real mint bugs
+([#10485](https://github.com/fullsend-ai/fullsend/issues/10485)).
+
+If the suite deadline ends this wait before the 2 minutes with no newer
+run are up, the failure still stays `scenario`, as long as the wait's
+last check found the other two conditions met. In every other case, a
+wait the suite deadline cuts short is `infrastructure` and retried.
 
 The **run** class is decided at completion: `infrastructure` only when at
 least one failure was recorded and none of them is scenario. A mixed run —
@@ -1140,8 +1166,8 @@ slot of the pool (264 on `dev`), and a concurrency above capacity only makes
 workers wait. The allocator logs each claim and release with its org/repo and
 that org's quota
 (`[slots] claimed halfsend-03/test-repo-05 (quota …)`). An exhausted pass logs
-the per-org breakdown: occupied, rate-limited until, denied, failed, e2e-lock
-excluded, and GC results. `Finalize` logs every org's last observed rate limit
+the per-org breakdown: occupied, rate-limited until, denied, failed, and GC
+results. `Finalize` logs every org's last observed rate limit
 (see [Rate-limit observability](#rate-limit-observability)).
 
 The After hook runs `CleanupScenario` (issues, PRs, ephemeral forks, hosting
@@ -1234,58 +1260,6 @@ Triage scenarios apply the `ready-for-triage` label (not `/fs-triage` comments)
 because reusable dispatch filters bot-authored `/fs-triage` comments before
 starting the triage stage, and CI uses minted e2e installation tokens.
 
-### Shared org lock bridge (temporary)
-
-The repo-slot allocator
-([`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go),
-[#8578](https://github.com/fullsend-ai/fullsend/issues/8578)) leases
-individual `test-repo-NN` slots, so several suites can share an org. Suites
-built from older branches still reserve a whole org with the exclusive
-`e2e-lock` repository (`e2etest.AcquireOrg` / `e2etest.ReleaseLock`). Until
-those runners drain, the allocator holds the org's `e2e-lock` in shared mode
-for each lease
-([`orglock.go`](../../../pkg/behaviourtest/drivers/install/orglock.go),
-[#8620](https://github.com/fullsend-ai/fullsend/issues/8620)):
-
-- `README.md` keeps a UUID, the lock generation. Legacy runners treat it as
-  another holder's run ID, so they neither release the lock nor delete it as
-  invalid.
-- `SHARED_LOCK` is the shared-mode flag. A lock without it is a legacy
-  exclusive lock, and new runners skip that org.
-- `holders.json` records the generation, the holders, and whether admission
-  is closed. It changes only through `forge.Client.UpdateFileIfMatch`, a
-  write conditional on the file's blob SHA. Joins and leaves reread and
-  retry after a conflict. The last holder closes admission in the same
-  write that removes it, then deletes the lock. A release against a lock of
-  another generation, or a legacy lock, changes nothing.
-- A lease joins only a shared lock younger than 15 minutes, and otherwise
-  looks for another org. Any lock older than 30 minutes is reclaimed, the
-  same rule legacy runners apply.
-
-**Residual risk:** Legacy runners reclaim any lock older than 30 minutes by
-creation age alone, without checking holders. A lease admitted near the
-15-minute mark whose scenario plus cleanup runs past the lock's 30th minute
-can therefore share its org with a legacy suite that resets `test-repo-NN`
-repositories. The admission window reduces this risk but does not rule it
-out. Join logs record the lock age at admission. Leave logs record how long
-each holder ran and warn at 25 minutes and beyond 30 minutes.
-
-A second, narrower window exists while a lock is created. The new repository
-briefly shows the default non-UUID README, which a legacy runner deletes as
-invalid before recreating the lock with its own run ID. The allocator rechecks
-the repository ID right before its initial commit, and again after every wait
-inside that commit (repository-initialisation, rate-limit and stale-head
-retries, which can add up to several seconds), and does not join a lock that
-was replaced. The platform has no commit conditional on the repository ID, so
-a replacement between a check and the next request, or among the requests the
-commit sends back to back, can still let both suites use the org.
-
-**Removal:** Delete the bridge (and the shared files in `e2e-lock`) once no
-runner can still take the exclusive lock. That means every open PR branch
-and the merge queue contain the allocator wiring, and the last legacy run
-has finished or been reclaimed. Repo-slot GC (below) uses its own persistent
-coordination repository, not this temporary lock.
-
 ### Repo-slot GC
 
 A runner that crashes, or whose release fails, leaves its `test-repo-NN`
@@ -1318,8 +1292,9 @@ single unsuffixed STAGE org use the same code path.
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
   its own `-timeout`, and a job kill can only shorten a process, never
-  extend a slot repository past the per-attempt bound. A Godog context
-  deadline would not stop a step, so it is not the bound. The margin covers
+  extend a slot repository past the per-attempt bound. No godog deadline is
+  configured, and step work outside the guarded mutation path does not
+  observe one, so the `-timeout` is the bound. The margin covers
   requests still in flight when a job is killed, and clock skew.
   `TestSlotReclaimAgeCoversJobLimits` fails if the per-attempt `-timeout`
   rises above 45 minutes, or a job budget past the two attempts it may run
@@ -1540,15 +1515,14 @@ are running totals from suite start:
 
 ```
 [driver] per-org API calls so far:
-halfsend-01: total=2150 claim=310 gc=24 lock=486 other=1190 provision=120 release=20
-halfsend-03: total=96 claim=40 lock=56
-all orgs: total=2246 claim=350 gc=24 lock=542 other=1190 provision=120 release=20
+halfsend-01: total=1664 claim=310 gc=24 other=1190 provision=120 release=20
+halfsend-03: total=40 claim=40
+all orgs: total=1704 claim=350 gc=24 other=1190 provision=120 release=20
 ```
 
 | Caller | Calls |
 |---|---|
 | `claim` | Slot claim passes: org listings, creates, and ownership lookups |
-| `lock` | Joining and leaving the shared `e2e-lock` |
 | `gc` | Slot GC |
 | `provision` | Preparing a leased slot, from this process |
 | `release` | Deleting a leased slot and its leftover state |
@@ -1585,7 +1559,7 @@ grouped by reset time:
 ```
 [driver] per-org quota counters at finalize:
 halfsend-01: reset=2026-10-25T18:00:00Z spread=1800 remaining=3200/5000 calls=1500 claim/GET=300 other/POST=1200
-halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 lock/GET=250 other/GET=500
+halfsend-01: reset=2026-10-25T18:00:09Z spread=900 remaining=4100/5000 calls=750 claim/GET=250 other/GET=500
 ```
 
 `spread` is the gap between the highest and lowest `remaining` values in the
@@ -1846,9 +1820,9 @@ Reference: the slot allocator's `Claim` in [`slotpool.go`](../../../pkg/behaviou
 
 A slot repo that already exists is another holder's lease, possibly a concurrent suite's. A `CreateRepo` "already exists" on a slot name therefore means *occupied*. The allocator moves on to another slot and never deletes the repo to free the name. The only exception is a repo carrying one of the allocator's own pending claim nonces, which it adopts (see `slotpool.go`). The ensurer never creates, deletes or resets a slot repo. It waits for the claimed repo to become visible (`awaitCreation`) and fails the allocation if it never does. Slot repos abandoned by crashed runners are reclaimed only by the [repo-slot GC](#repo-slot-gc), under its age and ownership checks.
 
-GitHub's reads are not monotonic. A `GetRepo` right after a create can 404, and a `GetRepo` right after a delete can still return the deleted repo. So `awaitCreation` polls with backoff. The release path checks repository identity before and after its `DELETE` instead of trusting a single read.
+GitHub's reads are not monotonic. A `GetRepo` right after a create can 404, and a `GetRepo` right after a delete can still return the deleted repo. So `awaitCreation` polls with backoff, and the allocator's `StillOwns` retries a 404 with the same backoff for a lease claimed in the last two minutes. It reports the lease lost after a 404 on every attempt, or at once when a read returns a different repository (by ID or description nonce). Each time it reports a lease lost, it logs a `[slots]` line with the reason. The release path checks repository identity before and after its `DELETE` instead of trusting a single read.
 
-Reference: [`awaitCreation`](../../../pkg/behaviourtest/drivers/install/ensure.go), [`deleteLeftoverFork`](../../../pkg/behaviourtest/drivers/install/ensure.go), and the allocator's `Release` in [`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go).
+Reference: [`awaitCreation`](../../../pkg/behaviourtest/drivers/install/ensure.go), [`deleteLeftoverFork`](../../../pkg/behaviourtest/drivers/install/ensure.go), and the allocator's `StillOwns` and `Release` in [`slotpool.go`](../../../pkg/behaviourtest/drivers/install/slotpool.go).
 
 ### Fork name derivation depends on `World.RepoName`
 
@@ -1863,6 +1837,20 @@ Reference: [`resolveForkName`](../../../pkg/behaviourtest/steps/fork.go) — map
 GitHub's repository-name uniqueness constraint can lag `DeleteRepo`. `GetRepo` may already 404 while creating a fork with the same name still returns `403 Name already exists on this account`. `CleanupScenario` deletes the fork without waiting for uniqueness — a 404 is not a sufficient signal. The `Given a fork` step retries `CreateFork` on that collision until GitHub releases the name.
 
 Reference: [`createFork`](../../../pkg/behaviourtest/steps/fork.go) — retries name-collision errors from `CreateFork`.
+
+### Actor forks share one account's rate limit
+
+Every `owned by the outsider` fork scenario creates its fork under the same personal account, `fstest-outsider`. The fullsend-ai/agents behaviour suite also uses that account, with its own token. GitHub does not document how it keys its secondary rate limits; this section assumes they apply per account, so every shard and merge group in fullsend and fullsend-ai/agents shares one limit for content creation.
+
+GitHub can answer `POST /forks` with a rate-limit 403 even when the account's core quota is nearly full. In #10370 that 403 carried no `Retry-After` and was still there when the infrastructure retry ran about 15 minutes later. GitHub warns that "continuing to make requests while you are rate limited may result in the banning of your integration", so the step sends few, widely spaced requests:
+
+- The fork request does not retry a rate limit itself (`forge.WithoutRateLimitWait`).
+- After a rate-limited request, the step waits 2, 4, 8 and then 14 minutes before each repeat: at most 5 rate-limited requests per fork. Setup runs before any fork, so the deadline below usually cuts the last wait. When `Retry-After`, or the reset of an exhausted core quota, is further off than the scheduled wait, the step waits that long instead.
+- No wait may end more than 28 minutes after the test binary started. CI refuses the infrastructure retry once attempt 1 has run 40 minutes (`INFRA_RETRY_MAX_ATTEMPT1_SECONDS`), counted from before `go test` builds the binary, and `go test` stops at 45 minutes. The 28 minutes leave room for the build (about 1 to 3 minutes), up to 2 minutes of "already being forked" polling, and about 5 minutes for the rest of the scenario. The step does not start a wait that would end later. A fork that is first rate limited after the deadline makes one request and fails; the client's old 5 retries over about 4 minutes did not outlast this limit either.
+
+When the schedule runs out or the deadline is near, the step fails with `fork creation still rate limited after N attempts over ...`, wrapping the client's `rate limit: not waiting to retry POST .../forks` error. That error is classified `infrastructure` (see [Failure classification and infrastructure retry](#failure-classification-and-infrastructure-retry)).
+
+Reference: [`awaitForkRateLimit`](../../../pkg/behaviourtest/steps/fork.go) — waits out rate limits on actor fork creation.
 
 ### Actions workflow readiness after repo creation
 
@@ -1999,7 +1987,7 @@ The leased repository is the OIDC `repository` claim (the shim) and the host rep
 
 ### Telling denials from failures
 
-Each probe job requests one token with the job's OIDC token, then masks and revokes any token it gets. It uploads a compact JSON result: the outcome (`minted`, `denied` or `error`), the mint's HTTP status and error message, the two claims, a minted token's `repository_selection`, granted repositories and granted permissions, and the `Strict-Transport-Security` values of the `/v1/token` and `/health` responses (`hsts_token`, `hsts_health`). No token is kept. The job exits 0 whatever the mint answers, and the upload requires the result file, so a missing result fails the run.
+Each probe job requests one token with the job's OIDC token, then masks and revokes any token it gets. It uploads a compact JSON result: the outcome (`minted`, `denied` or `error`), the mint's HTTP status and error message, the two claims, a minted token's `repository_selection`, granted repositories and granted permissions, and the `Strict-Transport-Security` values of the `/v1/token` and `/health` responses (`hsts_token`, `hsts_health`). It also records the `/health` HTTP status (`health_status`) and, for a `/v1/token` or `/health` response that is an HTML page rather than the mint's JSON, the page's Cloudflare error code and Ray ID (`token_html`, `health_html`). No token is kept. The job exits 0 whatever the mint answers, and the upload requires the result file, so a missing result fails the run.
 
 The steps report a policy denial separately from an infrastructure failure. These are infrastructure failures, and none can satisfy an expected denial:
 
@@ -2033,7 +2021,7 @@ The steps run the suite's CLI binary (`World.CLIBinary`) with only `--mint-url`,
 - every `fullsend-test` role is listed, and the summary's role count matches the list;
 - the workflow host repositories are exactly the mint group's configured hosts (or, for a driver that reports none, all in the scenario's org), and the scenario's own leased repository is one of them.
 
-A failure has one of four classes, and the step error starts with the class:
+A failure has one of four classes, and the step error starts with the class. A Cloudflare error page from a preview mint is the exception: the failure is marked infrastructure, so its message starts with `infrastructure failure (preview mint answered a Cloudflare HTML 5xx):` and the class follows:
 
 | Class | Meaning |
 |-------|---------|
@@ -2345,5 +2333,21 @@ reaches the poller.
 `the dispatch output holds <n> dispatch records` checks how many records the
 latest cycle wrote.
 Non-breaking changes.
+
+**`steps` cleanup-helper signature change (breaking change):** the exported helpers
+`steps.CleanupScenario`, `steps.DeactivateKillSwitch`,
+`steps.DeactivateKillSwitchBase`, `steps.DisableReactionNotifications`,
+`steps.RestoreRuntime`, `steps.RestoreAllowedResources` and
+`steps.RestoreAgents` now take a `ctx context.Context` first parameter —
+the `(ctx, w)` shape. Guarded mutations verify lease ownership and issue
+their writes on that context, so a cancelled or expired caller fails
+before the commit is sent, and After-hook cleanup mutates on a
+context detached from a cancelled scenario context, bounded by
+`cleanupContextTimeout` (ten minutes). Each ownership check is gated by
+that deadline at entry — a cleanup with no time left does not verify —
+and then bounded on its own by `leaseVerifyTimeout` (two minutes), so a
+check begun just before the cleanup deadline can finish up to that bound
+past it. The only non-test caller, `suite.afterScenario`, calls
+`steps.CleanupScenario` with the scenario's context unchanged.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

@@ -373,6 +373,46 @@ func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo st
 	return nil
 }
 
+// CreateIssueNote posts a note on an issue, independent of the client's
+// WithNoteTarget configuration.
+func (pc *PollClient) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "issues", issueIID, body); err != nil {
+		return fmt.Errorf("create note on issue #%d: %w", issueIID, err)
+	}
+	return nil
+}
+
+// ListPipelineJobs returns every job of the given pipeline, with the raw
+// GitLab status, failure_reason and started_at the poller's agent-run
+// retry check reads. Results are paginated; all pages are fetched.
+func (pc *PollClient) ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]poll.PipelineJob, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.PipelineJob
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/pipelines/%d/jobs?per_page=%d&page=%d",
+			proj, pipelineID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		var raw []poll.PipelineJob
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
+}
+
 // GetIssue returns a single issue by its project-scoped IID.
 // This method shadows LiveClient.GetIssue to return *poll.Issue
 // instead of *forge.Issue.

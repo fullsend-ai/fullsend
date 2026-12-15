@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,16 +45,29 @@ func normativeExample(t *testing.T, name string) *normevent.Event {
 	return ev
 }
 
-func jiraLabelAddedEvent(role normevent.ActorRole) *normevent.Event {
-	return &normevent.Event{
-		Repo:   "acme/platform",
-		Source: normevent.Source{System: normevent.SystemJira, RawType: "changelog", RawAction: "updated"},
-		Entity: normevent.Entity{Kind: normevent.EntityWorkItem, ID: 10042, Key: "PROJ-123"},
-		Transition: normevent.Transition{
-			Kind:  normevent.TransitionLabelChanged,
-			Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"},
-		},
-		Actor: normevent.Actor{ID: "557058:abc", Kind: normevent.ActorHuman, Role: role},
+// jiraLabelAddedEvent returns the Jira poll adapter's label-added example
+// (jira-label-added.json) with label as the added label, both in the
+// transition and in the work item's labels, and role as the actor's role.
+func jiraLabelAddedEvent(t *testing.T, label string, role normevent.ActorRole) *normevent.Event {
+	t.Helper()
+	ev := normativeExample(t, "jira-label-added.json")
+	i := slices.Index(ev.State.Labels, ev.Transition.Label.Name)
+	require.GreaterOrEqual(t, i, 0, "the example's labels include the added label")
+	ev.State.Labels[i] = label
+	ev.Transition.Label.Name = label
+	ev.Actor.Role = role
+	return ev
+}
+
+func TestJiraLabelAddedEvent_IsValid(t *testing.T) {
+	// The poller skips an event that fails validation before the matcher
+	// sees it, so the label-added events these tests match must be valid.
+	for _, role := range []normevent.ActorRole{normevent.RoleNone, normevent.RoleTriage, normevent.RoleWrite} {
+		ev := jiraLabelAddedEvent(t, "ready-to-code", role)
+		require.NoError(t, ev.Validate(), role)
+		assert.Equal(t, role, ev.Actor.Role)
+		assert.Equal(t, "ready-to-code", ev.Transition.Label.Name)
+		assert.Contains(t, ev.State.Labels, "ready-to-code")
 	}
 }
 
@@ -135,7 +149,7 @@ func TestMatcher_MatchDropsUnauthorizedEventSilently(t *testing.T) {
 	m := &Matcher{Candidates: []harnessdispatch.TriggeredHarness{
 		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "label_changed"`}},
 	}}
-	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleNone))
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone))
 	require.NoError(t, err)
 	assert.Empty(t, records)
 
@@ -175,7 +189,7 @@ func TestMatcher_MatchJiraCommentStartsNothing(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"triage", "custom"}, agents(records), "a %s comment still starts an agent", system)
 	}
-	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"code"}, agents(records), "a Jira label still starts an agent")
 }

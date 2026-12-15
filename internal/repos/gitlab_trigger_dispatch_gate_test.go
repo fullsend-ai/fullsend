@@ -59,7 +59,7 @@ func commitDispatchRouteScripts(t *testing.T, e *trigEnv) {
 			"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(nil),
 		).Replace(string(content)))
 		// Installs render the runner image tag from fullsend_ref (#8865).
-		content = []byte(scaffold.RenderRunnerImageTag(string(content), "0.50.0"))
+		content = []byte(scaffold.RenderRunnerImageTag(string(content), "0.60.0", false))
 		e.state.FileContents[prefix+path] = content
 	}
 }
@@ -135,6 +135,37 @@ func TestCheckGitLabTriggerDispatchGate_RunnerTagsMatchManifest(t *testing.T) {
 	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
 	require.False(t, gate.Ready)
 	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
+}
+
+// When every control tag is also an agent tag, control jobs can land on the
+// sandbox runners, whose executor accepts only runner images, so the
+// installer renders the runner image for them (#9527). The gate expects the
+// same image: the runner image passes and the control image defers.
+func TestCheckGitLabTriggerDispatchGate_ControlJobsOnAgentRunnersRunRunnerImage(t *testing.T) {
+	hub := []string{"fullsend-gitlab-runner"}
+	manifest := &Manifest{GitLab: &PlatformConfig{AgentRunnerTags: hub, ControlRunnerTags: hub}}
+	prefix := trigOwner + "/" + trigRepo + "/"
+	commit := func(e *trigEnv, image string) {
+		for _, path := range []string{fullsendPollTemplatePath, fullsendAgentTemplatePath, fullsendDispatcherTemplatePath} {
+			key := prefix + path
+			content := strings.Replace(string(e.state.FileContents[key]), "tags: []", "tags: "+scaffold.FormatRunnerTags(hub), 1)
+			if path != fullsendAgentTemplatePath {
+				content = strings.ReplaceAll(content, scaffold.ControlImageRepository+":0.60.0", image)
+			}
+			e.state.FileContents[key] = []byte(content)
+		}
+	}
+
+	e := readyTriggerDispatchEnv(t)
+	commit(e, scaffold.RunnerImageRepository+":0.60.0")
+	gate := CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.True(t, gate.Ready, gate.Deferred)
+
+	e = readyTriggerDispatchEnv(t)
+	commit(e, scaffold.ControlImageRepository+":0.60.0")
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.False(t, gate.Ready)
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "under the shipped job configuration")
 }
 
 func TestCheckGitLabTriggerDispatchGate_RejectsManagedJobOverrides(t *testing.T) {
@@ -372,32 +403,56 @@ func TestCheckGitLabTriggerDispatchGate_JobTokenPushMustBeDisabled(t *testing.T)
 // The installer renders the runner image tag from fullsend_ref (#8865), so
 // the gate accepts any tag form it renders (and the legacy ":dev") in the
 // committed poll, agent, and dispatcher jobs, but defers on another image.
+// Control jobs (poll, dispatcher) run the control image at that tag, or the
+// runner image for a dev pin or as the legacy form (#9527); the agent job
+// runs the runner image.
 func TestCheckGitLabTriggerDispatchGate_RunnerImage(t *testing.T) {
 	prefix := trigOwner + "/" + trigRepo + "/"
+	runner, control := scaffold.RunnerImageRepository, scaffold.ControlImageRepository
 	for _, tc := range []struct {
-		image string
-		ready bool
+		image                    string
+		agentReady, controlReady bool
 	}{
-		{scaffold.RunnerImageRepository + ":1.2.3-rc.1", true},
-		{scaffold.RunnerImageRepository + ":latest", true},
-		{scaffold.RunnerImageRepository + ":dev", true},
-		{scaffold.RunnerImageRepository + ":abc1234", false},
-		{scaffold.RunnerImageRepository + ":$TAG", false},
-		{scaffold.RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__", false},
-		{"ghcr.io/example/fullsend-runner:0.50.0", false},
+		// The runner image in a control job is the legacy form committed
+		// before the control image existed; the gate still accepts it.
+		{runner + ":1.2.3-rc.1", true, true},
+		// A pin that predates the control image renders the runner image
+		// into the control jobs.
+		{runner + ":0.50.0", true, true},
+		{control + ":0.50.0", false, false},
+		{runner + ":latest", true, true},
+		{runner + ":dev", true, true},
+		{control + ":1.2.3-rc.1", false, true},
+		// No release has published control:latest yet, so an unset pin
+		// renders the runner image into the control jobs (#10503).
+		{control + ":latest", false, false},
+		{control + ":dev", false, false},
+		{runner + ":abc1234", false, false},
+		{control + ":abc1234", false, false},
+		{runner + ":$TAG", false, false},
+		{control + ":$TAG", false, false},
+		{runner + ":__FULLSEND_RUNNER_IMAGE_TAG__", false, false},
+		{control + ":__FULLSEND_RUNNER_IMAGE_TAG__", false, false},
+		{"ghcr.io/example/fullsend-runner:0.60.0", false, false},
+		{"ghcr.io/example/fullsend-control:0.60.0", false, false},
 	} {
 		for _, path := range []string{fullsendPollTemplatePath, fullsendAgentTemplatePath, fullsendDispatcherTemplatePath} {
 			t.Run(tc.image+" "+path, func(t *testing.T) {
 				e := readyTriggerDispatchEnv(t)
 				key := prefix + path
 				committed := string(e.state.FileContents[key])
-				rendered := scaffold.RunnerImageRepository + ":0.50.0"
+				rendered := control + ":0.60.0"
+				ready := tc.controlReady
+				if path == fullsendAgentTemplatePath {
+					rendered = runner + ":0.60.0"
+					ready = tc.agentReady
+				}
 				require.Contains(t, committed, rendered)
 				e.state.FileContents[key] = []byte(strings.ReplaceAll(committed, rendered, tc.image))
 
 				gate := e.dispatchGate()
-				assert.Equal(t, tc.ready, gate.Ready, gate.Deferred)
-				if !tc.ready {
+				assert.Equal(t, ready, gate.Ready, gate.Deferred)
+				if !ready {
 					require.Len(t, gate.Deferred, 1)
 					assert.Contains(t, gate.Deferred[0], "under the shipped job configuration")
 				}
@@ -413,16 +468,20 @@ func TestGitLabCommittedRunnerImageTag(t *testing.T) {
 		tag      string
 		ok       bool
 	}{
-		"mapping name":      {"job:\n  image:\n    name: " + repo + ":0.50.0\n", "0.50.0", true},
+		"mapping name":      {"job:\n  image:\n    name: " + repo + ":0.60.0\n", "0.60.0", true},
 		"scalar image":      {"job:\n  image: " + repo + ":latest\n", "latest", true},
 		"aliased image":     {"x: &img\n  name: " + repo + ":dev\njob:\n  image: *img\n", "dev", true},
-		"missing job":       {"other:\n  image: " + repo + ":0.50.0\n", "", false},
+		"missing job":       {"other:\n  image: " + repo + ":0.60.0\n", "", false},
 		"missing image":     {"job:\n  script: [true]\n", "", false},
 		"mapping no name":   {"job:\n  image:\n    entrypoint: [\"\"]\n", "", false},
 		"untagged":          {"job:\n  image: " + repo + "\n", "", false},
 		"digest":            {"job:\n  image: " + repo + "@sha256:abc\n", "", false},
 		"variable":          {"job:\n  image: " + repo + ":$TAG\n", "", false},
 		"unrendered marker": {"job:\n  image: " + repo + ":__FULLSEND_RUNNER_IMAGE_TAG__\n", "", false},
+		"control image":     {"job:\n  image:\n    name: " + scaffold.ControlImageRepository + ":0.60.0\n", "0.60.0", true},
+		"control untagged":  {"job:\n  image: " + scaffold.ControlImageRepository + "\n", "", false},
+		"control marker":    {"job:\n  image: " + scaffold.ControlImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\n", "", false},
+		"other repository":  {"job:\n  image: ghcr.io/fullsend-ai/fullsend-code:0.60.0\n", "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tag, ok := gitlabCommittedRunnerImageTag([]byte(tc.template), "job")

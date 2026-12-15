@@ -22,6 +22,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -323,30 +324,21 @@ func (p *Poller) Run(ctx context.Context) error {
 	// untouched the checkpoint of every later issue with records, as none
 	// of them is sent this cycle.
 	//
-	// The records go out one after another, and the GitLab client waits as
-	// long as Retry-After asks (up to five minutes) before it retries a
-	// rate-limited request, so handing over a full cycle could take hours.
-	// Dispatching therefore starts no issue after DispatchTimeLimit, and the
-	// limit also cuts off a request or wait for an issue none of whose
-	// records has gone out yet. That issue and the issues after it keep
-	// their checkpoints and wait for the next cycle. An issue that has
-	// dispatched a record is given the time up to a hard limit of twice
-	// DispatchTimeLimit, counted from the start of dispatching, to finish,
-	// so the limit does not make the next cycle repeat records this one
-	// dispatched, and an issue with more records than fit in the limit
-	// still goes out whole when its requests go through. If the hard
-	// limit cuts such an issue off, its checkpoint is not committed, as
-	// after a failed dispatch: the next cycle retries it and may dispatch
-	// its already dispatched records again.
+	// GitLab retries general API throttling (429) with Retry-After. Bound
+	// those waits and preflight reads, but let an in-flight pipeline POST
+	// finish so a late success can still advance lastCheck. After the first
+	// success an issue gets twice the initial budget, measured from the
+	// same start. An unfinished issue can replay earlier successes on retry.
+	// GitLab's separate pipeline creation limit (400) stops this cycle.
 	var dispatchErrors, dispatchedIssues, waitingIssues, refused int
 	var firstDispatchErr, firstRefusal error
 	if p.opts.Dispatcher != nil {
 		dispatchCtx, hardCtx := ctx, ctx
 		if p.opts.TargetForge == TargetForgeGitLab {
 			var cancelDispatch, cancelHard context.CancelFunc
-			dispatchCtx, cancelDispatch = context.WithTimeout(ctx, p.opts.DispatchTimeLimit)
+			dispatchCtx, cancelDispatch = gitlab.WithPipelineDispatchTimeout(ctx, p.opts.DispatchTimeLimit)
 			defer cancelDispatch()
-			hardCtx, cancelHard = context.WithTimeout(ctx, 2*p.opts.DispatchTimeLimit)
+			hardCtx, cancelHard = gitlab.WithPipelineDispatchTimeout(ctx, 2*p.opts.DispatchTimeLimit)
 			defer cancelHard()
 		}
 		// limitReached reports whether a time limit, not the caller,
@@ -369,17 +361,19 @@ func (p *Poller) Run(ctx context.Context) error {
 			}
 			sent := false // a record of this issue was dispatched
 			for _, record := range pending[i].records {
-				if !sent && limitReached(dispatchCtx) {
-					waitFrom(i)
-					break sending
-				}
 				// An issue in progress is bound by the hard limit.
 				recordCtx := dispatchCtx
 				if sent {
 					recordCtx = hardCtx
 				}
+				if limitReached(recordCtx) {
+					waitFrom(i)
+					break sending
+				}
 				if err := p.opts.Dispatcher.Dispatch(recordCtx, record); err != nil {
-					if limitReached(recordCtx) {
+					if p.opts.TargetForge == TargetForgeGitLab && gitlab.IsPipelineCreationLimit(err) {
+						err = fmt.Errorf("%w: %w", ErrStopDispatch, err)
+					} else if limitReached(recordCtx) && errors.Is(err, context.DeadlineExceeded) {
 						waitFrom(i)
 						break sending
 					}
@@ -954,7 +948,8 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	// a label add of the same cycle, and out of the role lookups, where a
 	// failed lookup for a comment's actor would hold back the checkpoint.
 	// The checkpoint is result.maxSeen, which already covers the dropped
-	// comments' timestamps, so they are not re-read next cycle.
+	// comments' timestamps. They can be read again if the checkpoint is
+	// held, including when every remaining event fails validation or matching.
 	events = dropCommentEvents(events)
 	if len(events) == 0 {
 		return pc, nil
@@ -1051,10 +1046,16 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			for _, record := range matched {
-				records = append(records, issueRecord{record: record, at: event.UpdatedAt})
+				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})
 			}
 		}
 	}
+
+	// One poll cycle starts at most one run per agent for an issue: a new
+	// issue's synthetic opened event and its request label otherwise
+	// start the same agent twice. Collapsing comes before the cap below,
+	// so a collapsed record takes none of the issue's room.
+	records = collapseIssueRecords(issue.Key, records)
 
 	// One issue contributes at most 250 records and, in the dispatch file,
 	// 768 KB (ADR 0085, Decision item 3). The checkpoint advances past
@@ -1076,6 +1077,66 @@ func deduplicate(events []JiraEvent) []JiraEvent {
 		unique = append(unique, event)
 	}
 	return unique
+}
+
+// dispatchTarget identifies the run a dispatch record starts.
+type dispatchTarget struct {
+	agent, role, sourceRepo string
+}
+
+// collapseIssueRecords keeps one of an issue's records per agent, role and
+// source repository. It prefers a record whose event added a label, because
+// only that event makes the run remove the Jira request label
+// (removeJiraRequestLabel in internal/cli), then the latest event. Comment
+// records are never collapsed, and the kept records stay in order. It logs
+// one line per issue naming each agent and how many records it collapsed.
+func collapseIssueRecords(issueKey string, records []issueRecord) []issueRecord {
+	survivor := make(map[dispatchTarget]int)
+	collapsed := make(map[string]int) // agent → records collapsed
+	for i, r := range records {
+		if r.eventType == "comment_added" {
+			continue
+		}
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		j, ok := survivor[target]
+		if !ok {
+			survivor[target] = i
+			continue
+		}
+		collapsed[r.record.Agent]++
+		if preferRecord(r, records[j]) {
+			survivor[target] = i
+		}
+	}
+	if len(collapsed) == 0 {
+		return records
+	}
+
+	kept := make([]issueRecord, 0, len(records))
+	for i, r := range records {
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		if r.eventType == "comment_added" || survivor[target] == i {
+			kept = append(kept, r)
+		}
+	}
+	var counts []string
+	for _, agent := range slices.Sorted(maps.Keys(collapsed)) {
+		counts = append(counts, fmt.Sprintf("%s (%d)", agent, collapsed[agent]))
+	}
+	log.Printf("%s: collapsed duplicate dispatch records this cycle, one run per agent for an issue: %s", issueKey, strings.Join(counts, ", "))
+	return kept
+}
+
+// preferRecord reports whether collapseIssueRecords keeps a, which comes
+// later in the issue's records, over b: a's event added a label and b's did
+// not, or both or neither did and a's event is not older than b's.
+func preferRecord(a, b issueRecord) bool {
+	aAdded := a.eventType == "label_changed" && a.labelAction == "added"
+	bAdded := b.eventType == "label_changed" && b.labelAction == "added"
+	if aAdded != bAdded {
+		return aAdded
+	}
+	return !a.at.Before(b.at)
 }
 
 // filterBotEvents removes events from bot accounts, including the

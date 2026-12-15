@@ -3496,7 +3496,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printExtractedOutputFiles(printer, extracted, time.Since(extractStart), progressVerbosity)
 		}
 
-		// 9c. Extract transcripts for this iteration.
+		// 9c. Extract transcripts for this iteration. Each extraction below
+		// is bracketed by a sweep of the download working files (temporary
+		// directories, staging and rewrite files) that an earlier extraction
+		// in this process could not remove. A killed process never reaches
+		// the sweep; the artifact copy both forges upload (prepare-artifacts)
+		// leaves those names out, so its leftovers are not uploaded either.
+		sweepDownloadLeftovers := func() {
+			sweepDownloadLeftoversIn(printer, progressVerbosity, iterDir, iterTranscriptDir)
+		}
+		sweepDownloadLeftovers()
 		transcriptStart := time.Now()
 		printer.StepStart("Extracting transcripts")
 		if err := tx.ExtractTranscripts(sandboxName, agentName, iterTranscriptDir, progressVerbosity); err != nil {
@@ -3504,6 +3513,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		} else {
 			printer.StepDone(fmt.Sprintf("Transcripts extracted (%.1fs)", time.Since(transcriptStart).Seconds()))
 		}
+		sweepDownloadLeftovers()
 
 		// Extract debug log if --debug was enabled.
 		if debug != "" {
@@ -3514,6 +3524,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			} else {
 				printer.StepInfo("Extracted " + debugLogName)
 			}
+			sweepDownloadLeftovers()
 		}
 
 		// 9d. Extract target repo back to host. SafeDownload sanitizes the
@@ -5775,6 +5786,16 @@ func failureLine(label string, err error, progressVerbosity string) string {
 	return label + ": " + err.Error()
 }
 
+// sweepDownloadLeftoversIn removes download working files from dirs
+// (agentruntime.SweepDownloadLeftovers) and warns on a failure. The error
+// names paths from the sandbox's file tree: the sweep escapes them for a log
+// line, and at quiet (ADR 0163) failureLine prints the fixed label only.
+func sweepDownloadLeftoversIn(printer *ui.Printer, progressVerbosity string, dirs ...string) {
+	if err := agentruntime.SweepDownloadLeftovers(dirs...); err != nil {
+		printer.StepWarn(failureLine("Failed to remove leftover download files", err, progressVerbosity))
+	}
+}
+
 // auditChainFailure returns the failure line and the run error for a broken
 // security audit log. The broken-chain message quotes hash fields read from
 // a file the agent can write, so at quiet (ADR 0163) the line leaves it out.
@@ -6529,7 +6550,7 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 			printer.StepWarn("Vertex credentials for sub-agents skipped: " + partialErr.Error())
 			failed = true
 		case inputsSet:
-			cleanup, err := prepareActionsWIF(ctx, projectID, wifProvider, setEnv)
+			cleanup, err := prepareActionsWIF(ctx, projectID, wifProvider, printer, setEnv)
 			if err == nil {
 				printer.StepDone("Vertex credentials: prepared GitHub WIF (for Vertex sub-agents)")
 				return cleanup, false, nil
@@ -6558,7 +6579,7 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 		printer.StepDone("Vertex credentials: existing GOOGLE_APPLICATION_CREDENTIALS file")
 		return noop, false, nil
 	}
-	cleanup, err = prepareActionsWIF(ctx, projectID, wifProvider, setEnv)
+	cleanup, err = prepareActionsWIF(ctx, projectID, wifProvider, printer, setEnv)
 	if err != nil {
 		return nil, false, err
 	}
@@ -6567,8 +6588,9 @@ func setupActionsVertexCredentials(ctx context.Context, provider string, printer
 }
 
 // prepareActionsWIF exchanges the job's OIDC token for Google credentials
-// and exports the resulting environment for the rest of the run.
-func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, setEnv func(key, value string)) (func(), error) {
+// and exports the resulting environment for the rest of the run. Each retry
+// of a transient GitHub OIDC failure is logged as a warning (#9317).
+func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, printer *ui.Printer, setEnv func(key, value string)) (func(), error) {
 	env, cleanup, err := prepareGitHubWIF(ctx, vertexauth.Config{
 		ProjectID:                projectID,
 		WorkloadIdentityProvider: wifProvider,
@@ -6576,6 +6598,9 @@ func prepareActionsWIF(ctx context.Context, projectID, wifProvider string, setEn
 		OIDCRequestToken:         os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
 		TempDir:                  os.Getenv("RUNNER_TEMP"),
 		OnSubjectToken:           maskActionsValue,
+		OnRetry: func(attempt int, err error, delay time.Duration) {
+			printer.StepWarn(fmt.Sprintf("GitHub OIDC token request attempt %d failed (%v); retrying in %s", attempt, err, delay))
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -9825,7 +9850,7 @@ func providerMigrationHint(pd harness.ProviderDef, providerOverrides, profileOve
 // (%q escapes newlines and control characters) or a legacy "##[" workflow
 // command, which the runner matches anywhere in a line.
 func quotePathForLog(path string) string {
-	return strings.ReplaceAll(fmt.Sprintf("%q", path), "##[", `#\#[`)
+	return agentruntime.QuoteForLog(path)
 }
 
 // builtinProviderNames are the provider names fullsend ships an embedded

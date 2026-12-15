@@ -1,0 +1,31 @@
+{
+  "repo": "acme/platform",
+  "source": {
+    "system": "jira",
+    "raw_type": "changelog",
+    "raw_action": "updated"
+  },
+  "entity": {
+    "kind": "work_item",
+    "id": 10042,
+    "key": "PROJ-123",
+    "url": "https://acme.atlassian.net/browse/PROJ-123"
+  },
+  "actor": {
+    "id": "557058:abc123def456",
+    "kind": "human",
+    "role": "write",
+    "is_entity_author": false,
+    "is_entity_assignee": false
+  },
+  "transition": {
+    "kind": "label_changed",
+    "label": {
+      "name": "ready-for-triage",
+      "action": "added"
+    }
+  },
+  "state": {
+    "labels": ["needs-info", "bug", "ready-for-triage"]
+  }
+}

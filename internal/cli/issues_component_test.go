@@ -53,8 +53,22 @@ func TestIssuesComponentCmds_RequiredFlags(t *testing.T) {
 			c.SetErr(&bytes.Buffer{})
 			err := c.Execute()
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "required flag")
+			assert.Regexp(t, `required flag|\[number from-url\] is required`, err.Error())
 		}
+	}
+}
+
+// TestIssuesComponentCmds_MissingNumberKeepsLegacyMessage checks that
+// omitting both --number and --from-url reports the same error as before
+// --from-url existed.
+func TestIssuesComponentCmds_MissingNumberKeepsLegacyMessage(t *testing.T) {
+	for _, c := range []*cobra.Command{newIssuesAddComponentCmd(), newIssuesRemoveComponentCmd()} {
+		c.SetArgs([]string{"--tracker", "jira", "--component", "A"})
+		c.SetOut(&bytes.Buffer{})
+		c.SetErr(&bytes.Buffer{})
+		err := c.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `required flag(s) "number" not set`)
 	}
 }
 

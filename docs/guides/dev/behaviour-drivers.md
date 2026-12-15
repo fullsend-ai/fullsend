@@ -61,7 +61,7 @@ Any other `ENVIRONMENT` value fails at suite startup; it never falls back to a G
 
 Each factory returns the same shared slot driver (`composed.go`), which owns the full lifecycle:
 
-1. Leases `(org, test-repo-NN)` slots across the pool orgs through the slot allocator (`slotpool.go`). A claim creates the slot repo, and an existing repo is another holder's and is never touched. The allocator also holds each org's shared `e2e-lock` and runs the repo-slot GC.
+1. Leases `(org, test-repo-NN)` slots across the pool orgs through the slot allocator (`slotpool.go`). A claim creates the slot repo, and an existing repo is another holder's and is never touched. The allocator also runs the repo-slot GC.
 2. On the first lease in any org of a mint group, deploys the group's mint (RepoPoolCFMintPreviews: public CF Worker preview; RepoPoolCFMintStage: durable Worker with custom domain; RepoPoolExternalMint: pre-configured URL, one group of every org). The orgs of the group share that deployment, its URL and its teardown. On each org's first lease the driver also creates that org's ensurer with the org's installation token and its group's mint URL.
 3. Installs fullsend into each claimed repo (concurrent-safe via singleflight). The ensurer never creates, deletes or resets the slot repo. The allocator's release deletes the repo, checking it is still the lease's, so the next lessee cannot inherit leftover state.
 4. Implements `install.LeaseDriver` (`AllocateLease` / `DeallocateLease`) and `install.LeaseVerifier` (`StillOwnsLease`, which scenario cleanup needs to mutate anything) plus `Finalize` / `Capacity`. The name-only `AllocateRepo` / `DeallocateRepo` return an error.

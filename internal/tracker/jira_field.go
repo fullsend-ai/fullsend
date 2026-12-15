@@ -34,14 +34,6 @@ var (
 	_ Fielder         = (*JiraClient)(nil)
 )
 
-// jiraHiddenValue is the JSON shape a hidden field is stored in. Jira
-// entity property values must be JSON objects for search indexing, and
-// recording the type lets a read detect a value stored as another type.
-type jiraHiddenValue struct {
-	Type  FieldType       `json:"type"`
-	Value json.RawMessage `json:"value"`
-}
-
 func (c *JiraClient) fieldClient() (jiraFieldClient, error) {
 	fc, ok := c.jira.(jiraFieldClient)
 	if !ok {
@@ -257,8 +249,10 @@ func resolvedFieldIDs(resolved []resolvedJiraField) []string {
 }
 
 // resolveJiraFieldSpecs finds the site field each spec names, with one
-// field listing, and checks that each can hold its spec.Type. Two specs
-// naming the same field (e.g. by name and by ID) are invalid.
+// field listing, and checks that each can hold its spec.Type and is of
+// its spec.Kind. The spec.Type and spec.Kind also pick among custom fields
+// sharing a name. Two specs naming the same field (e.g. by name and by
+// ID) are invalid.
 func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []FieldSpec) ([]resolvedJiraField, error) {
 	fields, err := fc.ListFields(ctx)
 	if err != nil {
@@ -267,7 +261,7 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 	resolved := make([]resolvedJiraField, len(specs))
 	byID := map[string]string{}
 	for i, spec := range specs {
-		field, err := resolveJiraField(fields, spec.Name)
+		field, err := resolveJiraField(fields, spec.Name, spec.Type, spec.Kind)
 		if err != nil {
 			return nil, err
 		}
@@ -278,6 +272,10 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 		}
 		if spec.Type != "" && spec.Type != typ {
 			return nil, fmt.Errorf("field %q (%s) holds a %s, not a %s: %w", spec.Name, field.ID, typ, spec.Type, ErrFieldInvalid)
+		}
+		if !jiraFieldIsKind(field.Schema, spec.Kind) {
+			return nil, fmt.Errorf("field %q (%s) is not a %s (Jira type %q): %w",
+				spec.Name, field.ID, spec.Kind.label(), jiraSchemaLabel(field.Schema), ErrFieldInvalid)
 		}
 		if other, dup := byID[field.ID]; dup {
 			return nil, fmt.Errorf("fields %q and %q are the same Jira field (%s): %w", other, spec.Name, field.ID, ErrFieldInvalid)
@@ -291,9 +289,13 @@ func resolveJiraFieldSpecs(ctx context.Context, fc jiraFieldClient, specs []Fiel
 // resolveJiraField finds the field whose ID is name or, failing that,
 // whose display name is name. Exact name matches win over matches that
 // differ only in case. Among name matches a single native field wins over
-// custom fields; otherwise exactly one custom field must match. No match
-// satisfies ErrFieldUndefined; several satisfy ErrFieldInvalid.
-func resolveJiraField(fields []jira.Field, name string) (jira.Field, error) {
+// custom fields; otherwise exactly one custom field must match. When
+// several custom fields match and typ or kind is not empty, the one custom
+// field that can be read and written as typ and is of kind wins. No match
+// satisfies ErrFieldUndefined; several matches, or none that can hold typ
+// and kind, satisfy ErrFieldInvalid. A field named by ID is returned
+// whatever its type and kind.
+func resolveJiraField(fields []jira.Field, name string, typ FieldType, kind FieldKind) (jira.Field, error) {
 	for _, f := range fields {
 		if f.ID == name {
 			return f, nil
@@ -330,6 +332,29 @@ func resolveJiraField(fields []jira.Field, name string) (jira.Field, error) {
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
+	if len(native) == 0 && (typ != "" || kind != "") {
+		// Several custom fields share the name: keep those that can be
+		// read and written as the explicit type and are of the explicit
+		// kind.
+		var typed []jira.Field
+		for _, f := range candidates {
+			if t, ok := jiraFieldType(f.Schema); ok && (typ == "" || t == typ) && jiraFieldIsKind(f.Schema, kind) {
+				typed = append(typed, f)
+			}
+		}
+		if len(typed) == 1 {
+			return typed[0], nil
+		}
+		if len(typed) == 0 {
+			ids := make([]string, len(candidates))
+			for i, f := range candidates {
+				ids[i] = f.ID
+			}
+			return jira.Field{}, fmt.Errorf("no Jira field named %q %s (matches %s): %w",
+				name, fieldConstraintLabel(typ, kind), strings.Join(ids, ", "), ErrFieldInvalid)
+		}
+		candidates = typed
+	}
 	ids := make([]string, len(candidates))
 	for i, f := range candidates {
 		ids[i] = f.ID
@@ -358,6 +383,19 @@ func jiraFieldType(s jira.FieldSchema) (FieldType, bool) {
 		return FieldString, true
 	}
 	return "", false
+}
+
+// jiraFieldIsKind reports whether a Jira field with schema s is of kind
+// (any field is of the empty kind). A Jira single select has schema type
+// "option".
+func jiraFieldIsKind(s jira.FieldSchema, kind FieldKind) bool {
+	switch kind {
+	case "":
+		return true
+	case FieldKindSelect:
+		return s.Type == "option"
+	}
+	return false
 }
 
 func jiraSchemaLabel(s jira.FieldSchema) string {
@@ -462,7 +500,7 @@ func getJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, err
 	}
-	stored, value, err := decodeJiraHiddenValue(raw)
+	stored, value, err := decodeHiddenFieldValue(raw)
 	if err == nil && spec.Type != "" && stored != spec.Type {
 		err = fmt.Errorf("stored as a %s, not a %s", stored, spec.Type)
 	}
@@ -518,7 +556,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	case err != nil:
 		return nil, err
 	default:
-		if stored, current, err := decodeJiraHiddenValue(raw); err == nil && stored == spec.Type && current == parsed {
+		if stored, current, err := decodeHiddenFieldValue(raw); err == nil && stored == spec.Type && current == parsed {
 			return result, nil
 		}
 	}
@@ -526,7 +564,7 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	if err != nil {
 		return nil, fmt.Errorf("marshal hidden field %q: %w", spec.Name, err)
 	}
-	if err := fc.SetEntityProperty(ctx, key, propKey, jiraHiddenValue{Type: spec.Type, Value: encodedValue}); err != nil {
+	if err := fc.SetEntityProperty(ctx, key, propKey, hiddenFieldValue{Type: spec.Type, Value: encodedValue}); err != nil {
 		var apiErr *jira.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
 			return nil, fmt.Errorf("Jira rejected the value of hidden field %q: %w: %w", spec.Name, err, ErrFieldInvalid)
@@ -535,36 +573,4 @@ func setJiraHiddenField(ctx context.Context, fc jiraFieldClient, key string, spe
 	}
 	result.Changed = true
 	return result, nil
-}
-
-// decodeJiraHiddenValue decodes a stored hidden field into its type and
-// value, checking the value matches the type.
-func decodeJiraHiddenValue(raw json.RawMessage) (FieldType, any, error) {
-	var stored jiraHiddenValue
-	if err := json.Unmarshal(raw, &stored); err != nil {
-		return "", nil, fmt.Errorf("stored value is not a fullsend field")
-	}
-	if _, err := ParseFieldType(string(stored.Type)); err != nil || stored.Type == "" {
-		return "", nil, fmt.Errorf("stored value has unknown type %q", stored.Type)
-	}
-	if len(stored.Value) == 0 || string(stored.Value) == "null" {
-		return stored.Type, nil, nil
-	}
-	if stored.Type == FieldNumber {
-		var n float64
-		if err := json.Unmarshal(stored.Value, &n); err != nil {
-			return "", nil, fmt.Errorf("stored value %s is not a number", stored.Value)
-		}
-		return stored.Type, n, nil
-	}
-	var str string
-	if err := json.Unmarshal(stored.Value, &str); err != nil {
-		return "", nil, fmt.Errorf("stored value %s is not a string", stored.Value)
-	}
-	if stored.Type == FieldDate {
-		if _, err := ParseFieldValue(FieldDate, str); err != nil {
-			return "", nil, fmt.Errorf("stored value %q is not a date", str)
-		}
-	}
-	return stored.Type, str, nil
 }

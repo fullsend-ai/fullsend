@@ -958,6 +958,15 @@ either list is empty. An unset `control_runner_tags` renders `tags: []`
 (untagged) and never inherits the agent tags. [`repos status`](#repos-status)
 reports the same condition.
 
+The overlap also decides the control jobs' image. Control jobs normally run the
+slim `fullsend-control` image. When every `control_runner_tags` entry is also
+in `agent_runner_tags`, `repos install` renders the full `fullsend-runner`
+image for control jobs instead, because the sandbox runners accept only that
+image. An unset
+`control_runner_tags` does not count as an overlap, so those control jobs run
+`fullsend-control`. See
+[Runner image version](../guides/getting-started/configuring-gitlab.md#runner-image-version).
+
 ### GitLab control runner tags unset
 
 `repos install` also warns when `gitlab.agent_runner_tags` is set but

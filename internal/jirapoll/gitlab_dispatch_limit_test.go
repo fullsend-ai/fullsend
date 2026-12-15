@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,10 +128,19 @@ func (g *rateLimitedGitLab) after(d time.Duration) <-chan time.Time {
 // pipelineDispatcher creates a GitLab pipeline for each record with the
 // real GitLab client, as the GitLab output driver does after its checks.
 type pipelineDispatcher struct {
-	client *gitlab.LiveClient
+	client         *gitlab.LiveClient
+	jobToken       bool
+	deadlinePassed chan struct{}
 }
 
 func (d pipelineDispatcher) Dispatch(ctx context.Context, _ DispatchRecord) error {
+	if d.deadlinePassed != nil {
+		context.AfterFunc(ctx, func() { close(d.deadlinePassed) })
+	}
+	if d.jobToken {
+		_, err := d.client.TriggerPipelineWithJobToken(ctx, "acme", "platform", "main", "test-job-token", nil)
+		return err
+	}
 	_, err := d.client.CreatePipelineWithInputs(ctx, "acme", "platform", "main", nil)
 	return err
 }
@@ -361,5 +371,98 @@ func TestRunGitLabTarget_RateLimitedIssueInProgressStopsAtTheHardLimit(t *testin
 		if ok {
 			t.Errorf("%s lastCheck advanced, want it to wait for the next cycle", key)
 		}
+	}
+}
+
+// A pipeline can already exist when the local dispatch budget runs out.
+// Wait for that deadline on the server before acknowledging the create.
+func TestRunGitLabTarget_InFlightCreateCommitsOnce(t *testing.T) {
+	for _, job := range []bool{false, true} {
+		t.Run(map[bool]string{false: "PAT", true: "job token"}[job], func(t *testing.T) {
+			var requests atomic.Int32
+			expired := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || strings.HasSuffix(r.URL.Path, "/trigger/pipeline") != job {
+					t.Errorf("unexpected create: %s %s", r.Method, r.URL.Path)
+				}
+				if requests.Add(1) == 1 {
+					select {
+					case <-expired:
+					case <-time.After(5 * time.Second):
+						t.Error("dispatch deadline was not applied")
+					}
+				}
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"id":1,"web_url":"https://gitlab.example.com/pipelines/1"}`)
+			}))
+			defer srv.Close()
+			client, err := gitlab.New("test-token", gitlab.WithBaseURL(srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mc := cycleTestClient([]string{oneRecord})
+			opts := gitlabCycleOptions(pipelineDispatcher{client: client, jobToken: job, deadlinePassed: expired})
+			opts.DispatchTimeLimit = 200 * time.Millisecond
+			p := newTestPoller(mc, cycleMatcher{}, opts)
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatalf("late acknowledgement: %v", err)
+			}
+			if !lastCheckSet(t, p, "PROJ-1")["PROJ-1"] {
+				t.Fatal("the acknowledged pipeline did not advance lastCheck")
+			}
+			opts.Dispatcher = pipelineDispatcher{client: client, jobToken: job}
+			if err := newTestPoller(mc, cycleMatcher{}, opts).Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Errorf("created %d pipelines across two cycles, want 1", got)
+			}
+		})
+	}
+}
+
+func TestRunGitLabTarget_PipelineCreationLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		stop          bool
+	}{
+		{"creation limit", "Too many pipelines created in the last minute. Try again later.", true},
+		{"other validation error", "Reference not found", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 2 {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"message":{"base":[%q]}}`, tc.message)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"id":1}`)
+			}))
+			defer srv.Close()
+			client, err := gitlab.New("test-token", gitlab.WithBaseURL(srv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mc := cycleTestClient([]string{oneRecord}, []string{oneRecord}, []string{oneRecord})
+			p := newTestPoller(mc, cycleMatcher{}, gitlabCycleOptions(pipelineDispatcher{client: client}))
+			err = p.Run(context.Background())
+			var apiErr *gitlab.APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || !strings.Contains(apiErr.Message, tc.message) || errors.Is(err, ErrStopDispatch) != tc.stop {
+				t.Fatalf("unexpected dispatch error: %v", err)
+			}
+			want := int32(3)
+			if tc.stop {
+				want = 2
+			}
+			if got := requests.Load(); got != want {
+				t.Errorf("requests=%d, want %d", got, want)
+			}
+			got := lastCheckSet(t, p, "PROJ-1", "PROJ-2", "PROJ-3")
+			if !got["PROJ-1"] || got["PROJ-2"] || got["PROJ-3"] == tc.stop {
+				t.Errorf("unexpected checkpoints: %v", got)
+			}
+		})
 	}
 }

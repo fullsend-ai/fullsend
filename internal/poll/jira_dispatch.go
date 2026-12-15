@@ -125,7 +125,7 @@ func (p *Poller) DispatchJiraEvent(ctx context.Context, stage string, event *nor
 		return fmt.Errorf("jira dispatch for %s/%s: %w", stage, rk, err)
 	}
 
-	webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, stage, rk, variables)
+	_, webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, stage, rk, variables)
 	if err != nil {
 		return err
 	}

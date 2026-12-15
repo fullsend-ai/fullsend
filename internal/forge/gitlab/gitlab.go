@@ -158,6 +158,14 @@ func (e *APIError) IsTransient() bool {
 		(e.StatusCode >= 500 && e.StatusCode <= 504)
 }
 
+// IsDefinitiveRejection reports whether the response shows GitLab refused the
+// request without acting on it: a client error, except 408 (the request
+// timed out, which does not establish that nothing was processed). This
+// method satisfies the interface used by forge.IsDefinitiveRejection.
+func (e *APIError) IsDefinitiveRejection() bool {
+	return e.StatusCode >= 400 && e.StatusCode < 500 && e.StatusCode != http.StatusRequestTimeout
+}
+
 func (e *APIError) Unwrap() error {
 	if e.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
@@ -191,8 +199,12 @@ func (c *LiveClient) do(ctx context.Context, method, path string, body any) (*ht
 // request exactly once, for callers whose request is not safe to repeat after
 // an ambiguous outcome (for example a DELETE whose response was lost).
 func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body any, attempts int) (*http.Response, error) {
-	reqURL := c.apiURL(path)
+	return c.send(ctx, method, c.apiURL(path), "/api/v4", path, body, attempts)
+}
 
+// send makes the request to reqURL with the retry policy of doAttempts.
+// path names the request in errors, and logPrefix+path in the request log.
+func (c *LiveClient) send(ctx context.Context, method, reqURL, logPrefix, path string, body any, attempts int) (*http.Response, error) {
 	var bodyData []byte
 	if body != nil {
 		var err error
@@ -208,7 +220,17 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 			reqBody = bytes.NewReader(bodyData)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
+		requestCtx := ctx
+		if method == http.MethodPost && strings.HasSuffix(path, "/pipeline") {
+			// Check again after every retry wait, even if both the timer
+			// and the dispatch deadline became ready together.
+			var err error
+			requestCtx, err = pipelineRequestContext(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(requestCtx, method, reqURL, reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("create request: %w", err)
 		}
@@ -223,7 +245,7 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 		if err == nil {
 			status = resp.StatusCode
 		}
-		logRequest(ctx, method, path, status)
+		logRequest(ctx, method, logPrefix+path, status)
 		if err != nil {
 			if isTransientError(err) && isIdempotent(method) && attempt < attempts-1 {
 				delay := retryDelay(nil, attempt)
