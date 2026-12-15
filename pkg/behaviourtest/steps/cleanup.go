@@ -439,8 +439,20 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
-	// is not affected by sticky config state.
-	reactionsEnabled, probeErr := reactionsEnabledInConfig(ctx, w)
+	// is not affected by sticky config state. The probe is a read, so
+	// it takes no lease check of its own (the disable verifies the
+	// lease) and runs through cleanupRetry: one transient forge error
+	// on its config read is retried like the guarded steps'
+	// preparatory reads instead of skipping the reset, and the skip
+	// stays fail-closed and is logged once, after the retries run out
+	// (a read cut at the cleanup ceiling is not transient, so the
+	// bound still fails fast).
+	var reactionsEnabled bool
+	probeErr := cleanupRetry(w.Logf, "probe reaction notifications", func() error {
+		var err error
+		reactionsEnabled, err = reactionsEnabledInConfig(ctx, w)
+		return err
+	})
 	if probeErr != nil {
 		worldLogf(w, "behaviour cleanup: probe reaction notifications: %v", probeErr)
 	}
