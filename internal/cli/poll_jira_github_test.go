@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/jiradispatch"
@@ -31,10 +35,12 @@ func TestParseWorkflowRef(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "release/v1@x", got.branch, "a branch keeps its slashes and @")
 
+	_, err = parseWorkflowRef("acme/widgets/.github/workflows/poll.yml@refs/tags/v1")
+	require.ErrorContains(t, err, "must be the github.workflow_ref of a branch run")
+
 	for _, bad := range []string{
 		"",
 		"acme/widgets/.github/workflows/poll.yml",
-		"acme/widgets/.github/workflows/poll.yml@refs/tags/v1",
 		"acme/widgets/.github/workflows/poll.yml@refs/pull/1/merge",
 		"acme/widgets/.github/workflows/poll.yml@refs/heads/",
 		"acme/widgets/.github/workflows/@refs/heads/main",
@@ -223,6 +229,63 @@ func TestRunJiraPoll_DispatchWorkflow(t *testing.T) {
 	}
 }
 
+func TestRunJiraPoll_OversizedLabelRequestRecovers(t *testing.T) {
+	const lastCheckKey = "fullsend.poll.acme.widgets.lastCheck"
+	clearPollEnv(t)
+	t.Setenv(forge.SecretDispatch, "s3cret")
+	t.Setenv("FULLSEND_JIRA_TOKEN", "jira-token-for-the-screen")
+	l := newJiraLifecycle(t, jirapoll.TargetForgeGitHub)
+	setJiraPollTracker(t, l.configDir, true)
+	labels := []string{"bug"}
+	for i := range 270 {
+		labels = append(labels, fmt.Sprintf("pad-%03d-%s", i, strings.Repeat("x", 240)))
+	}
+	l.state.SetIssueLabels(lifecycleIssueKey, labels)
+	l.label(lifecycleDeveloper, "Dev One", "ready-for-triage")
+
+	client := &recordingWorkflowClient{}
+	clients := jiraPollClients{
+		jira:     func(jiraPollSettings) (jirapoll.JiraClient, error) { return l.client, nil },
+		dispatch: func() (jiradispatch.WorkflowDispatcher, error) { return client, nil },
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	require.NoError(t, l.client.SetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey, l.base.Format(time.RFC3339Nano)))
+	poll := func() error {
+		return runJiraPoll(cmd, "", "", "", "acme/widgets", "", l.configDir, testWorkflowRef, clients)
+	}
+
+	err := poll()
+	require.ErrorIs(t, err, dispatch.ErrTransportBudget)
+	assert.ErrorContains(t, err, lifecycleIssueKey)
+	assert.ErrorContains(t, err, "bytes")
+	assert.NotContains(t, err.Error(), labels[1], "the error contains no label data")
+	assert.Empty(t, client.calls)
+	checkpoint, err := l.client.GetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey)
+	require.NoError(t, err)
+	var held time.Time
+	require.NoError(t, json.Unmarshal(checkpoint, &held))
+	require.True(t, held.Equal(l.base), "the oversized request must stay eligible")
+
+	// Only the current labels shrink. The original trigger addition is still
+	// the only changelog entry, so it must be discovered again to dispatch.
+	l.state.SetIssueLabels(lifecycleIssueKey, []string{"bug", "ready-for-triage"})
+	require.NoError(t, poll())
+	require.Len(t, client.calls, 1)
+	record, err := jiradispatch.VerifyRecord("s3cret", "acme/widgets", client.calls[0][jiradispatch.RecordInput], client.calls[0][jiradispatch.SignatureInput], time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, "triage", record.Agent)
+	assert.Equal(t, "changelog", record.EventType)
+	assert.NotContains(t, string(record.EventPayload), labels[1])
+	checkpoint, err = l.client.GetEntityProperty(cmd.Context(), lifecycleIssueKey, lastCheckKey)
+	require.NoError(t, err)
+	var advanced time.Time
+	require.NoError(t, json.Unmarshal(checkpoint, &advanced))
+	assert.True(t, advanced.After(held), "the recovered request advances lastCheck")
+	require.NoError(t, poll())
+	assert.Len(t, client.calls, 1, "the committed request is not sent again")
+}
+
 // setJiraPollTracker adds to the config in dir the tracker.jira settings
 // runJiraPoll reads, with polling enabled or not.
 func setJiraPollTracker(t *testing.T, dir string, enabled bool) {
@@ -366,6 +429,64 @@ func TestPollCmd_JiraRecord(t *testing.T) {
 	cmd.SetArgs([]string{"--input-driver", "jira-record", "--output", out, "--fullsend-dir", t.TempDir()})
 	require.NoError(t, cmd.ExecuteContext(context.Background()))
 	data, err := os.ReadFile(out)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"agent": "triage"`)
+}
+
+// The record's run calls the CLI the way the Check record step of the
+// reusable poll workflow does: with that step's env names and arguments.
+func TestPollCmd_JiraRecordWorkflowStep(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-poll-jira.yml"))
+	require.NoError(t, err)
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Env  map[string]string `yaml:"env"`
+				Run  string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &wf))
+	var env map[string]string
+	var args []string
+	for _, step := range wf.Jobs["poll"].Steps {
+		if step.Name != "Check record" {
+			continue
+		}
+		env = step.Env
+		for _, line := range strings.Split(strings.ReplaceAll(step.Run, "\\\n", " "), "\n") {
+			if f := strings.Fields(line); len(f) > 1 && f[0] == "fullsend" && f[1] == "poll" {
+				args = f[2:]
+			}
+		}
+	}
+	require.NotEmpty(t, args, "the Check record step runs fullsend poll")
+
+	clearPollEnv(t)
+	raw := `{"agent":"triage","event_type":"changelog","event_payload":{}}`
+	values := map[string]string{
+		"${{ inputs.record }}":                    raw,
+		"${{ inputs.signature }}":                 jiradispatch.SignRecord("s3cret", "acme/widgets", time.Now().Add(jiradispatch.RecordValidity), []byte(raw)),
+		"${{ secrets.FULLSEND_DISPATCH_SECRET }}": "s3cret",
+	}
+	for name, expr := range env {
+		value, ok := values[expr]
+		require.True(t, ok, "%s takes %s, which this test does not set", name, expr)
+		t.Setenv(name, value)
+	}
+	t.Setenv("GITHUB_REPOSITORY", "acme/widgets")
+	outputFlag := slices.Index(args, "--output")
+	require.GreaterOrEqual(t, outputFlag, 0, "the workflow must pass --output")
+	require.Greater(t, len(args), outputFlag+1, "the workflow must name the output file")
+	require.Equal(t, "dispatches.json", args[outputFlag+1])
+	output := filepath.Join(t.TempDir(), args[outputFlag+1])
+	args[outputFlag+1] = output
+
+	cmd := newPollCmd()
+	cmd.SetArgs(args)
+	require.NoError(t, cmd.ExecuteContext(context.Background()))
+	data, err := os.ReadFile(output)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"agent": "triage"`)
 }
