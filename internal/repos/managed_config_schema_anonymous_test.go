@@ -304,3 +304,54 @@ func TestConverge_GitLabOnlyPinUsesAnonymousResolver(t *testing.T) {
 		require.ErrorContains(t, result.Results[0].Error, "refusing embedded-template fallback")
 	})
 }
+
+// TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit covers the reads
+// that go through an anonymous resolver outside Resolve: scaffold fetches and
+// the direct file reads. They must fail fast on an exhausted anonymous quota.
+func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
+	ctx := context.Background()
+	ref := "v0.42.0"
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+
+	t.Run("GitHub scaffold fetch", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\n")
+		rec := &upstreamRequestRecorder{Client: fc}
+		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		require.NoError(t, err)
+		assert.Positive(t, rec.reads)
+		assert.False(t, rec.waitedRead, "anonymous scaffold reads must not wait out a rate limit")
+	})
+
+	t.Run("GitLab scaffold fetch", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		for _, sp := range scaffoldGitLabPaths {
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte("---\n")
+		}
+		rec := &upstreamRequestRecorder{Client: fc}
+		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, false)
+		require.NoError(t, err)
+		assert.Positive(t, rec.reads)
+		assert.False(t, rec.waitedRead, "anonymous scaffold reads must not wait out a rate limit")
+	})
+
+	t.Run("user Jira caller workflow read", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContentsRef["org/repo/.github/workflows/poll.yml@v1"] = []byte("name: poll\n")
+		rec := &upstreamRequestRecorder{Client: fc}
+		_, located, err := readUserJiraCallerWorkflow(ctx, ResolvedConfig{}, NewAnonymousRefResolver(rec), "org/repo/.github/workflows/poll.yml@v1")
+		require.NoError(t, err)
+		require.True(t, located)
+		assert.Positive(t, rec.reads)
+		assert.False(t, rec.waitedRead, "anonymous workflow reads must not wait out a rate limit")
+	})
+
+	t.Run("authenticated resolver is unchanged", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\n")
+		rec := &upstreamRequestRecorder{Client: fc}
+		_, err := NewRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, rec.waitedRead, "an authenticated resolver still waits out rate limits")
+	})
+}

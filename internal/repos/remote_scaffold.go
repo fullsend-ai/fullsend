@@ -94,7 +94,7 @@ func (r *RefResolver) fetchScaffold(ctx context.Context,
 	controlRunnerVariables map[string]string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
-	return fetchRemoteScaffoldFrom(ctx, r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
+	return fetchRemoteScaffoldFrom(r.requestContext(ctx), r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
 }
 
 func fetchRemoteScaffoldFrom(ctx context.Context, ghClient forge.Client,
