@@ -431,13 +431,17 @@ func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEve
 // (ChangeProposalState.AuthorKind), the router decides. The registered
 // Coder identity is dispatch.AuthorKindCoder — the one author class
 // exempt from the label gate, matching GitHub's
-// check-fix-eligibility.sh; any other author whose bot flag is set is
-// "bot"; everything else is "human". A missing author ID is "" (unknown),
-// which the router fails closed. The bot flag is the nested author field
-// GitLab may omit for service accounts; such an author classifies as
-// "human", which errs on the side the gate already restricts, and the
-// registered Coder identity is matched by ID before the flag is
-// consulted.
+// check-fix-eligibility.sh, matched by ID before any bot signal so a
+// flagged Coder stays "coder". Any other author the poller's bot
+// detection classifies as a bot is "bot": the MR author's bot flag, the
+// registered Poller or Analyst identity by ID, or the project access
+// token username pattern — isBotEvent's signals, because the nested
+// author object can omit the bot flag on any bot, per instance (the gap
+// client.go's GetUserBot and enrichIssueOpenBot document). Everything
+// else is "human": the residual case is a third-party bot on such an
+// instance whose username defeats the access-token pattern, which errs
+// on the side the gate already restricts. A missing author ID is ""
+// (unknown), which the router fails closed.
 func (p *Poller) mrAuthorKind(event RoutableEvent) string {
 	if event.MRAuthorID == 0 {
 		return ""
@@ -445,7 +449,10 @@ func (p *Poller) mrAuthorKind(event RoutableEvent) string {
 	if p.opts.CoderUserID != 0 && event.MRAuthorID == p.opts.CoderUserID {
 		return dispatch.AuthorKindCoder
 	}
-	if event.MRAuthorBot {
+	if event.MRAuthorBot ||
+		(p.botUserID != 0 && event.MRAuthorID == p.botUserID) ||
+		p.isAnalystAuthor(event.MRAuthorID) ||
+		isProjectAccessTokenBot(event.MRAuthorLogin) {
 		return "bot"
 	}
 	return "human"

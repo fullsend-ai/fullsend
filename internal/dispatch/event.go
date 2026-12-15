@@ -117,8 +117,10 @@ type ChangeProposalState struct {
 	IsFork   bool   `json:"is_fork"`
 	// AuthorKind classifies the change proposal's author as the poller
 	// resolved it (#7421): "coder" — the configured fullsend coder
-	// identity, "bot" — any other identity the forge flags as a bot,
-	// "human" — everything else. The GitLab cron-poll and webhook
+	// identity, "bot" — any other identity the poller's bot detection
+	// classifies as a bot (the MR author's flag, the registered Poller
+	// or Analyst identity, or the project access token username
+	// pattern), "human" — everything else. The GitLab cron-poll and webhook
 	// adapters set it; empty means the author's identity could not be
 	// resolved (or a producer that never resolved it), and routers MUST
 	// treat that as unknown and fail closed for author-sensitive gates,
