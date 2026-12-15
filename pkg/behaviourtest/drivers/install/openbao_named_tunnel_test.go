@@ -411,6 +411,7 @@ func TestOpenBaoStart_NamedTunnelNeverReady(t *testing.T) {
 	err := s.b.Start(context.Background())
 	require.ErrorIs(t, err, errOpenBaoPollTimeout)
 	require.ErrorContains(t, err, "cloudflared named tunnel")
+	assert.True(t, behaviourfail.Is(err), "a connector that never gets ready is infrastructure")
 	events := s.recorded()
 	assert.Equal(t, 1, countContaining(events, cloudflaredImage), "a named tunnel is not replaced")
 	assert.Contains(t, events, "podman logs --tail "+openBaoTunnelLogLines+" "+s.b.tunnelName)

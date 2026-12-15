@@ -78,6 +78,10 @@ const (
 	// server error.
 	namedTunnelAPIReason = "setup: cloudflare tunnel api unavailable"
 
+	// namedTunnelNotReadyReason is the behaviourfail reason of a connector
+	// that never reported ready, so the run can earn the infra retry.
+	namedTunnelNotReadyReason = "setup: cloudflare named tunnel connector not ready"
+
 	// cloudflareListPerPage and cloudflareMaxPages bound the stale
 	// cleanup's list calls.
 	cloudflareListPerPage = 100
@@ -493,7 +497,7 @@ func (b *openBao) startNamedTunnel(ctx context.Context, metricsPort int, suffix 
 		return err == nil && status == http.StatusOK, nil
 	}); err != nil {
 		b.logTunnelOutput(1, 1)
-		return "", err
+		return "", behaviourfail.Mark(err, namedTunnelNotReadyReason)
 	}
 	b.logf("[openbao] named tunnel %s routes %s to the server", name, host)
 	return host, nil
