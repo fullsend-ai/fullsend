@@ -934,7 +934,59 @@ func TestNewCELMatcher_RejectsAliasedMisspelledJiraKey(t *testing.T) {
 
 func TestJiraPollAuthorization_NilProvider(t *testing.T) {
 	assert.Equal(t, jirapoll.Authorization{}, jiraPollAuthorization(nil, noJiraEnv))
-	assert.False(t, jiraAuthOptions(nil).JiraLabelsByEditPermission)
+	assert.False(t, harnessdispatch.AuthOptionsForJiraProvider(nil).JiraLabelsByEditPermission)
+}
+
+func TestCELMatcher_JiraProjectMembersOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		bypass        bool
+	}{
+		{"omitted", "", false},
+		{"enabled", "    check_project_members: true\n", false},
+		{"disabled", "    check_project_members: false\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.ParsePerRepoConfig([]byte("authorization:\n  - provider: jira\n" + tc.setting))
+			require.NoError(t, err)
+			auth := cfg.JiraAuthorization()
+			assert.Equal(t, tc.bypass, jiraPollAuthorization(auth, func(string) string { return "" }).SkipActorAuthorization)
+			assert.Equal(t, tc.bypass, harnessdispatch.AuthOptionsFor(cfg).SkipJiraActorAuthorization)
+			m := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: []harnessdispatch.TriggeredHarness{
+				{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: "true"}},
+				{Name: "filtered", Harness: &harness.Harness{Role: "coder", Trigger: "false"}},
+			}}, jiraAuth: auth}
+
+			if tc.bypass {
+				assert.Equal(t, jirapoll.Authorization{Configured: true, SkipActorAuthorization: true}, jiraPollAuthorization(auth, noJiraEnv))
+			}
+			for _, transition := range []normevent.Transition{
+				{Kind: normevent.TransitionCommentAdded},
+				{Kind: normevent.TransitionOpened},
+				{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "added"}},
+				{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready", Action: "removed"}},
+			} {
+				event := jiraLabelAddedEvent(normevent.RoleNone)
+				event.Transition = transition
+				records, err := m.Match(t.Context(), event)
+				require.NoError(t, err)
+				// The default Jira label-added policy admits editors without actor roles.
+				allowed := transition.Kind != normevent.TransitionCommentAdded && (tc.bypass || (transition.Label != nil && transition.Label.Action == "added"))
+				if allowed {
+					require.Len(t, records, 1)
+					assert.Equal(t, "code", records[0].Agent)
+				} else {
+					assert.Empty(t, records)
+				}
+			}
+			githubEvent := jiraLabelAddedEvent(normevent.RoleNone)
+			githubEvent.Source.System = normevent.SystemGitHub
+			githubEvent.Transition = normevent.Transition{Kind: normevent.TransitionCommentAdded}
+			records, err := m.Match(t.Context(), githubEvent)
+			require.NoError(t, err)
+			assert.Empty(t, records)
+		})
+	}
 }
 
 func TestGitLabFixBotIterationCap(t *testing.T) {

@@ -2384,6 +2384,47 @@ func TestPerRepoConfig_LocalAgentEntries(t *testing.T) {
 	assert.Len(t, cfg.AgentEntries(), 2, "merged view includes the base")
 }
 
+func TestJiraCheckProjectMembersValidation(t *testing.T) {
+	for _, tc := range []struct{ provider, value, want string }{
+		{"jira", "null", "must be true or false"},
+		{"jira", `"false"`, "must be true or false"},
+		{"jira", "[]", "must be true or false"},
+		{"owners_file", "false", "only valid for provider jira"},
+	} {
+		_, err := ParsePerRepoConfig([]byte("authorization:\n  - provider: " + tc.provider +
+			"\n    check_project_members: " + tc.value))
+		require.ErrorContains(t, err, tc.want)
+	}
+
+	cfg, err := ParsePerRepoConfig([]byte("authorization:\n  - provider: jira\n    check_project_members: false\n"))
+	require.NoError(t, err)
+	provider := cfg.JiraAuthorization()
+	assert.Empty(t, provider.JiraEnvNames())
+	// JiraAuthorization returns a deep clone; mutations must not leak into cfg.
+	*provider.CheckProjectMembers = true
+	assert.False(t, provider.SkipsJiraActorAuthorization())
+	assert.True(t, cfg.JiraAuthorization().SkipsJiraActorAuthorization())
+}
+
+func TestJiraCheckProjectMembersConflicts(t *testing.T) {
+	for _, field := range []string{"write: {}", "triage: {}", "labels: allowlist", "write:\n      accounts_from: JIRA_WRITERS"} {
+		t.Run(field, func(t *testing.T) {
+			_, err := ParsePerRepoConfig([]byte("authorization:\n  - provider: jira\n    check_project_members: false\n    " + field + "\n"))
+			require.ErrorContains(t, err, "check_project_members: false cannot be combined with write, triage or labels")
+		})
+	}
+	disabled := false
+	for _, provider := range []AuthorizationProvider{
+		{Provider: AuthProviderJira, CheckProjectMembers: &disabled, Write: &JiraActorList{}},
+		{Provider: AuthProviderJira, CheckProjectMembers: &disabled, Triage: &JiraActorList{}},
+		{Provider: AuthProviderJira, CheckProjectMembers: &disabled, Labels: JiraLabelsAllowlist},
+		{Provider: "owners_file", CheckProjectMembers: &disabled},
+	} {
+		cfg := &perRepoConfig{Authorization: []AuthorizationProvider{provider}}
+		require.Error(t, cfg.ValidateAuthorization())
+	}
+}
+
 func TestBuiltinAgentSelected(t *testing.T) {
 	cases := []struct {
 		name  string

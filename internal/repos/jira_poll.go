@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -92,6 +94,8 @@ var jiraPollReconcilers = map[string]jiraPollReconciler{
 // jiraPollState is a repository's Jira polling state, read during
 // discovery before any write.
 type jiraPollState struct {
+	// checkProjectMembersSet includes explicit true: older CLIs reject the key itself.
+	checkProjectMembersSet bool
 	// scope is the resolved Jira discovery scope (see
 	// config.EntityConfig.JiraDiscoveryScope) when the effective
 	// configuration has a Jira lookup scope (tracker.jira or a Jira entity
@@ -170,7 +174,9 @@ func effectiveJiraPollState(resolved ResolvedConfig, preset []byte) (jiraPollSta
 		return jiraPollState{}, fmt.Errorf("%s/%s: reading the effective configuration: %w", resolved.Owner, resolved.Repo, err)
 	}
 	// Collected for any tracker: every job loads the config, not only the poller.
-	authEnv := layered.JiraAuthorization().JiraEnvNames()
+	ja := layered.JiraAuthorization()
+	authEnv := ja.JiraEnvNames()
+	keySet := ja != nil && ja.CheckProjectMembers != nil
 	// Jira sources do not depend on the configuration origin, so none is
 	// supplied, as in the jira-poll driver.
 	ec, err := config.ResolveEntityConfig(layered, nil)
@@ -179,7 +185,7 @@ func effectiveJiraPollState(resolved ResolvedConfig, preset []byte) (jiraPollSta
 	}
 	legacyJira := ec.LegacyTracker.Provider() == config.TrackingProviderJira
 	if !legacyJira && !hasJiraSource(ec) {
-		return jiraPollState{authEnv: authEnv}, nil
+		return jiraPollState{authEnv: authEnv, checkProjectMembersSet: keySet}, nil
 	}
 	if legacyJira {
 		// An incomplete legacy block translates to no source. It fails
@@ -205,9 +211,10 @@ func effectiveJiraPollState(resolved ResolvedConfig, preset []byte) (jiraPollSta
 		}
 	}
 	return jiraPollState{
-		scope:   scope,
-		enabled: scope.Enabled,
-		authEnv: authEnv,
+		scope:                  scope,
+		enabled:                scope.Enabled,
+		authEnv:                authEnv,
+		checkProjectMembersSet: keySet,
 	}, nil
 }
 
@@ -603,4 +610,68 @@ func convergeJiraPoll(ctx context.Context, d convergeDiscovery, cfg ConvergeConf
 		})
 	}
 	return actions
+}
+
+// jiraProjectMembersCapabilityMarker is a stable line in the managed schema
+// declaration, independent of the parser struct layout and YAML tag formatting.
+const jiraProjectMembersCapabilityMarker = "# capability: jira-check-project-members"
+
+// checkJiraProjectMembersSupport rejects pinned CLIs that cannot parse the new
+// key, before install writes config. Read its stable capability declaration at
+// the execution ref; workflow secret markers do not establish CLI support.
+func checkJiraProjectMembersSupport(ctx context.Context, d convergeDiscovery, cfg ConvergeConfig, resolver *RefResolver) error {
+	if !d.jira.checkProjectMembersSet || d.resolved.Vendor {
+		return nil
+	}
+	resolved := d.resolved
+	check := func(owner, repo, ref, source string, customWrapper bool) error {
+		if resolver == nil {
+			return fmt.Errorf("%s/%s: %s %q cannot be checked for check_project_members support without an upstream GitHub client", resolved.Owner, resolved.Repo, source, ref)
+		}
+		content, err := resolver.client.GetFileContentAtRef(ctx, owner, repo, config.ManagedConfigSchemaDeclarationPath, ref)
+		if err != nil && !forge.IsNotFound(err) {
+			return fmt.Errorf("%s/%s: checking %s %q for check_project_members support: %w", resolved.Owner, resolved.Repo, source, ref, err)
+		}
+		if forge.IsNotFound(err) {
+			detail := fmt.Sprintf("%s/%s: check_project_members support could not be determined for %s %q: %s is missing; verify the CLI installed by this workflow", resolved.Owner, resolved.Repo, source, ref, config.ManagedConfigSchemaDeclarationPath)
+			if customWrapper {
+				log.Printf("WARNING: %s", detail)
+				return nil
+			}
+			return fmt.Errorf("%s", detail)
+		}
+		if !slices.Contains(strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker) {
+			return fmt.Errorf("%s/%s: %s %q does not support check_project_members; update the reference to a release that includes it before adding the key", resolved.Owner, resolved.Repo, source, ref)
+		}
+		return nil
+	}
+	// User-owned GitHub poll callers install the CLI at their own workflow ref.
+	if resolved.Forge == ForgeGitHub && d.jira.enabled {
+		caller, exists, err := readJiraPollCaller(ctx, jiraPollRequest{Client: resolved.ForgeConfig.Client, Owner: resolved.Owner, Repo: resolved.Repo})
+		if err != nil {
+			return fmt.Errorf("checking Jira poll caller for check_project_members support: %w", err)
+		}
+		if exists && !scaffold.IsManagedJiraPollCaller(caller) {
+			for _, uses := range userJiraCallerPollUses(caller) {
+				target, ref, hasRef := strings.Cut(uses, "@")
+				parts := strings.SplitN(target, "/", 3)
+				if hasRef && len(parts) == 3 {
+					if err := check(parts[0], parts[1], ref, "user-owned poll workflow "+uses, !strings.EqualFold(parts[0]+"/"+parts[1], shimOwner+"/"+shimRepo)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	ref, source := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, resolver).manifestRef, "pinned fullsend_ref"
+	if ref == "" {
+		if resolver == nil {
+			return nil
+		}
+		ref, source = establishedScaffoldRef(resolved, cfg, d.components), "the installed scaffold's ref"
+	}
+	if ref == "" {
+		return nil
+	}
+	return check(shimOwner, shimRepo, ref, source, false)
 }

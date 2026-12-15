@@ -1050,3 +1050,114 @@ func TestEffectiveJiraPollState_CollectsListVariablesForAnyTracker(t *testing.T)
 	assert.Nil(t, st.scope)
 	assert.Equal(t, []string{"WRITE_GROUPS"}, st.authEnv)
 }
+
+func TestCheckJiraProjectMembersSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name, ref, installed, content, want string
+		key, vendor, noClient, fetchError   bool
+	}{
+		{name: "absent", ref: "old"},
+		{name: "current", key: true},
+		{name: "supported", key: true, ref: "new", content: "# capability: jira-check-project-members\n3\n"},
+		{name: "tag alone is not support", key: true, ref: "tag", content: `// yaml:"check_project_members,omitempty"`, want: "does not support"},
+		{name: "old", key: true, ref: "old", content: "old config", want: "does not support"},
+		{name: "missing", key: true, ref: "old", want: "support could not be determined"},
+		{name: "installed old", key: true, installed: "old", want: "support could not be determined"},
+		{name: "vendored", key: true, vendor: true, ref: "old"},
+		{name: "no client", key: true, ref: "old", noClient: true, want: "cannot be checked"},
+		{name: "fetch error", key: true, ref: "old", fetchError: true, want: "upstream unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			delete(fc.FileContentsAnyRef, shimOwner+"/"+shimRepo+"/"+config.ManagedConfigSchemaDeclarationPath)
+			ref := tc.ref
+			if ref == "" {
+				ref = tc.installed
+			}
+			if tc.content != "" {
+				fc.FileContentsRef[shimOwner+"/"+shimRepo+"/internal/config/managed-config-schema@"+ref] = []byte(tc.content)
+			}
+			if tc.fetchError {
+				fc.Errors["GetFileContentAtRef"] = errors.New("upstream unavailable")
+			}
+			d := gitlabJiraDiscovery(fc, jiraPollState{checkProjectMembersSet: tc.key})
+			d.resolved.FullsendRef, d.resolved.Vendor = tc.ref, tc.vendor
+			if tc.installed != "" {
+				d.components = []ComponentStatus{{Name: "workflow", Present: true, Actual: tc.installed}}
+			}
+			resolver := NewRefResolver(fc)
+			if tc.noClient {
+				resolver = nil
+			}
+			err := checkJiraProjectMembersSupport(t.Context(), d, ConvergeConfig{}, resolver)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestEffectiveJiraPollState_ProjectMembersKey(t *testing.T) {
+	for _, value := range []string{"true", "false"} {
+		for _, tracking := range []string{"", jiraPollEnabledConfig} {
+			managed, err := config.ParsePerRepoConfigWriter([]byte(tracking + "authorization:\n  - provider: jira\n    check_project_members: " + value + "\n"))
+			require.NoError(t, err)
+			st, err := effectiveJiraPollState(ResolvedConfig{Owner: "acme", Repo: "api", Managed: managed}, nil)
+			require.NoError(t, err)
+			assert.True(t, st.checkProjectMembersSet)
+			assert.Equal(t, tracking != "", st.scope != nil)
+		}
+	}
+}
+
+func TestCheckJiraProjectMembersSupport_UserCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name, uses, content, want string
+		callerError, sourceError  bool
+	}{
+		{name: "supported", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@new", content: "# capability: jira-check-project-members\n3\n"},
+		{name: "old fork", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@old", content: "3\n", want: "does not support"},
+		{name: "custom wrapper without schema", uses: "acme/ci/.github/workflows/reusable-poll-jira.yml@v1"},
+		{name: "upstream without schema", uses: "fullsend-ai/fullsend/.github/workflows/reusable-poll-jira.yml@old", want: "support could not be determined"},
+		{name: "unlocated", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml"},
+		{name: "local", uses: "./.github/workflows/reusable-poll-jira.yml"},
+		{name: "caller error", callerError: true, want: "caller unavailable"},
+		{name: "source error", uses: "upstream/project/.github/workflows/reusable-poll-jira.yml@old", sourceError: true, want: "source unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			delete(fc.FileContentsAnyRef, shimOwner+"/"+shimRepo+"/"+config.ManagedConfigSchemaDeclarationPath)
+			d := gitlabJiraDiscovery(fc, jiraPollState{checkProjectMembersSet: true, enabled: true})
+			d.resolved.Forge = ForgeGitHub
+			fc.FileContents["group/project/"+scaffold.JiraPollCallerPath] = []byte("jobs:\n  poll:\n    uses: " + tc.uses + "\n")
+			if tc.callerError {
+				fc.GetFileContentErrors = map[string]error{"group/project/" + scaffold.JiraPollCallerPath: errors.New("caller unavailable")}
+			}
+			if tc.content != "" {
+				target, ref, _ := strings.Cut(tc.uses, "@")
+				parts := strings.SplitN(target, "/", 3)
+				fc.FileContentsRef[parts[0]+"/"+parts[1]+"/internal/config/managed-config-schema@"+ref] = []byte(tc.content)
+			}
+			if tc.sourceError {
+				fc.Errors["GetFileContentAtRef"] = errors.New("source unavailable")
+			}
+			err := checkJiraProjectMembersSupport(t.Context(), d, ConvergeConfig{}, NewRefResolver(fc))
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+				if tc.uses != "" {
+					assert.Contains(t, err.Error(), tc.uses)
+				}
+			}
+		})
+	}
+}
+
+func TestJiraProjectMembersCapabilityDeclaration(t *testing.T) {
+	content, err := os.ReadFile("../config/managed-config-schema")
+	require.NoError(t, err)
+	assert.Contains(t, strings.Split(string(content), "\n"), jiraProjectMembersCapabilityMarker)
+}

@@ -1947,13 +1947,69 @@ GitLab then refuses new schedule variables. A variable added to a schedule
 earlier still applies, so run `fullsend repos install` after you apply the
 setting: it replaces a Jira poll schedule that has variables.
 
+### Allow any Jira actor to trigger matching harnesses
+
+If you trust everyone who can create events in the polled Jira scope to start
+agents in your repository, add this setting to the Jira provider entry in
+`.fullsend/config.yaml`:
+
+```yaml
+authorization:
+  - provider: jira
+    check_project_members: false
+```
+
+Jira issue events and label changes can start agents when they
+match a harness trigger, regardless of who performed the action. The poller
+skips project role and group lookups, so this setup does not require
+**Administer Projects**. The scope of the Jira query and Jira's own permissions
+determine who can create candidate events. This includes events that can start
+agents with write access to the target repository.
+
+This includes external actors such as Jira Service Management portal customers
+and other non-members. The dispatch gate also admits bot and automation
+actors, including the poller's own account. The poller filters actors only
+when their `accountType` is `app`, their display name starts with
+`Automation for ` or ends in a delimited `bot` or `automation` suffix
+(case-insensitive), or their ID matches the poller's authenticated
+`/myself` account. This is a heuristic, not a guarantee that automation is
+excluded. A rule acting as a named user or "User who triggered the event",
+or an integration using an ordinary `atlassian` account without those name
+signals, counts as human and is admitted under the opt-out. Such automation
+can start write-capable agents or loop by reacting to agent changes.
+
+Exclude known automation account IDs in each harness trigger, for example
+`event.actor.id != "automation-account-id" && (<existing trigger>)`.
+Jira comments still start no agent; the opt-out preserves that rule.
+The opt-out bypasses actor role verification, the human triage floor, and
+harness role minimums. Harness trigger filters
+still apply.
+
+Remove `write`, `triage`, and `labels` from this entry before setting
+`check_project_members: false`; combining them is a configuration error.
+To avoid project administration while retaining actor restrictions, use the
+account and group lists described above with actor authorization enabled.
+
+Upgrade the CLI and job references before adding `check_project_members`,
+including when setting it to `true`: older releases reject the key.
+`repos install` checks pinned `fullsend_ref`, retained scaffold refs, and
+remote user-owned GitHub poll workflow refs for parser support before writing.
+A custom remote wrapper without a fullsend schema produces a warning that
+support could not be determined, naming the workflow's full `uses` value;
+verify the CLI that wrapper installs. A fork carrying the schema is checked.
+For vendored installs and local user-owned poll workflows, ensure the CLI
+installed by those workflows supports the key. The supporting release must include
+[PR #9881](https://github.com/fullsend-ai/fullsend/pull/9881).
+
+Omit the setting or set it to `true` to apply the existing Jira actor policy.
+
 ### Minimum Jira permissions
 
 | Permission | When the poller account needs it |
 |---|---|
 | Browse Projects, Edit Issues, Add Comments, Edit Own Comments | Always |
 | Browse users and groups (global permission) | When the `jira` lists name groups, or when project-role resolution finds a project role granted to a group (the poller then calls `GET /user/groups` for the actor) |
-| Administer Projects (the **Administrators** project role) | Only when project roles are used: no `jira` entry, or `labels: project_roles` |
+| Administer Projects (the **Administrators** project role) | Only when actor authorization is enabled and project roles are used: no `jira` entry, or `labels: project_roles` |
 
 The poller reads the project role list only in a cycle that has an event
 needing it. A setup whose `jira` entry does not select

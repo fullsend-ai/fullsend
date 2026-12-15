@@ -727,3 +727,43 @@ func TestRoleLoadError(t *testing.T) {
 		t.Error("Unwrap() did not return the cause")
 	}
 }
+
+func TestRunAuth_JiraProjectMembersOptOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, accountType, displayName string
+		filtered                       bool
+	}{
+		{name: "human", accountType: "atlassian", displayName: "A Person"},
+		{name: "customer", accountType: "customer", displayName: "A Customer"},
+		{name: "app", accountType: "app", filtered: true},
+		{name: "automation name", accountType: "atlassian", displayName: "Automation for Jira", filtered: true},
+		// Automation using an ordinary named user has no detectable bot signal.
+		{name: "named-user integration", accountType: "atlassian", displayName: "Integration User"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Second)
+			mc := newMockClient()
+			mc.roleErr = errAdminOnly
+			issue := authTestIssue("PROJ-1", now)
+			issue.Fields.Created = now.Add(-10 * time.Minute).Format(jiraTimeLayout)
+			issue.Fields.Reporter = jira.User{AccountID: "stranger", AccountType: tc.accountType, DisplayName: tc.displayName}
+			mc.searchResult = []jira.Issue{issue}
+			m := newGateMatcher(harnessdispatch.AuthOptions{SkipJiraActorAuthorization: true})
+			p := authTestPoller(mc, m, Authorization{Configured: true, SkipActorAuthorization: true})
+			if err := p.Run(t.Context()); err != nil {
+				t.Fatalf("Run() error: %v", err)
+			}
+			if tc.filtered {
+				assertAgents(t, p, "stranger")
+			} else {
+				assertAgents(t, p, "stranger", "code", "triage")
+			}
+			if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
+				t.Fatalf("unexpected actor lookups: %d project role calls and %d group lookups", mc.roleActorsCalls, len(mc.userGroupsCalls))
+			}
+			if got := m.roleOf("stranger"); !tc.filtered && got != "none" {
+				t.Errorf("actor.role = %q, want none", got)
+			}
+		})
+	}
+}

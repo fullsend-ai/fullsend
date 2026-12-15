@@ -39,6 +39,13 @@ consumed by this contract. Bot identity and role resolution are specified by
 > lookup yet, so their existing compatibility behavior remains authoritative.
 > Non-GitHub lookup is not implemented.
 
+Jira dispatch has an explicit repository exception: setting
+`check_project_members: false` on the Jira authorization provider admits Jira
+events without the human triage floor, harness role minimum, or actor role
+verification, including customer and bot actors. Harness CEL filters still
+apply. This exception applies to dispatch, not model-bound record admission;
+see [ADR 0177](../../../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md).
+
 ## Role ordering
 
 Fullsend uses a forge-neutral role hierarchy. Roles are listed from most

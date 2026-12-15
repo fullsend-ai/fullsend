@@ -552,6 +552,17 @@ None of these is a complete answer. They are options with different failure mode
 - **LOC or prior-merge gating.** New contributors limited until N PRs have merged. Ghostty considered this and moved to an allowlist, in part because small merged PRs are exactly what a claw farms.
 - **Provenance requirements (DCO, signed commits).** Raise the cost of disposable accounts somewhat. A polished campaign can still sign; a DCO trailer is a claim, not a proof.
 
+- A repository can opt out of Jira actor authorization at dispatch, including
+  for external/customer and bot/automation actors. The poller filters only
+  `accountType: app`, display names starting with `Automation for ` or ending
+  in a delimited `bot` or `automation` suffix (case-insensitive), and its
+  authenticated `/myself` account ID. Automation acting as a named user or an
+  ordinary `atlassian` account without those name signals counts as human;
+  it can start write-capable agents and create feedback loops. Harness
+  triggers should exclude known automation IDs, for example
+  `event.actor.id != "automation-account-id"`. Jira participants who produce
+  matching events can trigger agent runs ([ADR 0177](../ADRs/0177-allow-repositories-to-skip-jira-actor-authorization.md)).
+
 ### Open questions
 
 - Should enrolled repos be able to layer a contributor allowlist or blocklist *on top of* write-permission dispatch gating — for example, auto-triage from attested reporters without write access, or refuse even maintainer-triggered runs on blocked accounts? [ADR 0054](../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md) already notes vouch-style trust policies as a possible way to relax the write-permission boundary for drive-by bug reports; that pulls in the opposite direction from using attestation as an intake gate.

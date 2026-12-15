@@ -1626,6 +1626,10 @@ func convergeRepo(ctx context.Context,
 			return cr
 		}
 	}
+	if err := checkJiraProjectMembersSupport(ctx, d, cfg, refResolver); err != nil {
+		cr.Error = err
+		return cr
+	}
 	if err := checkJiraAuthorizationEnvSupport(ctx, d, cfg, refResolver); err != nil {
 		cr.Error = err
 		return cr
