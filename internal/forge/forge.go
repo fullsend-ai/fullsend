@@ -520,6 +520,27 @@ func IsTransient(err error) bool {
 	return false
 }
 
+// IsDefinitiveRejection reports whether err shows the forge rejected a
+// request before acting on it (for example an HTTP 4xx response), so the
+// operation certainly did not happen. Any other failure of a mutating call
+// (a timeout, a dropped connection, a 5xx, an undecodable response) is
+// ambiguous: the forge may have completed the operation before the caller
+// lost the answer. Forge-specific error types implement
+// IsDefinitiveRejection() bool to report this.
+func IsDefinitiveRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	type rejectionReporter interface {
+		IsDefinitiveRejection() bool
+	}
+	var re rejectionReporter
+	if errors.As(err, &re) {
+		return re.IsDefinitiveRejection()
+	}
+	return false
+}
+
 // ErrNotSupported indicates that the forge implementation does not
 // support the requested operation.
 var ErrNotSupported = errors.New("operation not supported by this forge")
@@ -720,6 +741,10 @@ type Issue struct {
 	// CreatedAt is the issue's creation time as the forge reports it
 	// (RFC 3339). Only populated by GetIssue.
 	CreatedAt string
+	// Confidential is GitLab's per-issue restriction. GitHub issues
+	// follow repository visibility, so this is always false there.
+	// Populated by GetIssue.
+	Confidential bool
 	// UpdatedAt is the issue's last update time as the forge reports it
 	// (RFC 3339). Only populated by GetIssue.
 	UpdatedAt string
@@ -1508,6 +1533,8 @@ type Client interface {
 	CreateLabel(ctx context.Context, owner, repo string, def LabelDefinition) error
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
+	// UpdateIssueBody replaces the body (description) of an existing issue.
+	UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
 	// SearchIssuesByTitle returns the issues (never pull or merge
 	// requests) in owner/repo whose titles contain every word in q.Terms

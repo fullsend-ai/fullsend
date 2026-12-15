@@ -15,6 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${SCRIPT_DIR}/jira-poll-record-digest.sh"
 WORKFLOWS="${SCRIPT_DIR}/../workflows"
 TEMPLATE="${SCRIPT_DIR}/../../internal/scaffold/fullsend-repo/templates/jira-poll-per-repo.yaml"
+HARNESS="${SCRIPT_DIR}/../../hack/prove-jira-poll-batch/main.go"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 contains() { grep -Fq -- "$2" "$1" || fail "${1} does not contain ${2}"; }
@@ -80,5 +81,30 @@ contains "${WORKFLOWS}/reusable-dispatch.yml" 'matrix: ${{ fromJSON(inputs.matri
 contains "${WORKFLOWS}/reusable-dispatch.yml" 'EVENT_PAYLOAD: ${{ toJSON(matrix.event_payload) }}'
 contains "${WORKFLOWS}/jira-poll-batch-check-dispatch.yml" 'matrix: ${{ fromJSON(inputs.matrix) }}'
 contains "${WORKFLOWS}/jira-poll-batch-check-dispatch.yml" 'RECORD: ${{ toJSON(matrix) }}'
+
+# The batch check offers exactly the harness's cases: the keys of its cases
+# map and the workflow's case options are the same names. Either list being
+# empty fails, so a changed layout cannot pass by comparing nothing.
+harness_cases() {
+  awk '/^var cases = map\[string\]batchCase[{]$/ { on = 1; next }
+    on && /^}/ { exit }
+    on && /^\t"[^"]+": [{]/ { split($0, f, "\""); print f[2] }' "$1" | LC_ALL=C sort
+}
+workflow_cases() {
+  awk '/^      case:$/ { in_case = 1; next }
+    in_case && /^        options:$/ { on = 1; next }
+    on && /^          - / { sub(/^          - /, ""); print; next }
+    on { exit }' "$1" | LC_ALL=C sort
+}
+want_cases="$(harness_cases "${HARNESS}")"
+[[ -n "${want_cases}" ]] || fail "found no cases in the cases map of hack/prove-jira-poll-batch/main.go"
+have_cases="$(workflow_cases "${WORKFLOWS}/jira-poll-batch-check.yml")"
+[[ -n "${have_cases}" ]] || fail "found no case options in jira-poll-batch-check.yml"
+if [[ "${have_cases}" != "${want_cases}" ]]; then
+  missing="$(LC_ALL=C comm -23 <(printf '%s\n' "${want_cases}") <(printf '%s\n' "${have_cases}") | paste -sd ' ' -)"
+  extra="$(LC_ALL=C comm -13 <(printf '%s\n' "${want_cases}") <(printf '%s\n' "${have_cases}") | paste -sd ' ' -)"
+  fail "the case options of jira-poll-batch-check.yml differ from the cases of hack/prove-jira-poll-batch/main.go:" \
+    "missing from the workflow: ${missing:-none}; not in the harness: ${extra:-none}"
+fi
 
 echo "jira poll record digest and workflow-contract tests passed"

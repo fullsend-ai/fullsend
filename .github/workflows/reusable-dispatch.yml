@@ -582,14 +582,14 @@ jobs:
                   STAGE="triage"
                 fi
               elif [[ "${EVENT_ACTION}" == "labeled" ]]; then
-                if [[ "${TRIGGERING_LABEL}" == "ready-for-triage" ]]; then
+                if [[ "${TRIGGERING_LABEL}" == "ready-for-triage" || "${TRIGGERING_LABEL}" == "fs:triage:ready" ]]; then
                   STAGE="triage"
-                elif [[ "${TRIGGERING_LABEL}" == "ready-to-code" ]]; then
+                elif [[ "${TRIGGERING_LABEL}" == "ready-to-code" || "${TRIGGERING_LABEL}" == "fs:code:ready" ]]; then
                   # Mutation stage: write+ labeler, or bots (agent handoff).
                   if [[ "${EVENT_SENDER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${EVENT_SENDER_LOGIN}"; then
                     STAGE="code"
                   fi
-                elif [[ "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
+                elif [[ "${TRIGGERING_LABEL}" == "fs:review:ready" || "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
                   if [[ "${ISSUE_IS_PR}" == "true" ]]; then
                     STAGE="review"
                   fi
@@ -635,7 +635,7 @@ jobs:
                   fi
                   ;;
                 labeled)
-                  if [[ "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
+                  if [[ "${TRIGGERING_LABEL}" == "fs:review:ready" || "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
                     STAGE="review"
                   fi
                   ;;
@@ -695,11 +695,11 @@ jobs:
                   # Human PRs need fullsend-fix + write+ author (not triage-only).
                   if [[ -n "${PR_HEAD_REPO}" && -n "${PR_BASE_REPO}" ]]; then
                     if [[ "${PR_HEAD_REPO}" == "${PR_BASE_REPO}" ]]; then
-                      if ! has_label "fullsend-no-fix" "${PR_LABELS}"; then
+                      if ! has_label "fullsend-no-fix" "${PR_LABELS}" && ! has_label "fs:fix:no-fix" "${PR_LABELS}"; then
                         if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]]; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
-                        elif has_label "fullsend-fix" "${PR_LABELS}" && has_repo_permission "${PR_USER_LOGIN}" write; then
+                        elif { has_label "fullsend-fix" "${PR_LABELS}" || has_label "fs:fix:opt-in" "${PR_LABELS}"; } && has_repo_permission "${PR_USER_LOGIN}" write; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
                         fi

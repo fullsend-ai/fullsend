@@ -279,7 +279,7 @@ func TestRunGitHubTarget_DispatchSkipsMatrixLimit(t *testing.T) {
 	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	addLabelAdds(mc, 7, "PROJ-1", "PROJ-2")
 	d := &recordingDispatcher{maxBytes: 65535}
-	p := newTestPoller(mc, skipMatcher{pad: 50 * 1024}, githubTargetOptions(d))
+	p := newTestPoller(mc, perLabelMatcher{skipMatcher{pad: 50 * 1024}}, githubTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -537,4 +537,33 @@ func TestCredentialIn(t *testing.T) {
 			t.Errorf("credentialIn of a deep record = %q, want A_TOKEN", got)
 		}
 	})
+}
+
+func TestRunCommentOnlyIssueCannotMaskFailedLabelMatch(t *testing.T) {
+	mc := newMockClient()
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	delete(mc.changelog, "PROJ-2")
+	mc.comments["PROJ-2"] = []jira.Comment{{
+		ID: "23", Author: jira.User{AccountID: "dev-account", AccountType: "atlassian"},
+		Body: "checking in", Created: time.Now().Add(-time.Minute).Format(jiraTimeLayout),
+	}}
+	d := &recordingDispatcher{}
+	p := newTestPoller(mc, skipMatcher{fail: map[string]bool{"PROJ-1": true}}, githubTargetOptions(d))
+	err := p.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "all 1 events this cycle were dropped before dispatch (0 failed normalized-event validation, 1 failed matching)") {
+		t.Fatalf("Run() error = %v, want failure for the only label add", err)
+	}
+	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); got["PROJ-1"] || got["PROJ-2"] || len(d.dispatched) != 0 {
+		t.Fatalf("checkpoints %v, dispatches %d, want none", got, len(d.dispatched))
+	}
+	p.matcher = skipMatcher{}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1"}) {
+		t.Fatalf("retry sent %v, want only PROJ-1", got)
+	}
+	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); !got["PROJ-1"] || !got["PROJ-2"] {
+		t.Fatalf("retry checkpoints %v, want both", got)
+	}
 }

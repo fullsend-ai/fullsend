@@ -135,6 +135,21 @@ func (m labelMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 	return records, nil
 }
 
+// perLabelMatcher gives each label a distinct agent in tests that count
+// records or check their order. Otherwise the per-issue collapse would
+// combine the records before the limit under test was applied.
+type perLabelMatcher struct{ EventMatcher }
+
+func (m perLabelMatcher) Match(ctx context.Context, event *normevent.Event) ([]DispatchRecord, error) {
+	records, err := m.EventMatcher.Match(ctx, event)
+	if err == nil && event.Transition.Label != nil {
+		for i := range records {
+			records[i].Agent += "-" + event.Transition.Label.Name
+		}
+	}
+	return records, err
+}
+
 // limitsTestIssue processes an issue with n label adds, listed newest
 // first: label c000 is the newest and the last one the oldest.
 func limitsTestIssue(t *testing.T, targetForge string, n int, matcher EventMatcher) (pendingCheckpoint, string) {
@@ -148,7 +163,7 @@ func limitsTestIssue(t *testing.T, targetForge string, n int, matcher EventMatch
 	}
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
-	p := newTestPoller(mc, matcher, Options{
+	p := newTestPoller(mc, perLabelMatcher{matcher}, Options{
 		TargetRepo:   "acme/platform",
 		TargetForge:  targetForge,
 		GitLabURL:    "https://gitlab.example.com",

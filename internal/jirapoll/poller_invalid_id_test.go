@@ -105,7 +105,7 @@ func TestRun_MixedInvalidEventsCycleSucceeds(t *testing.T) {
 		}
 	}
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
@@ -295,7 +295,7 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 	})
 
 	t.Run("one issue's events fail matching", func(t *testing.T) {
-		p := newTestPoller(newClient(), &errOnStatusMatcher{stubMatcher: stubMatcher{agents: []string{"code"}}, failStatus: "10042"}, Options{
+		p := newTestPoller(newClient(), perLabelMatcher{&errOnStatusMatcher{stubMatcher: stubMatcher{agents: []string{"code"}}, failStatus: "10042"}}, Options{
 			TargetRepo:   "acme/platform",
 			JiraBaseURL:  "https://acme.atlassian.net",
 			JiraProjects: []string{"PROJ"},
@@ -402,7 +402,7 @@ func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 		}
 	}
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},

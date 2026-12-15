@@ -259,15 +259,16 @@ func TestWithCloudID_Rejected(t *testing.T) {
 func TestDo_RetriesNonIdempotentOnlyOnConnectError(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name      string
-		err       error
-		wantCalls int32
-		wantErr   bool
+		name        string
+		err         error
+		wantCalls   int32
+		wantErr     bool
+		wantUnknown bool
 	}{
 		{name: "connect timeout: request never sent", err: connectErr(), wantCalls: 2},
 		{name: "DNS failure: request never sent", err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host"}}, wantCalls: 2},
-		{name: "response timeout: request may have been processed", err: &timeoutErr{}, wantCalls: 1, wantErr: true},
-		{name: "connection reset after write", err: io.ErrUnexpectedEOF, wantCalls: 1, wantErr: true},
+		{name: "response timeout: request may have been processed", err: &timeoutErr{}, wantCalls: 1, wantErr: true, wantUnknown: true},
+		{name: "connection reset after write", err: io.ErrUnexpectedEOF, wantCalls: 1, wantErr: true, wantUnknown: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -282,8 +283,10 @@ func TestDo_RetriesNonIdempotentOnlyOnConnectError(t *testing.T) {
 				}
 				return testResponse(req, http.StatusCreated, `{"id":"10001"}`), nil
 			}), WithCloudID(testCloudID))
-			comment, err := client.CreateComment(context.Background(), "PROJ-1", "triage result")
+			var comment Comment
+			err := client.do(context.Background(), http.MethodPost, "/issue/PROJ-1/comment", strings.NewReader(`{}`), &comment)
 			assert.Equal(t, tt.wantCalls, calls.Load())
+			assert.Equal(t, tt.wantUnknown, errors.Is(err, errOutcomeUnknown))
 			if tt.wantErr {
 				require.Error(t, err)
 				return

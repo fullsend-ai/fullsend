@@ -8,9 +8,9 @@
 // The driver is the real one: a jirapoll.Poller reads a fake Jira over HTTP
 // and each record is projected as the CLI projects it. Only the Jira content
 // and the single agent are made up. That agent matches every label add, and
-// the labels are longer than Jira allows, so a record is as large as one
-// carrying a comment once was. A Jira comment starts no agent (ADR 0096) and
-// the poller drops it before matching, so a comment cannot fill a batch.
+// distinct, valid state labels fill each record. A Jira comment starts no
+// agent (ADR 0096) and the poller drops it before matching, so it cannot
+// fill a batch.
 package main
 
 import (
@@ -151,8 +151,10 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 		padding = append(padding, prefix+strings.Repeat(c.filler, n))
 		fillerLen -= n
 	}
+	// Jira can tie on millisecond timestamps. Equal-width keys keep every
+	// selection the same size across the sizing probes and the final run.
 	for i := 1; i <= c.issues; i++ {
-		key := fmt.Sprintf("PROJ-%d", i)
+		key := fmt.Sprintf("PROJ-%d", 1000+i)
 		state.AddIssue(key, nil)
 		state.SetIssueLabels(key, append([]string(nil), padding...))
 		state.AddLabelChange(key, triggerLabel)

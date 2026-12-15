@@ -507,11 +507,12 @@ The `tracker` field is the single, provider-discriminated issue-tracker
 mapping (`github`, `gitlab`, or `jira`; at most one). It replaces the former
 scalar `tracker` field, which is no longer accepted. The provider block that
 is present is the default for `--tracker` on `fullsend issues get`,
-`find-duplicates`, `create`, `post-comment`, `transition`, `add-label`, `remove-label`, `link`,
-`list-components`, `add-component`, `remove-component`, `get-fields`, and
-`set-fields` (`link`, the component commands, and the field commands support
-only Jira, so a `github` or `gitlab` provider
-makes them fail with a not-supported error unless `--tracker jira` is
+`find-duplicates`, `create`, `move`, `post-comment`, `transition`,
+`add-label`, `remove-label`, `link`, `list-components`, `add-component`,
+`remove-component`, `get-fields`, and `set-fields` (`link` and the
+component commands support only Jira, and the field commands support
+Jira, GitHub, and GitLab, so a provider they do not support makes them
+fail with a not-supported error unless a supported `--tracker` is
 passed); an explicit `--tracker` flag overrides it. When
 no provider block is set, `--tracker` is required on every `fullsend issues`
 invocation. Distinct from `forge`: a repo's hosting forge does not imply its

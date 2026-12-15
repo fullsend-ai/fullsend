@@ -72,7 +72,8 @@ type Driver interface {
 	// once with the clock-skew buffer. Only a *NotDispatchedError enables
 	// the dispatch diagnostics. A driver may instead end the wait with an
 	// infrastructure-marked error (behaviourfail.Mark) when the forge
-	// quota cannot recover before the deadline; that error does not wrap
+	// quota cannot recover before the deadline, or when the suite's
+	// go test deadline cuts the wait short; that error does not wrap
 	// ErrWorkflowNotDispatched, so steps do not retry it.
 	WaitForWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time, event string) (*forge.WorkflowRun, error)
 	FindCompletedWorkflowRun(ctx context.Context, owner, repo, workflowFile string, after time.Time) (*forge.WorkflowRun, error)
@@ -86,10 +87,11 @@ type Driver interface {
 	DownloadNamedArtifactFromRun(ctx context.Context, owner, repo string, runID int, artifactName string, destDir string) error
 	DownloadNamedArtifactAfter(ctx context.Context, owner, repo, artifactName string, after time.Time, destDir string) error
 	// WaitForHarnessAgent waits for the named agent's harness run to
-	// succeed. When the run concludes with a failure, the error is
-	// returned together with that run, so callers can collect its logs
-	// before the scenario's repository is torn down; on a timeout or
-	// context error the run is nil.
+	// succeed. When the run concludes with a failure, or a driver ends
+	// the wait early because the harness runs settled without
+	// dispatching anything, the error is returned together with that run,
+	// so callers can collect its logs before the scenario's repository is
+	// torn down; on a timeout or context error the run is nil.
 	WaitForHarnessAgent(ctx context.Context, owner, repo, agent string, after time.Time) (*forge.WorkflowRun, error)
 	// WaitForHarnessAgentRound is like WaitForHarnessAgent, but for
 	// scenarios where the same agent's harness is dispatched more than

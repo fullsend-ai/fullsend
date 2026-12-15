@@ -383,7 +383,7 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 	mc.changelog["ALPHA-2"] = []jira.ChangelogEntry{authTestLabelAdded("20", "dev", "ready-to-code", now.Add(-10*time.Minute))}
 	mc.changelog["BETA-9"] = mc.changelog["ALPHA-2"]
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},

@@ -140,6 +140,14 @@ func (f *fakeGitLabAPI) CreateMergeRequestNote(ctx context.Context, owner, repo 
 	return nil
 }
 
+func (f *fakeGitLabAPI) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
+	return nil
+}
+
+func (f *fakeGitLabAPI) ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]poll.PipelineJob, error) {
+	return nil, nil
+}
+
 func (f *fakeGitLabAPI) GetProjectPath(ctx context.Context, projectID int) (string, error) {
 	return "", forge.ErrNotFound
 }

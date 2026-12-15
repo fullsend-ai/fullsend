@@ -325,6 +325,23 @@ func TestBuildRunCommand_WithoutHooksSettings(t *testing.T) {
 	assert.Contains(t, cmd, "export "+claudeNonessentialTrafficEnv+"=1")
 }
 
+// TestClaudeNonessentialSettings: the no-hooks --settings document pins the
+// nonessential-traffic switch, and the shell startup variables and the debug
+// switches that print credentials to "", above the repository's settings
+// files.
+func TestClaudeNonessentialSettings(t *testing.T) {
+	var doc map[string]map[string]string
+	require.NoError(t, json.Unmarshal([]byte(claudeNonessentialSettings), &doc))
+	assert.Equal(t, map[string]map[string]string{"env": {
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"BASH_ENV":                 "",
+		"ENV":                      "",
+		"GOOGLE_SDK_NODE_LOGGING":  "",
+		"NODE_DEBUG":               "",
+		"BUN_CONFIG_VERBOSE_FETCH": "",
+	}}, doc)
+}
+
 // TestBuildRunCommand_DeniesSchedulingTools: every run denies the
 // session-scheduling tools on the command line (#9231), on each --settings
 // route, whatever agent definition it runs.
