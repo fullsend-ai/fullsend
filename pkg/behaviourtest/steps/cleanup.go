@@ -440,13 +440,14 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
 	// is not affected by sticky config state. The probe is a read, so
-	// it takes no lease check of its own (the disable verifies the
-	// lease) and runs through cleanupRetry: one transient forge error
-	// on its config read is retried like the guarded steps'
-	// preparatory reads instead of skipping the reset, and the skip
-	// stays fail-closed and is logged once, after the retries run out
-	// (a read cut at the cleanup ceiling is not transient, so the
-	// bound still fails fast).
+	// it takes no lease check of its own and runs through cleanupRetry;
+	// the disable runs through guardedCleanupRetry like the other
+	// config restores, verifying the lease on every attempt. One
+	// transient forge error on the probe's read or the disable's
+	// read-modify-commit is retried instead of skipping the reset, and
+	// the skip stays fail-closed and is logged once, after the retries
+	// run out (a read cut at the cleanup ceiling is not transient, so
+	// the bound still fails fast).
 	var reactionsEnabled bool
 	probeErr := cleanupRetry(w.Logf, "probe reaction notifications", func() error {
 		var err error
@@ -457,9 +458,9 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 		worldLogf(w, "behaviour cleanup: probe reaction notifications: %v", probeErr)
 	}
 	if reactionsEnabled {
-		if err := verifyLease(ctx, w); err != nil {
-			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
-		} else if err := DisableReactionNotifications(ctx, w); err != nil {
+		if err := guardedCleanupRetry(ctx, w, "disable reaction notifications", func() error {
+			return DisableReactionNotifications(ctx, w)
+		}); err != nil {
 			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
 		}
 	}
