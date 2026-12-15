@@ -116,6 +116,20 @@ func newCloudflareTunnelAPI(getenv func(string) string, httpClient *http.Client)
 	return &cloudflareTunnelAPI{httpClient: httpClient, baseURL: cloudflareAPIBaseURL, token: token, zone: zone}
 }
 
+// cloudflareTunnelHalfConfigured names the variable that is missing when
+// only one of the two named-tunnel variables is set, and is "" otherwise.
+func cloudflareTunnelHalfConfigured(getenv func(string) string) string {
+	token := strings.TrimSpace(getenv(envCloudflareTunnelAPIToken)) != ""
+	zone := strings.TrimSpace(getenv(envCloudflareTunnelZone)) != ""
+	switch {
+	case token && !zone:
+		return envCloudflareTunnelZone
+	case zone && !token:
+		return envCloudflareTunnelAPIToken
+	}
+	return ""
+}
+
 // cloudflareAPIError is a failed Cloudflare API call. It names the
 // operation, not the request path, which carries the account ID.
 type cloudflareAPIError struct {
@@ -405,6 +419,7 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 	tunnels, lerr := cloudflareList[struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
+		Status    string    `json:"status"`
 		CreatedAt time.Time `json:"created_at"`
 	}](ctx, c, "listing tunnels", c.tunnelsPath(), url.Values{"is_deleted": {"false"}})
 	if lerr != nil {
@@ -412,6 +427,10 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 	}
 	for _, t := range tunnels {
 		if !strings.HasPrefix(t.Name, namedTunnelPrefix) || t.CreatedAt.IsZero() || !t.CreatedAt.Before(cutoff) {
+			continue
+		}
+		// A connected tunnel belongs to a run that is still going, whatever its age.
+		if t.Status == "healthy" || t.Status == "degraded" {
 			continue
 		}
 		if dnsFailed[t.ID] {

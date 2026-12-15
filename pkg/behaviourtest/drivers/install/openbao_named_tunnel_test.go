@@ -230,6 +230,14 @@ func TestNewCloudflareTunnelAPI(t *testing.T) {
 	assert.Equal(t, cloudflareAPIBaseURL, c.baseURL)
 }
 
+func TestCloudflareTunnelHalfConfigured(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	assert.Empty(t, cloudflareTunnelHalfConfigured(env(nil)))
+	assert.Empty(t, cloudflareTunnelHalfConfigured(env(map[string]string{envCloudflareTunnelAPIToken: testCFAPIToken, envCloudflareTunnelZone: testCFZone})))
+	assert.Equal(t, envCloudflareTunnelZone, cloudflareTunnelHalfConfigured(env(map[string]string{envCloudflareTunnelAPIToken: testCFAPIToken})))
+	assert.Equal(t, envCloudflareTunnelAPIToken, cloudflareTunnelHalfConfigured(env(map[string]string{envCloudflareTunnelZone: testCFZone, envCloudflareTunnelAPIToken: " "})))
+}
+
 func TestNewOpenBao_SelectsNamedTunnelFromEnv(t *testing.T) {
 	prev := getenvFunc
 	t.Cleanup(func() { getenvFunc = prev })
@@ -407,10 +415,19 @@ func TestOpenBaoStart_NamedTunnelNeverReady(t *testing.T) {
 		return freePort()
 	}
 	s.b.tunnelTimeout = 50 * time.Millisecond
+	run := s.b.run
+	s.b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+		out, err := run(ctx, env, name, args...)
+		if len(args) > 0 && args[0] == "logs" {
+			return []byte("connector token " + testCFTunnelToken), err
+		}
+		return out, err
+	}
 
 	err := s.b.Start(context.Background())
 	require.ErrorIs(t, err, errOpenBaoPollTimeout)
 	require.ErrorContains(t, err, "cloudflared named tunnel")
+	assert.NotContains(t, strings.Join(*s.logs, "\n"), testCFTunnelToken, "the tunnel output dump masks the connector token")
 	assert.True(t, behaviourfail.Is(err), "a connector that never gets ready is infrastructure")
 	events := s.recorded()
 	assert.Equal(t, 1, countContaining(events, cloudflaredImage), "a named tunnel is not replaced")
@@ -496,6 +513,7 @@ func TestCloudflareCleanStale(t *testing.T) {
 		{"id": "t-old", "name": "bt-openbao-1-aa", "created_at": old},
 		{"id": "t-recent", "name": "bt-openbao-2-bb", "created_at": recent},
 		{"id": "t-other", "name": "prod-tunnel", "created_at": old},
+		{"id": "t-live", "name": "bt-openbao-3-cc", "created_at": old, "status": "healthy"},
 	}
 	c := cf.api()
 	c.accountID, c.zoneID = testCFAccountID, testCFZoneID
@@ -513,7 +531,7 @@ func TestCloudflareCleanStale(t *testing.T) {
 	dns := "DELETE /zones/" + testCFZoneID + "/dns_records/"
 	acct := "DELETE /accounts/" + testCFAccountID + "/cfd_tunnel/"
 	assert.Equal(t, []string{dns + "r-old", dns + "r-old-2", acct + "t-old/connections", acct + "t-old"}, deletes,
-		"only bt-openbao-* tunnel CNAMEs under the zone and bt-openbao-* tunnels older than 2h, records first, across pages")
+		"only bt-openbao-* tunnel CNAMEs under the zone and unconnected bt-openbao-* tunnels older than 2h, records first, across pages")
 	assert.Equal(t, 3, countContaining(events, "GET /zones/"+testCFZoneID+"/dns_records"), "all three pages are read")
 }
 

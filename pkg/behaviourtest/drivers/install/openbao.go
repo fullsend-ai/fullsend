@@ -261,6 +261,9 @@ type openBao struct {
 // newOpenBao returns a server with production dependencies.
 func newOpenBao(logf func(string, ...any)) *openBao {
 	httpClient := &http.Client{Timeout: 10 * time.Second}
+	if missing := cloudflareTunnelHalfConfigured(getenvFunc); missing != "" {
+		logf("[openbao] %s is unset, so the named tunnel is off and the quick tunnel is used", missing)
+	}
 	return &openBao{
 		logf:           logf,
 		artifactDir:    strings.TrimSpace(getenvFunc("BEHAVIOUR_ARTIFACT_DIR")),
@@ -770,7 +773,11 @@ func (b *openBao) logTunnelOutput(attempt, attempts int) {
 		b.logf("[openbao] reading %s output after attempt %d of %d: %v", b.tunnelName, attempt, attempts, err)
 		return
 	}
-	b.logf("[openbao] %s output after attempt %d of %d:\n%s", b.tunnelName, attempt, attempts, strings.TrimSpace(string(out)))
+	text := strings.TrimSpace(string(out))
+	if r := security.NewSecretRedactor().Scan(text); r.Sanitized != "" {
+		text = r.Sanitized
+	}
+	b.logf("[openbao] %s output after attempt %d of %d:\n%s", b.tunnelName, attempt, attempts, text)
 }
 
 // awaitTunnel waits until cloudflared has registered a connection and

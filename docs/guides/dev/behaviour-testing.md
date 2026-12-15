@@ -1484,7 +1484,8 @@ Quick tunnels have no SLA and are limited from GitHub runner egress, so the
 server can instead be reached through a named tunnel on our own Cloudflare
 account ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). It
 is used when both of these runner environment variables are set. If either is
-unset, the quick tunnel is used, so local runs and forks work unchanged.
+unset, the quick tunnel is used, so local runs and forks work unchanged. When
+only one is set, the server logs which one is missing.
 
 - `CLOUDFLARE_TUNNEL_API_TOKEN`: a Cloudflare API token with
   `Account › Cloudflare Tunnel › Edit` on the account that owns the test zone,
@@ -1502,8 +1503,9 @@ Cloudflare spreads one named tunnel's requests across all its connectors. A
 shared tunnel would therefore send one run's Vault logins to another run's
 server, so each server creates its own tunnel instead:
 
-1. Delete stale entries: `bt-openbao-*` tunnels, and `bt-openbao-*` CNAMEs
-   under the zone that point at a tunnel, created more than 2 hours ago. These
+1. Delete stale entries: `bt-openbao-*` tunnels with no live connector, and
+   `bt-openbao-*` CNAMEs under the zone that point at a tunnel, created more
+   than 2 hours ago. These
    are left behind by cancelled runs. The behaviour job's timeout is shorter
    than 2 hours, so no running job's entries are deleted. This cleanup has a
    1-minute limit. A failure only logs a warning.
