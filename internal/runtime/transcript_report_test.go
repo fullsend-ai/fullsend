@@ -25,10 +25,10 @@ func captureTranscriptLog(t *testing.T) *bytes.Buffer {
 }
 
 // fakeOpenshellTranscripts installs an openshell whose find lists
-// $FULLSEND_TEST_LISTED, whose "test -f" finds the file, and whose download
-// fails with SECRET-DL-ERR on stderr for any remote path containing FAIL
-// (or every path when $FULLSEND_TEST_FAIL_ALL is set), else writes a small
-// file.
+// $FULLSEND_TEST_LISTED (NUL-separated for a find with -print0), whose
+// "test -f" finds the file, and whose download fails with SECRET-DL-ERR on
+// stderr for any remote path containing FAIL (or every path when
+// $FULLSEND_TEST_FAIL_ALL is set), else writes a small file.
 func fakeOpenshellTranscripts(t *testing.T, listed ...string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -37,6 +37,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     test\ -f*) echo found; exit 0 ;;
+    find\ *-print0*) printf '%s' "$FULLSEND_TEST_LISTED" | tr '\n' '\000'; exit 0 ;;
     find\ *) printf '%s\n' "$FULLSEND_TEST_LISTED"; exit 0 ;;
   esac
   exit 0

@@ -94,7 +94,9 @@ func outputWithEarlierTranscript(t *testing.T) string {
 	return outDir
 }
 
-const fakeTranscriptBody = `{"type":"message","message":{"role":"assistant","stopReason":"stop"}}` + "\n"
+// Keys are in sorted order, the order redaction writes them back in, so a
+// saved transcript compares equal to it.
+const fakeTranscriptBody = `{"message":{"role":"assistant","stopReason":"stop"},"type":"message"}` + "\n"
 
 // TestClaudeExtractTranscripts_RefusesADirectorySource covers a transcript
 // path replaced with a directory: nothing it holds reaches outputDir, the
@@ -126,7 +128,7 @@ func TestPiExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 	planted := sessions + "aaaa.jsonl"
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 	fakeOpenshellTranscriptDownloads(t, logPath, []transcriptFakeExec{
-		{"find\\ *", planted + "\n" + sessions + "bbbb.jsonl\n"},
+		{"find\\ *", planted + "\x00" + sessions + "bbbb.jsonl\x00"},
 	}, planted, plantedTranscriptContents("aaaa.jsonl"), fakeTranscriptBody)
 
 	outDir := outputWithEarlierTranscript(t)
@@ -137,7 +139,7 @@ func TestPiExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 		"triage-bbbb.jsonl":    fakeTranscriptBody,
 	})
 	log := readFileString(t, logPath)
-	assert.Contains(t, log, "find '"+r.piSessionsDir()+"' -type f -name '*.jsonl'")
+	assert.Contains(t, log, "find '"+r.piSessionsDir()+"' -type f -name '*.jsonl' -print0")
 	// The usage-file probe asks for a regular, non-symlink, non-empty file.
 	assert.Contains(t, log, "if [ -f '"+r.piAgentUsagePath()+piSubagentUsageReadSuffix+"' ] && [ ! -L ")
 }
@@ -148,7 +150,7 @@ func TestPiExtractTranscripts_RefusesADirectoryUsageFile(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 	fakeOpenshellTranscriptDownloads(t, logPath, []transcriptFakeExec{
 		{"if\\ *", usage + "\n"},
-		{"find\\ *", r.piSessionsDir() + "/bbbb.jsonl\n"},
+		{"find\\ *", r.piSessionsDir() + "/bbbb.jsonl\x00"},
 	}, usage, plantedTranscriptContents(filepath.Base(usage)), fakeTranscriptBody)
 
 	outDir := outputWithEarlierTranscript(t)
@@ -214,7 +216,7 @@ func TestPiExtractTranscripts_RefusesASymlinkArrival(t *testing.T) {
 	listed := sessions + "aaaa.jsonl"
 	contents, target := symlinkTranscriptSource(t, "aaaa.jsonl")
 	fakeOpenshellTranscriptDownloads(t, filepath.Join(t.TempDir(), "openshell.log"), []transcriptFakeExec{
-		{"find\\ *", listed + "\n" + sessions + "bbbb.jsonl\n"},
+		{"find\\ *", listed + "\x00" + sessions + "bbbb.jsonl\x00"},
 	}, listed, contents, fakeTranscriptBody)
 
 	outDir := outputWithEarlierTranscript(t)

@@ -69,6 +69,29 @@ func TestCodexRedactJSONLine_RedactsNonJSON(t *testing.T) {
 	assert.NotContains(t, got, codexTestSecret)
 }
 
+// A line with more than one JSON value, or text after its value, is
+// redacted as text whole: re-encoding only the first value would drop the
+// rest of the line, a secret in the rest included.
+func TestCodexRedactJSONLine_KeepsTrailingContent(t *testing.T) {
+	t.Parallel()
+
+	for name, line := range map[string]string{
+		"trailing text":       `{"type":"message"} token ` + codexTestSecret + ` kept`,
+		"two values":          `{"type":"message"}{"text":"token ` + codexTestSecret + ` kept"}`,
+		"secret in the first": `{"text":"token ` + codexTestSecret + `"} kept`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, codexTestSecret)
+			assert.Contains(t, got, "kept", "nothing after the first value is dropped")
+		})
+	}
+	// Trailing whitespace (a CRLF line ending) is not content: the line is
+	// still re-encoded as JSON.
+	assert.Equal(t, `{"type":"message"}`, string(codexRedactJSONLine([]byte(`{"type":"message"}`+" \r"))))
+}
+
 func TestCodexRedactingWriter_HandlesSplitWrites(t *testing.T) {
 	t.Parallel()
 
@@ -118,7 +141,7 @@ func TestCodexRedactFile_RewritesRolloutInPlace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout-2026-09-02T10-00-00-abc.jsonl")
 	body := `{"type":"session_meta","payload":{"id":"abc"}}` + "\n" +
 		`{"type":"response_item","payload":{"output":"token ` + codexTestSecret + `"}}` + "\n"
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 
 	require.NoError(t, codexRedactFile(path))
 
@@ -130,7 +153,7 @@ func TestCodexRedactFile_RewritesRolloutInPlace(t *testing.T) {
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the file's mode is preserved")
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the rewritten file is owner-only, whatever the download's mode")
 }
 
 // Compressed rollouts are no longer a redaction concern: ExtractTranscripts
@@ -311,7 +334,7 @@ func TestCodexReadRegular_RefusesAnOversizedArtifact(t *testing.T) {
 	require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
 	require.NoError(t, f.Close())
 
-	_, _, err = codexReadRegular(path)
+	_, err = codexReadRegular(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "artifact limit")
 
@@ -575,6 +598,6 @@ func TestCodexReadRegular_ReportsAnUnreadableFile(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "locked.log")
 	require.NoError(t, os.WriteFile(path, []byte(debugLogBody), 0o000))
-	_, _, err := codexReadRegular(path)
+	_, err := codexReadRegular(path)
 	assert.ErrorIs(t, err, os.ErrPermission)
 }
