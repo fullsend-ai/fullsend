@@ -21,6 +21,8 @@ inputs:
   version:
     description: >-
       Release tag, version or long-form SHA: use latest, v0.0.1, 0.0.1 or a 40-char commit SHA.
+      If you pin the CLI, choose a version that supports `fullsend prepare-artifacts --scan-clearance`.
+      Older versions skip the run artifact upload, even at `metadata`.
     default: latest
   fullsend-dir:
     description: Path to fullsend config directory (default GITHUB_WORKSPACE).

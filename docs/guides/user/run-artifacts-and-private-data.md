@@ -371,10 +371,8 @@ artifact to upload.
 The shipped CI wrappers pass `--scan-clearance` to stage only the run cleared by
 the current invocation. They use `FULLSEND_ARTIFACT_SCAN_CLEARANCE` to tell the
 runner where to record its scan outcome. An empty or invalid clearance blocks
-`all` staging, not `metadata` or `none`. If the installed CLI doesn't recognize
-`--scan-clearance`, the wrapper skips the upload. Upgrade the CLI rather than
-removing the flag. A manual invocation can omit the flag when preparing an
-existing sample output directory locally.
+`all` staging, not `metadata` or `none`. A manual invocation can omit the flag
+when preparing an existing sample output directory locally.
 
 The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
@@ -386,3 +384,14 @@ The field reference is
 oversized file. Before upgrading, adjust harnesses that write large reports or
 logs to cap or split their output below the limit. The `metadata` and `none`
 artifact levels do not bypass the run's scan limit.
+
+### Upgrading: CLI compatibility
+
+When you upgrade the GitHub Action or GitLab scaffold, upgrade any pinned or
+vendored `fullsend` CLI too. Run `fullsend prepare-artifacts --help` with the
+CLI that CI uses and check that the help lists `--scan-clearance`.
+
+If the CLI supports `prepare-artifacts` but not `--scan-clearance`, CI warns
+that it could not resolve the artifact level and skips the upload, even at
+`metadata`. Upgrade the CLI rather than removing the flag. The CI wrappers
+need the flag to prevent `all` uploads when the scan did not clear the run.
