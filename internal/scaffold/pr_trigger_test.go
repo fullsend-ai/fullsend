@@ -344,6 +344,10 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"pull_request_target draft synchronize", draft("pull_request_target", "synchronize", ""), "", true},
 		{"draft marked ready for review", draft("pull_request", "ready_for_review", ""), "review", false},
 		{"draft ready-for-review label", draft("pull_request", "labeled", "ready-for-review"), "review", false},
+		// A non-routing label on a draft routes nothing: the labeled arm has
+		// no draft check of its own, so only the ready-for-review label can
+		// route a draft.
+		{"draft with a non-routing label", draft("pull_request", "labeled", "documentation"), "", false},
 		{"draft closed", draft("pull_request", "closed", ""), "retro", false},
 	}
 	for _, tc := range cases {
@@ -361,8 +365,13 @@ func TestDetermineStagePullRequest(t *testing.T) {
 			if tc.env["EVENT_NAME"] == "pull_request" && tc.env["EVENT_ACTOR"] == "dependabot[bot]" {
 				assert.Contains(t, got.stdout, "::notice::Dependabot pull request on pull_request: not routed")
 			}
-			if tc.env["PR_DRAFT"] == "true" && tc.wantStage == "" {
-				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review")
+			// The draft notice comes from the opened/synchronize arm: the
+			// labeled arm has no draft check of its own (the
+			// ready-for-review label routes even a draft, other labels
+			// route nothing). The full tail, offering the label, is the
+			// same-repo wording.
+			if tc.env["PR_DRAFT"] == "true" && tc.wantStage == "" && tc.env["EVENT_ACTION"] != "labeled" {
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it.")
 			} else {
 				assert.NotContains(t, got.stdout, "Draft pull request")
 			}

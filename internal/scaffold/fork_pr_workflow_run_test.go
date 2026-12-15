@@ -498,6 +498,10 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		env["FORK_PR_DRAFT"] = "true"
 		return env
 	}
+	// Draft state must not suppress retro: an abandoned draft that a
+	// write-authorized closer closes still routes retro.
+	closedDraft := forkRouteEnv("closed", "closed", "outsider", "writer", "")
+	closedDraft["FORK_PR_DRAFT"] = "true"
 	cases := []struct {
 		name       string
 		env        map[string]string
@@ -524,6 +528,7 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		{"push to a draft", forkDraft("synchronize"), "", "synchronize", "writer"},
 		{"draft opened", forkDraft("opened"), "", "opened", "writer"},
 		{"re-drafted after being marked ready", forkDraft("ready_for_review"), "", "ready_for_review", "writer"},
+		{"closed draft by a write closer", closedDraft, "retro", "closed", "writer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,6 +536,14 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 			assert.Equal(t, tc.wantStage, got.outputs["stage"])
 			assert.Equal(t, tc.wantAction, got.outputs["event_action"])
 			assert.Equal(t, tc.wantSender, got.outputs["event_sender"])
+			if tc.env["FORK_PR_DRAFT"] == "true" && tc.wantStage == "" {
+				// The fork notice offers mark-ready or /fs-review only: the
+				// ready-for-review label never routes a fork PR.
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review or comment /fs-review to review it.")
+				assert.NotContains(t, got.stdout, "add the ready-for-review label", "the label cannot route a fork PR")
+			} else {
+				assert.NotContains(t, got.stdout, "Draft pull request")
+			}
 		})
 	}
 
@@ -571,7 +584,8 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		env["FORK_PR_DRAFT"] = resolved.outputs["draft"]
 		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
 		assert.Empty(t, got.outputs["stage"])
-		assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review")
+		assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review or comment /fs-review to review it.")
+		assert.NotContains(t, got.stdout, "add the ready-for-review label", "the label cannot route a fork PR")
 	})
 
 	// The inverse timing: a push that happened while the PR was a draft is

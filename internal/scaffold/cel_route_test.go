@@ -290,6 +290,88 @@ func TestRouteJob_NoReviewEntryIsByteIdentical(t *testing.T) {
 	}
 }
 
+// TestDraftPRStillRoutesThroughCELTrigger pins the documented contract that
+// a `trigger` on the review entry runs in place of the default rules and can
+// still select a review for a draft PR (#1715). The draft gate and the CEL
+// override each have their own tests; this composed case is where they meet:
+// the real bash router routes no stage for a draft push by an authorized
+// author, the real opt-in step opts the review entry in over that empty
+// stage, and the real Finalize stage must not resurrect the draft gate.
+func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    trigger: \"true\"\n"}
+	for _, tc := range []struct {
+		name        string
+		bashEnv     map[string]string
+		eventName   string
+		optInExtras map[string]string
+	}{
+		{
+			name: "same-repo pull_request",
+			bashEnv: map[string]string{
+				"EVENT_NAME": "pull_request", "EVENT_ACTION": "synchronize",
+				"TRIGGERING_LABEL": "", "PR_USER_LOGIN": "writer",
+				"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+				"EVENT_ACTOR": "writer", "EVENT_SENDER_LOGIN": "closer",
+				"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
+				"PR_DRAFT": "true",
+			},
+			eventName: "pull_request",
+		},
+		{
+			name: "fork workflow_run",
+			bashEnv: func() map[string]string {
+				env := forkRouteEnv("open", "synchronize", "writer", "", "")
+				env["FORK_PR_DRAFT"] = "true"
+				return env
+			}(),
+			eventName: "workflow_run",
+			optInExtras: map[string]string{
+				"EVENT_ACTION": "completed",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default bash rules route no stage for a draft push.
+			bash := runRouteStep(t, "Determine stage", tc.bashEnv, map[string]string{"bin/gh": permissionGHStub})
+			assert.Empty(t, bash.outputs["stage"])
+			assert.Contains(t, bash.stdout, "::notice::Draft pull request: default routing does not start a review")
+			if tc.eventName == "workflow_run" {
+				// The real workflow only runs the opt-in step for a
+				// workflow_run event whose action the bash router mapped
+				// back to a pull_request action, so a draft branch that
+				// stopped emitting event_action would fail here, not in
+				// production.
+				require.Equal(t, "synchronize", bash.outputs["event_action"])
+			}
+
+			// The review-entry trigger opts in over that empty stage. The
+			// routed action and agent are forwarded from the real steps, and
+			// a valid fixture must not print the yq-error fallback warning
+			// that also sets opt_in=true. "Evaluate CEL route" is covered by
+			// TestEvaluateCELRouteWorkflowRun; it is draft-blind, like
+			// Finalize stage.
+			env := optInEnv(tc.eventName, "false", bash.outputs["stage"])
+			env["ROUTED_ACTION"] = bash.outputs["event_action"]
+			for k, v := range tc.optInExtras {
+				env[k] = v
+			}
+			optIn := runRouteStep(t, "Detect CEL route opt-in", env, files)
+			assert.Equal(t, "review", optIn.outputs["agent"])
+			assert.Equal(t, "true", optIn.outputs["opt_in"])
+			assert.Empty(t, optIn.stdout, "the valid fixture must not fall back to the yq-error opt-in")
+
+			// Finalize stage must not resurrect the draft gate: the CEL
+			// decision wins.
+			finalize := finalizeEnv(bash.outputs["stage"], "success", "success", "run")
+			finalize["ROUTE_AGENT"] = optIn.outputs["agent"]
+			got := runRouteStep(t, "Finalize stage", finalize, nil)
+			assert.Equal(t, "review", got.outputs["stage"])
+		})
+	}
+}
+
 func TestCELRouteOptIn(t *testing.T) {
 	requireYQ(t)
 	review := func(cfg string) map[string]string { return map[string]string{".fullsend/config.yaml": cfg} }
