@@ -135,7 +135,7 @@ fullsend
 │   ├── --offline                            #   Reject network fetches
 │   ├── --max-depth <int>                    #   Max transitive dependency depth
 │   └── --max-resources <int>                #   Max total remote resources
-├── prepare          <agent-name>              # Pre-pull a private image and run a sandbox preflight
+├── prepare          <agent-name>              # Pre-pull the sandbox image and run a sandbox preflight
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
 │   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
