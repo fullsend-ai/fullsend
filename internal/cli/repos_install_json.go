@@ -41,6 +41,16 @@ type installJSONReport struct {
 	// scrub removes credential values from every string the report
 	// carries. Never nil once newInstallJSONReport returns.
 	scrub func(string) string
+
+	// manifest, pendingFailed and pendingSkipped hold what the run knows
+	// before convergence ends: the manifest once loaded, repositories whose
+	// trigger-account containment failed, and repositories left out by a
+	// preflight. A run that returns before convergence still reports them
+	// (see flushPending). installAdded is set once addInstallResults ran.
+	manifest       *repos.Manifest
+	pendingFailed  []repos.ConvergeResult
+	pendingSkipped []repos.ConvergeResult
+	installAdded   bool
 }
 
 type installJSONSummary struct {
@@ -102,8 +112,36 @@ func runReposInstallJSON(ctx context.Context, opts *reposInstallConfig, stdout i
 	return runErr
 }
 
+// setManifest records the loaded manifest, which resolves each repository's
+// forge when pending outcomes are flushed.
+func (rep *installJSONReport) setManifest(m *repos.Manifest) { rep.manifest = m }
+
+// noteFailed records a repository that failed before convergence, such as
+// trigger-account containment, so it is reported on every return path.
+func (rep *installJSONReport) noteFailed(r repos.ConvergeResult) {
+	rep.pendingFailed = append(rep.pendingFailed, r)
+}
+
+// noteSkipped records a repository install left out before convergence
+// (adoption required, refused trace keys), so it is reported on every
+// return path.
+func (rep *installJSONReport) noteSkipped(r repos.ConvergeResult) {
+	rep.pendingSkipped = append(rep.pendingSkipped, r)
+}
+
+// flushPending adds the pending failures and skips when the run returned
+// before convergence results were added. It is a no-op before the manifest
+// is loaded and after addInstallResults ran.
+func (rep *installJSONReport) flushPending() {
+	if rep.installAdded || rep.manifest == nil {
+		return
+	}
+	rep.addInstallResults(rep.manifest, nil, nil, nil)
+}
+
 // write finishes the report with the run's error and writes it to w.
 func (rep *installJSONReport) write(w io.Writer, runErr error) error {
+	rep.flushPending()
 	rep.Success = runErr == nil
 	if runErr != nil {
 		rep.Error = rep.scrub(runErr.Error())
@@ -180,6 +218,9 @@ func (rep *installJSONReport) addForgejo(results []repos.ForgejoRepoResult) {
 // over the convergence outcome; skipped are repositories install left out
 // before convergence (adoption required, refused trace keys).
 func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, results []repos.ConvergeResult, failures [][]repos.ConvergeResult, skipped []repos.ConvergeResult) {
+	rep.installAdded = true
+	failures = append(failures[:len(failures):len(failures)], rep.pendingFailed)
+	skipped = append(skipped[:len(skipped):len(skipped)], rep.pendingSkipped...)
 	forgeOf := func(owner, name string) string {
 		if rc, ok := manifest.ResolveConfigWithGlobs(owner, name); ok {
 			return rc.Forge
@@ -226,7 +267,13 @@ func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, result
 		}
 		rep.Repos = append(rep.Repos, entry)
 	}
+	skippedSeen := make(map[string]bool)
 	for _, r := range skipped {
+		key := r.Owner + "/" + r.Repo
+		if skippedSeen[key] {
+			continue
+		}
+		skippedSeen[key] = true
 		rep.Repos = append(rep.Repos, installJSONRepo{
 			Forge:   forgeOf(r.Owner, r.Repo),
 			Owner:   r.Owner,

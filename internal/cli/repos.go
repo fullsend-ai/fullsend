@@ -741,6 +741,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
+	if opts.report != nil {
+		opts.report.setManifest(manifest)
+	}
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
 	ctx = repos.WithGitLabPipelineVarOptIns(ctx, manifest)
@@ -870,6 +873,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 				Owner: gr.Owner, Repo: gr.Repo,
 				Error: fmt.Errorf("GitLab trigger account recovery: %w", cErr),
 			})
+			if opts.report != nil {
+				opts.report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
+			}
 			continue
 		}
 	}
@@ -920,6 +926,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			Owner: a.Owner, Repo: a.Repo,
 			Error: fmt.Errorf("adoption required: %s exists without the managed-configuration ownership marker (ADR-0122); see the guidance above; nothing was written", preset.OverlayPath),
 		})
+		if opts.report != nil {
+			opts.report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 
 	// The token-scope check only reads, so it runs before install plans any
@@ -977,6 +986,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Err))
 		skipped = append(skipped, name)
 		skippedRepos = append(skippedRepos, repos.ConvergeResult{Owner: r.Owner, Repo: r.Repo, Error: r.Err})
+		if opts.report != nil {
+			opts.report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 	if len(traceKeyPlans) > 0 {
 		manifestChanged = true
@@ -1603,8 +1615,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 
 	if opts.report != nil {
 		opts.report.addInstallResults(manifest, result.Results,
-			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos, containFailedRepos},
-			skippedRepos)
+			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos},
+			nil)
 	}
 
 	printer.Blank()

@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
@@ -205,6 +206,58 @@ func TestRunReposInstallJSON_EarlyErrorStillWritesDocument(t *testing.T) {
 	assert.NotNil(t, rep.Repos)
 	assert.Empty(t, rep.Repos)
 	assert.Contains(t, string(doc), `"repos": []`)
+}
+
+// A repository whose trigger-account containment failed is reported even
+// when a later preflight ends the run before convergence.
+func TestRunReposInstallJSON_ContainmentFailureSurvivesLaterPreflightFailure(t *testing.T) {
+	manifestPath := writeTestManifest(t, triggerInstallManifest)
+	fc := newTriggerInstallFake(t)
+
+	opts := gitlabInstallOpts(manifestPath, fc)
+	// A WIF provider without a GCP project fails the effective
+	// infrastructure preflight, after containment.
+	opts.inferenceProject = ""
+	opts.inferenceWIFProvider = "projects/123456789/locations/global/workloadIdentityPools/pool/providers/prov"
+	opts.testContainTriggerAccount = func(context.Context, forge.Client, string, string) error {
+		return errors.New("restoring Developer access")
+	}
+
+	doc, _, _, err := runInstallJSONCaptured(t, opts)
+	require.ErrorContains(t, err, "effective infrastructure preflight")
+
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.Success)
+	require.Len(t, rep.Repos, 1)
+	assert.Equal(t, "gitlab", rep.Repos[0].Forge)
+	assert.Equal(t, installOutcomeFailed, rep.Repos[0].Outcome)
+	assert.Contains(t, rep.Repos[0].Error, "restoring Developer access")
+	assert.Equal(t, 1, rep.Summary.Failed)
+}
+
+// A repository skipped for adoption is reported even when a later preflight
+// ends the run before convergence.
+func TestRunReposInstallJSON_AdoptionSkipSurvivesLaterPreflightFailure(t *testing.T) {
+	manifestPath := writeTestManifest(t, githubUnmanagedManifestYAML)
+	fc := newInstalledFakeClientCLI("acme/api")
+	fc.FileContents[overlayPath("acme/api")] = []byte("kill_switch: false\n# hand-authored\n")
+
+	opts := githubManagedInstallOpts(manifestPath, fc)
+	// A vendoring flag with no vendored repository selected fails after the
+	// adoption preflight.
+	opts.fullsendBinary = "fullsend-binary"
+
+	doc, _, _, err := runInstallJSONCaptured(t, opts)
+	require.ErrorContains(t, err, "--fullsend-binary is only used")
+	require.NotContains(t, err.Error(), "adoption required")
+
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.Success)
+	require.Len(t, rep.Repos, 1)
+	assert.Equal(t, "github", rep.Repos[0].Forge)
+	assert.Equal(t, installOutcomeSkipped, rep.Repos[0].Outcome)
+	assert.Contains(t, rep.Repos[0].Error, "adoption required")
+	assert.Equal(t, 1, rep.Summary.Skipped)
 }
 
 func TestInstallJSONReport_Outcomes(t *testing.T) {
