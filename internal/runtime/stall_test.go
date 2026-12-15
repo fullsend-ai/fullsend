@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -471,6 +472,15 @@ func TestStallWatchdog_StalledErrWaitsForTheSweep(t *testing.T) {
 	require.ErrorIs(t, w.stalledErr(), ErrStalled)
 	assert.Contains(t, out.String(), "Terminated 1 stalled sandbox process(es)",
 		"ErrStalled must not be reported before the sweep has finished and said so")
+}
+
+// TestStallKillWait_OutlastsTheSweepExec: the sweep exec can run for its own
+// timeout plus the slack sandbox.ExecContext gives the local client. A wait
+// shorter than that lets stalledErr return while the sweep is still running.
+func TestStallKillWait_OutlastsTheSweepExec(t *testing.T) {
+	t.Parallel()
+
+	assert.Greater(t, stallKillWait, killStrayProcessesTimeout+sandbox.ExecDeadlineSlack)
 }
 
 // TestStallKill_TerminatesTheAgentThenReleasesTheClient: cancelling the exec

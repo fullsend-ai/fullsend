@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -28,9 +29,12 @@ const (
 )
 
 // stallKillWait bounds how long stalledErr waits for the kill to return. The
-// kill is stallKill, whose sweep exec is bounded by killStrayProcessesTimeout;
-// the margin covers the local openshell client around it.
-const stallKillWait = killStrayProcessesTimeout + 5*time.Second
+// kill is stallKill, whose sweep exec asks for killStrayProcessesTimeout and
+// whose local openshell client may run sandbox.ExecDeadlineSlack past that
+// before it is killed. The wait has to outlast both, or ErrStalled could be
+// reported while the sweep is still running; the last 5s is margin for the
+// client to exit.
+const stallKillWait = killStrayProcessesTimeout + sandbox.ExecDeadlineSlack + 5*time.Second
 
 // StallDetectionLatency is how long after the silence threshold the watchdog
 // can take to notice it: it polls, so a stall crossing the threshold right

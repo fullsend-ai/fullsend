@@ -1608,10 +1608,16 @@ func Exec(sandboxName, command string, timeout time.Duration) (stdout, stderr st
 	return ExecContext(context.Background(), sandboxName, command, timeout)
 }
 
+// ExecDeadlineSlack is how long past a command's own timeout Exec and
+// ExecContext let the local openshell client run before killing it, so a slow
+// gateway reply is not cut off. A caller that waits for an exec to return must
+// wait at least timeout+ExecDeadlineSlack.
+const ExecDeadlineSlack = 10 * time.Second
+
 // ExecContext is like Exec but accepts a parent context for cancellation.
 // Cancelling the parent (e.g. on SIGTERM) terminates the subprocess.
 func ExecContext(ctx context.Context, sandboxName, command string, timeout time.Duration) (stdout, stderr string, exitCode int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout+ExecDeadlineSlack)
 	defer cancel()
 
 	timeoutSecs := fmt.Sprintf("%d", int(timeout.Seconds()))
