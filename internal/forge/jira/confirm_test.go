@@ -128,7 +128,7 @@ func (f *writeFake) writeResponse(req *http.Request) *http.Response {
 func (f *writeFake) readResponse(req *http.Request, path string, visible [][]byte) *http.Response {
 	switch {
 	case strings.HasSuffix(path, "/comment"):
-		page := CommentPage{Comments: []Comment{{ID: "10000", Properties: []CommentProperty{{Key: writeIDPropertyKey, Value: json.RawMessage(`"someone-else"`)}}}}}
+		page := CommentPage{Comments: []Comment{{ID: "10000", Properties: []CommentProperty{{Key: writeIDPropertyKey, Value: json.RawMessage(`{"id":"someone-else"}`)}}}}}
 		for _, b := range visible {
 			var r commentRequest
 			require.NoError(f.t, json.Unmarshal(b, &r))
@@ -139,7 +139,7 @@ func (f *writeFake) readResponse(req *http.Request, path string, visible [][]byt
 		return testResponse(req, http.StatusOK, string(data))
 	case path == "/search/jql":
 		result := SearchResult{IsLast: true, Issues: []Issue{{ID: "1", Key: "PROJ-1",
-			Properties: map[string]json.RawMessage{writeIDPropertyKey: json.RawMessage(`"someone-else"`)}}}}
+			Properties: map[string]json.RawMessage{writeIDPropertyKey: json.RawMessage(`{"id":"someone-else"}`)}}}}
 		for _, b := range visible {
 			var r struct {
 				Properties []EntityPropertyValue `json:"properties"`
@@ -176,13 +176,25 @@ func commentWriteID(t *testing.T, body []byte) string {
 	require.NoError(t, json.Unmarshal(body, &r))
 	for _, p := range r.Properties {
 		if p.Key == writeIDPropertyKey {
-			var id string
-			require.NoError(t, json.Unmarshal(p.Value, &id))
-			return id
+			var v writeIDProperty
+			require.NoError(t, json.Unmarshal(p.Value, &v))
+			return v.ID
 		}
 	}
 	t.Fatal("comment request has no write ID")
 	return ""
+}
+
+func TestWriteIDValue(t *testing.T) {
+	t.Parallel()
+	v := writeIDValue("abc")
+	assert.JSONEq(t, `{"id":"abc"}`, string(v), "Jira only accepts a JSON object as a create-time property value")
+	assert.True(t, hasWriteID(v, "abc"))
+	assert.False(t, hasWriteID(v, "other"))
+	assert.False(t, hasWriteID(json.RawMessage(`"abc"`), "abc"), "a bare string is not a write ID value")
+	assert.False(t, hasWriteID(json.RawMessage(`null`), ""))
+	assert.False(t, hasWriteID(json.RawMessage(`{}`), ""))
+	assert.False(t, hasWriteID(nil, "abc"))
 }
 
 func TestCreateComment_PostSendFailure(t *testing.T) {
@@ -524,9 +536,9 @@ func createIssueWriteID(t *testing.T, body []byte) string {
 	require.NoError(t, json.Unmarshal(body, &r))
 	require.Len(t, r.Properties, 1)
 	require.Equal(t, writeIDPropertyKey, r.Properties[0].Key)
-	var id string
-	require.NoError(t, json.Unmarshal(r.Properties[0].Value, &id))
-	return id
+	var v writeIDProperty
+	require.NoError(t, json.Unmarshal(r.Properties[0].Value, &v))
+	return v.ID
 }
 
 func TestCreateIssue_PostSendFailure(t *testing.T) {

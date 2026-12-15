@@ -60,17 +60,26 @@ func newWriteID() string {
 	return rand.Text()
 }
 
+// writeIDProperty is the JSON value of a writeIDPropertyKey property.
+// It is a JSON object, not a bare JSON string: Jira treats a property
+// sent in a create request as a JSON object, and a bare string value
+// made it reject the whole comment create with HTTP 400 ("The JSON data
+// provided for the property is not a valid JSON"), see #10519.
+type writeIDProperty struct {
+	ID string `json:"id"`
+}
+
 // writeIDValue returns the JSON property value for writeID.
 func writeIDValue(writeID string) json.RawMessage {
-	// A string always marshals.
-	v, _ := json.Marshal(writeID)
+	// A struct with one string field always marshals.
+	v, _ := json.Marshal(writeIDProperty{ID: writeID})
 	return v
 }
 
 // hasWriteID reports whether value is the JSON property value of writeID.
 func hasWriteID(value json.RawMessage, writeID string) bool {
-	var got string
-	return json.Unmarshal(value, &got) == nil && got == writeID
+	var got writeIDProperty
+	return json.Unmarshal(value, &got) == nil && got.ID != "" && got.ID == writeID
 }
 
 // confirmWrite runs write, a non-idempotent request identified in logs by

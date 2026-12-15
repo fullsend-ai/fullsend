@@ -608,11 +608,68 @@ func TestCreateCommentWithProperties(t *testing.T) {
 	})
 
 	props := []CommentProperty{
-		{Key: "fullsend.sticky-marker", Value: json.RawMessage(`"<!-- fullsend:triage-agent -->"`)},
+		{Key: "fullsend.sticky-marker", Value: json.RawMessage(`{"marker":"<!-- fullsend:triage-agent -->"}`)},
 	}
 	comment, err := client.CreateCommentWithProperties(ctx, "PROJ-1", "hello world", props)
 	require.NoError(t, err)
 	assert.Equal(t, "10001", comment.ID)
+}
+
+// TestCreateCommentWithProperties_PropertyValuesAreObjects guards against
+// the HTTP 400 Jira returns for a comment create whose properties include
+// a value that is not a JSON object (issue #10519): every property in the
+// request, the caller's marker or status property and the write ID alike,
+// must be a JSON object, and no marker text may reach the visible body.
+func TestCreateCommentWithProperties_PropertyValuesAreObjects(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "sticky marker", key: "fullsend.sticky-marker", value: `{"marker":"<!-- fullsend:triage-agent -->"}`},
+		{name: "status, not terminal", key: "fullsend.agent-status", value: `{"marker":"<!-- fullsend:agent-status:123 -->","terminal":false}`},
+		{name: "status, terminal", key: "fullsend.agent-status", value: `{"marker":"<!-- fullsend:agent-status:123 -->","terminal":true}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client, mux := setupTest(t)
+			var writeID string
+			mux.HandleFunc("/rest/api/3/issue/PROJ-1/comment", func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				var req struct {
+					Body       json.RawMessage `json:"body"`
+					Properties []struct {
+						Key   string          `json:"key"`
+						Value json.RawMessage `json:"value"`
+					} `json:"properties"`
+				}
+				require.NoError(t, json.Unmarshal(raw, &req))
+				assert.NotContains(t, string(req.Body), "fullsend", "no marker text in the visible body")
+				require.Len(t, req.Properties, 2)
+				for _, p := range req.Properties {
+					var obj map[string]any
+					assert.NoErrorf(t, json.Unmarshal(p.Value, &obj), "property %s value %s must be a JSON object", p.Key, p.Value)
+					assert.NotNilf(t, obj, "property %s value must not be null", p.Key)
+				}
+				assert.Equal(t, tt.key, req.Properties[0].Key)
+				assert.JSONEq(t, tt.value, string(req.Properties[0].Value))
+				assert.Equal(t, writeIDPropertyKey, req.Properties[1].Key)
+				var id writeIDProperty
+				require.NoError(t, json.Unmarshal(req.Properties[1].Value, &id))
+				writeID = id.ID
+				writeJSON(t, w, http.StatusCreated, Comment{ID: "10001"})
+			})
+
+			comment, err := client.CreateCommentWithProperties(context.Background(), "PROJ-1", "result",
+				[]CommentProperty{{Key: tt.key, Value: json.RawMessage(tt.value)}})
+			require.NoError(t, err)
+			assert.Equal(t, "10001", comment.ID)
+			assert.NotEmpty(t, writeID)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
