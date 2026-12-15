@@ -119,30 +119,36 @@ GitLab installs render `ghcr.io/fullsend-ai/fullsend-runner:<version>`
 into their agent jobs and `ghcr.io/fullsend-ai/fullsend-control:<version>`
 into their dispatcher and poll jobs, so a release without either image
 breaks the GitLab jobs that run it. Check the final's version tag and
-`latest` on both architectures for both images. The check pulls
-anonymously (`--no-creds`), as GitLab runners do, so it also fails when a
-package is private. Set `V` to the version without the `v` (for
+`latest` on both architectures for both images with
+`scripts/verify-published-images.sh`. It pulls anonymously
+(`skopeo inspect --no-creds`), as GitLab runners do, so it also fails when
+a package is private. Set `V` to the version without the `v` (for
 `v0.58.0`, `V=0.58.0`):
 
 ```
 V=X.Y.Z
-for image in fullsend-runner fullsend-control; do
-  for tag in "$V" latest; do for arch in amd64 arm64; do
-    skopeo inspect --no-creds --override-os linux --override-arch $arch --no-tags docker://ghcr.io/fullsend-ai/$image:$tag \
-      | jq -r --arg i "$image" --arg t "$tag" '"\($i) \($t) \(.Architecture) \(.Labels["org.opencontainers.image.revision"]) \(.Labels["org.opencontainers.image.version"])"'
-  done; done
-done
+bash scripts/verify-published-images.sh --revision "$(git rev-parse "v$V^{commit}")" \
+  ghcr.io/fullsend-ai/fullsend-runner:$V ghcr.io/fullsend-ai/fullsend-runner:latest \
+  ghcr.io/fullsend-ai/fullsend-control:$V ghcr.io/fullsend-ai/fullsend-control:latest
 ```
 
-Expect eight lines. Each must show the requested architecture and a
-`revision` equal to the tag's commit (`git rev-parse <tag>^{commit}`).
-A missing tag, a missing architecture or another revision is a
-blocker: fix it with a new patch release, not a hand-pushed image.
-`Requesting bearer token: ... 403 Forbidden` means the package is
-missing or private. If the same command without `--no-creds` succeeds,
-it is private: ask a `fullsend-ai` org owner to make it public (in the
-package settings, select **Change visibility**). A new package, such as
-`fullsend-control` after its first push, starts private.
+Expect eight `ok` lines and exit 0. The script checks that each tag
+exists for `amd64` and `arm64` and that its
+`org.opencontainers.image.revision` label is the tag's commit. Any
+`FAIL` line (missing or private, wrong architecture or wrong revision)
+is a blocker. A private package needs a visibility change, below. A
+missing or wrong image needs a new patch release, not a hand-pushed
+image.
+
+"the tag does not exist" means the package is public but has no such
+tag. "the registry refused an anonymous pull" (`403 Forbidden`) means
+the package is private or does not exist. To tell those two apart, log
+in to `ghcr.io` and run the same check with credentials, for example
+`skopeo inspect --override-os linux --no-tags
+docker://ghcr.io/fullsend-ai/fullsend-control:$V`. If it succeeds, the
+package is private: ask a `fullsend-ai` org owner to make it public (in
+the package settings, select **Change visibility**). A new package, such
+as `fullsend-control` after its first push, starts private.
 
 ## C. Skip fullsend-ai repos
 

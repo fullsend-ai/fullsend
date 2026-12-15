@@ -131,6 +131,39 @@ func listTreeWithoutLink(tree []string) []string {
 	return slices.DeleteFunc(slices.Clone(tree), func(path string) bool { return path == testRunDir+"/link.json" })
 }
 
+// The working files a download uses before its file is final are left out
+// of the "all" copy at any depth, whether a file or a directory; other dot
+// entries are copied as before.
+func TestPrepare_AllSkipsDownloadWorkingFiles(t *testing.T) {
+	out := t.TempDir()
+	artifactDir := filepath.Join(t.TempDir(), "artifact")
+	transcripts := testRunDir + "/iteration-1/transcripts/"
+	writeTree(t, out, map[string]string{
+		testRunDir + "/" + MetricsFile:                           "{}\n",
+		testRunDir + "/.fullsend-download-123/agent-debug.log":   "working\n",
+		transcripts + "triage-a.jsonl":                           "transcript\n",
+		transcripts + ".triage-b.jsonl.fullsend-staging":         "working\n",
+		transcripts + ".fullsend-download-456/b.jsonl":           "working\n",
+		transcripts + ".triage-a.jsonl.redact-789":               "working\n",
+		transcripts + ".hidden":                                  "kept\n",
+		transcripts + ".config/settings.json":                    "kept\n",
+		transcripts + "triage-c.jsonl.fullsend-staging":          "not dot-prefixed\n",
+		testRunDir + "/output/.fullsend-download-1/nested/x.log": "working\n",
+	})
+
+	require.NoError(t, Prepare(out, artifactDir, "all"))
+	assert.Equal(t, []string{
+		transcripts + ".config/settings.json",
+		transcripts + ".hidden",
+		transcripts + "triage-a.jsonl",
+		transcripts + "triage-c.jsonl.fullsend-staging",
+		testRunDir + "/" + MetricsFile,
+	}, listTree(t, artifactDir))
+	for _, name := range []string{".fullsend-download-123", "output/.fullsend-download-1"} {
+		assert.NoDirExists(t, filepath.Join(artifactDir, testRunDir, name))
+	}
+}
+
 func TestPrepare_Metadata(t *testing.T) {
 	out := t.TempDir()
 	artifactDir := filepath.Join(t.TempDir(), "artifact")

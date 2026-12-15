@@ -5,7 +5,10 @@
 // read the full run. Prepare then copies what the resolved level allows
 // into a separate directory, and only that directory is uploaded:
 //
-//   - all: everything in output/.
+//   - all: regular files in output/ except, at any depth, the working files
+//     the runner uses while downloading from the sandbox: names matching
+//     .fullsend-download-*, .*.fullsend-staging or .*.redact-*
+//     (runtime.IsDownloadLeftover). CI stages only the cleared run.
 //   - metadata: only metrics.json, eval-measurements.jsonl and
 //     run-telemetry.jsonl from the top of each host run directory, with
 //     content-capture attributes and events and the pre-script skip
@@ -25,6 +28,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/evalmeasure"
+	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/telemetry"
 )
 
@@ -194,8 +198,9 @@ func within(parent, child string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// prepareAll copies the regular files of the output tree. Never hand a
-// symlink to an uploader, which may follow it outside the staging directory.
+// prepareAll copies eligible regular files with a per-file size limit. It
+// skips download working entries at any depth and omits symlinks, which an
+// uploader might follow outside the staging directory.
 func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 	if _, err := os.Lstat(outputDir); errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -211,6 +216,12 @@ func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 		if rel == "." {
 			if !d.IsDir() {
 				return errors.New("output root is not a directory")
+			}
+			return nil
+		}
+		if agentruntime.IsDownloadLeftover(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
 			}
 			return nil
 		}

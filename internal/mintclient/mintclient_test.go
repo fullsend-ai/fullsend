@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/mintcore/mintconsts"
+	"github.com/fullsend-ai/fullsend/internal/oidcfetch"
 )
 
 func init() {
@@ -1301,6 +1302,23 @@ func TestMintToken_OIDC4xxNotRetried(t *testing.T) {
 				t.Errorf("error = %q, want to contain %q", err.Error(), want)
 			}
 		})
+	}
+}
+
+// TestOIDCRetryUsesSharedPolicy pins oidcRetry to the schedule it shares
+// with the Vertex credential setup (oidcfetch.DefaultRetryPolicy).
+func TestOIDCRetryUsesSharedPolicy(t *testing.T) {
+	want := oidcfetch.DefaultRetryPolicy
+	got := withBaseDelay(oidcRetry)
+	if got.MaxAttempts != want.MaxAttempts || got.MaxDelay != want.MaxDelay || got.Window != want.Window {
+		t.Errorf("oidcRetry = {MaxAttempts:%d MaxDelay:%s Window:%s}, want the shared {%d %s %s}",
+			got.MaxAttempts, got.MaxDelay, got.Window, want.MaxAttempts, want.MaxDelay, want.Window)
+	}
+	if got.BaseDelay != retryBaseDelay {
+		t.Errorf("withBaseDelay(oidcRetry).BaseDelay = %s, want retryBaseDelay %s", got.BaseDelay, retryBaseDelay)
+	}
+	if got.Jitter == nil {
+		t.Error("oidcRetry.Jitter is nil, want jittered OIDC retries (#10189)")
 	}
 }
 

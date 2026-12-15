@@ -263,7 +263,8 @@ A scheduled GitHub Actions workflow runs `fullsend poll --input-driver jira-poll
 2. Detects new comments and label changes since the last poll.
 3. Converts each change to a [NormalizedEvent](../../normative/normalized-event/v1/) — the forge-neutral event struct that all input drivers (GitHub, GitLab, Jira) produce.
 4. Routes through the standard agent routing rules. On Jira, a comment
-   starts no agent.
+   starts no agent. One poll cycle starts at most one run per agent for an
+   issue, even when several of the issue's changes match that agent.
 5. Writes dispatch records that trigger agent workflows, or, for a GitLab target, starts the agent pipelines directly.
 
 For architectural details on the polling protocol, see [Architecture](../../architecture.md#agent-dispatch-and-coordination-layer).

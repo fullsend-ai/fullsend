@@ -1596,7 +1596,7 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Regular output files, omitting symlinks. The shipped CI wrappers stage only the run cleared by the output scan. Staging rejects files over 256 MiB and leaves no partial artifact on error. This is the default. |
+| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). The shipped CI wrappers stage only the run cleared by the output scan. Staging rejects eligible files over 256 MiB and leaves no partial artifact on error. This is the default. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
 

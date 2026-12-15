@@ -74,9 +74,14 @@ artifact.
 
 | Level | Choose it when | Artifact holds |
 |---|---|---|
-| `all` (default) | The run reads only public data. | Regular files from the run cleared for upload. See [the output size limit](#upgrading-output-size-limit). |
+| `all` (default) | The run reads only public data. | Regular files from the run cleared for upload, except temporary download files. See [the output size limit](#upgrading-output-size-limit). |
 | `metadata` | You want run health (cost, turns, traces) without the conversation. | `metrics.json`, `eval-measurements.jsonl` and a stripped `run-telemetry.jsonl` per run directory. |
 | `none` | Even metrics, span names and identifiers must stay private. | Nothing; no artifact is uploaded. |
+
+Under `all`, temporary files the runner uses while downloading from the sandbox
+are never copied, at any depth: names matching `.fullsend-download-*`,
+`.*.fullsend-staging` or `.*.redact-*`. An output file you name that way is left
+out of the artifact too, so pick another name for anything you want uploaded.
 
 Set the level in one of two places:
 
@@ -359,8 +364,9 @@ end of the job, `fullsend prepare-artifacts` builds a separate copy at the
 level you set, and CI uploads only that copy. The scan rejects files larger than
 256 MiB without reading a truncated copy. If uncleared output cannot be replaced
 or removed, the run skips its post-script and CI does not stage a full artifact.
-Staging omits symlinks and also refuses an `all` copy with any regular file over
-256 MiB. It leaves no partial artifact to upload.
+Staging omits symlinks and temporary download entries. It refuses an `all`
+copy if a regular file it would stage exceeds 256 MiB, leaving no partial
+artifact to upload.
 
 The shipped CI wrappers pass `--scan-clearance` to stage only the run cleared by
 the current invocation. They use `FULLSEND_ARTIFACT_SCAN_CLEARANCE` to tell the

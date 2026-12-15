@@ -27,7 +27,10 @@ func TestClearedRunStaging(t *testing.T) {
 			t.Parallel()
 			out, dest := t.TempDir(), t.TempDir()
 			clearance := filepath.Join(t.TempDir(), "clearance")
-			writeTree(t, out, map[string]string{note: "cleared", "fs-cod-fedcba/notes.txt": "other run"})
+			writeTree(t, out, map[string]string{
+				note: "cleared", "fs-cod-fedcba/notes.txt": "other run",
+				testRunDir + "/iteration-1/.fullsend-download-123/notes.txt": "temporary download",
+			})
 			writeTree(t, dest, map[string]string{"stale.txt": "previous job"})
 			var data []byte
 			switch tc.mode {

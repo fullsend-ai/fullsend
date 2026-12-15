@@ -505,7 +505,7 @@ func unterminatedKeyRecords(view []byte, records [][2]int, crossing [][2]int) []
 			last = first
 		}
 		scanned = first
-		for r := first + 1; r < stop && r-first <= maxKeyBodyLines; r++ {
+		for r := first + 1; r < stop && r-first <= MaxKeyBodyLines; r++ {
 			if !hasKeyBodyLine(view[records[r][0]:records[r][1]], false, last >= 0) {
 				break
 			}

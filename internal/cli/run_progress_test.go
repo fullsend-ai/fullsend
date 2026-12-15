@@ -310,6 +310,41 @@ func TestFailureStatusDetail(t *testing.T) {
 	}
 }
 
+// A leftover download file that cannot be removed is reported on one line
+// with no workflow-command text from its name at any level, and as the fixed
+// label at quiet.
+func TestSweepDownloadLeftoversIn_EscapesNames(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	const label = "Failed to remove leftover download files"
+	for _, name := range []string{"x\n::stop-commands::k", "##[stop-commands]k"} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "."+name+".fullsend-staging"), nil, 0o644))
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		require.NoError(t, os.Chmod(dir, 0o555))
+		for _, level := range []string{"", config.ProgressVerbosityFull, config.ProgressVerbosityTools, config.ProgressVerbosityQuiet} {
+			var out bytes.Buffer
+			sweepDownloadLeftoversIn(ui.New(&out), level, dir)
+			got := out.String()
+			require.Equal(t, 1, strings.Count(got, "\n"), "level %q: one line: %q", level, got)
+			assert.NotContains(t, got, "##[", "level %q", level)
+			assert.NotContains(t, got, "\n::", "level %q", level)
+			assert.Contains(t, got, label, "level %q", level)
+			if level == config.ProgressVerbosityQuiet {
+				assert.Equal(t, label, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(got), "!")),
+					"quiet prints the fixed label only")
+			} else {
+				assert.Contains(t, got, "stop-commands", "level %q shows the escaped name", level)
+			}
+		}
+	}
+
+	var out bytes.Buffer
+	sweepDownloadLeftoversIn(ui.New(&out), config.ProgressVerbosityFull, t.TempDir())
+	assert.Empty(t, out.String(), "nothing to remove prints nothing")
+}
+
 func TestAuditChainFailure(t *testing.T) {
 	const broken = "entry 2: hash mismatch: expected abc, got SECRET-HASH"
 	for _, level := range []string{"", config.ProgressVerbosityFull, config.ProgressVerbosityTools} {
