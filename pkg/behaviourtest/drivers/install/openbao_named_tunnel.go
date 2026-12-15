@@ -368,6 +368,7 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 	// deleted; they are kept so the record does not point at a deleted
 	// tunnel.
 	dnsFailed := map[string]bool{}
+	dnsListFailed := false
 	records, lerr := cloudflareList[struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
@@ -375,7 +376,11 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 		CreatedOn time.Time `json:"created_on"`
 	}](ctx, c, "listing DNS records", c.dnsPath(), url.Values{"type": {"CNAME"}})
 	if lerr != nil {
+		// The listing is incomplete, so records that still point at a
+		// stale tunnel may be unseen. Keep every tunnel: deleting one
+		// could leave a dangling proxied CNAME.
 		errs = append(errs, lerr)
+		dnsListFailed = true
 	}
 	for _, r := range records {
 		if !strings.HasPrefix(r.Name, namedTunnelPrefix) || !strings.HasSuffix(r.Name, "."+c.zone) ||
@@ -388,6 +393,10 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 			continue
 		}
 		deleted++
+	}
+	if dnsListFailed {
+		errs = append(errs, errors.New("stale tunnels: kept, the DNS records could not be fully listed"))
+		return deleted, errors.Join(errs...)
 	}
 	tunnels, lerr := cloudflareList[struct {
 		ID        string    `json:"id"`

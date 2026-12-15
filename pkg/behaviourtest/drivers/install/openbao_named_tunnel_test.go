@@ -588,15 +588,36 @@ func TestCloudflareCleanStale_ErrorsAreReturned(t *testing.T) {
 	var events []string
 	cf := newFakeCloudflare(t, mu, &events)
 	cf.tunnels = []map[string]any{{"id": "t-old", "name": "bt-openbao-1-aa", "created_at": now.Add(-3 * time.Hour).Format(time.RFC3339)}}
-	cf.setFail("GET /zones/"+testCFZoneID+"/dns_records", http.StatusForbidden)
 	cf.setFail("DELETE /accounts/"+testCFAccountID+"/cfd_tunnel/t-old", http.StatusConflict)
 	c := cf.api()
 	c.accountID, c.zoneID = testCFAccountID, testCFZoneID
 
 	deleted, err := c.cleanStale(context.Background(), now)
 	assert.Zero(t, deleted)
-	require.ErrorContains(t, err, "listing DNS records: HTTP 403")
 	require.ErrorContains(t, err, "stale tunnel bt-openbao-1-aa")
+}
+
+func TestCloudflareCleanStale_KeepsTunnelsWhenDNSListFails(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	mu := &sync.Mutex{}
+	var events []string
+	cf := newFakeCloudflare(t, mu, &events)
+	cf.records = []map[string]any{
+		{"id": "r-1", "name": "bt-openbao-aa." + testCFZone, "content": "t-old.cfargotunnel.com", "created_on": old},
+	}
+	cf.tunnels = []map[string]any{{"id": "t-old", "name": "bt-openbao-1-aa", "created_at": old}}
+	cf.setFail("GET /zones/"+testCFZoneID+"/dns_records", http.StatusForbidden)
+	c := cf.api()
+	c.accountID, c.zoneID = testCFAccountID, testCFZoneID
+
+	deleted, err := c.cleanStale(context.Background(), now)
+	assert.Zero(t, deleted)
+	require.ErrorContains(t, err, "listing DNS records: HTTP 403")
+	require.ErrorContains(t, err, "stale tunnels: kept")
+	for _, e := range events {
+		assert.False(t, strings.HasPrefix(e, "DELETE "), "nothing is deleted: %s", e)
+	}
 }
 
 func TestOpenBaoStart_NamedTunnelStaleCleanupFailureIsNotFatal(t *testing.T) {
@@ -607,7 +628,7 @@ func TestOpenBaoStart_NamedTunnelStaleCleanupFailureIsNotFatal(t *testing.T) {
 	t.Cleanup(func() { _ = s.b.Stop(context.Background()) })
 	logs := strings.Join(*s.logs, "\n")
 	assert.Contains(t, logs, "WARNING: cleaning up stale bt-openbao-*")
-	assert.Contains(t, logs, "deleted 1 stale bt-openbao-*")
+	assert.NotContains(t, logs, "deleted 1 stale bt-openbao-*", "the stale tunnel is kept while its DNS records are unknown")
 }
 
 func TestCloudflareCall_Errors(t *testing.T) {
