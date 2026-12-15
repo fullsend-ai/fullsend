@@ -80,6 +80,53 @@ type SecretRedactor struct {
 type secretPattern struct {
 	name  string
 	regex *regexp.Regexp
+	// resumeAtValue starts the search for the next match where this match's
+	// captured value ends instead of where the whole match ends. A pattern
+	// that checks the delimiter after a value has to consume it (RE2 has no
+	// lookahead), and that delimiter may be the context the next match
+	// starts with.
+	resumeAtValue bool
+}
+
+// findAllSubmatchIndex returns the submatch indexes of every match in text, as
+// regexp.FindAllStringSubmatchIndex does, but resumes after the captured value
+// when resumeAtValue is set. Captured values never overlap. A resumed search
+// sees the rest of text as a new input, where ^ matches; inspect_field's
+// values end at a closing quote, which no match can start with.
+func (p secretPattern) findAllSubmatchIndex(text string) [][]int {
+	if !p.resumeAtValue {
+		return p.regex.FindAllStringSubmatchIndex(text, -1)
+	}
+	var locs [][]int
+	for pos := 0; pos <= len(text); {
+		loc := p.regex.FindStringSubmatchIndex(text[pos:])
+		if loc == nil {
+			break
+		}
+		next := loc[1]
+		if g := lastCapture(loc); g > 0 {
+			next = loc[2*g+1]
+		}
+		for i := range loc {
+			if loc[i] >= 0 {
+				loc[i] += pos
+			}
+		}
+		locs = append(locs, loc)
+		pos += max(next, 1)
+	}
+	return locs
+}
+
+// lastCapture returns the index of the last capture group that participated
+// in the match loc, or 0 when none did.
+func lastCapture(loc []int) int {
+	for g := len(loc)/2 - 1; g >= 1; g-- {
+		if loc[2*g] >= 0 && loc[2*g+1] >= 0 {
+			return g
+		}
+	}
+	return 0
 }
 
 // NewSecretRedactor creates a redactor with the default pattern set.
@@ -198,29 +245,20 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 		// Other structural patterns: process matches in reverse order so
 		// byte offsets remain valid as we replace substrings.
-		locs := p.regex.FindAllStringSubmatchIndex(current, -1)
+		locs := p.findAllSubmatchIndex(current)
 		for i := len(locs) - 1; i >= 0; i-- {
 			loc := locs[i]
 			// Use last non-negative capture group as the secret value.
 			// FindAllStringSubmatchIndex returns pairs: [full_start, full_end, group1_start, group1_end, ...]
-			nGroups := len(loc)/2 - 1
-			if nGroups < 1 {
+			g := lastCapture(loc)
+			if g == 0 {
 				continue
 			}
-			start, end := -1, -1
-			for g := nGroups; g >= 1; g-- {
-				if loc[g*2] >= 0 && loc[g*2+1] >= 0 {
-					start = loc[g*2]
-					end = loc[g*2+1]
-					break
-				}
-			}
-			if start < 0 || end < 0 {
-				continue
-			}
+			start, end := loc[g*2], loc[g*2+1]
 
 			secret := current[start:end]
-			if p.name == "json_field" && isExemptJSONField(current, loc[0], loc[1], secret) {
+			if p.name == "json_field" && (isExemptJSONField(current, loc[0], loc[1], secret) ||
+				g == jsonFieldBareGroup && jsonNumberValue.MatchString(secret)) {
 				continue
 			}
 			masked := mask(secret)
@@ -278,7 +316,7 @@ func (s *SecretRedactor) MatchSpans(text string) [][2]int {
 	}
 	for _, group := range [][]secretPattern{s.prefixPatterns, s.structuralPatterns} {
 		for _, p := range group {
-			for _, loc := range p.regex.FindAllStringIndex(text, -1) {
+			for _, loc := range p.findAllSubmatchIndex(text) {
 				spans = append(spans, [2]int{loc[0], loc[1]})
 			}
 		}
@@ -295,6 +333,15 @@ func (s *SecretRedactor) MatchSpans(text string) [][2]int {
 // /root/ plus /-separated names of [a-z0-9_]) of 10 or more bytes qualify;
 // 8- and 9-byte paths such as /root/qa stay masked, as before #9944.
 var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
+
+// jsonFieldBareGroup is the json_field capture group of an unquoted value.
+const jsonFieldBareGroup = 3
+
+// jsonNumberValue matches an unquoted value that is a JSON number, such as
+// a token count under "input_tokens". The json_field rule leaves it: masking
+// it in text would break the JSON around it, and a credential that is only
+// digits is rare. A quoted value of digits is still masked.
+var jsonNumberValue = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
 
 // isExemptJSONKey reports whether a json_field match has the key "author",
 // in any case. "author" contains the trigger word "auth" but names a
@@ -388,7 +435,7 @@ func defaultPrefixPatterns() []secretPattern {
 // sensitiveKeyAlternation lists the words that mark a key as sensitive. The
 // json_field pattern and the structural JSON walk share it, so they agree on
 // which keys are sensitive.
-const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
+const sensitiveKeyAlternation = `key|token|secret|password|passwd|credential|auth|cookie`
 
 // pemMarkerPattern is the pattern of a PEM private-key marker whose word is
 // BEGIN or END, with space as the pattern of the gap after the word and after
@@ -485,7 +532,10 @@ func defaultStructuralPatterns() []secretPattern {
 		// the mask keeps it visible. A bare value still ends at the first
 		// space, as in the PostToolUse hook.
 		{"env_assignment", `(?i)(?:^|\s)(?:export\s+)?((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH|API_KEY)(?:_[A-Za-z0-9]+)*)\s*=\s*(?:['"](?:(?:basic|bearer|token)[ \t]+)?)?([^\s"'}\]),;]{8,})['"]?`},
-		{"json_field", `(?:"[^"]*(?i:` + sensitiveKeyAlternation + `)[^"]*"|'[^']*(?i:` + sensitiveKeyAlternation + `)[^']*')\s*:\s*(?:"([^"]{8,})"|'([^']{8,})')`},
+		// A quoted key may be followed by ':' or '=' ('refresh_token' = '...').
+		// An unquoted value ("access_token": abc...) stays on the key's line
+		// and ends at whitespace, a quote or a delimiter.
+		{"json_field", `(?:"[^"]*(?i:` + sensitiveKeyAlternation + `)[^"]*"|'[^']*(?i:` + sensitiveKeyAlternation + `)[^']*')\s*[:=](?:\s*"([^"]{8,})"|\s*'([^']{8,})'|[ \t]*([^\s"'{}\[\](),;]{8,}))`},
 		// The value may be quoted: YAML (authorization: "Bearer <token>") and
 		// Node's http debug, which prints headers as an inspected object
 		// (authorization: 'Bearer ...').
@@ -509,10 +559,14 @@ func defaultStructuralPatterns() []secretPattern {
 // single-quoted value that holds a double quote must also end where an
 // inspected value does, at a delimiter or the end of the line, so a match
 // cannot run from an apostrophe in agent JSON across the quotes of the fields
-// after it; one with no double quote matches as it always has.
+// after it; one with no double quote matches as it always has. The search
+// for the next field resumes at a value's closing quote, so a delimiter
+// consumed by that check still starts the next field in compact output
+// ({password:'a"...',token:'...'}).
 func debugOutputPatterns() []secretPattern {
 	return []secretPattern{{
-		name:  "inspect_field",
-		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'"\r\n]{8,})'|'([^'\r\n]{8,})'(?:\s*[,}\])+;]|[ \t]*\r?$)|"([^"\r\n]{8,})")`),
+		name:          "inspect_field",
+		resumeAtValue: true,
+		regex:         regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key|cookie)[A-Za-z0-9_$]*\s*:\s*(?:'([^'"\r\n]{8,})'|'([^'\r\n]{8,})'(?:\s*[,}\])+;]|[ \t]*\r?$)|"([^"\r\n]{8,})")`),
 	}}
 }

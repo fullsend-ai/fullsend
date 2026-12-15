@@ -164,6 +164,22 @@ func TestStderrRedactingWriter_WrappedFieldValueScope(t *testing.T) {
 			in:   "password:\n  unavailableForThisAccount\n",
 			want: "password:\n  unavailableForThisAccount\n",
 		},
+		"bearer value with no digit": {
+			in:   "Authorization:\n  Bearer opaqueLettersOnlyValue\n",
+			want: "Authorization:\n  Bearer ***\n",
+		},
+		"basic value with no digit": {
+			in:   "authorization:\n  Basic opaqueLettersOnlyValue\n",
+			want: "authorization:\n  Basic ***\n",
+		},
+		"token value with no letter": {
+			in:   "Authorization:\n  Token 7391826405738192\n",
+			want: "Authorization:\n  Token ***\n",
+		},
+		"digest scheme not recognised": {
+			in:   "Authorization:\n  Digest username=\"x\"\n",
+			want: "Authorization:\n  Digest username=\"x\"\n",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

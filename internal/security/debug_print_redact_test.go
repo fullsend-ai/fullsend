@@ -88,6 +88,9 @@ func TestOutputPipeline_KeepsAgentJSONFields(t *testing.T) {
 			"- The secret: 'rotation is handled by the operator\n" +
 			"- The token: \"refresh happens in the client\n" +
 			`{"body":"see notes","verdict":"don't merge"}` + "\n",
+		"quoted key and equals in prose":  `{"body":"don't set 'api_key' = here","verdict":"approve"}`,
+		"token count after apostrophe":    `{"summary":"the reviewer's note","token_count":12345678,"verdict":"don't merge"}`,
+		"compact fields after apostrophe": `{"body":"it's ok","note":"Set password:'x","verdict":"don't merge"}`,
 	} {
 		if got := OutputPipeline().Scan(text); !got.Safe || got.Sanitized != "" {
 			t.Errorf("%s: OutputPipeline changed agent text: %q", name, got.Sanitized)
