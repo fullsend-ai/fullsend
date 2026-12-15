@@ -51,9 +51,16 @@ const (
 // RecordDispatcher schedules dispatch records directly on the target forge
 // (an output driver). When Options.Dispatcher is set, Run hands each issue's
 // records to it after the dispatch file is written, and commits an issue's
-// lastCheck only when every one of its records was dispatched.
+// lastCheck only when every one of its records was dispatched. GitLab's
+// transport-budget refusals do not hold the checkpoint.
 type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
+}
+
+// RecordBudgetChecker is an optional dispatcher capability. An issue is held
+// before cycle accounting if any of its records fails this check.
+type RecordBudgetChecker interface {
+	CheckRecordBudget(record DispatchRecord) error
 }
 
 // ErrStopDispatch marks a dispatch failure that every later record would
@@ -61,6 +68,11 @@ type RecordDispatcher interface {
 // nothing more in the cycle, and every issue it did not finish keeps its
 // lastCheck.
 var ErrStopDispatch = errors.New("dispatching stopped for this cycle")
+
+// ErrDiscardRecord marks a record the dispatcher has permanently refused.
+// Siblings still dispatch and determine whether the checkpoint advances.
+// ErrStopDispatch takes precedence if an error wraps both.
+var ErrDiscardRecord = errors.New("dispatch record permanently refused")
 
 // Options configures the Jira poller.
 type Options struct {

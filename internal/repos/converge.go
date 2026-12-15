@@ -1630,10 +1630,12 @@ func convergeRepo(ctx context.Context,
 		cr.Error = err
 		return cr
 	}
-	if err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver); err != nil {
+	direct, err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver)
+	if err != nil {
 		cr.Error = err
 		return cr
 	}
+	d.jira.directDispatch = direct
 	if err := checkGitLabJiraOAuthSupport(ctx, d, cfg, refResolver); err != nil {
 		cr.Error = err
 		return cr

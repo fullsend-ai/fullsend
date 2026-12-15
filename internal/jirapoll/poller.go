@@ -202,7 +202,10 @@ func (p *Poller) Run(ctx context.Context) error {
 	var pending []pendingCheckpoint
 	var failed int
 	var withCredential []string // held issues, each with the credential its records hold
+	var recordErrors []error
+	budgetChecker, _ := p.opts.Dispatcher.(RecordBudgetChecker)
 	batchSize := matrixEnvelopeSize
+reading:
 	for i, issue := range active {
 		if readCtx.Err() != nil {
 			if ctx.Err() == nil {
@@ -261,6 +264,19 @@ func (p *Poller) Run(ctx context.Context) error {
 			continue
 		}
 
+		// Check the complete issue before admitting any of its records.
+		// A corrected label list can make the original request fit next cycle.
+		if budgetChecker != nil {
+			for _, record := range pc.records {
+				if err := budgetChecker.CheckRecordBudget(record); err != nil {
+					hold := fmt.Errorf("holding %s: %w (none of its records were sent and its lastCheck was not advanced)", issue.Key, err)
+					log.Printf("WARNING: %v", hold)
+					recordErrors = append(recordErrors, hold)
+					continue reading
+				}
+			}
+		}
+
 		// All of an issue's records go out in the same cycle. An issue
 		// that does not fit in the room left waits for the next cycle,
 		// and so do the issues behind it: the cycle does not skip ahead
@@ -295,7 +311,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// was finished is dispatched and committed below, and the rest waits
 	// (ADR 0085, Decision item 3). A held issue fails the cycle at the end
 	// instead, with an error that names it.
-	if failed > 0 && len(pending) == 0 && len(withCredential) == 0 {
+	if failed > 0 && len(pending) == 0 && len(withCredential) == 0 && len(recordErrors) == 0 {
 		if failed == len(active) {
 			return fmt.Errorf("all %d active issues failed to process", failed)
 		}
@@ -330,8 +346,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	// success an issue gets twice the initial budget, measured from the
 	// same start. An unfinished issue can replay earlier successes on retry.
 	// GitLab's separate pipeline creation limit (400) stops this cycle.
-	var dispatchErrors, dispatchedIssues, waitingIssues, refused int
-	var firstDispatchErr, firstRefusal error
+	var dispatchErrors, dispatchedIssues, waitingIssues int
+	var firstDispatchErr error
 	if p.opts.Dispatcher != nil {
 		dispatchCtx, hardCtx := ctx, ctx
 		if p.opts.TargetForge == TargetForgeGitLab {
@@ -377,32 +393,25 @@ func (p *Poller) Run(ctx context.Context) error {
 						waitFrom(i)
 						break sending
 					}
-					if errors.Is(err, dispatch.ErrTransportBudget) {
-						// The refusal is deterministic — the same
-						// record re-marshals to the same oversized
-						// payload — so a retry can never succeed: the
-						// refused record never holds the issue's
-						// checkpoint back. The checkpoint still waits
-						// for the issue's other records: a sibling
-						// record that fails ordinarily keeps the
-						// checkpoint (see dispatchFailed below), and
-						// the next cycle re-detects — and re-refuses —
-						// the refused record until that sibling
-						// succeeds.
-						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
-						refused++
-						if firstRefusal == nil {
-							firstRefusal = err
-						}
+					stop := errors.Is(err, ErrStopDispatch)
+					budgetRefused := errors.Is(err, dispatch.ErrTransportBudget)
+					if !stop && errors.Is(err, ErrDiscardRecord) {
+						log.Printf("WARNING: dispatching %s for %s: %v (record permanently refused; lastCheck advances once the issue's other records dispatch)", record.Agent, pending[i].issueKey, err)
 						continue
 					}
-					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
 					pending[i].dispatchFailed = true
+					if budgetRefused && !stop {
+						hold := fmt.Errorf("dispatching %s for %s: %w (lastCheck not advanced; the rest of the issue's records were not sent)", record.Agent, pending[i].issueKey, err)
+						log.Printf("WARNING: %v", hold)
+						recordErrors = append(recordErrors, hold)
+						break
+					}
+					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
 					dispatchErrors++
 					if firstDispatchErr == nil {
 						firstDispatchErr = err
 					}
-					if errors.Is(err, ErrStopDispatch) {
+					if stop {
 						// The issues not reached keep their lastCheck. An
 						// issue without records has nothing to send, so its
 						// checkpoint still commits.
@@ -452,10 +461,10 @@ func (p *Poller) Run(ctx context.Context) error {
 	// validation failures because an event whose Match call errors is
 	// dropped just as silently.
 	// A held issue's events are not counted, so the error names it here too.
-	var holdErr error
 	if len(withCredential) > 0 {
-		holdErr = fmt.Errorf("held %d issue(s) whose dispatch records contain a Jira credential: %s; none of their records were sent and their lastCheck was not advanced", len(withCredential), strings.Join(withCredential, ", "))
+		recordErrors = append(recordErrors, fmt.Errorf("held %d issue(s) whose dispatch records contain a Jira credential: %s; none of their records were sent and their lastCheck was not advanced", len(withCredential), strings.Join(withCredential, ", ")))
 	}
+	holdErr := errors.Join(recordErrors...)
 	dropped := p.eventsInvalid + p.eventsMatchErrors
 	if dropped > 0 && dropped == p.eventsSeen {
 		if p.eventsMatchErrors == 0 {
@@ -491,11 +500,6 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 	if holdErr != nil {
 		errs = append(errs, holdErr)
-	}
-	// GitLab keeps a refused record's run green; on GitHub the refusal
-	// fails it, so the lost request is seen.
-	if refused > 0 && p.opts.TargetForge != TargetForgeGitLab {
-		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; a refused record never holds back its issue's lastCheck, so it is dropped once that lastCheck advances: %w", refused, firstRefusal))
 	}
 	// Reaching the dispatch time limit is not a failure by itself: what was
 	// dispatched is committed and the rest waits. A cycle that dispatched no
