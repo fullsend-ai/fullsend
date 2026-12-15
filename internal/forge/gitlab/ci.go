@@ -380,7 +380,8 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 	return v.Value, exists, err
 }
 
-// GetRepoVariableInfo returns stored contents and the GitLab delivery type.
+// GetRepoVariableInfo returns stored contents, the GitLab delivery type, and
+// whether GitLab masks the value from job logs.
 func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
 	path := wildcardVariablePath(owner, repo, name)
 	resp, err := c.do(ctx, http.MethodGet, path, nil)
@@ -399,11 +400,12 @@ func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name 
 	var result struct {
 		Value        string `json:"value"`
 		VariableType string `json:"variable_type"`
+		Masked       bool   `json:"masked"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return forge.RepoVariable{}, false, fmt.Errorf("decode variable %s: %w", name, err)
 	}
-	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file"}, true, nil
+	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file", Masked: result.Masked}, true, nil
 }
 
 // ListRepoVariables returns all CI/CD variables for a project as a

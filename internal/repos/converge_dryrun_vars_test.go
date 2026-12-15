@@ -20,18 +20,21 @@ func recordProgress(msgs *[]string) ProgressFunc {
 
 func TestDryRunVariableMessage(t *testing.T) {
 	tests := []struct {
-		name          string
-		present       bool
-		current, next string
-		want          string
+		name             string
+		present          bool
+		currentSensitive bool
+		current, next    string
+		want             string
 	}{
-		{"update", true, "a", "b", "Would update variable FULLSEND_APP_SET: a → b"},
-		{"add", false, "", "b", "Would add variable FULLSEND_APP_SET: b"},
-		{"update from empty", true, "", "b", "Would update variable FULLSEND_APP_SET:  → b"},
+		{"update", true, false, "a", "b", "Would update variable FULLSEND_APP_SET: a → b"},
+		{"add", false, false, "", "b", "Would add variable FULLSEND_APP_SET: b"},
+		{"update from empty", true, false, "", "b", "Would update variable FULLSEND_APP_SET:  → b"},
+		{"masked update", true, true, "a", "b", "Would update variable FULLSEND_APP_SET: (redacted) → b"},
+		{"masked add", false, true, "", "b", "Would add variable FULLSEND_APP_SET: b"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dryRunVariableMessage(forge.VarAppSet, tt.present, tt.current, tt.next)
+			got := dryRunVariableMessage(forge.VarAppSet, tt.present, tt.currentSensitive, tt.current, tt.next)
 			if got != tt.want {
 				t.Errorf("dryRunVariableMessage() = %q, want %q", got, tt.want)
 			}
@@ -50,7 +53,7 @@ func TestDryRunVariableMessageServiceAccountNameOnly(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dryRunVariableMessage(forge.VarGCPServiceAccount, tt.present, "old-sa@example.iam", "new-sa@example.iam")
+			got := dryRunVariableMessage(forge.VarGCPServiceAccount, tt.present, false, "old-sa@example.iam", "new-sa@example.iam")
 			if got != tt.want {
 				t.Errorf("dryRunVariableMessage() = %q, want %q", got, tt.want)
 			}
@@ -68,6 +71,7 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 				{Name: "var:" + forge.VarGCPRegion, Present: false, Expected: "us-east5"},
 				{Name: "var:" + forge.VarGCPServiceAccount, Present: true, Actual: "old-sa@example.iam", Expected: "new-sa@example.iam"},
 				{Name: "var:" + forge.VarMintURL, Present: true, Actual: "https://mint", Expected: "https://mint", Match: true},
+				{Name: "var:" + forge.VarReviewClientID, Present: true, Actual: "client-secret-value", Expected: "client-new-value", ActualSensitive: true},
 				{Name: "secret:" + forge.SecretGCPProjectID, Present: true},
 			}
 			var msgs []string
@@ -77,16 +81,31 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 				"Would update variable FULLSEND_APP_SET: a → b",
 				"Would add variable FULLSEND_GCP_REGION: us-east5",
 				"Would update variable FULLSEND_GCP_SERVICE_ACCOUNT",
+				"Would update variable FULLSEND_REVIEW_CLIENT_ID: (redacted) → client-new-value",
 			}
 			if !slices.Equal(msgs, want) {
 				t.Errorf("dry-run messages = %q, want %q", msgs, want)
 			}
-			if len(actions) != 4 {
-				t.Errorf("got %d actions, want 4 (update, add, update, none): %+v", len(actions), actions)
+			if len(actions) != 5 {
+				t.Errorf("got %d actions, want 5 (update, add, update, none, update): %+v", len(actions), actions)
+			}
+			wantSensitiveDetail := "would update " + forge.VarReviewClientID + ": (redacted) → client-new-value"
+			if !slices.ContainsFunc(actions, func(a ComponentAction) bool {
+				return a.Action == "update" && a.Detail == wantSensitiveDetail
+			}) {
+				t.Errorf("missing redacted update action %q; got %+v", wantSensitiveDetail, actions)
+			}
+			for _, m := range msgs {
+				if strings.Contains(m, "client-secret-value") {
+					t.Errorf("dry-run message leaks a masked value: %q", m)
+				}
 			}
 			for _, a := range actions {
 				if strings.Contains(a.Detail, "sa@example.iam") {
 					t.Errorf("action detail leaks the service account: %q", a.Detail)
+				}
+				if strings.Contains(a.Detail, "client-secret-value") {
+					t.Errorf("action detail leaks a masked value: %q", a.Detail)
 				}
 			}
 			if len(fc.VariableValues) != 0 {

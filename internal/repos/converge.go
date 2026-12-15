@@ -2464,7 +2464,11 @@ func convergeVariables(ctx context.Context,
 			if !c.Present {
 				action = "add"
 			}
-			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected)
+			current := c.Actual
+			if c.ActualSensitive {
+				current = redactedVariableValue
+			}
+			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, current, expected)
 			if varName == forge.VarGCPServiceAccount {
 				detail = fmt.Sprintf("would %s %s", action, varName)
 			}
@@ -2473,7 +2477,7 @@ func convergeVariables(ctx context.Context,
 				Action:    action,
 				Detail:    detail,
 			})
-			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.Actual, expected))
+			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.ActualSensitive, c.Actual, expected))
 			continue
 		}
 
@@ -2501,6 +2505,11 @@ func convergeVariables(ctx context.Context,
 	return actions
 }
 
+// redactedVariableValue replaces a stored variable value in dry-run output
+// when the forge reports the value as masked or file-delivered. The raw
+// value still drives drift comparison; only the display is redacted.
+const redactedVariableValue = "(redacted)"
+
 // dryRunVariableMessage returns the dry-run progress line for a managed
 // repository variable that would change, naming its current and new value
 // so a reviewer can see the effect before it is applied. Only variables
@@ -2508,9 +2517,11 @@ func convergeVariables(ctx context.Context,
 // client ID, app set) that is already readable on the forge and declared in
 // the reviewed configuration. FULLSEND_GCP_SERVICE_ACCOUNT names a cloud
 // identity, which dry-run output posted to a PR comment should not expose,
-// so it is reported by name only. Secrets are reported by name only and
-// must never go through this helper.
-func dryRunVariableMessage(name string, present bool, current, next string) string {
+// so it is reported by name only. A stored value the forge reports as
+// masked or file-delivered renders as (redacted) instead of its current
+// value; the new value from the reviewed configuration is still shown.
+// Secrets are reported by name only and must never go through this helper.
+func dryRunVariableMessage(name string, present bool, currentSensitive bool, current, next string) string {
 	action := "update"
 	if !present {
 		action = "add"
@@ -2520,6 +2531,9 @@ func dryRunVariableMessage(name string, present bool, current, next string) stri
 	}
 	if !present {
 		return fmt.Sprintf("Would add variable %s: %s", name, next)
+	}
+	if currentSensitive {
+		current = redactedVariableValue
 	}
 	return fmt.Sprintf("Would update variable %s: %s → %s", name, current, next)
 }
@@ -2570,7 +2584,7 @@ func convergeSecrets(ctx context.Context,
 				Action:    "add",
 				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
 			})
-			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, "", region))
+			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, false, "", region))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
 			actions = append(actions, ComponentAction{
 				Component: "var:" + forge.VarGCPRegion,

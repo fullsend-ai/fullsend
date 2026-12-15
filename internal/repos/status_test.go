@@ -613,7 +613,7 @@ func TestStatus_APIError(t *testing.T) {
 		},
 	}
 
-	fc.Errors["GetRepoVariable"] = fmt.Errorf("API rate limit exceeded")
+	fc.Errors["GetRepoVariableInfo"] = fmt.Errorf("API rate limit exceeded")
 
 	result, err := Status(context.Background(), m, newTestClientFactory(fc), 4, nil)
 	if err != nil {

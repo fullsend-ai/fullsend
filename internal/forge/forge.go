@@ -1089,6 +1089,9 @@ type Installation struct {
 type RepoVariable struct {
 	Value    string
 	FileType bool
+	// Masked reports whether the forge hides the value from job logs
+	// (GitLab CI/CD masked flag). GitHub variables are never masked.
+	Masked bool
 }
 
 // OrgVariable is a GitHub organization variable or an inherited GitLab group variable.
@@ -1479,8 +1482,9 @@ type Client interface {
 	// GetRepoVariable reads the wildcard definition on GitLab; a variable
 	// present only in a named environment is reported absent.
 	GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error)
-	// GetRepoVariableInfo returns stored contents and file-type metadata.
-	// On GitLab it uses the same wildcard lookup as GetRepoVariable.
+	// GetRepoVariableInfo returns stored contents, file-type metadata, and
+	// whether the forge masks the value from job logs. On GitLab it uses
+	// the same wildcard lookup as GetRepoVariable.
 	GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (RepoVariable, bool, error)
 	// ListRepoVariables inventories all repository-variable scopes on GitLab.
 	// Wildcard values win duplicate names, but a listed name alone does not

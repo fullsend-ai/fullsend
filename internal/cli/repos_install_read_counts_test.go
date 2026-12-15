@@ -59,6 +59,11 @@ func (c *installReadCounter) GetRepoVariable(ctx context.Context, owner, repo, n
 	return c.Client.GetRepoVariable(ctx, owner, repo, name)
 }
 
+func (c *installReadCounter) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
+	c.record("var:" + owner + "/" + repo + "/" + name)
+	return c.Client.GetRepoVariableInfo(ctx, owner, repo, name)
+}
+
 func (c *installReadCounter) RepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error) {
 	c.record("secret:" + owner + "/" + repo + "/" + name)
 	return c.Client.RepoSecretExists(ctx, owner, repo, name)
