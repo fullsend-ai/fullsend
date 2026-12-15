@@ -102,6 +102,14 @@ it.
    configuration layer sets. Widening the list is a safety relaxation under
    [ADR 0122](0122-declarative-repo-configuration.md).
 
+   fullsend reads the list from the default branch's `config.yaml`, where
+   a run reads its other settings today, so a target branch needs no
+   `config.yaml` of its own and its `.fullsend/` is never read. On GitLab,
+   where most agent jobs use the default branch's working tree, the run
+   checks the target branch out into its own folder, as the fix stage does
+   for a merge request's source branch, so the settings stay on the
+   default branch.
+
 2. **The work item names the branch.** fullsend takes the first of these
    that is present:
 
