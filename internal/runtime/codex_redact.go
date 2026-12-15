@@ -96,10 +96,17 @@ func (c *codexRedactingWriter) flushBuffer() error {
 // codexRedactJSONLine redacts every string value in one JSONL line, keys
 // excluded. A line that is not JSON is redacted as plain text rather than
 // passed through: an unparseable line is exactly where a truncated or hostile
-// payload would sit. A line can hold more than one value, or text after its
-// value: each JSON value is decoded and redacted on its own, so a secret
-// written with JSON escapes is still matched, the whitespace between values
-// is kept, and only a remainder that is not JSON is redacted as text.
+// payload would sit. A line that is one JSON value is decoded and redacted
+// value by value, so a secret written with JSON escapes is still matched.
+//
+// A line can also hold several values, or text after a value. Such a line is
+// split only after an object or array, whose closing bracket a secret does
+// not straddle: each is redacted as JSON and the whitespace between them is
+// kept. From the first piece that is not an object or array on (a number,
+// literal, string or text), the rest of the line is redacted as text in one
+// piece. Splitting there instead would let the decoder take "123" off
+// "123opaque-secret" and leave the text scan only the part that no longer
+// matches the registered value.
 func codexRedactJSONLine(line []byte) []byte {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return line
@@ -108,24 +115,42 @@ func codexRedactJSONLine(line []byte) []byte {
 	// Numbers stay verbatim: without this an exit_code or a token count would
 	// round-trip through float64 and could come back in exponent form.
 	dec.UseNumber()
-	var out []byte
-	pos := 0
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return []byte(redactSummary(string(line)))
+	}
+	end := int(dec.InputOffset())
+	if len(bytes.TrimSpace(line[end:])) == 0 {
+		return codexEncodeJSON(codexRedactValue(v))
+	}
+	if !codexIsContainer(v) {
+		return []byte(redactSummary(string(line)))
+	}
+	out := codexEncodeJSON(codexRedactValue(v))
 	for {
-		var v any
-		if err := dec.Decode(&v); err != nil {
-			return append(out, redactSummary(string(line[pos:]))...)
-		}
-		out = append(out, codexEncodeJSON(codexRedactValue(v))...)
-		off := int(dec.InputOffset())
-		rest := line[off:]
+		rest := line[end:]
 		next := bytes.TrimLeft(rest, " \t\r\n")
 		if len(next) == 0 {
 			return out
 		}
-		sep := rest[:len(rest)-len(next)]
-		out = append(out, sep...)
-		pos = off + len(sep)
+		var nv any
+		if err := dec.Decode(&nv); err != nil || !codexIsContainer(nv) {
+			return append(out, redactSummary(string(rest))...)
+		}
+		out = append(out, rest[:len(rest)-len(next)]...)
+		out = append(out, codexEncodeJSON(codexRedactValue(nv))...)
+		end = int(dec.InputOffset())
 	}
+}
+
+// codexIsContainer reports whether a decoded JSON value is an object or an
+// array, the values whose closing bracket marks a safe place to split a line.
+func codexIsContainer(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	}
+	return false
 }
 
 // codexEncodeJSON encodes v as compact JSON without HTML escaping: escaping

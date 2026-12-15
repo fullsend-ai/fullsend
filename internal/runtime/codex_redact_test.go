@@ -112,6 +112,38 @@ func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
 	}
 }
 
+// A registered secret that starts like a JSON number or literal is not split
+// by the decoder: the text scan sees it whole, alone or after an object.
+func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
+	secrets := []string{"123opaque-split-codex-line-value", "trueopaque-split-codex-line-value", "nullopaque-split-codex-line-value"}
+	for _, secret := range secrets {
+		require.True(t, security.RegisterRuntimeSecret(secret))
+	}
+	for _, secret := range secrets {
+		for name, line := range map[string]string{
+			"alone":                 secret,
+			"after an object":       `{"type":"message"}` + secret,
+			"after an object space": `{"type":"message"} ` + secret,
+			"between objects":       `{"type":"message"}` + secret + `{"b":"y"}`,
+		} {
+			t.Run(secret[:4]+"/"+name, func(t *testing.T) {
+				got := string(codexRedactJSONLine([]byte(line)))
+				assert.NotContains(t, got, secret)
+				assert.NotContains(t, got, "opaque-split-codex-line-value")
+			})
+		}
+	}
+}
+
+// A line that is one value of any type is still redacted as JSON: a secret
+// written with JSON escapes in a top-level string is matched.
+func TestCodexRedactJSONLine_RedactsASingleTopLevelString(t *testing.T) {
+	const secret = "opaque-top-level-string-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	got := string(codexRedactJSONLine([]byte(`"\u006f` + secret[1:] + `"`)))
+	assert.NotContains(t, got, secret[1:])
+}
+
 // The whitespace between values and the text after them are kept, and
 // HTML characters are not escaped, so a re-encoded line does not grow.
 func TestCodexRedactJSONLine_KeepsLayoutAndHTML(t *testing.T) {
