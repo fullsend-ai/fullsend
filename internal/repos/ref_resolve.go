@@ -18,8 +18,11 @@ type RefResolver struct {
 	client forge.Client
 	owner  string
 	repo   string
-	mu     sync.Mutex
-	cache  map[string]string
+	// anonymous marks a resolver whose client carries no credentials
+	// (NewAnonymousRefResolver).
+	anonymous bool
+	mu        sync.Mutex
+	cache     map[string]string
 	// others holds the resolvers ForRepo derived from this one, keyed by
 	// lower-cased owner/repo, so repositories sharing a source share a
 	// cache. Only set on a resolver created by NewRefResolver.
@@ -37,6 +40,17 @@ func NewRefResolver(client forge.Client) *RefResolver {
 		cache:  make(map[string]string),
 		others: make(map[string]*RefResolver),
 	}
+}
+
+// NewAnonymousRefResolver creates a resolver bound to fullsend-ai/fullsend
+// that uses client, a GitHub client without credentials, to read public
+// workflow repositories. Its requests fail at once on a rate limit instead
+// of waiting for the unauthenticated quota to reset, so the caller can
+// report the limit (#10512).
+func NewAnonymousRefResolver(client forge.Client) *RefResolver {
+	r := NewRefResolver(client)
+	r.anonymous = true
+	return r
 }
 
 // ForRepo returns a resolver bound to the owner/repo slug that shares r's
@@ -59,7 +73,7 @@ func (r *RefResolver) ForRepo(slug string) *RefResolver {
 	if other, ok := r.others[key]; ok {
 		return other
 	}
-	other := &RefResolver{client: r.client, owner: owner, repo: repo, cache: make(map[string]string)}
+	other := &RefResolver{client: r.client, owner: owner, repo: repo, anonymous: r.anonymous, cache: make(map[string]string)}
 	r.others[key] = other
 	return other
 }
@@ -78,6 +92,15 @@ func (r *RefResolver) Repo() string {
 	return r.owner + "/" + r.repo
 }
 
+// requestContext returns the context for an upstream request: an anonymous
+// resolver's requests do not wait out a rate limit.
+func (r *RefResolver) requestContext(ctx context.Context) context.Context {
+	if r.anonymous {
+		return forge.WithoutRateLimitWait(ctx)
+	}
+	return ctx
+}
+
 // Resolve resolves ref to a commit SHA on the bound repository. If ref
 // is already a SHA it is returned unchanged. Tags are tried first, then
 // branches. If resolution fails, ref is returned as-is (graceful
@@ -94,9 +117,10 @@ func (r *RefResolver) Resolve(ctx context.Context, ref string) string {
 	}
 	r.mu.Unlock()
 
-	sha, err := r.client.GetRef(ctx, r.owner, r.repo, "tags/"+ref)
+	reqCtx := r.requestContext(ctx)
+	sha, err := r.client.GetRef(reqCtx, r.owner, r.repo, "tags/"+ref)
 	if err != nil {
-		sha, err = r.client.GetRef(ctx, r.owner, r.repo, "heads/"+ref)
+		sha, err = r.client.GetRef(reqCtx, r.owner, r.repo, "heads/"+ref)
 	}
 
 	r.mu.Lock()
@@ -117,7 +141,7 @@ func (r *RefResolver) IsAncestor(ctx context.Context, potentialAncestor, descend
 	if potentialAncestor == descendant {
 		return true, nil
 	}
-	status, err := r.client.CompareCommits(ctx, r.owner, r.repo, potentialAncestor, descendant)
+	status, err := r.client.CompareCommits(r.requestContext(ctx), r.owner, r.repo, potentialAncestor, descendant)
 	if err != nil {
 		return false, fmt.Errorf("ancestor check %s...%s: %w", potentialAncestor, descendant, err)
 	}
@@ -128,5 +152,5 @@ func (r *RefResolver) IsAncestor(ctx context.Context, potentialAncestor, descend
 
 // getFileAtRef reads path at ref from the bound repository.
 func (r *RefResolver) getFileAtRef(ctx context.Context, path, ref string) ([]byte, error) {
-	return r.client.GetFileContentAtRef(ctx, r.owner, r.repo, path, ref)
+	return r.client.GetFileContentAtRef(r.requestContext(ctx), r.owner, r.repo, path, ref)
 }

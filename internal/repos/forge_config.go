@@ -64,6 +64,16 @@ type ForgeClientFactory interface {
 	ConfigFor(forgeName string) (ForgeConfig, error)
 }
 
+// AnonymousUpstreamClientFactory is implemented by a ForgeClientFactory
+// that can build a GitHub client without credentials. When no GitHub
+// client is configured, the configuration schema of a pinned fullsend_ref
+// is looked up through it on the public workflow repository (#10512).
+type AnonymousUpstreamClientFactory interface {
+	// AnonymousUpstreamClient returns an unauthenticated GitHub client,
+	// or nil when none can be built.
+	AnonymousUpstreamClient() forge.Client
+}
+
 // GitHubForgeConfig returns the ForgeConfig for GitHub repositories.
 // GitHub Actions workflow files live under .github/workflows/ and use
 // the "uses: owner/repo/.github/workflows/file@ref" syntax.

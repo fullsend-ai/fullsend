@@ -296,12 +296,21 @@ The pinned ref is looked up only when the managed configuration or the
 installed file declares `tracker`, `create_issues`, a `harness:` block on an
 agent entry, `entity_sources`, an entity connection or an agent entry's
 `entities:` bindings, the only settings that known schemas read differently.
-Looking it up needs the upstream GitHub client.
-When the ref or its schema cannot be determined (the ref does not resolve, no
-upstream client is available, or the ref declares a schema version this CLI
-does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
-repository with the ref and the reason, and `repos status` reports
-compatibility as `unknown`.
+The lookup uses the upstream GitHub client. Without a GitHub token (for
+example, a GitLab-only install), the CLI reads the workflow repository
+anonymously, which works for fullsend-ai/fullsend and any public fork.
+Unauthenticated GitHub API requests share a quota of 60 per hour per IP
+address.
+When the ref or its schema cannot be determined (the ref does not resolve, the
+repository is not readable without credentials, the anonymous lookup is rate
+limited, or the ref declares a schema version this CLI does not know), install
+leaves `.fullsend/config.yaml` unchanged and fails that repository with the ref
+and the reason, and `repos status` reports compatibility as `unknown`. Set
+`GH_TOKEN` or `GITHUB_TOKEN` (or run `gh auth login`) to resolve a pin on a
+private fork or to avoid the shared quota. To proceed without resolving the
+pin, unset `fullsend_ref` (or, without a `github.fullsend_repo` fork, set it to
+the running release's tag), or remove
+the settings listed above from the managed configuration.
 
 ### Pinned workflow templates
 

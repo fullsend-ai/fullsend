@@ -37,7 +37,15 @@ type managedConfigSchema struct {
 	// Unknown is the reason the schema could not be determined; when set,
 	// managed configuration is neither rendered nor reported as current.
 	Unknown string
+	// Release is the running release's tag (or ref) that fullsend_ref can
+	// be set to instead of the pin, named in unknownError. It is set only
+	// with Unknown, and only when that release skips the lookup.
+	Release string
 }
+
+// githubTokenHint tells the user how to configure the upstream GitHub
+// client.
+const githubTokenHint = "set GH_TOKEN or GITHUB_TOKEN, or run gh auth login"
 
 // version returns the selected schema version.
 func (s managedConfigSchema) version() int {
@@ -47,12 +55,39 @@ func (s managedConfigSchema) version() int {
 	return s.Version
 }
 
-// unknownError returns the error reported when the schema is unknown, or nil.
+// unknownError returns the error reported when the schema is unknown, or
+// nil. It names the ways to proceed without resolving the pin: follow the
+// running release, whose schema is the binary's, or drop the settings
+// whose shape depends on the schema (config.ManagedConfigSchemaDependent).
 func (s managedConfigSchema) unknownError() error {
 	if s.Unknown == "" {
 		return nil
 	}
-	return fmt.Errorf("configuration schema of fullsend_ref %q is unknown: %s; %s was left unchanged", s.Ref, s.Unknown, preset.OverlayPath)
+	follow := "unset fullsend_ref"
+	if s.Release != "" {
+		follow += fmt.Sprintf(" or set it to this fullsend's release %q", s.Release)
+	}
+	return fmt.Errorf("configuration schema of fullsend_ref %q is unknown: %s; %s was left unchanged "+
+		"(to proceed without resolving the pin, %s, or remove tracker, create_issues, agents harness: blocks "+
+		"and entity-source settings from the managed configuration)",
+		s.Ref, s.Unknown, preset.OverlayPath, follow)
+}
+
+// managedConfigSchemaResolver returns the resolver that looks up the
+// configuration schema of pinned refs: authenticated, the resolver built
+// from the GitHub client, when there is one; otherwise an anonymous
+// resolver from clients, when it can build one, so a public workflow
+// repository is still read (#10512). It returns nil when neither exists.
+func managedConfigSchemaResolver(clients ForgeClientFactory, authenticated *RefResolver) *RefResolver {
+	if authenticated != nil {
+		return authenticated
+	}
+	if f, ok := clients.(AnonymousUpstreamClientFactory); ok {
+		if client := f.AnonymousUpstreamClient(); client != nil {
+			return NewAnonymousRefResolver(client)
+		}
+	}
+	return nil
 }
 
 // selectManagedConfigSchema returns the configuration schema to render and
@@ -89,14 +124,24 @@ func pinnedFullsendRef(workflowRepo, fullsendRef, upstreamRef, upstreamTag strin
 // config.ManagedConfigSchemaDeclarationPath is used, and a ref without that
 // file is legacy unless it contains trackerMappingCommit. Anything that
 // cannot be determined, including a ref that does not exist, is reported as
-// unknown, never guessed.
-func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) managedConfigSchema {
+// unknown, never guessed. An anonymous resolver's failure is reported as a
+// rate limit or an unreadable repository when that is the cause
+// (anonymousLookupFailure).
+func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) (s managedConfigSchema) {
 	if !pinnedFullsendRef(resolver.workflowRepo(), fullsendRef, upstreamRef, upstreamTag) {
 		return managedConfigSchema{}
 	}
-	s := managedConfigSchema{Ref: fullsendRef}
+	s = managedConfigSchema{Ref: fullsendRef}
+	defer func() {
+		if s.Unknown != "" && isCanonicalWorkflowRepo(resolver.workflowRepo()) {
+			s.Release = upstreamTag
+			if s.Release == "" {
+				s.Release = upstreamRef
+			}
+		}
+	}()
 	if resolver == nil {
-		s.Unknown = "resolving the ref requires an upstream GitHub client, and none is available"
+		s.Unknown = "resolving the ref requires an upstream GitHub client, and none is available; " + githubTokenHint
 		return s
 	}
 	commit := resolver.Resolve(ctx, fullsendRef)
@@ -116,6 +161,10 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 		s.Version = v
 		return s
 	case !forge.IsNotFound(err):
+		if reason := anonymousLookupFailure(ctx, resolver, err); reason != "" {
+			s.Unknown = reason
+			return s
+		}
 		s.Unknown = fmt.Sprintf("reading %s: %v", config.ManagedConfigSchemaDeclarationPath, err)
 		return s
 	}
@@ -123,6 +172,10 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 	// not exist, which the comparison reports as an error.
 	hasMapping, err := resolver.IsAncestor(ctx, trackerMappingCommit, commit)
 	if err != nil {
+		if reason := anonymousLookupFailure(ctx, resolver, err); reason != "" {
+			s.Unknown = reason
+			return s
+		}
 		s.Unknown = fmt.Sprintf("the ref cannot be resolved or compared on %s: %v", resolver.Repo(), err)
 		return s
 	}
@@ -132,6 +185,41 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 		s.Version = config.ManagedConfigSchemaLegacy
 	}
 	return s
+}
+
+// anonymousLookupFailure returns why an anonymous resolver's schema lookup
+// failed with err when the cause is not the ref: GitHub rate-limited the
+// unauthenticated requests, or the repository is not readable without
+// credentials (private, or absent). RefResolver.Resolve hides both behind
+// an unresolved ref, so a repository read tells them apart; it is made only
+// on this failure path. It returns "" for an authenticated resolver, and
+// when the repository is readable, so the ref itself is the problem.
+func anonymousLookupFailure(ctx context.Context, resolver *RefResolver, err error) string {
+	if !resolver.anonymous {
+		return ""
+	}
+	if forge.IsRateLimited(err) {
+		return anonymousRateLimitReason(resolver, err)
+	}
+	_, repoErr := resolver.client.GetRepo(resolver.requestContext(ctx), resolver.owner, resolver.repo)
+	switch {
+	case repoErr == nil:
+		return ""
+	case forge.IsRateLimited(repoErr):
+		return anonymousRateLimitReason(resolver, repoErr)
+	case forge.IsNotFound(repoErr):
+		return fmt.Sprintf("%s is not readable without credentials (it may be private, or may not exist); "+
+			"configure a GitHub client to resolve pins on it: %s", resolver.Repo(), githubTokenHint)
+	}
+	return ""
+}
+
+// anonymousRateLimitReason reports that GitHub rate-limited an anonymous
+// resolver's request on its repository with err.
+func anonymousRateLimitReason(resolver *RefResolver, err error) string {
+	return fmt.Sprintf("GitHub rate-limited the unauthenticated lookup on %s (%v); "+
+		"configure a GitHub client, whose quota is not shared per IP address (%s), or retry after the limit resets",
+		resolver.Repo(), err, githubTokenHint)
 }
 
 // checkManagedConfigCompatibility records in status whether the installed

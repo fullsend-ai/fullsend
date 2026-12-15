@@ -951,6 +951,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	if ghFC, ghErr := clients.ConfigFor(ForgeGitHub); ghErr == nil {
 		refResolver = NewRefResolver(ghFC.Client)
 	}
+	// Pinned configuration schemas are looked up anonymously when there
+	// is no GitHub client (#10512).
+	schemaResolver := managedConfigSchemaResolver(clients, refResolver)
 
 	// Phase 1: parallel discovery — probe all repos.
 
@@ -1308,7 +1311,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				installedOverlay = data
 				d.overlay = &overlaySnapshot{data: data, found: found}
 			}
-			d.resolved.ConfigSchema = selectManagedConfigSchema(ctx, d.resolved, installedOverlay, cfg.UpstreamRef, cfg.UpstreamTag, refResolver.ForRepo(d.resolved.FullsendRepo))
+			d.resolved.ConfigSchema = selectManagedConfigSchema(ctx, d.resolved, installedOverlay, cfg.UpstreamRef, cfg.UpstreamTag, schemaResolver.ForRepo(d.resolved.FullsendRepo))
 			body, _, configErr := desiredManagedConfig(d.resolved)
 			if configErr != nil {
 				result.Results[i] = ConvergeResult{
