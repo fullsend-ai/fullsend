@@ -2352,18 +2352,22 @@ write the manifest:
   `origin` of a connection or entity source (`translated` before the
   migration, `explicit` after it), or reaches `config` in a way the command
   cannot check statically, such as `config['tracker']`, a computed key, or the
-  whole map. Only `overlays[].when` is examined, so other harness text that
-  merely mentions config or tracker does not block the migration. Rewrite the
+  whole map. The condition is parsed with the same CEL environment the
+  runtime uses, and only `overlays[].when` is examined, so other harness text,
+  a string literal such as `"config.tracker"`, or an unrelated event field
+  such as `event.origin` does not block the migration. (A condition that does
+  not compile is judged on its raw text.) Rewrite the
   condition first. To identify a Jira event, use
   `event.source.system == "jira"`; to condition on configuration, use
   `config.connections` or `config.entity_sources` without their `origin`. The
   command does not rewrite expressions.
-- **Forgejo repositories.** A Forgejo repository is configured from
-  `defaults.config` and the default `config_base` preset only. Each repository
-  declared under `forgejo.instances` is checked like a GitHub or GitLab entry:
-  its preset must be readable and free of `tracker`, its overlays must pass
-  the check above, and its effective behavior must be unchanged. A migration
-  whose effect on a Forgejo repository cannot be verified is refused.
+- **Forgejo repositories.** `repos install` configures a Forgejo repository
+  from `defaults.config` only; it does not use a `config_base` preset. Each
+  repository declared under `forgejo.instances` is checked like a GitHub or
+  GitLab entry, except that no preset is loaded for it: an unreadable preset or
+  one that declares `tracker` does not block the migration of a Forgejo
+  repository. Its overlays must pass the check above, and its effective
+  behavior must be unchanged.
 - **Multiple YAML documents.** The manifest file contains more than one YAML
   document. Only the first is the manifest, and a rewrite could lose the
   rest. Move the other documents out of the file.

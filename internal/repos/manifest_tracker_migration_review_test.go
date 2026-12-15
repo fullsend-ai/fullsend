@@ -2,6 +2,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -38,6 +39,29 @@ func TestConditionDependsOnTracker(t *testing.T) {
 		`config.connections.github.url.startsWith("https://")`:            false,
 		`has(config.connections.github) && has(config.entity_sources)`:    false,
 		`config.connections.github.kind == "github" && has(config.forge)`: false,
+		// Text inside a string literal and fields of other variables are not
+		// reads of config or origin.
+		`event.title == "config.tracker"`:                                   false,
+		`event.title.contains("config") && runtime.forge == "github"`:       false,
+		`event.config.tracker == "x"`:                                       false,
+		`event.origin == "translated"`:                                      false,
+		`event.labels.exists(config, config == "tracker")`:                  false,
+		`config.connections.github.kind == "origin"`:                        false,
+		`has(config.connections.github) && event.origin == "explicit"`:      false,
+		`event.body.contains("config['tracker']") && has(config.forge)`:     false,
+		`config.forge == "config.tracker"`:                                  false,
+		`has(config.connections.github.origin)`:                             true,
+		`has(config.tracker) && event.title == "config.forge"`:              true,
+		`config.connections.github.allowed_targets.orgs[0] == "acme"`:       true,
+		`[config].size() > 0`:                                               true,
+		`event.labels.exists(l, config[l] == 1)`:                            true,
+		`event.labels.exists(config, true) || has(config.tracker)`:          true,
+		`has(config.roles) ? config.connections : null`:                     true,
+		`config.connections.github.kind == "x" ? config : null`:             true,
+		`config.connections.github.allowed_targets.orgs.exists(o, o == "")`: false,
+		`config.connections.exists(k, k == "github")`:                       true,
+		`this is not valid CEL about config`:                                true,
+		`this is not valid CEL`:                                             false,
 	} {
 		assert.Equal(t, want, conditionDependsOnTracker(expr), expr)
 	}
@@ -71,6 +95,41 @@ github:
 	require.NoError(t, err)
 	assert.Empty(t, res.Blockers)
 	assert.NotEmpty(t, res.Layers)
+}
+
+func TestMigrateManifestTracker_StringLiteralsAndEventFieldsDoNotRefuse(t *testing.T) {
+	for name, when := range map[string]string{
+		"string literal":    `'event.title == "config.tracker origin"'`,
+		"event config":      `'event.config.tracker == "x" && event.origin == "y"'`,
+		"literal in method": `'event.body.contains("config[\"tracker\"]")'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			manifest := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  config:
+    tracker:
+      github: {}
+  repos:
+    - name: acme/api
+      config:
+        agents:
+          - name: triage
+            harness:
+              overlays:
+                - when: ` + when + `
+                  env:
+                    sandbox:
+                      X: y
+`
+			res, _, err := migrateTracker(t, manifest, TrackerMigrationOptions{})
+			require.NoError(t, err)
+			assert.Empty(t, res.Blockers)
+			assert.NotEmpty(t, res.Layers)
+		})
+	}
 }
 
 func TestMigrateManifestTracker_RefusesOriginAndComputedConditions(t *testing.T) {
@@ -155,8 +214,9 @@ func TestMigrateManifestTracker_VerifiesForgejoRepositories(t *testing.T) {
       repos:
         - name: org/app
 `
-	// An unreadable config_base means the effective behavior of the
-	// Forgejo repository cannot be verified, so the migration is refused.
+	// Forgejo installs defaults.config only and never reads a config_base
+	// preset, so the defaults preset is not loaded for a Forgejo-only fleet
+	// and cannot block it, even when it is unreadable or declares tracker.
 	const withPreset = `version: 1
 defaults:
   inference:
@@ -167,14 +227,21 @@ defaults:
     tracker:
       github: {}
 ` + forgejo
-	assertRefused(t, withPreset, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
-		return nil, context.DeadlineExceeded
-	}}, `forgejo.instances["home"].repos["org/app"]: config_base "https://presets.example.com/base.yaml" cannot be read`)
-
-	// A preset that declares tracker is refused for the Forgejo repository too.
-	assertRefused(t, withPreset, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
-		return []byte("tracker:\n  gitlab: {}\n"), nil
-	}}, `forgejo.instances["home"].repos["org/app"]: config_base "https://presets.example.com/base.yaml" declares tracker settings`)
+	for name, load := range map[string]func(context.Context, string, string) ([]byte, error){
+		"unreadable": func(context.Context, string, string) ([]byte, error) { return nil, context.DeadlineExceeded },
+		"tracker":    func(context.Context, string, string) ([]byte, error) { return []byte("tracker:\n  gitlab: {}\n"), nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, path, err := migrateTracker(t, withPreset, TrackerMigrationOptions{Write: true, LoadPreset: func(ctx context.Context, source, hash string) ([]byte, error) {
+				t.Errorf("the config_base preset %q is not used by Forgejo and must not be loaded", source)
+				return load(ctx, source, hash)
+			}})
+			require.NoError(t, err)
+			assert.Empty(t, res.Blockers)
+			assert.True(t, res.Written)
+			assert.NotContains(t, readFile(t, path), "tracker:")
+		})
+	}
 
 	// Without a preset the same defaults migrate and resolve identically.
 	const plain = `version: 1
@@ -190,6 +257,75 @@ defaults:
 	assert.Empty(t, res.Blockers)
 	assert.True(t, res.Written)
 	assert.NotContains(t, readFile(t, path), "tracker:")
+}
+
+// A mixed fleet whose GitHub and GitLab repositories do not use the defaults
+// preset (it is disabled for them) must migrate its Forgejo repositories even
+// though that preset is unavailable: Forgejo does not consume it.
+func TestMigrateManifestTracker_MixedFleetUnusedPresetDoesNotBlockForgejo(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://presets.example.com/base.yaml
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+      config_base:
+        source: none
+gitlab:
+  url: https://gitlab.example.com
+  repos:
+    - name: group/project
+      config_base:
+        source: none
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: org/app
+`
+	res, path, err := migrateTracker(t, manifest, TrackerMigrationOptions{Write: true, LoadPreset: func(_ context.Context, source, _ string) ([]byte, error) {
+		t.Errorf("preset %q must not be loaded: no repository that consumes it inherits a migrated layer", source)
+		return nil, errors.New("unavailable")
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, res.Blockers)
+	assert.True(t, res.Written)
+	assert.NotContains(t, readFile(t, path), "tracker:")
+}
+
+// The preset is still checked for the repositories that consume it: only the
+// Forgejo repository skips it.
+func TestMigrateManifestTracker_MixedFleetStillChecksPresetForGitHub(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: https://presets.example.com/base.yaml
+  config:
+    tracker:
+      github: {}
+github:
+  repos:
+    - name: acme/api
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: org/app
+`
+	res := assertRefused(t, manifest, TrackerMigrationOptions{LoadPreset: func(context.Context, string, string) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}}, `github.repos["acme/api"]: config_base "https://presets.example.com/base.yaml" cannot be read`)
+	assert.NotContains(t, blockersText(res), "forgejo.instances")
 }
 
 func TestMigrateManifestTracker_URLManifestHidesCredentials(t *testing.T) {

@@ -14,9 +14,11 @@ import (
 	"strconv"
 	"strings"
 
+	celast "github.com/google/cel-go/common/ast"
 	"gopkg.in/yaml.v3"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 )
 
 // This file implements `fullsend repos migrate-tracker` (#9885): it moves
@@ -443,6 +445,12 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 		}
 		owner, repo, _ := strings.Cut(entry.Name, "/")
 		resolved := before.ResolveConfigForEntry(owner, repo, forgeName, entry)
+		if forgeName == ForgeForgejo {
+			// Forgejo installs defaults.config only (desiredForgejoConfig)
+			// and never reads a config_base preset, so a preset is neither
+			// loaded nor able to block the migration.
+			resolved.Config, resolved.ConfigHash = "", ""
+		}
 
 		var preset []byte
 		if resolved.Config != "" {
@@ -516,9 +524,9 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 			checkRepo(forgeName, label, entry, func() RepoEntry { return after.PlatformFor(forgeName).Repos[i] }, layers)
 		}
 	}
-	// A Forgejo repository is configured from defaults.config and the
-	// defaults config_base preset only: it has no forge section or entry
-	// config. Its effective behavior is verified like any other
+	// A Forgejo repository is configured from defaults.config only: it has
+	// no forge section or entry config, and its install does not use a
+	// config_base preset. Its effective behavior is verified like any other
 	// repository's, so a migrated defaults.config is never approved on the
 	// strength of the GitHub and GitLab entries alone.
 	if before.Forgejo != nil {
@@ -659,10 +667,6 @@ func yamlReferencesTracker(n *yaml.Node, seen map[*yaml.Node]bool) bool {
 	return false
 }
 
-// conditionConfigAccessRE matches one use of the config variable followed
-// by a literal field selection, config.<field>.
-var conditionConfigAccessRE = regexp.MustCompile(`\bconfig\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)`)
-
 // conditionSafeConfigFields are the config fields whose value is the same
 // before and after migration. config.connections and config.entity_sources
 // are safe only when the expression does not read their origin.
@@ -672,8 +676,6 @@ var conditionSafeConfigFields = map[string]bool{
 	"connections": true, "entity_sources": true,
 }
 
-var originWordRE = regexp.MustCompile(`\borigin\b`)
-
 // conditionDependsOnTracker reports whether the CEL expression expr can
 // evaluate differently once tracker is migrated to connections and
 // entity_sources: it reads config.tracker (a legacy-only variable), observes
@@ -681,67 +683,148 @@ var originWordRE = regexp.MustCompile(`\borigin\b`)
 // explicit after), or reaches config in a way that cannot be resolved
 // statically (a computed key, an index, or the whole map), so independence
 // cannot be established.
+//
+// The expression is parsed in the overlay environment the runtime evaluates
+// it in, so text inside a string literal or a field of another variable
+// (event.config, event.origin) is not a read of config. An expression that
+// does not compile is judged on its raw text, conservatively.
 func conditionDependsOnTracker(expr string) bool {
-	if !configWordRE.MatchString(expr) {
-		return false
+	env, err := harness.NewOverlayEnv()
+	if err != nil {
+		return configWordRE.MatchString(expr)
 	}
-	// Every use of config must be a literal field selection of a safe
-	// field: any other use (config['tracker'], config[k], 'tracker' in
-	// config, has(config), a bare config) is refused.
-	selected := conditionConfigAccessRE.FindAllStringIndex(expr, -1)
-	if len(selected) != len(configWordRE.FindAllStringIndex(expr, -1)) {
-		return true
+	checked, issues := env.Compile(strings.TrimSpace(expr))
+	if issues != nil && issues.Err() != nil {
+		return configWordRE.MatchString(expr)
 	}
-	usesEntityConfig := false
-	for _, m := range conditionConfigAccessRE.FindAllStringSubmatchIndex(expr, -1) {
-		field := expr[m[2]:m[3]]
-		if !conditionSafeConfigFields[field] {
-			return true
-		}
-		if field != "connections" && field != "entity_sources" {
-			continue
-		}
-		usesEntityConfig = true
-		if entityConfigAccessReadsAggregate(expr, m[0], m[1]) {
-			return true
-		}
-	}
-	return usesEntityConfig && originWordRE.MatchString(expr)
+	return celExprDependsOnTracker(checked.NativeRep().Expr(), map[string]bool{})
 }
 
-// conditionSelectionChainRE matches a run of literal field selections,
-// .a.b.c, directly after an expression.
-var conditionSelectionChainRE = regexp.MustCompile(`^(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*`)
-
-// conditionHasPrefixRE and conditionCloseParenRE detect an expression that is
-// the whole argument of has(...), a presence test that never reads a value.
-var (
-	conditionHasPrefixRE  = regexp.MustCompile(`\bhas\s*\(\s*$`)
-	conditionCloseParenRE = regexp.MustCompile(`^\s*\)`)
-)
-
-// entityConfigAccessReadsAggregate reports whether the use of
-// config.connections or config.entity_sources spanning expr[start:end] may
-// read origin without naming it: indexing the result (a computed key such as
-// ["ori" + "gin"]), a method call or macro on a map, or reading an entry or
-// the whole map as a value. Only a literal selection of a field of one entry,
-// config.connections.<name>.<field>, or a has(...) presence test of the map
-// or an entry is accepted; origin itself is refused by the caller.
-func entityConfigAccessReadsAggregate(expr string, start, end int) bool {
-	chain := conditionSelectionChainRE.FindString(expr[end:])
-	rest := strings.TrimLeft(expr[end+len(chain):], " \t\r\n")
-	if strings.HasPrefix(rest, "[") {
-		return true
+// celExprDependsOnTracker walks e. scope holds the comprehension variables
+// that shadow a global of the same name.
+func celExprDependsOnTracker(e celast.Expr, scope map[string]bool) bool {
+	switch e.Kind() {
+	case celast.IdentKind:
+		// A bare use of the global config (not the operand of a field
+		// selection) exposes the whole map.
+		return isGlobalConfigIdent(e, scope)
+	case celast.SelectKind:
+		if fields, ok := configSelectionChain(e, scope); ok {
+			return configSelectionDependsOnTracker(fields, e.AsSelect().IsTestOnly())
+		}
+		return celExprDependsOnTracker(e.AsSelect().Operand(), scope)
+	case celast.CallKind:
+		c := e.AsCall()
+		if c.FunctionName() == "_[_]" && len(c.Args()) == 2 {
+			// Indexing the result of config.connections or
+			// config.entity_sources reaches origin by a computed key.
+			if fields, ok := configSelectionChain(c.Args()[0], scope); ok && entityConfigField(fields[0]) {
+				return true
+			}
+		}
+		if c.IsMemberFunction() && celExprDependsOnTracker(c.Target(), scope) {
+			return true
+		}
+		for _, a := range c.Args() {
+			if celExprDependsOnTracker(a, scope) {
+				return true
+			}
+		}
+	case celast.ListKind:
+		for _, el := range e.AsList().Elements() {
+			if celExprDependsOnTracker(el, scope) {
+				return true
+			}
+		}
+	case celast.MapKind:
+		for _, entry := range e.AsMap().Entries() {
+			m := entry.AsMapEntry()
+			if celExprDependsOnTracker(m.Key(), scope) || celExprDependsOnTracker(m.Value(), scope) {
+				return true
+			}
+		}
+	case celast.StructKind:
+		for _, entry := range e.AsStruct().Fields() {
+			if celExprDependsOnTracker(entry.AsStructField().Value(), scope) {
+				return true
+			}
+		}
+	case celast.ComprehensionKind:
+		c := e.AsComprehension()
+		if celExprDependsOnTracker(c.IterRange(), scope) || celExprDependsOnTracker(c.AccuInit(), scope) {
+			return true
+		}
+		inner := make(map[string]bool, len(scope)+3)
+		for k := range scope {
+			inner[k] = true
+		}
+		for _, v := range []string{c.IterVar(), c.IterVar2(), c.AccuVar()} {
+			if v != "" {
+				inner[v] = true
+			}
+		}
+		return celExprDependsOnTracker(c.LoopCondition(), inner) ||
+			celExprDependsOnTracker(c.LoopStep(), inner) ||
+			celExprDependsOnTracker(c.Result(), inner)
 	}
-	selections := strings.Count(chain, ".")
-	if strings.HasPrefix(rest, "(") {
-		// The last selection is a method call, not a field.
-		selections--
-	}
-	if selections >= 2 {
+	return false
+}
+
+// isGlobalConfigIdent reports whether e names the global config variable
+// rather than a comprehension variable called config. cel-go keeps a leading
+// dot on a global reference that a comprehension variable shadows.
+func isGlobalConfigIdent(e celast.Expr, scope map[string]bool) bool {
+	if e.Kind() != celast.IdentKind {
 		return false
 	}
-	return !(conditionHasPrefixRE.MatchString(expr[:start]) && conditionCloseParenRE.MatchString(rest))
+	name := e.AsIdent()
+	if name == ".config" {
+		return true
+	}
+	return name == "config" && !scope["config"]
+}
+
+// configSelectionChain resolves a run of field selections rooted at the
+// global config variable, config.a.b.c, into its field names. It reports false
+// when e is not such a chain.
+func configSelectionChain(e celast.Expr, scope map[string]bool) ([]string, bool) {
+	var rev []string
+	for e.Kind() == celast.SelectKind {
+		sel := e.AsSelect()
+		rev = append(rev, sel.FieldName())
+		e = sel.Operand()
+	}
+	if len(rev) == 0 || !isGlobalConfigIdent(e, scope) {
+		return nil, false
+	}
+	slices.Reverse(rev)
+	return rev, true
+}
+
+// entityConfigField reports whether field is config.connections or
+// config.entity_sources, whose entries carry an origin.
+func entityConfigField(field string) bool {
+	return field == "connections" || field == "entity_sources"
+}
+
+// configSelectionDependsOnTracker judges one literal selection config.<fields>.
+// Only a safe top-level field is accepted. Within connections and
+// entity_sources, origin is refused wherever it is named, and so is reading
+// the map or one entry as a value, which could reach origin without naming it;
+// only a field of one entry, config.connections.<name>.<field>, or a has(...)
+// presence test of the map or an entry is accepted. testOnly marks the has
+// test, which never reads a value.
+func configSelectionDependsOnTracker(fields []string, testOnly bool) bool {
+	if !conditionSafeConfigFields[fields[0]] {
+		return true
+	}
+	if !entityConfigField(fields[0]) {
+		return false
+	}
+	if slices.Contains(fields, "origin") {
+		return true
+	}
+	return !testOnly && len(fields) < 3
 }
 
 // trackerBehavior is the tracker-dependent behavior of one repository's
