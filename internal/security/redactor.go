@@ -258,7 +258,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 			secret := current[start:end]
 			if p.name == "json_field" && (isExemptJSONField(current, loc[0], loc[1], secret) ||
-				g == jsonFieldBareGroup && jsonNumberValue.MatchString(secret)) {
+				g == jsonFieldBareGroup && isExemptJSONNumber(current[loc[0]:start], secret)) {
 				continue
 			}
 			masked := mask(secret)
@@ -338,10 +338,37 @@ var authorPathValue = regexp.MustCompile(`^/[A-Za-z0-9_./-]{9,}$`)
 const jsonFieldBareGroup = 3
 
 // jsonNumberValue matches an unquoted value that is a JSON number, such as
-// a token count under "input_tokens". The json_field rule leaves it: masking
-// it in text would break the JSON around it, and a credential that is only
-// digits is rare. A quoted value of digits is still masked.
+// a token count under "input_tokens".
 var jsonNumberValue = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+
+// nonCountKeyWords are the words that keep a key from naming a token count.
+// A number under a key with one of them can be a credential that is only
+// digits, so it is masked.
+var nonCountKeyWords = regexp.MustCompile(`(?i)password|passwd|secret|credential|key|auth|cookie`)
+
+// isExemptJSONNumber reports whether a bare json_field value is left unmasked:
+// it is a JSON number, the separator is ':' and the key names a token count
+// (it contains "token" and none of the words in nonCountKeyWords). Masking such
+// a count in text would break the JSON around it. A number after '=' is not
+// JSON, and a number under a password, secret, credential, key, auth or cookie
+// key may be a credential, so those stay masked. A quoted value of digits is
+// masked too. keyAndSep is the match text before the value: the quoted key, then
+// the separator.
+func isExemptJSONNumber(keyAndSep, secret string) bool {
+	if !jsonNumberValue.MatchString(secret) {
+		return false
+	}
+	keyAndSep = strings.TrimRight(keyAndSep, " \t\r\n")
+	if len(keyAndSep) < 3 || keyAndSep[len(keyAndSep)-1] != ':' {
+		return false
+	}
+	key := strings.TrimRight(keyAndSep[:len(keyAndSep)-1], " \t\r\n")
+	if len(key) < 2 {
+		return false
+	}
+	key = key[1 : len(key)-1]
+	return strings.Contains(strings.ToLower(key), "token") && !nonCountKeyWords.MatchString(key)
+}
 
 // isExemptJSONKey reports whether a json_field match has the key "author",
 // in any case. "author" contains the trigger word "auth" but names a

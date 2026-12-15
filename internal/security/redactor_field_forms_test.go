@@ -30,6 +30,14 @@ func TestSecretRedactor_JSONFieldForms(t *testing.T) {
 		"cookie key":                       {`{"cookie": "` + v + `"}`, `{"cookie": "`},
 		"set-cookie key":                   {`{"Set-Cookie": "` + v + `"}`, `{"Set-Cookie": "`},
 		"quoted digits still masked":       {`{"password": "7391826405"}`, `{"password": "`},
+		"digits after equals":              {`"password"=7391826405738192`, `"password"=`},
+		"digits after equals token key":    {`"access_token"=7391826405738192`, `"access_token"=`},
+		"digits under password key":        {`{"password": 7391826405738192}`, `{"password": `},
+		"digits under passwd key":          {`{"passwd": 7391826405738192}`, `{"passwd": `},
+		"digits under secret key":          {`{"client_secret": 7391826405738192}`, `{"client_secret": `},
+		"digits under credential key":      {`{"credential": 7391826405738192}`, `{"credential": `},
+		"digits under api key":             {`{"api_key": 7391826405738192}`, `{"api_key": `},
+		"digits under token secret key":    {`{"token_secret": 7391826405738192}`, `{"token_secret": `},
 	}
 	r := NewSecretRedactor()
 	for name, tc := range cases {
