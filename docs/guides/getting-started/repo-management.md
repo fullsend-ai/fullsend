@@ -556,6 +556,15 @@ blocks, the `# Source manifest:` comment line, adoption details, the pre-write
 safety gate and read-only manifests, see
 [`fullsend repos` — Managed configuration](../../cli/repos.md#managed-configuration).
 
+### Migrating legacy `tracker` settings
+
+If a managed `config:` layer in `repos.yaml` still sets the legacy `tracker`
+block, `fullsend repos migrate-tracker` previews its replacement by
+`connections` and `entity_sources`, and `--write` applies it. Deploy the
+compatible Fullsend and agent versions listed under
+[Prerequisites](../../cli/repos.md#prerequisites) before you use `--write`. See
+[`fullsend repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker).
+
 ### Editing the manifest from the command line
 
 `fullsend repos set <path> <value>` edits any field in `repos.yaml`
