@@ -258,3 +258,160 @@ func TestPostCompletion_SuppressedStartWithResult_PostsSeparateCompletion(t *tes
 	assert.Empty(t, fc.UpdatedComments, "nothing is merged when no start comment exists")
 	assert.Empty(t, fc.DeletedComments)
 }
+
+// The separate-completion cleanup's missing-start cases (#9335): a start
+// comment deleted externally before the run completes is nothing to clean
+// up. The completion posts, the call returns nil and the reaction swaps,
+// as this path did before the merge — a failed cleanup here would log a
+// failed completion for a run that completed and leave the trigger
+// wearing its in-progress reaction.
+
+func TestPostCompletion_SeparateCompletion_StartCommentGone(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment:  config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+		Reaction: config.ReactionNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Coding issue"))
+	require.Len(t, fc.AddedReactions, 1)
+
+	// The start comment is deleted externally before the run completes; a
+	// human comment is all that remains on the thread.
+	fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+		{ID: 9997, Body: "Removed the stale status comment", Author: "some-human"},
+	}
+
+	var warnings []string
+	n.SetWarnFunc(func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Coding issue", "success"),
+		"a missing start comment must not fail the completion")
+
+	// The completion posted as its own comment and nothing was deleted or
+	// rewritten: there was no start comment left to clean up.
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, 9997, comments[0].ID, "the human's comment stays untouched")
+	assert.Contains(t, comments[1].Body, "Finished Coding issue")
+	assert.Contains(t, comments[1].Body, "<!-- fullsend:status:terminal -->",
+		"the separate completion carries the terminal record")
+	assert.Empty(t, fc.DeletedComments)
+	assert.Empty(t, fc.UpdatedComments)
+
+	// The reaction still swapped, as this path did before the merge.
+	require.Len(t, fc.DeletedReactions, 1, "the start reaction is removed")
+	require.Len(t, fc.AddedReactions, 2)
+	assert.Equal(t, "+1", fc.AddedReactions[1].Content)
+
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "not found on timeline")
+}
+
+func TestPostCompletion_SeparateCompletion_DeleteNotFound_ContinuesToReactionSwap(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment:  config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+		Reaction: config.ReactionNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Coding issue"))
+
+	// A human comment pushes the run past its start; the agent posts no
+	// result, so the separate-completion rule runs.
+	fc.IssueComments["org/repo/7"] = append(fc.IssueComments["org/repo/7"], forge.IssueComment{
+		ID:     9996,
+		Body:   "Taking a look meanwhile",
+		Author: "some-human",
+	})
+
+	// The start comment is deleted between the timeline read and the
+	// cleanup delete: not-found is nothing to clean up.
+	fc.Errors = map[string]error{"DeleteIssueComment": fmt.Errorf("delete comment 1: %w", forge.ErrNotFound)}
+
+	var warnings []string
+	n.SetWarnFunc(func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Coding issue", "success"),
+		"a start comment that vanished mid-cleanup must not fail the completion")
+
+	// The completion posted, the fallback finalize never ran (there was
+	// nothing to finalize), and the reaction swapped.
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 3, "the human's comment, the start and the completion remain")
+	assert.Contains(t, comments[2].Body, "Finished Coding issue")
+	assert.Empty(t, fc.UpdatedComments,
+		"not-found from the delete skips the in-place fallback: there is nothing to finalize")
+	require.Len(t, fc.DeletedReactions, 1)
+	require.Len(t, fc.AddedReactions, 2)
+	assert.Equal(t, "+1", fc.AddedReactions[1].Content)
+
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "already gone before its cleanup")
+}
+
+// TestPostCompletion_MergeDeleteNotFound_ContinuesToReactionSwap is the
+// merge branch's sibling of the separate-completion case above (#9335):
+// the start comment is already gone when the cleanup delete runs after a
+// successful merge — not-found is nothing to clean up, so the merged
+// result stands, the run's status is not failed and the reaction swaps.
+func TestPostCompletion_MergeDeleteNotFound_ContinuesToReactionSwap(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment:  config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+		Reaction: config.ReactionNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Triaging issue"))
+	result, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"<!-- fullsend:triage-agent -->\n**Triage complete**\n\n- P1: parser drops unknown flags")
+	require.NoError(t, err)
+
+	// The start comment is deleted externally between the timeline read
+	// and the cleanup delete: not-found is nothing to clean up.
+	fc.Errors = map[string]error{"DeleteIssueComment": fmt.Errorf("delete comment 1: %w", forge.ErrNotFound)}
+
+	var warnings []string
+	n.SetWarnFunc(func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Triaging issue", "success"),
+		"a start comment that vanished after the merge must not fail the completion")
+
+	// The merged result stands with the terminal status; the start
+	// comment (which the fake still holds, its delete having answered
+	// not-found) was never finalized in place, and the reaction swapped.
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2, "the start comment and the merged result remain in the fake")
+	byID := make(map[int]forge.IssueComment, len(comments))
+	for _, c := range comments {
+		byID[c.ID] = c
+	}
+	start := byID[fakeForgeCommentID(t, n.startCommentID)]
+	assert.Contains(t, start.Body, "Started 2:34 PM UTC",
+		"not-found from the delete skips the in-place fallback: the start keeps its start body")
+	assert.NotContains(t, start.Body, "Finished Triaging issue")
+	merged := byID[result.ID].Body
+	assert.Contains(t, merged, "**Triage complete**")
+	assert.Contains(t, merged, "Finished Triaging issue")
+	assert.Contains(t, merged, "<!-- fullsend:status:terminal -->")
+	require.Len(t, fc.UpdatedComments, 1,
+		"only the result comment was rewritten; not-found from the delete skips the in-place fallback")
+	require.Len(t, fc.DeletedReactions, 1)
+	require.Len(t, fc.AddedReactions, 2)
+	assert.Equal(t, "+1", fc.AddedReactions[1].Content)
+
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "already gone after the merge")
+}

@@ -691,6 +691,87 @@ func TestReconcileOrphaned_SkipsAlreadyFinished(t *testing.T) {
 	assert.Empty(t, fc.UpdatedComments, "should not update already-finished comment")
 }
 
+// The merged result's kill window (#9335): a hard kill between the merged
+// terminal write and the start-comment cleanup leaves one terminal merged
+// result and one non-terminal start, both carrying the run's marker. The
+// reconciler resolves the run's state within the whole group — whichever
+// of the two appears first — so a run that succeeded is never rewritten
+// as interrupted; the stale start is deleted instead, the cleanup the
+// killed completion was about to do.
+func TestReconcileOrphaned_TerminalMergedResultWinsOverStaleStart(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"
+
+	t.Run("stale start listed first", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments,
+			"a run whose merged result is terminal is never rewritten as interrupted")
+		assert.Equal(t, []int{42}, fc.DeletedComments,
+			"the stale start is deleted, the cleanup the killed completion was about to do")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 1)
+		assert.Equal(t, 43, comments[0].ID)
+		assert.Equal(t, mergedBody, comments[0].Body, "the terminal merged result stays as written")
+	})
+
+	t.Run("terminal merged result listed first", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 44, Body: mergedBody, Author: "fullsend-bot[bot]"},
+			{ID: 45, Body: startBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments)
+		assert.Equal(t, []int{45}, fc.DeletedComments,
+			"the orphaned start behind the terminal merged result is cleaned up too")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 1)
+		assert.Equal(t, 44, comments[0].ID)
+		assert.Equal(t, mergedBody, comments[0].Body)
+	})
+
+	t.Run("jira", func(t *testing.T) {
+		jiraFake, err := tracker.NewFakeJiraClient("https://jira.example.com")
+		require.NoError(t, err)
+		ctx := context.Background()
+		marker, err := buildMarker("run-99")
+		require.NoError(t, err)
+
+		// The start comment, then the merged terminal result the killed
+		// completion wrote onto the agent's result comment: both carry
+		// the run's status property, the start non-terminal.
+		_, err = jiraFake.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Code · Started 6:43 AM UTC"), marker, false)
+		require.NoError(t, err)
+		_, err = jiraFake.CreateStatusComment(ctx, "PROJ", 42, tracker.Body("🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result"), marker, true)
+		require.NoError(t, err)
+
+		err = ReconcileOrphaned(ctx, jiraFake, "PROJ", 42, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		comments, err := jiraFake.ListComments(ctx, "PROJ", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 1, "the stale start is deleted; only the terminal merged result remains")
+		assert.Contains(t, string(comments[0].Body), "Finished Code",
+			"the terminal merged result stays as written, never rewritten as interrupted")
+		assert.True(t, comments[0].StatusProp, "the survivor is the comment whose status property is terminal")
+	})
+}
+
 func TestReconcileOrphaned_NoMatchingComment(t *testing.T) {
 	fc := forge.NewFakeClient()
 	tc := tracker.NewForgeClient(fc)

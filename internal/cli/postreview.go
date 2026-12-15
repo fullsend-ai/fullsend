@@ -30,9 +30,9 @@ import (
 
 // reviewMarkerStem is the review result marker without its closing
 // " -->". A comment carries the review marker when its body contains the
-// stem: that matches both the plain legacy marker and the run-scoped form
-// post-review posts in CI (#10277) — the scoped form does not contain the
-// plain one.
+// stem: that matches the plain marker the review door posts now, the
+// run-scoped form older CLIs posted in CI (#10277), and any run's scoped
+// form — none of which contains the other.
 const reviewMarkerStem = "<!-- fullsend:review-agent"
 
 const reviewMarker = reviewMarkerStem + " -->"
@@ -45,22 +45,27 @@ const reviewMarker = reviewMarkerStem + " -->"
 // review and hide the real review content the next re-review needs.
 const reviewNoticeMarker = "<!-- fullsend:review-notice -->"
 
-// reviewRunMarker returns the review result marker this run posts: the
-// base review marker scoped with this CI run's ID — the same
+// reviewRunIDMarkerBase is the base form of the separate hidden marker
+// that names the CI run a review comment was posted under:
+// "<!-- fullsend:review-run:<runID> -->". The review body keeps the
+// plain reviewMarker byte-for-byte beside it (#9335): every exact-match
+// reader outside this repo — the fix agent's review lookup, the review
+// evals, autonomy-analysis, GitLab .fullsend repos scaffolded before the
+// run-scoped marker — keeps working, and the run marker gives timeline
+// analysis the run affinity the scoped review-agent form used to carry.
+const reviewRunIDMarkerBase = "<!-- fullsend:review-run -->"
+
+// reviewRunIDMarker returns the run marker this run's review body
+// carries: reviewRunIDMarkerBase scoped with this CI run's ID — the same
 // GITHUB_RUN_ID / CI_PIPELINE_ID the status notifier derives its run ID
-// from, read in the same process — so the marker on the review comment
-// names the run whose status merges into it. Two CI runs of the same bot
-// can interleave their comments (#10277); the run ID in the marker lets
-// timeline analysis tell them apart. Outside CI the ID is empty and the
-// plain legacy marker is posted: the status notifier's fallback IDs are
-// per-process timestamps a scoped marker could never match, so the plain
-// form — claimable by the positional rules — is the only safe one there.
-func reviewRunMarker(getenv func(string) string) string {
-	runID := getenv("GITHUB_RUN_ID")
+// from, read in the same process. Outside CI it returns "": the plain
+// review marker alone keeps the legacy positional rules there.
+func reviewRunIDMarker(getenv func(string) string) string {
+	runID := doorRunID(getenv)
 	if runID == "" {
-		runID = getenv("CI_PIPELINE_ID")
+		return ""
 	}
-	return tracker.RunScopedMarker(reviewMarker, runID)
+	return tracker.RunScopedMarker(reviewRunIDMarkerBase, runID)
 }
 
 // StaleHeadExitCode is the process exit code used when a review is
@@ -126,16 +131,17 @@ fails; that failure is logged as a warning so a posted verdict is
 not reported as a workflow Failure.
 
 Every run adds a new comment with a hidden HTML marker at the end of
-the thread. In CI the marker carries the run's CI run ID
-("<!-- fullsend:review-agent:<run id> -->"), so concurrent runs of the
-same bot each leave a comment only their own run claims when the
-status merges in (#10277); outside CI the plain marker is used. The
+the thread: the plain review marker byte-for-byte, plus — in CI — a
+separate hidden run marker ("<!-- fullsend:review-run:<run id> -->")
+naming the run that posted it, so concurrent runs of the same bot each
+leave a comment only their own run claims when the status merges in
+(#10277); outside CI the plain marker alone is used. The
 command never edits an earlier run's comment; when the
 run that posted it completes, its status merges into that comment (one
 comment per run) when the run's start comment was posted and this
 comment is an eligible result; otherwise (suppressed start comment,
-later activity pushing past the start with no result posted, a review
-run whose review comment never posted, or a Jira review run) completion
+later activity pushing past the start with no result posted, or a review
+run whose review comment never posted) completion
 appears as its own comment. There are no collapsed "Previous run" sections — the
 thread itself is the history. Once the new review comment is posted,
 the same user's earlier review comments are minimized as outdated, and
@@ -204,9 +210,17 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 				return err
 			}
 
+			// The review body carries the plain review marker
+			// byte-for-byte — the format every exact-match reader
+			// outside this repo depends on — plus the run marker
+			// naming this CI run, so the status merge can tell this
+			// run's review from another run's (#9335). The notices
+			// share this config's marker only for their hidden
+			// bookkeeping line; they never claim a review.
 			cfg := sticky.Config{
-				Marker: reviewRunMarker(os.Getenv),
-				DryRun: dryRun,
+				Marker:      reviewMarker,
+				RunIDMarker: reviewRunIDMarker(os.Getenv),
+				DryRun:      dryRun,
 			}
 
 			// Stale-head check: refuse to post a review against code

@@ -2580,25 +2580,36 @@ func TestPostReviewCmd_GitLabCoderCannotApprove(t *testing.T) {
 	assert.NotContains(t, err.Error(), "glpat-")
 }
 
-// post-review scopes the review marker with this run's CI run ID in CI
-// and posts the plain legacy marker outside it (#10277): the ID is the
-// same one the status notifier derives in the same process, so the
-// completion's run-affine claim matches the comment this run posts.
-func TestReviewRunMarker(t *testing.T) {
+// post-review keeps the plain review marker byte-for-byte in the review
+// body — the format every exact-match reader outside this repo depends
+// on — and carries the CI run ID in a separate hidden marker beside it
+// (#9335): the ID is the same one the status notifier derives in the
+// same process, so the completion's run-affine claim matches the comment
+// this run posts. Outside CI no run marker is posted: the plain marker
+// alone keeps the positional rules.
+func TestReviewRunIDMarker(t *testing.T) {
 	env := func(kv map[string]string) func(string) string {
 		return func(k string) string { return kv[k] }
 	}
-	assert.Equal(t, "<!-- fullsend:review-agent:9876543210 -->",
-		reviewRunMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210"})),
-		"a GitHub Actions run scopes the marker with GITHUB_RUN_ID")
-	assert.Equal(t, "<!-- fullsend:review-agent:123456 -->",
-		reviewRunMarker(env(map[string]string{"CI_PIPELINE_ID": "123456"})),
-		"a GitLab CI run scopes the marker with CI_PIPELINE_ID")
-	assert.Equal(t, "<!-- fullsend:review-agent:9876543210 -->",
-		reviewRunMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210", "CI_PIPELINE_ID": "123456"})),
+	assert.Equal(t, "<!-- fullsend:review-run:9876543210 -->",
+		reviewRunIDMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210"})),
+		"a GitHub Actions run scopes the run marker with GITHUB_RUN_ID")
+	assert.Equal(t, "<!-- fullsend:review-run:123456 -->",
+		reviewRunIDMarker(env(map[string]string{"CI_PIPELINE_ID": "123456"})),
+		"a GitLab CI run scopes the run marker with CI_PIPELINE_ID")
+	assert.Equal(t, "<!-- fullsend:review-run:9876543210 -->",
+		reviewRunIDMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210", "CI_PIPELINE_ID": "123456"})),
 		"GITHUB_RUN_ID wins when both are set")
-	assert.Equal(t, reviewMarker, reviewRunMarker(env(map[string]string{})),
-		"outside CI the plain legacy marker keeps the positional rules")
+	assert.Equal(t, "", reviewRunIDMarker(env(map[string]string{})),
+		"outside CI there is no run marker: the plain review marker keeps the positional rules")
+
+	// The door-scoped result markers behave the same way for every
+	// posting door (#9335): in CI the marker carries the run's ID, and
+	// outside CI the plain marker is posted unchanged.
+	assert.Equal(t, "<!-- fullsend:triage-agent:9876543210 -->",
+		scopedDoorMarker("<!-- fullsend:triage-agent -->", env(map[string]string{"GITHUB_RUN_ID": "9876543210"})))
+	assert.Equal(t, "<!-- fullsend:triage-agent -->",
+		scopedDoorMarker("<!-- fullsend:triage-agent -->", env(map[string]string{})))
 }
 
 // The review-findings-v2 projection marker that the agents post-review

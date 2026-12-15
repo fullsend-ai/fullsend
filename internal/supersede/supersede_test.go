@@ -219,9 +219,28 @@ func TestMinimize_RunScopedMarkerFoldsWholeFamily(t *testing.T) {
 	assert.Equal(t, []string{"IC_100", "IC_101", "IC_102", "IC_105"}, minimizedNodeIDs(client))
 }
 
-// A plain marker keeps today's exact match: it never folds another run's
-// scoped form, and unscopedMarker never splits a colon-less name like the
-// risk assessment or the opener's own colon (#10277).
+// The plain-marker leg of the family fold (#9335): the review door now
+// passes the plain review marker, whose fold matches the whole marker
+// family — so an earlier comment an older CLI posted scoped is minimized
+// beside the plain ones.
+func TestMinimize_PlainMarkerFoldsScopedFamily(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.IssueComments = map[string][]forge.IssueComment{
+		"o/r/1": {
+			{ID: 200, NodeID: "IC_200", Body: "<!-- fullsend:review-agent:run-4056 -->\nAn earlier concurrent run's scoped result.", Author: "bot"},
+			{ID: 201, NodeID: "IC_201", Body: "<!-- fullsend:review-agent -->\nA legacy plain result.", Author: "bot"},
+		},
+	}
+	newest := forge.IssueComment{ID: 202, NodeID: "IC_202", Author: "bot"}
+
+	Minimize(context.Background(), client, "o", "r", 1, "<!-- fullsend:review-agent -->", &newest, ui.New(io.Discard))
+	assert.Equal(t, []string{"IC_200", "IC_201"}, minimizedNodeIDs(client),
+		"a plain marker folds the scoped family exactly as a scoped one does")
+}
+
+// unscopedMarker never splits a colon-less name like the risk assessment
+// or the opener's own colon, and the plain marker itself stays whole
+// (#10277).
 func TestUnscopedMarker(t *testing.T) {
 	cases := []struct {
 		marker     string

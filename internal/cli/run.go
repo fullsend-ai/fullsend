@@ -1776,13 +1776,29 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepWarn("Status notifications disabled: " + notifyErr.Error())
 		} else {
 			description := titleCase(strings.ReplaceAll(agentName, "-", " "))
-			if agentName == "review" {
-				// The review run posts several result comments after the
-				// start (risk assessment, review, open threads). Its status
-				// merges into the review comment itself — the one carrying
-				// the review marker — leaving the others as posted (#9335).
-				// Every other agent keeps the first-result rule.
-				notifier.SetPreferredResultMarker(reviewMarker)
+			if preferred := agentResultMarker(agentName); preferred != "" {
+				// Every built-in agent whose post step posts a marked
+				// result sets its preferred result marker (#9335): of the
+				// comments the run posts, only the one carrying the
+				// agent's own marker is the merge target — the review run
+				// posts several (risk assessment, review, open threads)
+				// and merges into the review comment alone. The claim on
+				// the marker is run-affine: the posting doors scope it
+				// with the CI run ID, so another interleaved run of the
+				// same bot (or another agent sharing its Jira identity)
+				// never has its result rewritten by this run. Custom
+				// agents choose their own --marker, which the runner
+				// cannot name; their runs keep the first-result rule, and
+				// timeline analysis refuses the candidates a run-scoped
+				// marker form ties to another run.
+				notifier.SetPreferredResultMarker(preferred)
+				if agentName == "review" {
+					// The review body carries the plain review marker
+					// byte-for-byte plus the review run marker
+					// (<!-- fullsend:review-run:<runID> -->), so the
+					// claim on the plain form is run-affine too (#9335).
+					notifier.SetRunResultMarker(reviewRunIDMarkerBase)
+				}
 			}
 			if err := notifier.PostStart(ctx, description); err != nil {
 				printer.StepWarn("Failed to post start status: " + err.Error())
@@ -8434,11 +8450,16 @@ func setupStatusNotifierJira(notifyCfg config.StatusNotificationConfig, jc jiraC
 		return nil, err
 	}
 
-	// Prefer the CI run ID when available (e.g. GITHUB_RUN_ID) so the
-	// status-comment marker matches the value passed to reconcile-status
-	// --run-id, enabling orphan reconciliation to find the comment.
+	// Prefer the CI run ID when available so the status-comment marker
+	// matches the value passed to reconcile-status --run-id, enabling
+	// orphan reconciliation to find the comment. Derived with doorRunID
+	// — the same GITHUB_RUN_ID-then-CI_PIPELINE_ID order the posting
+	// doors scope result markers with — so the run-affine claim matches
+	// the scope the door wrote on this run's own result (#9335); a
+	// GitLab-CI Jira-source run would otherwise compare a synthetic
+	// timestamp against CI_PIPELINE_ID and never claim its own result.
 	// Fall back to a synthetic timestamp when no CI run ID is set.
-	runID := os.Getenv("GITHUB_RUN_ID")
+	runID := doorRunID(os.Getenv)
 	if runID == "" {
 		runID = fmt.Sprintf("%d", time.Now().UnixNano())
 	}

@@ -170,3 +170,46 @@ func TestPost_TrustedLeadingLine_AcrossRuns(t *testing.T) {
 			"run %d: the trusted line is never escaped", i)
 	}
 }
+
+// The review body keeps the plain review marker byte-for-byte beside the
+// run marker (#9335): every exact-match reader outside this repo — the
+// fix agent's review lookup, the review evals, autonomy-analysis,
+// GitLab .fullsend repos scaffolded before the run-scoped marker —
+// keeps working, and the run marker carries the run affinity the
+// completion's claim reads.
+func TestPrepareBodyKeepsPlainMarkerBesideRunIDMarker(t *testing.T) {
+	cfg := Config{
+		Marker:      "<!-- fullsend:review-agent -->",
+		RunIDMarker: "<!-- fullsend:review-run:9876543210 -->",
+	}
+	body, err := prepareBody("Review findings", cfg)
+	require.NoError(t, err)
+	assert.Equal(t,
+		"<!-- fullsend:review-agent -->\n<!-- fullsend:review-run:9876543210 -->\nReview findings",
+		body, "the plain marker stays byte-for-byte on line 1 and the run marker on line 2")
+
+	// The agent body's own marker syntax stays escaped below both runner
+	// markers, exactly as with no run marker.
+	body, err = prepareBody("quoted &lt;!-- fullsend:review-agent -->", cfg)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(body, cfg.Marker+"\n"+cfg.RunIDMarker+"\nquoted"),
+		"the run marker shifts nothing below it")
+
+	// Without a run marker (outside CI) the body is exactly as before.
+	plain, err := prepareBody("Review findings", Config{Marker: cfg.Marker})
+	require.NoError(t, err)
+	assert.Equal(t, "<!-- fullsend:review-agent -->\nReview findings", plain)
+
+	// The trusted-line guard accounts for the run marker: a cap that
+	// would cut the trusted line still refuses.
+	trusted := "<!-- fullsend:review-findings-v2:abc -->"
+	tcfg := Config{
+		Marker:                 cfg.Marker,
+		RunIDMarker:            cfg.RunIDMarker,
+		TrustedLeadingLine:     regexp.MustCompile(`^<!-- fullsend:review-findings-v2:[a-z0-9]+ -->$`),
+		MaxTrustedLeadingLines: 1,
+		MaxSize:                len(cfg.Marker) + 1 + len(cfg.RunIDMarker) + 1 + len(trusted),
+	}
+	_, err = prepareBody(trusted+"\nReview findings", tcfg)
+	require.Error(t, err, "the cap has no room for the trusted line after both runner markers")
+}
