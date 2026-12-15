@@ -119,6 +119,14 @@ ARTIFACT_DIR="${TMPDIR}/artifacts" TEST_CODER_PEM="literal-secret-pem-value" bas
 cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
 run_test "redacts-literal-env-secret" "literal-secret-pem-value" "Normal log line: assertion failed at step 3"
 
+TUNNEL_TOKEN="$(printf '%s%s' "fake-cloudflare-" "tunnel-api-token")"
+printf 'dumped %s in log\n' "${TUNNEL_TOKEN}" >"${TMPDIR}/artifact.log"
+mkdir -p "${TMPDIR}/artifacts"
+cp "${TMPDIR}/artifact.log" "${TMPDIR}/artifacts/artifact.log"
+ARTIFACT_DIR="${TMPDIR}/artifacts" CLOUDFLARE_TUNNEL_API_TOKEN="${TUNNEL_TOKEN}" bash "${REDACT_SCRIPT}" >/dev/null
+cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
+run_test "redacts-literal-cloudflare-tunnel-token" "${TUNNEL_TOKEN}"
+
 cat >"${TMPDIR}/artifact.log" <<'EOF'
 dumped literal-secret\value in log
 EOF
