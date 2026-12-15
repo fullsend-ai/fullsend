@@ -96,29 +96,50 @@ func (c *codexRedactingWriter) flushBuffer() error {
 // codexRedactJSONLine redacts every string value in one JSONL line, keys
 // excluded. A line that is not JSON is redacted as plain text rather than
 // passed through: an unparseable line is exactly where a truncated or hostile
-// payload would sit. So is a line with anything but whitespace after its
-// first JSON value (two concatenated values, trailing text): re-encoding the
-// first value alone would drop the rest of the line.
+// payload would sit. A line can hold more than one value, or text after its
+// value: each JSON value is decoded and redacted on its own, so a secret
+// written with JSON escapes is still matched, the whitespace between values
+// is kept, and only a remainder that is not JSON is redacted as text.
 func codexRedactJSONLine(line []byte) []byte {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return line
 	}
-	var v any
 	dec := json.NewDecoder(bytes.NewReader(line))
 	// Numbers stay verbatim: without this an exit_code or a token count would
 	// round-trip through float64 and could come back in exponent form.
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
-		return []byte(redactSummary(string(line)))
+	var out []byte
+	pos := 0
+	for {
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return append(out, redactSummary(string(line[pos:]))...)
+		}
+		out = append(out, codexEncodeJSON(codexRedactValue(v))...)
+		off := int(dec.InputOffset())
+		rest := line[off:]
+		next := bytes.TrimLeft(rest, " \t\r\n")
+		if len(next) == 0 {
+			return out
+		}
+		sep := rest[:len(rest)-len(next)]
+		out = append(out, sep...)
+		pos = off + len(sep)
 	}
-	if len(bytes.TrimSpace(line[dec.InputOffset():])) != 0 {
-		return []byte(redactSummary(string(line)))
-	}
-	out, err := json.Marshal(codexRedactValue(v))
-	if err != nil {
-		return []byte(redactSummary(string(line)))
-	}
-	return out
+}
+
+// codexEncodeJSON encodes v as compact JSON without HTML escaping: escaping
+// turns each <, > and & into six bytes, which can push a long line past the
+// transcript parsers' line limit (maxTranscriptLineSize). v is a value the
+// decoder produced (maps, slices, strings, json.Number, bool, nil), which
+// always encodes; were it ever to fail, the value would be dropped, never
+// written unredacted.
+func codexEncodeJSON(v any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
 // codexRedactValue walks a decoded JSON value and redacts its strings.
@@ -150,7 +171,7 @@ func codexRedactValue(v any) any {
 // rewritten file is mode 0600, whatever mode the download had, as for any
 // file that may hold credentials.
 func codexRedactFile(path string) error {
-	data, err := codexReadRegular(path)
+	data, _, err := codexReadRegular(path)
 	if err != nil {
 		return err
 	}
@@ -174,7 +195,7 @@ func codexRedactFile(path string) error {
 // on the debug log, which is not JSONL. The rewritten file is mode 0600,
 // whatever mode the download had, as for any file that may hold credentials.
 func codexRedactTextFile(path string) error {
-	data, err := codexReadRegular(path)
+	data, _, err := codexReadRegular(path)
 	if err != nil {
 		return err
 	}
@@ -205,13 +226,20 @@ func downloadRedactedDebugLogWith(download downloadFunc, sandboxName, remotePath
 // redacts it (codexRedactFile) before it gets there, as downloadRedactedDebugLog
 // does for debug logs. Transcripts carry raw tool output and are uploaded as
 // run artifacts whether or not the post-agent output scan runs. A transcript
-// that cannot be redacted is not kept. The redaction error is sanitized
-// whole: codexRedactFile's errors name the file, whose basename the agent
-// chose, and the caller prints the error to the job log.
-func downloadRedactedTranscript(download downloadFunc, sandboxName, remotePath, localPath string) error {
+// that cannot be redacted is not kept.
+func downloadRedactedTranscript(sandboxName, remotePath, localPath string) error {
+	return downloadRedactedTranscriptWith(sandbox.DownloadFile, sandboxName, remotePath, localPath)
+}
+
+// downloadRedactedTranscriptWith is downloadRedactedTranscript with the
+// download step passed in, so a test can stand in for the sandbox. The
+// redaction error is printed through QuoteForLog (logSafeError):
+// codexRedactFile's errors name the file, whose basename the agent chose, and
+// the caller prints the error to the job log.
+func downloadRedactedTranscriptWith(download downloadFunc, sandboxName, remotePath, localPath string) error {
 	return downloadSingleRegularFile(download, sandboxName, remotePath, localPath, func(path string) error {
 		if err := codexRedactFile(path); err != nil {
-			return errors.New(sanitizeOutput(fmt.Sprintf("redacting %s: %v", filepath.Base(remotePath), err)))
+			return logSafeError{fmt.Errorf("redacting %s: %w", filepath.Base(remotePath), err)}
 		}
 		return nil
 	})
@@ -337,44 +365,45 @@ func isDownloadLeftover(name string) bool {
 	return false
 }
 
-// codexReadRegular reads a file the sandbox produced. It refuses anything
-// that is not a regular file — a symlink (which could point at a host file on
-// the runner), a directory, a device — and one larger than codexMaxArtifactBytes rather than reading it into the
+// codexReadRegular reads a file the sandbox produced and returns it with its
+// permission bits. It refuses anything that is not a regular file — a symlink
+// (which could point at a host file on the runner), a directory, a device —
+// and one larger than codexMaxArtifactBytes rather than reading it into the
 // runner in full. The opened file is checked to be the one Lstat saw, so a
 // path swapped for a symlink in between is refused too.
-func codexReadRegular(path string) ([]byte, error) {
+func codexReadRegular(path string) ([]byte, os.FileMode, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file (mode %s)", filepath.Base(path), info.Mode().Type())
+		return nil, 0, fmt.Errorf("%s is not a regular file (mode %s)", filepath.Base(path), info.Mode().Type())
 	}
 	if info.Size() > codexMaxArtifactBytes {
-		return nil, fmt.Errorf("%s is %d bytes, past the %d-byte artifact limit",
+		return nil, 0, fmt.Errorf("%s is %d bytes, past the %d-byte artifact limit",
 			filepath.Base(path), info.Size(), codexMaxArtifactBytes)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !os.SameFile(info, opened) {
-		return nil, fmt.Errorf("%s changed while it was being opened", filepath.Base(path))
+		return nil, 0, fmt.Errorf("%s changed while it was being opened", filepath.Base(path))
 	}
 	data, err := io.ReadAll(io.LimitReader(f, codexMaxArtifactBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(data) > codexMaxArtifactBytes {
-		return nil, fmt.Errorf("%s grew past the %d-byte artifact limit",
+		return nil, 0, fmt.Errorf("%s grew past the %d-byte artifact limit",
 			filepath.Base(path), codexMaxArtifactBytes)
 	}
-	return data, nil
+	return data, info.Mode().Perm(), nil
 }
 
 // codexReplaceFile writes data to a new file in path's directory and renames

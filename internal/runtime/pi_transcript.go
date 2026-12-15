@@ -91,7 +91,7 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 		case createErr != nil:
 			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", localName, createErr)
 		default:
-			if dlErr := downloadRedactedTranscript(sandbox.DownloadFile, sandboxName, remotePath, localPath); dlErr != nil {
+			if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
 				rep.skip("Failed to copy the sub-agent usage file: %v", dlErr)
 			} else {
 				rep.saved("Saved sub-agent usage: %s", localName)
@@ -132,7 +132,7 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 			continue
 		}
-		if dlErr := downloadRedactedTranscript(sandbox.DownloadFile, sandboxName, remotePath, localPath); dlErr != nil {
+		if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
 			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}

@@ -650,7 +650,7 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 		// Through a temporary directory: a transcript path replaced with a
 		// directory would otherwise unpack its contents into outputDir. The
 		// transcript is redacted there before it is moved into place.
-		if dlErr := downloadRedactedTranscript(sandbox.DownloadFile, sandboxName, remotePath, localPath); dlErr != nil {
+		if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
 			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}

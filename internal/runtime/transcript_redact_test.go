@@ -95,7 +95,7 @@ func TestDownloadRedactedTranscript_RedactsAndMovesIntoPlace(t *testing.T) {
 	registerTranscriptTestOpaque(t)
 	dir := t.TempDir()
 	localPath := filepath.Join(dir, "triage-session.jsonl")
-	err := downloadRedactedTranscript(func(_, _, dst string) error {
+	err := downloadRedactedTranscriptWith(func(_, _, dst string) error {
 		return os.WriteFile(dst, []byte(transcriptTestBody), 0o644)
 	}, "sb", "/sandbox/.claude/session.jsonl", localPath)
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestDownloadRedactedTranscript_RedactsAndMovesIntoPlace(t *testing.T) {
 func TestDownloadRedactedTranscript_UnredactableTranscriptIsNotKept(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	err := downloadRedactedTranscript(func(_, _, dst string) error {
+	err := downloadRedactedTranscriptWith(func(_, _, dst string) error {
 		f, err := os.Create(dst)
 		require.NoError(t, err)
 		require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
@@ -120,12 +120,12 @@ func TestDownloadRedactedTranscript_UnredactableTranscriptIsNotKept(t *testing.T
 }
 
 // The redaction error names the agent-chosen basename, and the caller
-// prints it to the job log, so it carries no control character or
-// workflow-command marker.
+// prints it to the job log, so it carries no control character and no
+// legacy "##[" workflow command, which the runner matches anywhere in a line.
 func TestDownloadRedactedTranscript_ErrorIsSanitized(t *testing.T) {
 	t.Parallel()
-	const remote = "/sandbox/.claude/x\x1b[31m::warning::.jsonl"
-	err := downloadRedactedTranscript(func(_, _, dst string) error {
+	const remote = "/sandbox/.claude/x\x1b[31m##[warning]x.jsonl"
+	err := downloadRedactedTranscriptWith(func(_, _, dst string) error {
 		f, err := os.Create(dst)
 		require.NoError(t, err)
 		require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
@@ -133,7 +133,7 @@ func TestDownloadRedactedTranscript_ErrorIsSanitized(t *testing.T) {
 	}, "sb", remote, filepath.Join(t.TempDir(), "triage-x.jsonl"))
 	require.ErrorContains(t, err, "artifact limit")
 	assert.NotContains(t, err.Error(), "\x1b")
-	assert.NotContains(t, err.Error(), "::")
+	assert.NotContains(t, err.Error(), "##[")
 }
 
 func TestClaudeExtractTranscripts_RedactsAtDownload(t *testing.T) {

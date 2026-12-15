@@ -59,7 +59,7 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, 
 	// a temporary directory: a directory there would otherwise unpack its
 	// contents into outputDir. The transcript is redacted there before it is
 	// moved into place.
-	if dlErr := downloadRedactedTranscript(sandbox.DownloadFile, sandboxName, remotePath, localPath); dlErr != nil {
+	if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
 		rep.skip("Failed to copy transcript: %v", dlErr)
 		return nil
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -90,6 +91,38 @@ func TestCodexRedactJSONLine_KeepsTrailingContent(t *testing.T) {
 	// Trailing whitespace (a CRLF line ending) is not content: the line is
 	// still re-encoded as JSON.
 	assert.Equal(t, `{"type":"message"}`, string(codexRedactJSONLine([]byte(`{"type":"message"}`+" \r"))))
+}
+
+// A registered secret written with JSON escapes is matched in every JSON
+// value on a line, not only when the line holds one value: each value is
+// decoded before it is redacted.
+func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
+	const secret = "opaque-escaped-codex-line-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	escaped := `\u006f` + secret[1:]
+	for name, line := range map[string]string{
+		"first value, trailing text": `{"text":"` + escaped + `"} kept`,
+		"second value":               `{"type":"message"} {"text":"` + escaped + `"}`,
+		"only value":                 `{"text":"` + escaped + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, secret[1:])
+		})
+	}
+}
+
+// The whitespace between values and the text after them are kept, and
+// HTML characters are not escaped, so a re-encoded line does not grow.
+func TestCodexRedactJSONLine_KeepsLayoutAndHTML(t *testing.T) {
+	t.Parallel()
+	for _, line := range []string{
+		`{"a":"x"} {"b":"y"}`,
+		`{"a":"x"}` + "\t" + `tail text`,
+		`{"text":"<b>a & b</b>"}`,
+	} {
+		assert.Equal(t, line, string(codexRedactJSONLine([]byte(line))))
+	}
 }
 
 func TestCodexRedactingWriter_HandlesSplitWrites(t *testing.T) {
@@ -334,7 +367,7 @@ func TestCodexReadRegular_RefusesAnOversizedArtifact(t *testing.T) {
 	require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
 	require.NoError(t, f.Close())
 
-	_, err = codexReadRegular(path)
+	_, _, err = codexReadRegular(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "artifact limit")
 
@@ -598,6 +631,6 @@ func TestCodexReadRegular_ReportsAnUnreadableFile(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "locked.log")
 	require.NoError(t, os.WriteFile(path, []byte(debugLogBody), 0o000))
-	_, err := codexReadRegular(path)
+	_, _, err := codexReadRegular(path)
 	assert.ErrorIs(t, err, os.ErrPermission)
 }
