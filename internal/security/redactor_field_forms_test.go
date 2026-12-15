@@ -41,6 +41,10 @@ func TestSecretRedactor_JSONFieldForms(t *testing.T) {
 		"digits under access token":        {`{"access_token":7391826405738192}`, `{"access_token":`},
 		"digits under refresh token":       {`{"refresh_token": 7391826405738192}`, `{"refresh_token": `},
 		"digits under bare token":          {`{"token": 7391826405738192}`, `{"token": `},
+		"digits under tokenString":         {`{"tokenString":7391826405738192}`, `{"tokenString":`},
+		"digits under token_string":        {`{"token_string": 7391826405738192}`, `{"token_string": `},
+		"digits under tokens_value":        {`{"tokens_value": 7391826405738192}`, `{"tokens_value": `},
+		"escaped quote before count key":   {`{"secret\"input_tokens":7391826405738192}`, `{"secret\"input_tokens":`},
 	}
 	r := NewSecretRedactor()
 	for name, tc := range cases {

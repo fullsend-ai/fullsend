@@ -258,7 +258,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 			secret := current[start:end]
 			if p.name == "json_field" && (isExemptJSONField(current, loc[0], loc[1], secret) ||
-				g == jsonFieldBareGroup && isExemptJSONNumber(current[loc[0]:start], secret)) {
+				g == jsonFieldBareGroup && isExemptJSONNumber(current, loc[0], start, secret)) {
 				continue
 			}
 			masked := mask(secret)
@@ -343,9 +343,11 @@ var jsonNumberValue = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9
 
 // countKeyWords are the words that make a key name a token count or limit:
 // "tokens" (input_tokens, max_tokens, cache_read_input_tokens), "token_count"
-// and "token_limit". A singular "token" key, such as access_token or
-// refresh_token, names a credential and does not match.
-var countKeyWords = regexp.MustCompile(`(?i)tokens|token_?count|token_?limit`)
+// and "token_limit". The word must end the key, so a key that merely contains
+// it, such as tokenString or tokens_secret_value, does not match. A singular
+// "token" key, such as access_token or refresh_token, names a credential and
+// does not match either.
+var countKeyWords = regexp.MustCompile(`(?i)(?:tokens|token_?count|token_?limit)$`)
 
 // nonCountKeyWords are the words that keep a key from naming a token count.
 // A number under a key with one of them can be a credential that is only
@@ -359,13 +361,18 @@ var nonCountKeyWords = regexp.MustCompile(`(?i)password|passwd|secret|credential
 // a count in text would break the JSON around it. A number after '=' is not
 // JSON, and a number under a password, secret, credential, key, auth or cookie
 // key may be a credential, so those stay masked. A quoted value of digits is
-// masked too. keyAndSep is the match text before the value: the quoted key, then
-// the separator.
-func isExemptJSONNumber(keyAndSep, secret string) bool {
+// masked too. The match starts at matchStart with the key's opening quote and
+// runs to valueStart, the start of the value. When that quote follows a
+// backslash the matched key is only the tail of a longer escaped key (such as
+// {"secret\"input_tokens":...}), so the exemption is refused.
+func isExemptJSONNumber(text string, matchStart, valueStart int, secret string) bool {
 	if !jsonNumberValue.MatchString(secret) {
 		return false
 	}
-	keyAndSep = strings.TrimRight(keyAndSep, " \t\r\n")
+	if matchStart > 0 && text[matchStart-1] == '\\' {
+		return false
+	}
+	keyAndSep := strings.TrimRight(text[matchStart:valueStart], " \t\r\n")
 	if len(keyAndSep) < 3 || keyAndSep[len(keyAndSep)-1] != ':' {
 		return false
 	}
