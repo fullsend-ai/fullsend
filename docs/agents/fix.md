@@ -206,15 +206,26 @@ in flight. Human-triggered `/fs-fix` commands still work. Remove both
 fixes. `/fs-fix` requests a human-triggered run without removing stops.
 
 **GitLab scope note:** on GitLab, the dispatch router enforces the same
-two gates as GitHub for the changes-requested MR-note path described
-above: the `fs:fix:no-fix` stop valve (older pollers apply
+gates as GitHub's changes-requested dispatch path for the MR-note path
+described above: the `fs:fix:no-fix` stop valve (older pollers apply
 `fullsend-no-fix`; either spelling blocks), and the `fs:fix:opt-in`
-opt-in gate for human-authored and non-coder-bot MRs — the gate
+opt-in gate for human-authored and non-coder-bot MRs (readers still
+accept the legacy `fullsend-fix` spelling) —
+the label check
 [`check-fix-eligibility.sh`](../../.github/scripts/check-fix-eligibility.sh)
-enforces on GitHub; readers still accept the legacy `fullsend-fix`
-spelling. The poller carries the MR author's identity in the
-normalized event (`state.change_proposal.author_kind`), resolved the way
-fork detection is: the registered Coder identity — whose GitLab user ID
+enforces on GitHub, plus the author write-access check
+[`reusable-dispatch.yml`](../../.github/workflows/reusable-dispatch.yml)
+adds on top of it for human authors (GitHub's `[bot]`-suffixed PR
+authors dispatch label-free with no permission check; GitLab applies
+the write check to every non-coder author): a labeled marker dispatches fix only while the MR
+author still holds at least Developer access to the project, so an
+author removed from the project or dropped below Developer cannot start
+a write-capable run just by carrying the label. The poller carries the
+MR author's identity and project membership role in the normalized
+event (`state.change_proposal.author_kind` and
+`state.change_proposal.author_role`), the role resolved the way actor
+roles are. Identity resolution works the way fork detection does: the
+registered Coder identity — whose GitLab user ID
 the poll and dispatcher jobs export after resolving it with the Coder
 credential — classifies as `coder` and re-enters fix label-free; every
 other author the poller's bot detection classifies as a bot — the MR
@@ -223,7 +234,11 @@ the project access token username pattern — classifies as `bot` (a
 third-party bot on an instance that omits the nested bot flag and whose
 username defeats the pattern classifies as `human`, erring toward the
 side the gate already restricts), a human as `human`, and an
-author that cannot be resolved is unknown and fails closed. Human
+author that cannot be resolved is unknown and fails closed. Role
+resolution follows the same fail-closed rule: a confirmed non-member
+resolves as `none` and the gate refuses the labeled marker, and a
+lookup failure fails the event rather than dispatching on an unresolved
+role. Human
 `/fs-fix` commands are not gated: the label only controls automatic
 (bot-triggered) runs. The label is read when the marker is evaluated —
 a label present on the MR at that evaluation counts, even when it was

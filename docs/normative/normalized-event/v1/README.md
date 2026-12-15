@@ -108,8 +108,9 @@ still holds for shapes consumers accept.
 The new optional fields are additive, but consumers that vendor this
 schema with `additionalProperties: false` must refresh their copy before an
 adapter emits `actor.bot_role`, `actor.role_verified`,
-`actor.is_entity_assignee`, `state.issue_type` or
-`state.change_proposal.author_kind`; otherwise
+`actor.is_entity_assignee`, `state.issue_type`,
+`state.change_proposal.author_kind` or
+`state.change_proposal.author_role`; otherwise
 their local validator may reject an otherwise valid v1 event. Fullsend controls the supported
 NormalizedEvent producers and consumers, so the bundled validator and other
 supported consumers MUST be updated to this v1 schema before any adapter emits
@@ -370,6 +371,28 @@ platform role gate would deny. Adapters other than the GitLab cron-poll
 and webhook adapters do not populate it yet; an event from them reads as
 unknown.
 
+### Author access (`state.change_proposal.author_role`)
+
+GitLab events also carry the MR author's project membership role
+(#7421), resolved the way actor roles are — GitLab access levels map
+through the same normalized vocabulary (`Developer` → `write`) — for the
+dispatch router's
+[fix eligibility gate](../../../agents/fix.md): a bot-triggered
+changes-requested marker on a labeled MR dispatches fix only while the
+author still holds at least Developer access, the write-permission
+check GitHub's changes-requested dispatch path adds on top of the label
+check. A confirmed non-member resolves to `none` — an author removed
+from the project or dropped below Developer fails closed, and the
+`fullsend-fix` label alone no longer starts a run on their branch. The
+configured coder identity skips the lookup (the gate exempts it, as
+GitHub's bot path carries no permission check), and a lookup failure
+fails the change-proposal state rather than emitting an unresolved
+value, so empty/absent means a producer that did not resolve it — the
+GitLab cron-poll and webhook adapters are the only producers today —
+and the label stays the explicit consent the author-sensitive gates
+treat as opt-in. Like `author_kind`, it is a resolved routing fact, not
+authorization.
+
 ### Change facts (`state.change_proposal.diff`, `state.change_proposal.linked_work_items`)
 
 Optional and added for
@@ -491,7 +514,7 @@ contract):
 | `event_payload.issue` | `entity` when `entity.kind == "work_item"`: `{number: entity.id, html_url: entity.url}` |
 | `event_payload.pull_request` | See below |
 | `event_payload.comment` | `transition.comment` when present: `{body: transition.comment.body}` |
-| `event_payload._normalized_event` | Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107), and `state.change_proposal.author_kind` only when the GitLab adapters resolved the MR author (#7421) |
+| `event_payload._normalized_event` | Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107), and `state.change_proposal.author_kind` and `state.change_proposal.author_role` only when the GitLab adapters resolved the MR author (#7421) |
 | `trigger_source` (fix agent only) | See below |
 | `status-repo` | `repo` |
 | `status-number` | `entity.id` |

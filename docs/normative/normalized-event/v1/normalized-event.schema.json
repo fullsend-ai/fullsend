@@ -505,6 +505,11 @@
               "enum": ["coder", "bot", "human"],
               "description": "The change proposal author's classification as the adapter resolved it (#7421; the GitLab cron-poll and webhook adapters are the only adapters that populate it today): 'coder' is the configured fullsend coder identity, 'bot' an author the poller's bot detection classifies as a bot (the MR author's GitLab bot flag, the registered Poller or Analyst identity, or the project access token username pattern — the nested author object can omit the bot flag on any bot, per instance), 'human' everything else (a third-party bot on such an instance whose username defeats the access-token pattern classifies as 'human', erring toward the side author-sensitive gates already restrict). Empty/absent means the author could not be resolved and MUST be treated as unknown: consumers fail closed for author-sensitive gates, the same way they do for a nil change_proposal on fork-sensitive ones. It is a resolved routing fact, not authorization."
             },
+            "author_role": {
+              "type": "string",
+              "enum": ["admin", "maintain", "write", "triage", "read", "none", "external"],
+              "description": "The change proposal author's project membership role as the adapter resolved it (#7421; the GitLab cron-poll and webhook adapters are the only adapters that populate it today), in the same normalized vocabulary as actor.role (GitLab access levels map through it: Developer maps to 'write'). Resolved for every author the adapter could classify except the configured coder identity, which skips the lookup (the fix gate exempts it, matching GitHub's bot path); a confirmed non-member resolves to 'none' — an author removed from the project — and a lookup failure fails the change-proposal state instead of emitting an unresolved value, so empty/absent means a producer that did not resolve it and the fullsend-fix label stays that author's explicit consent, the fail-closed default for unclassifiable authors. It is a resolved routing fact, not authorization."
+            },
             "is_fork": {
               "type": "boolean"
             },
