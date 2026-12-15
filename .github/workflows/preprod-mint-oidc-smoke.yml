@@ -1,0 +1,52 @@
+# Temporary, read-only OIDC smoke workflow for the pre-prod mint.
+# Required caller input: mint_url — explicit pre-prod mint endpoint.
+name: Pre-prod Mint OIDC Smoke
+
+on:
+  workflow_call:
+    inputs:
+      mint_url:
+        description: Explicit pre-prod mint endpoint; never use the production mint URL.
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  mint-smoke:
+    runs-on: ubuntu-24.04
+    # The caller controls the timeout and must grant id-token: write.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the trusted workflow action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: mint-workflow
+          persist-credentials: false
+          sparse-checkout: .github/actions/mint-token
+
+      - name: Mint read-scoped e2e token for the test repository
+        id: mint
+        uses: ./mint-workflow/.github/actions/mint-token
+        with:
+          role: e2e
+          repos: mint-test
+          level: read
+          mint_url: ${{ inputs.mint_url }}
+
+      - name: Use the token for a read-only GitHub API check
+        env:
+          GH_TOKEN: ${{ steps.mint.outputs.token }}
+          EXPECTED_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          actual_repo=$(gh api "repos/${EXPECTED_REPO}" --jq '.full_name')
+          if [[ "$actual_repo" != "$EXPECTED_REPO" ]]; then
+            echo "::error::The minted token did not read the expected repository"
+            exit 1
+          fi
+          echo "Successfully used a read-scoped mint token for ${EXPECTED_REPO}"
