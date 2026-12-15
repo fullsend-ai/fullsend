@@ -265,7 +265,11 @@ A scheduled GitHub Actions workflow runs `fullsend poll --input-driver jira-poll
 4. Routes through the standard agent routing rules. On Jira, a comment
    starts no agent. One poll cycle starts at most one run per agent for an
    issue, even when several of the issue's changes match that agent.
-5. Writes dispatch records that trigger agent workflows, or, for a GitLab target, starts the agent pipelines directly.
+5. On GitHub, sends each dispatch record as a `workflow_dispatch` event.
+   The run it starts checks the record and starts the agent. On the
+   [matrix path](#scheduled-workflow), the poll writes the records for the
+   workflow's dispatch job. For a GitLab target, the poll starts the
+   agent pipelines directly.
 
 For architectural details on the polling protocol, see [Architecture](../../architecture.md#agent-dispatch-and-coordination-layer).
 
@@ -1285,7 +1289,12 @@ the next poll starts a Code run.
    `tracker.jira.poll.enabled: true` in the repository's configuration (its
    `config:` block in `repos.yaml`, or a `config_base` preset; see
    [Custom JQL](#custom-jql)).
-2. Run `fullsend repos install` with one credential set:
+2. If your GitHub Actions policy allowlists individual reusable workflows,
+   allow `fullsend-ai/fullsend/.github/workflows/reusable-poll-jira-direct.yml`
+   at the selected Fullsend ref before installing or upgrading to direct
+   dispatch. The matrix caller needs only its existing allowlist entries.
+   See [GitHub Actions policy settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#allowing-select-actions-and-reusable-workflows-to-run).
+3. Run `fullsend repos install` with one credential set:
 
    - API token: `--jira-token "$FULLSEND_JIRA_TOKEN"`, with optional
      `--jira-email "$FULLSEND_JIRA_EMAIL"` for a bot user's token.
@@ -1299,11 +1308,16 @@ the next poll starts a Code run.
 Install writes `.github/workflows/fullsend-poll-jira.yml` in the same scaffold
 commit or pull request as the rest of the installation. The workflow:
 
-- runs every five minutes and on manual dispatch (`workflow_dispatch`);
-- calls Fullsend's shared `reusable-poll-jira.yml`, which runs
+- runs every five minutes and on manual dispatch (`workflow_dispatch`).
+  For a manual direct poll, select a branch in the workflow picker and leave
+  `record` and `signature` blank. The upstream workflow's `fullsend_ref`
+  can still be a release tag;
+- calls Fullsend's `reusable-poll-jira-direct.yml`, which runs
   `fullsend poll --input-driver jira-poll` against the repository's
-  `.fullsend/config.yaml` and returns the dispatch matrix;
-- hands that matrix to `reusable-dispatch.yml`, which runs the agents;
+  `.fullsend/config.yaml`;
+- sends each dispatch record back to itself as a `workflow_dispatch` event,
+  and in the run that the record starts, checks it with
+  `reusable-poll-jira.yml` and hands it to `reusable-dispatch.yml`;
 - passes the selected Jira credential set to the poll job. For Jira-originated
   runs, it passes the same set to Fullsend's status writer; the values do not
   enter the runner-secret bundle or sandbox. The built-in agents' harnesses
@@ -1313,7 +1327,7 @@ commit or pull request as the rest of the installation. The workflow:
   [Keeping the lists out of the repository](#keeping-the-lists-out-of-the-repository)).
 
 The workflow has no Jira URL, project, or query inputs. The poller reads them
-from the configuration. Both reusable workflows are pinned to the scaffold's
+from the configuration. All reusable workflows are pinned to the scaffold's
 `fullsend_ref`, so that ref must be a Fullsend release that ships
 `reusable-poll-jira.yml`. When install manages the caller, it checks that the
 selected ref includes the reusable workflow before writing credentials or
@@ -1328,18 +1342,85 @@ earlier version of this guide, it has no marker: install reports it and
 leaves it untouched. Delete that file and re-run `repos install` to switch to
 the managed workflow.
 
-**How this works:** The poll job queries Jira and saves the dispatch records.
-A second job, which receives no secrets, turns them into a dispatch matrix in
-the format expected by `reusable-dispatch.yml`. When the `matrix` input is
-provided, `reusable-dispatch.yml` skips its routing and dispatch steps and
-goes directly to running harness agents with the pre-computed matrix. Because
-both reusable workflows are pinned to the same ref, the poller, dispatch, and
-the agents always come from the same fullsend version. Custom pollers can
+If you maintain your own direct caller, supply the same
+`FULLSEND_DISPATCH_SECRET` to its poll and record-check jobs. Set the secret
+again when reinstalling after `repos uninstall` removes it.
+
+**How this works:** In a scheduled run, the poll job queries Jira and sends
+each dispatch record to this workflow as a `workflow_dispatch` event, with the
+record and its signature as the `record` and `signature` inputs. The job's
+`GITHUB_TOKEN` sends them, so the poll job is granted `actions: write`. The
+signature carries the time it expires, 25 hours after the poll signs the
+record, and an HMAC-SHA256 of the repository name, that time and the record
+under `FULLSEND_DISPATCH_SECRET`, a random key that install writes as a
+repository secret when the repository has none. The poller moves an issue's
+`lastCheck` only after GitHub has accepted every record for the issue. If a
+record exceeds the input budget, the poller holds the whole issue (see
+[Poll coordination](#poll-coordination)). When GitHub refuses a record, or a
+rate limit or the 10-minute limit on sending stops the poll part way through
+an issue, the issue keeps its `lastCheck`, and its records go out again from
+the first in each later cycle until GitHub accepts all that are sent, or until
+the requests are older than the backfill window and are lost. Each record that
+GitHub accepted before the refusal or the stop therefore starts another run in
+each of those cycles. A new run of an agent on an issue cancels that agent's
+earlier run on the same issue while it is queued or running, and record runs
+reach their agent in no fixed order, so a record sent again can cancel the run
+of a newer request for the same agent on the same issue. An earlier run that
+has already finished is not cancelled, so the agent can act on the same
+request twice. After a failed cycle, look for cancelled agent runs, and for an
+agent that acted twice, on each issue that the poll log names in a
+`WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; ...)`
+line. In the run that a record starts, the poll job is skipped, and the check
+job verifies the signature for this repository and turns the record into a
+one-record dispatch matrix in the format `reusable-dispatch.yml` expects. A
+record with a wrong or expired signature fails that run and starts no agent.
+The check job receives only `FULLSEND_DISPATCH_SECRET`. When the `matrix`
+input is provided, `reusable-dispatch.yml` skips its routing and dispatch
+steps and goes directly to running harness agents with the pre-computed
+matrix. All reusable workflows are pinned to the same ref, so within one run
+the check, dispatch and the agents come from one fullsend version. A record's
+run uses this workflow as it is when GitHub accepts the record, so after an
+upgrade it can run a later version than the poll that sent the record.
+
+> **Security note: a signed record can be replayed.** The signature covers
+> the repository, the record and the time it expires, 25 hours after the
+> poll signs it. It names no branch, so until then any job in the repository
+> whose `GITHUB_TOKEN` has `actions: write`, an agent job included, can start
+> this workflow with a record and signature copied from the log of an earlier
+> record run, on any branch. That runs the request again, as it was
+> authorized when it was polled. A record changed in any way fails the check.
+> To make every earlier record fail the check before it expires, delete the
+> `FULLSEND_DISPATCH_SECRET` repository secret and run
+> `fullsend repos install` again, which writes a new key. A record run whose
+> check job has not started when you delete the secret fails too, and its
+> request is lost.
+
+**The matrix path.** Install writes the direct caller when `fullsend_ref`
+contains `reusable-poll-jira-direct.yml` and a `reusable-poll-jira.yml` with
+the record check. Older pins and CLI releases use the matrix caller. Re-run
+install with a current CLI and ref to switch. In the matrix workflow, the
+poll job saves the cycle's dispatch records. A second job receives no secrets
+and turns the records into one matrix, which the dispatch job hands to
+`reusable-dispatch.yml`. The poller moves the checkpoints before that dispatch
+job runs, so a batch that does not reach it is lost (see **A lost batch** in
+[Upgrading the Jira poller](#upgrading-the-jira-poller)). Custom pollers can
 reuse fullsend's harness infrastructure the same way. See
 [Custom Poller Example](custom-poller-example.md) for more details on this
 pattern.
 
-**The poll job's concurrency group (`cancel-in-progress: false`)** makes a new poll cycle wait for the running one instead of cancelling it, so only one poll cycle for this workflow runs at a time, including manually triggered runs. GitHub keeps only the newest waiting run per group; a waiting run it drops loses nothing, because the next cycle reads the same checkpoints. The poller relies on the group: it keeps no per-issue lock, so two overlapping cycles for one repository dispatch the same requests twice. The group covers this workflow file only, so do not poll the same repository from a second workflow: nothing queues the two against each other. A scheduler other than the managed workflow or the managed GitLab schedule must itself keep cycles for one repository from overlapping.
+**The poll job's concurrency group (`cancel-in-progress: false`)** makes a new
+poll cycle wait for the running one instead of cancelling it, so only one poll
+cycle for this workflow runs at a time, including manually triggered runs.
+GitHub keeps only the newest waiting run per group; a waiting run it drops
+loses nothing, because the next cycle reads the same checkpoints. The poller
+relies on the group: it keeps no per-issue lock, so two overlapping cycles for
+one repository dispatch the same requests twice. The group covers this
+workflow file only, so do not poll the same repository from a second workflow:
+nothing queues the two against each other. A scheduler other than the managed
+workflow or the managed GitLab schedule must itself keep cycles for one
+repository from overlapping. A run that a dispatch record starts skips the
+poll job and stays out of its group, so record runs run side by side and never
+take the place of a waiting cycle.
 
 ### Custom JQL
 
@@ -1615,7 +1696,14 @@ Key fields in each dispatch record:
 
 ### Dry-run tip
 
-To inspect what the poller *would* dispatch without triggering any agent workflows, run the `fullsend poll` command above and stop there — do not run the "Dispatch agent workflows" step from the [scheduled workflow](#scheduled-workflow). The poll step writes `dispatches.json` and advances Jira checkpoints, but no workflows are dispatched until the separate dispatch script reads that file and calls `gh workflow run`.
+To inspect what the poller *would* dispatch without starting any agent run,
+run the `fullsend poll` command above. With `--output`, the poller writes the
+records to `dispatches.json` and starts nothing: the
+[scheduled workflow](#scheduled-workflow) passes the hidden
+`--dispatch-workflow` flag instead, which sends each record as a
+`workflow_dispatch` event. The command still advances the Jira checkpoints of
+the issues it reads, so the scheduled workflow does not dispatch those
+requests later.
 
 If you want to avoid advancing Jira checkpoints during testing, poll against a dedicated test project or use a narrowly scoped `tracker.jira.poll.query` that selects only test issues.
 
@@ -1807,8 +1895,12 @@ authorization:
 - The poller never prints the values or the groups it resolves.
 - The lists stay out of the repository, but the account that acts is not
   hidden. On GitHub, when an account triggers an agent, its account ID is in
-  that run's dispatch record. The record is in the poll run's artifact and in
-  the agent job's log, as it is with inline lists. Groups are never in it.
+  that run's dispatch record. The record is in the inputs, log and artifact of
+  the run that the poll starts for it (in the poll run's artifact on the
+  matrix path), and in the agent job's log, as it is with inline lists. Groups
+  are never in it. GitHub also sends those inputs in its `workflow_dispatch`
+  webhook event, which any GitHub App with read access to the repository's
+  contents can receive.
 - Every job runs the CLI at the repository's `fullsend_ref`, and a release
   that predates `groups_from` and `accounts_from` can't load the config. When
   the `jira` entry uses them and `fullsend_ref` pins such a release,
@@ -2026,7 +2118,7 @@ label that started a run comes off (see
 | Default `poll.query` | `statusCategory != Done ORDER BY updated DESC` | `statusCategory != Done` |
 | Two cycles at the same time | Kept apart by a lock on each issue | Not kept apart: the scheduler runs one cycle at a time |
 | Time a cycle may take | Limited only by the job's timeout | Reading stops after five minutes, and after two minutes on one issue; what is left waits for the next cycle |
-| Dispatch records from one issue | No limit beyond 100 events per look | Also at most 250 records and, on GitHub, 768 KB; the oldest are kept |
+| Dispatch records from one issue | No limit beyond 100 events per look | Also at most 250 records and, on the [matrix path](#scheduled-workflow), 768 KB; the oldest are kept |
 
 A repository on the managed poll workflow or the managed GitLab schedule
 needs no change before the upgrade: both already run one cycle at a time.
@@ -2079,13 +2171,20 @@ needs no change before the upgrade: both already run one cycle at a time.
   backfill window is lost. A configuration that declares `connections.jira`
   directly sets `connections.jira.poll.max_dispatches_per_cycle` instead, on
   a release after v0.59.0.
-- **A lost batch.** On GitHub the poller moves each issue's `lastCheck`
-  before the dispatch jobs start. A batch that does not reach them fails the
-  run. "Re-run failed jobs" can still deliver it for a day, while the poll
-  job's saved copy is kept. A batch the poll job cannot save, for example
-  one that holds a Jira credential, is lost. With more runs per cycle, one
-  such failure loses more requests
-  ([#9746](https://github.com/fullsend-ai/fullsend/issues/9746)).
+- **A lost batch.** On the matrix path (see
+  [Scheduled workflow](#scheduled-workflow)), the poller moves each issue's
+  `lastCheck` before the dispatch jobs start. A batch that does not reach
+  them fails the run. "Re-run failed jobs" can still deliver it for a day,
+  while the poll job's saved copy is kept. A batch the poll job cannot save,
+  for example one that holds a Jira credential, is lost. With more runs per
+  cycle, one such failure loses more requests. The managed workflow that
+  sends each record as a `workflow_dispatch` event has no batch: re-run
+  install with a ref that has it
+  ([#9746](https://github.com/fullsend-ai/fullsend/issues/9746)). A record
+  run of that workflow that fails can be re-run within 25 hours of the poll
+  that sent it: its record is in the run's inputs. After that, ask for the
+  agent again: add its label to the Jira issue, removing the label first if
+  the issue still has it.
 - **The kill switch.** While
   [`kill_switch`](../../reference/config-reference.md#kill_switch) is
   `true`, a cycle still drops the requests it reads and moves each issue's
@@ -2153,15 +2252,22 @@ them up reads no issue and still exits normally, with a WARNING. The
 authentication check is the exception: if it has not answered when the five
 minutes run out, the run fails, as it does for any failed authentication check.
 A cycle in which every issue it read failed or took longer than two minutes does
-fail, so a poller blocked by slow issues shows as a failed run. The limits are
-not configurable.
+fail, so a poller blocked by slow issues shows as a failed run. When the cycle
+read every active issue, the error is `all N active issues failed to process`.
+A cycle stopped by the five-minute limit still fails when every issue read
+before the cut-off failed or took longer than two minutes. The issue the
+cut-off interrupted is not counted as failed. The error is
+`all N issues read before the 5m0s cycle time limit failed or timed out; the other M active issues wait for the next cycle`,
+where N counts the issues that failed and M counts the rest, including the
+interrupted issue. The limits are not configurable.
 
 **Per-issue limits.** One look at an issue handles at most 100 events, and the
 dispatch records they produce (one for each agent an event matches) are limited
-to 250 per issue and, on GitHub, to 768 KB of the poll job's `matrix` output.
-The size is counted the way GitHub counts job outputs, at two bytes for each
-byte of the output's UTF-8 text, so 768 KB is about 384 KB of JSON. Over a limit
-the poller keeps the oldest records, drops the rest, logs
+to 250 per issue and, on the matrix path (see
+[Scheduled workflow](#scheduled-workflow)), to 768 KB of the poll job's
+`matrix` output. The size is counted the way GitHub counts job outputs, at two
+bytes for each byte of the output's UTF-8 text, so 768 KB is about 384 KB of
+JSON. Over a limit the poller keeps the oldest records, drops the rest, logs
 `WARNING: <KEY> produced <N> dispatch records this cycle; ...`, and still
 advances `lastCheck`, so the dropped requests are not retried. The limits bound
 the agent runs that a rewound `lastCheck` or a bulk change can start from one
@@ -2178,13 +2284,78 @@ records do not fit in the room left waits for the next cycle, and so do the
 issues behind it, because the poller does not skip ahead to a smaller one. An
 issue is always taken when the cycle holds no records yet, so an issue with more
 records than the limit is dispatched alone and the cycle exceeds the limit by
-that one issue. On GitHub the cycle also stops before the issue whose records
-would take the `matrix` output past 768 KB. An issue that waits keeps its
-`lastCheck`, so nothing is lost by waiting unless its request leaves the
+that one issue. On the matrix path the cycle also stops before the issue whose
+records would take the `matrix` output past 768 KB. An issue that waits keeps
+its `lastCheck`, so nothing is lost by waiting unless its request leaves the
 backfill window first. The run log says how many issues wait:
 `the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
 The limit sets how fast a backlog drains: raise it if requests wait too long,
 and lower it to start fewer agent runs per cycle.
+
+**Records sent one by one (GitHub).** The managed workflow sends each record
+in its own `workflow_dispatch` event (see
+[Scheduled workflow](#scheduled-workflow)). The limits above apply, except the
+768 KB limit: the poll job's `matrix` output does not hold these records, so
+the records of one issue or one cycle can take more than 768 KB. GitHub
+accepts at most 65,535 characters of inputs in one event, so the record and
+its signature, JSON-encoded together, may take at most 65,535 bytes (text
+never has fewer bytes than characters). Before sending any records for an
+issue, the poller checks each record against that limit. If any record is too
+large, the poller sends none of the issue's records and keeps its
+`lastCheck`. Other issues can still dispatch and advance. The poll fails
+and reports the held issue's key and the size of its encoded inputs.
+A record carries no comment text, because a comment starts no agent on Jira
+(see [Ask for an agent with a label](#ask-for-an-agent-with-a-label)). A record
+with a few short labels takes about 1 KB of inputs, but every record of an
+issue carries all of the issue's labels, and the encoding counts characters
+such as `<`, `>` and `&` at 7 bytes each. For example, 250 labels of 255 letters
+can put an issue over the limit. Remove unnecessary labels while keeping the
+agent's trigger label. The poller rebuilds the original request from the
+updated issue on a later cycle while the trigger addition is still in the
+configured backfill window (see **Backfill window** below). Once it ages
+out, remove the trigger label if it is still present and add it again to
+make a fresh request.
+
+Before an issue's records are sent, the poller looks in them for the values
+of `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`. An issue with a hit is held: none of its
+records are sent, it takes no room in the cycle, its `lastCheck` stays, and
+the run fails with
+`held <N> issue(s) whose dispatch records contain a Jira credential: <KEY> (<name>); ...`,
+naming the secret, never its value. The other issues are sent. A held issue
+is read again every cycle. A value in a label holds it until the label is
+removed. If adding or removing that label matches an agent's trigger, the hold
+also lasts until that change is older than the backfill window. A held issue's
+requests are lost once they are older than the backfill window.
+
+When GitHub refuses a record, the issue's later records are not sent, it keeps
+its `lastCheck`, and the run fails. When GitHub answers with a rate limit, the
+poller waits and sends the record again, up to five attempts, but never waits
+past 10 minutes from the start of the poll. It waits the number of seconds
+that a `Retry-After` header gives, when that is 300 or fewer. Without that
+header, when GitHub says no requests are left, it waits for the reset time
+that GitHub gives, or stops at once when that time is past the 10 minutes. In
+other cases, a longer `Retry-After` included, it waits 30 to 70 seconds
+between attempts after a 403 answer, and at most 15 seconds in all after a 429
+answer. When it stops at once, uses up its attempts, or reaches 10 minutes
+from the start of the poll, the poller sends nothing more in that cycle: every
+issue it did not finish keeps its `lastCheck`, and the run fails. The next
+cycle sends the issue it stopped in again from its first record (see
+[Scheduled workflow](#scheduled-workflow)). An issue that meets such a limit
+in every cycle never has its `lastCheck` advanced, the issues behind it are
+not sent in those cycles, and its requests are lost once they are older than
+the backfill window. The poller also sends a record again after a server
+error or a timeout, so one record can start more than one run.
+
+Each record costs at least one request against the `GITHUB_TOKEN` limit of
+1,000 requests an hour per repository (15,000 on GitHub Enterprise Cloud),
+which the repository's other jobs use too. The run that a record starts uses
+it as well: unless the CLI is vendored, its check job installs the CLI again,
+which takes several requests. A cycle that sends 100 records, the default
+per-cycle limit, can use several hundred requests, so a backlog that fills
+cycle after cycle can use up the hour's requests, and later cycles meet the
+rate limit until it resets. To send fewer records a cycle, lower the per-cycle
+limit (see **Per-cycle limit** above).
 
 **Backfill window.** The window is 24 hours long unless
 `connections.jira.poll.backfill_window_hours` or
@@ -2340,7 +2511,9 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true`, or every Jira entity source sets `discovery: false` | Set `tracker.jira.poll.enabled: true`, or remove `discovery: false` from the Jira entity source to poll |
 | Duplicate dispatches | `lastCheck` was cleared or missing | The poller treats a missing `lastCheck` as "never polled" and processes all recent changes. This is self-correcting — the next cycle advances `lastCheck` past the duplicates |
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
-| `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit; the `WARNING` lines above the error give each issue's cause, which can be other than write access |
+| `WARNING: holding <KEY>: its inputs take <N> bytes, over GitHub's limit` | A dispatch record exceeds the input budget. The poller holds the issue's records and keeps its `lastCheck` | Remove unnecessary labels so the original request can be retried. After the backfill window, add the agent's trigger label again as a new request. See [Poll coordination](#poll-coordination) |
+| Duplicate dispatches every cycle for one issue, and the poll run fails (GitHub) | In every cycle, GitHub refuses one of the issue's records, or a rate limit or the 10-minute limit on sending stops the poll part way through the issue. The issue keeps its `lastCheck`, and the records sent before the refusal or the stop go out again each time; after a stop, the issues behind it are not sent either. The poll log shows `WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; the issue is retried next cycle)`, which says `dispatching stopped for this cycle` after a stop | Fix the cause the warning names; for a rate limit, see [Poll coordination](#poll-coordination). The repeats stop once GitHub accepts every record of the issue that the poller sends, or once its requests are older than the backfill window, when they are lost. Each repeat starts another run, so the agent can act on the same request more than once |
+| `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` or `all N issues read before the 5m0s cycle time limit failed or timed out; ...` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit. A cycle stopped by the five-minute limit fails with the second error when every issue read before the cut-off failed or took longer than two minutes; the issue the cut-off interrupted is not counted as failed (see **Time limits** in [Poll coordination](#poll-coordination)). The `WARNING` lines above the error give each issue's cause, which can be other than write access |
 | Old label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone ask again by removing the label and adding it back |
 | Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users ask again by removing the label and adding it back. If stops that long can happen again, set a longer `tracker.jira.poll.backfill_window_hours` on a release after v0.59.0. A configuration that declares `connections.jira` directly sets `connections.jira.poll.backfill_window_hours` instead. See [Poll coordination](#poll-coordination) |
 | GitLab Jira dispatch fails with `does not accept Jira work items` | The project's scaffold predates Jira dispatch | Rerun `fullsend repos install` for the project and merge the scaffold update. See [GitLab runtime](#gitlab-runtime) |
