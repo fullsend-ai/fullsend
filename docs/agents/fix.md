@@ -217,9 +217,12 @@ normalized event (`state.change_proposal.author_kind`), resolved the way
 fork detection is: the registered Coder identity — whose GitLab user ID
 the poll and dispatcher jobs export after resolving it with the Coder
 credential — classifies as `coder` and re-enters fix label-free; every
-other bot the forge flags as a bot classifies as `bot` (a service
-account whose GitLab bot flag is omitted classifies as `human`, erring
-toward the side the gate already restricts), a human as `human`, and an
+other author the poller's bot detection classifies as a bot — the MR
+author's GitLab bot flag, the registered Poller or Analyst identity, or
+the project access token username pattern — classifies as `bot` (a
+third-party bot on an instance that omits the nested bot flag and whose
+username defeats the pattern classifies as `human`, erring toward the
+side the gate already restricts), a human as `human`, and an
 author that cannot be resolved is unknown and fails closed. Human
 `/fs-fix` commands are not gated: the label only controls automatic
 (bot-triggered) runs. The label is read when the marker is evaluated —

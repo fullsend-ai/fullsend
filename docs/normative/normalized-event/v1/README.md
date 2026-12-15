@@ -348,10 +348,14 @@ GitLab events — cron-poll and webhook — carry the MR author's
 classification as the adapter resolved it (#7421): `coder` — the
 configured fullsend coder identity
 (the registered Coder role, whose numeric user ID the poll jobs export
-and the poller matches by ID), `bot` — any other identity the forge
-flags as a bot, or `human` — everything else (a bot identity whose
-GitLab bot flag is omitted — e.g. a service account — classifies as
-`human`, erring toward the side the gate already restricts). Empty/absent means the author could not be resolved, and
+and the poller matches by ID), `bot` — any other identity the poller's
+bot detection classifies as a bot (the MR author's GitLab bot flag, the
+registered Poller or Analyst identity, or the project access token
+username pattern — the nested author object can omit the bot flag on
+any bot, per instance), or `human` — everything else (a third-party bot
+on such an instance whose username defeats the access-token pattern
+classifies as `human`, erring toward the side the gate already
+restricts). Empty/absent means the author could not be resolved, and
 consumers MUST treat that as **unknown** and fail closed for
 author-sensitive gates, the same way a nil `change_proposal` fails
 fork-sensitive ones — the dispatch router's
