@@ -69,7 +69,9 @@ func TestWarnSetupLegacyTracker(t *testing.T) {
 		presetData   string
 		existing     func(t *testing.T) config.PerRepoConfigReader
 		existingBase string
+		source       string
 		want         []string
+		notWant      []string
 		empty        bool
 	}{
 		"installed overlay and base": {
@@ -96,6 +98,12 @@ func TestWarnSetupLegacyTracker(t *testing.T) {
 			empty: true,
 		},
 		"first install": {empty: true},
+		"setup preset URL hides credentials": {
+			presetData: legacyJiraTrackerYAML,
+			source:     "https://user:pw@example.com/preset.yaml?token=SECRET#frag",
+			want:       []string{"preset https://example.com/preset.yaml sets tracker.jira"},
+			notWant:    []string{"SECRET", "user", "pw@", "frag"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -113,7 +121,11 @@ func TestWarnSetupLegacyTracker(t *testing.T) {
 				existingBase = []byte(tc.existingBase)
 			}
 
-			warnSetupLegacyTracker("acme", "widget", "./preset.yaml", presetData, existing, existingBase)
+			source := tc.source
+			if source == "" {
+				source = "./preset.yaml"
+			}
+			warnSetupLegacyTracker("acme", "widget", source, presetData, existing, existingBase)
 
 			if tc.empty {
 				assert.Empty(t, buf.String())
@@ -121,6 +133,9 @@ func TestWarnSetupLegacyTracker(t *testing.T) {
 			}
 			for _, w := range tc.want {
 				assert.Contains(t, buf.String(), w)
+			}
+			for _, w := range tc.notWant {
+				assert.NotContains(t, buf.String(), w)
 			}
 		})
 	}

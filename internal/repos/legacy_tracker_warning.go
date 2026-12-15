@@ -1,7 +1,10 @@
 package repos
 
 import (
+	"bytes"
+
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/preset"
 )
 
 // remoteManifestTrackerMigrationStep is the migration step for a tracker
@@ -43,4 +46,43 @@ func warnPresetLegacyTracker(source string, data []byte) {
 		Location: "config_base preset " + displayPresetSource(source),
 		NextStep: config.PresetTrackerMigrationStep,
 	})
+}
+
+// validateInstalledOverlay is validateExistingOverlay for the installed
+// .fullsend/config.yaml of owner/repo. When the file is valid it also warns,
+// through config.WarnLegacyTracker, if the file declares a legacy tracker
+// block.
+func validateInstalledOverlay(owner, repo string, data []byte, forgeName string) error {
+	if err := validateExistingOverlay(data, forgeName); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	if evaluated, err := overlayForEvaluation(data, forgeName); err == nil {
+		warnInstalledLegacyTracker(owner+"/"+repo+":"+preset.OverlayPath, evaluated, config.PerRepoTrackerMigrationStep)
+	}
+	return nil
+}
+
+// validateInstalledBase is validateExistingBase for the installed
+// .fullsend/config.base.yaml of owner/repo. When the file is valid it also
+// warns, through config.WarnLegacyTracker, if the file declares a legacy
+// tracker block.
+func validateInstalledBase(owner, repo string, data []byte) error {
+	if err := validateExistingBase(data); err != nil {
+		return err
+	}
+	warnInstalledLegacyTracker(owner+"/"+repo+":"+preset.BasePath, data, config.PresetTrackerMigrationStep)
+	return nil
+}
+
+// warnInstalledLegacyTracker warns when the installed configuration layer
+// data, shown as location, declares a legacy tracker block.
+func warnInstalledLegacyTracker(location string, data []byte, nextStep string) {
+	r, err := config.ParsePerRepoConfig(data)
+	if err != nil {
+		return
+	}
+	config.WarnLegacyTrackerLayers(r, config.LegacyTrackerLayer{Location: location, NextStep: nextStep})
 }

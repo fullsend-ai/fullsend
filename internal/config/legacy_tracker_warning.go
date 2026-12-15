@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
+	"unicode"
 )
 
 // Legacy tracker deprecation warnings (entity-source configuration v1,
@@ -61,7 +63,29 @@ func LegacyTrackerWarning(location string, t *TrackingConfig, nextStep string) s
 		}
 	}
 	return fmt.Sprintf("warning: %s sets %s, the deprecated legacy tracker configuration. It still works, but move it to %s: %s.\n",
-		location, block, target, nextStep)
+		singleLine(location), block, target, singleLine(nextStep))
+}
+
+// singleLine returns s with each control character (a newline, carriage
+// return, or terminal escape, for example) replaced by a visible \xNN or
+// \uNNNN escape, so a path or source name cannot start a new diagnostic line
+// or drive the terminal.
+func singleLine(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case !unicode.IsControl(r):
+			b.WriteRune(r)
+		case r <= 0xff:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
 }
 
 // WarnLegacyTracker writes LegacyTrackerWarning for the tracker block t

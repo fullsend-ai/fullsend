@@ -215,7 +215,7 @@ func checkDeclaredBase(ctx context.Context, resolved ResolvedConfig, presetBytes
 		return fmt.Errorf("reading %s: %w", preset.BasePath, err)
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(resolved.Owner, resolved.Repo, existing); err != nil {
 			return err
 		}
 		if bytes.Equal(existing, presetBytes) {
@@ -271,7 +271,7 @@ func checkPresetDrift(ctx context.Context, cfg ResolvedConfig, store *presetCach
 		return
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(cfg.Owner, cfg.Repo, existing); err != nil {
 			status.Error = fmt.Sprintf("%s/%s: %v", cfg.Owner, cfg.Repo, err)
 			return
 		}

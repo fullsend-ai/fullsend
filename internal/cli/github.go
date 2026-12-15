@@ -647,7 +647,7 @@ func warnSetupLegacyTracker(owner, repo, presetSource string, presetData []byte,
 	if len(presetData) > 0 {
 		if r, err := config.ParsePerRepoConfig(presetData); err == nil {
 			config.WarnLegacyTrackerLayers(r, config.LegacyTrackerLayer{
-				Location: "preset " + presetSource,
+				Location: "preset " + repos.DisplayPresetSource(presetSource),
 				NextStep: config.PresetTrackerMigrationStep,
 			})
 		}
@@ -656,7 +656,7 @@ func warnSetupLegacyTracker(owner, repo, presetSource string, presetData []byte,
 		existing = inheritedSetupReader(existingBase)
 	}
 	prefix := owner + "/" + repo + ":"
-	config.WarnLegacyTrackerLayers(existing, config.PerRepoTrackerLayers(prefix+".fullsend/config.yaml", prefix+preset.BasePath)...)
+	config.WarnLegacyTrackerLayers(existing, config.PerRepoTrackerLayers(prefix+preset.OverlayPath, prefix+preset.BasePath)...)
 }
 
 // readExistingPerRepoBase fetches the repo's config.base.yaml, returning
@@ -844,7 +844,7 @@ func fetchAndValidatePreset(ctx context.Context, cfg githubSetupConfig, printer 
 	if cfg.configPreset == "" {
 		return nil, nil
 	}
-	printer.StepStart("Fetching preset from " + cfg.configPreset)
+	printer.StepStart("Fetching preset from " + repos.DisplayPresetSource(cfg.configPreset))
 	presetData, fetchErr := preset.Fetch(ctx, cfg.configPreset)
 	if fetchErr != nil {
 		printer.StepFail("Failed to fetch preset")

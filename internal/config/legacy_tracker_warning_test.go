@@ -168,3 +168,17 @@ func TestWarnLegacyTracker_IgnoresUnsetBlocks(t *testing.T) {
 	WarnLegacyTrackerLayers(NewEmptyPerRepoOverlay(), PerRepoTrackerLayers("a", "b")...)
 	assert.Empty(t, buf.String())
 }
+
+func TestLegacyTrackerWarning_EscapesControlCharacters(t *testing.T) {
+	gitlab := &TrackingConfig{GitLab: &GitLabTrackingConfig{}}
+	msg := LegacyTrackerWarning("dir\nwarning: fake\r\x1b[31m/repos.yaml", gitlab,
+		ManifestTrackerMigrationStep("a\nb\x1b]0;title\x07.yaml"))
+
+	assert.Equal(t, 1, strings.Count(msg, "\n"), "the warning is one line: %q", msg)
+	assert.True(t, strings.HasSuffix(msg, ".\n"))
+	assert.NotContains(t, msg, "\r")
+	assert.NotContains(t, msg, "\x1b")
+	assert.NotContains(t, msg, "\x07")
+	assert.Contains(t, msg, `dir\x0awarning: fake\x0d\x1b[31m/repos.yaml`)
+	assert.Contains(t, msg, `a\x0ab\x1b]0;title\x07.yaml`)
+}

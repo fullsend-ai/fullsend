@@ -142,3 +142,40 @@ func TestPresetCache_PresetWithoutTrackerDoesNotWarn(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, buf.String())
 }
+
+func TestValidateInstalled_WarnsAboutLegacyTracker(t *testing.T) {
+	const legacy = "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n"
+	const canonical = "connections:\n  vault:\n    kind: vault\n    vault_address: https://vault.example.com\n"
+
+	t.Run("installed overlay and base", func(t *testing.T) {
+		buf := captureRepoLegacyTrackerWarnings(t)
+		require.NoError(t, validateInstalledOverlay("acme", "api", []byte(legacy), "github"))
+		require.NoError(t, validateInstalledBase("acme", "api", []byte(legacy)))
+
+		out := buf.String()
+		assert.Contains(t, out, "acme/api:.fullsend/config.yaml sets tracker.jira")
+		assert.Contains(t, out, "acme/api:.fullsend/config.base.yaml sets tracker.jira")
+		assert.Contains(t, out, "does not rewrite presets")
+		assert.Equal(t, 2, strings.Count(out, "warning:"), out)
+
+		// The same installed files are not reported again in this process.
+		require.NoError(t, validateInstalledOverlay("acme", "api", []byte(legacy), "github"))
+		require.NoError(t, validateInstalledBase("acme", "api", []byte(legacy)))
+		assert.Equal(t, out, buf.String())
+	})
+
+	t.Run("canonical and empty files", func(t *testing.T) {
+		buf := captureRepoLegacyTrackerWarnings(t)
+		require.NoError(t, validateInstalledOverlay("acme", "api", []byte(canonical), "github"))
+		require.NoError(t, validateInstalledBase("acme", "api", []byte(canonical)))
+		require.NoError(t, validateInstalledOverlay("acme", "api", nil, "github"))
+		require.NoError(t, validateInstalledBase("acme", "api", nil))
+		assert.Empty(t, buf.String())
+	})
+
+	t.Run("invalid files fail without a warning", func(t *testing.T) {
+		buf := captureRepoLegacyTrackerWarnings(t)
+		assert.Error(t, validateInstalledOverlay("acme", "api", []byte("not: [valid"), "github"))
+		assert.Empty(t, buf.String())
+	})
+}
