@@ -82,9 +82,10 @@ type GitLabClient interface {
 	// CreateMergeRequestNote posts a note on a merge request. The
 	// /fs-fix-stop control action uses it to confirm the label was applied.
 	CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error
-	// CreateIssueNote posts a note on an issue. The poller uses it to
-	// report an issue-targeted agent pipeline that failed before its job
-	// script ran (see reconcileAgentRuns).
+	// CreateIssueNote posts a note on an issue. The poller uses it to tell
+	// the commenter that a /fs-* command too long to dispatch was not run,
+	// and to report an issue-targeted agent pipeline that failed before its
+	// job script ran (see reconcileAgentRuns).
 	CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error
 	// ListPipelineJobs returns every job of the given pipeline (the latest
 	// attempt of each, as the pipeline jobs API reports by default),

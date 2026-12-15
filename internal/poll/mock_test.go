@@ -157,9 +157,10 @@ type mockClient struct {
 	// keyed by MR IID.
 	postedMRNotes   map[int][]string
 	postedMRNoteErr error
-	// postedIssueNotes holds note bodies posted by CreateIssueNote, keyed by
-	// issue IID.
-	postedIssueNotes map[int][]string
+	// postedIssueNotes holds note bodies posted by CreateIssueNote, keyed
+	// by issue IID.
+	postedIssueNotes   map[int][]string
+	postedIssueNoteErr error
 
 	// pipelineJobs is ListPipelineJobs' response per pipeline ID (none
 	// configured reads as no jobs); pipelineJobsErr fails it per ID.
@@ -670,6 +671,9 @@ func (m *mockClient) CreateMergeRequestNote(_ context.Context, _, _ string, mrII
 func (m *mockClient) CreateIssueNote(_ context.Context, _, _ string, issueIID int, body string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.postedIssueNoteErr != nil {
+		return m.postedIssueNoteErr
+	}
 	m.postedIssueNotes[issueIID] = append(m.postedIssueNotes[issueIID], body)
 	return nil
 }

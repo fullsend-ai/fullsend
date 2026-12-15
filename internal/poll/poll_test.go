@@ -1012,6 +1012,11 @@ func TestRunTransportBudgetRefusalDropsEventWithoutRetry(t *testing.T) {
 	if got.LastPollAtFull == "" || got.LastPollAtFull == since.Format(time.RFC3339) {
 		t.Error("watermark should advance past the refused event so the poller does not retry it forever")
 	}
+	// The commenter is told the command was not run, once for the event
+	// even though two stages routed (#10345).
+	if notes := mc.postedIssueNotes[1]; len(notes) != 1 || !strings.Contains(notes[0], commandTooLongMarker(10)) {
+		t.Errorf("issue notes = %q, want one command-too-long reply for note 10", notes)
+	}
 }
 
 // TestRunLabelsBoundBeforeTriggerMatch verifies the GitLab poller bounds

@@ -34,7 +34,7 @@ The fix agent has two operating modes with different primary inputs:
 
 | Input | Source | How it gets there |
 |-------|--------|-------------------|
-| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var (up to 10,000 bytes) |
+| Human instruction | Free text after `/fs-fix` in the comment | Extracted by the workflow, passed as `HUMAN_INSTRUCTION` env var. On GitHub the whole `/fs-fix` comment can be at most 8,192 characters; a longer one is not run and fullsend replies saying so ([command length](../guides/user/bugfix-workflow.md#restarting-a-stage)). The agent's own pre-script also refuses an instruction over 10,000 bytes |
 | PR diff | `gh pr diff` inside the sandbox | Same as bot-triggered |
 | Repository checkout | Full repo at PR HEAD | Same as bot-triggered |
 | Repo conventions | `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` | Same as bot-triggered |
@@ -108,7 +108,10 @@ instruction text either way.
 
 **If you need the agent to act on external context**, paste the relevant
 content directly into the `/fs-fix` comment rather than linking to it. The
-instruction supports multi-line text (up to 10,000 bytes).
+instruction supports multi-line text. On GitHub the whole comment can be at
+most 8,192 characters: a longer one is not run, and fullsend replies saying
+so. For more than that, put the content in the pull request description or a
+separate comment and point to it from the command.
 
 ### Iteration limits
 

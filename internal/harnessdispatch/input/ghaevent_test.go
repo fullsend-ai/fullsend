@@ -474,6 +474,70 @@ func TestLoadGHAEvent_IssueCommentFallbackURLAndLongBody(t *testing.T) {
 	assert.Equal(t, "https://github.com/o/r/pull/42", ev.Entity.LinkedChangeProposal.URL)
 	assert.Equal(t, "note", ev.Transition.Comment.Command)
 	assert.Len(t, []rune(ev.Transition.Comment.Body), 4096)
+	// Not a /fs-* command, so the cut carries no marker.
+	assert.NotContains(t, ev.Transition.Comment.Body, "truncated")
+}
+
+// A /fs-* command cut at the cap ends in a visible marker, in the body and in
+// the instruction, so an agent can tell it is incomplete (#10345).
+func TestLoadGHAEvent_LongCommandIsMarkedWhenCut(t *testing.T) {
+	const marker = " […truncated]"
+	load := func(t *testing.T, body string) *normevent.Comment {
+		t.Helper()
+		raw := map[string]any{
+			"action": "created",
+			"issue": map[string]any{
+				"number":       float64(42),
+				"html_url":     "https://github.com/o/r/pull/42",
+				"user":         map[string]any{"login": "alice"},
+				"labels":       []any{},
+				"pull_request": map[string]any{},
+			},
+			"comment": map[string]any{"body": body},
+			"sender":  map[string]any{"login": "alice", "type": "User"},
+		}
+		client := forge.NewFakeClient()
+		client.CollaboratorPermissions = map[string]string{"o/r/alice": "write"}
+		ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+			EventPath:  writeEventFile(t, raw),
+			EventName:  "issue_comment",
+			Repository: "o/r",
+			Forge:      client,
+		})
+		require.NoError(t, err)
+		return ev.Transition.Comment
+	}
+
+	t.Run("over the cap", func(t *testing.T) {
+		c := load(t, "/fs-fix "+strings.Repeat("é", 5000))
+		assert.Equal(t, "/fs-fix", c.Command)
+		for name, text := range map[string]string{"body": c.Body, "instruction": c.Instruction} {
+			assert.Len(t, []rune(text), 4096, name)
+			assert.True(t, strings.HasSuffix(text, marker), name)
+		}
+		assert.True(t, strings.HasPrefix(c.Body, "/fs-fix é"))
+	})
+
+	t.Run("exactly at the cap", func(t *testing.T) {
+		body := "/fs-fix " + strings.Repeat("y", 4096-len("/fs-fix "))
+		c := load(t, body)
+		assert.Equal(t, body, c.Body)
+		assert.NotContains(t, c.Instruction, marker)
+	})
+
+	t.Run("one over the cap", func(t *testing.T) {
+		c := load(t, "/fs-fix "+strings.Repeat("y", 4097-len("/fs-fix ")))
+		assert.Len(t, []rune(c.Body), 4096)
+		assert.True(t, strings.HasSuffix(c.Body, marker))
+		// The instruction itself is under the cap, so it is whole.
+		assert.NotContains(t, c.Instruction, marker)
+	})
+
+	t.Run("long text on later lines", func(t *testing.T) {
+		c := load(t, "/fs-code do it\n"+strings.Repeat("y", 5000))
+		assert.True(t, strings.HasSuffix(c.Body, marker))
+		assert.Equal(t, "do it", c.Instruction)
+	})
 }
 
 func TestLoadGHAEvent_IssueCommentGHESPullURL(t *testing.T) {
@@ -850,4 +914,94 @@ func writeEventFile(t *testing.T, raw map[string]any) string {
 	path := filepath.Join(t.TempDir(), "event.json")
 	require.NoError(t, os.WriteFile(path, data, 0o644))
 	return path
+}
+
+func TestGHACommandCommentLength(t *testing.T) {
+	write := func(t *testing.T, raw map[string]any) string {
+		t.Helper()
+		return writeEventFile(t, raw)
+	}
+	comment := func(body string) map[string]any {
+		return map[string]any{"action": "created", "comment": map[string]any{"body": body}}
+	}
+
+	t.Run("command comment is measured in code points", func(t *testing.T) {
+		n, err := input.GHACommandCommentLength(write(t, comment("/fs-fix "+strings.Repeat("é", 5000))))
+		require.NoError(t, err)
+		assert.Equal(t, 5008, n)
+		assert.Greater(t, n, input.CommandCommentLimit)
+	})
+
+	t.Run("text on later lines counts", func(t *testing.T) {
+		n, err := input.GHACommandCommentLength(write(t, comment("/fs-code\n"+strings.Repeat("y", 100))))
+		require.NoError(t, err)
+		assert.Equal(t, 109, n)
+	})
+
+	t.Run("other comments and events are zero", func(t *testing.T) {
+		for _, raw := range []map[string]any{
+			comment("note " + strings.Repeat("y", 9000)),
+			comment("see /fs-fix " + strings.Repeat("y", 9000)),
+			comment(""),
+			{"action": "opened", "issue": map[string]any{"number": float64(1)}},
+		} {
+			n, err := input.GHACommandCommentLength(write(t, raw))
+			require.NoError(t, err)
+			assert.Zero(t, n)
+		}
+	})
+
+	t.Run("event path defaults to GITHUB_EVENT_PATH", func(t *testing.T) {
+		t.Setenv("GITHUB_EVENT_PATH", write(t, comment("/fs-fix now")))
+		n, err := input.GHACommandCommentLength("")
+		require.NoError(t, err)
+		assert.Equal(t, 11, n)
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Setenv("GITHUB_EVENT_PATH", "")
+		_, err := input.GHACommandCommentLength("")
+		require.ErrorContains(t, err, "GITHUB_EVENT_PATH is not set")
+
+		_, err = input.GHACommandCommentLength(filepath.Join(t.TempDir(), "missing.json"))
+		require.ErrorContains(t, err, "reading event file")
+
+		bad := filepath.Join(t.TempDir(), "bad.json")
+		require.NoError(t, os.WriteFile(bad, []byte("{"), 0o600))
+		_, err = input.GHACommandCommentLength(bad)
+		require.ErrorContains(t, err, "parsing event JSON")
+	})
+}
+
+// Untruncated keeps a /fs-* command whole, with no cut and no marker, so the
+// dispatch command can match triggers against all of it before refusing it
+// (#10345).
+func TestLoadGHAEvent_UntruncatedKeepsLongCommand(t *testing.T) {
+	body := "/fs-fix " + strings.Repeat("é", 5000) + " TAILMARK"
+	raw := map[string]any{
+		"action": "created",
+		"issue": map[string]any{
+			"number":       float64(42),
+			"html_url":     "https://github.com/o/r/pull/42",
+			"user":         map[string]any{"login": "alice"},
+			"labels":       []any{},
+			"pull_request": map[string]any{},
+		},
+		"comment": map[string]any{"body": body},
+		"sender":  map[string]any{"login": "alice", "type": "User"},
+	}
+	client := forge.NewFakeClient()
+	client.CollaboratorPermissions = map[string]string{"o/r/alice": "write"}
+	ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+		EventPath:   writeEventFile(t, raw),
+		EventName:   "issue_comment",
+		Repository:  "o/r",
+		Forge:       client,
+		Untruncated: true,
+	})
+	require.NoError(t, err)
+	c := ev.Transition.Comment
+	assert.Equal(t, body, c.Body)
+	assert.True(t, strings.HasSuffix(c.Instruction, "TAILMARK"))
+	assert.NotContains(t, c.Body, "truncated")
 }

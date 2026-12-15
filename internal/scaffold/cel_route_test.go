@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -49,7 +50,26 @@ func runRouteStep(t *testing.T, stepName string, env, files map[string]string) r
 		"GITHUB_OUTPUT=" + outPath,
 		"GITHUB_STEP_SUMMARY=" + summaryPath,
 	}
+	// The route steps read the comment from the event file, never from an
+	// environment variable (a long comment does not fit in one). A
+	// COMMENT_BODY entry in env is the comment this helper writes there.
+	eventPath := filepath.Join(t.TempDir(), "event.json")
+	event := map[string]any{}
+	if body, ok := env["COMMENT_BODY"]; ok {
+		event["comment"] = map[string]any{"body": body}
+	}
+	eventJSON, err := json.Marshal(event)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(eventPath, eventJSON, 0o644))
+	if _, ok := env["GITHUB_EVENT_PATH"]; ok {
+		require.NotContains(t, env, "COMMENT_BODY", "pass the comment in the event file at GITHUB_EVENT_PATH")
+	} else {
+		cmd.Env = append(cmd.Env, "GITHUB_EVENT_PATH="+eventPath)
+	}
 	for k, v := range env {
+		if k == "COMMENT_BODY" {
+			continue
+		}
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	out, err := cmd.CombinedOutput()
