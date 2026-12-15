@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,9 @@ import (
 // skips the probe entirely, and when it tries the disable's second
 // read after the probe was cut. The cut probe's log line is asserted
 // too: a failed read reports no reactions (fail-closed) but no longer
-// passes silently.
+// passes silently. The transient-first-read wrapper below pins the
+// retry: one blipping forge read is retried instead of skipping the
+// reaction reset.
 
 // probeReadRecordingSCM wraps blockingCleanupSCM so every config read
 // is recorded with the error the cleanup context unblocked it with.
@@ -97,4 +100,76 @@ func TestCleanupScenario_ReactionProbeReadRunsAndIsCutAtTheCeiling(t *testing.T)
 	assert.False(t, scm.commitFileCalled, "the cut probe reads as no reactions; no disable is committed")
 	assert.Contains(t, strings.Join(logs, "\n"), "behaviour cleanup: probe reaction notifications",
 		"the cut probe is logged at the cleanup call site, not silent")
+}
+
+// transientFirstReadSCM wraps fakeCleanupSCM so the first config read
+// fails with the given transient error and every later read serves the
+// fixture: the forge that blips once (429, 5xx, EOF) and then works.
+// Only GetFileContent is intercepted; every other scm.Driver method
+// keeps fakeCleanupSCM's behaviour.
+type transientFirstReadSCM struct {
+	*fakeCleanupSCM
+	failFirstWith error
+	mu            sync.Mutex
+	served        bool
+}
+
+// GetFileContent fails the first call with the transient error, then
+// delegates to the serving fake.
+func (f *transientFirstReadSCM) GetFileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
+	f.mu.Lock()
+	first := !f.served
+	f.served = true
+	f.mu.Unlock()
+	if first {
+		return nil, f.failFirstWith
+	}
+	return f.fakeCleanupSCM.GetFileContent(ctx, owner, repo, path)
+}
+
+// TestCleanupScenario_ReactionProbeRetriesTransientReadError pins the
+// probe's retry behaviour: one transient forge error on the probe's
+// config read (429, 5xx, EOF) must not skip the reaction reset — the
+// read is idempotent, so it is retried through cleanupRetry like the
+// guarded steps' preparatory reads, and the disable still commits. A
+// probe cut at the cleanup ceiling is a different failure (not
+// transient, fails fast) and stays pinned by the cut test above.
+func TestCleanupScenario_ReactionProbeRetriesTransientReadError(t *testing.T) {
+	speedUpCleanupRetries(t)
+
+	// A config with reaction notifications on — the world the reaction
+	// cleanup section exists for — behind a forge whose first config
+	// read blips with a transient error.
+	scm := &transientFirstReadSCM{
+		fakeCleanupSCM: &fakeCleanupSCM{
+			fileContent: slotConfig(t, func(c config.PerRepoConfigWriter) {
+				c.SetStatusNotifications(&config.StatusNotificationConfig{
+					Comment:  config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+					Reaction: config.ReactionNotificationConfig{Start: "enabled", Completion: "enabled"},
+				})
+			}),
+		},
+		failFirstWith: &fakeTransientError{msg: "connection reset by peer"},
+	}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "repo", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	w.LeaseOwned = func(context.Context) (bool, error) { return true, nil }
+
+	CleanupScenario(context.Background(), w)
+
+	require.Len(t, scm.commits, 1,
+		"the transient probe read is retried instead of skipping the reset, so the reaction disable still commits")
+	rec := scm.commits[0]
+	assert.Equal(t, filepath.Join(".fullsend", "config.yaml"), rec.path)
+	parsed, err := config.ParsePerRepoConfigWriter(rec.content)
+	require.NoError(t, err)
+	assert.Nil(t, parsed.StatusNotifications(), "the committed config no longer carries status_notifications")
+	joined := strings.Join(logs, "\n")
+	assert.Contains(t, joined, "probe reaction notifications: transient error (attempt 1/3",
+		"the blipped read goes through cleanupRetry, the same retry path the guarded cleanup steps use")
+	assert.NotContains(t, joined, "behaviour cleanup: probe reaction notifications: reading config:",
+		"a transient error the retry repairs is not logged as a failed probe")
 }
