@@ -283,7 +283,11 @@ annotations on the run.
 | `Run artifact level none: run source unknown (no valid normalized event); using the strictest of artifacts.content and every artifacts.by_source entry` | The run has no source (manual, scheduled, or a dispatch without a valid event), so it got your strictest level. The level in the message is the one applied. | Nothing, if that level is what you want. Otherwise loosen the strictest `by_source` entry; no key exempts these runs. |
 | `invalid artifacts.by_source key "Jira": source keys are lowercase with no surrounding spaces; use "jira"` | A source key is not lowercase. The run uploads no artifact. | Rename the key as the message says. |
 | `invalid artifacts.content "meta": must be one of all, metadata, none` | A level is misspelled. The run uploads no artifact. | Use `all`, `metadata` or `none`. |
-| `Run artifact level could not be resolved; no run artifact is uploaded` (on GitLab: `WARNING: run artifact level could not be resolved; no run artifact is uploaded`) | The config or the event could not be read. The line above it in the log gives the cause. | Fix the cause named in the log. |
+| `artifact level could not be resolved; nothing is prepared` | Fullsend could not read the config or the event, or the artifact settings are invalid. | Fix the cause named in the log. |
+| `Output scan did not clear this run; staging metadata only` | The policy allowed `all`, but the scan was disabled, not reached, or did not clear the output. | Use the metadata to diagnose the run. Check the scan and audit messages if you expected a full artifact. |
+| `output scan did not clear this run and no current run directory could be identified` | Fullsend could not identify this run's output directory for the metadata fallback. Nothing is uploaded. | Check for an earlier startup failure or a warning about recording the current run. |
+| `Run artifact preparation failed; no run artifact is uploaded` | The wrapper skipped the upload. The Fullsend error above distinguishes an invalid policy from a staging failure such as an oversized file. | Fix the cause named in the Fullsend error. |
+| `The installed fullsend CLI lacks --scan-clearance` | The CLI predates the clearance flag. CI skips uploads at every level. | Upgrade the CLI pin or re-sync the GitLab scaffold. See [Upgrading](#upgrading). |
 | `The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action.` | The workflow pins an older fullsend CLI through the action's `version` input. | Raise `version`. See [Upgrading](#upgrading). |
 | `The fullsend CLI is not installed (check the install step), so no run artifact is uploaded.` | The install step failed earlier in the job. | Fix the install step. |
 | No artifact, no warning | The level is `none`, or on GitLab the job was cancelled or timed out before the end of the job script. | Check the `Run artifact level` line in the log. |
@@ -368,11 +372,18 @@ Staging omits symlinks and temporary download entries. It refuses an `all`
 copy if a regular file it would stage exceeds 256 MiB, leaving no partial
 artifact to upload.
 
-The shipped CI wrappers pass `--scan-clearance` to stage only the run cleared by
-the current invocation. They use `FULLSEND_ARTIFACT_SCAN_CLEARANCE` to tell the
-runner where to record its scan outcome. An empty or invalid clearance blocks
-`all` staging, not `metadata` or `none`. A manual invocation can omit the flag
-when preparing an existing sample output directory locally.
+The shipped CI wrappers pass `--scan-clearance` to stage `all` only for the
+run cleared by the current invocation. The runner uses the path in
+`FULLSEND_ARTIFACT_SCAN_CLEARANCE` for scan clearance and records the current
+run separately when it creates the run directory.
+
+If security is disabled, the run exits before the scan, or the scan cannot
+clear the output (for example, an uncontained failure), CI falls back to
+`metadata` for the current run only. It uploads only the allowed metadata
+files that exist; a failure before the runner can identify a run directory
+produces no upload. The fallback does not change the run's exit status.
+Explicit `metadata` and `none` do not need clearance. A manual invocation can
+omit the flag when preparing existing sample output locally.
 
 The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
@@ -391,7 +402,6 @@ When you upgrade the GitHub Action or GitLab scaffold, upgrade any pinned or
 vendored `fullsend` CLI too. Run `fullsend prepare-artifacts --help` with the
 CLI that CI uses and check that the help lists `--scan-clearance`.
 
-If the CLI supports `prepare-artifacts` but not `--scan-clearance`, CI warns
-that it could not resolve the artifact level and skips the upload, even at
-`metadata`. Upgrade the CLI rather than removing the flag. The CI wrappers
-need the flag to prevent `all` uploads when the scan did not clear the run.
+If the CLI lacks `--scan-clearance`, CI warns that the flag is unsupported
+and skips the upload, even at `metadata`. Upgrade the CLI rather than removing
+the flag; CI needs it to prevent uncleared `all` uploads.

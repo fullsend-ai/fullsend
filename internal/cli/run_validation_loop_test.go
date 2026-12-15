@@ -487,7 +487,7 @@ func TestRunAgent_DeniedArtifactScanClearance(t *testing.T) {
 			outputBase, dest := t.TempDir(), t.TempDir()
 			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
 			if name == "broken audit chain" {
-				if err == nil || !strings.Contains(err.Error(), "audit log integrity check failed") {
+				if err == nil || !strings.Contains(err.Error(), "audit log collection or integrity check failed") {
 					t.Fatalf("run error = %v, want failed audit verification", err)
 				}
 			} else if err != nil || !strings.Contains(out, "Could not record output scan clearance") {
@@ -503,6 +503,82 @@ func TestRunAgent_DeniedArtifactScanClearance(t *testing.T) {
 			if err != nil || len(staged) != 0 {
 				t.Errorf("denied staging left %v, err = %v; want empty directory", staged, err)
 			}
+		})
+	}
+}
+
+func TestRunAgent_OutputScanFailureLog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the production size cap")
+	}
+	const filename = "private-fixture-filename.txt"
+	for _, verbosity := range []string{"full", "quiet"} {
+		t.Run(verbosity, func(t *testing.T) {
+			repo := newShallowTestRepo(t)
+			useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
+			validate := fmt.Sprintf("#!/bin/sh\nset -eu\nmkdir -p output\ndd if=/dev/zero of=output/%s bs=1 count=1 seek=%d 2>/dev/null\n", filename, artifacts.MaxOutputFileBytes)
+			dir := writeValidationLoopFullsendDir(t, validate, "", 1, "")
+			enableValidationLoopSecurity(t, dir)
+			if verbosity == "quiet" {
+				cfgPath := filepath.Join(dir, "config.yaml")
+				cfg, err := os.ReadFile(cfgPath)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(cfgPath, append(cfg, []byte("progress:\n  verbosity: quiet\n")...), 0o600))
+			}
+			out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
+			require.ErrorIs(t, err, artifacts.ErrOutputFileTooLarge)
+			assert.Contains(t, out, "Output scan failed")
+			assert.NotContains(t, out, filename)
+			assert.NotContains(t, err.Error(), filename)
+			if verbosity == "full" {
+				assert.Contains(t, err.Error(), "1 file(s) could not be scanned")
+			}
+			var scanErr *outputScanError
+			require.ErrorAs(t, err, &scanErr)
+			assert.Contains(t, scanErr.Error(), filename)
+		})
+	}
+}
+
+func TestRunAgent_MetadataWithoutScan(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failPreScript bool
+	}{
+		{name: "security disabled"},
+		{name: "pre-script fails before scan", failPreScript: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"OTEL_SDK_DISABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
+				t.Setenv(key, "")
+			}
+			repo := newShallowTestRepo(t)
+			useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
+			dir := writeValidationLoopFullsendDir(t, passingValidationScript, "", 1, "")
+			if tc.failPreScript {
+				enableValidationLoopSecurity(t, dir)
+				harnessPath := filepath.Join(dir, "harness", "code.yaml")
+				harness, err := os.ReadFile(harnessPath)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(harnessPath, append(harness, []byte("pre_script: scripts/pre.sh\n")...), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "scripts", "pre.sh"), []byte("#!/bin/sh\nexit 2\n"), 0o755))
+			}
+			clearance := filepath.Join(t.TempDir(), "clearance")
+			t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
+			out, dest := t.TempDir(), t.TempDir()
+			log, err := runValidationLoopAgent(t, dir, out, repo)
+			if tc.failPreScript {
+				require.ErrorContains(t, err, "pre-script")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.NotContains(t, log, "Running post-agent output scan")
+			assert.NoFileExists(t, clearance)
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-clearance", clearance)
+			require.NoError(t, err)
+			assert.Equal(t, "metadata", level)
+			assert.Contains(t, log, "staging metadata only")
+			assert.FileExists(t, filepath.Join(dest, mustRunDir(t, out), telemetry.TelemetryFile))
 		})
 	}
 }

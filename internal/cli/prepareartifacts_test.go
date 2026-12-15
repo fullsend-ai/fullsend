@@ -360,13 +360,16 @@ func TestPublicTranscriptWarning_SanitizesSource(t *testing.T) {
 
 func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 	for _, tc := range []struct {
-		name, level string
-		cleared     bool
+		name, level, want   string
+		cleared, identified bool
 	}{
-		{"cleared full artifact", "all", true},
-		{"missing clearance", "all", false},
-		{"metadata needs no clearance", "metadata", false},
-		{"none needs no clearance", "none", false},
+		{name: "cleared full artifact", level: "all", want: "all", cleared: true, identified: true},
+		{name: "missing clearance without a current run", level: "all"},
+		{name: "security disabled", level: "all", want: "metadata", identified: true},
+		{name: "early return", level: "all", want: "metadata", identified: true},
+		{name: "uncontained scan with invalid clearance", level: "all", want: "metadata", identified: true},
+		{name: "metadata needs no clearance", level: "metadata", want: "metadata"},
+		{name: "none needs no clearance", level: "none", want: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
@@ -374,21 +377,31 @@ func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 			require.NoError(t, os.Mkdir(otherRun, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(otherRun, "notes.txt"), []byte("another run"), 0o600))
 			clearance := filepath.Join(t.TempDir(), "clearance")
+			run := filepath.Join(out, prepareTestRunDir)
+			if tc.identified {
+				require.NoError(t, os.WriteFile(clearance+".run", []byte(run), 0o600))
+			}
+			if tc.level == "all" {
+				require.NoError(t, os.WriteFile(filepath.Join(otherRun, "metrics.json"), []byte(`{"stale":true}`), 0o600))
+			}
 			if tc.cleared {
-				require.NoError(t, os.WriteFile(clearance, []byte(filepath.Join(out, prepareTestRunDir)), 0o600))
+				require.NoError(t, os.WriteFile(clearance, []byte(run), 0o600))
+			} else if strings.Contains(tc.name, "invalid clearance") {
+				require.NoError(t, os.WriteFile(clearance, []byte("invalid clearance"), 0o600))
 			}
 			require.NoError(t, os.Mkdir(dest, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("stale"), 0o600))
-			level, err := runPrepareCmd(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance", clearance)
-			if tc.level == "all" && !tc.cleared {
-				require.ErrorIs(t, err, artifacts.ErrMissingScanClearance)
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance", clearance)
+			if tc.want == "" {
+				require.ErrorIs(t, err, artifacts.ErrMissingRunIdentity)
 				assert.Empty(t, level)
 				assert.Empty(t, preparedFiles(t, dest))
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.level, level)
-			switch tc.level {
+			assert.Equal(t, tc.want, level)
+			assert.Equal(t, tc.level != tc.want, strings.Contains(log, "Output scan did not clear this run; staging metadata only"))
+			switch tc.want {
 			case "all":
 				want := preparedFiles(t, filepath.Join(out, prepareTestRunDir))
 				for i := range want {
@@ -533,7 +546,7 @@ func TestPrepareArtifactsCmd_RejectsOverlappingDirs(t *testing.T) {
 }
 
 // action.yml builds the copy CI uploads after eval-measure and uploads only
-// that copy, skipping the upload for none or an unresolved level.
+// that copy, skipping the upload for none or a preparation failure.
 func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
 	require.NoError(t, err)
@@ -550,18 +563,19 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	assert.Contains(t, prepare, "if: always() && inputs.agent != '__install_only__'")
 	assert.Contains(t, prepare, "fullsend prepare-artifacts")
 	assert.Contains(t, prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
-	assert.Contains(t, prepare, `LEVEL="unresolved"`)
+	assert.Contains(t, prepare, `LEVEL="skipped"`)
 	assert.Contains(t, prepare, `rm -rf -- "${ARTIFACT_DIR}"`)
-	// A CLI older than the command gets its own warning, still with no
-	// upload; the probe runs only in the failure branch.
-	elseIdx := strings.Index(prepare, `LEVEL="unresolved"`)
+	// The wrapper checks compatibility before attempting to stage anything.
+	stageIdx := strings.Index(prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, "elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then")
-	require.Greater(t, missingIdx, elseIdx, "the binary check runs only after prepare failed")
+	probeIdx := strings.Index(prepare, `elif [[ "${PREPARE_HELP}" != *--scan-clearance* ]]; then`)
+	require.Greater(t, missingIdx, 0)
 	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
+	require.Greater(t, stageIdx, probeIdx)
 	assert.Contains(t, prepare, "::warning::The fullsend CLI is not installed")
 	assert.Contains(t, prepare, "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input")
-	assert.Contains(t, prepare, "::warning::Run artifact level could not be resolved; no run artifact is uploaded")
+	assert.Contains(t, prepare, "::warning::The installed fullsend CLI lacks --scan-clearance")
+	assert.Contains(t, prepare, "::warning::Run artifact preparation failed; no run artifact is uploaded")
 
 	upload := s[uploadIdx:]
 	if end := strings.Index(upload, "\n    - name:"); end > 0 {

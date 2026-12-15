@@ -959,6 +959,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return fmt.Errorf("creating run directory: %w", err)
 	}
+	clearancePath := os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE")
+	recordArtifactRunIdentity(clearancePath, runDir, printer)
 	runSkillDirs, err := stageRunSkills(h, runDir, absFullsendDir, agentName, printer)
 	if err != nil {
 		return err
@@ -1233,6 +1235,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	var runErrRecorded bool
 	defer func() {
 		runErr = quietRunError(runErr, runErrRecorded, progressVerbosity)
+		if !config.ProgressIsQuiet(progressVerbosity) {
+			var postScan *postScanError
+			if errors.As(runErr, &postScan) {
+				runErr = &quietRunErr{err: runErr, message: postScan.QuietStatusDetail()}
+			}
+		}
 	}()
 	// resolvedModel is the alias-table target when models.aliases remaps
 	// h.Model, h.Model otherwise. It is what the echo and the Claude Code
@@ -3718,10 +3726,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		printer.StepStart("Running post-agent output scan")
 		scanErr := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer)
 		if scanErr != nil {
-			printer.StepFail(failureLine("Output scan failed", scanErr, progressVerbosity))
+			printer.StepFail("Output scan failed")
 		}
 		outcome := postScanArtifactsOutcome(scanErr, auditErr)
-		recordArtifactScanClearance(os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE"), runDir, outcome, printer)
+		recordArtifactScanClearance(clearancePath, runDir, outcome, printer)
 		if err := outcome; err != nil {
 			// Join the terminal outcome rather than return the scan failure
 			// alone. A run whose agent also failed keeps its agentFailedError,
@@ -5758,12 +5766,14 @@ func failureStatusDetail(err error, progressVerbosity string) string {
 	return err.Error()
 }
 
-// quietRunErr is the run's final error at quiet: it prints as
-// quietRunErrorMessage and keeps the original for errors.Is, errors.As and
-// the exit code.
-type quietRunErr struct{ err error }
+// quietRunErr displays a safe final message while retaining the original for
+// errors.Is, errors.As and the exit code.
+type quietRunErr struct {
+	err     error
+	message string
+}
 
-func (e *quietRunErr) Error() string { return quietRunErrorMessage }
+func (e *quietRunErr) Error() string { return e.message }
 func (e *quietRunErr) Unwrap() error { return e.err }
 
 // ExitCode keeps the exit code the original error asks main for, and 1
@@ -5784,7 +5794,7 @@ func quietRunError(err error, recorded bool, progressVerbosity string) error {
 	if err == nil || !recorded || !config.ProgressIsQuiet(progressVerbosity) {
 		return err
 	}
-	return &quietRunErr{err: err}
+	return &quietRunErr{err: err, message: quietRunErrorMessage}
 }
 
 // emitTranscriptErrorsAt writes the transcript error annotations at the

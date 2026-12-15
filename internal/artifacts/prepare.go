@@ -18,6 +18,7 @@
 package artifacts
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -48,27 +49,49 @@ var ErrOutputFileTooLarge = errors.New("output file exceeds the size limit")
 // full staging. Metadata staging does not need that clearance.
 var ErrMissingScanClearance = errors.New("full artifact requires clearance from this invocation's output scan")
 
+// ErrMissingRunIdentity means no current run can be selected for metadata.
+var ErrMissingRunIdentity = errors.New("output scan did not clear this run and no current run directory could be identified; nothing is prepared")
+
 // ClearedRun resolves the one run authorized by a runner-owned clearance file.
 // Its parent must be the requested output directory; other runs are not copied.
 func ClearedRun(outputDir, clearanceFile string) (string, error) {
-	info, err := os.Lstat(clearanceFile)
+	return readRunMarker(outputDir, clearanceFile, ErrMissingScanClearance)
+}
+
+func readRunMarker(outputDir, marker string, invalid error) (string, error) {
+	info, err := os.Lstat(marker)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return "", ErrMissingScanClearance
+		return "", invalid
 	}
-	data, err := os.ReadFile(clearanceFile)
-	if err != nil {
-		return "", ErrMissingScanClearance
+	var data bytes.Buffer
+	if err := readArtifactFile(marker, &data, 4096); err != nil {
+		return "", invalid
 	}
-	runDir := string(data)
+	runDir := data.String()
 	base, err := filepath.Abs(outputDir)
 	if err != nil || filepath.Dir(runDir) != base || !evalmeasure.IsHostRunDir(filepath.Base(runDir)) || filepath.Clean(runDir) != runDir {
-		return "", ErrMissingScanClearance
+		return "", invalid
 	}
 	info, err = os.Lstat(runDir)
 	if err != nil || !info.IsDir() {
-		return "", ErrMissingScanClearance
+		return "", invalid
 	}
 	return runDir, nil
+}
+
+// PrepareRunMetadata stages only allowlisted metadata from the run named by
+// the runner's separate identity marker. The marker never grants clearance.
+func PrepareRunMetadata(outputDir, artifactDir, clearanceFile string) error {
+	return prepareCopy(outputDir, artifactDir, func() error {
+		if clearanceFile == "" {
+			return ErrMissingRunIdentity
+		}
+		runDir, err := readRunMarker(outputDir, clearanceFile+".run", ErrMissingRunIdentity)
+		if err != nil {
+			return err
+		}
+		return copyRunMetadata(runDir, filepath.Join(artifactDir, filepath.Base(runDir)), MaxOutputFileBytes)
+	})
 }
 
 // PrepareClearedRun stages only the authorized run, retaining its run folder.
@@ -117,21 +140,25 @@ func Prepare(outputDir, artifactDir, level string) error {
 }
 
 func prepare(outputDir, artifactDir, level string, maxFileBytes int64) error {
+	return prepareCopy(outputDir, artifactDir, func() error {
+		switch level {
+		case config.ArtifactContentAll:
+			return prepareAll(outputDir, artifactDir, maxFileBytes)
+		case config.ArtifactContentMetadata:
+			return prepareMetadata(outputDir, artifactDir)
+		case config.ArtifactContentNone:
+			return nil
+		default:
+			return fmt.Errorf("unknown artifact content level %q", level)
+		}
+	})
+}
+
+func prepareCopy(outputDir, artifactDir string, stage func() error) error {
 	if err := ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return err
 	}
-	var err error
-	switch level {
-	case config.ArtifactContentAll:
-		err = prepareAll(outputDir, artifactDir, maxFileBytes)
-	case config.ArtifactContentMetadata:
-		err = prepareMetadata(outputDir, artifactDir)
-	case config.ArtifactContentNone:
-		err = nil
-	default:
-		err = fmt.Errorf("unknown artifact content level %q", level)
-	}
-	if err != nil {
+	if err := stage(); err != nil {
 		if clearErr := ResetArtifactDir(outputDir, artifactDir); clearErr != nil {
 			return errors.Join(err, clearErr)
 		}
@@ -281,46 +308,69 @@ func prepareMetadata(outputDir, artifactDir string) error {
 		}
 		srcDir := filepath.Join(outputDir, e.Name())
 		dstDir := filepath.Join(artifactDir, e.Name())
-		for _, name := range MetadataFiles() {
-			src := filepath.Join(srcDir, name)
-			info, err := os.Lstat(src)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			if err := os.MkdirAll(dstDir, 0o755); err != nil {
-				return err
-			}
-			dst := filepath.Join(dstDir, name)
-			strip, filtered := metadataFilters[name]
-			if !filtered {
-				if err := copyFile(src, dst, 0); err != nil {
-					return err
-				}
-				continue
-			}
-			data, err := os.ReadFile(src)
-			if err != nil {
-				return err
-			}
-			stripped, err := strip(data)
-			if err != nil {
-				// Fail closed for this file only: the rest of the
-				// metadata is still useful without it.
-				fmt.Fprintf(os.Stderr, "fullsend: leaving %s out of the artifact: %v\n", filepath.Join(e.Name(), name), err)
-				continue
-			}
-			if err := os.WriteFile(dst, stripped, 0o644); err != nil {
-				return err
-			}
+		if err := copyRunMetadata(srcDir, dstDir, 0); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func copyRunMetadata(srcDir, dstDir string, maxBytes int64) error {
+	for _, name := range MetadataFiles() {
+		src := filepath.Join(srcDir, name)
+		info, err := os.Lstat(src)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.MkdirAll(dstDir, 0o755); err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, name)
+		strip, filtered := metadataFilters[name]
+		if !filtered {
+			if err := copyFile(src, dst, maxBytes); err != nil {
+				return err
+			}
+			continue
+		}
+		var data bytes.Buffer
+		if err := readArtifactFile(src, &data, maxBytes); err != nil {
+			return err
+		}
+		stripped, err := strip(data.Bytes())
+		if err != nil {
+			// Do not print the filter error: it may quote input text.
+			fmt.Fprintf(os.Stderr, "fullsend: leaving %s out of the artifact: metadata could not be filtered\n", name)
+			continue
+		}
+		if err := os.WriteFile(dst, stripped, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func readArtifactFile(path string, dst io.Writer, maxBytes int64) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if maxBytes == 0 {
+		_, err := io.Copy(dst, in)
+		return err
+	}
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	return CopyOutputBounded(dst, in, info.Size(), maxBytes)
 }
 
 // copyFile streams a file; a zero limit keeps the metadata copy unchanged.

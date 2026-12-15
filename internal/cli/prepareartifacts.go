@@ -39,7 +39,8 @@ artifact directory; --output-dir is never modified.
             download entries (names matching .fullsend-download-*,
             .*.fullsend-staging or .*.redact-*, at any depth). Fails if a
             file being staged is larger than 256 MiB. With --scan-clearance,
-            stages only the run cleared by this invocation's output scan.
+            stages only the run cleared by this invocation's output scan;
+            without clearance, stages metadata for the current run only.
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
             each run directory
@@ -56,16 +57,16 @@ artifacts.by_source entry, with a warning when that is stricter than
 artifacts.content. A known source with no by_source entry gets
 artifacts.content. The rule applied is printed on stderr.
 
-Prints the resolved level on stdout. Fails closed: when the level cannot
-be resolved or the copy fails, --artifact-dir is left empty and the command
-exits non-zero.`,
+Prints the staged level on stdout. Fails closed: when the level cannot
+be resolved, a metadata fallback cannot identify the current run, or the
+copy fails, --artifact-dir is left empty and the command exits non-zero.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var stageAll func(string, string) error
+			var scanClearance *string
 			if cmd.Flags().Changed("scan-clearance") {
-				stageAll = func(output, dest string) error { return artifacts.PrepareClearedRun(output, dest, clearance) }
+				scanClearance = &clearance
 			}
-			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), stageAll)
+			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), scanClearance)
 			if err != nil {
 				return err
 			}
@@ -90,9 +91,9 @@ func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	return prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, stderr, nil)
 }
 
-func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, stageAll func(string, string) error) (string, error) {
+func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, clearance *string) (string, error) {
 	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
-		return "", err
+		return "", &artifactStagingError{cause: err}
 	}
 	printer := ui.New(stderr)
 	res, err := resolveArtifactLevel(fullsendDir, eventFile)
@@ -104,21 +105,19 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	if res.strictened {
 		// An operator should see why a manual or scheduled run published
 		// less than artifacts.content allows.
-		printer.StepWarn(ruleLine)
-		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			fmt.Fprintf(stderr, "::warning::%s\n", ruleLine)
-		}
+		warnArtifact(printer, stderr, ruleLine)
 	} else {
 		printer.StepInfo(ruleLine)
 	}
-	if msg := publicTranscriptWarning(res); msg != "" {
-		printer.StepWarn(msg)
-		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			fmt.Fprintf(stderr, "::warning::%s\n", msg)
+	if clearance != nil && res.level == config.ArtifactContentAll {
+		err = artifacts.PrepareClearedRun(outputDir, artifactDir, *clearance)
+		if errors.Is(err, artifacts.ErrMissingScanClearance) {
+			if err := artifacts.PrepareRunMetadata(outputDir, artifactDir, *clearance); err != nil {
+				return "", &artifactStagingError{cause: err}
+			}
+			warnArtifact(printer, stderr, "Output scan did not clear this run; staging metadata only")
+			return config.ArtifactContentMetadata, nil
 		}
-	}
-	if stageAll != nil && res.level == config.ArtifactContentAll {
-		err = stageAll(outputDir, artifactDir)
 	} else {
 		err = artifacts.Prepare(outputDir, artifactDir, res.level)
 	}
@@ -127,15 +126,25 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 		// fixed message in CI without discarding the wrapped cause.
 		return "", &artifactStagingError{cause: err}
 	}
+	if msg := publicTranscriptWarning(res); msg != "" {
+		warnArtifact(printer, stderr, msg)
+	}
 	return res.level, nil
+}
+
+func warnArtifact(printer *ui.Printer, stderr io.Writer, msg string) {
+	printer.StepWarn(msg)
+	if os.Getenv("GITHUB_ACTIONS") == "true" {
+		fmt.Fprintf(stderr, "::warning::%s\n", msg)
+	}
 }
 
 type artifactStagingError struct{ cause error }
 
 func (e *artifactStagingError) Error() string {
 	switch {
-	case errors.Is(e.cause, artifacts.ErrMissingScanClearance):
-		return artifacts.ErrMissingScanClearance.Error()
+	case errors.Is(e.cause, artifacts.ErrMissingRunIdentity):
+		return artifacts.ErrMissingRunIdentity.Error()
 	case errors.Is(e.cause, artifacts.ErrOutputFileTooLarge):
 		return "preparing artifacts: an output file exceeds the 256 MiB limit"
 	default:

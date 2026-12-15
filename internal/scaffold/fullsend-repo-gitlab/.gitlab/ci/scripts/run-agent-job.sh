@@ -1267,7 +1267,7 @@ fullsend_check_ci_server_origin() {
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
 _FS_SCAN_CLEARANCE=$(mktemp) || exit 1
-_FS_EXIT_CLEANUP+=("${_FS_SCAN_CLEARANCE}")
+_FS_EXIT_CLEANUP+=("${_FS_SCAN_CLEARANCE}" "${_FS_SCAN_CLEARANCE}.run")
 FULLSEND_ARTIFACT_SCAN_CLEARANCE="${_FS_SCAN_CLEARANCE}" \
 fullsend run "${STAGE}" \
   --fullsend-dir .fullsend \
@@ -1296,34 +1296,31 @@ fullsend eval-measure "${MEASURE_ARGS[@]}" || true
 # metadata or none) for this run's source, read from the same event file
 # fullsend run received. The job's artifacts: path is the copy CI
 # uploads, not output/, which stays untouched for the steps above. Fails
-# closed: when the level cannot be resolved the artifact directory is
+# closed: when preparation fails the artifact directory is
 # removed, and GitLab finds no artifact files (a warning, not a job
 # failure).
 _FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"
-if _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
+_FS_ARTIFACT_LEVEL="skipped"
+if ! command -v fullsend >/dev/null 2>&1; then
+  echo "WARNING: the fullsend CLI is not installed (did install-fullsend-cli.sh fail?), so no run artifact is uploaded" >&2
+elif ! _FS_PREPARE_HELP=$(fullsend prepare-artifacts --help 2>&1); then
+  echo "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded; install-fullsend-cli.sh must pin a fullsend release at least as new as this script (re-sync the .fullsend scaffold)" >&2
+elif [[ "${_FS_PREPARE_HELP}" != *--scan-clearance* ]]; then
+  echo "WARNING: the installed fullsend CLI lacks --scan-clearance; no run artifact is uploaded. Upgrade the CLI pin or re-sync the .fullsend scaffold." >&2
+elif _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
   --output-dir "${CI_PROJECT_DIR}/output" \
   --artifact-dir "${_FS_ARTIFACT_DIR}" \
   --scan-clearance "${_FS_SCAN_CLEARANCE}" \
   --fullsend-dir .fullsend \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}); then
   echo "Run artifact content level: ${_FS_ARTIFACT_LEVEL}"
-  # GitLab archives an empty directory that matches artifacts: paths, so
-  # remove it for none: the job then has no artifact at all.
-  if [ "${_FS_ARTIFACT_LEVEL}" = "none" ]; then
-    rm -rf -- "${_FS_ARTIFACT_DIR}"
-  fi
 else
+  _FS_ARTIFACT_LEVEL="skipped"
+  echo "WARNING: run artifact preparation failed; no run artifact is uploaded. See the fullsend error above." >&2
+fi
+# GitLab can archive empty directories, so remove staging for no upload.
+if [[ "${_FS_ARTIFACT_LEVEL}" != "all" && "${_FS_ARTIFACT_LEVEL}" != "metadata" ]]; then
   rm -rf -- "${_FS_ARTIFACT_DIR}"
-  # Tell apart a missing binary (a failed install), a CLI that predates
-  # the command (cobra exits non-zero for an unknown subcommand even with
-  # --help) and a failed resolution.
-  if ! command -v fullsend >/dev/null 2>&1; then
-    echo "WARNING: the fullsend CLI is not installed (did install-fullsend-cli.sh fail?), so no run artifact is uploaded" >&2
-  elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then
-    echo "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded; install-fullsend-cli.sh must pin a fullsend release at least as new as this script (re-sync the .fullsend scaffold)" >&2
-  else
-    echo "WARNING: run artifact level could not be resolved; no run artifact is uploaded" >&2
-  fi
 fi
 
 # The EXIT trap removes the event files (persistent runners keep

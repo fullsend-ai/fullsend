@@ -828,8 +828,9 @@ If the host output scan cannot read, sanitize, or rewrite a file, it tries to
 replace the file with a removal marker or delete it. It continues scanning the
 remaining files, then fails the run with the collected errors. The printed log
 counts scan failures at every verbosity. At `quiet`, the completion comment also
-uses counts, and the log omits individual redaction warnings (ADR 0163). The run
-error and telemetry retain the paths and causes.
+uses counts, and the log omits individual redaction warnings (ADR 0163). The
+underlying error and telemetry retain the paths and causes; the final CLI
+error does not print them.
 
 When the scan is the run's only failure, the post-script can still publish the
 harness's result (`agent-result.json` by default) if it survived the scan and

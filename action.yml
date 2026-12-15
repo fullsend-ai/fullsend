@@ -730,30 +730,29 @@ runs:
         SCAN_CLEARANCE: ${{ steps.run.outputs.scan-clearance }}
       run: |
         set -uo pipefail
-        trap 'if [[ -n "${SCAN_CLEARANCE}" ]]; then rm -f -- "${SCAN_CLEARANCE}"; fi' EXIT
+        trap 'if [[ -n "${SCAN_CLEARANCE}" ]]; then rm -f -- "${SCAN_CLEARANCE}" "${SCAN_CLEARANCE}.run"; fi' EXIT
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
         ARTIFACT_DIR="${RUNNER_TEMP}/fullsend-artifact"
         echo "dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
-        if LEVEL="$(fullsend prepare-artifacts \
+        LEVEL="skipped"
+        if ! command -v fullsend >/dev/null 2>&1; then
+          echo "::warning::The fullsend CLI is not installed (check the install step), so no run artifact is uploaded."
+        elif ! PREPARE_HELP="$(fullsend prepare-artifacts --help 2>&1)"; then
+          echo "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
+        elif [[ "${PREPARE_HELP}" != *--scan-clearance* ]]; then
+          echo "::warning::The installed fullsend CLI lacks --scan-clearance; no run artifact is uploaded. Upgrade the version input."
+        elif LEVEL="$(fullsend prepare-artifacts \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --artifact-dir "${ARTIFACT_DIR}" \
           --scan-clearance "${SCAN_CLEARANCE}" \
           --fullsend-dir "${FULLSEND_DIR}")"; then
           echo "Run artifact content level: ${LEVEL}"
         else
-          LEVEL="unresolved"
+          LEVEL="skipped"
+          echo "::warning::Run artifact preparation failed; no run artifact is uploaded. See the fullsend error above."
+        fi
+        if [[ "${LEVEL}" == "skipped" ]]; then
           rm -rf -- "${ARTIFACT_DIR}"
-          mkdir -p -- "${ARTIFACT_DIR}"
-          # Tell apart a missing binary (a failed install), a CLI that
-          # predates the command (cobra exits non-zero for an unknown
-          # subcommand even with --help) and a failed resolution.
-          if ! command -v fullsend >/dev/null 2>&1; then
-            echo "::warning::The fullsend CLI is not installed (check the install step), so no run artifact is uploaded."
-          elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then
-            echo "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
-          else
-            echo "::warning::Run artifact level could not be resolved; no run artifact is uploaded"
-          fi
         fi
         echo "level=${LEVEL}" >> "${GITHUB_OUTPUT}"
 

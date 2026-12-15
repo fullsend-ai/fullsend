@@ -116,7 +116,7 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 
 	s := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
 	measureIdx := strings.Index(s, `fullsend eval-measure "${MEASURE_ARGS[@]}"`)
-	prepareIdx := strings.Index(s, "fullsend prepare-artifacts")
+	prepareIdx := strings.Index(s, `_FS_ARTIFACT_LEVEL="skipped"`)
 	exitIdx := strings.LastIndex(s, `exit "${RUN_STATUS}"`)
 	require.Greater(t, measureIdx, 0)
 	require.Greater(t, prepareIdx, measureIdx, "prepare runs after eval-measure")
@@ -133,11 +133,14 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	// The EXIT trap removes the event file after prepare; no manual rm.
 	assert.NotContains(t, prepare, `rm -f "${GITLAB_EVENT_FILE}"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, "elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then")
+	probeIdx := strings.Index(prepare, `elif [[ "${_FS_PREPARE_HELP}" != *--scan-clearance* ]]; then`)
 	require.Greater(t, missingIdx, 0)
 	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
+	require.Greater(t, strings.Index(prepare, `--output-dir "${CI_PROJECT_DIR}/output"`), probeIdx)
 	assert.Contains(t, prepare, "WARNING: the fullsend CLI is not installed")
 	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded")
+	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI lacks --scan-clearance")
+	assert.Contains(t, prepare, "WARNING: run artifact preparation failed")
 	assert.Contains(t, s, `_FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"`)
 
 	// The stale artifact directory is cleared at the very top, before the
@@ -155,7 +158,7 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	// directory that matches artifacts: paths.
 	assert.NotContains(t, s, `mkdir -p -- "${CI_PROJECT_DIR}/fullsend-artifact"`)
 	assert.NotContains(t, s, `mkdir -p -- "${_FS_ARTIFACT_DIR}"`)
-	assert.Contains(t, s, `if [ "${_FS_ARTIFACT_LEVEL}" = "none" ]; then`+"\n    rm -rf -- \"${_FS_ARTIFACT_DIR}\"")
+	assert.Contains(t, s, `if [[ "${_FS_ARTIFACT_LEVEL}" != "all" && "${_FS_ARTIFACT_LEVEL}" != "metadata" ]]; then`+"\n  rm -rf -- \"${_FS_ARTIFACT_DIR}\"")
 
 	// The job template clears it too, before the installer can fail.
 	tmpl = gitlabPerRepoText(t, ".gitlab/ci/fullsend-agent.yml")
