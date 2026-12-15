@@ -799,6 +799,11 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		case "route":
 			assert.Contains(t, s.Env["CLOSED_PULL_REQUEST"], "(github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'closed')",
 				"a closed fork PR fails closed on a CEL error like a closed pull_request")
+		case "bash-route":
+			assert.Equal(t, "${{ github.event.pull_request.draft && 'true' || 'false' }}", s.Env["PR_DRAFT"],
+				"the direct draft flag reads the webhook pull request's draft state")
+			assert.Equal(t, "${{ steps.fork-pr.outputs.draft }}", s.Env["FORK_PR_DRAFT"],
+				"the fork draft flag reads the resolver's draft output")
 		case "payload":
 			assert.Equal(t, "${{ steps.pr-head.outputs.pr_json || steps.fork-pr.outputs.pr_json }}", s.Env["PR_HEAD_JSON"])
 		}
