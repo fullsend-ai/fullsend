@@ -493,8 +493,12 @@ Write, Maintainer, and Admin requests follow the same steps:
    can pass over one, as [Objections](#objections) describes), and it
    has been open for 48 hours.
 4. A maintainer comments `/fs-code` on the issue. The request is
-   approved at that moment, if the three conditions hold then. The code
-   agent checks them and opens a pull request against
+   approved at that moment, if the three conditions hold then: the
+   approvals and the 48 hours are judged as of that comment. An
+   objection that its maintainer has withdrawn does not block the
+   request, whether the withdrawal comes before that comment, in it, or
+   after it. The code agent checks the conditions and opens a pull
+   request against
    [peribolos.yaml](https://github.com/fullsend-ai/org/blob/main/peribolos.yaml)
    in [fullsend-ai/org](https://github.com/fullsend-ai/org) that adds
    you to the role's teams.
@@ -502,8 +506,12 @@ Write, Maintainer, and Admin requests follow the same steps:
    then approves and merges the pull request.
 
 An objection counts when a maintainer posts it before the `/fs-code`
-comment. Once a request is approved, it is finished. A concern raised
-after that goes through [Revoking access](#revoking-access).
+comment. A withdrawal counts whenever the objecting maintainer posts
+it: before the `/fs-code` comment, in it, or after it. After the
+withdrawal, neither the agents nor the maintainer or admin who merges
+the pull request treat the objection as blocking. Once a request is
+approved, it is finished. A concern raised after that goes through
+[Revoking access](#revoking-access).
 
 Your own approval does not count toward your request. You do not
 comment `/fs-code` on your own request, and you do not approve its pull
@@ -523,7 +531,10 @@ You may apply again when you can show what has changed.
 
 - A maintainer objects by commenting on the request issue.
 - An objection stands until the same maintainer withdraws it in a later
-  comment, for example after you answer the concern.
+  comment, for example after you answer the concern. Only the maintainer
+  who objected can withdraw the objection. The withdrawal counts
+  whenever it is posted, including in the `/fs-code` comment or after
+  it.
 - A Maintainer or Admin request cannot be approved while an objection
   stands, however many approvals it has.
 - A Write request with a standing objection needs approval from a
