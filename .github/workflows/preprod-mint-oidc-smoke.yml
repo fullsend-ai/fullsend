@@ -30,11 +30,11 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/actions/mint-token
 
-      - name: Mint read-scoped e2e token for the test repository
+      - name: Mint read-scoped fullsend token for the test repository
         id: mint
         uses: ./mint-workflow/.github/actions/mint-token
         with:
-          role: e2e
+          role: fullsend
           repos: mint-test
           level: read
           mint_url: ${{ inputs.mint_url }}
