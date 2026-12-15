@@ -15,20 +15,36 @@ import (
 )
 
 // recordingDispatcher is a RecordDispatcher that records every dispatched
-// record, fails records for the issue keys in failFor, and refuses records
-// for the issue keys in refuseFor with dispatch.ErrTransportBudget — the way the
-// Jira dispatch door (poll.Poller.DispatchJiraEvent) refuses a record whose
-// payload cannot fit the transport budget.
+// record, fails records for the issue keys in failFor, stops the cycle at
+// records for the issue keys in stopFor (ErrStopDispatch, as the GitHub
+// dispatcher does at a rate limit), and refuses records for the issue keys
+// in refuseFor with dispatch.ErrTransportBudget — the way the Jira dispatch
+// door (poll.Poller.DispatchJiraEvent) refuses a record whose payload
+// cannot fit the transport budget.
 type recordingDispatcher struct {
 	failFor    map[string]bool
+	stopFor    map[string]bool
 	refuseFor  map[string]bool
+	maxBytes   int                        // when set, refuses a record whose JSON is longer, as GitHubDispatcher does
+	errFor     func(DispatchRecord) error // when set, answers before the maps
 	dispatched []DispatchRecord
 }
 
 func (d *recordingDispatcher) Dispatch(_ context.Context, record DispatchRecord) error {
 	d.dispatched = append(d.dispatched, record)
+	if d.errFor != nil {
+		if err := d.errFor(record); err != nil {
+			return err
+		}
+	}
+	if raw, _ := json.Marshal(record); d.maxBytes > 0 && len(raw) > d.maxBytes {
+		return fmt.Errorf("dispatch %s for %s: its %d bytes are over %d: %w", record.Agent, record.StatusNumber, len(raw), d.maxBytes, dispatch.ErrTransportBudget)
+	}
 	if d.failFor[record.StatusNumber] {
 		return errDispatchRejected
+	}
+	if d.stopFor[record.StatusNumber] {
+		return fmt.Errorf("%w: %w", ErrStopDispatch, errDispatchRejected)
 	}
 	if d.refuseFor[record.StatusNumber] {
 		return fmt.Errorf("dispatch %s for %s: %w", record.Agent, record.StatusNumber, dispatch.ErrTransportBudget)
@@ -157,14 +173,19 @@ func TestRunGitLabTarget_FailedDispatchKeepsCheckpoint(t *testing.T) {
 func TestRunGitLabTarget_TransportBudgetRefusalAdvancesCheckpoint(t *testing.T) {
 	mc := newMockClient()
 	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	d := &recordingDispatcher{refuseFor: map[string]bool{"PROJ-2": true}}
-	p := newTestPoller(mc, &repoCapturingMatcher{}, gitlabTargetOptions(d))
+	d := &recordingDispatcher{errFor: func(record DispatchRecord) error {
+		if err := refuseCode(record); err != nil {
+			return fmt.Errorf("%w: %w", ErrDiscardRecord, err)
+		}
+		return nil
+	}}
+	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-2": true}}, gitlabTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v, want a clean cycle: the refusal is permanent, not retried", err)
 	}
-	if len(d.dispatched) != 2 {
-		t.Fatalf("dispatched %d records, want 2", len(d.dispatched))
+	if len(d.dispatched) != 3 || d.dispatched[2].StatusNumber != "PROJ-2" || d.dispatched[2].Agent != "triage" {
+		t.Fatalf("attempted %v, want PROJ-2's triage record sent after its code record was refused", sentKeys(d.dispatched))
 	}
 
 	ctx := context.Background()

@@ -27,7 +27,7 @@ func TestRootCommand_HasAdminSubcommand(t *testing.T) {
 
 // installerCommandNames are the commands addInstallerCommands registers;
 // fullsend_runner builds leave them out (#10287).
-var installerCommandNames = []string{"admin", "github", "mint", "repos", "self-update"}
+var installerCommandNames = []string{"admin", "github", "jira", "mint", "repos", "self-update"}
 
 // runtimeCommandNames are commands that workflows and agents invoke from
 // the vendored binary; every build must register them.

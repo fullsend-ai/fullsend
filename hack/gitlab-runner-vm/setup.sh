@@ -123,6 +123,19 @@ info()  { echo "==> $*"; }
 ok()    { echo "  OK: $*"; }
 fail()  { echo "  FAIL: $*" >&2; exit 1; }
 
+# make_world_readable MODE PATH... — chmod root-owned systemd units, drop-ins
+# and their directories in place. setup.sh runs under the umask 077 that
+# create-openshift-vm.sh / create-gcp-vm.sh set for .env, and sudo keeps the
+# more restrictive umask, so `sudo tee`, `sudo mkdir` and `gitlab-runner
+# install` create them root-only. systemd reads them as root either way, but a
+# non-root `systemctl cat gitlab-runner` then fails with Permission denied
+# (#10437). Called on skip paths too, so a re-run repairs existing VMs.
+make_world_readable() {
+  local mode="$1"
+  shift
+  sudo chmod "${mode}" "$@" || fail "could not chmod ${mode} $*"
+}
+
 # --------------------------------------------------------------------------
 # 0. Fix Fedora repo config for egress-restricted environments
 # --------------------------------------------------------------------------
@@ -266,10 +279,14 @@ install_ca_certs() {
 install_gitlab_runner() {
   info "Checking gitlab-runner"
 
+  local runner_unit="${SYSTEMD_SYSTEM_DIR}/gitlab-runner.service"
   if command -v gitlab-runner &>/dev/null; then
     local current
     current=$(gitlab-runner --version 2>&1 | head -1 | awk '{print $2}')
     if [ "${current}" = "${GITLAB_RUNNER_VERSION}" ]; then
+      if [ -f "${runner_unit}" ]; then
+        make_world_readable 0644 "${runner_unit}"
+      fi
       ok "gitlab-runner ${GITLAB_RUNNER_VERSION}"
       return
     fi
@@ -309,11 +326,12 @@ install_gitlab_runner() {
 
   sudo install -m 0755 "${tmpbin}" /usr/local/bin/gitlab-runner
   rm -f "${tmpbin}"
-  if [ ! -f /etc/systemd/system/gitlab-runner.service ]; then
+  if [ ! -f "${runner_unit}" ]; then
     sudo gitlab-runner install --user "${RUNNER_USER}" --working-directory "${HOME}"
   else
     sudo systemctl daemon-reload
   fi
+  make_world_readable 0644 "${runner_unit}"
   sudo mkdir -p /etc/gitlab-runner
   sudo chown -R "${RUNNER_USER}:${RUNNER_USER}" /etc/gitlab-runner
 
@@ -476,11 +494,14 @@ setup_runner_user() {
     && grep -q "User=${RUNNER_USER}" "${override_file}" \
     && grep -Fq "XDG_RUNTIME_DIR=/run/user/${runner_uid}" "${override_file}" \
     && grep -Fq "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${runner_uid}/bus" "${override_file}"; then
+    make_world_readable 0755 "${override_dir}"
+    make_world_readable 0644 "${override_file}"
     ok "systemd override already in place"
     return
   fi
 
   sudo mkdir -p "${override_dir}"
+  make_world_readable 0755 "${override_dir}"
   sudo tee "${override_file}" > /dev/null <<EOF
 [Service]
 User=${RUNNER_USER}
@@ -491,6 +512,7 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${runner_uid}/bus
 ExecStart=
 ExecStart=/usr/local/bin/gitlab-runner run --config ${CONFIG_TOML} --working-directory ${HOME} --service gitlab-runner
 EOF
+  make_world_readable 0644 "${override_file}"
 
   sudo systemctl daemon-reload
   ok "gitlab-runner systemd override installed for ${RUNNER_USER}"
@@ -1593,6 +1615,13 @@ ExecStart=${OS_UPDATE_SCRIPT} --resume
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  make_world_readable 0755 "${GITLAB_RUNNER_OVERRIDE_DIR}"
+  make_world_readable 0644 \
+    "${GITLAB_RUNNER_OVERRIDE_DIR}/os-update-hold.conf" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update.service" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update.timer" \
+    "${SYSTEMD_SYSTEM_DIR}/fullsend-os-update-resume.service"
 
   sudo systemctl daemon-reload
   sudo systemctl enable fullsend-os-update-resume.service

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { childArgs, childTools } from "../pi_extension/fullsend-agent.js";
 
-const [encoded, command, extension] = process.argv.slice(2);
+const [encoded, command, extension, selectorPath, manifestPath, digest] = process.argv.slice(2);
 const agent = JSON.parse(encoded);
 assert.deepEqual(agent.tools, ["mcp__docs__*", "read"]);
 const serverWidePersona = agent.personas.docs.tools.includes("mcp__docs__*");
@@ -15,6 +15,7 @@ assert.equal(agent.declaredExtensions[0].name, "docs-plugin");
 // The sandbox uploader's path is mapped back to its local fixture for this
 // offline process. All tool selections come from Bootstrap and Run rendering.
 agent.declaredExtensions[0].path = extension;
+agent.toolSelector = selectorPath;
 // The fixture supplies an offline provider instead of sandbox inference adapters.
 agent.extensions = [];
 const home = mkdtempSync(join(tmpdir(), "fullsend-direct-"));
@@ -22,7 +23,8 @@ try {
   agent.sessionsDir = home;
   const selection = command.match(/--tools '([^']*)'/);
   assert.ok(selection, command);
-  const env = {PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: home, TEST_SNAPSHOT: join(home, "snapshot.json")};
+  const env = {PATH: process.env.PATH, HOME: home, PI_CODING_AGENT_DIR: home, TEST_SNAPSHOT: join(home, "snapshot.json"),
+    FULLSEND_PI_MANIFEST: manifestPath, FULLSEND_PI_MANIFEST_SHA256: digest};
   function run(args) {
     const result = spawnSync(process.env.FULLSEND_TEST_PI_BIN, args, {cwd: home, input: "search docs", encoding: "utf8", timeout: 45000, env});
     assert.equal(result.error, undefined);

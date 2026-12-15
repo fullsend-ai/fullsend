@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -50,17 +51,35 @@ const (
 // RecordDispatcher schedules dispatch records directly on the target forge
 // (an output driver). When Options.Dispatcher is set, Run hands each issue's
 // records to it after the dispatch file is written, and commits an issue's
-// lastCheck only when every one of its records was dispatched.
+// lastCheck only when every one of its records was dispatched. GitLab's
+// transport-budget refusals do not hold the checkpoint.
 type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
 }
+
+// RecordBudgetChecker is an optional dispatcher capability. An issue is held
+// before cycle accounting if any of its records fails this check.
+type RecordBudgetChecker interface {
+	CheckRecordBudget(record DispatchRecord) error
+}
+
+// ErrStopDispatch marks a dispatch failure that every later record would
+// meet too, such as a rate limit or a passed deadline. Run then sends
+// nothing more in the cycle, and every issue it did not finish keeps its
+// lastCheck.
+var ErrStopDispatch = errors.New("dispatching stopped for this cycle")
+
+// ErrDiscardRecord marks a record the dispatcher has permanently refused.
+// Siblings still dispatch and determine whether the checkpoint advances.
+// ErrStopDispatch takes precedence if an error wraps both.
+var ErrDiscardRecord = errors.New("dispatch record permanently refused")
 
 // Options configures the Jira poller.
 type Options struct {
 	TargetRepo              string           // Repo where agents run: a GitHub owner/repo slug, or the full GitLab project path (nested groups allowed)
 	TargetForge             string           // TargetForgeGitHub (default when empty) or TargetForgeGitLab
 	GitLabURL               string           // GitLab instance URL when TargetForge is TargetForgeGitLab; part of the coordination namespace
-	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab)
+	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab, or GitHub with a dispatch workflow)
 	JiraBaseURL             string           // Jira instance base URL
 	JiraProjects            []string         // Jira project keys every search is scoped to; required, non-empty, no duplicates
 	JQL                     string           // JQL predicate (optionally with a trailing ORDER BY) scoped to JiraProjects; empty means config.DefaultJiraPollQuery
@@ -74,6 +93,14 @@ type Options struct {
 	// config.yaml. The zero value (no provider entry) resolves every event
 	// but a comment through the Jira project role roster.
 	Authorization Authorization
+
+	// Credentials maps each Jira credential variable to its value. An
+	// issue with a dispatch record that contains one of the values is
+	// held: none of its records are sent, its lastCheck stays, and Run
+	// fails naming the issue and the variable. Set it only with a
+	// Dispatcher: without one, a later workflow step sends the dispatch
+	// file, and the failed run would stop that step.
+	Credentials map[string]string
 }
 
 // Values of Authorization.Labels. They match the config package's

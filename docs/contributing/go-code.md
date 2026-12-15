@@ -381,6 +381,46 @@ This matches the pattern in `internal/cli/tracker_client.go` and `internal/cli/f
 
 When multiple code paths produce errors for the same condition across different forges or providers, ensure they mention the same remediation options. For example, if one "no token found" error suggests both the environment variable and the `--token` flag, other forge-specific token errors should do the same — so users see consistent guidance regardless of which code path triggers.
 
+### Classify errors before a degraded fallback
+
+When code catches an error and takes a degraded-but-successful fallback path (for example, posting a plain note instead of a positioned discussion, or skipping an optional enrichment step), it must first tell the expected trigger for that fallback apart from unexpected errors. Log or surface the unexpected case rather than silently discarding it.
+
+Treating every error as the expected trigger hides 5xx, rate-limit, and network failures behind what looks like a normal downgrade, and leaves no diagnostic trail. Dropping the error with no `else` branch is the same anti-pattern: the fallback still runs, and unexpected failures still vanish.
+
+```go
+// WRONG — any error, including 5xx/network failures, silently
+// degrades to a plain note with no diagnostic trail.
+if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
+    continue
+}
+if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
+    return err
+}
+```
+
+Classify first: match the expected trigger with an operation-specific check (a specific status code or sentinel error), and log or return everything else. For a GitLab diff discussion, the expected trigger is a 400 Bad Request rejecting the position. Only that may stay silent.
+
+Neither forge-wide classifier is that check. [`forge.IsDefinitiveRejection`](../../internal/forge/forge.go) only says the forge refused the request without acting on it. For GitLab that is any 4xx except 408, which includes 401, 403, and 429, so `!forge.IsDefinitiveRejection(err)` still hides authorization and rate-limit failures.
+
+[`forge.IsTransient`](../../internal/forge/forge.go) answers "is this worth retrying?", not "is this the expected trigger?". It returns false for unrecognized errors, connection-refused, decode failures, and context cancellation (see [the `Timeout() bool` pitfall](#timeout-bool-interface-and-contextdeadlineexceeded)), so an `IsTransient`-only check still drops those silently.
+
+```go
+// CORRECT — only the expected 400 position rejection stays silent;
+// every other error is logged before taking the degraded path.
+if err := c.postDiffDiscussion(ctx, proj, number, refs, rc); err == nil {
+    continue
+} else if apiErr := (*APIError)(nil); !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+    log.Printf("post diff discussion on !%d (%s:%d) failed, falling back to note: %v", number, rc.Path, rc.Line, err)
+}
+if err := c.postInlineNote(ctx, proj, number, rc); err != nil {
+    return err
+}
+```
+
+Worked example: [`postInlineComments`](../../internal/forge/gitlab/mr.go) in the GitLab forge client (PR #7342). It fell back to plain notes on any `postDiffDiscussion` error, and it dropped `getMergeRequestDiffRefs` errors with no `else` branch. Both hid unexpected failures. The fix logs the `forge.IsTransient` case, which covers 5xx, rate-limit, and network errors, but is still narrower than the pattern above (tracked in #10448).
+
+**When reviewing PRs:** Flag any error-handling branch that falls back to a degraded path without either (a) checking the error against the documented/expected fallback condition, or (b) logging/surfacing unexpected errors, as a medium-severity finding.
+
 ## Go pitfalls
 
 ### `Timeout() bool` interface and `context.DeadlineExceeded`
@@ -700,7 +740,12 @@ entry, and the symptom only appears on user repositories after
   `FULLSEND_DISPATCH_SECRET` through `seedGitLabPollState`, not through
   `managedVarsForForge`. Anything added by a similar out-of-band path
   needs a cleanup entry too, and needs naming in the parity test, which
-  cannot discover it. On GitHub, `convergeTraceSigningKey` writes
+  cannot discover it. On GitHub, `convergeJiraPoll` writes
+  `FULLSEND_DISPATCH_SECRET` for managed direct Jira polling and records the
+  timestamp of a confirmed creation in `FULLSEND_DISPATCH_SECRET_CREATED_AT`.
+  `removeOwnedGitHubDispatchSecret` removes the recorded key if the live
+  metadata matches. `TestGitHubDispatchSecretOwnership` covers this lifecycle.
+  `convergeTraceSigningKey` writes
   `FULLSEND_TRACE_SIGNING_KEY` and `FULLSEND_TRACE_SIGNING_KEY_ID`
   ([ADR 0154](../ADRs/0154-correlate-work-item-and-behaviour-scenario-traces.md))
   outside both builders; `uninstallSecrets` and `uninstallVariables` delete

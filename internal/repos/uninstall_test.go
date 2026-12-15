@@ -111,7 +111,7 @@ func TestUninstall_InstalledRepo(t *testing.T) {
 	// that never set it is not an error) so a repo that did set it
 	// doesn't keep a long-lived key around after teardown, plus the four
 	// Jira polling credentials (token, email, OAuth client ID and
-	// secret) and the trace signing key, deleted the same way.
+	// secret) and the trace signing key.
 	if r.SecretsDeleted != 8 {
 		t.Errorf("SecretsDeleted = %d, want 8", r.SecretsDeleted)
 	}

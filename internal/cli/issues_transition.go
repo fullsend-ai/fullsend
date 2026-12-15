@@ -19,6 +19,7 @@ type issuesTransitionConfig struct {
 	token       string
 	fullsendDir string
 	number      int
+	fromURL     string
 	opts        tracker.TransitionOptions
 	comment     string
 
@@ -76,7 +77,7 @@ resolution is chosen.
 
 An optional --comment is sent in the same request as the Jira transition, or after closing
 on GitHub/GitLab. A comment failure on a forge leaves the issue closed and
-returns an error. Inspect the issue after an uncertain failure before retrying.`,
+returns an error. Inspect the issue after an uncertain failure before retrying.` + fromURLHelp(false),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("if-issue-type") {
@@ -95,7 +96,7 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	}
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.opts.State, "state", "", "semantic lifecycle state: started (Jira only) or closed")
@@ -104,11 +105,18 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	cmd.Flags().StringVar(&cfg.opts.Resolution, "resolution", "", "Jira resolution ID or name allowed by the transition")
 	cmd.Flags().StringVar(&issueTypes, "if-issue-type", "", "comma-separated Jira issue type names or IDs")
 	cmd.Flags().StringVar(&cfg.comment, "comment", "", "optional Markdown comment explaining the transition")
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	return cmd
 }
 
 func runIssuesTransition(ctx context.Context, cfg *issuesTransitionConfig) error {
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:     "transition",
+		fullsendDir: cfg.fullsendDir,
+		reader:      cfg.testConfigReader,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}

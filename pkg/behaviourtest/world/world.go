@@ -593,13 +593,25 @@ type MintProbeResult struct {
 	// header or the response is missing.
 	TokenHSTS  string `json:"hsts_token,omitempty"`
 	HealthHSTS string `json:"hsts_health,omitempty"`
+
+	// HealthStatus is the HTTP status of the mint's /health response,
+	// zero when the request got no response.
+	HealthStatus int `json:"health_status,omitempty"`
+
+	// TokenHTML and HealthHTML summarize a /v1/token or /health response
+	// that was an HTML page rather than the mint's own response, such as
+	// Cloudflare's error page in front of a preview mint: its Cloudflare
+	// error code and Ray ID when found. Empty for a non-HTML response.
+	TokenHTML  string `json:"token_html,omitempty"`
+	HealthHTML string `json:"health_html,omitempty"`
 }
 
 // Clone creates a shallow copy of w. Drivers and shared state (SCM,
 // CI, Driver, Failures) are shared by reference — this is safe because
 // the shared types are safe for concurrent use:
 //   - scm/github.Driver holds only a forge.Client (concurrent-safe).
-//   - ci/githubactions.Driver holds a forge.Client and an immutable Token.
+//   - ci/githubactions.Driver holds a forge.Client and an immutable Token
+//     and SuiteDeadline.
 //   - install.Driver is concurrent-safe by contract.
 //   - behaviourfail.Recorder is mutex-protected.
 //

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"debug/elf"
@@ -234,8 +235,8 @@ func useFakeOpenshellProviders(t *testing.T) {
 // fakeSandboxBinary writes a minimal ELF header for the sandbox arch and
 // returns its path, to pass as runAgent's fullsendBinary in tests whose
 // run reaches bootstrapCommon. With no binary given, bootstrapCommon
-// copies, tars and gzips the running executable — the whole test binary,
-// tens of megabytes — which costs seconds per run.
+// archives and uploads the running executable — the whole test binary,
+// tens of megabytes.
 func fakeSandboxBinary(t *testing.T) string {
 	t.Helper()
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[sandboxArch()]
@@ -5030,10 +5031,10 @@ func TestBootstrapEnv_IncludesFetchServiceVars(t *testing.T) {
 
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil, fEnv)
 
-	// Expected to fail at sandbox.UploadFile — we just verify the fetch
+	// Expected to fail at sandbox.UploadFiles — we just verify the fetch
 	// env var code path was reached (coverage) and the error is from upload.
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
@@ -5042,7 +5043,7 @@ func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaPrecedence(t *testing.T) {
@@ -5088,7 +5089,7 @@ func TestBootstrapEnv_SchemaUploadFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "uploading output schema "+schemaFile)
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 	assert.Contains(t, err.Error(), "Git filtering selected no files")
 }
 
@@ -5124,12 +5125,16 @@ func TestBootstrapEnv_SchemaUploadExportsEnv(t *testing.T) {
 	assert.True(t, exported, "FULLSEND_OUTPUT_SCHEMA should be exported in the uploaded .env")
 }
 
-// Failing to create the schema directory in the sandbox is also an error.
-func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
+// Failing to extract the archive in the sandbox is also an error.
+func TestBootstrapEnv_ExtractFailureIsError(t *testing.T) {
 	schemaFile := filepath.Join(t.TempDir(), "schema.json")
 	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o644))
-	// No openshell on PATH: the mkdir exec cannot start.
-	t.Setenv("PATH", t.TempDir())
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = \"exec\" ]; then echo 'tar: boom' >&2; exit 2; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
 
 	h := &harness.Harness{
 		Agent:          "agents/test.md",
@@ -5138,7 +5143,65 @@ func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "creating .fullsend dir for output schema")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
+	assert.Contains(t, err.Error(), "tar: boom")
+}
+
+// The .env and the output schema go up in one archive with one extraction
+// and land at their usual paths: the .env with the mode of the temp file it
+// used to be staged in, the schema with its source file's mode.
+func TestBootstrapEnv_EnvAndSchemaInOneUpload(t *testing.T) {
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o640))
+
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	captured := filepath.Join(t.TempDir(), "upload.tar")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
+		"if [ \"$2\" = upload ]; then cp -- \"$5\" " + shellQuoteForTest(captured) + "; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	h := &harness.Harness{
+		Agent:          "agents/test.md",
+		ValidationLoop: &harness.ValidationLoop{Script: "scripts/validate.sh", Schema: schemaFile},
+	}
+	require.NoError(t, bootstrapEnv("test-sandbox", "/workspace/repo", h, nil))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	log := string(logBytes)
+	assert.Equal(t, 1, strings.Count(log, "sandbox upload "), "one upload for the schema and the .env")
+	assert.Equal(t, 1, strings.Count(log, "sandbox exec "), "one extraction and no mkdir")
+	assert.Contains(t, log, "'/sandbox/workspace/.env'")
+	assert.Contains(t, log, "'/sandbox/workspace/.fullsend/output-schema.json'")
+
+	f, err := os.Open(captured)
+	require.NoError(t, err)
+	defer f.Close()
+	tr := tar.NewReader(f)
+	type member struct {
+		mode int64
+		data string
+	}
+	members := map[string]member{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		data, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		members[hdr.Name] = member{mode: hdr.Mode, data: string(data)}
+	}
+	require.Len(t, members, 2)
+	assert.Equal(t, `{"type":"object"}`, members["f0"].data, "the schema comes first")
+	assert.Equal(t, int64(0o640), members["f0"].mode)
+	assert.Contains(t, members["f1"].data, "export FULLSEND_OUTPUT_SCHEMA=/sandbox/workspace/.fullsend/output-schema.json")
+	assert.Equal(t, int64(sandbox.StagedFileMode), members["f1"].mode)
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
@@ -5152,7 +5215,7 @@ func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestExpandValidationLoopSchema(t *testing.T) {

@@ -61,6 +61,7 @@ sole supported installation model
 - Reusable workflows: each repository's `fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` (`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml`), which runs every agent stage as an inline job; the only standalone stage workflow is `reusable-prioritize.yml`, called by the explicit prioritize thin caller. The per-org thin stage callers and `reusable-{code,fix,review,retro,triage}.yml` were removed with per-org mode (the per-org architecture described in the linked ADRs is historical and deprecated). Infrastructure patches ship once upstream and propagate to all repositories without re-install ([ADR 0031](ADRs/0031-reusable-workflows-for-action-installed-distribution.md)). **Vendoring** (`vendor: true` in `repos.yaml` for `repos install`, `--vendor` for `github setup`; [ADR 0047](ADRs/0047-vendored-installs-with-vendor-flag.md)) commits workflows and agent content at install time; layered installs (default) fetch upstream at runtime.
 - Event-driven stage dispatch: eliminate `workflow_dispatch` + `gh workflow run` fan-out from the (now removed per-org) `dispatch.yml` in favor of synchronous `workflow_call` so the dispatched run stays linked to the caller ([ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
 - Multi-repo management: a `fullsend repos` subcommand group with a declarative `repos.yaml` manifest for managing per-repo installations at scale — install, convergence (provision, sync, upgrade), status, and uninstall across repos and orgs ([ADR 0057](ADRs/0057-repos-management.md), [ADR 0074](ADRs/0074-repos-command-consolidation.md)).
+- Apply of `repos.yaml` on merge (GitHub): `repos install` adds a managed workflow that calls a reusable workflow at the `fullsend_ref` of the repository, which must resolve to an immutable reviewed commit. The workflow writes a dry run on pull requests that change `repos.yaml`. On a default-branch push, it runs `repos install` with a token from a mint `installer` role. The mint gives `write` only to that upstream workflow, for the calling repository only. Privileged apply requires an enforcing branch protection rule or ruleset with code-owner review and stale-approval dismissal, and a trusted verifier outside the installer job confirms the effective bypass state before every write issuance; apply fails closed without either. A scheduled `repos status` shows drift. Install sends its own `repos.yaml` changes as a pull request, and secrets are not in git. GitLab token rotation and Forgejo are open. Decided, not yet implemented ([ADR 0101](ADRs/0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md)).
 - Declarative managed repository configuration: every repository in `repos.yaml` has a canonical managed `.fullsend/config.yaml` (no `config` key is needed), resolved from `defaults.config`, then `github.config` or `gitlab.config`, then the repository entry's `config` (each accepts every per-repo field, including `runtime` and `allowed_remote_resources`, except `trace_context`, which only a concrete repository entry accepts), and `.fullsend/config.base.yaml` is managed too: it must match the declared `config_base` preset, or not exist when none resolves. An undeclared base stops the run before any write; a markerless overlay stops only that repository (reported as failed, nothing written to it) while the other repositories converge. Every managed write compares the current effective configuration with the proposed overlay over the proposed preset through the runtime accessor chain and rejects an implicit relaxation ([ADR 0122](ADRs/0122-declarative-repo-configuration.md)).
 - Dispatch version-skew resolution: per-repo `reusable-dispatch.yml` inlines stage workflow jobs directly, eliminating `@v0` references to `reusable-{stage}.yml` ([ADR 0062](ADRs/0062-dispatch-version-skew.md)).
 - Ready-made configuration presets: `fullsend github setup --config <path-or-url>` commits the preset unchanged as `.fullsend/config.base.yaml` and writes any explicitly-passed persistent setup flags (`--runtime`, `--agents`, `--mint-url`, `--inference-*`) into `.fullsend/config.yaml`, overriding matching preset values; a stub overlay is written only when no persistent flags are passed. Setup warns when an explicit flag restates the inherited base or compiled default, because that overlay pin will not receive later lower-layer updates. `fullsend repos install` converges the same preset through `defaults.config_base` / per-repo `config_base` in `repos.yaml` (optional `sha256`, `none` to disable inheritance), replacing `.fullsend/config.base.yaml` wholesale without clobbering `.fullsend/config.yaml`; install separately converges `.fullsend/config.yaml` from the manifest for every manifest repository (ADR 0122). Shared-infrastructure presets will reduce per-adopter enrollment (target state): mint via `job_workflow_ref` trust per [ADR 0059](ADRs/0059-public-mint-mode-with-wildcard-allowlists.md); inference authorization model undecided ([ADR 0069](ADRs/0069-ready-made-configuration-presets.md); a preset can carry an inference gateway's `url` and `audience`, with per-repository enrollment enforced by the gateway, per [ADR 0137](ADRs/0137-inference-gateway-credential-route.md)); enrollment remains required until follow-on ADRs land.
@@ -471,6 +472,10 @@ flowchart TB
   ([ADR 0158](ADRs/0158-overlays-may-grant-runtime-fetch-within-the-config-allowlist.md)).
   Decided, not yet implemented.
 - Plugins are runtime-scoped harness resources: a harness declares `plugins:` as one list of directories in its own repository (same trust and fetch path as skills), and each entry's format decides which runtime loads it — a `plugin.json` bundle is Claude Code's, a directory pi's `-e` loader resolves is uploaded and loaded after a tree-hash preflight computed from the host copy. Each runtime names and skips the entries in the other format, so the list survives a runtime switch. Because `--no-extensions` plus explicit `-e` closes the set of code that can register tools, no per-tool declaration is needed ([ADR 0094](ADRs/0094-pi-extensions-are-harness-resources.md)).
+- Pi agents select native extension tools by exact registered name from vetted
+  harness extensions. Missing or ambiguous selections fail before inference;
+  empty selections exclude all extension tools. Child runs retain the parent's
+  permission intersection. See [Pi tool selection](runtimes/pi.md#extension-tools-and-tools).
 - The runner-owned native Codex child policy covers collaboration V1 and V2.
   Bootstrap requires the `Agent` tool, harness security and a direct-route
   parent selecting V1 or V2 in the bundled model catalog (absent means V1);
@@ -645,6 +650,13 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0157](ADRs/0157-require-jira-authorization-entry-for-jira-poll.md),
   rollout in [#9005](https://github.com/fullsend-ai/fullsend/issues/9005)
   and [#9006](https://github.com/fullsend-ai/fullsend/issues/9006)).
+- Jira bot label hand-off (target state): the Jira poller stops dropping
+  label-added events from its own account and from accounts the `jira` entry
+  lists by account ID. They are ADR 0107's bot label grant under the
+  repository's `labels:` rule. Label additions from other bot accounts, such as Jira Automation,
+  and all other bot events stay dropped. Harness authors keep hand-off chains
+  acyclic, and a Jira-only per-issue limit backstops them
+  ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot
@@ -772,7 +784,9 @@ The existing design principle is that [the repo is the coordinator](problems/age
   the labeler's verified effective role. Provider-verified bot label
   handoffs use a separate grant for the exact transition and its proven
   projection; label-to-agent mapping remains harness/CEL routing. At the time
-  of ADR 0107, GitHub is the only production implementation. CEL may
+  of ADR 0107, GitHub is the only production implementation; Jira is the
+  second for the label grant (target state,
+  [ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)). CEL may
   further restrict recognized bot roles but cannot authorize an unknown bot on
   non-label paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md);
   [Authorization Contract v1](normative/authorization/v1/) for current dispatch;

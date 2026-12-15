@@ -74,17 +74,22 @@ the desired release or branch before deleting or rewriting the test ref.
 
 ## Jira poll batch check
 
-On GitHub, the managed Jira poll workflow passes a cycle's dispatch records
-from the poll job to the dispatch job as one job output, and runs each record
-as one job of a matrix. GitHub limits a job's outputs to 1 MB and a matrix to
-256 jobs. A batch over either limit is lost whole, so the jira-poll driver
-keeps a cycle to at most 250 records and 768 KB (ADR 0085).
+On GitHub, the matrix path of the Jira poll workflow passes a cycle's
+dispatch records from the poll job to the dispatch job as one job output, and
+runs each record as one job of a matrix. Install writes that workflow
+(`jira-poll-per-repo.yaml`) when the pinned ref lacks the direct poll
+workflow or record check. Custom pollers can also use this path. GitHub limits
+a job's outputs to 1 MB and a matrix to 256 jobs. A batch over either limit
+is lost whole, so the jira-poll driver keeps a cycle to at most 250 records
+and 768 KB (ADR 0085). The managed workflow of the direct path
+(`jira-poll-direct-per-repo.yaml`) sends each record as its own
+`workflow_dispatch` event and has no batch; this check does not cover it.
 
 The `Jira poll batch check` workflow
 (`.github/workflows/jira-poll-batch-check.yml`) shows on GitHub that a batch
 at those limits arrives whole. It runs one real poll cycle against a fake Jira
 (`hack/prove-jira-poll-batch`), so the batch is as large as the driver allows,
-and sends it along the same path as the managed workflow: an artifact from
+and sends it along the same path as the matrix workflow: an artifact from
 the poll job to the matrix job, that job's output returned by a reusable
 workflow, then an input of a second reusable workflow, then one job
 per record. Each record job compares the record it received with
@@ -92,7 +97,7 @@ the one the batch held, and a last job checks that every record got a job. No
 agent runs, and the check needs no Jira site, secrets or mint.
 
 Run it once per case when a change touches the driver's limits, the dispatch
-record format, or how `reusable-poll-jira.yml`, the managed caller or
+record format, or how `reusable-poll-jira.yml`, the matrix caller or
 `reusable-dispatch.yml` hand the matrix over:
 
 ```bash
@@ -126,6 +131,8 @@ nothing about runner capacity or about how long 250 agent runs take.
 
 `make script-test` fails when the hand-off in the real workflows no longer
 matches the copy in the check (`.github/scripts/jira-poll-record-digest-test.sh`).
+It also fails when the workflow's `case` options differ from the cases in
+`hack/prove-jira-poll-batch/main.go`, so add, rename or remove a case in both.
 
 ## Running CI checks locally
 

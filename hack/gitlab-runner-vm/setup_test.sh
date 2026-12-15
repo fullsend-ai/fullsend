@@ -3,7 +3,8 @@
 # and stale custom-executor path and timeout reconciliation, the executor
 # version marker, configured executor path
 # verification, configure_per_job_gateway seed-start skip, setup_runner_user
-# UID drop-in),
+# UID drop-in), systemd unit modes under umask 077 (setup_runner_user,
+# install_gitlab_runner),
 # the OpenShell 0.1 upgrade path (configure_gateway, install_openshell),
 # CA hook permissions for rootless Podman (install_ca_hook), the Fedora
 # repo repair (fix_fedora_repos), and SELinux labelling of the builds and
@@ -40,6 +41,7 @@ run_setup() {
   local test_ca_hook_script="${CA_HOOK_SCRIPT}"
   local test_oci_hooks_dir="${OCI_HOOKS_DIR}"
   local test_yum_repos_dir="${YUM_REPOS_DIR}"
+  local test_systemd_system_dir="${SYSTEMD_SYSTEM_DIR}"
   # Not an && / || list: bash ignores errexit inside one, so a failing
   # command in setup.sh (e.g. the installer) would not stop the function.
   set +e
@@ -57,6 +59,7 @@ run_setup() {
     CA_HOOK_SCRIPT="${test_ca_hook_script}"
     OCI_HOOKS_DIR="${test_oci_hooks_dir}"
     YUM_REPOS_DIR="${test_yum_repos_dir}"
+    SYSTEMD_SYSTEM_DIR="${test_systemd_system_dir}"
     export RUNNER_USER="testuser"
     "${fn}"
   )
@@ -79,6 +82,7 @@ HOST_CA_BUNDLE="${CA_ROOT}/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
 CA_HOOK_SCRIPT="${CA_ROOT}/usr/local/bin/inject-ca-certs.sh"
 OCI_HOOKS_DIR="${CA_ROOT}/etc/containers/oci/hooks.d"
 YUM_REPOS_DIR="${WORK_DIR}/yum.repos.d"
+SYSTEMD_SYSTEM_DIR="${WORK_DIR}/systemd-system"
 SYSTEMCTL_LOG="${SHIM_DIR}/systemctl.log"
 OPENSHELL_LOG="${SHIM_DIR}/openshell.log"
 SUDO_LOG="${SHIM_DIR}/sudo.log"
@@ -140,7 +144,7 @@ STUB
   : > "${SUDO_LOG}"
 }
 
-# sudo that actually mkdir/tee so setup_runner_user can write a drop-in.
+# sudo that actually mkdir/tee/chmod so setup_runner_user can write a drop-in.
 write_sudo_passthrough_stub() {
   cat > "${SHIM_DIR}/sudo" <<STUB
 #!/bin/sh
@@ -150,6 +154,7 @@ shift
 case "\$cmd" in
   mkdir) mkdir "\$@" ;;
   tee) cat > "\$1" ;;
+  chmod) chmod "\$@" ;;
   *) exit 0 ;;
 esac
 STUB
@@ -1517,6 +1522,154 @@ else
   fail "install_ca_hook re-run changed hook files or modes (rc=${RUN_SETUP_RC}): ${mode_errors}"
 fi
 rm -rf "${CA_ROOT}"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SUDO_LOG}" > "${SHIM_DIR}/sudo"
+
+echo "== setup_runner_user: drop-in readable under umask 077 (#10437) =="
+# create-*-vm.sh run setup.sh under umask 077 and sudo keeps it, so a drop-in
+# written without an explicit mode comes out 0600 and a non-root
+# `systemctl cat gitlab-runner` fails. The passthrough sudo inherits the
+# umask set here, as root's commands do on the VM.
+write_id_stub
+write_sudo_passthrough_stub
+write_systemctl_stub seeded
+setup_runner_user_umask077() {
+  umask 077
+  setup_runner_user
+}
+override_file="${GITLAB_RUNNER_OVERRIDE_DIR}/user.conf"
+
+rm -rf "${GITLAB_RUNNER_OVERRIDE_DIR}"
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "setup_runner_user under umask 077 should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif [ "$(file_mode "${override_file}")" != "644" ] \
+  || [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" != "755" ]; then
+  fail "setup_runner_user under umask 077 left drop-in $(file_mode "${override_file}"), dir $(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}") (want 644, 755)"
+else
+  pass "setup_runner_user under umask 077 writes a 0644 drop-in in a 0755 dir"
+fi
+
+# Current content but root-only modes: the skip path must still repair them.
+chmod 0600 "${override_file}"
+chmod 0700 "${GITLAB_RUNNER_OVERRIDE_DIR}"
+cp "${override_file}" "${WORK_DIR}/user.conf.before"
+: > "${SUDO_LOG}"
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "setup_runner_user mode repair should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif ! printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'already in place' \
+  || grep -q '^tee ' "${SUDO_LOG}"; then
+  fail "setup_runner_user rewrote a current drop-in instead of skipping: ${RUN_SETUP_OUT}"
+elif [ "$(file_mode "${override_file}")" != "644" ] \
+  || [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" != "755" ]; then
+  fail "setup_runner_user skip path did not repair drop-in $(file_mode "${override_file}"), dir $(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}") (want 644, 755)"
+else
+  pass "setup_runner_user skip path repairs a root-only current drop-in"
+fi
+
+# Idempotent: a third run changes neither content nor modes.
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "$(file_mode "${override_file}")" = "644" ] \
+  && [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" = "755" ] \
+  && cmp -s "${WORK_DIR}/user.conf.before" "${override_file}"; then
+  pass "setup_runner_user re-run is idempotent"
+else
+  fail "setup_runner_user re-run changed the drop-in or its mode (rc=${RUN_SETUP_RC}): $(file_mode "${override_file}")"
+fi
+rm -rf "${GITLAB_RUNNER_OVERRIDE_DIR}"
+
+echo "== install_gitlab_runner: unit readable under umask 077 (#10437) =="
+# gitlab-runner shim: --version reports RUNNER_SHIM_VERSION; install writes
+# the unit under the caller's umask. sudo runs chmod and gitlab-runner, and
+# turns every other command (the binary install, /etc/gitlab-runner) into a
+# no-op so nothing outside the temp dirs is touched.
+PIN_RUNNER_VERSION=$(bash -c 'source "$1"; printf "%s" "${GITLAB_RUNNER_VERSION}"' \
+  _ "${SCRIPT_DIR}/gitlab-runner-version.sh")
+RUNNER_UNIT="${SYSTEMD_SYSTEM_DIR}/gitlab-runner.service"
+cat > "${SHIM_DIR}/gitlab-runner" <<STUB
+#!/bin/sh
+case "\$1" in
+  --version) echo "Version:      \${RUNNER_SHIM_VERSION}" ;;
+  install) echo "[Unit]" > "${RUNNER_UNIT}" ;;
+esac
+exit 0
+STUB
+cat > "${SHIM_DIR}/sudo" <<STUB
+#!/bin/sh
+echo "\$@" >> "${SUDO_LOG}"
+case "\$1" in
+  chmod|gitlab-runner) exec "\$@" ;;
+  *) exit 0 ;;
+esac
+STUB
+# curl shim: -o writes the fake binary; otherwise print its release checksum.
+printf 'fake-binary\n' > "${WORK_DIR}/fake-binary"
+fake_sum=$(sha256sum "${WORK_DIR}/fake-binary" | awk '{print $1}')
+cat > "${SHIM_DIR}/curl" <<STUB
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "-o" ]; then out="\$2"; shift; fi
+  shift
+done
+if [ -n "\${out}" ]; then
+  cp "${WORK_DIR}/fake-binary" "\${out}"
+else
+  echo "${fake_sum}  ./binaries/gitlab-runner-linux-amd64"
+  echo "${fake_sum}  ./binaries/gitlab-runner-linux-arm64"
+fi
+STUB
+chmod +x "${SHIM_DIR}/gitlab-runner" "${SHIM_DIR}/sudo" "${SHIM_DIR}/curl"
+: > "${SUDO_LOG}"
+install_gitlab_runner_umask077() {
+  umask 077
+  install_gitlab_runner
+}
+rm -rf "${SYSTEMD_SYSTEM_DIR}"
+mkdir -p "${SYSTEMD_SYSTEM_DIR}"
+
+# Fresh install (no unit yet, older binary): gitlab-runner install writes the
+# unit 0600 under the umask; setup.sh must make it 0644.
+export RUNNER_SHIM_VERSION="0.0.1"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "install_gitlab_runner under umask 077 should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif ! grep -q '^gitlab-runner install ' "${SUDO_LOG}"; then
+  fail "install_gitlab_runner did not run gitlab-runner install: $(tr '\n' '|' < "${SUDO_LOG}")"
+elif [ "$(file_mode "${RUNNER_UNIT}")" != "644" ]; then
+  fail "install_gitlab_runner left the unit $(file_mode "${RUNNER_UNIT}") under umask 077 (want 644)"
+else
+  pass "install_gitlab_runner under umask 077 leaves gitlab-runner.service 0644"
+fi
+
+# Current binary, root-only unit: the version-match early return must still
+# repair the unit's mode.
+export RUNNER_SHIM_VERSION="${PIN_RUNNER_VERSION}"
+chmod 0600 "${RUNNER_UNIT}"
+: > "${SUDO_LOG}"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "install_gitlab_runner skip should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif grep -q '^gitlab-runner install \|^install ' "${SUDO_LOG}"; then
+  fail "install_gitlab_runner reinstalled a current binary: $(tr '\n' '|' < "${SUDO_LOG}")"
+elif [ "$(file_mode "${RUNNER_UNIT}")" != "644" ]; then
+  fail "install_gitlab_runner skip path left the unit $(file_mode "${RUNNER_UNIT}") (want 644)"
+else
+  pass "install_gitlab_runner skip path repairs a root-only gitlab-runner.service"
+fi
+
+# Idempotent: a third run leaves the unit content and mode unchanged.
+cp "${RUNNER_UNIT}" "${WORK_DIR}/runner-unit.before"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "$(file_mode "${RUNNER_UNIT}")" = "644" ] \
+  && cmp -s "${WORK_DIR}/runner-unit.before" "${RUNNER_UNIT}"; then
+  pass "install_gitlab_runner re-run is idempotent"
+else
+  fail "install_gitlab_runner re-run changed the unit or its mode (rc=${RUN_SETUP_RC}): $(file_mode "${RUNNER_UNIT}")"
+fi
+unset RUNNER_SHIM_VERSION
+rm -rf "${SYSTEMD_SYSTEM_DIR}"
+rm -f "${SHIM_DIR}/gitlab-runner" "${SHIM_DIR}/curl"
 printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SUDO_LOG}" > "${SHIM_DIR}/sudo"
 
 echo "== check_registration =="

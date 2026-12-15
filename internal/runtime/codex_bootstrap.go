@@ -95,6 +95,10 @@ func (r CodexRuntime) codexRolesDir() string { return r.ConfigDir() + "/agents" 
 
 func (r CodexRuntime) codexManifestPath() string { return r.ConfigDir() + "/" + codexManifestFile }
 
+// codexScriptMode is the mode of the auth scripts codex executes; the
+// archive carries it, so no separate chmod runs.
+const codexScriptMode = 0o755
+
 func (r CodexRuntime) codexSessionsDir() string { return r.ConfigDir() + "/sessions" }
 
 func (r CodexRuntime) codexConfigPath() string { return r.ConfigDir() + "/" + codexConfigFile }
@@ -209,15 +213,17 @@ func (r CodexRuntime) Bootstrap(input BootstrapInput) error {
 	// inference.gateway block for this sandbox (PrepareGatewayRun).
 	gatewayBaseURL := codexGatewayRunFor(sandboxName)
 	multiAgentV2 := delegating && collab == "v2"
+	// Every file Bootstrap writes goes up in one archive at the end (see
+	// sandbox.UploadFiles), in the order it is queued here. Nothing before
+	// that point reads one of them back from the sandbox.
+	var uploads []sandbox.FileUpload
 	configTOML, err := renderCodexConfig(cfg, repoInput.RepoDir(),
 		codexDeveloperInstructions(agentName, def, roles, collab), gatewayBaseURL, roles, defaultSubagentModel, childEffort,
 		multiAgentV2)
 	if err != nil {
 		return err
 	}
-	if err := uploadBytes(sandboxName, r.codexConfigPath(), configTOML); err != nil {
-		return fmt.Errorf("writing %s: %w", codexConfigFile, err)
-	}
+	uploads = append(uploads, sandbox.FileUpload{Data: configTOML, RemotePath: r.codexConfigPath()})
 	// A runner-held digest, not one recorded in the manifest: see
 	// codex_integrity.go for why nothing inside the sandbox can hold it.
 	digests := codexRunnerHeldDigestSet{
@@ -226,26 +232,15 @@ func (r CodexRuntime) Bootstrap(input BootstrapInput) error {
 		GatewayBaseURL: gatewayBaseURL,
 	}
 	if gatewayBaseURL != "" {
-		if err := uploadBytes(sandboxName, r.codexGatewayAuthScriptPath(), codexGatewayAuthScriptSH); err != nil {
-			return fmt.Errorf("writing %s: %w", codexGatewayAuthScriptFile, err)
-		}
-		chmodCmd := "chmod 755 " + shellQuote(r.codexGatewayAuthScriptPath())
-		if err := codexExecOK(sandboxName, chmodCmd, "chmod "+codexGatewayAuthScriptFile); err != nil {
-			return err
-		}
+		uploads = append(uploads, sandbox.FileUpload{
+			Data: codexGatewayAuthScriptSH, RemotePath: r.codexGatewayAuthScriptPath(), Mode: codexScriptMode,
+		})
 	}
 
-	// uploadBytes does not set a mode, and codex executes this one.
-	if err := uploadBytes(sandboxName, r.codexAuthScriptPath(), codexAuthScriptSH); err != nil {
-		return fmt.Errorf("writing %s: %w", codexAuthScriptFile, err)
-	}
-	// The exit code matters here, not just the transport error: codex runs
-	// this script, and a chmod that quietly failed would surface much later as
-	// an opaque "provider auth command failed to start" in the middle of a run.
-	chmodCmd := "chmod 755 " + shellQuote(r.codexAuthScriptPath())
-	if err := codexExecOK(sandboxName, chmodCmd, "chmod "+codexAuthScriptFile); err != nil {
-		return err
-	}
+	// Staged files get a private mode by default, and codex executes this one.
+	uploads = append(uploads, sandbox.FileUpload{
+		Data: codexAuthScriptSH, RemotePath: r.codexAuthScriptPath(), Mode: codexScriptMode,
+	})
 
 	// codex discovers $CODEX_HOME/skills natively.
 	if err := uploadHarnessSkills(sandboxName, cfg+"/skills", input.SkillDirs()); err != nil {
@@ -297,9 +292,7 @@ func (r CodexRuntime) Bootstrap(input BootstrapInput) error {
 		if err := appendHookEnv(sandboxName, hooks); err != nil {
 			return err
 		}
-		if err := uploadBytes(sandboxName, r.codexAdapterPath(), codexHookAdapterPy); err != nil {
-			return fmt.Errorf("installing hook adapter: %w", err)
-		}
+		uploads = append(uploads, sandbox.FileUpload{Data: codexHookAdapterPy, RemotePath: r.codexAdapterPath()})
 		// The hook children's PATH is pinned by the launch itself
 		// (envDataTrustedPath, see buildCodexRunCommand), so only the
 		// interpreter is taken from here.
@@ -314,22 +307,16 @@ func (r CodexRuntime) Bootstrap(input BootstrapInput) error {
 		for _, note := range notes {
 			fmt.Fprintf(os.Stderr, "Sandbox hooks: %s\n", note)
 		}
-		if err := uploadBytes(sandboxName, r.codexHooksPath(), hooksJSON); err != nil {
-			return fmt.Errorf("writing %s: %w", codexHooksFile, err)
-		}
+		uploads = append(uploads, sandbox.FileUpload{Data: hooksJSON, RemotePath: r.codexHooksPath()})
 		digests.HooksJSON = codexAssetSHA256(hooksJSON)
 		// The role files are agent-writable, so their digests join the
 		// runner-held set the spawn guard re-checks before every spawn.
 		if len(roles) > 0 {
-			if err := codexExecOK(sandboxName, "mkdir -p "+shellQuote(r.codexRolesDir()), "creating codex roles dir"); err != nil {
-				return err
-			}
 			digests.RoleFiles = map[string]string{}
 			for _, role := range roles {
 				data := role.toml()
-				if err := uploadBytes(sandboxName, r.codexRolesDir()+"/"+role.Name+".toml", data); err != nil {
-					return fmt.Errorf("writing role %q: %w", role.Name, err)
-				}
+				// UploadFiles creates the roles directory.
+				uploads = append(uploads, sandbox.FileUpload{Data: data, RemotePath: r.codexRolesDir() + "/" + role.Name + ".toml"})
 				digests.RoleFiles[role.Name] = codexAssetSHA256(data)
 			}
 		}
@@ -346,8 +333,9 @@ func (r CodexRuntime) Bootstrap(input BootstrapInput) error {
 	if err != nil {
 		return fmt.Errorf("encoding codex manifest: %w", err)
 	}
-	if err := uploadBytes(sandboxName, r.codexManifestPath(), manifestJSON); err != nil {
-		return fmt.Errorf("writing %s: %w", codexManifestFile, err)
+	uploads = append(uploads, sandbox.FileUpload{Data: manifestJSON, RemotePath: r.codexManifestPath()})
+	if err := sandbox.UploadFiles(sandboxName, uploads); err != nil {
+		return fmt.Errorf("writing codex config, scripts, hooks, roles and manifest: %w", err)
 	}
 	recordRunnerHeldDigests(sandboxName, digests)
 	return nil

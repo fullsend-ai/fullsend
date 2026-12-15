@@ -438,3 +438,33 @@ func TestNewConfiguredTrackerClient_JiraOAuthClientCredentials(t *testing.T) {
 	require.Len(t, g.auth, 1)
 	assert.Equal(t, "Bearer oauth-access", g.auth[0])
 }
+
+// TestNewJiraLiveClient_IgnoresExportedCloudID checks that the raw client
+// the jira grant commands build looks the cloud ID up for its own site,
+// even when JIRA_BASE_URL and JIRA_API_URL in the environment name that
+// site with another cloud ID. Only the tracker path reuses the exported
+// value; a stale JIRA_API_URL must not send a grant to another site.
+func TestNewJiraLiveClient_IgnoresExportedCloudID(t *testing.T) {
+	g := newJiraGatewayServer(t)
+	t.Setenv(jira.TokenEnvVar, "jira-token")
+	t.Setenv(jira.EmailEnvVar, "admin@example.com")
+	t.Setenv(envJiraBaseURL, g.srv.URL+"/site")
+	t.Setenv(envJiraAPIURL, g.srv.URL+"/gw/ex/jira/99999999-8888-7777-6666-555555555555")
+
+	conn := config.ResolvedConnection{
+		Name:    config.ConnectionKindJira,
+		Kind:    config.ConnectionKindJira,
+		BaseURL: g.srv.URL + "/site",
+		APIURL:  g.srv.URL + "/gw",
+		Origin:  config.EntryExplicit,
+	}
+	require.NotEmpty(t, exportedJiraCloudID(conn), "the environment offers a cloud ID for this site")
+
+	jc, err := newJiraLiveClient(conn)
+	require.NoError(t, err)
+	// The fake gateway serves no project property, so the call fails;
+	// what matters is that the cloud ID was discovered, not taken from
+	// the environment.
+	_, _ = jc.GetProjectProperty(context.Background(), "PROJ", "fullsend.grants")
+	assert.Equal(t, int32(1), g.tenantHits.Load(), "the cloud ID is looked up for the --jira-url site")
+}

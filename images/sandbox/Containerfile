@@ -22,6 +22,12 @@
 #   - pre-commit + gitlint (repo hook runner + commit message validator)
 #   - tirith (Rust CLI for terminal security scanning hooks)
 #
+# Layer order: steps run from least to most frequently bumped, so a pin bump
+# rebuilds (and every consumer re-pulls) only its own layer and the ones
+# after it. Base packages and rarely bumped tools come first, the agent
+# runtimes follow, and Claude Code, the most frequently bumped pin, comes
+# last. Keep new steps in that order; see "Layer order" in images/README.md.
+#
 # Must extend the OpenShell base image — the sandbox supervisor is
 # side-loaded at runtime.
 #
@@ -44,46 +50,297 @@ USER root
 ARG TARGETARCH
 
 # ---------------------------------------------------------------------------
-# Install jq (JSON parsing in agent scripts and skills).
+# Base packages: jq (JSON parsing in agent scripts and skills) and
+# python3-pip (installs pre-commit, gitlint and jsonschema in the next step).
+# One apt step, kept apart from the pip installs below, so changing a pip pin
+# does not re-run apt.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends jq \
+    && apt-get install -y --no-install-recommends jq python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
-# Install Claude Code — pinned version for supply chain safety.
-# npm is provided by the OpenShell base image (Node.js pre-installed).
-# The official curl|bash installer installs the latest version with no
-# pinning, so Docker layer caching silently locks in whatever version
-# was current at build time.  When the cache busts, the next build
-# picks up a new version with no review.  Using npm with an explicit
-# version makes upgrades visible in renovate PRs and CI.
-#
-# To update: bump CLAUDE_CODE_VERSION; renovate tracks this ARG via
-# a customManagers regex entry in renovate.json.
-ARG CLAUDE_CODE_VERSION=2.1.306
-RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+# pre-commit + gitlint — pre-commit runs repo-defined hooks (formatting,
+# linting, etc.) on changed files. gitlint validates commit message format.
+# Baking them in avoids pip installs on every run and ensures availability
+# even if pip is network-restricted inside the sandbox.
+ARG PRECOMMIT_VERSION=4.5.1
+ARG GITLINT_VERSION=0.19.1
+ARG JSONSCHEMA_VERSION=4.23.0
+RUN pip install --no-cache-dir --break-system-packages \
+      "pre-commit==${PRECOMMIT_VERSION}" \
+      "gitlint-core==${GITLINT_VERSION}" \
+      "jsonschema==${JSONSCHEMA_VERSION}"
 
-# The OpenShell base image bundles its own Claude Code at /usr/local/bin/claude
-# (installed upstream with the unpinned `curl claude.ai/install.sh`, so it is
-# whatever was current when the base was built — 2.1.156 on the base pinned
-# above), and /usr/local/bin precedes npm's global bin (/usr/bin) on the
-# sandbox PATH. The pinned install above was therefore never the `claude` that
-# ran (#6612). Point /usr/local/bin/claude at the pinned install and prove at
-# build time that `claude` on PATH reports CLAUDE_CODE_VERSION, so a base image
-# change cannot silently bring the shadow back.
-RUN NPM_CLAUDE="$(npm prefix -g)/bin/claude" \
-    && test -x "${NPM_CLAUDE}" \
-    && rm -f /usr/local/bin/claude \
-    && ln -s "${NPM_CLAUDE}" /usr/local/bin/claude \
-    && GOT="$(claude --version | awk '{print $1}')" \
-    && if [ "${GOT}" != "${CLAUDE_CODE_VERSION}" ]; then \
-         echo "claude on PATH reports ${GOT}, expected CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" >&2; \
+# ---------------------------------------------------------------------------
+# gitleaks — secret scanner used by scan-secrets and post-scripts.
+# Pinned version + SHA256 checksum for supply chain safety.
+# To update: bump GITLEAKS_VERSION and GITLEAKS_SHA256_{AMD64,ARM64} from:
+#   https://github.com/gitleaks/gitleaks/releases/download/v<VERSION>/gitleaks_<VERSION>_checksums.txt
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+RUN case "$TARGETARCH" in \
+      amd64) GL_ARCH="x64";   GL_SHA="$GITLEAKS_SHA256_AMD64" ;; \
+      arm64) GL_ARCH="arm64"; GL_SHA="$GITLEAKS_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL \
+      "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz" \
+      -o /tmp/gitleaks.tar.gz \
+    && echo "${GL_SHA}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
+    && chmod +x /usr/local/bin/gitleaks \
+    && rm /tmp/gitleaks.tar.gz
+
+# ---------------------------------------------------------------------------
+# acli — Atlassian CLI for Jira issue retrieval inside agent sandboxes.
+ARG ACLI_VERSION=1.3.18-stable
+ARG ACLI_SHA256_AMD64=4ad4badc481ac1eff452f531c405a20422eb57513cc898d2a1f8ea945d6c24f6
+ARG ACLI_SHA256_ARM64=ac71711da43649854689ad0f74e44f18b0da3fd0ee776ceb4307ae7eb1e5da85
+RUN case "$TARGETARCH" in \
+      amd64) ACLI_SHA="$ACLI_SHA256_AMD64" ;; \
+      arm64) ACLI_SHA="$ACLI_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL \
+      "https://acli.atlassian.com/linux/${ACLI_VERSION}/acli_${ACLI_VERSION}_linux_${TARGETARCH}.tar.gz" \
+      -o /tmp/acli.tar.gz \
+    && echo "${ACLI_SHA}  /tmp/acli.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/acli.tar.gz -C /tmp \
+    && mv "/tmp/acli_${ACLI_VERSION}_linux_${TARGETARCH}/acli" /usr/local/bin/acli \
+    && chmod +x /usr/local/bin/acli \
+    && rm -rf /tmp/acli.tar.gz /tmp/acli_${ACLI_VERSION}_linux_${TARGETARCH}
+
+# ---------------------------------------------------------------------------
+# ripgrep + fd — the search backends of pi's built-in `grep` and `find`
+# tools (packages/coding-agent/src/utils/tools-manager.ts resolves `rg` and
+# `fd` from PATH). Without them both tools fail with "<tool> is not available
+# and could not be downloaded": the runtime exports PI_OFFLINE=1, which makes
+# pi skip its GitHub-release download, and the egress policy would block that
+# download anyway. Static musl builds; pinned version + per-arch SHA256 like
+# gitleaks. Claude Code bundles its own ripgrep, so only pi needs these,
+# but they sit on PATH for every runtime. Release tarballs rather than
+# apt: Debian installs fd as `fdfind`, which pi accepts, but the musl builds
+# are static and version-asserted below.
+# To update: bump the versions and refresh the SHA256s from
+#   https://github.com/BurntSushi/ripgrep/releases/download/<ver>/ripgrep-<ver>-<arch>-unknown-linux-musl.tar.gz.sha256
+#   sha256sum <(curl -fsSL https://github.com/sharkdp/fd/releases/download/v<ver>/fd-v<ver>-<arch>-unknown-linux-musl.tar.gz)
+# Renovate bumps FD_VERSION; postUpgradeTasks runs
+# scripts/renovate/update-fd-checksums.sh to refresh the FD_SHA256 ARGs.
+ARG RIPGREP_VERSION=15.2.0
+ARG RIPGREP_SHA256_AMD64=33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+ARG RIPGREP_SHA256_ARM64=800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915
+ARG FD_VERSION=10.5.2
+ARG FD_SHA256_AMD64=7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694
+ARG FD_SHA256_ARM64=63ea52cb31586e6d98efa2f06d73d542f16c7d0c4af0f07b579aaf9714cf907a
+RUN case "$TARGETARCH" in \
+      amd64) RS_ARCH="x86_64";  RG_SHA="$RIPGREP_SHA256_AMD64"; FD_SHA="$FD_SHA256_AMD64" ;; \
+      arm64) RS_ARCH="aarch64"; RG_SHA="$RIPGREP_SHA256_ARM64"; FD_SHA="$FD_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 --retry-delay 5 \
+      "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-${RS_ARCH}-unknown-linux-musl.tar.gz" \
+      -o /tmp/ripgrep.tar.gz \
+    && echo "${RG_SHA}  /tmp/ripgrep.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/ripgrep.tar.gz -C /usr/local/bin --strip-components=1 "ripgrep-${RIPGREP_VERSION}-${RS_ARCH}-unknown-linux-musl/rg" \
+    && rm /tmp/ripgrep.tar.gz \
+    && curl -fsSL --retry 3 --retry-delay 5 \
+      "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/fd-v${FD_VERSION}-${RS_ARCH}-unknown-linux-musl.tar.gz" \
+      -o /tmp/fd.tar.gz \
+    && echo "${FD_SHA}  /tmp/fd.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/fd.tar.gz -C /usr/local/bin --strip-components=1 "fd-v${FD_VERSION}-${RS_ARCH}-unknown-linux-musl/fd" \
+    && rm /tmp/fd.tar.gz \
+    && chown root:root /usr/local/bin/rg \
+    && chmod 755 /usr/local/bin/rg /usr/local/bin/fd \
+    && rg --version | grep -q "^ripgrep ${RIPGREP_VERSION} " \
+    && fd --version | grep -q "^fd ${FD_VERSION}$"
+
+# ---------------------------------------------------------------------------
+# tirith — terminal security scanner for PreToolUse hooks.
+# Pinned version + sha256 checksum for supply chain safety.
+# Renovate bumps TIRITH_VERSION; postUpgradeTasks runs
+# scripts/renovate/update-tirith-checksums.sh to refresh the SHA256 ARGs.
+ARG TIRITH_VERSION=0.5.0
+ARG TIRITH_SHA256_AMD64=e2a87b1fbb967e8d37bc9c3c19bcd97f7979c9253e2f600d9293fce4d86d07ce
+ARG TIRITH_SHA256_ARM64=e9f3d685f0a5ba210c67e763749905915a1b34099a1419f9ce87a1ee60b9fc37
+RUN case "$TARGETARCH" in \
+      amd64) TI_ARCH="x86_64";  TI_SHA="$TIRITH_SHA256_AMD64" ;; \
+      arm64) TI_ARCH="aarch64"; TI_SHA="$TIRITH_SHA256_ARM64" ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/sheeki03/tirith/releases/download/v${TIRITH_VERSION}/tirith-${TI_ARCH}-unknown-linux-gnu.tar.gz" \
+      -o /tmp/tirith.tar.gz \
+    && echo "${TI_SHA}  /tmp/tirith.tar.gz" | sha256sum -c - \
+    && tar xzf /tmp/tirith.tar.gz -C /usr/local/bin tirith \
+    && chown root:root /usr/local/bin/tirith \
+    && chmod +x /usr/local/bin/tirith \
+    && rm /tmp/tirith.tar.gz
+
+# ---------------------------------------------------------------------------
+# ProtectAI DeBERTa-v3 ONNX model and ONNX Runtime — REMOVED (#6522).
+#
+# The model's only consumer is security.RunMLScan, called solely from
+# `fullsend scan input` (internal/cli/scan.go:110) which runs host-side,
+# not in the sandbox. The sandbox-side `fullsend scan context` uses only
+# NewContextInjectionScanner and NewUnicodeNormalizer — no ML pass.
+# Carrying ~770 MB of model + runtime in the highest-frequency sandbox
+# image added no security value.
+#
+# It now lives in the runner image (images/runner/Containerfile), which
+# is the host side of `fullsend run` and is where the consuming command
+# actually executes. That image also builds the binary with
+# CGO_ENABLED=1 -tags ORT so the scanner is compiled in. Do not add the
+# model back here: nothing in this image can load it.
+
+# ---------------------------------------------------------------------------
+# Install Codex (openai/codex) — pinned version, same supply chain rationale
+# as the Claude Code and pi installs below. The OpenShell base image already
+# installs @openai/codex under the same npm prefix (/usr, binary /usr/bin/codex) —
+# 0.117.0 on the base pinned above — so this install replaces it in place
+# rather than adding a second copy. Stub runtime for now — see #6920; the
+# runtime is not user-selectable until implemented, but the binary ships
+# now so the Bootstrap/Run work and any in-sandbox fixture capture run
+# against a pinned, reviewed version.
+#
+# --ignore-scripts as for the pi install below: neither the launcher nor its
+# per-platform variant declares install scripts today (`npm view
+# @openai/codex@<ver> scripts` and `@openai/codex@<ver>-linux-arm64` are both
+# empty), so this changes nothing now and keeps a future Renovate bump from
+# introducing one unreviewed.
+#
+# The native binary is a *version* of the same package —
+# `@openai/codex@${CODEX_VERSION}-linux-<arch>`, aliased as the
+# optionalDependency `@openai/codex-linux-<arch>` — and the launcher
+# bin/codex.js execs that musl-static executable in place of node. So it is
+# `codex`, not `node`, that makes the model calls, and an egress profile
+# serving codex must name `**/codex` in its `binaries:` rules. That wiring
+# lands with the OpenAI credential work, not here.
+#
+# To update: bump CODEX_VERSION; renovate tracks this ARG via a
+# customManagers regex entry in renovate.json.
+ARG CODEX_VERSION=0.170.0
+RUN npm install -g --ignore-scripts @openai/codex@${CODEX_VERSION} \
+    && npm cache clean --force
+
+# Point /usr/local/bin/codex at the pinned install and prove at build time
+# that `codex` on PATH reports CODEX_VERSION (the output format is
+# `codex-cli <version>`). /usr/local/bin precedes npm's global bin
+# (/usr/bin) on the sandbox PATH, so a base image that ever drops its own
+# codex there would outrank the pin silently — exactly the trap the base
+# image's Claude Code sprang in #6612. No such shadow exists today; the
+# symlink and the assertion make sure one cannot appear unnoticed.
+RUN NPM_CODEX="$(npm prefix -g)/bin/codex" \
+    && test -x "${NPM_CODEX}" \
+    && rm -f /usr/local/bin/codex \
+    && ln -s "${NPM_CODEX}" /usr/local/bin/codex \
+    && GOT="$(codex --version)" \
+    && if [ "${GOT}" != "codex-cli ${CODEX_VERSION}" ]; then \
+         echo "codex on PATH reports '${GOT}', expected 'codex-cli ${CODEX_VERSION}'" >&2; \
          exit 1; \
        fi
 
+# codex refuses to start when CODEX_HOME does not exist, so create it here
+# owned by the sandbox user (uid 998) — an ad-hoc `codex` invocation from
+# Bash then works even while the runtime is a stub. CodexRuntime.Bootstrap
+# will create it at run time as well, the way pi's does (#6920).
+# CODEX_HOME is baked as an image default for the same reason pi's config
+# paths are: an agent invoking the binary directly would otherwise get none
+# of CodexRuntime.EnvExports()'s values. It is a hygiene default (a
+# runner-owned path), not a security boundary — a process can override its
+# own environment; the sandbox egress policy and credential placeholders
+# are the boundary. Codex keeps its remaining hygiene settings (update
+# check, analytics, telemetry) in config.toml rather than the environment,
+# so there is nothing else to bake here.
+# CODEX_HOME must match sandbox.SandboxCodexConfig
+# (internal/sandbox/sandbox.go; guarded by TestSandboxImageCodexDefaults).
+RUN install -d -o sandbox -g sandbox -m 0755 /sandbox/codex-config
+ENV CODEX_HOME="/sandbox/codex-config"
+
+# codex has no environment switches for the hygiene defaults pi gets from
+# PI_OFFLINE/PI_TELEMETRY/PI_SKIP_VERSION_CHECK — they are config keys. Its
+# lowest-precedence layer is the managed System config at
+# /etc/codex/config.toml, which applies whatever CODEX_HOME points at, so an
+# ad-hoc `codex` from Bash starts no update check and reports no analytics
+# either. Root-owned and 0644: the sandbox user can read it but not rewrite
+# it. This is hygiene, not a boundary — every one of these keys can be
+# overridden by a higher layer or a flag; the sandbox egress policy is the
+# boundary. The runner-written $CODEX_HOME/config.toml (CodexRuntime.
+# Bootstrap, #6920) layers on top of this file, not under it.
+RUN mkdir -p /etc/codex \
+    && printf '%s\n' \
+      'check_for_update_on_startup = false' \
+      '' \
+      '[analytics]' \
+      'enabled = false' \
+      '' \
+      '[feedback]' \
+      'enabled = false' \
+      > /etc/codex/config.toml \
+    && chmod 0644 /etc/codex/config.toml
+
+# ---------------------------------------------------------------------------
+# OpenCode — opt-in agent runtime (anomalyco/opencode, unbound-force#510).
+# glibc builds (the musl tarballs dynamically link libc.musl — absent in the
+# Debian-based OpenShell base image).  The base image may ship its own
+# opencode at /usr/local/bin; rm -f before extract so the pinned version wins
+# (same shadow-proof pattern as Claude Code below).
+# To update: bump OPENCODE_VERSION and OPENCODE_SHA256_{AMD64,ARM64} from:
+#   https://github.com/anomalyco/opencode/releases
+# The baked @opencode-ai/plugin SDK must match this version. Update
+# opencode-sdk/package.json and regenerate its package-lock.json on each bump
+# (see images/README.md); npm ci verifies the locked transitive integrity hashes.
+ARG OPENCODE_VERSION=1.19.1
+ARG OPENCODE_SHA256_AMD64=6f1904b860bdbd32e90e679c9e1b0e64e78269a353e1497d5ea792dfa449538c
+ARG OPENCODE_SHA256_ARM64=3840e9afb2462a666d31816b20bc13b91af9845c329cff660a972aa9cfaee3a2
+RUN case "$TARGETARCH" in \
+      amd64) OPENCODE_URL="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
+             EXPECTED="${OPENCODE_SHA256_AMD64}" ;; \
+      arm64) OPENCODE_URL="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-arm64.tar.gz" \
+             EXPECTED="${OPENCODE_SHA256_ARM64}" ;; \
+      *)     echo "unsupported TARGETARCH=$TARGETARCH for opencode" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 --retry-delay 5 "${OPENCODE_URL}" -o /tmp/opencode.tar.gz \
+    && GOT="$(sha256sum /tmp/opencode.tar.gz | cut -d' ' -f1)" \
+    && if [ "${GOT}" != "${EXPECTED}" ]; then \
+         echo "opencode checksum mismatch: got ${GOT}, expected ${EXPECTED}" >&2; \
+         exit 1; \
+       fi \
+    && rm -f /usr/local/bin/opencode \
+    && tar xzf /tmp/opencode.tar.gz -C /usr/local/bin opencode \
+    && chown root:root /usr/local/bin/opencode \
+    && chmod 0755 /usr/local/bin/opencode \
+    && rm -f /tmp/opencode.tar.gz \
+    && GOT_VER="$(opencode --version)" \
+    && if [ "${GOT_VER}" != "${OPENCODE_VERSION}" ]; then \
+         echo "opencode version mismatch: got '${GOT_VER}', expected version ${OPENCODE_VERSION}" >&2; \
+         exit 1; \
+       fi
+
+# OPENCODE_CONFIG_DIR must match sandbox.SandboxOpenCodeConfig
+# (internal/sandbox/sandbox.go). Match pi's bootstrap-uploaded adapter model:
+# the runner installs and verifies the adapter/scripts here; this writable
+# config tree is not an OS boundary.
+RUN install -d -o root -g sandbox -m 0775 /sandbox/opencode-config
+# OpenCode installs its plugin SDK during config discovery even when a local
+# plugin imports only builtins. Keep the baked dependency tree outside the
+# sandbox-writable config directory so a prior iteration cannot replace code
+# that OpenCode loads before the hook adapter runs.
+COPY opencode-sdk/package.json opencode-sdk/package-lock.json /usr/local/share/opencode-sdk/
+RUN node -e 'if (require("/usr/local/share/opencode-sdk/package.json").dependencies["@opencode-ai/plugin"] !== process.argv[1]) throw new Error("OpenCode SDK pin must match OPENCODE_VERSION")' "${OPENCODE_VERSION}" \
+    && npm ci --prefix /usr/local/share/opencode-sdk --ignore-scripts --no-audit --no-fund \
+    && npm cache clean --force \
+    && chown -R root:root /usr/local/share/opencode-sdk \
+    && chmod -R a+rX,a-w /usr/local/share/opencode-sdk
+# OPENCODE_DISABLE_MODELS_FETCH: the sandbox cannot reach models.opencode.ai,
+# so skip the refresh. The runner removes cached models.json before each
+# iteration so OpenCode uses the catalog built into the binary.
+ENV OPENCODE_CONFIG_DIR="/sandbox/opencode-config" \
+    OPENCODE_DISABLE_PROJECT_CONFIG="true" \
+    OPENCODE_DISABLE_MODELS_FETCH="true"
+
 # ---------------------------------------------------------------------------
 # Install pi (earendil-works/pi) — pinned version, same supply-chain rationale
-# as Claude Code above. --ignore-scripts is the upstream-recommended install
+# as Claude Code below. --ignore-scripts is the upstream-recommended install
 # (the package ships an npm-shrinkwrap.json; nothing on the bin path needs a
 # postinstall -- 0.85.0 adds @earendil-works/chord -> esbuild, which declares
 # one, but both are reachable only from dist/experimental/, not from
@@ -247,268 +504,39 @@ RUN curl -fsSL --retry 3 --retry-delay 5 \
     && chmod a+rX,a-w "${PI_EXTENSIONS_DIR}"
 
 # ---------------------------------------------------------------------------
-# Install Codex (openai/codex) — pinned version, same supply chain rationale
-# as Claude Code and pi above. The OpenShell base image already installs
-# @openai/codex under the same npm prefix (/usr, binary /usr/bin/codex) —
-# 0.117.0 on the base pinned above — so this install replaces it in place
-# rather than adding a second copy. Stub runtime for now — see #6920; the
-# runtime is not user-selectable until implemented, but the binary ships
-# now so the Bootstrap/Run work and any in-sandbox fixture capture run
-# against a pinned, reviewed version.
+# Install Claude Code — pinned version for supply chain safety.
+# npm is provided by the OpenShell base image (Node.js pre-installed).
+# The official curl|bash installer installs the latest version with no
+# pinning, so Docker layer caching silently locks in whatever version
+# was current at build time.  When the cache busts, the next build
+# picks up a new version with no review.  Using npm with an explicit
+# version makes upgrades visible in renovate PRs and CI.
 #
-# --ignore-scripts as for the pi install above: neither the launcher nor its
-# per-platform variant declares install scripts today (`npm view
-# @openai/codex@<ver> scripts` and `@openai/codex@<ver>-linux-arm64` are both
-# empty), so this changes nothing now and keeps a future Renovate bump from
-# introducing one unreviewed.
+# Last of the installs: CLAUDE_CODE_VERSION is the most frequently bumped
+# pin in this file, so a bump rebuilds only this layer and its symlink step.
 #
-# The native binary is a *version* of the same package —
-# `@openai/codex@${CODEX_VERSION}-linux-<arch>`, aliased as the
-# optionalDependency `@openai/codex-linux-<arch>` — and the launcher
-# bin/codex.js execs that musl-static executable in place of node. So it is
-# `codex`, not `node`, that makes the model calls, and an egress profile
-# serving codex must name `**/codex` in its `binaries:` rules. That wiring
-# lands with the OpenAI credential work, not here.
-#
-# To update: bump CODEX_VERSION; renovate tracks this ARG via a
-# customManagers regex entry in renovate.json.
-ARG CODEX_VERSION=0.170.0
-RUN npm install -g --ignore-scripts @openai/codex@${CODEX_VERSION} \
-    && npm cache clean --force
+# To update: bump CLAUDE_CODE_VERSION; renovate tracks this ARG via
+# a customManagers regex entry in renovate.json.
+ARG CLAUDE_CODE_VERSION=2.1.346
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
 
-# Point /usr/local/bin/codex at the pinned install and prove at build time
-# that `codex` on PATH reports CODEX_VERSION (the output format is
-# `codex-cli <version>`). /usr/local/bin precedes npm's global bin
-# (/usr/bin) on the sandbox PATH, so a base image that ever drops its own
-# codex there would outrank the pin silently — exactly the trap the base
-# image's Claude Code sprang in #6612. No such shadow exists today; the
-# symlink and the assertion make sure one cannot appear unnoticed.
-RUN NPM_CODEX="$(npm prefix -g)/bin/codex" \
-    && test -x "${NPM_CODEX}" \
-    && rm -f /usr/local/bin/codex \
-    && ln -s "${NPM_CODEX}" /usr/local/bin/codex \
-    && GOT="$(codex --version)" \
-    && if [ "${GOT}" != "codex-cli ${CODEX_VERSION}" ]; then \
-         echo "codex on PATH reports '${GOT}', expected 'codex-cli ${CODEX_VERSION}'" >&2; \
+# The OpenShell base image bundles its own Claude Code at /usr/local/bin/claude
+# (installed upstream with the unpinned `curl claude.ai/install.sh`, so it is
+# whatever was current when the base was built — 2.1.156 on the base pinned
+# above), and /usr/local/bin precedes npm's global bin (/usr/bin) on the
+# sandbox PATH. The pinned install above was therefore never the `claude` that
+# ran (#6612). Point /usr/local/bin/claude at the pinned install and prove at
+# build time that `claude` on PATH reports CLAUDE_CODE_VERSION, so a base image
+# change cannot silently bring the shadow back.
+RUN NPM_CLAUDE="$(npm prefix -g)/bin/claude" \
+    && test -x "${NPM_CLAUDE}" \
+    && rm -f /usr/local/bin/claude \
+    && ln -s "${NPM_CLAUDE}" /usr/local/bin/claude \
+    && GOT="$(claude --version | awk '{print $1}')" \
+    && if [ "${GOT}" != "${CLAUDE_CODE_VERSION}" ]; then \
+         echo "claude on PATH reports ${GOT}, expected CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}" >&2; \
          exit 1; \
        fi
-
-# codex refuses to start when CODEX_HOME does not exist, so create it here
-# owned by the sandbox user (uid 998) — an ad-hoc `codex` invocation from
-# Bash then works even while the runtime is a stub. CodexRuntime.Bootstrap
-# will create it at run time as well, the way pi's does (#6920).
-# CODEX_HOME is baked as an image default for the same reason pi's config
-# paths are: an agent invoking the binary directly would otherwise get none
-# of CodexRuntime.EnvExports()'s values. It is a hygiene default (a
-# runner-owned path), not a security boundary — a process can override its
-# own environment; the sandbox egress policy and credential placeholders
-# are the boundary. Codex keeps its remaining hygiene settings (update
-# check, analytics, telemetry) in config.toml rather than the environment,
-# so there is nothing else to bake here.
-# CODEX_HOME must match sandbox.SandboxCodexConfig
-# (internal/sandbox/sandbox.go; guarded by TestSandboxImageCodexDefaults).
-RUN install -d -o sandbox -g sandbox -m 0755 /sandbox/codex-config
-ENV CODEX_HOME="/sandbox/codex-config"
-
-# codex has no environment switches for the hygiene defaults pi gets from
-# PI_OFFLINE/PI_TELEMETRY/PI_SKIP_VERSION_CHECK — they are config keys. Its
-# lowest-precedence layer is the managed System config at
-# /etc/codex/config.toml, which applies whatever CODEX_HOME points at, so an
-# ad-hoc `codex` from Bash starts no update check and reports no analytics
-# either. Root-owned and 0644: the sandbox user can read it but not rewrite
-# it. This is hygiene, not a boundary — every one of these keys can be
-# overridden by a higher layer or a flag; the sandbox egress policy is the
-# boundary. The runner-written $CODEX_HOME/config.toml (CodexRuntime.
-# Bootstrap, #6920) layers on top of this file, not under it.
-RUN mkdir -p /etc/codex \
-    && printf '%s\n' \
-      'check_for_update_on_startup = false' \
-      '' \
-      '[analytics]' \
-      'enabled = false' \
-      '' \
-      '[feedback]' \
-      'enabled = false' \
-      > /etc/codex/config.toml \
-    && chmod 0644 /etc/codex/config.toml
-
-# ---------------------------------------------------------------------------
-# OpenCode — opt-in agent runtime (anomalyco/opencode, unbound-force#510).
-# glibc builds (the musl tarballs dynamically link libc.musl — absent in the
-# Debian-based OpenShell base image).  The base image may ship its own
-# opencode at /usr/local/bin; rm -f before extract so the pinned version wins
-# (same shadow-proof pattern as Claude Code above).
-# To update: bump OPENCODE_VERSION and OPENCODE_SHA256_{AMD64,ARM64} from:
-#   https://github.com/anomalyco/opencode/releases
-# The baked @opencode-ai/plugin SDK must match this version. Update
-# opencode-sdk/package.json and regenerate its package-lock.json on each bump
-# (see images/README.md); npm ci verifies the locked transitive integrity hashes.
-ARG OPENCODE_VERSION=1.19.1
-ARG OPENCODE_SHA256_AMD64=6f1904b860bdbd32e90e679c9e1b0e64e78269a353e1497d5ea792dfa449538c
-ARG OPENCODE_SHA256_ARM64=3840e9afb2462a666d31816b20bc13b91af9845c329cff660a972aa9cfaee3a2
-RUN case "$TARGETARCH" in \
-      amd64) OPENCODE_URL="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
-             EXPECTED="${OPENCODE_SHA256_AMD64}" ;; \
-      arm64) OPENCODE_URL="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-arm64.tar.gz" \
-             EXPECTED="${OPENCODE_SHA256_ARM64}" ;; \
-      *)     echo "unsupported TARGETARCH=$TARGETARCH for opencode" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL --retry 3 --retry-delay 5 "${OPENCODE_URL}" -o /tmp/opencode.tar.gz \
-    && GOT="$(sha256sum /tmp/opencode.tar.gz | cut -d' ' -f1)" \
-    && if [ "${GOT}" != "${EXPECTED}" ]; then \
-         echo "opencode checksum mismatch: got ${GOT}, expected ${EXPECTED}" >&2; \
-         exit 1; \
-       fi \
-    && rm -f /usr/local/bin/opencode \
-    && tar xzf /tmp/opencode.tar.gz -C /usr/local/bin opencode \
-    && chown root:root /usr/local/bin/opencode \
-    && chmod 0755 /usr/local/bin/opencode \
-    && rm -f /tmp/opencode.tar.gz \
-    && GOT_VER="$(opencode --version)" \
-    && if [ "${GOT_VER}" != "${OPENCODE_VERSION}" ]; then \
-         echo "opencode version mismatch: got '${GOT_VER}', expected version ${OPENCODE_VERSION}" >&2; \
-         exit 1; \
-       fi
-
-# OPENCODE_CONFIG_DIR must match sandbox.SandboxOpenCodeConfig
-# (internal/sandbox/sandbox.go). Match pi's bootstrap-uploaded adapter model:
-# the runner installs and verifies the adapter/scripts here; this writable
-# config tree is not an OS boundary.
-RUN install -d -o root -g sandbox -m 0775 /sandbox/opencode-config
-# OpenCode installs its plugin SDK during config discovery even when a local
-# plugin imports only builtins. Keep the baked dependency tree outside the
-# sandbox-writable config directory so a prior iteration cannot replace code
-# that OpenCode loads before the hook adapter runs.
-COPY opencode-sdk/package.json opencode-sdk/package-lock.json /usr/local/share/opencode-sdk/
-RUN node -e 'if (require("/usr/local/share/opencode-sdk/package.json").dependencies["@opencode-ai/plugin"] !== process.argv[1]) throw new Error("OpenCode SDK pin must match OPENCODE_VERSION")' "${OPENCODE_VERSION}" \
-    && npm ci --prefix /usr/local/share/opencode-sdk --ignore-scripts --no-audit --no-fund \
-    && npm cache clean --force \
-    && chown -R root:root /usr/local/share/opencode-sdk \
-    && chmod -R a+rX,a-w /usr/local/share/opencode-sdk
-# OPENCODE_DISABLE_MODELS_FETCH: the sandbox cannot reach models.opencode.ai,
-# so skip the refresh. The runner removes cached models.json before each
-# iteration so OpenCode uses the catalog built into the binary.
-ENV OPENCODE_CONFIG_DIR="/sandbox/opencode-config" \
-    OPENCODE_DISABLE_PROJECT_CONFIG="true" \
-    OPENCODE_DISABLE_MODELS_FETCH="true"
-
-# ---------------------------------------------------------------------------
-# ProtectAI DeBERTa-v3 ONNX model and ONNX Runtime — REMOVED (#6522).
-#
-# The model's only consumer is security.RunMLScan, called solely from
-# `fullsend scan input` (internal/cli/scan.go:110) which runs host-side,
-# not in the sandbox. The sandbox-side `fullsend scan context` uses only
-# NewContextInjectionScanner and NewUnicodeNormalizer — no ML pass.
-# Carrying ~770 MB of model + runtime in the highest-frequency sandbox
-# image added no security value.
-#
-# It now lives in the runner image (images/runner/Containerfile), which
-# is the host side of `fullsend run` and is where the consuming command
-# actually executes. That image also builds the binary with
-# CGO_ENABLED=1 -tags ORT so the scanner is compiled in. Do not add the
-# model back here: nothing in this image can load it.
-
-# ---------------------------------------------------------------------------
-# gitleaks — secret scanner used by scan-secrets and post-scripts.
-# Pinned version + SHA256 checksum for supply chain safety.
-# To update: bump GITLEAKS_VERSION and GITLEAKS_SHA256_{AMD64,ARM64} from:
-#   https://github.com/gitleaks/gitleaks/releases/download/v<VERSION>/gitleaks_<VERSION>_checksums.txt
-ARG GITLEAKS_VERSION=8.30.1
-ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
-RUN case "$TARGETARCH" in \
-      amd64) GL_ARCH="x64";   GL_SHA="$GITLEAKS_SHA256_AMD64" ;; \
-      arm64) GL_ARCH="arm64"; GL_SHA="$GITLEAKS_SHA256_ARM64" ;; \
-      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL \
-      "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz" \
-      -o /tmp/gitleaks.tar.gz \
-    && echo "${GL_SHA}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
-    && chmod +x /usr/local/bin/gitleaks \
-    && rm /tmp/gitleaks.tar.gz
-
-# ---------------------------------------------------------------------------
-# ripgrep + fd — the search backends of pi's built-in `grep` and `find`
-# tools (packages/coding-agent/src/utils/tools-manager.ts resolves `rg` and
-# `fd` from PATH). Without them both tools fail with "<tool> is not available
-# and could not be downloaded": the runtime exports PI_OFFLINE=1, which makes
-# pi skip its GitHub-release download, and the egress policy would block that
-# download anyway. Static musl builds; pinned version + per-arch SHA256 like
-# gitleaks. Claude Code bundles its own ripgrep, so only pi needs these,
-# but they sit on PATH for every runtime. Release tarballs rather than
-# apt: Debian installs fd as `fdfind`, which pi accepts, but the musl builds
-# are static and version-asserted below.
-# To update: bump the versions and refresh the SHA256s from
-#   https://github.com/BurntSushi/ripgrep/releases/download/<ver>/ripgrep-<ver>-<arch>-unknown-linux-musl.tar.gz.sha256
-#   sha256sum <(curl -fsSL https://github.com/sharkdp/fd/releases/download/v<ver>/fd-v<ver>-<arch>-unknown-linux-musl.tar.gz)
-# Renovate bumps FD_VERSION; postUpgradeTasks runs
-# scripts/renovate/update-fd-checksums.sh to refresh the FD_SHA256 ARGs.
-ARG RIPGREP_VERSION=15.2.0
-ARG RIPGREP_SHA256_AMD64=33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
-ARG RIPGREP_SHA256_ARM64=800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915
-ARG FD_VERSION=10.5.2
-ARG FD_SHA256_AMD64=7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694
-ARG FD_SHA256_ARM64=63ea52cb31586e6d98efa2f06d73d542f16c7d0c4af0f07b579aaf9714cf907a
-RUN case "$TARGETARCH" in \
-      amd64) RS_ARCH="x86_64";  RG_SHA="$RIPGREP_SHA256_AMD64"; FD_SHA="$FD_SHA256_AMD64" ;; \
-      arm64) RS_ARCH="aarch64"; RG_SHA="$RIPGREP_SHA256_ARM64"; FD_SHA="$FD_SHA256_ARM64" ;; \
-      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL --retry 3 --retry-delay 5 \
-      "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/ripgrep-${RIPGREP_VERSION}-${RS_ARCH}-unknown-linux-musl.tar.gz" \
-      -o /tmp/ripgrep.tar.gz \
-    && echo "${RG_SHA}  /tmp/ripgrep.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/ripgrep.tar.gz -C /usr/local/bin --strip-components=1 "ripgrep-${RIPGREP_VERSION}-${RS_ARCH}-unknown-linux-musl/rg" \
-    && rm /tmp/ripgrep.tar.gz \
-    && curl -fsSL --retry 3 --retry-delay 5 \
-      "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/fd-v${FD_VERSION}-${RS_ARCH}-unknown-linux-musl.tar.gz" \
-      -o /tmp/fd.tar.gz \
-    && echo "${FD_SHA}  /tmp/fd.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/fd.tar.gz -C /usr/local/bin --strip-components=1 "fd-v${FD_VERSION}-${RS_ARCH}-unknown-linux-musl/fd" \
-    && rm /tmp/fd.tar.gz \
-    && chown root:root /usr/local/bin/rg \
-    && chmod 755 /usr/local/bin/rg /usr/local/bin/fd \
-    && rg --version | grep -q "^ripgrep ${RIPGREP_VERSION} " \
-    && fd --version | grep -q "^fd ${FD_VERSION}$"
-
-# ---------------------------------------------------------------------------
-# pre-commit + gitlint — pre-commit runs repo-defined hooks (formatting,
-# linting, etc.) on changed files. gitlint validates commit message format.
-# Baking them in avoids pip installs on every run and ensures availability
-# even if pip is network-restricted inside the sandbox.
-ARG PRECOMMIT_VERSION=4.5.1
-ARG GITLINT_VERSION=0.19.1
-ARG JSONSCHEMA_VERSION=4.23.0
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3-pip \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --break-system-packages \
-      "pre-commit==${PRECOMMIT_VERSION}" \
-      "gitlint-core==${GITLINT_VERSION}" \
-      "jsonschema==${JSONSCHEMA_VERSION}"
-
-# ---------------------------------------------------------------------------
-# tirith — terminal security scanner for PreToolUse hooks.
-# Pinned version + sha256 checksum for supply chain safety.
-# Renovate bumps TIRITH_VERSION; postUpgradeTasks runs
-# scripts/renovate/update-tirith-checksums.sh to refresh the SHA256 ARGs.
-ARG TIRITH_VERSION=0.5.0
-ARG TIRITH_SHA256_AMD64=e2a87b1fbb967e8d37bc9c3c19bcd97f7979c9253e2f600d9293fce4d86d07ce
-ARG TIRITH_SHA256_ARM64=e9f3d685f0a5ba210c67e763749905915a1b34099a1419f9ce87a1ee60b9fc37
-RUN case "$TARGETARCH" in \
-      amd64) TI_ARCH="x86_64";  TI_SHA="$TIRITH_SHA256_AMD64" ;; \
-      arm64) TI_ARCH="aarch64"; TI_SHA="$TIRITH_SHA256_ARM64" ;; \
-      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL "https://github.com/sheeki03/tirith/releases/download/v${TIRITH_VERSION}/tirith-${TI_ARCH}-unknown-linux-gnu.tar.gz" \
-      -o /tmp/tirith.tar.gz \
-    && echo "${TI_SHA}  /tmp/tirith.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/tirith.tar.gz -C /usr/local/bin tirith \
-    && chown root:root /usr/local/bin/tirith \
-    && chmod +x /usr/local/bin/tirith \
-    && rm /tmp/tirith.tar.gz
 
 # ---------------------------------------------------------------------------
 # TLS trust for the OpenShell proxy CA is configured by OpenShell at
@@ -519,25 +547,6 @@ RUN case "$TARGETARCH" in \
 # that drop the inherited environment must be fixed in the tool.
 # See NVIDIA/OpenShell#886 and fullsend-ai/agents#2260.
 ENV HF_HUB_OFFLINE="1"
-
-# ---------------------------------------------------------------------------
-# acli — Atlassian CLI for Jira issue retrieval inside agent sandboxes.
-ARG ACLI_VERSION=1.3.18-stable
-ARG ACLI_SHA256_AMD64=4ad4badc481ac1eff452f531c405a20422eb57513cc898d2a1f8ea945d6c24f6
-ARG ACLI_SHA256_ARM64=ac71711da43649854689ad0f74e44f18b0da3fd0ee776ceb4307ae7eb1e5da85
-RUN case "$TARGETARCH" in \
-      amd64) ACLI_SHA="$ACLI_SHA256_AMD64" ;; \
-      arm64) ACLI_SHA="$ACLI_SHA256_ARM64" ;; \
-      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL \
-      "https://acli.atlassian.com/linux/${ACLI_VERSION}/acli_${ACLI_VERSION}_linux_${TARGETARCH}.tar.gz" \
-      -o /tmp/acli.tar.gz \
-    && echo "${ACLI_SHA}  /tmp/acli.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/acli.tar.gz -C /tmp \
-    && mv "/tmp/acli_${ACLI_VERSION}_linux_${TARGETARCH}/acli" /usr/local/bin/acli \
-    && chmod +x /usr/local/bin/acli \
-    && rm -rf /tmp/acli.tar.gz /tmp/acli_${ACLI_VERSION}_linux_${TARGETARCH}
 
 # Switch back to the sandbox user.
 USER sandbox

@@ -47,14 +47,13 @@ func seedSlotRepo(p *fakePool, s Slot, desc string, created time.Time) int64 {
 // staleTime returns a creation time old enough to reclaim at clock's time.
 func staleTime(clock *testClock) time.Time { return clock.Now().Add(-slotReclaimAge - time.Minute) }
 
-// newGCAllocator returns an allocator with GC enabled and the shared
-// e2e-lock bridge disabled, trying slots in index order on clock's time.
+// newGCAllocator returns an allocator with GC enabled, trying slots in
+// index order on clock's time.
 func newGCAllocator(t *testing.T, layout PoolLayout, clientFor OrgClientFunc, clock *testClock) *slotAllocator {
 	t.Helper()
 	a, err := newSlotAllocator(layout, clientFor, t.Logf)
 	require.NoError(t, err)
 	require.NotNil(t, a.gc, "GC is on by default")
-	a.orgLock = nil
 	a.shuffle = func([]Slot) {}
 	a.now = clock.Now
 	return a
@@ -1082,8 +1081,6 @@ func TestSlotGC_LiveClientRateLimitedDeleteRechecks(t *testing.T) {
 			})
 			a, err := newSlotAllocator(StagePoolLayout(1), singleClient(client), t.Logf)
 			require.NoError(t, err)
-			a.orgLock = nil
-
 			n, report := a.collectOrg(context.Background(), client, StageOrg)
 			assert.Equal(t, tt.reclaimed, n, report)
 			assert.Contains(t, report, tt.want)

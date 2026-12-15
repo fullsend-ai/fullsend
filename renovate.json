@@ -61,6 +61,11 @@
       "groupName": "cloudflare-workers"
     },
     {
+      "description": "wrangler is a production dependency only so site-deploy.yml can run npm ci --omit=dev. Without this, :semanticPrefixFixDepsChoreOthers makes its bumps (and the whole cloudflare-workers group) fix(deps), which GoReleaser lists under Bug Fixes in release notes.",
+      "matchPackageNames": ["wrangler"],
+      "semanticCommitType": "chore"
+    },
+    {
       "description": "Red Hat rebuilds the UBI 10 base images (images/runner/Containerfile) almost daily. Group their digest bumps into one PR and only open it on Mondays (UTC) to cut the daily churn of protected-path PRs (#8187). Tag/version bumps are not affected.",
       "matchDatasources": ["docker"],
       "matchPackageNames": ["/^registry\\.access\\.redhat\\.com\\/ubi10\\//"],
@@ -323,16 +328,6 @@
     },
     {
       "customType": "regex",
-      "description": "Track wranglerVersion pins in site-deploy.yml so they bump with the cloudflare-workers group",
-      "managerFilePatterns": ["/^\\.github/workflows/site-deploy\\.yml$/"],
-      "matchStrings": [
-        "wranglerVersion: \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\""
-      ],
-      "depNameTemplate": "wrangler",
-      "datasourceTemplate": "npm"
-    },
-    {
-      "customType": "regex",
       "description": "Track Claude Code version pin in sandbox Containerfile",
       "managerFilePatterns": ["/^images/sandbox/Containerfile$/"],
       "matchStrings": [
@@ -524,6 +519,28 @@
       "depNameTemplate": "sigstore/gitsign",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the ruff pin in the code image (#10223). The depName matches the existing ruff packageRule, so this pin moves in the same PR as the ruff-pre-commit rev and the Makefile uvx ruff pin.",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG RUFF_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "Track the mypy pin in the code image (#10223).",
+      "managerFilePatterns": ["/^images/code/Containerfile$/"],
+      "matchStrings": [
+        "ARG MYPY_VERSION=(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "mypy",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
     }
   ]
 }

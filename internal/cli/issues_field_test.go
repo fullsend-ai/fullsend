@@ -24,7 +24,7 @@ func TestNewIssuesFieldCmds_Flags(t *testing.T) {
 	set := newIssuesSetFieldsCmd()
 	assert.Equal(t, "get-fields", get.Name())
 	assert.Equal(t, "set-fields", set.Name())
-	for _, f := range []string{"tracker", "project", "number", "field", "hidden", "token", "fullsend-dir"} {
+	for _, f := range []string{"tracker", "project", "number", "field", "hidden", "token", "fullsend-dir", "github-project"} {
 		assert.NotNil(t, get.Flags().Lookup(f), "get-fields --%s", f)
 		assert.NotNil(t, set.Flags().Lookup(f), "set-fields --%s", f)
 	}
@@ -59,7 +59,7 @@ func TestIssuesFieldCmds_RequiredFlags(t *testing.T) {
 		c.SetErr(&bytes.Buffer{})
 		err := c.Execute()
 		require.Error(t, err, tc.args)
-		assert.Contains(t, err.Error(), "required flag")
+		assert.Regexp(t, `required flag|\[number from-url\] is required`, err.Error())
 	}
 }
 
@@ -86,6 +86,8 @@ func TestParseFieldFlags(t *testing.T) {
 		{"RICE Score:number", spec("RICE Score", tracker.FieldNumber)},
 		{"Epic: Link", spec("Epic: Link", "")},
 		{"Epic: Link:date", spec("Epic: Link", tracker.FieldDate)},
+		{"Confidence:string/select", tracker.FieldSpec{Name: "Confidence", Type: tracker.FieldString, Kind: tracker.FieldKindSelect, Hidden: true}},
+		{"Odd:number/select", spec("Odd:number/select", "")},
 	} {
 		got, err := parseGetFieldFlag(tc.in, true)
 		require.NoError(t, err, tc.in)
@@ -104,6 +106,7 @@ func TestParseFieldFlags(t *testing.T) {
 		{"Notes:string=", spec("Notes", tracker.FieldString), ""},
 		{"Epic: Link:string=x:y", spec("Epic: Link", tracker.FieldString), "x:y"},
 		{"Due:date=2026-01-02", spec("Due", tracker.FieldDate), "2026-01-02"},
+		{"Confidence:string/select=100% (High)", tracker.FieldSpec{Name: "Confidence", Type: tracker.FieldString, Kind: tracker.FieldKindSelect, Hidden: true}, "100% (High)"},
 	} {
 		got, err := parseSetFieldFlag(tc.in, true)
 		require.NoError(t, err, tc.in)
@@ -115,6 +118,9 @@ func TestParseFieldFlags(t *testing.T) {
 		{"Reach:=8", "the type is missing"},
 		{"Reach:bool=8", `invalid field type "bool"`},
 		{":number=8", "must not be empty"},
+		{"Reach:number/select=8", `requires type string, not "number"`},
+		{"Confidence:string/radio=High", `invalid field kind "radio"`},
+		{"Confidence:/select=High", `requires type string, not ""`},
 	} {
 		_, err := parseSetFieldFlag(tc.in, false)
 		require.Error(t, err, tc.in)
@@ -284,19 +290,127 @@ func TestRunIssuesField_ExitCodes(t *testing.T) {
 	})
 }
 
-func TestRunIssuesField_Unsupported(t *testing.T) {
-	for _, trackerName := range []string{trackerGitHub, trackerGitLab} {
-		for _, run := range []func(context.Context, *issuesFieldConfig) error{runIssuesGetFields, runIssuesSetFields} {
-			cfg := issuesFieldConfig{trackerName: trackerName, project: "acme/widgets", number: 5, fields: []string{"Reach:number=1", "Notes:string=x"}}
-			err := run(context.Background(), &cfg)
-			assertNotIssueTargetDenied(t, err)
-			assert.True(t, tracker.IsNotSupported(err))
-			assertExitCode(t, err, IssueOperationUnsupportedExitCode)
-			assert.Contains(t, err.Error(), "only jira is implemented")
-		}
+// TestRunIssuesSetFields_JiraSelectKind runs set-fields with
+// "Confidence:string/select" against Jira field layouts, through the CLI
+// and the Jira backend's real validation.
+func TestRunIssuesSetFields_JiraSelectKind(t *testing.T) {
+	textConfidence := jira.Field{ID: "customfield_3", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}}
+	selectConfidence := jira.Field{ID: "customfield_3", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "option"}}
+	otherText := jira.Field{ID: "customfield_8", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}}
+	otherSelect := jira.Field{ID: "customfield_9", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "option"}}
+	// riceFields are the five fields of a prioritize RICE update.
+	riceFields := func(confidence string) []string {
+		return []string{"Reach:number=100", "Impact:number=2", confidence, "Effort:number=3", "RICE Score:number=66.7"}
 	}
+
+	run := func(t *testing.T, layout []jira.Field, fields ...string) (*tracker.FakeJiraClient, *bytes.Buffer, error) {
+		t.Helper()
+		client, fake := newFieldJiraFake(t)
+		defined := []jira.Field{
+			{ID: "customfield_1", Name: "Reach", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_20", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_21", Name: "Impact", Custom: true, Schema: jira.FieldSchema{Type: "option"}},
+			{ID: "customfield_22", Name: "Effort", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+			{ID: "customfield_23", Name: "RICE Score", Custom: true, Schema: jira.FieldSchema{Type: "number"}},
+		}
+		fake.FieldState.Defined = append(defined, layout...)
+		for _, f := range fake.FieldState.Defined {
+			fake.FieldState.EditMeta[f.ID] = jira.EditMetaField{Key: f.ID, AllowedValues: []jira.FieldOption{{ID: "10", Value: "100% (High)"}}}
+		}
+		var out bytes.Buffer
+		cfg := fieldCfg(client, &out, fields...)
+		cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+		return fake, &out, runIssuesSetFields(context.Background(), &cfg)
+	}
+
+	t.Run("a single select accepts an allowed option", func(t *testing.T) {
+		fake, out, err := run(t, []jira.Field{selectConfidence}, "Confidence:string/select=100% (High)")
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"fields":[{"name":"Confidence","type":"string","hidden":false,"storage":"jira-field",
+			"field_id":"customfield_3","value":"100% (High)","valid":true,"changed":true}]}`, out.String())
+		assert.Equal(t, 1, fake.FieldState.FieldWrites)
+	})
+	t.Run("text and select sharing the name resolve to the select", func(t *testing.T) {
+		fake, out, err := run(t, []jira.Field{otherText, selectConfidence}, "Confidence:string/select=100% (High)")
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), `"field_id": "customfield_3"`)
+		assert.JSONEq(t, `{"id":"10","value":"100% (High)"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+		assert.NotContains(t, fake.FieldState.Values["PROJ-5"], "customfield_8")
+	})
+	t.Run("five-field RICE update with a select Confidence", func(t *testing.T) {
+		fake, _, err := run(t, []jira.Field{otherText, selectConfidence}, riceFields("Confidence:string/select=100% (High)")...)
+		require.NoError(t, err)
+		assert.Equal(t, 1, fake.FieldState.FieldWrites, "all five fields in one update")
+		assert.Len(t, fake.FieldState.Values["PROJ-5"], 5)
+	})
+	t.Run("unconstrained string still writes a text field", func(t *testing.T) {
+		fake, _, err := run(t, []jira.Field{textConfidence}, "Confidence:string=100% (High)")
+		require.NoError(t, err)
+		assert.JSONEq(t, `"100% (High)"`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+	})
+
+	for _, tc := range []struct {
+		name   string
+		layout []jira.Field
+		fields []string
+		want   string
+	}{
+		{"plain-text field", []jira.Field{textConfidence}, []string{"Confidence:string/select=100% (High)"},
+			`field "Confidence" (customfield_3) is not a single select (Jira type "string")`},
+		{"two single selects", []jira.Field{selectConfidence, otherText, otherSelect}, []string{"Confidence:string/select=100% (High)"},
+			"ambiguous (matches customfield_3, customfield_9)"},
+		{"explicit ID of a text field", []jira.Field{textConfidence, otherSelect}, []string{"customfield_3:string/select=100% (High)"},
+			"is not a single select"},
+		{"invalid option", []jira.Field{selectConfidence}, []string{"Confidence:string/select=Huge"},
+			`"Huge" is not an allowed value of field "Confidence"`},
+		{"five-field RICE update with a text Confidence", []jira.Field{textConfidence}, riceFields("Confidence:string/select=100% (High)"),
+			"is not a single select"},
+		{"five-field RICE update with ambiguous selects", []jira.Field{selectConfidence, otherSelect}, riceFields("Confidence:string/select=100% (High)"),
+			"is ambiguous"},
+		{"kind on a number", []jira.Field{selectConfidence}, []string{"Reach:number/select=1"}, `requires type string`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, _, err := run(t, tc.layout, tc.fields...)
+			assertNotIssueTargetDenied(t, err)
+			assertExitCode(t, err, FieldInvalidExitCode)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.Zero(t, fake.FieldState.FieldWrites, "a failing field blocks the whole write")
+			assert.Empty(t, fake.FieldState.Values["PROJ-5"])
+		})
+	}
+
+	t.Run("hidden fields cannot require a kind", func(t *testing.T) {
+		client, fake := newFieldJiraFake(t)
+		cfg := fieldCfg(client, &bytes.Buffer{}, "conf:string/select=High")
+		cfg.hidden = true
+		cfg.testConfigReader = jiraCreateConfig(t, "PROJ", "PROJ")
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertExitCode(t, err, FieldInvalidExitCode)
+		assert.Contains(t, err.Error(), "a hidden field cannot require a field kind")
+		assert.Zero(t, fake.FieldState.PropertyWrites)
+	})
+	t.Run("get-fields checks the kind", func(t *testing.T) {
+		client, fake := newFieldJiraFake(t)
+		fake.FieldState.Defined = []jira.Field{textConfidence}
+		cfg := fieldCfg(client, &bytes.Buffer{}, "Confidence:string/select")
+		err := runIssuesGetFields(context.Background(), &cfg)
+		assertExitCode(t, err, FieldInvalidExitCode)
+		assert.Contains(t, err.Error(), "is not a single select")
+	})
+}
+
+func TestRunIssuesField_Unsupported(t *testing.T) {
 	// A Jira client without the Fielder capability is unsupported too.
 	cfg := issuesFieldConfig{trackerName: trackerJira, project: "PROJ", number: 5, fields: []string{"Reach"}, testClient: nonFielderClient{}}
+	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
+	// So is a GitHub client over a forge without the field API, and a
+	// --github-project on a client that is not a forge client.
+	cfg = issuesFieldConfig{trackerName: trackerGitHub, project: "acme/widgets", number: 5, fields: []string{"Reach"}, testClient: tracker.NewForgeClient(forge.NewFakeClient())}
+	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
+	cfg = issuesFieldConfig{trackerName: trackerGitHub, project: "acme/widgets", number: 5, fields: []string{"Reach"}, githubProject: "acme/3", testClient: nonFielderClient{}}
+	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
+	// A GitLab client without the Fielder capability is unsupported too.
+	cfg = issuesFieldConfig{trackerName: trackerGitLab, project: "acme/widgets", number: 5, fields: []string{"Reach"}, testClient: nonFielderClient{}}
 	assertExitCode(t, runIssuesGetFields(context.Background(), &cfg), IssueOperationUnsupportedExitCode)
 }
 
@@ -435,4 +549,259 @@ func TestRunIssuesSetFields_HiddenPartialApplication(t *testing.T) {
 	assert.Contains(t, err.Error(), `"first"`)
 	assert.Contains(t, err.Error(), `field "second" failed`)
 	assert.Equal(t, 1, fake.FieldState.PropertyWrites)
+}
+
+// newFieldGitHubFake returns a GitHub tracker client over a fake holding
+// acme/widgets#5 and other/tools#5, each an item of project acme/3, with
+// numeric RICE Reach and select RICE Confidence as both native issue
+// fields and project fields.
+func newFieldGitHubFake(t *testing.T) (*tracker.ForgeClient, *tracker.FakeGitHubFieldForge) {
+	t.Helper()
+	t.Setenv("GITHUB_REPOSITORY", "")
+	fake := tracker.NewFakeGitHubFieldForge()
+	defs := func(prefix string) []forge.GitHubFieldDefinition {
+		return []forge.GitHubFieldDefinition{
+			{ID: prefix + "_reach", Name: "RICE Reach", DataType: forge.GitHubFieldNumber},
+			{ID: prefix + "_conf", Name: "RICE Confidence", DataType: forge.GitHubFieldSingleSelect,
+				Options: []forge.GitHubFieldOption{{ID: "o_high", Name: "High"}, {ID: "o_low", Name: "Low"}}},
+		}
+	}
+	fake.IssueFields = defs("IF")
+	fake.Projects["acme/3"] = &tracker.FakeGitHubProject{ID: "PVT_3", Fields: defs("PF")}
+	fake.Projects["outside/1"] = &tracker.FakeGitHubProject{ID: "PVT_out", Fields: defs("OF")}
+	for i, repo := range []string{"acme/widgets", "other/tools"} {
+		fake.Issues[repo+"#5"] = &tracker.FakeGitHubFieldIssue{
+			ID:   fmt.Sprintf("I_%d", i),
+			Body: "Body text.",
+			Items: map[string]*tracker.FakeGitHubProjectItem{
+				"PVT_3":   {ID: fmt.Sprintf("PVTI_%d", i)},
+				"PVT_out": {ID: fmt.Sprintf("PVTI_out_%d", i)},
+			},
+		}
+	}
+	return tracker.NewForgeClient(fake), fake
+}
+
+func githubFieldCfg(t *testing.T, tc tracker.Client, out *bytes.Buffer, fields ...string) issuesFieldConfig {
+	return issuesFieldConfig{
+		trackerName:      trackerGitHub,
+		project:          "acme/widgets",
+		number:           5,
+		fields:           fields,
+		testClient:       tc,
+		testWriter:       out,
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+}
+
+func TestRunIssuesSetAndGetFields_GitHub(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		project string
+		hidden  bool
+		storage string
+	}{
+		{"native", "", false, tracker.StorageGitHubIssueField},
+		{"project", "acme/3", false, tracker.StorageGitHubProjectField},
+		{"hidden", "", true, tracker.StorageGitHubIssueBody},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			tc, fake := newFieldGitHubFake(t)
+			var out bytes.Buffer
+			cfg := githubFieldCfg(t, tc, &out, "RICE Reach:number=120", "RICE Confidence:string=High")
+			cfg.githubProject = mode.project
+			cfg.hidden = mode.hidden
+			require.NoError(t, runIssuesSetFields(context.Background(), &cfg))
+			var got issueFieldsOutput
+			require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+			require.Len(t, got.Fields, 2)
+			for _, f := range got.Fields {
+				assert.Equal(t, mode.storage, f.Storage)
+				assert.Equal(t, mode.hidden, f.Hidden)
+				require.NotNil(t, f.Changed)
+				assert.True(t, *f.Changed)
+			}
+			assert.Equal(t, 120.0, got.Fields[0].Value)
+			assert.Equal(t, "High", got.Fields[1].Value)
+			assert.NotZero(t, fake.Writes)
+
+			out.Reset()
+			cfg = githubFieldCfg(t, tc, &out, "RICE Reach", "RICE Confidence")
+			cfg.githubProject = mode.project
+			cfg.hidden = mode.hidden
+			require.NoError(t, runIssuesGetFields(context.Background(), &cfg))
+			got = issueFieldsOutput{}
+			require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+			assert.Equal(t, 120.0, got.Fields[0].Value)
+			assert.Equal(t, "High", got.Fields[1].Value)
+			assert.Nil(t, got.Fields[0].Changed)
+		})
+	}
+}
+
+func TestRunIssuesField_GitHubErrors(t *testing.T) {
+	t.Run("undefined", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1", "Impact:number=1")
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertExitCode(t, err, FieldUndefinedExitCode)
+		assert.Contains(t, err.Error(), `set fields on acme/widgets#5: no field of the GitHub issue fields of repository acme/widgets is named "Impact"`)
+		assert.Zero(t, fake.Writes)
+	})
+	t.Run("bad option", func(t *testing.T) {
+		tc, _ := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Confidence:string=Huge")
+		cfg.githubProject = "acme/3"
+		assertExitCode(t, runIssuesSetFields(context.Background(), &cfg), FieldInvalidExitCode)
+	})
+	t.Run("forbidden", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		fake.ReadError = fmt.Errorf("read: %w", forge.ErrForbidden)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach")
+		err := runIssuesGetFields(context.Background(), &cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "GitHub refused to get fields on acme/widgets#5")
+	})
+	t.Run("bad project", func(t *testing.T) {
+		for _, project := range []string{"", "widgets", "a/b/c"} {
+			tc, _ := newFieldGitHubFake(t)
+			cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach")
+			cfg.project = project
+			assert.ErrorContains(t, runIssuesGetFields(context.Background(), &cfg), "--project", project)
+		}
+	})
+	t.Run("bad github project", func(t *testing.T) {
+		for _, value := range []string{"acme", "acme/x", "acme/0", "/3", "acme/3/4", " acme/3"} {
+			tc, _ := newFieldGitHubFake(t)
+			cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach")
+			cfg.githubProject = value
+			assert.ErrorContains(t, runIssuesGetFields(context.Background(), &cfg), "must be OWNER/NUMBER", value)
+		}
+		ref, err := parseGitHubProjectFlag("acme/12")
+		require.NoError(t, err)
+		assert.Equal(t, forge.GitHubProjectRef{Owner: "acme", Number: 12}, ref)
+	})
+	t.Run("github project on jira", func(t *testing.T) {
+		tc, _ := newFieldJiraFake(t)
+		cfg := fieldCfg(tc, &bytes.Buffer{}, "Reach")
+		cfg.githubProject = "acme/3"
+		assert.ErrorContains(t, runIssuesGetFields(context.Background(), &cfg), "--github-project is only supported with --tracker github")
+	})
+	t.Run("not on project", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		fake.Issues["acme/widgets#5"].Items = nil
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.githubProject = "acme/3"
+		err := runIssuesSetFields(context.Background(), &cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not an item of GitHub project acme/3")
+		assert.Zero(t, fake.Writes)
+	})
+}
+
+func TestRunIssuesSetFields_GitHubDenied(t *testing.T) {
+	t.Run("repository not allowed", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.project = "stranger/repo"
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), `GitHub repository "stranger/repo" is not allowed`)
+		assert.Empty(t, fake.Requests, "denied before any request")
+	})
+	t.Run("project owner not allowed", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.githubProject = "outside/1"
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), `GitHub project outside/1 is not allowed for issues in "acme/widgets"`)
+		assert.Contains(t, err.Error(), "connections.github.allowed_targets.orgs")
+		assert.Empty(t, fake.Requests, "denied before any request")
+	})
+	t.Run("project owner listed in orgs", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.project = "other/tools"
+		cfg.githubProject = "acme/3"
+		require.NoError(t, runIssuesSetFields(context.Background(), &cfg))
+		assert.Equal(t, 1, fake.Writes)
+	})
+	t.Run("project owner owns the repository", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.testConfigReader = parseTestConfig(t, "connections:\n  github:\n    kind: github\n    allowed_targets:\n      repos: [other/tools]\n")
+		cfg.project = "other/tools"
+		cfg.githubProject = "Other/3"
+		fake.Projects["Other/3"] = fake.Projects["acme/3"]
+		require.NoError(t, runIssuesSetFields(context.Background(), &cfg))
+		assert.Equal(t, 1, fake.Writes)
+	})
+	// An issue that now lives in a repository that is not allowed, after
+	// a transfer or rename, is refused on the read the change resolves
+	// from, before any write; so is one that reports no repository.
+	for _, mode := range []struct {
+		name    string
+		project string
+		hidden  bool
+	}{{"native", "", false}, {"project", "acme/3", false}, {"hidden", "", true}} {
+		t.Run("moved "+mode.name, func(t *testing.T) {
+			tc, fake := newFieldGitHubFake(t)
+			fake.Issues["acme/widgets#5"].Repository = "stranger/repo"
+			cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+			cfg.githubProject = mode.project
+			cfg.hidden = mode.hidden
+			err := runIssuesSetFields(context.Background(), &cfg)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), `GitHub repository "stranger/repo" is not allowed`)
+			assert.Zero(t, fake.Writes)
+		})
+	}
+	t.Run("moved to the project owner's org is allowed", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		fake.Issues["acme/widgets#5"].Repository = "acme/elsewhere"
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.githubProject = "acme/3"
+		require.NoError(t, runIssuesSetFields(context.Background(), &cfg))
+	})
+	t.Run("moved away from the project owner", func(t *testing.T) {
+		tc, fake := newFieldGitHubFake(t)
+		fake.Issues["acme/widgets#5"].Repository = "other/tools"
+		cfg := githubFieldCfg(t, tc, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.testConfigReader = parseTestConfig(t, "connections:\n  github:\n    kind: github\n    allowed_targets:\n      repos: [acme/widgets, other/tools]\n")
+		cfg.githubProject = "acme/3"
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), `GitHub project acme/3 is not allowed for issues in "other/tools"`)
+		assert.Zero(t, fake.Writes)
+	})
+	t.Run("no repository reported", func(t *testing.T) {
+		cfg := githubFieldCfg(t, nil, &bytes.Buffer{}, "RICE Reach:number=1")
+		cfg.testClient = noRepoFielder{}
+		err := runIssuesSetFields(context.Background(), &cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "GitHub issue acme/widgets#5 did not report its repository")
+	})
+}
+
+// noRepoFielder calls authorize with no repository, as a tracker that
+// reports none would.
+type noRepoFielder struct{ tracker.Client }
+
+func (noRepoFielder) GetIssueFields(context.Context, string, int, []tracker.FieldSpec) ([]*tracker.FieldValue, error) {
+	return nil, nil
+}
+
+func (noRepoFielder) SetIssueFields(_ context.Context, _ string, _ int, _ []tracker.FieldAssignment, authorize tracker.ProjectAuthorizer) ([]*tracker.FieldValue, error) {
+	return nil, authorize("")
+}
+
+func TestIssuesFielder_GitHubBuildsForgeClient(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "tok")
+	t.Setenv("GH_TOKEN", "")
+	cfg := issuesFieldConfig{}
+	fielder, err := issuesFielder(&cfg, issueFieldTarget{trackerName: trackerGitHub, githubProject: &forge.GitHubProjectRef{Owner: "acme", Number: 3}})
+	require.NoError(t, err)
+	_, ok := fielder.(*tracker.ForgeClient)
+	assert.True(t, ok)
 }
