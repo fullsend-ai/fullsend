@@ -1525,9 +1525,9 @@ fails is retried by the next `Stop` call. A Cloudflare API transport error, 429
 or 5xx is an `infrastructure` failure (see the
 [infrastructure table](#failure-classification-and-infrastructure-retry)).
 
-The workflow does not set these variables yet. A maintainer has to create the
-token, choose the zone, and pass both to the behaviour steps and the
-redaction step in `.github/workflows/e2e.yml`.
+In CI, `.github/workflows/e2e.yml` sets them from the repository secret
+`TEST_CLOUDFLARE_TUNNEL_API_TOKEN` and the repository variable
+`TEST_CLOUDFLARE_TUNNEL_ZONE`, and passes the token to the redaction step.
 
 ### Rate-limit observability
 
