@@ -157,7 +157,7 @@ jobs:
             gitleaks version      || fail "gitleaks missing"
             pre-commit --version  || fail "pre-commit missing"
             gitlint --version     || fail "gitlint missing"
-            python3 -c "import jsonschema" || fail "python3 jsonschema missing"
+            python3 -I -c "import jsonschema; jsonschema.Draft202012Validator" || fail "python3 -I cannot import jsonschema"
             go version            || fail "go missing"
             gcloud --version      || fail "gcloud missing"
             git --version         || fail "git missing"
