@@ -69,16 +69,17 @@ func (s managedConfigSchema) unknownError() error {
 	}
 	return fmt.Errorf("configuration schema of fullsend_ref %q is unknown: %s; %s was left unchanged "+
 		"(to proceed without resolving the pin, %s, or remove tracker, create_issues, agents harness: blocks "+
-		"and entity-source settings from the managed configuration)",
+		"and entity-source settings from both the managed configuration and the installed overlay)",
 		s.Ref, s.Unknown, preset.OverlayPath, follow)
 }
 
-// managedConfigSchemaResolver returns the resolver that looks up the
-// configuration schema of pinned refs: authenticated, the resolver built
-// from the GitHub client, when there is one; otherwise an anonymous
-// resolver from clients, when it can build one, so a public workflow
-// repository is still read (#10512). It returns nil when neither exists.
-func managedConfigSchemaResolver(clients ForgeClientFactory, authenticated *RefResolver) *RefResolver {
+// upstreamRefResolver returns the read-only resolver for the upstream
+// workflow repository: refs, files, the configuration schema of pinned
+// refs and scaffold templates. It is authenticated, the resolver built from
+// the GitHub client, when there is one; otherwise an anonymous resolver
+// from clients, when it can build one, so a public workflow repository is
+// still read (#10512). It returns nil when neither exists.
+func upstreamRefResolver(clients ForgeClientFactory, authenticated *RefResolver) *RefResolver {
 	if authenticated != nil {
 		return authenticated
 	}

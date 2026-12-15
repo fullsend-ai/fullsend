@@ -310,7 +310,9 @@ and the reason, and `repos status` reports compatibility as `unknown`. Set
 private fork or to avoid the shared quota. To proceed without resolving the
 pin, unset `fullsend_ref` (or, without a `github.fullsend_repo` fork, set it to
 the running release's tag), or remove
-the settings listed above from the managed configuration.
+the settings listed above from both the managed configuration and the
+installed `.fullsend/config.yaml` overlay (install still resolves the schema
+while the overlay holds one of them).
 
 ### Pinned workflow templates
 

@@ -191,14 +191,14 @@ func TestManagedConfigSchemaUnknownError(t *testing.T) {
 	assert.Equal(t, "abc", s.Release)
 }
 
-func TestManagedConfigSchemaResolver(t *testing.T) {
+func TestUpstreamRefResolver(t *testing.T) {
 	authenticated := NewRefResolver(forge.NewFakeClient())
 	factory := &anonymousUpstreamFactory{anonymous: forge.NewFakeClient()}
 
-	assert.Same(t, authenticated, managedConfigSchemaResolver(factory, authenticated))
+	assert.Same(t, authenticated, upstreamRefResolver(factory, authenticated))
 	assert.Zero(t, factory.built, "a GitHub client makes the anonymous client unnecessary")
 
-	anon := managedConfigSchemaResolver(factory, nil)
+	anon := upstreamRefResolver(factory, nil)
 	require.NotNil(t, anon)
 	assert.True(t, anon.anonymous)
 	assert.Equal(t, shimOwner+"/"+shimRepo, anon.Repo())
@@ -206,8 +206,8 @@ func TestManagedConfigSchemaResolver(t *testing.T) {
 	// its per-ref cache.
 	assert.Same(t, anon.ForRepo("someone/fullsend"), anon.ForRepo("someone/fullsend"))
 
-	assert.Nil(t, managedConfigSchemaResolver(&anonymousUpstreamFactory{}, nil), "no anonymous client")
-	assert.Nil(t, managedConfigSchemaResolver(newTestClientFactory(forge.NewFakeClient()), nil), "factory without anonymous clients")
+	assert.Nil(t, upstreamRefResolver(&anonymousUpstreamFactory{}, nil), "no anonymous client")
+	assert.Nil(t, upstreamRefResolver(newTestClientFactory(forge.NewFakeClient()), nil), "factory without anonymous clients")
 }
 
 // A GitLab-only status (no GitHub client) on a pinned fullsend_ref with a
@@ -248,5 +248,59 @@ func TestStatus_GitLabOnlyPinResolvesSchemaAnonymously(t *testing.T) {
 		status := run(t, upstream)
 		assert.Equal(t, ConfigUnknown, status.ConfigCompatibility)
 		assert.Contains(t, status.ConfigCompatibilityReason, "not readable without credentials")
+	})
+}
+
+// A GitLab-only Converge (no GitHub client) on a pinned fullsend_ref resolves
+// the ref anonymously rather than refusing the embedded-template fallback
+// (#10512); with no resolver at all the refusal still fires.
+func TestConverge_GitLabOnlyPinUsesAnonymousResolver(t *testing.T) {
+	run := func(t *testing.T, anonymous forge.Client) (ConvergeBatchResult, *anonymousUpstreamFactory) {
+		t.Helper()
+		fc := newFakeClientForBatch("acme/api")
+		factory := &anonymousUpstreamFactory{
+			perForgeClientFactory: perForgeClientFactory{
+				clients: map[string]forge.Client{ForgeGitLab: fc},
+				errs:    map[string]error{ForgeGitHub: errors.New("no GitHub credentials configured")},
+			},
+			anonymous: anonymous,
+		}
+		cfg := ConvergeConfig{
+			Manifest: &Manifest{
+				Version:  1,
+				Defaults: testInferenceDefaults(),
+				GitLab: &PlatformConfig{
+					URL:         "https://gitlab.example.com",
+					FullsendRef: "main",
+					Repos:       []RepoEntry{{Name: "acme/api"}},
+				},
+			},
+			MaxConcurrency:         1,
+			Direct:                 true,
+			InferenceProject:       "test-inference",
+			InferenceProjectNumber: "123456789",
+			UpstreamRef:            "v9.9.9",
+			UpstreamTag:            "v9.9.9",
+		}
+		sc := &fakeScaffoldCommit{}
+		result, err := Converge(context.Background(), cfg, factory, sc.fn(), noopProgress)
+		require.NoError(t, err)
+		require.Len(t, result.Results, 1)
+		return *result, factory
+	}
+
+	t.Run("anonymous client available", func(t *testing.T) {
+		upstream := &upstreamRequestRecorder{Client: anonymousSchemaClient()}
+		result, factory := run(t, upstream)
+		assert.Positive(t, factory.built)
+		assert.Positive(t, upstream.reads, "the pin is resolved through the anonymous client")
+		if err := result.Results[0].Error; err != nil {
+			assert.NotContains(t, err.Error(), "upstream GitHub client")
+		}
+	})
+
+	t.Run("no resolver", func(t *testing.T) {
+		result, _ := run(t, nil)
+		require.ErrorContains(t, result.Results[0].Error, "refusing embedded-template fallback")
 	})
 }

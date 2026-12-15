@@ -229,13 +229,14 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	// Create a ref resolver for SHA-based drift detection. The resolver
 	// caches results so all repos sharing the same fullsend_ref only
 	// trigger one API call.
-	var refResolver *RefResolver
+	// The resolver is anonymous when there is no GitHub client, so a
+	// GitLab-only status still reads a public workflow repository
+	// (#10512).
+	var authenticatedResolver *RefResolver
 	if ghFC, ghErr := clients.ConfigFor(ForgeGitHub); ghErr == nil {
-		refResolver = NewRefResolver(ghFC.Client)
+		authenticatedResolver = NewRefResolver(ghFC.Client)
 	}
-	// Pinned configuration schemas are looked up anonymously when there
-	// is no GitHub client (#10512).
-	schemaResolver := managedConfigSchemaResolver(clients, refResolver)
+	refResolver := upstreamRefResolver(clients, authenticatedResolver)
 
 	// Build the drift config from the manifest. ReviewAppClientID is
 	// resolved by the install command and is not available in the status
@@ -309,7 +310,7 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 			cfg.ForgeConfig = fc.ForUpstreamRepo(cfg.Forge, cfg.FullsendRepo)
 			// Resolve refs against, and fetch templates from, the
 			// repository's configured github.fullsend_repo, as install does.
-			status := checkRepoStatus(ctx, cfg, dcfg, refResolver.ForRepo(cfg.FullsendRepo), schemaResolver.ForRepo(cfg.FullsendRepo), store)
+			status := checkRepoStatus(ctx, cfg, dcfg, refResolver.ForRepo(cfg.FullsendRepo), store)
 			results[idx] = status
 		}(i, rr)
 	}
@@ -333,7 +334,7 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	return &StatusResult{Repos: results, Summary: summary, Warnings: warnings}, nil
 }
 
-func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, resolver, schemaResolver *RefResolver, store *presetCache) RepoStatus {
+func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, resolver *RefResolver, store *presetCache) RepoStatus {
 	owner := cfg.Owner
 	repo := cfg.Repo
 	client := cfg.ForgeConfig.Client
@@ -362,7 +363,7 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	// error is reported by checkManagedConfigDrift.
 	if cfg.ConfigManaged && pinnedFullsendRef(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag) {
 		existing, _, _ := readManagedConfigOverlayFile(ctx, cfg)
-		cfg.ConfigSchema = selectManagedConfigSchema(ctx, cfg, existing, dcfg.UpstreamRef, dcfg.UpstreamTag, schemaResolver)
+		cfg.ConfigSchema = selectManagedConfigSchema(ctx, cfg, existing, dcfg.UpstreamRef, dcfg.UpstreamTag, resolver)
 	}
 	// Resolve the mint URL and region from the effective configuration, as
 	// install and dry run do (#8220). Without the declared preset the
