@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
+	"github.com/fullsend-ai/fullsend/internal/security"
 )
 
 // Artifact-side redaction for codex runs.
@@ -94,19 +95,18 @@ func (c *codexRedactingWriter) flushBuffer() error {
 }
 
 // codexRedactJSONLine redacts every string value in one JSONL line, keys
-// excluded. A line that is not JSON is redacted as plain text rather than
-// passed through: an unparseable line is exactly where a truncated or hostile
-// payload would sit. A line that is one JSON value is decoded and redacted
-// value by value, so a secret written with JSON escapes is still matched.
+// excluded, and then masks any registered secret left in the line
+// (codexMaskRegistered). A line that is one JSON value is decoded and
+// redacted value by value, so a secret written with JSON escapes is still
+// matched.
 //
-// A line can also hold several values, or text after a value. Such a line is
-// split only after an object or array, whose closing bracket a secret does
-// not straddle: each is redacted as JSON and the whitespace between them is
-// kept. From the first piece that is not an object or array on (a number,
-// literal, string or text), the rest of the line is redacted as text in one
-// piece. Splitting there instead would let the decoder take "123" off
-// "123opaque-secret" and leave the text scan only the part that no longer
-// matches the registered value.
+// Any other line (not JSON, or several values, or text after a value) gets
+// two passes. The whole line is first redacted as text, in one piece, so a
+// secret is matched wherever the decoder would split it ("123" taken off
+// "123opaque-secret"). The result is then decoded value by value, as
+// codexRedactJSONValues does, so a secret written with JSON escapes in any
+// value is matched too. Splitting in the second pass cannot reassemble a
+// secret: every literal one is already masked.
 func codexRedactJSONLine(line []byte) []byte {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return line
@@ -116,41 +116,46 @@ func codexRedactJSONLine(line []byte) []byte {
 	// round-trip through float64 and could come back in exponent form.
 	dec.UseNumber()
 	var v any
-	if err := dec.Decode(&v); err != nil {
-		return []byte(redactSummary(string(line)))
+	if err := dec.Decode(&v); err == nil && len(bytes.TrimSpace(line[dec.InputOffset():])) == 0 {
+		return codexMaskRegistered(codexEncodeJSON(codexRedactValue(v)))
 	}
-	end := int(dec.InputOffset())
-	if len(bytes.TrimSpace(line[end:])) == 0 {
-		return codexEncodeJSON(codexRedactValue(v))
-	}
-	if !codexIsContainer(v) {
-		return []byte(redactSummary(string(line)))
-	}
-	out := codexEncodeJSON(codexRedactValue(v))
+	return codexMaskRegistered(codexRedactJSONValues([]byte(redactSummary(string(line)))))
+}
+
+// codexRedactJSONValues redacts each JSON value on a line on its own and
+// keeps the whitespace between values; a remainder that is not JSON is
+// redacted as text.
+func codexRedactJSONValues(line []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	var out []byte
+	pos := 0
 	for {
-		rest := line[end:]
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return append(out, redactSummary(string(line[pos:]))...)
+		}
+		out = append(out, codexEncodeJSON(codexRedactValue(v))...)
+		off := int(dec.InputOffset())
+		rest := line[off:]
 		next := bytes.TrimLeft(rest, " \t\r\n")
 		if len(next) == 0 {
 			return out
 		}
-		var nv any
-		if err := dec.Decode(&nv); err != nil || !codexIsContainer(nv) {
-			return append(out, redactSummary(string(rest))...)
-		}
-		out = append(out, rest[:len(rest)-len(next)]...)
-		out = append(out, codexEncodeJSON(codexRedactValue(nv))...)
-		end = int(dec.InputOffset())
+		sep := rest[:len(rest)-len(next)]
+		out = append(out, sep...)
+		pos = off + len(sep)
 	}
 }
 
-// codexIsContainer reports whether a decoded JSON value is an object or an
-// array, the values whose closing bracket marks a safe place to split a line.
-func codexIsContainer(v any) bool {
-	switch v.(type) {
-	case map[string]any, []any:
-		return true
+// codexMaskRegistered masks every registered runtime secret still in b
+// literally, with the registry's own mask: one in an object key, which
+// codexRedactValue leaves alone, or one a line's pieces put back together.
+func codexMaskRegistered(b []byte) []byte {
+	for _, secret := range security.RuntimeSecrets() {
+		b = bytes.ReplaceAll(b, []byte(secret), []byte("***"))
 	}
-	return false
+	return b
 }
 
 // codexEncodeJSON encodes v as compact JSON without HTML escaping: escaping

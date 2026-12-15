@@ -104,6 +104,9 @@ func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
 		"first value, trailing text": `{"text":"` + escaped + `"} kept`,
 		"second value":               `{"type":"message"} {"text":"` + escaped + `"}`,
 		"only value":                 `{"text":"` + escaped + `"}`,
+		"string after an object":     `{} "` + escaped + `"`,
+		"string, then text":          `"` + escaped + `" kept`,
+		"string between objects":     `{"a":1} "` + escaped + `" {"b":2}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := string(codexRedactJSONLine([]byte(line)))
@@ -132,6 +135,24 @@ func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
 				assert.NotContains(t, got, "opaque-split-codex-line-value")
 			})
 		}
+	}
+}
+
+// A registered secret in an object key, written plainly or with JSON
+// escapes, is masked too: codexRedactValue redacts values only.
+func TestCodexRedactJSONLine_MasksSecretsInKeys(t *testing.T) {
+	const secret = "opaque-key-codex-line-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	for name, line := range map[string]string{
+		"plain key":   `{"` + secret + `":1}`,
+		"escaped key": `{"\u006f` + secret[1:] + `":1}`,
+		"nested key":  `{"a":{"` + secret + `":"x"}} trailing`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, secret[1:])
+			assert.Contains(t, got, "***")
+		})
 	}
 }
 

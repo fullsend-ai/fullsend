@@ -84,6 +84,7 @@ func assertRedactedTranscript(t *testing.T, path string) {
 	got := readFileString(t, path)
 	assert.NotContains(t, got, codexTestSecret)
 	assert.NotContains(t, got, transcriptTestOpaque)
+	assert.Contains(t, got, `"value ***"`, "the registered value is replaced by the mask, not dropped")
 	assert.Contains(t, got, `"type":"assistant"`, "the transcript stays readable")
 	assert.Equal(t, 2, strings.Count(got, "\n"), "the line structure is kept")
 	info, err := os.Stat(path)
@@ -238,6 +239,22 @@ func TestPiExtractTranscripts_RejectsUnsafeSessionPaths(t *testing.T) {
 			assert.Contains(t, logBuf.String(), "1 file(s) saved, 1 skipped")
 		})
 	}
+}
+
+// At the default level the skip line names the rejected path, sanitized:
+// the agent chose it, and it reaches the job log.
+func TestPiExtractTranscripts_RejectedPathIsSanitizedInTheLog(t *testing.T) {
+	sessions := PiRuntime{}.piSessionsDir()
+	bad := sessions + "/x\x1b[31m\n##[warning]y.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: bad + "\x00"}}, nil)
+	logBuf := captureTranscriptLog(t)
+	require.NoError(t, PiRuntime{}.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+
+	log := logBuf.String()
+	assert.Contains(t, log, "path rejected")
+	assert.NotContains(t, log, "\x1b")
+	assert.Equal(t, 1, strings.Count(log, "\n"), "the rejected path does not break the skip line")
 }
 
 // No session listed, or only whitespace after the NULs, is "none found",
