@@ -9,9 +9,10 @@ resolves the agent's sandbox image the same way [`fullsend run`](run.md) does.
 It pre-pulls a private image with the CI job's registry credential (the workflow
 token for `ghcr.io` on GitHub Actions, the job's registry login for the
 instance's container registry on GitLab CI), as `fullsend run` does. When no
-credential applies, as for a public image, it pulls the image without one. Then it creates and deletes a minimal sandbox. The OpenShell gateway pulls
-the image into its own image store when that sandbox starts, which also checks
-that the gateway can start one.
+credential applies, as for a public image, it pulls the image without one. Then
+it creates and deletes a minimal sandbox. The OpenShell gateway pulls the image
+into its own image store when that sandbox starts, which also checks that the
+gateway can start one.
 
 It runs no pre-script, agent, validation, post-script, or inference, and it
 mints no tokens.

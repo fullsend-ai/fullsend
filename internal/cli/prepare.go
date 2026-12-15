@@ -144,10 +144,11 @@ func newPrepareCmd() *cobra.Command {
 		Short: "Warm an agent's sandbox image and run a sandbox preflight",
 		Long: `Resolve the agent's sandbox image exactly as 'fullsend run' does (harness image:
 field, FULLSEND_SANDBOX_IMAGE override), pre-pull a private ghcr.io image with
-the workflow token as 'fullsend run' does, and create and delete a minimal
-sandbox under a restrictive policy to check that the gateway can start one. The
-gateway pulls the image into its own image store when that sandbox starts. It
-runs no pre-script, agent, or inference.
+the workflow token as 'fullsend run' does (or, when no CI registry credential
+applies, as for a public image, pull it without one), and create and delete a
+minimal sandbox under a restrictive policy to check that the gateway can start
+one. The gateway pulls the image into its own image store when that sandbox
+starts. It runs no pre-script, agent, or inference.
 
 Run it once before starting many 'fullsend run' invocations in parallel, so a
 missing image is pulled once and a broken environment fails fast. It exits
