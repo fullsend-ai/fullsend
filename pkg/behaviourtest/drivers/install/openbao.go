@@ -3,7 +3,9 @@
 // Like the trace collector, the tested Fullsend workflows run on
 // separate GitHub-hosted runners, so the server's API is published on
 // the CI worker's loopback and exposed to them through a Cloudflare
-// quick tunnel (TLS, which Vault connections require). The server
+// tunnel (TLS, which Vault connections require): a per-run named tunnel
+// when one is configured (openbao_named_tunnel.go), otherwise a quick
+// tunnel. The server
 // authenticates the tested workflows with their job OIDC token through
 // a JWT auth mount bound to the GitHub Actions issuer, the default
 // Fullsend Vault audience and the leased repositories, and serves
@@ -238,6 +240,13 @@ type openBao struct {
 	containerUp   bool
 	tunnelUp      bool
 
+	// cloudflare selects the per-run named tunnel (nil: quick tunnel).
+	// namedTunnelID and dnsRecordID are the entries it created that
+	// Stop has not deleted yet.
+	cloudflare    *cloudflareTunnelAPI
+	namedTunnelID string
+	dnsRecordID   string
+
 	// reposMu guards repos, the owner/name values the JWT role binds to
 	// the repository claim.
 	reposMu sync.Mutex
@@ -251,11 +260,13 @@ type openBao struct {
 
 // newOpenBao returns a server with production dependencies.
 func newOpenBao(logf func(string, ...any)) *openBao {
+	httpClient := &http.Client{Timeout: 10 * time.Second}
 	return &openBao{
 		logf:           logf,
 		artifactDir:    strings.TrimSpace(getenvFunc("BEHAVIOUR_ARTIFACT_DIR")),
 		run:            execCommandRunner,
-		httpClient:     &http.Client{Timeout: 10 * time.Second},
+		httpClient:     httpClient,
+		cloudflare:     newCloudflareTunnelAPI(getenvFunc, httpClient),
 		freePort:       freeLocalPort,
 		readyTimeout:   3 * time.Minute,
 		pollInterval:   time.Second,
@@ -306,9 +317,9 @@ var _ VaultServer = (*openBao)(nil)
 // service failure that outlasted Start's one delayed retry is a skip
 // too: the server and its containers are stopped, a GitHub Actions
 // warning annotation is printed, and the skip reason is returned. This
-// is a stopgap until the server is reached through a named tunnel
-// (#10376). With BEHAVIOUR_OPENBAO=true the failure is returned, marked
-// as infrastructure.
+// is a stopgap for the quick tunnel only: with a named tunnel configured
+// (#10376), no start failure is a skip. With BEHAVIOUR_OPENBAO=true the
+// failure is returned, marked as infrastructure.
 //
 // Unlike the trace collector, any other start failure is returned: the
 // feature's scenarios cannot run without the server. When the failed
@@ -362,12 +373,13 @@ func (b *openBao) skipUnavailableTunnel(failure string) (skip string, ok bool) {
 	return skip, true
 }
 
-// cleanupPending reports whether Stop still has containers to remove,
-// as after a failed start whose cleanup also failed.
+// cleanupPending reports whether Stop still has containers or named
+// tunnel entries to remove, as after a failed start whose cleanup also
+// failed.
 func (b *openBao) cleanupPending() bool {
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
-	return !b.stopped && (b.containerUp || b.tunnelUp)
+	return !b.stopped && (b.containerUp || b.tunnelUp || b.namedTunnelID != "" || b.dnsRecordID != "")
 }
 
 // Address is the HTTPS tunnel URL the tested workflows reach the server
@@ -440,7 +452,12 @@ func (b *openBao) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	host, err := b.startTunnel(ctx, metricsPort)
+	var host string
+	if b.cloudflare != nil {
+		host, err = b.startNamedTunnel(ctx, metricsPort, suffix)
+	} else {
+		host, err = b.startTunnel(ctx, metricsPort)
+	}
 	if err != nil {
 		return err
 	}
@@ -833,10 +850,12 @@ func (b *openBao) poll(ctx context.Context, what string, timeout time.Duration, 
 }
 
 // Stop stops the tunnel first (no new logins), then the server, and
-// removes both containers. The server keeps everything in memory, so
-// removing it discards the root token and the synthetic secrets.
-// Cleanup runs under its own bounded context, and a failed step is
-// retried by a later call. Safe to call more than once.
+// removes both containers. With a named tunnel, its DNS record and then
+// the tunnel itself are deleted after the tunnel container is removed
+// and before the server is stopped. The server keeps everything in
+// memory, so removing it discards the root token and the synthetic
+// secrets. Cleanup runs under its own bounded context, and a failed
+// step is retried by a later call. Safe to call more than once.
 func (b *openBao) Stop(_ context.Context) error {
 	b.stopMu.Lock()
 	defer b.stopMu.Unlock()
@@ -850,34 +869,35 @@ func (b *openBao) Stop(_ context.Context) error {
 	if b.containerUp && b.artifactDir != "" {
 		stopMemory = b.memoryUsage(ctx)
 	}
-	for _, c := range []struct {
-		name   string
-		up     *bool
-		server bool
-	}{{b.tunnelName, &b.tunnelUp, false}, {b.containerName, &b.containerUp, true}} {
-		if !*c.up {
-			continue
+	stopContainer := func(name string, up *bool, server bool) {
+		if !*up {
+			return
 		}
-		if out, err := b.run(ctx, nil, "podman", "stop", "--time", openBaoStopSeconds, c.name); err != nil &&
+		if out, err := b.run(ctx, nil, "podman", "stop", "--time", openBaoStopSeconds, name); err != nil &&
 			!strings.Contains(strings.ToLower(string(out)), "no such container") {
-			errs = append(errs, fmt.Errorf("stopping container %s: %w: %s", c.name, err, strings.TrimSpace(string(out))))
+			errs = append(errs, fmt.Errorf("stopping container %s: %w: %s", name, err, strings.TrimSpace(string(out))))
 		}
-		if c.server {
+		if server {
 			// The log is saved before the container is removed: removal
 			// discards it. A failed save keeps the container so a later
 			// Stop can retry.
 			if err := b.saveArtifacts(ctx, stopMemory); err != nil {
 				errs = append(errs, err)
-				continue
+				return
 			}
 		}
-		out, err := b.run(ctx, nil, "podman", "rm", "-f", c.name)
+		out, err := b.run(ctx, nil, "podman", "rm", "-f", name)
 		if err != nil && !strings.Contains(strings.ToLower(string(out)), "no such container") {
-			errs = append(errs, fmt.Errorf("removing container %s: %w: %s", c.name, err, strings.TrimSpace(string(out))))
-			continue
+			errs = append(errs, fmt.Errorf("removing container %s: %w: %s", name, err, strings.TrimSpace(string(out))))
+			return
 		}
-		*c.up = false
+		*up = false
 	}
+	stopContainer(b.tunnelName, &b.tunnelUp, false)
+	if err := b.deleteNamedTunnel(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	stopContainer(b.containerName, &b.containerUp, true)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
