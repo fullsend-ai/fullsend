@@ -15,7 +15,8 @@ permissions: {}
 jobs:
   mint-smoke:
     runs-on: ubuntu-24.04
-    # The caller controls the timeout and must grant id-token: write.
+    # This isolated token-exchange smoke should finish well inside five minutes.
+    timeout-minutes: 5
     permissions:
       contents: read
       id-token: write
