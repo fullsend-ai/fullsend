@@ -28,6 +28,9 @@ func TestDebugOutputRedactor_DebugPrintForms(t *testing.T) {
 		"bun verbose header":               `[fetch] > authorization: Bearer ` + opaque,
 		"google token in inspect":          `{ access_token: '` + google + `' }`,
 		"inspect value with apostrophe":    `{ password: "ab'` + opaque + `", user: 'x' }`,
+		"inspect value with double quote":  `{ password: 'ab"` + opaque + `' }`,
+		"inspect dq value then field":      `{ password: 'ab"` + opaque + `', user: 'x' }`,
+		"inspect dq value line end":        `  client_secret: 'ab"` + opaque + `'`,
 		"google token bare":                `token ` + google,
 	} {
 		got := r.Scan(line)

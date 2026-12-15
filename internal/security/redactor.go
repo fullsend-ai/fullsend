@@ -503,15 +503,15 @@ func defaultStructuralPatterns() []secretPattern {
 
 // debugOutputPatterns match the shapes debug logging prints and agent text
 // rarely does. An inspected JavaScript object has unquoted keys
-// ({ access_token: '...' }). A value starts right after the colon and stays
-// on one line. A double-quoted value may hold an apostrophe, as Node prints a
-// string that has one; a single-quoted value holds no quote of either kind,
-// so a match cannot run from an apostrophe in agent JSON across the quotes of
-// the fields after it. A single-quoted value with a double quote in it is
-// therefore not matched.
+// ({ access_token: '...' }). A value starts right after the colon, stays on
+// one line and may hold the other kind of quote, as Node prints a string that
+// has one ({ password: "it's..." }, { password: 'say "x"...' }). A
+// single-quoted value must also end where an inspected value does, at a
+// delimiter or the end of the line, so a match cannot run from an apostrophe
+// in agent JSON across the quotes of the fields after it.
 func debugOutputPatterns() []secretPattern {
 	return []secretPattern{{
 		name:  "inspect_field",
-		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'"\r\n]{8,})'|"([^"\r\n]{8,})")`),
+		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'\r\n]{8,})'(?:\s*[,}\])]|[ \t]*$)|"([^"\r\n]{8,})")`),
 	}}
 }
