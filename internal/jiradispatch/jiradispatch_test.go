@@ -261,7 +261,7 @@ func TestMatcher_RefusedAgents(t *testing.T) {
 	withFailing := func(role string) []harnessdispatch.TriggeredHarness {
 		return append([]harnessdispatch.TriggeredHarness{{Name: "custom", Harness: &harness.Harness{Role: role, Trigger: failing}}}, candidates...)
 	}
-	notVerified := false
+	verified, notVerified := true, false
 	tests := []struct {
 		name    string
 		role    normevent.ActorRole
@@ -279,6 +279,7 @@ func TestMatcher_RefusedAgents(t *testing.T) {
 		{name: "label removed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition.Label.Action = "removed" }},
 		{name: "not a label change", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition = normevent.Transition{Kind: normevent.TransitionOpened} }},
 		{name: "bot", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.Kind = normevent.ActorBot }},
+		{name: "verified role below threshold", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &verified }, want: []string{"code"}},
 		{name: "role lookup failed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &notVerified }},
 		{name: "labels by edit permission", role: normevent.RoleNone, auth: harnessdispatch.AuthOptions{JiraLabelsByEditPermission: true}},
 		{name: "kill switch", role: normevent.RoleRead, noCand: true},

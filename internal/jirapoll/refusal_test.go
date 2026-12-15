@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -96,6 +97,15 @@ func TestRun_RemovesRefusedLabelAfterCommit(t *testing.T) {
 			matcher:   &refusingMatcher{refused: []string{"code"}, err: errors.New("bad event")},
 			wantLog:   "for a refused request: bad event (the label stays on)",
 			wantCalls: 1,
+		},
+		{
+			name:    "another repo's account has a bot display name",
+			matcher: &refusingMatcher{refused: []string{"code"}},
+			setup: func(mc *mockClient, _ *Poller) {
+				mc.changelog["PROJ-123"][0].Author = jira.User{
+					AccountID: "frontend-account", AccountType: "atlassian", DisplayName: "Frontend Bot",
+				}
+			},
 		},
 		{
 			name:    "label starts an agent",
@@ -254,6 +264,13 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 	}
 }
 
+// Run the whole subtest on the same clock, including the Jira timestamps
+// in the fixtures, the checkpoint write and the poller's context deadlines.
+func runWithFakeTime(t *testing.T, name string, test func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, test) })
+}
+
 // TestRun_RemovesRefusedLabelsAfterAllCommits pins that the removals wait
 // for every checkpoint commit and that a Jira that hangs holds them back by
 // at most RemoveLabelTimeout for each, the reads that check it included,
@@ -265,26 +282,30 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 	tests := []struct {
 		name         string
 		each, all    time.Duration
+		wantElapsed  time.Duration
 		recheckHangs bool // the changelog read that checks the removal hangs, not the removal
 		calls        int
 		wantLogs     []string
 	}{
 		{
-			name: "each removal bounded", each: 10 * time.Millisecond, all: 5 * time.Second, calls: 2,
+			name: "each removal bounded", each: time.Second, all: 5 * time.Second,
+			wantElapsed: 2 * time.Second, calls: 2,
 			wantLogs: []string{
 				`removing label "ready-to-code" from PROJ-123 failed: context deadline exceeded`,
 				`removing label "ready-to-code" from PROJ-124 failed: context deadline exceeded`,
 			},
 		},
 		{
-			name: "each check bounded", each: 10 * time.Millisecond, all: 5 * time.Second, recheckHangs: true,
+			name: "each check bounded", each: time.Second, all: 5 * time.Second,
+			wantElapsed: 2 * time.Second, recheckHangs: true,
 			wantLogs: []string{
 				`label "ready-to-code" stays on PROJ-123: context deadline exceeded`,
 				`label "ready-to-code" stays on PROJ-124: context deadline exceeded`,
 			},
 		},
 		{
-			name: "all removals bounded together", each: 5 * time.Second, all: 300 * time.Millisecond, calls: 1,
+			name: "all removals bounded together", each: 5 * time.Second, all: time.Second,
+			wantElapsed: time.Second, calls: 1,
 			wantLogs: []string{
 				`removing label "ready-to-code" from PROJ-123 failed: context deadline exceeded`,
 				`label "ready-to-code" stays on PROJ-124: no time was left to remove it (context deadline exceeded)`,
@@ -292,7 +313,7 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		runWithFakeTime(t, tt.name, func(t *testing.T) {
 			logs := captureLog(t)
 			mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
 			other := mc.searchResult[0]
@@ -325,8 +346,8 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 			if err := p.Run(context.Background()); err != nil {
 				t.Fatalf("Run() error: %v", err)
 			}
-			if took := time.Since(start); took > 2*time.Second {
-				t.Errorf("Run took %v, want the hanging removals cut off by the bound", took)
+			if took := time.Since(start); took != tt.wantElapsed {
+				t.Errorf("Run took %v, want %v", took, tt.wantElapsed)
 			}
 			if calls != tt.calls {
 				t.Errorf("RemoveIssueLabel called %d times, want %d", calls, tt.calls)
@@ -351,11 +372,11 @@ func TestRun_RefusedLabelRemovalsStopAfterReadingBudget(t *testing.T) {
 		budget, all, commit time.Duration
 		want, wantLog       string
 	}{
-		{name: "commits end within the time after the budget", budget: time.Second, all: 3 * time.Second, commit: 1200 * time.Millisecond, want: "PROJ-123 ready-to-code", wantLog: `so label "ready-to-code" is not on PROJ-123`},
-		{name: "commits run past it", budget: 500 * time.Millisecond, all: 50 * time.Millisecond, commit: 600 * time.Millisecond, wantLog: `label "ready-to-code" stays on PROJ-123: no time was left to remove it`},
+		{name: "commits end within the time after the budget", budget: time.Second, all: 2 * time.Second, commit: 2 * time.Second, want: "PROJ-123 ready-to-code", wantLog: `so label "ready-to-code" is not on PROJ-123`},
+		{name: "commits run past it", budget: time.Second, all: 2 * time.Second, commit: 4 * time.Second, wantLog: `label "ready-to-code" stays on PROJ-123: no time was left to remove it`},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		runWithFakeTime(t, tt.name, func(t *testing.T) {
 			logs := captureLog(t)
 			mc := withLabelAdded(noMatchClient("thanks"), "ready-to-code")
 			p := refusalTestPoller(mc, &refusingMatcher{refused: []string{"code"}}, t)
