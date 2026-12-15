@@ -38,6 +38,9 @@ func TestSecretRedactor_JSONFieldForms(t *testing.T) {
 		"digits under credential key":      {`{"credential": 7391826405738192}`, `{"credential": `},
 		"digits under api key":             {`{"api_key": 7391826405738192}`, `{"api_key": `},
 		"digits under token secret key":    {`{"token_secret": 7391826405738192}`, `{"token_secret": `},
+		"digits under access token":        {`{"access_token":7391826405738192}`, `{"access_token":`},
+		"digits under refresh token":       {`{"refresh_token": 7391826405738192}`, `{"refresh_token": `},
+		"digits under bare token":          {`{"token": 7391826405738192}`, `{"token": `},
 	}
 	r := NewSecretRedactor()
 	for name, tc := range cases {
@@ -60,6 +63,7 @@ func TestSecretRedactor_JSONFieldFormsLeaveOrdinaryText(t *testing.T) {
 	for name, in := range map[string]string{
 		"token counts":            `{"input_tokens":123456789,"cache_read_input_tokens":12345678,"output_tokens":4096}`,
 		"number with exponent":    `{"max_tokens": -1.5e+10}`,
+		"token count and limit":   `{"token_count": 12345678, "tokenLimit": 87654321}`,
 		"short literals":          `{"api_key": null, "auth": false, "token": true}`,
 		"object value":            `{"credentials": {"type": "service_account"}}`,
 		"array value":             `{"tokens": [12345678, 87654321]}`,

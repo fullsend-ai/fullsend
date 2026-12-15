@@ -341,6 +341,12 @@ const jsonFieldBareGroup = 3
 // a token count under "input_tokens".
 var jsonNumberValue = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
 
+// countKeyWords are the words that make a key name a token count or limit:
+// "tokens" (input_tokens, max_tokens, cache_read_input_tokens), "token_count"
+// and "token_limit". A singular "token" key, such as access_token or
+// refresh_token, names a credential and does not match.
+var countKeyWords = regexp.MustCompile(`(?i)tokens|token_?count|token_?limit`)
+
 // nonCountKeyWords are the words that keep a key from naming a token count.
 // A number under a key with one of them can be a credential that is only
 // digits, so it is masked.
@@ -348,7 +354,8 @@ var nonCountKeyWords = regexp.MustCompile(`(?i)password|passwd|secret|credential
 
 // isExemptJSONNumber reports whether a bare json_field value is left unmasked:
 // it is a JSON number, the separator is ':' and the key names a token count
-// (it contains "token" and none of the words in nonCountKeyWords). Masking such
+// (it matches countKeyWords and has none of the words in nonCountKeyWords). A
+// bare credential key such as access_token or token stays masked. Masking such
 // a count in text would break the JSON around it. A number after '=' is not
 // JSON, and a number under a password, secret, credential, key, auth or cookie
 // key may be a credential, so those stay masked. A quoted value of digits is
@@ -367,7 +374,7 @@ func isExemptJSONNumber(keyAndSep, secret string) bool {
 		return false
 	}
 	key = key[1 : len(key)-1]
-	return strings.Contains(strings.ToLower(key), "token") && !nonCountKeyWords.MatchString(key)
+	return countKeyWords.MatchString(key) && !nonCountKeyWords.MatchString(key)
 }
 
 // isExemptJSONKey reports whether a json_field match has the key "author",
