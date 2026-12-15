@@ -118,15 +118,19 @@ func (f *fakeCloudflare) filterZones(name string) []map[string]any {
 	return out
 }
 
-// cfPage serves items two per page.
+// cfPage serves items two per page with the pagination fields the
+// Cloudflare tunnel and DNS lists return (page, per_page, count and
+// total_count, but no total_pages).
 func cfPage(w http.ResponseWriter, items []map[string]any, page int) {
 	if page < 1 {
 		page = 1
 	}
-	total := max((len(items)+1)/2, 1)
 	start := min((page-1)*2, len(items))
 	end := min(start+2, len(items))
-	cfResult(w, items[start:end], total)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"success": true, "errors": []any{}, "result": items[start:end],
+		"result_info": map[string]any{"page": page, "per_page": 2, "count": end - start, "total_count": len(items)},
+	})
 }
 
 func cfResult(w http.ResponseWriter, result any, totalPages int) {
@@ -436,6 +440,31 @@ func TestOpenBaoStop_NamedTunnelDeleteRetried(t *testing.T) {
 	assert.Equal(t, 1, countContaining(s.recorded(), dnsDel), "the DNS record is deleted once")
 }
 
+func TestOpenBaoStop_NamedTunnelKeptWhileDNSDeleteFails(t *testing.T) {
+	s := newNamedTunnelSetup(t)
+	require.NoError(t, s.b.Start(context.Background()))
+	acct := "/accounts/" + testCFAccountID + "/cfd_tunnel/" + testCFTunnelID
+	dnsDel := "DELETE /zones/" + testCFZoneID + "/dns_records/" + testCFRecordID
+	s.cf.setFail(dnsDel, http.StatusServiceUnavailable)
+
+	err := s.b.Stop(context.Background())
+	require.ErrorContains(t, err, "deleting DNS record")
+	assert.True(t, behaviourfail.Is(err), "a 503 is infrastructure")
+	events := s.recorded()
+	assert.NotContains(t, events, "DELETE "+acct, "the tunnel is kept while its DNS record exists")
+	assert.NotContains(t, events, "DELETE "+acct+"/connections")
+	assert.Contains(t, events, "podman rm -f "+s.b.tunnelName, "the local containers are still stopped")
+	assert.False(t, s.b.containerUp)
+	assert.Equal(t, testCFRecordID, s.b.dnsRecordID)
+	assert.Equal(t, testCFTunnelID, s.b.namedTunnelID)
+	assert.True(t, s.b.cleanupPending())
+
+	require.NoError(t, s.b.Stop(context.Background()))
+	assert.Empty(t, s.b.dnsRecordID)
+	assert.Empty(t, s.b.namedTunnelID)
+	assert.Contains(t, s.recorded(), "DELETE "+acct)
+}
+
 func TestOpenBaoStop_NamedTunnelAlreadyDeleted(t *testing.T) {
 	s := newNamedTunnelSetup(t)
 	require.NoError(t, s.b.Start(context.Background()))
@@ -485,6 +514,72 @@ func TestCloudflareCleanStale(t *testing.T) {
 	assert.Equal(t, []string{dns + "r-old", dns + "r-old-2", acct + "t-old/connections", acct + "t-old"}, deletes,
 		"only bt-openbao-* tunnel CNAMEs under the zone and bt-openbao-* tunnels older than 2h, records first, across pages")
 	assert.Equal(t, 3, countContaining(events, "GET /zones/"+testCFZoneID+"/dns_records"), "all three pages are read")
+}
+
+func TestCloudflareList_Pagination(t *testing.T) {
+	list := func(t *testing.T, info map[string]any, pages [][]int) (got []int, requests int) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			requests++
+			var items []int
+			if page >= 1 && page <= len(pages) {
+				items = pages[page-1]
+			}
+			out := map[string]any{"success": true, "errors": []any{}, "result": items}
+			if info != nil {
+				out["result_info"] = info
+			}
+			_ = json.NewEncoder(w).Encode(out)
+		}))
+		t.Cleanup(srv.Close)
+		c := &cloudflareTunnelAPI{httpClient: srv.Client(), baseURL: srv.URL, token: testCFAPIToken}
+		got, err := cloudflareList[int](context.Background(), c, "listing", "/x", nil)
+		require.NoError(t, err)
+		return got, requests
+	}
+	pages := [][]int{{1, 2}, {3, 4}, {5}}
+
+	got, requests := list(t, map[string]any{"total_count": 5, "per_page": 2}, pages)
+	assert.Equal(t, []int{1, 2, 3, 4, 5}, got, "total_count and per_page give the page count")
+	assert.Equal(t, 3, requests)
+
+	got, requests = list(t, map[string]any{"total_pages": 3}, pages)
+	assert.Equal(t, []int{1, 2, 3, 4, 5}, got, "total_pages is still honoured")
+	assert.Equal(t, 3, requests)
+
+	got, requests = list(t, nil, pages)
+	assert.Equal(t, []int{1, 2, 3, 4, 5}, got, "without pagination fields, an empty page ends the list")
+	assert.Equal(t, 4, requests)
+}
+
+func TestCloudflareCleanStale_KeepsTunnelWhoseDNSDeleteFailed(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-3 * time.Hour).Format(time.RFC3339)
+	mu := &sync.Mutex{}
+	var events []string
+	cf := newFakeCloudflare(t, mu, &events)
+	cf.records = []map[string]any{
+		{"id": "r-1", "name": "bt-openbao-aa." + testCFZone, "content": "t-1.cfargotunnel.com", "created_on": old},
+		{"id": "r-2", "name": "bt-openbao-bb." + testCFZone, "content": "t-2.cfargotunnel.com", "created_on": old},
+	}
+	cf.tunnels = []map[string]any{
+		{"id": "t-1", "name": "bt-openbao-1-aa", "created_at": old},
+		{"id": "t-2", "name": "bt-openbao-2-bb", "created_at": old},
+	}
+	dns := "/zones/" + testCFZoneID + "/dns_records/"
+	cf.setFail("DELETE "+dns+"r-1", http.StatusServiceUnavailable)
+	c := cf.api()
+	c.accountID, c.zoneID = testCFAccountID, testCFZoneID
+
+	deleted, err := c.cleanStale(context.Background(), now)
+	require.ErrorContains(t, err, "stale DNS record bt-openbao-aa."+testCFZone)
+	require.ErrorContains(t, err, "stale tunnel bt-openbao-1-aa: kept")
+	assert.Equal(t, 2, deleted, "the other record and its tunnel are deleted")
+	acct := "/accounts/" + testCFAccountID + "/cfd_tunnel/"
+	assert.NotContains(t, events, "DELETE "+acct+"t-1")
+	assert.NotContains(t, events, "DELETE "+acct+"t-1/connections")
+	assert.Contains(t, events, "DELETE "+acct+"t-2")
 }
 
 func TestCloudflareCleanStale_ErrorsAreReturned(t *testing.T) {

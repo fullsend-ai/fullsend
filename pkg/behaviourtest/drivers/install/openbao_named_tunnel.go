@@ -147,11 +147,16 @@ type cloudflareEnvelope struct {
 	Result     json.RawMessage     `json:"result"`
 	ResultInfo struct {
 		TotalPages int `json:"total_pages"`
+		TotalCount int `json:"total_count"`
+		PerPage    int `json:"per_page"`
 	} `json:"result_info"`
 }
 
 // call sends one API request and decodes the result into out (when
-// non-nil). It returns the response's total page count for list calls.
+// non-nil). For list calls it returns the response's total page count:
+// result_info.total_pages when present, else total_count / per_page
+// (what the tunnel list returns), else zero when the response does not
+// say.
 // A transport failure, a 429 or a 5xx is marked as infrastructure.
 func (c *cloudflareTunnelAPI) call(ctx context.Context, what, method, path string, query url.Values, body, out any) (int, error) {
 	var reader io.Reader
@@ -203,7 +208,11 @@ func (c *cloudflareTunnelAPI) call(ctx context.Context, what, method, path strin
 			return 0, fmt.Errorf("cloudflare API: %s: decoding result: %w", what, err)
 		}
 	}
-	return env.ResultInfo.TotalPages, nil
+	info := env.ResultInfo
+	if info.TotalPages == 0 && info.TotalCount > 0 && info.PerPage > 0 {
+		return (info.TotalCount + info.PerPage - 1) / info.PerPage, nil
+	}
+	return info.TotalPages, nil
 }
 
 // lookupZone resolves the zone's ID and its account's ID.
@@ -322,7 +331,8 @@ func (c *cloudflareTunnelAPI) deleteTunnel(ctx context.Context, tunnelID string)
 }
 
 // cloudflareList fetches every page of a list call, up to
-// cloudflareMaxPages.
+// cloudflareMaxPages. It stops after the last page the response
+// reports, or at an empty page when the response reports none.
 func cloudflareList[T any](ctx context.Context, c *cloudflareTunnelAPI, what, path string, query url.Values) ([]T, error) {
 	var all []T
 	for page := 1; page <= cloudflareMaxPages; page++ {
@@ -338,7 +348,7 @@ func cloudflareList[T any](ctx context.Context, c *cloudflareTunnelAPI, what, pa
 			return all, err
 		}
 		all = append(all, items...)
-		if page >= total || len(items) == 0 {
+		if len(items) == 0 || (total > 0 && page >= total) {
 			break
 		}
 	}
@@ -354,6 +364,10 @@ func cloudflareList[T any](ctx context.Context, c *cloudflareTunnelAPI, what, pa
 func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (deleted int, err error) {
 	cutoff := now.Add(-namedTunnelStaleAge)
 	var errs []error
+	// dnsFailed holds the tunnels whose stale DNS record could not be
+	// deleted; they are kept so the record does not point at a deleted
+	// tunnel.
+	dnsFailed := map[string]bool{}
 	records, lerr := cloudflareList[struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
@@ -370,6 +384,7 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 		}
 		if err := c.deleteDNSRecord(ctx, r.ID); err != nil {
 			errs = append(errs, fmt.Errorf("stale DNS record %s: %w", r.Name, err))
+			dnsFailed[strings.TrimSuffix(r.Content, namedTunnelTargetSuffix)] = true
 			continue
 		}
 		deleted++
@@ -384,6 +399,10 @@ func (c *cloudflareTunnelAPI) cleanStale(ctx context.Context, now time.Time) (de
 	}
 	for _, t := range tunnels {
 		if !strings.HasPrefix(t.Name, namedTunnelPrefix) || t.CreatedAt.IsZero() || !t.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if dnsFailed[t.ID] {
+			errs = append(errs, fmt.Errorf("stale tunnel %s: kept, its DNS record was not deleted", t.Name))
 			continue
 		}
 		if err := c.deleteTunnel(ctx, t.ID); err != nil {
@@ -472,8 +491,9 @@ func (b *openBao) startNamedTunnel(ctx context.Context, metricsPort int, suffix 
 }
 
 // deleteNamedTunnel deletes the server's DNS record, then its tunnel.
-// A deleted entry is forgotten, so a later Stop retries only what
-// failed.
+// The tunnel is kept while its DNS record is not deleted, so no
+// hostname points at a deleted tunnel. A deleted entry is forgotten, so
+// a later Stop retries only what failed.
 func (b *openBao) deleteNamedTunnel(ctx context.Context) error {
 	if b.cloudflare == nil {
 		return nil
@@ -485,6 +505,9 @@ func (b *openBao) deleteNamedTunnel(ctx context.Context) error {
 		} else {
 			b.dnsRecordID = ""
 		}
+	}
+	if b.namedTunnelID != "" && b.dnsRecordID != "" {
+		return errors.Join(errs...)
 	}
 	if b.namedTunnelID != "" {
 		if err := b.cloudflare.deleteTunnel(ctx, b.namedTunnelID); err != nil {
