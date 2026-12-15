@@ -1,6 +1,8 @@
 package normevent
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,6 +44,37 @@ func TestParseJSON_Examples(t *testing.T) {
 		parsed++
 	}
 	assert.GreaterOrEqual(t, parsed, 10)
+}
+
+// TestJiraPollAdapterExample_MatchesExampleFile keeps the label-added
+// example on the Jira poll adapter page the same event as
+// examples/jira-label-added.json, which the Jira tests build their
+// label-added events from.
+func TestJiraPollAdapterExample_MatchesExampleFile(t *testing.T) {
+	dir := examplesDir(t)
+	md, err := os.ReadFile(filepath.Join(dir, "..", "jira-poll-adapter.md"))
+	require.NoError(t, err)
+	i := bytes.Index(md, []byte("\n## Example\n"))
+	require.GreaterOrEqual(t, i, 0, "jira-poll-adapter.md must have an Example section")
+	section := md[i:]
+	const start = "```json\n"
+	j := bytes.Index(section, []byte(start))
+	require.GreaterOrEqual(t, j, 0, "the Example section must include a json example")
+	rest := section[j+len(start):]
+	k := bytes.Index(rest, []byte("\n```"))
+	require.GreaterOrEqual(t, k, 0)
+	pageJSON := rest[:k]
+
+	fileJSON, err := os.ReadFile(filepath.Join(dir, "jira-label-added.json"))
+	require.NoError(t, err)
+
+	var page, file any
+	require.NoError(t, json.Unmarshal(pageJSON, &page))
+	require.NoError(t, json.Unmarshal(fileJSON, &file))
+	assert.Equal(t, file, page, "jira-poll-adapter.md's example must match examples/jira-label-added.json")
+
+	_, err = ParseJSON(fileJSON)
+	require.NoError(t, err)
 }
 
 func TestIsWriteAuthorized(t *testing.T) {

@@ -1221,7 +1221,8 @@ func TestRenderRunnerImageTag_ControlImage(t *testing.T) {
 		// image, so their control jobs keep the runner image.
 		"0.59.0": "a: " + RunnerImageRepository + ":0.59.0\nb: " + RunnerImageRepository + ":0.59.0\n",
 		"0.42.0": "a: " + RunnerImageRepository + ":0.42.0\nb: " + RunnerImageRepository + ":0.42.0\n",
-		"latest": "a: " + ControlImageRepository + ":latest\nb: " + RunnerImageRepository + ":latest\n",
+		// No release has published control:latest yet (#10503).
+		"latest": "a: " + RunnerImageRepository + ":latest\nb: " + RunnerImageRepository + ":latest\n",
 		"dev":    "a: " + RunnerImageRepository + ":dev\nb: " + RunnerImageRepository + ":dev\n",
 	} {
 		assert.Equal(t, want, RenderRunnerImageTag(in, tag, false), tag)
@@ -1236,7 +1237,6 @@ func TestControlImageRef(t *testing.T) {
 	assert.Equal(t, ControlImageRepository+":"+ControlImageFirstRelease, ControlImageRef(ControlImageFirstRelease, false))
 	assert.Equal(t, ControlImageRepository+":0.60.0-rc.1", ControlImageRef("0.60.0-rc.1", false))
 	assert.Equal(t, ControlImageRepository+":1.0.0", ControlImageRef("1.0.0", false))
-	assert.Equal(t, ControlImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
 	// A release before the first control image release has no control
 	// image: keep the runner image.
 	assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
@@ -1247,6 +1247,30 @@ func TestControlImageRef(t *testing.T) {
 	// The sandbox runners' executor accepts only runner images.
 	assert.Equal(t, RunnerImageRepository+":0.42.0", ControlImageRef("0.42.0", true))
 	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+}
+
+func TestControlImageRef_Latest(t *testing.T) {
+	orig := controlImageLatestPublished
+	t.Cleanup(func() { controlImageLatestPublished = orig })
+
+	// Until a release publishes control:latest, an unset pin keeps the
+	// runner image in its control jobs (#10503).
+	controlImageLatestPublished = false
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	controlImageLatestPublished = true
+	assert.Equal(t, ControlImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	// Release, dev, and agent-runner results do not depend on it.
+	for _, published := range []bool{false, true} {
+		controlImageLatestPublished = published
+		assert.Equal(t, ControlImageRepository+":0.60.0", ControlImageRef("0.60.0", false))
+		assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
+		assert.Equal(t, RunnerImageRepository+":dev", ControlImageRef(RunnerImageDevTag, false))
+		assert.Equal(t, RunnerImageRepository+":0.60.0", ControlImageRef("0.60.0", true))
+	}
 }
 
 func TestControlJobsOnAgentRunners(t *testing.T) {
@@ -1301,7 +1325,8 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 		{name: "release", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0"},
 		// A release that predates the control image has none to run.
 		{name: "release before the control image", ref: "abc123def", tag: "v0.42.0", wantTag: "0.42.0", wantControlImage: RunnerImageRepository + ":0.42.0"},
-		{name: "no ref", wantTag: "latest", wantControlImage: ControlImageRepository + ":latest"},
+		// No release has published control:latest yet (#10503).
+		{name: "no ref", wantTag: "latest", wantControlImage: RunnerImageRepository + ":latest"},
 		{name: "main opt-in", ref: "main", wantTag: "dev", wantControlImage: RunnerImageRepository + ":dev"},
 		{name: "separate control fleet", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0",
 			agentTags: hub, controlTags: []string{"fullsend-api"}},

@@ -423,7 +423,9 @@ func TestCheckGitLabTriggerDispatchGate_RunnerImage(t *testing.T) {
 		{runner + ":latest", true, true},
 		{runner + ":dev", true, true},
 		{control + ":1.2.3-rc.1", false, true},
-		{control + ":latest", false, true},
+		// No release has published control:latest yet, so an unset pin
+		// renders the runner image into the control jobs (#10503).
+		{control + ":latest", false, false},
 		{control + ":dev", false, false},
 		{runner + ":abc1234", false, false},
 		{control + ":abc1234", false, false},

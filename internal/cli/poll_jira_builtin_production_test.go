@@ -115,7 +115,7 @@ func jiraProdAllowlist(s *jiraProdGitHub) string {
 // access adds label, and returns the dispatch records.
 func jiraProdRecords(t *testing.T, m *celMatcher, label string) []jirapoll.DispatchRecord {
 	t.Helper()
-	records, err := m.Match(context.Background(), jiraLabelEvent(label))
+	records, err := m.Match(context.Background(), jiraLabelEvent(t, label))
 	require.NoError(t, err)
 	return records
 }
@@ -251,13 +251,13 @@ func TestNewCELMatcher_ProductionResolver(t *testing.T) {
 		m, err := newCELMatcher(context.Background(), dir)
 		require.NoError(t, err)
 
-		event := jiraLabelEvent("ready-to-code")
+		event := jiraLabelEvent(t, "ready-to-code")
 		event.Actor.Role = "read"
 		records, err := m.Match(context.Background(), event)
 		require.NoError(t, err)
 		assert.Empty(t, records, "an actor below the role threshold dispatches nothing")
 
-		event = jiraLabelEvent("ready-to-code")
+		event = jiraLabelEvent(t, "ready-to-code")
 		event.Transition.Label.Action = "removed"
 		records, err = m.Match(context.Background(), event)
 		require.NoError(t, err)
