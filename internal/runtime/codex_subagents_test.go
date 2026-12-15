@@ -377,7 +377,8 @@ func TestParseCodexStream_FailedCollabItem(t *testing.T) {
 // SIGKILL, as the budget's context kill ends it; stall: the launch goes
 // silent after the stream, for the stall watchdog); FULLSEND_TEST_CODEX_DROP=1
 // prints codex's dropped-notification warning on stderr before the stream,
-// FULLSEND_TEST_CODEX_BACKFILL_FAIL=1 exec's failed-backfill warning;
+// FULLSEND_TEST_CODEX_BACKFILL_FAIL=1 exec's failed-backfill warning, and
+// FULLSEND_TEST_AGENT_STDERR is written to stderr as is after them;
 // FULLSEND_TEST_DEBUG_LOG_READ_FAIL=1 makes the debug-log read exit 1, and
 // =garbled print one count instead of two; FULLSEND_TEST_ROLLOUTS_READ_FAIL=1
 // makes the child-rollout read exit 1. The child-rollout read runs under sh
@@ -391,7 +392,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + storeDir + `'/"$f"; exit $? ;;
-    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailedMarkers[0] + `: boom" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = stall ] && exec sleep 60; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
+    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailedMarkers[0] + `: boom" >&2; printf '%s' "${FULLSEND_TEST_AGENT_STDERR:-}" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = stall ] && exec sleep 60; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
     *"stray processes killed"*) echo "stray processes killed: 1"; exit 0 ;;
     *` + codexChildRolloutsMarker + `*)
       if [ "${FULLSEND_TEST_ROLLOUTS_READ_FAIL:-}" = 1 ]; then echo "fake openshell: refusing the rollouts read" >&2; exit 1; fi

@@ -323,6 +323,163 @@ func TestJiraIssueField_TypeDisambiguatesCustomFields(t *testing.T) {
 	})
 }
 
+// addJiraFieldOnScreen defines f on the fake's site and puts it on the
+// issue's edit screen with the given select options.
+func addJiraFieldOnScreen(fake *FakeJiraClient, f jira.Field, options ...jira.FieldOption) {
+	fake.FieldState.Defined = append(fake.FieldState.Defined, f)
+	fake.FieldState.EditMeta[f.ID] = jira.EditMetaField{Key: f.ID, Schema: f.Schema, AllowedValues: options}
+}
+
+// textConfidence turns Confidence (customfield_3) of newFieldFake into a
+// plain-text field.
+func textConfidence(fake *FakeJiraClient) {
+	for i, f := range fake.FieldState.Defined {
+		if f.ID == "customfield_3" {
+			fake.FieldState.Defined[i].Schema = jira.FieldSchema{Type: "string"}
+		}
+	}
+	fake.FieldState.EditMeta["customfield_3"] = jira.EditMetaField{Key: "customfield_3", Schema: jira.FieldSchema{Type: "string"}}
+}
+
+func TestJiraIssueField_SelectKind(t *testing.T) {
+	ctx := context.Background()
+	selectSpec := FieldSpec{Name: "Confidence", Type: FieldString, Kind: FieldKindSelect}
+
+	t.Run("a single select accepts an allowed option", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		fv, err := setIssueField(ctx, jc, "PROJ", 5, selectSpec, "High", nil)
+		require.NoError(t, err)
+		assert.True(t, fv.Changed)
+		assert.Equal(t, "customfield_3", fv.FieldID)
+		assert.Equal(t, FieldString, fv.Type)
+		assert.JSONEq(t, `{"id":"10","value":"High"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+
+		got, err := getIssueField(ctx, jc, "PROJ", 5, selectSpec)
+		require.NoError(t, err)
+		assert.Equal(t, "High", got.Value)
+
+		fv, err = setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "customfield_3", Type: FieldString, Kind: FieldKindSelect}, "High", nil)
+		require.NoError(t, err, "a field ID that is a single select passes")
+		assert.False(t, fv.Changed)
+	})
+
+	t.Run("text and select sharing the name resolve to the select", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_40", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}})
+		fv, err := setIssueField(ctx, jc, "PROJ", 5, selectSpec, "Medium", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "customfield_3", fv.FieldID)
+		assert.JSONEq(t, `{"id":"11","value":"Medium"}`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+		assert.NotContains(t, fake.FieldState.Values["PROJ-5"], "customfield_40")
+
+		fv, err = setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "confidence", Type: FieldString, Kind: FieldKindSelect}, "Low", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "customfield_3", fv.FieldID, "a case-folded name is narrowed the same way")
+
+		_, err = setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
+		require.Error(t, err, "without the kind, both fields hold a string")
+		assert.Contains(t, err.Error(), "ambiguous (matches customfield_3, customfield_40)")
+	})
+
+	t.Run("refusals write nothing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			setup   func(*FakeJiraClient)
+			spec    FieldSpec
+			value   string
+			wantErr string
+		}{
+			{"plain-text field", textConfidence, selectSpec, "High",
+				`field "Confidence" (customfield_3) is not a single select (Jira type "string")`},
+			{"two single selects", func(fake *FakeJiraClient) {
+				addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_41", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "option"}},
+					jira.FieldOption{ID: "30", Value: "High"})
+				addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_40", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}})
+			}, selectSpec, "High", "ambiguous (matches customfield_3, customfield_41)"},
+			{"no same-named field is a select", func(fake *FakeJiraClient) {
+				textConfidence(fake)
+				addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_40", Name: "Confidence", Custom: true, Schema: jira.FieldSchema{Type: "string"}})
+			}, selectSpec, "High", `no Jira field named "Confidence" is a single select (matches customfield_3, customfield_40)`},
+			{"explicit ID of a text field", nil, FieldSpec{Name: "customfield_4", Type: FieldString, Kind: FieldKindSelect}, "x",
+				`field "customfield_4" (customfield_4) is not a single select (Jira type "string")`},
+			{"invalid option", nil, selectSpec, "Huge", `"Huge" is not an allowed value of field "Confidence"`},
+			{"native field still wins", func(fake *FakeJiraClient) {
+				addJiraFieldOnScreen(fake, jira.Field{ID: "summary", Name: "Summary", Schema: jira.FieldSchema{Type: "string", System: "summary"}})
+				addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_43", Name: "Summary", Custom: true, Schema: jira.FieldSchema{Type: "option"}},
+					jira.FieldOption{ID: "40", Value: "x"})
+			}, FieldSpec{Name: "Summary", Type: FieldString, Kind: FieldKindSelect}, "x", `field "Summary" (summary) is not a single select`},
+			{"kind on a number", nil, FieldSpec{Name: "Reach", Type: FieldNumber, Kind: FieldKindSelect}, "1", `requires type string, not "number"`},
+			{"unknown kind", nil, FieldSpec{Name: "Confidence", Type: FieldString, Kind: "radio"}, "High", `invalid field kind "radio"`},
+			{"hidden field", nil, FieldSpec{Name: "conf", Type: FieldString, Kind: FieldKindSelect, Hidden: true}, "High", "a hidden field cannot require a field kind"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				jc, fake := newFieldFake(t)
+				if tc.setup != nil {
+					tc.setup(fake)
+				}
+				_, err := setIssueField(ctx, jc, "PROJ", 5, tc.spec, tc.value, nil)
+				require.Error(t, err)
+				assert.True(t, IsFieldInvalid(err))
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Zero(t, fake.FieldState.FieldWrites)
+				assert.Zero(t, fake.FieldState.PropertyWrites)
+			})
+		}
+	})
+
+	t.Run("get-fields checks the kind too", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		textConfidence(fake)
+		_, err := getIssueField(ctx, jc, "PROJ", 5, selectSpec)
+		require.Error(t, err)
+		assert.True(t, IsFieldInvalid(err))
+		assert.Contains(t, err.Error(), "is not a single select")
+	})
+
+	t.Run("unconstrained string still writes a text field", func(t *testing.T) {
+		jc, fake := newFieldFake(t)
+		textConfidence(fake)
+		fv, err := setIssueField(ctx, jc, "PROJ", 5, FieldSpec{Name: "Confidence", Type: FieldString}, "High", nil)
+		require.NoError(t, err)
+		assert.True(t, fv.Changed)
+		assert.JSONEq(t, `"High"`, string(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+	})
+
+	t.Run("a bad Confidence blocks a five-field RICE update", func(t *testing.T) {
+		rice := func(confidence FieldSpec) []FieldAssignment {
+			return []FieldAssignment{
+				{Spec: FieldSpec{Name: "Reach", Type: FieldNumber}, Value: "100"},
+				{Spec: FieldSpec{Name: "Impact", Type: FieldNumber}, Value: "2"},
+				{Spec: confidence, Value: "High"},
+				{Spec: FieldSpec{Name: "Effort", Type: FieldNumber}, Value: "3"},
+				{Spec: FieldSpec{Name: "RICE Score", Type: FieldNumber}, Value: "66.7"},
+			}
+		}
+		newRiceFake := func(t *testing.T) (*JiraClient, *FakeJiraClient) {
+			jc, fake := newImpactFake(t)
+			addJiraFieldOnScreen(fake, jira.Field{ID: "customfield_42", Name: "Effort", Custom: true, Schema: jira.FieldSchema{Type: "number"}})
+			return jc, fake
+		}
+
+		jc, fake := newRiceFake(t)
+		textConfidence(fake)
+		_, err := jc.SetIssueFields(ctx, "PROJ", 5, rice(selectSpec), nil)
+		require.Error(t, err)
+		assert.True(t, IsFieldInvalid(err))
+		assert.Contains(t, err.Error(), "is not a single select")
+		assert.Zero(t, fake.FieldState.FieldWrites)
+		assert.Empty(t, fake.FieldState.Values["PROJ-5"]["customfield_1"])
+
+		jc, fake = newRiceFake(t)
+		got, err := jc.SetIssueFields(ctx, "PROJ", 5, rice(selectSpec), nil)
+		require.NoError(t, err)
+		require.Len(t, got, 5)
+		assert.Equal(t, "customfield_30", got[1].FieldID, "Impact:number still picks the numeric Impact")
+		assert.Equal(t, "customfield_3", got[2].FieldID)
+		assert.Equal(t, 1, fake.FieldState.FieldWrites, "all five fields in one update")
+	})
+}
+
 func TestJiraSetIssueField_AuthorizeBeforeWrite(t *testing.T) {
 	for _, hidden := range []bool{false, true} {
 		jc, fake := newFieldFake(t)
@@ -485,6 +642,37 @@ func TestParseFieldTypeAndValue(t *testing.T) {
 	assert.Equal(t, FieldDate, typ)
 	_, err = ParseFieldType("select")
 	assert.True(t, IsFieldInvalid(err))
+
+	for _, tc := range []struct {
+		in   string
+		typ  FieldType
+		kind FieldKind
+	}{
+		{"", "", ""},
+		{"number", FieldNumber, ""},
+		{"string/select", FieldString, FieldKindSelect},
+	} {
+		typ, kind, err := ParseFieldTypeKind(tc.in)
+		require.NoError(t, err, tc.in)
+		assert.Equal(t, tc.typ, typ, tc.in)
+		assert.Equal(t, tc.kind, kind, tc.in)
+	}
+	for in, want := range map[string]string{
+		"string/":       `invalid field kind ""`,
+		"string/radio":  `invalid field kind "radio"`,
+		"number/select": `requires type string, not "number"`,
+		"/select":       `requires type string, not ""`,
+		"bool/select":   `invalid field type "bool"`,
+	} {
+		_, _, err := ParseFieldTypeKind(in)
+		require.Error(t, err, in)
+		assert.True(t, IsFieldInvalid(err), in)
+		assert.Contains(t, err.Error(), want, in)
+	}
+	assert.Equal(t, "holds a date", fieldConstraintLabel(FieldDate, ""))
+	assert.Equal(t, "is a single select", fieldConstraintLabel(FieldString, FieldKindSelect))
+	assert.Equal(t, "is a radio", fieldConstraintLabel(FieldString, "radio"))
+	assert.False(t, jiraFieldIsKind(jira.FieldSchema{Type: "option"}, "radio"))
 
 	for _, bad := range []string{"NaN", "Inf", "1e999", ""} {
 		_, err := ParseFieldValue(FieldNumber, bad)

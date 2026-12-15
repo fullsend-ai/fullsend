@@ -18,6 +18,19 @@ func redactSummary(s string) string {
 	return s
 }
 
+// redactDebugOutput is redactSummary with the debug-output patterns added
+// (security.NewDebugOutputRedactor). Use it on a CLI's stderr and debug log
+// only, never on agent-written text.
+func redactDebugOutput(s string) string {
+	if s == "" {
+		return ""
+	}
+	if result := debugOutputRedactor.Scan(s); result.Sanitized != "" {
+		return result.Sanitized
+	}
+	return s
+}
+
 // OpenCode ndjson event types and field paths verified against anomalyco/opencode
 // packages/opencode/src/cli/cmd/run.ts (pre-GA dev branch, 2026-08).
 // Re-verify after OpenCode releases stabilize the wire format.

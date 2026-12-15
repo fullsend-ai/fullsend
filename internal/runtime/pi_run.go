@@ -1072,7 +1072,12 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	attemptParams.Model = modelSpec
 	cmd := buildPiRunCommand(attemptParams, m, exts, manifestSum)
 
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, agentStderr)
+	// pi's stderr goes to the job log, or at quiet to the stderr file; mask
+	// credentials on the way (stderr_redact.go). Flushed when the attempt
+	// ends, before the next attempt writes to the same sink.
+	stderrW := newStderrRedactingWriter(agentStderr)
+	defer func() { _ = stderrW.Flush() }()
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, stderrW)
 	if err != nil {
 		return piRunResult{exitCode: -1, execErr: err, modelSpec: modelSpec}
 	}
@@ -1129,6 +1134,7 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	stall.stop()
 
 	waitErr := execCmd.Wait()
+	_ = stderrW.Flush()
 	exitCode := -1
 	if execCmd.ProcessState != nil {
 		exitCode = execCmd.ProcessState.ExitCode()

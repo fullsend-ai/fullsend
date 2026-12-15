@@ -90,6 +90,17 @@ func NewSecretRedactor() *SecretRedactor {
 	}
 }
 
+// NewDebugOutputRedactor creates a redactor with the default pattern set plus
+// debugOutputPatterns. Use it only on a CLI's stderr and debug log, which are
+// plain text a debug switch writes. Agent-written text (results, review
+// bodies, output files) uses NewSecretRedactor: an unquoted "password: '...'"
+// there is prose, not a credential.
+func NewDebugOutputRedactor() *SecretRedactor {
+	r := NewSecretRedactor()
+	r.structuralPatterns = append(r.structuralPatterns, debugOutputPatterns()...)
+	return r
+}
+
 func (s *SecretRedactor) Name() string { return "secret_redactor" }
 
 func (s *SecretRedactor) Scan(text string) ScanResult {
@@ -244,6 +255,37 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 	return result
 }
 
+// MatchSpans returns the byte range [start, end) of every match in text: each
+// registered runtime secret occurrence and each pattern's full match, found on
+// text as given (not on a partly redacted copy). Spans may overlap. A caller
+// that splits text and scans the parts separately can cut outside every span,
+// so each match falls wholly in one part.
+func (s *SecretRedactor) MatchSpans(text string) [][2]int {
+	var spans [][2]int
+	runtimeSecrets := s.runtimeSecrets
+	if runtimeSecrets == nil {
+		runtimeSecrets = runtimeSecretSnapshot
+	}
+	for _, secret := range runtimeSecrets() {
+		for off := 0; ; {
+			i := strings.Index(text[off:], secret)
+			if i < 0 {
+				break
+			}
+			spans = append(spans, [2]int{off + i, off + i + len(secret)})
+			off += i + 1
+		}
+	}
+	for _, group := range [][]secretPattern{s.prefixPatterns, s.structuralPatterns} {
+		for _, p := range group {
+			for _, loc := range p.regex.FindAllStringIndex(text, -1) {
+				spans = append(spans, [2]int{loc[0], loc[1]})
+			}
+		}
+	}
+	return spans
+}
+
 // authorPathValue matches the author values the json_field rule leaves
 // unmasked: an absolute path of at least 10 bytes made only of letters,
 // digits, '_', '.', '/' and '-'. Such a value has no quote, colon,
@@ -348,11 +390,19 @@ func defaultPrefixPatterns() []secretPattern {
 // which keys are sensitive.
 const sensitiveKeyAlternation = `key|token|secret|password|credential|auth`
 
+// pemMarkerPattern is the pattern of a PEM private-key marker whose word is
+// BEGIN or END, with space as the pattern of the gap after the word and after
+// the key type. The scanner and the stream helpers (pem.go) build their
+// markers from it with different gaps.
+func pemMarkerPattern(word, space string) string {
+	return `-----` + word + space + `(?:RSA` + space + `|EC` + space + `|OPENSSH` + space + `)?PRIVATE KEY-----`
+}
+
 // The PEM private-key markers, and the block they bracket. privateKeyPattern
 // is shared with the split-PEM check in jsonsanitize.go.
-const (
-	pemBeginMarker    = `-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
-	pemEndMarker      = `-----END\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE KEY-----`
+var (
+	pemBeginMarker    = pemMarkerPattern("BEGIN", `\s+`)
+	pemEndMarker      = pemMarkerPattern("END", `\s+`)
 	privateKeyPattern = pemBeginMarker + `[\s\S]*?` + pemEndMarker
 )
 
@@ -362,11 +412,11 @@ var privateKeyPartsRe = regexp.MustCompile(`(` + pemBeginMarker + `)([\s\S]*?)(`
 // minKeyBodyLine is the shortest body line maskSurvivingKeyBodies masks on its
 // own; a shorter line is too likely to occur in unrelated text. Only lines of
 // base64 or hex characters are masked line by line, so JSON or other
-// structure around them is never replaced, and at most maxKeyBodyLines lines
+// structure around them is never replaced, and at most MaxKeyBodyLines lines
 // per block, which is more than a real key body has.
 const (
 	minKeyBodyLine  = 8
-	maxKeyBodyLines = 256
+	MaxKeyBodyLines = 256
 )
 
 var keyBodyLineRe = regexp.MustCompile(`\A[A-Za-z0-9+/=]+\z`)
@@ -414,7 +464,7 @@ func maskSurvivingKeyBodies(text string, blocks [][]string) string {
 			if len(line) >= minKeyBodyLine && keyBodyLineRe.MatchString(line) {
 				pairs = append(pairs, line, masked)
 			}
-			if len(pairs) >= 2*maxKeyBodyLines {
+			if len(pairs) >= 2*MaxKeyBodyLines {
 				break
 			}
 		}
@@ -436,7 +486,9 @@ func defaultStructuralPatterns() []secretPattern {
 		// space, as in the PostToolUse hook.
 		{"env_assignment", `(?i)(?:^|\s)(?:export\s+)?((?:[A-Za-z0-9]+_)*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PASSWD|AUTH|API_KEY)(?:_[A-Za-z0-9]+)*)\s*=\s*(?:['"](?:(?:basic|bearer|token)[ \t]+)?)?([^\s"'}\]),;]{8,})['"]?`},
 		{"json_field", `(?:"[^"]*(?i:` + sensitiveKeyAlternation + `)[^"]*"|'[^']*(?i:` + sensitiveKeyAlternation + `)[^']*')\s*:\s*(?:"([^"]{8,})"|'([^']{8,})')`},
-		// The optional quote covers YAML: authorization: "Bearer <token>".
+		// The value may be quoted: YAML (authorization: "Bearer <token>") and
+		// Node's http debug, which prints headers as an inspected object
+		// (authorization: 'Bearer ...').
 		{"auth_header", `(?i)(?:Authorization|X-Api-Key|X-Auth-Token)\s*:\s*['"]?(?:(?:Basic|Bearer|Token)\s+)?([^\s"'}\]),;]{12,})`},
 		{"private_key", privateKeyPattern},
 		{"db_connection_password", `(?:postgres(?:ql)?|mysql|mongodb|redis)://[^:]+:([^\s"'}\]),;]{4,})@[^@\s/]+`},
@@ -447,4 +499,20 @@ func defaultStructuralPatterns() []secretPattern {
 		result[i] = secretPattern{name: p.name, regex: regexp.MustCompile("(?m)" + p.pattern)}
 	}
 	return result
+}
+
+// debugOutputPatterns match the shapes debug logging prints and agent text
+// rarely does. An inspected JavaScript object has unquoted keys
+// ({ access_token: '...' }). A value starts right after the colon, stays on
+// one line and may hold the other kind of quote, as Node prints a string that
+// has one ({ password: "it's..." }, { password: 'say "x"...' }). A
+// single-quoted value that holds a double quote must also end where an
+// inspected value does, at a delimiter or the end of the line, so a match
+// cannot run from an apostrophe in agent JSON across the quotes of the fields
+// after it; one with no double quote matches as it always has.
+func debugOutputPatterns() []secretPattern {
+	return []secretPattern{{
+		name:  "inspect_field",
+		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'"\r\n]{8,})'|'([^'\r\n]{8,})'(?:\s*[,}\])+;]|[ \t]*\r?$)|"([^"\r\n]{8,})")`),
+	}}
 }

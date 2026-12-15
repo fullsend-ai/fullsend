@@ -69,6 +69,19 @@ const claudeSettingsEnvUnset = "unset CLAUDE_CODE_SAFE_MODE CLAUDE_CODE_SIMPLE C
 // settings file's env block cannot hand one to the shells Claude Code starts.
 var claudeShellStartupEnv = []string{"BASH_ENV", "ENV"}
 
+// claudeDebugPrintEnv are the debug switches envDataDropNames refuses from
+// .env because they print credentials to stderr, which reaches the job log.
+// Claude Code applies a settings file's env block to its own process, so the
+// settings document sets each to "" as well.
+var claudeDebugPrintEnv = []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"}
+
+// claudeEmptyPinnedEnv returns claudeShellStartupEnv and claudeDebugPrintEnv:
+// the names every --settings document sets to "" (claudeNonessentialSettings,
+// claudeRunnerSettings, claudeGatewaySettings).
+func claudeEmptyPinnedEnv() []string {
+	return append(append([]string{}, claudeShellStartupEnv...), claudeDebugPrintEnv...)
+}
+
 // ClaudeRuntime implements Runtime using the Claude Code CLI.
 type ClaudeRuntime struct{}
 
@@ -524,7 +537,12 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 	defer func() { res.model, res.held, res.answered = params.Model, gate.held, gate.answered }()
 
 	cmd := buildRunCommand(params)
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, agentStderr)
+	// Claude Code's stderr goes to the job log, or at quiet to the stderr
+	// file; mask credentials on the way (stderr_redact.go). Flushed when the
+	// attempt ends, before the next attempt writes to the same sink.
+	stderrW := newStderrRedactingWriter(agentStderr)
+	defer func() { _ = stderrW.Flush() }()
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, stderrW)
 	if err != nil {
 		return claudeAttemptResult{exitCode: -1, execErr: err}
 	}
@@ -590,6 +608,7 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 	stall.stop()
 
 	waitErr := execCmd.Wait()
+	_ = stderrW.Flush()
 	exitCode := -1
 	if execCmd.ProcessState != nil {
 		exitCode = execCmd.ProcessState.ExitCode()
@@ -631,7 +650,7 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 
 	configDir := r.ConfigDir()
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("find %s -name '*.jsonl' 2>/dev/null || true", configDir),
+		fmt.Sprintf("find %s -type f -name '*.jsonl' 2>/dev/null || true", configDir),
 		10*time.Second,
 	)
 	if err != nil {
@@ -661,7 +680,9 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 
 		localPath := filepath.Join(outputDir, localName)
 		os.Remove(localPath)
-		if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
+		// Through a temporary directory: a transcript path replaced with a
+		// directory would otherwise unpack its contents into outputDir.
+		if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
 			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}
@@ -671,12 +692,13 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 	return nil
 }
 
+// ExtractDebugLog downloads Claude Code's --debug-file log, redacted
+// (downloadRedactedDebugLog).
 func (r ClaudeRuntime) ExtractDebugLog(sandboxName, localPath, debug string) error {
 	if debug == "" {
 		return nil
 	}
-	remotePath := r.WorkspaceDir() + "/" + claudeDebugLog
-	return sandbox.DownloadFile(sandboxName, remotePath, localPath)
+	return downloadRedactedDebugLog(sandboxName, r.WorkspaceDir()+"/"+claudeDebugLog, localPath)
 }
 
 func (ClaudeRuntime) ParseTranscriptErrors(transcriptDir string) []TranscriptError {
@@ -860,10 +882,23 @@ func claudeModelID(name string, aliases map[string]string) string {
 
 // claudeNonessentialTrafficEnv turns off Claude Code's nonessential traffic
 // to Anthropic; every run sets it (claudeRunnerSettings, buildRunCommand).
-const (
-	claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
-	claudeNonessentialSettings   = `{"env":{"` + claudeNonessentialTrafficEnv + `":"1"}}`
-)
+const claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+
+// claudeNonessentialSettings is the --settings document of a run without the
+// hooks document: it sets claudeNonessentialTrafficEnv to "1", and
+// claudeShellStartupEnv and claudeDebugPrintEnv to "", above the repository's
+// settings files, whose env block would otherwise set them inside Claude Code.
+var claudeNonessentialSettings = func() string {
+	env := map[string]string{claudeNonessentialTrafficEnv: "1"}
+	for _, key := range claudeEmptyPinnedEnv() {
+		env[key] = ""
+	}
+	data, err := json.Marshal(map[string]any{"env": env})
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}()
 
 // claudeHeadlessDeniedTools are the session-scheduling tools every run denies
 // with --disallowedTools (#9231). They only make sense in an interactive
@@ -948,9 +983,9 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 	} else if params.HooksSettingsPath != "" {
 		parts = append(parts, fmt.Sprintf("--settings '%s'", strings.ReplaceAll(params.HooksSettingsPath, "'", "'\\''")))
 	} else {
-		// No hooks document: --settings still pins the variable above the
+		// No hooks document: --settings still pins the variables above the
 		// repository's settings files, which would otherwise win over the
-		// exported value.
+		// exported value (claudeNonessentialSettings).
 		parts = append(parts, "--settings "+shellQuote(claudeNonessentialSettings))
 	}
 	// The option takes a variadic list, so it is followed by another flag,
@@ -1123,10 +1158,10 @@ func installClaudeHooks(sandboxName string, hooks security.SandboxHookConfig, ex
 //     after that export. On a gateway run the names are added to the
 //     route's env block rather than replacing it.
 //   - env also sets each claudeLoaderEnvUnset and claudeSettingsEnvUnset
-//     name, and claudeShellStartupEnv, to "": the launch unsets or refuses
-//     them after .env, and a settings file's
-//     env block would otherwise set them again inside Claude Code, for the
-//     hook commands it starts.
+//     name, claudeShellStartupEnv and claudeDebugPrintEnv, to "": the launch
+//     unsets or refuses them after .env, and a settings file's env block
+//     would otherwise set them again inside Claude Code, for its own process
+//     and the hook commands it starts.
 //   - env sets claudeNonessentialTrafficEnv to "1": Claude Code treats a
 //     harness's own ANTHROPIC_BASE_URL as the Claude API, where metrics,
 //     /feedback and surveys default on.
@@ -1155,7 +1190,7 @@ func claudeRunnerSettings(securityEnv []hookEnvPair, extra map[string]any) map[s
 			env[key] = ""
 		}
 	}
-	for _, key := range claudeShellStartupEnv {
+	for _, key := range claudeEmptyPinnedEnv() {
 		env[key] = ""
 	}
 	env[claudeNonessentialTrafficEnv] = "1"

@@ -72,6 +72,21 @@ const (
 	// waiting at least one minute before retrying a secondary limit that
 	// carries no retry-after.
 	defaultRateLimitWindow = time.Minute
+
+	// leaseNotFoundRetryWindow is how long after a lease is recorded a
+	// not-found read of its repo is re-read (see StillOwns) before the
+	// lease is reported lost. GitHub can 404 a just-created repo until
+	// propagation completes (see awaitCreation), even after an earlier
+	// read found it: in #10482 a read about 1s after a confirmed create
+	// returned 404. The window is counted from the claim, just after the
+	// create, so time spent before the first check (such as a mint
+	// deploy) only makes the repo older. It is well above the retry span
+	// (about 15s) and far below slotReclaimAge, the youngest age at which
+	// GC deletes a lease's repo; a repo replaced by another holder reads
+	// as a mismatch and is never retried. This is an estimate from one
+	// observed case: if a "not found after 1 attempt(s)" log shows up on
+	// a repo that still existed, widen it.
+	leaseNotFoundRetryWindow = 2 * time.Minute
 )
 
 // slotClaimPoll is how long Acquire waits between claim passes while the
@@ -321,6 +336,24 @@ type lease struct {
 	repoID int64
 	// description is the per-claim description carrying the nonce.
 	description string
+	// created is when the claim recorded the lease, just after it created
+	// (or adopted) the repo, on the allocator's clock.
+	created time.Time
+}
+
+// mismatch describes why repo is not this lease's, for logs. It assumes
+// owns(repo) is false.
+func (l lease) mismatch(repo *forge.Repository) string {
+	switch {
+	case repo == nil:
+		return "no repository returned"
+	case l.repoID != 0 && repo.ID != 0:
+		return fmt.Sprintf("repository ID %d != lease %d", repo.ID, l.repoID)
+	case l.description == "":
+		return "no repository ID or description nonce to compare"
+	default:
+		return "description nonce mismatch"
+	}
 }
 
 // owns reports whether repo is the repository this lease created. GitHub
@@ -665,6 +698,7 @@ func (a *slotAllocator) adoptLease(slot Slot, l lease, fresh string) bool {
 		a.mu.Unlock()
 		return false
 	}
+	l.created = a.now()
 	a.held[slot] = l
 	delete(a.pending, slot)
 	a.mu.Unlock()
@@ -854,18 +888,66 @@ func (a *slotAllocator) releaseClient(ctx context.Context, slot Slot, l lease) f
 // the claim's description nonce). It changes no state. A false result
 // means the repo is gone or was replaced by another holder, so auxiliary
 // state named after the slot (such as its fork) must not be touched.
+//
+// GitHub can 404 a just-created repo, so a not-found read of a lease
+// recorded within leaseNotFoundRetryWindow is re-read with the same
+// backoff as awaitCreation (resetRetryDelay, resetMaxAttempts) and the
+// lease is reported lost only when every read is not-found. A repository
+// with a different ID or nonce is a different repository and is reported
+// lost at once; other lookup errors are returned. Each false result logs
+// its reason.
 func (a *slotAllocator) StillOwns(ctx context.Context, slot Slot) (bool, error) {
 	a.mu.Lock()
 	l, ok := a.held[slot]
 	a.mu.Unlock()
 	if !ok {
+		a.logf("[slots] %s is not this lease's: not held by this allocator", slot)
 		return false, nil
 	}
-	gone, err := a.repoGoneOrForeign(ctx, a.releaseClient(ctx, slot, l), slot, l)
-	if err != nil {
-		return false, err
+	client := a.releaseClient(ctx, slot, l)
+	maxAttempts := 1
+	if a.now().Sub(l.created) < leaseNotFoundRetryWindow {
+		maxAttempts = resetMaxAttempts
 	}
-	return !gone, nil
+	delay := resetRetryDelay
+	for attempt := 1; ; attempt++ {
+		repo, err := client.GetRepo(ctx, slot.Org, slot.Repo)
+		a.observeQuota(slot.Org, client)
+		if err == nil {
+			if !l.owns(repo) {
+				a.logf("[slots] %s is no longer this lease's: %s", slot, l.mismatch(repo))
+				return false, nil
+			}
+			if attempt > 1 {
+				// A Release during the backoff may have deleted the
+				// repo, and a read right after a delete can still
+				// return it.
+				if !a.isHeld(slot) {
+					a.logf("[slots] %s is not this lease's: released during the not-found retry", slot)
+					return false, nil
+				}
+				a.logf("[slots] %s found on attempt %d/%d after not found; still this lease's", slot, attempt, maxAttempts)
+			}
+			return true, nil
+		}
+		if !forge.IsNotFound(err) {
+			return false, err
+		}
+		if attempt >= maxAttempts {
+			a.logf("[slots] %s is no longer this lease's: not found after %d attempt(s)", slot, attempt)
+			return false, nil
+		}
+		a.logf("[slots] %s not found on recently claimed lease, attempt %d/%d — re-reading after %v", slot, attempt, maxAttempts, delay)
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
 }
 
 // deleteLeasedRepo deletes the repository under slot's name if it still

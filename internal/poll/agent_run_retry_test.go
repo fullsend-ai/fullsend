@@ -329,6 +329,7 @@ func TestAgentRuns_FixKillSwitchStopsBotRetry(t *testing.T) {
 		wantRetry bool
 	}{
 		{"bot fix with label", true, []string{"fullsend-no-fix"}, false},
+		{"bot fix with canonical label", true, []string{"fs:fix:no-fix"}, false},
 		{"bot fix without label", true, []string{"other"}, true},
 		{"human fix with label", false, []string{"fullsend-no-fix"}, true},
 	} {
@@ -824,6 +825,10 @@ func TestAgentRunSuperseded(t *testing.T) {
 	labeled := agentRunTarget{State: "opened", SHA: "abc", Labels: []string{"fullsend-no-fix"}}
 	if got := superseded(botFix, labeled); !strings.Contains(got, "fullsend-no-fix") {
 		t.Errorf("bot fix with kill-switch label: %q, want superseded", got)
+	}
+	canonicalStop := agentRunTarget{State: "opened", SHA: "abc", Labels: []string{"fs:fix:no-fix"}}
+	if got := superseded(botFix, canonicalStop); !strings.Contains(got, "fs:fix:no-fix") {
+		t.Errorf("bot fix with canonical kill-switch label: %q, want superseded", got)
 	}
 	if got := superseded(r, labeled); got != "" {
 		t.Errorf("human fix with kill-switch label: %q, want current", got)

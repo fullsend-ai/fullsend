@@ -153,6 +153,7 @@ func fetchRemoteGitLabScaffold(ctx context.Context, client forge.Client,
 	versionMarker := scaffold.FormatVersionMarker(resolvedSHA, manifestRef)
 	fullsendVersion := scaffold.ResolveFullsendVersion(resolvedSHA, manifestRef)
 	runnerImageTag := scaffold.ResolveRunnerImageTag(resolvedSHA, manifestRef)
+	controlOnAgentRunners := scaffold.ControlJobsOnAgentRunners(agentRunnerTags, controlRunnerTags)
 
 	var files scaffold.InstallFiles
 	// dispatcherRequired is set from the fetched pipeline wrapper: a ref
@@ -185,7 +186,7 @@ func fetchRemoteGitLabScaffold(ctx context.Context, client forge.Client,
 		// Refs that predate the runner image placeholder hardcode the
 		// moving ":dev" image; RenderRunnerImageTag rewrites that too so
 		// the pinned release runs its own image, not main's.
-		rendered = scaffold.RenderRunnerImageTag(rendered, runnerImageTag)
+		rendered = scaffold.RenderRunnerImageTag(rendered, runnerImageTag, controlOnAgentRunners)
 		if sp.outPath == fullsendPipelineInclude && versionMarker != "" {
 			rendered = scaffold.InsertAfterDocStart(rendered, versionMarker)
 		}

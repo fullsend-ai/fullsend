@@ -241,8 +241,8 @@ type resolvedGitHubField struct {
 }
 
 // resolveGitHubFieldSpecs finds the field definition each spec names and
-// checks that each can hold its spec.Type. Two specs naming the same field
-// (e.g. by name and by node ID) are invalid.
+// checks that each can hold its spec.Type and is of its spec.Kind. Two
+// specs naming the same field (e.g. by name and by node ID) are invalid.
 func (c *ForgeClient) resolveGitHubFieldSpecs(data *forge.GitHubIssueFields, specs []FieldSpec) ([]resolvedGitHubField, error) {
 	resolved := make([]resolvedGitHubField, len(specs))
 	byID := map[string]string{}
@@ -258,6 +258,9 @@ func (c *ForgeClient) resolveGitHubFieldSpecs(data *forge.GitHubIssueFields, spe
 		}
 		if spec.Type != "" && spec.Type != typ {
 			return nil, fmt.Errorf("field %q (%s) holds a %s, not a %s: %w", spec.Name, def.ID, typ, spec.Type, ErrFieldInvalid)
+		}
+		if spec.Kind == FieldKindSelect && def.DataType != forge.GitHubFieldSingleSelect {
+			return nil, fmt.Errorf("field %q (%s) is not a %s (GitHub type %s): %w", spec.Name, def.ID, spec.Kind.label(), def.DataType, ErrFieldInvalid)
 		}
 		if other, dup := byID[def.ID]; dup {
 			return nil, fmt.Errorf("fields %q and %q are the same GitHub field (%s): %w", other, spec.Name, def.ID, ErrFieldInvalid)

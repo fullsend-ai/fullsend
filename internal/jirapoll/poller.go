@@ -66,6 +66,11 @@ type Poller struct {
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
 	unmatched           []unmatchedEvent                // validated events this cycle that matched no agent
+
+	// withTimeout derives the cycle's and each issue's read contexts
+	// (context.WithTimeout). Tests override it with a fake clock, so a time
+	// limit passes when the test says and not when the runner's clock does.
+	withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // New creates a Jira Poller with the given options.
@@ -83,9 +88,10 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
 	return &Poller{
-		client:  client,
-		matcher: matcher,
-		opts:    opts,
+		client:      client,
+		matcher:     matcher,
+		opts:        opts,
+		withTimeout: context.WithTimeout,
 	}
 }
 
@@ -98,7 +104,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
 	// dispatch and checkpoint commit after it use ctx, so they get the rest
 	// of the job's time.
-	readCtx, cancelRead := context.WithTimeout(ctx, p.opts.CycleTimeLimit)
+	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
 
 	p.dispatches = nil
@@ -204,7 +210,7 @@ func (p *Poller) Run(ctx context.Context) error {
 			log.Printf("the cycle holds %d dispatch records, at its limit of %d; %d active issue(s) wait for the next cycle", len(p.dispatches), p.opts.MaxDispatchesPerCycle, len(active)-i)
 			break
 		}
-		issueCtx, cancelIssue := context.WithTimeout(readCtx, p.opts.IssueTimeLimit)
+		issueCtx, cancelIssue := p.withTimeout(readCtx, p.opts.IssueTimeLimit)
 		pc, err := p.processIssue(issueCtx, issue)
 		limitPassed := errors.Is(issueCtx.Err(), context.DeadlineExceeded)
 		// The issue's own limit ended the read when its deadline is the
@@ -963,10 +969,16 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 			}
 			for _, record := range matched {
-				records = append(records, issueRecord{record: record, at: event.UpdatedAt})
+				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})
 			}
 		}
 	}
+
+	// One poll cycle starts at most one run per agent for an issue: a new
+	// issue's synthetic opened event and its request label otherwise
+	// start the same agent twice. Collapsing comes before the cap below,
+	// so a collapsed record takes none of the issue's room.
+	records = collapseIssueRecords(issue.Key, records)
 
 	// One issue contributes at most 250 records and, in the dispatch file,
 	// 768 KB (ADR 0085, Decision item 3). The checkpoint advances past
@@ -988,6 +1000,66 @@ func deduplicate(events []JiraEvent) []JiraEvent {
 		unique = append(unique, event)
 	}
 	return unique
+}
+
+// dispatchTarget identifies the run a dispatch record starts.
+type dispatchTarget struct {
+	agent, role, sourceRepo string
+}
+
+// collapseIssueRecords keeps one of an issue's records per agent, role and
+// source repository. It prefers a record whose event added a label, because
+// only that event makes the run remove the Jira request label
+// (removeJiraRequestLabel in internal/cli), then the latest event. Comment
+// records are never collapsed, and the kept records stay in order. It logs
+// one line per issue naming each agent and how many records it collapsed.
+func collapseIssueRecords(issueKey string, records []issueRecord) []issueRecord {
+	survivor := make(map[dispatchTarget]int)
+	collapsed := make(map[string]int) // agent → records collapsed
+	for i, r := range records {
+		if r.eventType == "comment_added" {
+			continue
+		}
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		j, ok := survivor[target]
+		if !ok {
+			survivor[target] = i
+			continue
+		}
+		collapsed[r.record.Agent]++
+		if preferRecord(r, records[j]) {
+			survivor[target] = i
+		}
+	}
+	if len(collapsed) == 0 {
+		return records
+	}
+
+	kept := make([]issueRecord, 0, len(records))
+	for i, r := range records {
+		target := dispatchTarget{r.record.Agent, r.record.Role, r.record.SourceRepo}
+		if r.eventType == "comment_added" || survivor[target] == i {
+			kept = append(kept, r)
+		}
+	}
+	var counts []string
+	for _, agent := range slices.Sorted(maps.Keys(collapsed)) {
+		counts = append(counts, fmt.Sprintf("%s (%d)", agent, collapsed[agent]))
+	}
+	log.Printf("%s: collapsed duplicate dispatch records this cycle, one run per agent for an issue: %s", issueKey, strings.Join(counts, ", "))
+	return kept
+}
+
+// preferRecord reports whether collapseIssueRecords keeps a, which comes
+// later in the issue's records, over b: a's event added a label and b's did
+// not, or both or neither did and a's event is not older than b's.
+func preferRecord(a, b issueRecord) bool {
+	aAdded := a.eventType == "label_changed" && a.labelAction == "added"
+	bAdded := b.eventType == "label_changed" && b.labelAction == "added"
+	if aAdded != bAdded {
+		return aAdded
+	}
+	return !a.at.Before(b.at)
 }
 
 // filterBotEvents removes events from bot accounts, including the

@@ -169,8 +169,11 @@ alphabet and length; fixed code reconstructs the payload as data. Variable
 bridges disable expansion, and creator/HMAC authentication precedes caller
 link logging and credential selection. Non-command note bodies, such as bot
 review notes, are bounded to 270 Unicode characters with a truncation marker,
-the event's `state.labels` to a 1024-byte JSON prefix (fullsend's own
-control labels, `fullsend-fix` and `fullsend-no-fix`, are kept past it),
+the event's `state.labels` to 1024 JSON bytes (fitting lists stay unchanged;
+overflow reserves exact fix stop/opt-in and triage-skip labels, both legacy
+and canonical spellings, plus the smallest valid fix budget; other valid
+budgets and then an ordinary-label prefix fill remaining space, as specified by the
+[dispatch payload contract](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)),
 and each other
 attacker-shaped single string (branch refs, the head_repo/base_repo paths,
 logins, the label name) to a 258-byte JSON prefix — a same-project MR
@@ -2090,8 +2093,9 @@ uploaded JWKS does not.
 
 ## Runner Configuration
 
-Agent jobs run on GitLab CI using the `fullsend-runner` image (see
-[Runner image version](#runner-image-version)) and the
+Agent jobs run on GitLab CI using the `fullsend-runner` image. Control jobs
+(the poll jobs and the webhook dispatcher) use the slim `fullsend-control`
+image (see [Runner image version](#runner-image-version)). Both use the
 tags embedded in the scaffold. Empty tags (`[]`) match untagged runners;
 tagged jobs only match runners that carry those tags.
 
@@ -2160,7 +2164,8 @@ gives the instance's general-purpose shared runners.
 
 Some instances have no usable general-purpose runner pool. For example,
 on GitLab.com Free the shared runners' compute-minute quota can run out
-within days of polling, so projects fall back to the fullsend runner hub (see
+within a month of polling, so projects fall back to the fullsend runner hub
+(see [GitLab.com Free compute minutes](#gitlabcom-free-compute-minutes),
 [#9592](https://github.com/fullsend-ai/fullsend/issues/9592) and
 [#9527](https://github.com/fullsend-ai/fullsend/issues/9527)). On those
 instances, run a separate lightweight control fleet without the sandbox
@@ -2237,17 +2242,37 @@ README.
 
 ### Runner image version
 
-The poll, webhook dispatcher, and agent jobs
-(`.gitlab/ci/fullsend-poll.yml`, `.gitlab/ci/fullsend-dispatcher.yml`,
-`.gitlab/ci/fullsend-agent.yml`) run
-`ghcr.io/fullsend-ai/fullsend-runner` at a tag rendered from
+The agent job (`.gitlab/ci/fullsend-agent.yml`) runs
+`ghcr.io/fullsend-ai/fullsend-runner`. The control jobs, meaning the poll
+jobs (`.gitlab/ci/fullsend-poll.yml`) and the webhook dispatcher
+(`.gitlab/ci/fullsend-dispatcher.yml`), run the slim
+`ghcr.io/fullsend-ai/fullsend-control` image. Both images are tagged from
 `gitlab.fullsend_ref`, the same ref that selects the CLI the jobs install:
 
-| `gitlab.fullsend_ref` | Runner image tag |
-|---|---|
-| A release, `vX.Y.Z` (the default: install writes the CLI's release here) | `X.Y.Z`, the image published for that release |
-| Unset, with a locally built CLI | `latest`, which moves only when a release is published (the jobs also install the latest release CLI) |
-| A branch such as `main`, or an untagged commit SHA | `dev`, which is rebuilt from `main` |
+| `gitlab.fullsend_ref` | Agent job image | Control job image |
+|---|---|---|
+| A release, `vX.Y.Z` (the default: install writes the CLI's release here) | `fullsend-runner:X.Y.Z`, the image published for that release | `fullsend-control:X.Y.Z` |
+| Unset, with a locally built CLI | `fullsend-runner:latest`, which moves only when a release is published (the jobs also install the latest release CLI) | `fullsend-runner:latest`, because no release has published `fullsend-control:latest` yet. It exists only from v0.60.0, the first release that publishes the control image |
+| A branch such as `main`, or an untagged commit SHA | `fullsend-runner:dev`, which is rebuilt from `main` | `fullsend-runner:dev`, because these pins build the CLI from source, which needs the Go toolchain that only the runner image has |
+
+Control jobs also keep the runner image, at the same tag, when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`.
+Those control jobs can land on the sandbox runners (the
+[GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
+custom executor), which read the OpenShell version from every job's image
+and accept only the runner image. `repos install` already warns about this
+tag setup (see [Runner Configuration](#runner-configuration)). If your
+sandbox runners also run untagged jobs and `gitlab.control_runner_tags` is
+unset, give the control jobs a tag that only your general-purpose runners
+carry.
+
+The control image holds only what the control jobs use: the same `fullsend`
+binary as the runner image of that release, `bash`, `curl`, `jq`, `git`, and
+CA certificates. It has no ML scanner model, Go toolchain, gcloud, or
+OpenShell CLI, so it is a small fraction of the runner image's size. That
+matters wherever runners pull images cold: GitLab.com shared runners start
+every job on a fresh machine, so every poll job pulls its image. It also
+means the jobs that hold the Poller credential run much less software.
 
 A release-pinned project therefore keeps its OpenShell, `gh`, gitleaks,
 pre-commit, Go, and gcloud versions until you change `gitlab.fullsend_ref`;
@@ -2283,9 +2308,54 @@ SHA.
 
 Use a CLI newer than v0.51.0 to install or upgrade. Earlier CLIs do not render
 the image tag, so they would commit the unrendered placeholder, which is not a
-valid image tag. The `:dev` rewrite for templates fetched from an older pin
-applies to releases from v0.32.0, the first release that published a runner
-image.
+valid image tag. Likewise, use a CLI at v0.60.0 or later to install or
+upgrade to a v0.60.0 or later pin: earlier CLIs render only the runner image
+tag, so they would commit the control image with its placeholder tag. The
+`:dev` rewrite for templates fetched from an older pin applies to releases
+from v0.32.0, the first release that published a runner image. Pins and
+upgrade targets before v0.60.0, the first release that publishes the control
+image, keep running the runner image in their control jobs, whether install
+renders the templates from the CLI or fetches them from the pinned ref.
+
+Existing installs whose committed poll and dispatcher templates still run the
+runner image keep working: trigger activation accepts the runner image in
+control jobs as a legacy form. To move them to the control image:
+
+1. If your runners restrict images, allow
+   `ghcr.io/fullsend-ai/fullsend-control`.
+2. Upgrade the CLI to v0.60.0 or later.
+3. If `gitlab.fullsend_ref` pins a release before v0.60.0, set it to v0.60.0
+   or later. Until you do, the control jobs keep the runner image and
+   `fullsend repos status` reports no drift for them.
+4. Run `fullsend repos install`.
+
+Once the pin is v0.60.0 or later, `fullsend repos status` reports control jobs
+that still run the runner image as content drift, unless a branch or commit
+SHA pin or the runner tag overlap described earlier in this section keeps the
+runner image for them.
+
+### GitLab.com Free compute minutes
+
+GitLab.com Free includes 400 compute minutes per month for shared runners,
+and limits each pipeline schedule to 24 runs per day. With the `fullsend
+slash poll` and `fullsend event poll` schedules at that limit, the poll jobs
+alone use most of that quota:
+
+- With the full runner image, a poll job took about 48 seconds, about
+  30 seconds of it pulling the image: about 38 minutes per day, so the quota
+  lasted about 10 days.
+- With the control image, a poll job is expected to take about 20 seconds:
+  about 16 minutes per day, so the quota lasts about 25 days. Poll jobs use
+  the quota only when they run on the shared runners.
+
+The quota can therefore **still run out within a month**, and once it does,
+every CI job in the namespace fails with `ci_quota_exceeded`, not only
+fullsend's. Any other fullsend job that runs on shared runners (the webhook
+dispatcher, the Jira poll when enabled, or agent jobs) uses the same quota.
+To stay within it, route control jobs to your
+own runners with `gitlab.control_runner_tags` (see
+[Runner Configuration](#runner-configuration)), or disable the schedules and
+use [off-system polling](#off-system-polling).
 
 ### Assigning runners
 

@@ -3,13 +3,13 @@
 Read and write issue content across GitHub, GitLab, and Jira from
 custom agent scripts using `fullsend issues get`,
 `fullsend issues find-duplicates`,
-`fullsend issues create`, `fullsend issues post-comment`,
-`fullsend issues link`, `fullsend issues transition`,
-`fullsend issues add-label`, `fullsend issues remove-label`, and, for Jira
-project components, `fullsend issues list-components`,
-`fullsend issues add-component`, and `fullsend issues remove-component`,
-and, for typed fields, `fullsend issues get-fields` and
-`fullsend issues set-fields`.
+`fullsend issues create`, `fullsend issues move`,
+`fullsend issues post-comment`, `fullsend issues link`,
+`fullsend issues transition`, `fullsend issues add-label`,
+`fullsend issues remove-label`, and, for Jira project components,
+`fullsend issues list-components`, `fullsend issues add-component`, and
+`fullsend issues remove-component`, and, for typed fields,
+`fullsend issues get-fields` and `fullsend issues set-fields`.
 
 ## When to use
 
@@ -31,6 +31,8 @@ commands when:
   bug that blocks a task).
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
+- An agent needs to **move** an issue to another GitHub or GitLab
+  repository.
 - A triage or retro script needs to **add or remove a label** on an issue
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
@@ -584,9 +586,11 @@ an error rather than being silently ignored.
 
 ### Allowed destinations
 
-`issues create` checks the destination against the selected connection's
-`allowed_targets` before it builds a tracker client or sends any request.
-A denied create makes no call to the tracker. The settings are read from
+`issues create`, `issues move`, `issues add-label`, and
+`issues remove-label` check the destination (`--project` or `--target`)
+against the selected connection's `allowed_targets` before they build a
+tracker client or send any request. A denied destination makes no call to
+the tracker. The settings are read from
 the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
 layers over. A connection declared under
 [`connections`](../../reference/config-reference.md#connections), a legacy
@@ -686,6 +690,75 @@ project.
 | `--parent` | Jira only | Parent issue key (e.g. `PROJ-42`) for sub-task creation |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker`, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
+
+## `fullsend issues move`
+
+Moves an issue to another GitHub or GitLab repository by creating a
+copy at the destination and closing the source with a cross-link
+(close-and-recreate). Comments and labels are not copied. Native
+tracker transfers (`--method native`) are not implemented.
+
+```bash
+fullsend issues move \
+  --tracker github \
+  --source acme/widgets#42 \
+  --target acme/gadgets \
+  --fullsend-dir .fullsend
+```
+
+The command prints JSON naming both sides and the method:
+
+```json
+{
+  "source_project": "acme/widgets",
+  "source_number": 42,
+  "dest_project": "acme/gadgets",
+  "dest_number": 7,
+  "dest_url": "https://github.com/acme/gadgets/issues/7",
+  "method": "close-and-recreate"
+}
+```
+
+`--source` is `owner/repo#number`. GitLab uses the full project path,
+including subgroups (`group/subgroup/project#12`). `--target` is the
+destination `owner/repo` (GitLab: the full project path). The source
+and destination must be different repositories.
+
+The destination must be an [allowed destination](#allowed-destinations).
+A denied `--target` exits with status `12` and does not create, comment,
+or close anything. A tracker 403 while creating the destination also
+exits `12`. Failures after the destination exists (comment or close)
+are ordinary errors, not exit `12`.
+
+A private issue is not moved into a public repository. A GitLab
+confidential issue is refused, because destination create cannot
+preserve confidentiality. A GitHub pull request number is refused.
+
+`--dry-run` prints the plan as JSON (`dry_run: true`, no destination
+number or URL) without mutating issues.
+
+The destination issue body and a bot-authored comment on both issues
+record the move with a hidden `<!-- fullsend:move:... -->` marker. The
+marker is also appended to the source issue body right after the
+destination is created, so a later run can finish closing the source
+even if the source comment failed.
+
+Pass the canonical repository name in `--target`. If the destination
+repository resolves to a different name (for example after a rename),
+the move is refused before anything is created.
+
+### Flags
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github` or `gitlab` |
+| `--source` | Yes | Source issue as `owner/repo#number` |
+| `--target` | Yes | Destination repository as `owner/repo`. Must be an [allowed destination](#allowed-destinations) |
+| `--method` | No | `close-and-recreate` (default). `native` is not implemented |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
+| `--token` | No | API token (default: env var per tracker) |
+| `--dry-run` | No | Print the plan as JSON without moving the issue |
+| `--fullsend-dir` | GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
 
 ## `fullsend issues post-comment`
 
@@ -1029,7 +1102,8 @@ update.
 
 Name each field with a repeated `--field` flag. `get-fields` takes `NAME`
 or `NAME:TYPE`. `set-fields` takes `NAME:TYPE=VALUE`. Quote each flag so
-the shell keeps spaces.
+the shell keeps spaces. Write the type as `string/select` to require a
+single-select field (see [Field contract](#field-contract)).
 
 ```bash
 fullsend issues set-fields \
@@ -1037,7 +1111,7 @@ fullsend issues set-fields \
   --tracker jira \
   --number 42 \
   --field "RICE Score:number=12.5" \
-  --field "Confidence:string=High"
+  --field "Confidence:string/select=High"
 
 fullsend issues get-fields \
   --fullsend-dir .fullsend \
@@ -1118,12 +1192,27 @@ rather than reporting an unchecked value as valid.
   as a `string` that holds the option's value. `set-fields` needs a type
   for each field. Without one, `get-fields` uses the field's own type. A
   type the field cannot hold is a validation error.
+- **Requiring a single select.** A single-select field and a text field
+  are both read and written as `string`, so `NAME:string` accepts either.
+  Write the type as `string/select`, for example
+  `--field "Confidence:string/select=100% (High)"`, to require a
+  single-select field (on Jira, a field of schema type `option`). The
+  value is still the option's value as a string, and it must be an
+  allowed option. A field that is not a single select fails with `16`
+  before anything is written, even when it is named by ID. On Jira,
+  `string/select` also picks the one single-select field among custom
+  fields that share the name, such as a text and a select field both
+  named `Confidence`. If several single-select custom fields share the
+  name, the name is still ambiguous. A native Jira field still wins over
+  custom fields of the same name, and fails with `16` if it is not a
+  single select. `/select` needs the `string` type, and hidden fields
+  cannot use it. Without `/select`, `string` behaves as before.
 - **The `--field` syntax.** In `NAME:TYPE=VALUE`, the name and type come
   before the first `=`, split at the last colon, so a name may contain
   colons but not `=`. The value is everything after the first `=`, so it
-  may contain `=`, colons, and commas. In `get-fields`, the text after the
-  last colon is taken as the type only when it is `string`, `number`, or
-  `date`.
+  may contain `=`, colons, and commas. `TYPE` is `string`, `number`,
+  `date`, or `string/select`. In `get-fields`, the text after the last
+  colon is taken as the type only when it is one of these.
 - **One kind of storage per call.** By default the fields are visible:
   fields the tracker shows. `--hidden` uses fullsend's hidden storage for
   every field of the call instead. A call is never a mix of the two. The
@@ -1161,6 +1250,8 @@ rather than reporting an unchecked value as valid.
   them holds the type, the name is still ambiguous. If none does, the
   command fails with a type error. Both fail with `16`. A field ID
   always selects exactly that field, and its type is still checked.
+  `string/select` narrows the same way, keeping only single-select
+  fields.
 
 ### Storage by tracker
 
@@ -1277,7 +1368,7 @@ URL environment fallbacks, selects the GitLab instance.
 | `12` | Denied: the project or repository is not in `allowed_targets`, the tracker does not report the issue's project or repository, the `--github-project` owner is not allowed, or the tracker refuses access (HTTP 403, a GitHub `FORBIDDEN` error, or a GitLab permission refusal) |
 | `14` | Not supported: the tracker or client has no field support, or GitLab offers no custom fields for the issue |
 | `15` | Field not defined: a tracker administrator must define it first. No Jira field has the name, or the field is not on the issue's edit screen; no GitHub issue field (organization administrator) or project field (project administrator) has the name; no GitLab custom field with the name is active and enabled for issues |
-| `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, an ambiguous or repeated name, a value Jira or GitLab rejects, or a malformed GitHub or GitLab hidden block |
+| `16` | Validation error: a malformed `--field`, a malformed value, a select value the field doesn't allow, a type the field can't hold, a field that is not a single select when `string/select` requires one, an ambiguous or repeated name, a value Jira or GitLab rejects, or a malformed GitHub or GitLab hidden block |
 | `1` | Any other failure, such as a missing issue, a GitHub issue that is not an item of the `--github-project` project, or a network error |
 
 The exit codes are the stable interface. The text of error messages, including
@@ -1290,6 +1381,14 @@ These commands, with Jira, GitHub, and GitLab support, first ship in the
 release after `v0.59.0`. Agents that call them need that fullsend CLI
 version or later. `fullsend issues get --fields` is unchanged.
 
+The `string/select` type ships in the same release. A build without it
+cannot enforce the constraint and fails closed instead. Its `set-fields`
+rejects `string/select` as an invalid type (exit `16`) and writes
+nothing. Its `get-fields` takes the whole text as the field name, so the
+field is not found (exit `15`). Agents that pass `string/select` need the
+first fullsend release after `v0.59.0` or later, or a development build
+that includes the type.
+
 ### Flags
 
 | Flag | Required | Description |
@@ -1299,7 +1398,7 @@ version or later. `fullsend issues get --fields` is unchanged.
 | `--github-project` | No (GitHub only) | `OWNER/NUMBER` of a GitHub Project whose fields are the visible fields, instead of the repository's native issue fields |
 | `--number` | Yes, unless `--from-url` | Issue number |
 | `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
-| `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, or `date`. Commas in a value do not split it |
+| `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, `date`, or `string/select` (a string that must be a single-select field). Commas in a value do not split it |
 | `--hidden` | No | Use hidden storage instead of visible tracker fields, for every field of the call |
 | `--token` | No | GitHub or GitLab token override (GitLab default: `GITLAB_TOKEN`). Not accepted for Jira, which reads its credentials from the environment |
 | `--fullsend-dir` | No | Path to the `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the connection settings (for GitLab, the instance `base_url`) |
@@ -1471,8 +1570,8 @@ is posted. To recover:
 | `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
 | `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
-| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `add-label`, and `remove-label` always allow, and its instance (default `https://github.com`) |
-| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `add-label`, and `remove-label` always allow, and its instance |
+| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance (default `https://github.com`) |
+| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance |
 
 Jira site and project settings are never read from the environment; see
 [Jira connection settings](#jira-connection-settings).

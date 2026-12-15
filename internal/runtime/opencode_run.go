@@ -230,7 +230,9 @@ func buildOpenCodeRunCommand(params RunParams, agentName string, trustedEnv open
 	prelude = append(prelude,
 		// .env is read as data, never sourced (envDataLoad, #8574): no line
 		// of it or of an .env.d file runs as shell, and untrusted launch
-		// controls and read-only pins are never taken from it.
+		// controls (including GOOGLE_SDK_NODE_LOGGING, NODE_DEBUG and
+		// BUN_CONFIG_VERBOSE_FETCH) and read-only pins are never taken
+		// from it.
 		"&& "+envDataLoad(envFile, openCodeLaunchEnvDataDrop...),
 		// .env is agent-writable: re-pin config exports, unset injected
 		// overrides, and
@@ -537,9 +539,17 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 			return -1, fmt.Errorf("opencode run: uploading retry prompt: %w", err)
 		}
 	}
+
+	// OpenCode's stderr goes to the job log, or at quiet to the stderr file;
+	// mask credentials on the way (stderr_redact.go). The fallback watcher
+	// stays outside so it matches its marker on the raw text. The flush is
+	// deferred after endAgentStderr, so it runs first, before the file is
+	// closed.
 	agentStderr, endAgentStderr := openAgentStderr(params, printer)
 	defer endAgentStderr()
-	fallback := &openCodeFallbackWatcher{w: agentStderr}
+	stderrW := newStderrRedactingWriter(agentStderr)
+	defer func() { _ = stderrW.Flush() }()
+	fallback := &openCodeFallbackWatcher{w: stderrW}
 	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, fallback)
 	if err != nil {
 		return -1, err
@@ -620,6 +630,7 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 	stall.stop()
 
 	waitErr := execCmd.Wait()
+	_ = stderrW.Flush()
 	exitCode := -1
 	if execCmd.ProcessState != nil {
 		exitCode = execCmd.ProcessState.ExitCode()

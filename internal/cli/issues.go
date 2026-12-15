@@ -62,6 +62,7 @@ FULLSEND_JIRA_CLIENT_SECRET.`,
 	cmd.AddCommand(newIssuesGetCmd())
 	cmd.AddCommand(newIssuesFindDuplicatesCmd())
 	cmd.AddCommand(newIssuesCreateCmd())
+	cmd.AddCommand(newIssuesMoveCmd())
 	cmd.AddCommand(newIssuesPostCommentCmd())
 	cmd.AddCommand(newIssuesLinkCmd())
 	cmd.AddCommand(newIssuesTransitionCmd())
