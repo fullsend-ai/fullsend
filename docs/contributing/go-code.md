@@ -740,7 +740,12 @@ entry, and the symptom only appears on user repositories after
   `FULLSEND_DISPATCH_SECRET` through `seedGitLabPollState`, not through
   `managedVarsForForge`. Anything added by a similar out-of-band path
   needs a cleanup entry too, and needs naming in the parity test, which
-  cannot discover it. On GitHub, `convergeTraceSigningKey` writes
+  cannot discover it. On GitHub, `convergeJiraPoll` writes
+  `FULLSEND_DISPATCH_SECRET` for managed direct Jira polling and records the
+  timestamp of a confirmed creation in `FULLSEND_DISPATCH_SECRET_CREATED_AT`.
+  `removeOwnedGitHubDispatchSecret` removes the recorded key if the live
+  metadata matches. `TestGitHubDispatchSecretOwnership` covers this lifecycle.
+  `convergeTraceSigningKey` writes
   `FULLSEND_TRACE_SIGNING_KEY` and `FULLSEND_TRACE_SIGNING_KEY_ID`
   ([ADR 0154](../ADRs/0154-correlate-work-item-and-behaviour-scenario-traces.md))
   outside both builders; `uninstallSecrets` and `uninstallVariables` delete
