@@ -974,12 +974,17 @@ comment that fullsend then has to remove: deleting an already-posted comment
 still leaves the GitHub notification pointing at it.
 
 In `enabled` mode, the merged comment lifecycle (#9335) removes the start
-comment on purpose when the agent posts a result: the run's terminal status
-is merged into that result comment, so the thread keeps one comment per run.
-The GitHub notification for the start comment then points at a removed
-comment — the accepted trade-off of one comment per run, made for readers of
-the thread over the notification stream. `on_failure` avoids that trade-off
-by suppressing the start comment up front for runs that can only fail.
+comment on purpose in two cases: when the agent posts a result — the run's
+terminal status is merged into that result comment, so the thread keeps one
+comment per run — and on every separate completion, for all agents, not only
+review runs: a run whose activity was pushed past its start (a human comment,
+a run with no result comment of its own) posts its completion as a new
+comment and removes the start so no non-terminal marker of the run survives
+orphaned-status reconciliation. The GitHub notification for the start comment
+then points at a removed comment — the accepted trade-off of one comment per
+run, made for readers of the thread over the notification stream. `on_failure`
+avoids that trade-off by suppressing the start comment up front for runs that
+can only fail.
 
 In `enabled` mode, a hard crash or cancellation that happens before the agent
 could post anything at all is also surfaced after the fact: a post-job cleanup
