@@ -315,7 +315,7 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 				"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
 				"EVENT_ACTOR": "writer", "EVENT_SENDER_LOGIN": "closer",
 				"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
-				"PR_DRAFT": "true",
+				"ORG_NAME": "acme", "PR_DRAFT": "true",
 			},
 			eventName: "pull_request",
 		},

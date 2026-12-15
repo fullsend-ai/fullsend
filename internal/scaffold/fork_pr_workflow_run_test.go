@@ -615,7 +615,7 @@ func TestDetermineStageOtherEventsUnchangedByWorkflowRun(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"same-repo opened", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_ACTOR": "writer"}, "review"},
+		{"same-repo opened", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_ACTOR": "writer", "ORG_NAME": "acme"}, "review"},
 		{"same-repo closed by write", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "closed", "PR_USER_LOGIN": "outsider", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_SENDER_LOGIN": "writer", "EVENT_ACTOR": "writer"}, "retro"},
 		{"fork on pull_request is still skipped", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "fork/widgets", "PR_BASE_REPO": "acme/widgets"}, ""},
 		{"/fs-review on a PR", map[string]string{"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created", "COMMENT_BODY": "/fs-review", "COMMENT_USER_LOGIN": "triager", "COMMENT_USER_TYPE": "User", "ISSUE_IS_PR": "true"}, "review"},

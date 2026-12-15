@@ -637,9 +637,16 @@ jobs:
                   # A draft PR's author is not asking for review yet, so
                   # opening or pushing to a draft does not start one (#1715).
                   # ready_for_review, the ready-for-review label and
-                  # /fs-review still do. These are the default rules; a
-                  # CEL trigger can still select review for a draft.
-                  if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]]; then
+                  # /fs-review still do. The fix bot's own push is exempt,
+                  # so a fix loop that a forced review started on a draft
+                  # runs to completion instead of dying after one round.
+                  # These are the default rules; a CEL trigger can still
+                  # select review for a draft.
+                  FIX_BOT="${ORG_NAME}-fix[bot]"
+                  SHARED_FIX_BOT="fullsend-ai-fix[bot]"
+                  CUSTOM_FIX_BOT="${FULLSEND_APP_SET:+${FULLSEND_APP_SET}-fix[bot]}"
+                  if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]] \
+                    && [[ "${EVENT_ACTOR:-}" != "${FIX_BOT}" && "${EVENT_ACTOR:-}" != "${SHARED_FIX_BOT}" && "${EVENT_ACTOR:-}" != "${CUSTOM_FIX_BOT}" ]]; then
                     echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it."
                   elif [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
                     STAGE="review"

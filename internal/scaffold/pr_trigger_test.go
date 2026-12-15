@@ -284,6 +284,7 @@ func TestDetermineStagePullRequest(t *testing.T) {
 			"PR_HEAD_REPO": headRepo, "PR_BASE_REPO": "acme/widgets",
 			"EVENT_ACTOR": "someone", "EVENT_SENDER_LOGIN": "closer",
 			"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
+			"ORG_NAME": "acme",
 		}
 	}
 	privateRepo := pr("pull_request_target", "labeled", "ready-for-review", "acme/widgets")
@@ -301,7 +302,8 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botOpened := pr("pull_request", "opened", "", "acme/widgets")
 	botOpened["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botOpened["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
-	// A draft PR is reviewed only once its author asks for it (#1715).
+	// A draft PR is reviewed only once its author asks for it, or the fix
+	// bot pushes to continue a forced loop (#1715).
 	draft := func(event, action, label string) map[string]string {
 		env := pr(event, action, label, "acme/widgets")
 		env["PR_DRAFT"] = "true"
@@ -310,6 +312,13 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botDraft := draft("pull_request", "opened", "")
 	botDraft["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	// The fix bot's synchronize is a fix loop's own push: it must route
+	// review even on a draft, under every bot identity.
+	fixBotDraft := draft("pull_request", "synchronize", "")
+	fixBotDraft["EVENT_ACTOR"] = "acme-fix[bot]"
+	appSetFixDraft := draft("pull_request", "synchronize", "")
+	appSetFixDraft["EVENT_ACTOR"] = "acme-apps-fix[bot]"
+	appSetFixDraft["FULLSEND_APP_SET"] = "acme-apps"
 	cases := []struct {
 		name      string
 		env       map[string]string
@@ -342,6 +351,10 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"draft synchronize", draft("pull_request", "synchronize", ""), "", false},
 		{"draft opened by a bot", botDraft, "", false},
 		{"pull_request_target draft synchronize", draft("pull_request_target", "synchronize", ""), "", true},
+		// The fix bot's push is exempt from the draft skip: a fix loop that
+		// a forced review started on a draft runs to completion.
+		{"fix bot push to a draft", fixBotDraft, "review", false},
+		{"fix bot push to a draft via an app set", appSetFixDraft, "review", false},
 		{"draft marked ready for review", draft("pull_request", "ready_for_review", ""), "review", false},
 		{"draft ready-for-review label", draft("pull_request", "labeled", "ready-for-review"), "review", false},
 		// A non-routing label on a draft routes nothing: the labeled arm has
