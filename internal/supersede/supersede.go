@@ -70,18 +70,18 @@ func unscopedMarker(marker string) (base string, scoped bool) {
 }
 
 // resultMarkerFoldMatch returns the body test Minimize applies for
-// marker: MarkerStartsLine's exact match for a plain marker (today's
-// rule), and a family match for a run-scoped marker (#10277,
-// "<!-- fullsend:review-agent:<runID> -->" is the scoped form of
-// "<!-- fullsend:review-agent -->"): the comments a scoped result
+// marker: MarkerStartsLine's exact match plus the marker's run-scoped
+// family (#10277, "<!-- fullsend:review-agent:<runID> -->" is the scoped
+// form of "<!-- fullsend:review-agent -->"): the comments a result
 // supersedes were posted by earlier runs of the same bot under their own
 // run IDs, or by older CLIs under the plain marker, so the fold reaches
-// the whole marker family — the exact scoped form and the plain base
-// first, then any run's scoped form.
+// the whole marker family whether the new comment carries the plain form
+// or this run's scoped one — the exact form first, then the plain base,
+// then any run's scoped form.
 func resultMarkerFoldMatch(marker string) func(body string) bool {
 	base, scoped := unscopedMarker(marker)
 	if !scoped {
-		return func(body string) bool { return MarkerStartsLine(body, marker) }
+		base = marker
 	}
 	scopedFamily := regexp.MustCompile(
 		"(?m)^" + regexp.QuoteMeta(strings.TrimSuffix(base, fullsendMarkerCloser)) +

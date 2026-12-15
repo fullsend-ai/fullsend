@@ -26,6 +26,11 @@ const (
 	testReviewResultBody   = "<!-- fullsend:review-agent -->\n**Review findings**\n\n- high: the parser drops unknown flags"
 	testOpenThreadsBody    = "<!-- fullsend:review-open-threads -->\n**Open threads**\n\n- none"
 	testPreferredMarker    = "<!-- fullsend:review-agent -->"
+	// reviewRunMarkerBase is the base form of the separate run marker the
+	// review door posts beside the plain review marker in CI
+	// (cli.reviewRunIDMarkerBase); scoped with a run ID it names the run a
+	// comment was posted under (#9335).
+	reviewRunMarkerBase = "<!-- fullsend:review-run -->"
 )
 
 // postReviewRunResults posts the review run's three result comments after

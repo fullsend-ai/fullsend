@@ -28,25 +28,56 @@ func TestRunScopedMarker(t *testing.T) {
 	}
 }
 
-// isRunScopedMarkerForm accepts any run ID's scoped form of the base
-// marker — and nothing else: Jira stores the marker a posting door chose
-// verbatim, so a lookup by the base marker must still find a scoped copy
-// (#10277).
-func TestIsRunScopedMarkerForm(t *testing.T) {
+// UnscopeMarker splits a run-scoped marker into its plain base — and
+// nothing else: Jira stores the marker a posting door chose verbatim, so
+// a lookup must compare whole marker families, which starts from the base
+// (#10277, #9335). RunScopeIn finds the scope a text carries, and
+// ForeignRunScope reports a scope that belongs to another run.
+func TestUnscopeMarkerAndRunScopeIn(t *testing.T) {
 	const base = "<!-- fullsend:review-agent -->"
 	cases := []struct {
-		candidate string
-		want      bool
+		marker     string
+		wantBase   string
+		wantScoped bool
 	}{
-		{"<!-- fullsend:review-agent:123 -->", true},
-		{"<!-- fullsend:review-agent:run-42 -->", true},
-		{base, false},
-		{"<!-- fullsend:review-agent:weird id -->", false},
-		{"<!-- fullsend:review-agent: -->", false},
-		{"<!-- fullsend:review-skip -->", false},
-		{"<!-- fullsend:review-agent-extras:123 -->", false},
+		{"<!-- fullsend:review-agent:123 -->", base, true},
+		{"<!-- fullsend:review-agent:run-42 -->", base, true},
+		{base, base, false},
+		{"<!-- fullsend:review-agent:weird id -->", "<!-- fullsend:review-agent:weird id -->", false},
+		{"<!-- fullsend:review-agent: -->", "<!-- fullsend:review-agent: -->", false},
+		{"<!-- fullsend:review-skip -->", "<!-- fullsend:review-skip -->", false},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, isRunScopedMarkerForm(tc.candidate, base), "candidate %q", tc.candidate)
+		gotBase, gotScoped := UnscopeMarker(tc.marker)
+		assert.Equal(t, tc.wantBase, gotBase, "marker %q", tc.marker)
+		assert.Equal(t, tc.wantScoped, gotScoped, "marker %q", tc.marker)
 	}
+
+	// RunScopeIn reads the scope a text carries, or none for the plain form.
+	scope, ok := RunScopeIn("noise "+RunScopedMarker(base, "run-7")+" trailing", base)
+	assert.True(t, ok)
+	assert.Equal(t, "run-7", scope)
+	_, ok = RunScopeIn("a plain "+base+" body", base)
+	assert.False(t, ok, "the plain base form carries no scope")
+	_, ok = RunScopeIn("<!-- fullsend:review-agent-extras:123 -->", base)
+	assert.False(t, ok, "a different marker that shares the stem never matches")
+
+	// ForeignRunScope fires on another run's scoped form of any marker
+	// the doors scope — built-in or custom — and on nothing else.
+	assert.True(t, ForeignRunScope("<!-- fullsend:triage-agent:run-4056 -->\nbody", "run-42"))
+	assert.True(t, ForeignRunScope("<!-- fullsend:custom-agent:run-A -->\nbody", "run-42"),
+		"a custom agent's foreign scoped form is refused like a built-in's")
+	assert.True(t, ForeignRunScope("<!-- fullsend:post_review:run-A -->\nbody", "run-42"),
+		"an underscored marker name is door-accepted, so its foreign scoped form is refused too")
+	assert.True(t, ForeignRunScope("<!-- fullsend:PostReview:run-A -->\nbody", "run-42"),
+		"an uppercase marker name is door-accepted, so its foreign scoped form is refused too")
+	assert.True(t, ForeignRunScope("<!-- fullsend:risk-assessment:run-R -->\nbody", "run-42"),
+		"the risk assessment is door-scoped in CI, so another run never claims it")
+	assert.False(t, ForeignRunScope("<!-- fullsend:triage-agent:run-42 -->\nbody", "run-42"))
+	assert.False(t, ForeignRunScope("<!-- fullsend:triage-agent -->\nbody", "run-42"),
+		"the plain marker keeps the legacy positional rule")
+	assert.False(t, ForeignRunScope("<!-- fullsend:review-diff-hash:abc123 -->\nbody", "run-42"),
+		"a content-payload marker never counts as a run scope")
+	assert.False(t, ForeignRunScope("<!-- fullsend:review-findings-v2:abc123 -->\nbody", "run-42"),
+		"a findings projection id is a content payload, not a run ID")
 }

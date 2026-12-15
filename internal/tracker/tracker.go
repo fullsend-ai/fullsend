@@ -204,6 +204,27 @@ type Comment struct {
 	// display names when these are empty.
 	AuthorID string
 	EditorID string
+	// StatusProp reports whether the tracker's own bookkeeping — not the
+	// body — identifies this comment as a run-status comment: Jira fills
+	// it from the fullsend agent-status comment entity property, or from
+	// the legacy body layout for pre-property comments, exactly what
+	// JiraClient.IsStatusComment reports for the comment. It is filled
+	// where the comment is converted (fromJiraComment), so a scan that
+	// already listed the comments reads it instead of one API call per
+	// candidate (#9335). It is false for trackers whose status markers
+	// live in the body (GitHub/GitLab); their callers scan the body.
+	StatusProp bool
+	// StoredMarker is the sticky marker a posting door stored on the
+	// comment outside its body (a Jira comment entity property), exactly
+	// as the door chose it — run scope included — or "" when the comment
+	// carries none. It is filled where the comment is converted
+	// (fromJiraComment) so timeline analysis reads it as part of the
+	// run-affine claim text without a second listing per candidate
+	// (#9335); a comment with no stored marker keeps the legacy
+	// body-embedded marker, which the claim still reads from the body, so
+	// "" never hides a legacy claim. It is always "" for trackers whose
+	// markers live in the body.
+	StoredMarker string
 }
 
 // EditorIdentityMissing is the EditorID value for a comment whose
@@ -310,12 +331,25 @@ type TitleSearcher interface {
 // StatusCommentClient is an optional capability for trackers that can store
 // run-status identity and lifecycle state outside the visible comment body.
 // Jira implements this with comment entity properties. Trackers without this
-// capability keep using invisible HTML markers in comment bodies.
+// capability keep using invisible HTML markers in comment bodies. A client
+// with this capability also fills Comment.StatusProp for every comment it
+// lists, which is what timeline analysis reads per candidate — the scan
+// never re-queries the tracker one comment at a time (#9335).
 type StatusCommentClient interface {
 	CreateStatusComment(ctx context.Context, project string, number int, body Body, marker string, terminal bool) (*Comment, error)
 	UpdateStatusComment(ctx context.Context, project string, number int, commentID string, body Body, marker string, terminal bool) error
-	FindStatusComment(ctx context.Context, project string, number int, marker string) (comment *Comment, terminal bool, err error)
-	IsStatusComment(ctx context.Context, project string, number int, commentID string) (bool, error)
+	FindStatusComments(ctx context.Context, project string, number int, marker string) ([]StatusCommentMatch, error)
+}
+
+// StatusCommentMatch is one comment whose run-status bookkeeping carries
+// the marker FindStatusComments asked for, with the terminal state that
+// bookkeeping records. The reconciler resolves a run's state within the
+// whole group rather than the first match: a terminal match means the run
+// reached its end, and a non-terminal match beside it is a stale start to
+// clean up, never an interruption to report (#9335).
+type StatusCommentMatch struct {
+	Comment  Comment
+	Terminal bool
 }
 
 // SupersededMinimizer is an optional capability for trackers that can fold

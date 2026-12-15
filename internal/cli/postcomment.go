@@ -37,14 +37,23 @@ itself never edits a comment in place; when the run that posted it
 completes, its status merges into that comment (one comment per run)
 when the run's start comment was posted and this comment is an
 eligible result; otherwise (suppressed start comment, later activity
-pushing past the start with no result posted, a review run whose review
-comment never posted, or a Jira review run) completion appears as its own
+pushing past the start with no result posted, or a review run whose review
+comment never posted) completion appears as its own
 comment.
 There are no collapsed "Previous run" sections — the thread itself is
 the history.
 
 The --marker flag identifies this agent's comments. Each agent should
-use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
+use a unique marker (e.g. "<!-- fullsend:triage-agent -->"). In CI the
+posted comment carries the marker scoped with the run's CI run ID
+("<!-- fullsend:triage-agent:<GITHUB_RUN_ID> -->"), so a later run of
+the same bot can tell its own result from this one's; outside CI the
+plain marker is posted. Lookups that match the marker (the GitHub
+minimize of superseded results) accept the whole marker family: the
+plain form and every run-scoped form of it. The status merge's claim
+is narrower for a run whose result marker the runner names (review,
+triage, prioritize): it merges into its own scoped form or the plain
+legacy form, never another run's scoped form.
 
 On GitHub, once the new comment is posted, this identity's earlier
 comments with the same marker are minimized as outdated (collapsed,
@@ -86,7 +95,13 @@ The --result flag accepts a file path or "-" for stdin.`,
 			printer.Header("Post Comment")
 
 			cfg := sticky.Config{
-				Marker:             marker,
+				// The door scopes the marker with the CI run ID so the
+				// run's completion can tell its own result from another
+				// run's (#9335); outside CI the plain marker keeps the
+				// legacy positional rules. MinimizeSuperseded keys on the
+				// marker the caller passed: the fold matches the whole
+				// marker family either way.
+				Marker:             scopedDoorMarker(marker, os.Getenv),
 				DryRun:             dryRun,
 				MinimizeSuperseded: supersedingResultMarkers[marker],
 			}

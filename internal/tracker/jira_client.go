@@ -615,16 +615,34 @@ func fenceOpener(line string) (ch byte, run int, ok bool) {
 	return c, n, true
 }
 
-// FindStatusComment implements StatusCommentClient. Property lookup is the
+// FindStatusComment returns the first comment FindStatusComments matches
+// by marker, with its terminal state — the one-comment form of the group
+// scan, for callers that need only the first match. The reconciler uses
+// the group form so a run's state is resolved within all of its comments
+// (#9335).
+func (c *JiraClient) FindStatusComment(ctx context.Context, project string, number int, marker string) (*Comment, bool, error) {
+	matches, err := c.FindStatusComments(ctx, project, number, marker)
+	if err != nil || len(matches) == 0 {
+		return nil, false, err
+	}
+	return &matches[0].Comment, matches[0].Terminal, nil
+}
+
+// FindStatusComments implements StatusCommentClient. Property lookup is the
 // primary path; visible-body scanning keeps pre-property comments compatible.
 // The body scan only considers comments with no fullsend property whose
-// body opens with marker (see legacyMarkdown and hasLegacyMarker).
-func (c *JiraClient) FindStatusComment(ctx context.Context, project string, number int, marker string) (*Comment, bool, error) {
+// body opens with marker (see legacyMarkdown and hasLegacyMarker). Every
+// comment whose bookkeeping carries marker is returned, oldest first
+// within each phase, so the caller resolves the run's state within the
+// whole group (#9335): a merged result made terminal and a start comment
+// a hard kill left non-terminal can both carry the marker.
+func (c *JiraClient) FindStatusComments(ctx context.Context, project string, number int, marker string) ([]StatusCommentMatch, error) {
 	key := issueKey(project, number)
 	comments, err := c.jira.ListComments(ctx, key)
 	if err != nil {
-		return nil, false, wrapNotFound(err)
+		return nil, wrapNotFound(err)
 	}
+	var matches []StatusCommentMatch
 	for i := range comments {
 		for _, prop := range comments[i].Properties {
 			if prop.Key != statusPropertyKey {
@@ -632,24 +650,34 @@ func (c *JiraClient) FindStatusComment(ctx context.Context, project string, numb
 			}
 			var stored statusCommentProperty
 			if json.Unmarshal(prop.Value, &stored) == nil && stored.Marker == marker {
-				result := fromJiraComment(comments[i])
-				return &result, stored.Terminal, nil
+				matches = append(matches, StatusCommentMatch{
+					Comment:  fromJiraComment(comments[i]),
+					Terminal: stored.Terminal,
+				})
 			}
 		}
 	}
 	for i := range comments {
 		if body, ok := legacyMarkdown(comments[i]); ok && hasLegacyMarker(body, marker) {
-			result := fromJiraComment(comments[i])
-			return &result, strings.Contains(body, "fullsend:status:terminal"), nil
+			matches = append(matches, StatusCommentMatch{
+				Comment:  fromJiraComment(comments[i]),
+				Terminal: strings.Contains(body, "fullsend:status:terminal"),
+			})
 		}
 	}
-	return nil, false, nil
+	return matches, nil
 }
 
-// IsStatusComment implements StatusCommentClient. The legacy body check keeps
-// timeline analysis correct while older marker-bearing comments are present.
-// It only matches a comment with no fullsend property whose body opens with
-// a status marker, so agent text that quotes one is not counted.
+// IsStatusComment reports whether the comment is a run-status comment by
+// Jira's own bookkeeping: a fullsend agent-status comment entity property,
+// or the legacy body layout for pre-property comments (isStatusComment,
+// the same reduction fromJiraComment fills into Comment.StatusProp, so
+// the one-comment lookup and the listed form cannot drift). Timeline
+// analysis reads the listed form and never calls this, so a completion
+// costs one comment listing for the whole scan, not one per candidate
+// (#9335). The legacy body check only matches a comment with no fullsend
+// property whose body opens with a status marker, so agent text that
+// quotes one is not counted.
 func (c *JiraClient) IsStatusComment(ctx context.Context, project string, number int, commentID string) (bool, error) {
 	key := issueKey(project, number)
 	comments, err := c.jira.ListComments(ctx, key)
@@ -660,15 +688,26 @@ func (c *JiraClient) IsStatusComment(ctx context.Context, project string, number
 		if comments[i].ID != commentID {
 			continue
 		}
-		for _, prop := range comments[i].Properties {
-			if prop.Key == statusPropertyKey {
-				return true, nil
-			}
-		}
-		body, ok := legacyMarkdown(comments[i])
-		return ok && hasLegacyMarker(body, StatusMarkerOpener), nil
+		return isStatusComment(comments[i]), nil
 	}
 	return false, nil
+}
+
+// isStatusComment is the single reduction that decides whether a Jira
+// comment is a run-status comment: a fullsend agent-status comment entity
+// property, or — only for a comment carrying no fullsend property at all —
+// the legacy body layout, a body that opens with the status marker.
+// fromJiraComment fills the result into Comment.StatusProp for every
+// listed comment and IsStatusComment reads it for one comment, so the
+// scan and the lookup answer identically (#9335).
+func isStatusComment(c jira.Comment) bool {
+	for _, prop := range c.Properties {
+		if prop.Key == statusPropertyKey {
+			return true
+		}
+	}
+	body, ok := legacyMarkdown(c)
+	return ok && hasLegacyMarker(body, StatusMarkerOpener)
 }
 
 // CreateCommentWithMarker creates a comment with the sticky marker
@@ -691,6 +730,29 @@ func (c *JiraClient) CreateCommentWithMarker(ctx context.Context, project string
 	}
 	result := fromJiraComment(*comment)
 	return &result, nil
+}
+
+// stickyMarkerOf returns the sticky marker the posting door stored on c
+// as a comment entity property, exactly as the door chose it — run scope
+// included — or "" when the comment carries no sticky property.
+// fromJiraComment fills the result into Comment.StoredMarker for every
+// listed comment, so timeline analysis reads the run-affine claim text on
+// Jira — where the other trackers read the body — from the listing it
+// already made, with no per-comment call (#9335). A comment with no
+// property keeps the legacy body-embedded marker, which the caller still
+// reads from the body, so "" never hides a legacy claim.
+func stickyMarkerOf(c jira.Comment) string {
+	for _, prop := range c.Properties {
+		if prop.Key != stickyPropertyKey {
+			continue
+		}
+		var stored stickyMarkerProperty
+		if json.Unmarshal(prop.Value, &stored) == nil {
+			return stored.Marker
+		}
+		return ""
+	}
+	return ""
 }
 
 // FindCommentByMarkerProperty returns the first comment that carries
@@ -723,19 +785,25 @@ func (c *JiraClient) FindCommentByMarkerProperty(comments []jira.Comment, marker
 // property whose value decodes and matches marker. Mere presence of the
 // property key, a malformed value, or a different marker is not a match.
 // The stored value is the marker exactly as the posting door chose it,
-// run scope included, so a lookup by the base marker also accepts its
-// run-scoped form "<!-- …:<runID> -->" (#10277); the stored value is
-// never rewritten, so no speculative scope is ever recorded.
+// run scope included, so a lookup accepts the whole marker family — the
+// exact form, the plain base older CLIs stored, and any run's scoped
+// form of it (#10277, #9335); the stored value is never rewritten, so no
+// speculative scope is ever recorded.
 func hasStickyMarkerProperty(c jira.Comment, marker string) bool {
+	markerBase, _ := UnscopeMarker(marker)
 	for _, prop := range c.Properties {
 		if prop.Key != stickyPropertyKey {
 			continue
 		}
 		var stored stickyMarkerProperty
-		if json.Unmarshal(prop.Value, &stored) != nil {
+		if json.Unmarshal(prop.Value, &stored) != nil || stored.Marker == "" {
 			continue
 		}
-		if stored.Marker == marker || isRunScopedMarkerForm(stored.Marker, marker) {
+		if stored.Marker == marker {
+			return true
+		}
+		storedBase, _ := UnscopeMarker(stored.Marker)
+		if storedBase == markerBase && markerBase != "" {
 			return true
 		}
 	}
@@ -834,6 +902,13 @@ func fromJiraComment(c jira.Comment) Comment {
 		AuthorID:  c.Author.AccountID,
 		EditorID:  editorID,
 		CreatedAt: c.Created,
+		// The two fullsend markers live in comment entity properties,
+		// which the listing already carried here: filling them keeps a
+		// timeline scan that listed the comments from re-listing them
+		// once per candidate (#9335), the same reason AuthorID and
+		// EditorID are populated above.
+		StatusProp:   isStatusComment(c),
+		StoredMarker: stickyMarkerOf(c),
 	}
 }
 

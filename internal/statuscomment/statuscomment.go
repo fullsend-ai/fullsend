@@ -106,6 +106,13 @@ type Notifier struct {
 	// preferredResultMarker, when set, names the marker of the comment
 	// this run's status merges into. See SetPreferredResultMarker.
 	preferredResultMarker string
+	// runResultMarker, when set, is the base form of the separate hidden
+	// marker that names the CI run a result comment was posted under —
+	// the review body's "<!-- fullsend:review-run:<runID> -->". The
+	// preferred-marker claim is run-affine through it on the plain form:
+	// a comment carrying another run's run marker is never this run's
+	// merge target (#9335).
+	runResultMarker string
 }
 
 // SetCancellationGuidance sets optional caller-provided text appended to a
@@ -116,21 +123,33 @@ func (n *Notifier) SetCancellationGuidance(guidance string) {
 
 // SetPreferredResultMarker names the marker of the comment this run's
 // status merges into when the run posts several result comments after the
-// start (#9335). The review run sets it to the review marker: its status
-// merges into the review comment itself, and the other comments the run
-// posts — the risk assessment, the open-threads summary — are left exactly
-// as posted. A run without a preferred marker keeps the first-result rule:
-// the bot's first non-status comment after the start is the result.
+// start (#9335). The built-in agents whose post step posts a marked
+// result set it — review, triage, prioritize — so of the comments the
+// run posts, only the one carrying the agent's own result marker is the
+// merge target; a run without a preferred marker keeps the first-result
+// rule: the bot's first non-status comment after the start is the result.
 //
-// The claim is run-affine (#10277): the posting door scopes the marker
-// with the posting run's CI run ID — see claimsPreferredResultMarker —
-// and this run claims only its own scoped form, plus the plain marker
-// older CLIs and non-CI runs post. When no comment after the start
-// carries either, nothing merges and the start-comment rules apply, so a
-// run whose preferred result failed to post — or another run's result —
-// never becomes this run's merge target.
+// The claim is run-affine (#10277, #9335): the posting door scopes the
+// marker with the posting run's CI run ID — see claimsPreferredResultMarker —
+// and this run claims only its own scoped form, plus the plain marker older
+// CLIs and non-CI runs post. When no comment after the start carries
+// either, nothing merges and the start-comment rules apply, so a run whose
+// preferred result failed to post — or another run's result — never becomes
+// this run's merge target.
 func (n *Notifier) SetPreferredResultMarker(marker string) {
 	n.preferredResultMarker = marker
+}
+
+// SetRunResultMarker names the base form of the hidden marker the posting
+// door writes beside the plain result marker to carry the CI run ID (the
+// review door's "<!-- fullsend:review-run:<runID> -->", base
+// "<!-- fullsend:review-run -->"). It only affects a run with a preferred
+// result marker, and only comments that carry the plain form: the run
+// marker's scope ties those to the run that posted them, where the plain
+// marker alone cannot (#9335). A comment with no run marker — an older
+// agents release, a non-CI run — keeps the legacy positional rule.
+func (n *Notifier) SetRunResultMarker(base string) {
+	n.runResultMarker = base
 }
 
 // New creates a Notifier. The runID becomes either an invisible HTML marker
@@ -369,8 +388,8 @@ func (n *Notifier) PostCompletion(ctx context.Context, description, status strin
 //     comment of the same bot after the start bounds the scan: the run
 //     then falls to rule 2, leaving the other run's comments alone.
 //     Which comment counts as the result depends on the run: a run with a
-//     preferred result marker (see SetPreferredResultMarker — the review
-//     run) merges into the comment whose body claims this run's form of
+//     preferred result marker (see SetPreferredResultMarker — the review,
+//     triage and prioritize runs) merges into the comment whose body claims this run's form of
 //     that marker — another run's interleaved result is never chosen
 //     (#10277) — and leaves its other result comments as posted; every
 //     other run merges into its first non-status comment.
@@ -421,7 +440,7 @@ func (n *Notifier) PostCompletionWithDetail(ctx context.Context, description, st
 	body := n.buildCompletionBody(description, status, detail, completionTime)
 
 	if n.startCommentID != "" {
-		result, finalizeInPlace, err := n.analyzeTimeline(ctx)
+		result, finalizeInPlace, startMissing, err := n.analyzeTimeline(ctx)
 		if err != nil {
 			n.warnf("failed to analyze timeline, updating start comment in place: %v", err)
 			if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
@@ -438,16 +457,27 @@ func (n *Notifier) PostCompletionWithDetail(ctx context.Context, description, st
 				n.warnf("failed to rewrite the result comment, updating start comment in place: %v", mergeErr)
 			} else if err := n.client.DeleteComment(ctx, n.project, n.number, n.startCommentID); err != nil {
 				// The merge succeeded, but the start comment could not be
-				// removed.
-				n.warnf("failed to delete start comment after merging the result into it: %v", err)
-				mergeErr = err
+				// removed. A start comment that is already gone is nothing
+				// to clean up (#9335): the merged result stands, so failing
+				// the run's status would log a failed completion for a run
+				// that completed and skip the reaction swap.
+				if tracker.IsNotFound(err) {
+					n.warnf("start comment %s already gone after the merge: %v", n.startCommentID, err)
+				} else {
+					n.warnf("failed to delete start comment after merging the result into it: %v", err)
+					mergeErr = err
+				}
 			}
 			if mergeErr != nil {
 				// The run did not end as one merged comment. Finalize the
 				// start comment so no non-terminal marker of this run
 				// remains for reconcile-status to report as interrupted.
 				if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
-					return fmt.Errorf("updating start comment with completion: %w", err)
+					if tracker.IsNotFound(err) {
+						n.warnf("start comment %s gone before its in-place finalization: %v", n.startCommentID, err)
+					} else {
+						return fmt.Errorf("updating start comment with completion: %w", err)
+					}
 				}
 			}
 		} else if finalizeInPlace {
@@ -463,13 +493,28 @@ func (n *Notifier) PostCompletionWithDetail(ctx context.Context, description, st
 			// (#9335) — for every agent, not only review runs:
 			// ReconcileOrphaned takes the first comment carrying the run
 			// marker, which is the start comment, and would rewrite the
-			// thread of a successfully completed run as interrupted. If the
-			// start comment cannot be removed, finalize it in place for the
-			// same reason.
-			if err := n.client.DeleteComment(ctx, n.project, n.number, n.startCommentID); err != nil {
-				n.warnf("failed to delete start comment after posting a separate completion: %v", err)
-				if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
-					return fmt.Errorf("updating start comment with completion: %w", err)
+			// thread of a successfully completed run as interrupted. A
+			// start comment that is already gone — reported missing by the
+			// timeline, or answered not-found here — is nothing to clean
+			// up: the completion has been posted, so failing the run's
+			// status would log a failed completion for a run that
+			// completed and skip the reaction swap. Otherwise, when the
+			// start comment cannot be removed, finalize it in place for
+			// the same no-non-terminal-marker reason.
+			if !startMissing {
+				if err := n.client.DeleteComment(ctx, n.project, n.number, n.startCommentID); err != nil {
+					if tracker.IsNotFound(err) {
+						n.warnf("start comment %s already gone before its cleanup: %v", n.startCommentID, err)
+					} else {
+						n.warnf("failed to delete start comment after posting a separate completion: %v", err)
+						if err := updateStatusComment(ctx, n.client, n.project, n.number, n.startCommentID, tracker.Body(body), n.marker, true); err != nil {
+							if tracker.IsNotFound(err) {
+								n.warnf("start comment %s gone before its in-place finalization: %v", n.startCommentID, err)
+							} else {
+								return fmt.Errorf("updating start comment with completion: %w", err)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -530,7 +575,7 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 	}
 }
 
-// analyzeTimeline lists comments and determines two things:
+// analyzeTimeline lists comments and determines three things:
 //   - result: the comment the run's status merges into — the bot's first
 //     non-status comment after the start comment, or, for a run with a
 //     preferred result marker (see SetPreferredResultMarker), the comment
@@ -541,6 +586,9 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 //     and also when the status-comment bound below stops the scan, since
 //     finalizing in place is the safe answer there as well (no
 //     non-terminal marker of the run survives for reconcile-status)
+//   - startMissing: the start comment is not on the timeline at all
+//     (deleted externally before this run completed), so the separate-
+//     completion path has nothing to clean up (#9335)
 //
 // Another status comment of the same bot after the start bounds the scan:
 // the comments beyond it belong to that run, not this one, so result is
@@ -554,10 +602,10 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 // edited, last edited — by that account count, and a comment with no
 // account ID never does; otherwise the start comment's Author (a stable
 // login on GitHub/GitLab) is compared as before.
-func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment, finalizeInPlace bool, err error) {
+func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment, finalizeInPlace, startMissing bool, err error) {
 	comments, err := n.client.ListComments(ctx, n.project, n.number)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	startIdx := -1
@@ -569,7 +617,7 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 	}
 	if startIdx < 0 {
 		n.warnf("start comment %s not found on timeline; it may have been deleted externally", n.startCommentID)
-		return nil, false, nil
+		return nil, false, true, nil
 	}
 
 	finalizeInPlace = startIdx == len(comments)-1
@@ -586,7 +634,7 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 		var err error
 		selfID, err = idc.AuthenticatedAccountID(ctx)
 		if err != nil {
-			return nil, false, fmt.Errorf("resolving the authenticated account for timeline analysis: %w", err)
+			return nil, false, false, fmt.Errorf("resolving the authenticated account for timeline analysis: %w", err)
 		}
 		if selfID == "" {
 			// The tracker authenticates by stable account ID but
@@ -596,14 +644,14 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 			// sharing a display name), so fail closed: the caller
 			// finalizes the start comment — the bot's own — in
 			// place (#9335).
-			return nil, false, fmt.Errorf("the authenticated account resolved to an empty account ID for timeline analysis")
+			return nil, false, false, fmt.Errorf("the authenticated account resolved to an empty account ID for timeline analysis")
 		}
 	}
 	if selfID == "" && botUser == "" {
-		return nil, finalizeInPlace, nil
+		return nil, finalizeInPlace, false, nil
 	}
 
-	statusClient, hasStatusProps := n.client.(tracker.StatusCommentClient)
+	_, hasStatusProps := n.client.(tracker.StatusCommentClient)
 	for i, c := range comments[startIdx+1:] {
 		if selfID != "" {
 			if c.AuthorID != selfID || (c.EditorID != "" && c.EditorID != selfID) {
@@ -614,13 +662,21 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 		}
 		isStatus := strings.Contains(string(c.Body), statusMarkerOpener)
 		if hasStatusProps {
-			isStatus, err = statusClient.IsStatusComment(ctx, n.project, n.number, c.ID)
-			if err != nil {
-				return nil, false, fmt.Errorf("checking whether comment %s is a status comment: %w", c.ID, err)
-			}
+			// The status identity lives in the tracker's own bookkeeping,
+			// not in a live marker the body scan could find: read what the
+			// listing already carried (Comment.StatusProp) instead of
+			// re-listing the comments once per candidate (#9335).
+			isStatus = c.StatusProp
 		}
 		if !isStatus {
-			if !n.claimsPreferredResultMarker(string(c.Body)) {
+			// The claim is the body plus the sticky marker a posting door
+			// stored out of body (Comment.StoredMarker, a Jira comment
+			// entity property), read from the listing already made so the
+			// scan costs no per-comment call; the body half still serves
+			// the legacy body-embedded markers pre-property comments carry
+			// (#9335).
+			claim := c.StoredMarker + "\n" + string(c.Body)
+			if !n.claimsPreferredResultMarker(claim) {
 				// A run with a preferred result marker posts several
 				// comments (the review run: risk assessment, review,
 				// open threads); only the comment claiming this run's
@@ -642,32 +698,53 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 		// non-terminal marker of this run survives for reconcile-status to
 		// resurrect as a false interrupted status, and the other run's
 		// comments are left alone (#9335).
-		return nil, true, nil
+		return nil, true, false, nil
 	}
 
-	return result, finalizeInPlace, nil
+	return result, finalizeInPlace, false, nil
 }
 
-// claimsPreferredResultMarker reports whether body claims this run's
+// claimsPreferredResultMarker reports whether claim names this run's
 // preferred result marker — the comment the completion rewrites as the
-// run's merged result (#9335). The claim is run-affine (#10277): in CI
-// the review posting door writes the marker with the posting run's ID
-// spliced in ("<!-- fullsend:review-agent:<runID> -->"), and only the
-// form carrying this run's ID is this run's claim; the plain legacy
-// form keeps today's positional rule for comments older CLIs and
-// non-CI runs posted; a form carrying another run's ID matches neither
-// string, so another run's result is never chosen as this run's target.
-// A run with no preferred marker claims every non-status comment, as
-// before.
-func (n *Notifier) claimsPreferredResultMarker(body string) bool {
+// run's merged result (#9335). claim is the candidate comment's body on
+// GitHub/GitLab, or the sticky marker a posting door stored on it as a
+// comment entity property on Jira (see stickyMarkerOf), so the same
+// rules read both. The claim is run-affine (#10277, #9335):
+//
+//   - A run-scoped form of the marker ("<!-- fullsend:review-agent:<id> -->",
+//     "<!-- fullsend:triage-agent:<id> -->") is decided by its scope: only
+//     this run's ID claims, so another run's interleaved result is never
+//     chosen as this run's target, however the two runs' comments
+//     interleave.
+//   - The plain marker keeps the legacy positional rule for comments older
+//     CLIs and non-CI runs posted — unless the separate run marker
+//     (SetRunResultMarker, the review body's "<!-- fullsend:review-run:<id> -->")
+//     ties the comment to another run, in which case it is not this run's
+//     either.
+//   - A comment carrying neither form of the marker does not claim at all,
+//     so another agent's result sharing the bot identity is left as posted.
+//
+// A run with no preferred marker claims every non-status comment as
+// before, except one a run-scoped form of a built-in agent's result
+// marker ties to another run (#9335): without that refusal an agent whose
+// marker the runner cannot name (a custom agent) would rewrite a built-in
+// agent's interleaved result.
+func (n *Notifier) claimsPreferredResultMarker(claim string) bool {
 	if n.preferredResultMarker == "" {
-		return true
+		return !tracker.ForeignRunScope(claim, n.runID)
 	}
-	if strings.Contains(body, n.preferredResultMarker) {
-		return true
+	if scope, scoped := tracker.RunScopeIn(claim, n.preferredResultMarker); scoped {
+		return scope == n.runID
 	}
-	owned := tracker.RunScopedMarker(n.preferredResultMarker, n.runID)
-	return owned != n.preferredResultMarker && strings.Contains(body, owned)
+	if !strings.Contains(claim, n.preferredResultMarker) {
+		return false
+	}
+	if n.runResultMarker != "" {
+		if scope, scoped := tracker.RunScopeIn(claim, n.runResultMarker); scoped {
+			return scope == n.runID
+		}
+	}
+	return true
 }
 
 func (n *Notifier) buildStartBody(description string) string {
@@ -1147,11 +1224,18 @@ type ReconcileOptions struct {
 // "Started" state because the process was hard-killed (SIGKILL, OOM, etc.)
 // before the deferred PostCompletion call could run.
 //
-// It searches for a comment matching the run's status metadata that has not
-// reached a terminal state. Jira uses comment properties; GitHub and GitLab
-// use the fullsend:agent-status and fullsend:status:terminal HTML markers.
-// If found in a non-terminal state, it updates the comment to "Interrupted"
-// and records it as terminal.
+// It searches for the comments matching the run's status metadata and
+// resolves the run's state within that group (#9335): the marker can sit
+// on more than one comment of the run — a merged result made terminal
+// beside a start comment a hard kill interrupted before its cleanup.
+// Jira uses comment properties; GitHub and GitLab use the
+// fullsend:agent-status and fullsend:status:terminal HTML markers. When
+// any matching comment is terminal the run reached its end, so the
+// non-terminal matches are stale starts: they are deleted — the cleanup
+// the killed completion was about to do — and nothing is reported as
+// interrupted. When no match is terminal, the first match is a start
+// still waiting for its completion: it is updated to "Interrupted" and
+// recorded as terminal.
 //
 // completionMode is the configured comment.completion value ("enabled",
 // "on_failure", or "disabled"). It changes what an absent marker means:
@@ -1200,12 +1284,11 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 		return fmt.Errorf("building marker: %w", err)
 	}
 
-	var matched *tracker.Comment
-	terminal := false
+	var matches []tracker.StatusCommentMatch
 	if statusClient, ok := client.(tracker.StatusCommentClient); ok {
-		matched, terminal, err = statusClient.FindStatusComment(ctx, project, number, marker)
+		matches, err = statusClient.FindStatusComments(ctx, project, number, marker)
 		if err != nil {
-			return fmt.Errorf("finding status comment: %w", err)
+			return fmt.Errorf("finding status comments: %w", err)
 		}
 	} else {
 		comments, listErr := client.ListComments(ctx, project, number)
@@ -1214,18 +1297,43 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 		}
 		for i := range comments {
 			if strings.Contains(string(comments[i].Body), marker) {
-				matched = &comments[i]
-				terminal = strings.Contains(string(comments[i].Body), terminalTag)
-				break
+				matches = append(matches, tracker.StatusCommentMatch{
+					Comment:  comments[i],
+					Terminal: strings.Contains(string(comments[i].Body), terminalTag),
+				})
 			}
 		}
 	}
 
-	if matched != nil {
+	if len(matches) > 0 {
+		// Resolve the run's state within its own comments (#9335),
+		// never on the first match alone: whichever of the run's
+		// comments appears first, a terminal match means the run reached
+		// its end and no match is an interruption to report. The
+		// non-terminal matches are stale starts from a kill between the
+		// terminal write and its cleanup; delete them — the cleanup the
+		// killed completion was about to do — where one already gone is
+		// nothing to clean up.
+		terminal := false
+		for _, m := range matches {
+			if m.Terminal {
+				terminal = true
+				break
+			}
+		}
 		if terminal {
+			for _, m := range matches {
+				if m.Terminal {
+					continue
+				}
+				if err := client.DeleteComment(ctx, project, number, m.Comment.ID); err != nil && !tracker.IsNotFound(err) {
+					return fmt.Errorf("deleting stale start comment %s: %w", m.Comment.ID, err)
+				}
+			}
 			return nil
 		}
-		// Still in "Started" state — finalize it.
+		// Still in "Started" state — finalize the first match.
+		matched := matches[0].Comment
 		desc, startTimeStr := parseStartBody(string(matched.Body))
 		endTime := now().UTC()
 		body := buildInterruptedBody(marker, runURL, sha, desc, startTimeStr, endTime, reason, options.CancellationGuidance)
