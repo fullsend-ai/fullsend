@@ -420,6 +420,11 @@ type reposInstallConfig struct {
 	force               bool
 	reactivateSchedules bool
 	gitlabToken         string
+	jsonOutput          bool
+
+	// report collects the run's outcome for --json; nil for text output.
+	// Set by runReposInstallJSON.
+	report *installJSONReport
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -623,6 +628,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 			secrets := append([]string{opts.gitlabToken, opts.openAIAPIKey, opts.jiraToken, opts.jiraClientSecret}, roleTokenValues(opts.gitlabRoleTokens)...)
 			ctx, restore := reposVerboseContext(cmd, secrets...)
 			defer restore()
+			if opts.jsonOutput {
+				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), secrets...)
+			}
 			return runReposInstall(ctx, opts)
 		},
 	}
@@ -630,6 +638,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -702,7 +711,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return err
 	}
 
-	printer := ui.New(os.Stdout)
+	printer := ui.New(opts.progressWriter())
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -756,7 +765,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
 		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(os.Stdout, results)
+		printForgejoResults(opts.progressWriter(), results)
+		if opts.report != nil {
+			opts.report.addForgejo(results)
+		}
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)
 		}
@@ -1588,6 +1600,12 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// preserved.
 	reconcileFailedGitLabWebhookSafety(ctx, opts, clients, manifest, printer, webhookSafetyDone,
 		failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos)
+
+	if opts.report != nil {
+		opts.report.addInstallResults(manifest, result.Results,
+			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos, containFailedRepos},
+			skippedRepos)
+	}
 
 	printer.Blank()
 	installedCount := len(installed) - installedPostFail - roleFailInstalledCount

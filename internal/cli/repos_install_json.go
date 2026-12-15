@@ -1,0 +1,263 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/fullsend-ai/fullsend/internal/repos"
+)
+
+// reposInstallJSONSchemaVersion is the schema_version of the document
+// `repos install --json` writes. It must match the const in
+// docs/cli/repos-install.schema.json; bump both together for any
+// incompatible change.
+const reposInstallJSONSchemaVersion = 1
+
+// Repository outcomes in the install JSON report.
+const (
+	installOutcomeInstalled      = "installed"
+	installOutcomeUpdated        = "updated"
+	installOutcomeAlreadyCurrent = "already-current"
+	installOutcomeSkipped        = "skipped"
+	installOutcomeFailed         = "failed"
+)
+
+// installJSONReport is the stdout document of `repos install --json`. It is
+// a dedicated output type so that internal result fields never become part
+// of the published contract (docs/cli/repos-install.schema.json).
+type installJSONReport struct {
+	SchemaVersion int                `json:"schema_version"`
+	DryRun        bool               `json:"dry_run"`
+	Success       bool               `json:"success"`
+	Error         string             `json:"error,omitempty"`
+	Summary       installJSONSummary `json:"summary"`
+	Repos         []installJSONRepo  `json:"repos"`
+
+	// scrub removes credential values from every string the report
+	// carries. Never nil once newInstallJSONReport returns.
+	scrub func(string) string
+}
+
+type installJSONSummary struct {
+	Installed      int `json:"installed"`
+	Updated        int `json:"updated"`
+	AlreadyCurrent int `json:"already_current"`
+	Skipped        int `json:"skipped"`
+	Failed         int `json:"failed"`
+}
+
+type installJSONRepo struct {
+	Forge   string              `json:"forge,omitempty"`
+	Owner   string              `json:"owner"`
+	Name    string              `json:"name"`
+	Outcome string              `json:"outcome"`
+	Error   string              `json:"error,omitempty"`
+	Actions []installJSONAction `json:"actions,omitempty"`
+}
+
+type installJSONAction struct {
+	Component string  `json:"component"`
+	Action    string  `json:"action"`
+	Detail    string  `json:"detail,omitempty"`
+	Current   *string `json:"current,omitempty"`
+	New       *string `json:"new,omitempty"`
+}
+
+// newInstallJSONReport returns an empty report whose strings are scrubbed
+// of GITLAB_TOKEN and the given credential values (the command-line
+// secrets). Other text is kept as the run reported it: the shared pattern
+// redactor would also mask non-secret values such as key IDs.
+func newInstallJSONReport(dryRun bool, secrets ...string) *installJSONReport {
+	known := append([]string{os.Getenv("GITLAB_TOKEN")}, secrets...)
+	return &installJSONReport{
+		SchemaVersion: reposInstallJSONSchemaVersion,
+		DryRun:        dryRun,
+		Repos:         []installJSONRepo{},
+		scrub:         newKnownValueScrubber(known),
+	}
+}
+
+// progressWriter is where repos install writes progress lines: stdout for
+// text output, stderr with --json so stdout holds only the JSON document.
+func (o *reposInstallConfig) progressWriter() io.Writer {
+	if o.report != nil {
+		return os.Stderr
+	}
+	return os.Stdout
+}
+
+// runReposInstallJSON runs repos install and writes one JSON document to
+// stdout, also when the run fails; the returned error is the run's.
+func runReposInstallJSON(ctx context.Context, opts *reposInstallConfig, stdout io.Writer, secrets ...string) error {
+	opts.report = newInstallJSONReport(opts.dryRun, secrets...)
+	runErr := runReposInstall(ctx, opts)
+	if err := opts.report.write(stdout, runErr); err != nil {
+		return err
+	}
+	return runErr
+}
+
+// write finishes the report with the run's error and writes it to w.
+func (rep *installJSONReport) write(w io.Writer, runErr error) error {
+	rep.Success = runErr == nil
+	if runErr != nil {
+		rep.Error = rep.scrub(runErr.Error())
+	}
+	sort.SliceStable(rep.Repos, func(i, j int) bool {
+		a, b := rep.Repos[i], rep.Repos[j]
+		if a.Owner != b.Owner {
+			return a.Owner < b.Owner
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Forge < b.Forge
+	})
+	rep.Summary = installJSONSummary{}
+	for _, r := range rep.Repos {
+		switch r.Outcome {
+		case installOutcomeInstalled:
+			rep.Summary.Installed++
+		case installOutcomeUpdated:
+			rep.Summary.Updated++
+		case installOutcomeAlreadyCurrent:
+			rep.Summary.AlreadyCurrent++
+		case installOutcomeSkipped:
+			rep.Summary.Skipped++
+		default:
+			rep.Summary.Failed++
+		}
+	}
+	b, err := json.MarshalIndent(rep, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding install report: %w", err)
+	}
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}
+
+// errorText returns the scrubbed text of err, or "" for nil.
+func (rep *installJSONReport) errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return rep.scrub(err.Error())
+}
+
+// addForgejo records the outcome of each Forgejo repository. The Forgejo
+// lifecycle reports no per-component actions, so its entries have none.
+func (rep *installJSONReport) addForgejo(results []repos.ForgejoRepoResult) {
+	for _, r := range results {
+		owner, name, _ := strings.Cut(r.Repo, "/")
+		entry := installJSONRepo{Forge: repos.ForgeForgejo, Owner: owner, Name: name}
+		switch {
+		case r.Err != nil || r.State == repos.ForgejoStateError:
+			entry.Outcome = installOutcomeFailed
+			entry.Error = rep.errorText(r.Err)
+			if entry.Error == "" {
+				entry.Error = rep.scrub(r.Detail)
+			}
+		case r.State == repos.ForgejoStateInstalled:
+			entry.Outcome = installOutcomeInstalled
+		case r.State == repos.ForgejoStateUpToDate:
+			entry.Outcome = installOutcomeAlreadyCurrent
+		default:
+			entry.Outcome = installOutcomeUpdated
+		}
+		rep.Repos = append(rep.Repos, entry)
+	}
+}
+
+// addInstallResults records the GitHub and GitLab repositories of a run.
+// results are the convergence results; failures are the result groups of
+// every stage that failed a repository (convergence, post-install,
+// poll-state, role stages, trigger-account containment), whose errors win
+// over the convergence outcome; skipped are repositories install left out
+// before convergence (adoption required, refused trace keys).
+func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, results []repos.ConvergeResult, failures [][]repos.ConvergeResult, skipped []repos.ConvergeResult) {
+	forgeOf := func(owner, name string) string {
+		if rc, ok := manifest.ResolveConfigWithGlobs(owner, name); ok {
+			return rc.Forge
+		}
+		return ""
+	}
+	failed := make(map[string]error)
+	var order []repos.ConvergeResult
+	seen := make(map[string]bool)
+	for _, r := range results {
+		key := r.Owner + "/" + r.Repo
+		seen[key] = true
+		order = append(order, r)
+	}
+	for _, group := range failures {
+		for _, r := range group {
+			key := r.Owner + "/" + r.Repo
+			if _, ok := failed[key]; !ok && r.Error != nil {
+				failed[key] = r.Error
+			}
+			if !seen[key] {
+				// Excluded from convergence (trigger-account containment).
+				seen[key] = true
+				order = append(order, r)
+			}
+		}
+	}
+	for _, r := range order {
+		key := r.Owner + "/" + r.Repo
+		entry := installJSONRepo{Forge: forgeOf(r.Owner, r.Repo), Owner: r.Owner, Name: r.Repo, Actions: rep.actions(r.Actions)}
+		switch err, isFailed := failed[key]; {
+		case isFailed:
+			entry.Outcome = installOutcomeFailed
+			entry.Error = rep.errorText(err)
+		case r.Error != nil:
+			entry.Outcome = installOutcomeFailed
+			entry.Error = rep.errorText(r.Error)
+		case r.Installed:
+			entry.Outcome = installOutcomeInstalled
+		case r.Converged:
+			entry.Outcome = installOutcomeUpdated
+		default:
+			entry.Outcome = installOutcomeAlreadyCurrent
+		}
+		rep.Repos = append(rep.Repos, entry)
+	}
+	for _, r := range skipped {
+		rep.Repos = append(rep.Repos, installJSONRepo{
+			Forge:   forgeOf(r.Owner, r.Repo),
+			Owner:   r.Owner,
+			Name:    r.Repo,
+			Outcome: installOutcomeSkipped,
+			Error:   rep.errorText(r.Error),
+		})
+	}
+}
+
+func (rep *installJSONReport) actions(in []repos.ComponentAction) []installJSONAction {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]installJSONAction, 0, len(in))
+	for _, a := range in {
+		out = append(out, installJSONAction{
+			Component: a.Component,
+			Action:    a.Action,
+			Detail:    rep.scrub(a.Detail),
+			Current:   rep.scrubPtr(a.Current),
+			New:       rep.scrubPtr(a.New),
+		})
+	}
+	return out
+}
+
+func (rep *installJSONReport) scrubPtr(v *string) *string {
+	if v == nil {
+		return nil
+	}
+	s := rep.scrub(*v)
+	return &s
+}

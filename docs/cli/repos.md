@@ -1012,6 +1012,7 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 |------|---------|-------------|
 | `-f`, `--manifest` | `repos.yaml` | Path or URL to repos.yaml manifest. The file must exist |
 | `--dry-run` | `false` | Preview what would change without making modifications |
+| `--json` | `false` | Write one JSON document with the outcome per repository to stdout, with or without `--dry-run`; progress goes to stderr. See [JSON output](#json-output) |
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |
 | `--force` | `false` | Allow scaffold ref downgrades |
@@ -1034,6 +1035,111 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--rotate-gitlab-trigger-account` | `false` | Replace the GitLab trigger-only service account. Rotation creates a fresh generation (new account, deploy key, protected-branch push entry, and trigger token published to `FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN`) and retires the previous generation only after the replacement is published and the managed webhook cutover is verified. Needs a ready trigger account; otherwise install finishes it (see [Trigger-only service account](#trigger-only-service-account)). |
 
 The `--gitlab-token` persistent flag (or `GITLAB_TOKEN`) supplies the GitLab credential; see [Global flags](#global-flags).
+
+### JSON output
+
+`--json` writes one JSON document to stdout, with or without `--dry-run`.
+Every progress line that text output writes to stdout goes to stderr
+instead, including the GitLab post-install stages and the Forgejo results
+table, so `jq` and other parsers can read stdout as a single document. The
+document is written also when the run fails; `success` is then `false` and
+`error` holds the command's error. Exit codes and what install does are
+unchanged. Without `--json`, the output is unchanged.
+
+```json
+{
+  "schema_version": 1,
+  "dry_run": true,
+  "success": true,
+  "summary": {
+    "installed": 0,
+    "updated": 1,
+    "already_current": 0,
+    "skipped": 0,
+    "failed": 0
+  },
+  "repos": [
+    {
+      "forge": "github",
+      "owner": "acme",
+      "name": "api",
+      "outcome": "updated",
+      "actions": [
+        {
+          "component": "var:FULLSEND_APP_SET",
+          "action": "update",
+          "detail": "would update FULLSEND_APP_SET: fullsend → custom-set",
+          "current": "fullsend",
+          "new": "custom-set"
+        },
+        {
+          "component": "ref",
+          "action": "none",
+          "detail": "already at v1.2.0"
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `schema_version` | Document version. `1` is the current schema |
+| `dry_run` | `true` for a `--dry-run` preview. Outcomes and actions then describe what install would do |
+| `success` | `true` when the process exits 0 |
+| `error` | The command's error. Present only when `success` is `false` |
+| `summary` | Count of `repos` entries per outcome |
+| `repos` | One entry per repository the run reached. `[]` when the run stops before reaching any, for example on a manifest or selection error |
+| `repos[].forge` | `github`, `gitlab`, or `forgejo` |
+| `repos[].owner`, `repos[].name` | The repository |
+| `repos[].outcome` | `installed`, `updated` (drift repaired or refs upgraded), `already-current`, `skipped` (left out before convergence, for example when `.fullsend/config.yaml` needs adoption or install refused its trace signing keys), or `failed`. A repository that a later stage fails, such as GitLab post-install setup or role provisioning, is `failed` |
+| `repos[].error` | Why the repository was skipped or failed |
+| `repos[].actions[]` | Per-component actions: `component`, `action`, `detail`, and `current` and `new` where the run knows them. Omitted when there are none |
+| `repos[].actions[].component` | For example `workflow`, `ref`, `var:<name>`, `secret:<name>`, `schedule:<name>`, or a file path. Not an enum |
+| `repos[].actions[].detail` | Human-readable text. Its wording may change; do not parse it |
+| `repos[].actions[].current`, `.new` | The value before and after the action. Set only for repository variables (`var:<name>`); `current` is omitted when the variable did not exist |
+
+`action` takes one of these stable values:
+
+| `action` | Meaning |
+|----------|---------|
+| `none` | The component matches; nothing to do |
+| `add` | The component is created |
+| `update` | The component is changed or rewritten |
+| `upgrade` | The scaffold ref is upgraded |
+| `delete` | An obsolete Fullsend-managed component, such as a retired secret, poll schedule or stale vendored asset, is deleted |
+| `remove` | A credential secret of the other Jira credential set is removed, because the run writes the configured set |
+| `orphan` | A file or variable on the forge is no longer in the managed set; reported, not deleted |
+| `pending` | Outstanding work that a later run finishes, such as removing stale vendored assets |
+| `error` | The action failed or could not be planned; `detail` says why |
+| `adoption-required` | `.fullsend/config.yaml` lacks the ownership marker and was left untouched (ADR-0122) |
+| `safety-rejected` | The managed configuration would relax a safety setting and was not written |
+
+No secret value appears in the document. Secrets are reported by name only,
+and the values given with `--openai-api-key`, `--jira-token`,
+`--jira-client-secret`, `--gitlab-role-token` and `GITLAB_TOKEN` are replaced
+with `[REDACTED]` wherever forge error text repeats them. The trace signing
+seed is never printed.
+
+GitHub, GitLab and Forgejo entries have the same shape. Some fields are not
+filled yet:
+
+- Forgejo install does not report per-component actions, so Forgejo entries
+  have no `actions`.
+- `pull_request_url` (the pull or merge request install opened or updated) and
+  `manifest_edits` (the `repos.yaml` edits install made or would make, as
+  `path` and `value`) are defined in the schema but not emitted yet by any
+  forge. Until they are, read the PR URL and the `repos.yaml` edits from the
+  progress on stderr.
+
+The document matches [`repos-install.schema.json`](repos-install.schema.json).
+Consumers can validate stdout against that file. The schema sets
+`additionalProperties` to `false`, so unknown fields are errors. Adding,
+removing, or renaming a field, adding an `action` or `outcome` value, or
+changing a type is an incompatible change: bump `schema_version` and update
+the schema in the same change. New `component` values may appear without a
+bump.
 
 ### Vendoring
 

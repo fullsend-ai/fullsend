@@ -1,0 +1,364 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/repos"
+)
+
+func reposInstallSchemaPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos-install.schema.json")
+}
+
+func validateReposInstallJSONInstance(t *testing.T, instance []byte) error {
+	t.Helper()
+	instPath := filepath.Join(t.TempDir(), "instance.json")
+	if err := os.WriteFile(instPath, instance, 0o644); err != nil {
+		return err
+	}
+	cmd := exec.Command("python3", "-c", lintJSONSchemaValidatePy, reposInstallSchemaPath(t), instPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schema validation failed: %w\n%s", err, out)
+	}
+	return nil
+}
+
+// runInstallJSONCaptured runs repos install with --json and returns the
+// JSON document, everything else written to stdout, stderr, and the error.
+func runInstallJSONCaptured(t *testing.T, opts *reposInstallConfig, secrets ...string) (doc []byte, stdout, stderr string, err error) {
+	t.Helper()
+	var buf bytes.Buffer
+	stderr = captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			err = runReposInstallJSON(context.Background(), opts, &buf, secrets...)
+		})
+	})
+	return buf.Bytes(), stdout, stderr, err
+}
+
+func decodeInstallReport(t *testing.T, doc []byte) installJSONReport {
+	t.Helper()
+	var rep installJSONReport
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.DisallowUnknownFields()
+	require.NoError(t, dec.Decode(&rep))
+	require.False(t, dec.More(), "stdout must hold exactly one JSON document")
+	return rep
+}
+
+func TestReposInstallJSONSchema_VersionConstMatchesFile(t *testing.T) {
+	raw, err := os.ReadFile(reposInstallSchemaPath(t))
+	require.NoError(t, err)
+	var schema struct {
+		Properties struct {
+			SchemaVersion struct {
+				Const float64 `json:"const"`
+			} `json:"schema_version"`
+		} `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	assert.Equal(t, float64(reposInstallJSONSchemaVersion), schema.Properties.SchemaVersion.Const)
+}
+
+func TestReposInstallJSONSchema_OutcomeEnumMatchesCode(t *testing.T) {
+	raw, err := os.ReadFile(reposInstallSchemaPath(t))
+	require.NoError(t, err)
+	var schema struct {
+		Defs struct {
+			Repo struct {
+				Properties struct {
+					Outcome struct {
+						Enum []string `json:"enum"`
+					} `json:"outcome"`
+				} `json:"properties"`
+			} `json:"repo"`
+		} `json:"$defs"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+	assert.ElementsMatch(t, []string{
+		installOutcomeInstalled, installOutcomeUpdated, installOutcomeAlreadyCurrent,
+		installOutcomeSkipped, installOutcomeFailed,
+	}, schema.Defs.Repo.Properties.Outcome.Enum)
+}
+
+func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
+	requirePythonJSONSchema(t)
+	md, err := os.ReadFile(filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos.md"))
+	require.NoError(t, err)
+	_, section, ok := bytes.Cut(md, []byte("\n### JSON output\n"))
+	require.True(t, ok, "docs/cli/repos.md must have a JSON output section")
+	const start = "```json\n"
+	i := bytes.Index(section, []byte(start))
+	require.GreaterOrEqual(t, i, 0, "the JSON output section must include a json example")
+	rest := section[i+len(start):]
+	j := bytes.Index(rest, []byte("\n```"))
+	require.GreaterOrEqual(t, j, 0)
+	require.NoError(t, validateReposInstallJSONInstance(t, rest[:j]))
+}
+
+func TestReposInstallJSONSchema_RejectsUnknownAction(t *testing.T) {
+	requirePythonJSONSchema(t)
+	doc := `{"schema_version":1,"dry_run":false,"success":true,
+"summary":{"installed":0,"updated":1,"already_current":0,"skipped":0,"failed":0},
+"repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated",
+"actions":[{"component":"workflow","action":"would-update"}]}]}`
+	require.Error(t, validateReposInstallJSONInstance(t, []byte(doc)))
+}
+
+func TestReposInstallCmd_JSONFlag(t *testing.T) {
+	cmd := newReposInstallCmd()
+	f := cmd.Flags().Lookup("json")
+	require.NotNil(t, f)
+	assert.Equal(t, "false", f.DefValue)
+}
+
+func TestRunReposInstallJSON_DryRun(t *testing.T) {
+	manifestPath := writeTestManifest(t, testManifestYAML)
+	fc := newInstallFakeClient("acme/api")
+
+	doc, stdout, stderr, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest:               manifestPath,
+		concurrency:            4,
+		dryRun:                 true,
+		inferenceProject:       "inf-proj",
+		inferenceProjectNumber: "123456789",
+		testClient:             fc,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, stdout, "progress must not reach stdout with --json")
+	assert.Contains(t, stderr, "Dry-run: previewing convergence")
+	assert.Contains(t, stderr, "Install complete")
+
+	rep := decodeInstallReport(t, doc)
+	assert.Equal(t, reposInstallJSONSchemaVersion, rep.SchemaVersion)
+	assert.True(t, rep.DryRun)
+	assert.True(t, rep.Success)
+	assert.Empty(t, rep.Error)
+	require.Len(t, rep.Repos, 1)
+	r := rep.Repos[0]
+	assert.Equal(t, "github", r.Forge)
+	assert.Equal(t, "acme", r.Owner)
+	assert.Equal(t, "api", r.Name)
+	assert.Equal(t, installOutcomeInstalled, r.Outcome)
+	assert.NotEmpty(t, r.Actions)
+	assert.Equal(t, installJSONSummary{Installed: 1}, rep.Summary)
+
+	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+		require.NoError(t, validateReposInstallJSONInstance(t, doc))
+	}
+}
+
+func TestRunReposInstallJSON_FailedRepo(t *testing.T) {
+	manifestPath := writeTestManifest(t, testManifestYAML)
+	fc := newInstallFakeClient("acme/api")
+	fc.Errors["CreateOrUpdateRepoVariable"] = errors.New("simulated variable write failure for sk-test-secret-value")
+
+	doc, stdout, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest:    manifestPath,
+		concurrency: 4,
+		testClient:  fc,
+	}, "sk-test-secret-value")
+	require.Error(t, err)
+	assert.Empty(t, stdout)
+
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.DryRun)
+	assert.False(t, rep.Success)
+	assert.Contains(t, rep.Error, "repos failed")
+	require.Len(t, rep.Repos, 1)
+	assert.Equal(t, installOutcomeFailed, rep.Repos[0].Outcome)
+	assert.NotEmpty(t, rep.Repos[0].Error)
+	assert.Equal(t, 1, rep.Summary.Failed)
+	assert.NotContains(t, string(doc), "sk-test-secret-value", "a command-line secret must never appear")
+
+	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+		require.NoError(t, validateReposInstallJSONInstance(t, doc))
+	}
+}
+
+func TestRunReposInstallJSON_EarlyErrorStillWritesDocument(t *testing.T) {
+	doc, stdout, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest:    "/nonexistent/repos.yaml",
+		concurrency: 4,
+		testClient:  newInstallFakeClient(),
+	})
+	require.Error(t, err)
+	assert.Empty(t, stdout)
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.Success)
+	assert.Contains(t, rep.Error, "loading manifest")
+	assert.NotNil(t, rep.Repos)
+	assert.Empty(t, rep.Repos)
+	assert.Contains(t, string(doc), `"repos": []`)
+}
+
+func TestInstallJSONReport_Outcomes(t *testing.T) {
+	m := &repos.Manifest{
+		Version: 1,
+		GitHub: &repos.PlatformConfig{Repos: []repos.RepoEntry{
+			{Name: "acme/installed"}, {Name: "acme/updated"}, {Name: "acme/current"},
+			{Name: "acme/converge-failed"}, {Name: "acme/role-failed"}, {Name: "acme/skipped"},
+		}},
+		GitLab: &repos.PlatformConfig{Repos: []repos.RepoEntry{{Name: "group/contained"}}},
+	}
+	val := "custom-set"
+	results := []repos.ConvergeResult{
+		{Owner: "acme", Repo: "installed", Installed: true},
+		{Owner: "acme", Repo: "updated", Converged: true, Actions: []repos.ComponentAction{
+			{Component: "var:FULLSEND_APP_SET", Action: "update", Detail: "set FULLSEND_APP_SET = custom-set", New: &val},
+		}},
+		{Owner: "acme", Repo: "current", AlreadyCurrent: true},
+		{Owner: "acme", Repo: "converge-failed", Installed: true, Error: errors.New("boom with tok-123")},
+		{Owner: "acme", Repo: "role-failed", Installed: true},
+	}
+	failures := [][]repos.ConvergeResult{
+		{{Owner: "acme", Repo: "converge-failed", Error: errors.New("boom with tok-123; webhook safety")}},
+		{{Owner: "acme", Repo: "role-failed", Installed: true, Error: errors.New("role provisioning")}},
+		{{Owner: "group", Repo: "contained", Error: errors.New("GitLab trigger account recovery: x")}},
+	}
+	skipped := []repos.ConvergeResult{{Owner: "acme", Repo: "skipped", Error: errors.New("adoption required")}}
+
+	rep := newInstallJSONReport(false, "tok-123")
+	rep.addInstallResults(m, results, failures, skipped)
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, errors.New("4 repos failed")))
+
+	got := decodeInstallReport(t, buf.Bytes())
+	byName := make(map[string]installJSONRepo)
+	for _, r := range got.Repos {
+		byName[r.Owner+"/"+r.Name] = r
+	}
+	assert.Equal(t, installOutcomeInstalled, byName["acme/installed"].Outcome)
+	assert.Equal(t, installOutcomeUpdated, byName["acme/updated"].Outcome)
+	assert.Equal(t, installOutcomeAlreadyCurrent, byName["acme/current"].Outcome)
+	assert.Equal(t, installOutcomeFailed, byName["acme/converge-failed"].Outcome)
+	assert.Equal(t, "boom with [REDACTED]; webhook safety", byName["acme/converge-failed"].Error)
+	assert.Equal(t, installOutcomeFailed, byName["acme/role-failed"].Outcome)
+	assert.Equal(t, "role provisioning", byName["acme/role-failed"].Error)
+	assert.Equal(t, installOutcomeFailed, byName["group/contained"].Outcome)
+	assert.Equal(t, "gitlab", byName["group/contained"].Forge)
+	assert.Equal(t, installOutcomeSkipped, byName["acme/skipped"].Outcome)
+	assert.Equal(t, "adoption required", byName["acme/skipped"].Error)
+	assert.Equal(t, "github", byName["acme/skipped"].Forge)
+
+	upd := byName["acme/updated"]
+	require.Len(t, upd.Actions, 1)
+	assert.Nil(t, upd.Actions[0].Current)
+	require.NotNil(t, upd.Actions[0].New)
+	assert.Equal(t, "custom-set", *upd.Actions[0].New)
+
+	assert.Equal(t, installJSONSummary{Installed: 1, Updated: 1, AlreadyCurrent: 1, Skipped: 1, Failed: 3}, got.Summary)
+	assert.False(t, got.Success)
+	assert.NotContains(t, buf.String(), "tok-123")
+
+	// Entries are sorted by owner and name.
+	var names []string
+	for _, r := range got.Repos {
+		names = append(names, r.Owner+"/"+r.Name)
+	}
+	assert.True(t, sortedStrings(names), "repos must be sorted: %v", names)
+
+	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+		require.NoError(t, validateReposInstallJSONInstance(t, buf.Bytes()))
+	}
+}
+
+func sortedStrings(s []string) bool {
+	for i := 1; i < len(s); i++ {
+		if s[i-1] > s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestInstallJSONReport_Forgejo(t *testing.T) {
+	rep := newInstallJSONReport(true)
+	rep.addForgejo([]repos.ForgejoRepoResult{
+		{Selector: "code:acme/new", Repo: "acme/new", State: repos.ForgejoStateInstalled},
+		{Selector: "code:acme/up", Repo: "acme/up", State: repos.ForgejoStateUpgraded},
+		{Selector: "code:acme/same", Repo: "acme/same", State: repos.ForgejoStateUpToDate},
+		{Selector: "code:acme/bad", Repo: "acme/bad", State: repos.ForgejoStateError, Err: errors.New("conflict"), Detail: "conflict"},
+		{Selector: "code:acme/detail", Repo: "acme/detail", State: repos.ForgejoStateError, Detail: "no host"},
+	})
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, nil))
+	got := decodeInstallReport(t, buf.Bytes())
+	outcomes := make(map[string]installJSONRepo)
+	for _, r := range got.Repos {
+		assert.Equal(t, "forgejo", r.Forge)
+		assert.Empty(t, r.Actions)
+		outcomes[r.Name] = r
+	}
+	assert.Equal(t, installOutcomeInstalled, outcomes["new"].Outcome)
+	assert.Equal(t, installOutcomeUpdated, outcomes["up"].Outcome)
+	assert.Equal(t, installOutcomeAlreadyCurrent, outcomes["same"].Outcome)
+	assert.Equal(t, installOutcomeFailed, outcomes["bad"].Outcome)
+	assert.Equal(t, "conflict", outcomes["bad"].Error)
+	assert.Equal(t, "no host", outcomes["detail"].Error)
+	assert.True(t, got.DryRun)
+	assert.True(t, got.Success)
+	assert.Equal(t, installJSONSummary{Installed: 1, Updated: 1, AlreadyCurrent: 1, Failed: 2}, got.Summary)
+}
+
+// TestRunReposInstall_TextOutputUnchanged pins the text output of repos
+// install without --json, which adding --json must not change.
+func TestRunReposInstall_TextOutputUnchanged(t *testing.T) {
+	manifestPath := writeTestManifest(t, testManifestYAML)
+	fc := newInstallFakeClient("acme/api")
+
+	var err error
+	stderr := captureStderr(t, func() {
+		out := captureStdout(t, func() {
+			err = runReposInstall(context.Background(), &reposInstallConfig{
+				manifest:               manifestPath,
+				concurrency:            4,
+				dryRun:                 true,
+				inferenceProject:       "inf-proj",
+				inferenceProjectNumber: "123456789",
+				testClient:             fc,
+			})
+		})
+		// Trace installation and key IDs are random per run.
+		out = regexp.MustCompile(`\b[0-9a-f]{16,32}\b`).ReplaceAllString(out, "<id>")
+		want := strings.Join([]string{
+			"  • Loading manifest",
+			"  ✓ Loaded manifest with 1 repo entries",
+			"  • Checking token permissions",
+			"  ! Preflight skipped: installation token (OAuth scopes do not apply)",
+			"    [acme/api] Would persist config.trace_context in the manifest entry: installation ID <id>, new active key ID <id> (fresh install)",
+			"    [acme/api] Would persist config.tracker.github.allowed_targets.repos: [fullsend-ai/fullsend, fullsend-ai/agents] in the manifest entry",
+			"",
+			"  • Dry-run: previewing convergence",
+			"    [acme/api] Checking installation status",
+			"    [acme/api] Not installed, performing full install",
+			"    [acme/api] remote scaffold fetch failed, using embedded templates: fetching GitHub shim template at v1.0.0: not found: fullsend-ai/fullsend/internal/scaffold/fullsend-repo/templates/shim-per-repo.yaml@v1.0.0",
+			"    [acme/api] Would set secret FULLSEND_TRACE_SIGNING_KEY",
+			"    [acme/api] Would set variable FULLSEND_TRACE_SIGNING_KEY_ID",
+			"    [acme/api] Would add secret FULLSEND_GCP_PROJECT_ID",
+			"    [acme/api] Would add secret FULLSEND_GCP_WIF_PROVIDER",
+			"    [acme/api] Would install (new)",
+			"",
+			"  ✓ Install complete: 1 installed, 0 converged, 0 already current, 0 failed",
+			"",
+		}, "\n")
+		assert.Equal(t, want, out)
+	})
+	require.NoError(t, err)
+	assert.Empty(t, stderr, "text output writes progress to stdout only")
+}

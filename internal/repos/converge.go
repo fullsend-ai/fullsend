@@ -141,6 +141,13 @@ type ComponentAction struct {
 	Component string // e.g., "workflow", "thin-caller:<path>", "var:MINT_URL", "schedule:<name>", "ref"
 	Action    string // "none", "add", "update", "upgrade", "delete", "orphan", "error", ActionAdoptionRequired, ActionSafetyRejected
 	Detail    string // human-readable detail
+
+	// Current and New are the component's value before and after the
+	// action, set only where the run knows them: repository variables,
+	// which are never secret. Current is nil when the variable did not
+	// exist; both are nil for every other component.
+	Current *string
+	New     *string
 }
 
 // ActionAdoptionRequired marks a ComponentAction reporting that an existing
@@ -2462,10 +2469,13 @@ func convergeVariables(ctx context.Context,
 			if !c.Present {
 				action = "add"
 			}
+			current, next := variableValues(c.Present, c.Actual, expected)
 			actions = append(actions, ComponentAction{
 				Component: c.Name,
 				Action:    action,
 				Detail:    fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected),
+				Current:   current,
+				New:       next,
 			})
 			progress(repoFullName, "dry-run", fmt.Sprintf("Would %s variable %s", action, varName))
 			continue
@@ -2484,15 +2494,27 @@ func convergeVariables(ctx context.Context,
 		if !c.Present {
 			action = "add"
 		}
+		current, next := variableValues(c.Present, c.Actual, expected)
 		actions = append(actions, ComponentAction{
 			Component: c.Name,
 			Action:    action,
 			Detail:    fmt.Sprintf("set %s = %s", varName, expected),
+			Current:   current,
+			New:       next,
 		})
 		progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", varName))
 	}
 
 	return actions
+}
+
+// variableValues returns the Current and New values of a repository
+// variable action. Current is nil when the variable did not exist.
+func variableValues(present bool, actual, expected string) (current, next *string) {
+	if present {
+		current = &actual
+	}
+	return current, &expected
 }
 
 // convergeSecrets converges the inference secrets for the repo's
@@ -2540,6 +2562,7 @@ func convergeSecrets(ctx context.Context,
 				Component: "var:" + forge.VarGCPRegion,
 				Action:    "add",
 				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
+				New:       &region,
 			})
 			progress(repoFullName, "dry-run", fmt.Sprintf("Would add variable %s", forge.VarGCPRegion))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
@@ -2554,6 +2577,7 @@ func convergeSecrets(ctx context.Context,
 				Component: "var:" + forge.VarGCPRegion,
 				Action:    "add",
 				Detail:    fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region),
+				New:       &region,
 			})
 			progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", forge.VarGCPRegion))
 		}
