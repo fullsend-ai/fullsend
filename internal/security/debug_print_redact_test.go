@@ -31,6 +31,9 @@ func TestDebugOutputRedactor_DebugPrintForms(t *testing.T) {
 		"inspect value with double quote":  `{ password: 'ab"` + opaque + `' }`,
 		"inspect dq value then field":      `{ password: 'ab"` + opaque + `', user: 'x' }`,
 		"inspect dq value line end":        `  client_secret: 'ab"` + opaque + `'`,
+		"inspect dq value crlf":            "  client_secret: 'ab\"" + opaque + "'\r",
+		"inspect value then plus":          `  access_token: '` + opaque + `' +`,
+		"inspect value then text":          `access_token: '` + opaque + `' (cached)`,
 		"google token bare":                `token ` + google,
 	} {
 		got := r.Scan(line)

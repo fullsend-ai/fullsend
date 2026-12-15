@@ -506,12 +506,13 @@ func defaultStructuralPatterns() []secretPattern {
 // ({ access_token: '...' }). A value starts right after the colon, stays on
 // one line and may hold the other kind of quote, as Node prints a string that
 // has one ({ password: "it's..." }, { password: 'say "x"...' }). A
-// single-quoted value must also end where an inspected value does, at a
-// delimiter or the end of the line, so a match cannot run from an apostrophe
-// in agent JSON across the quotes of the fields after it.
+// single-quoted value that holds a double quote must also end where an
+// inspected value does, at a delimiter or the end of the line, so a match
+// cannot run from an apostrophe in agent JSON across the quotes of the fields
+// after it; one with no double quote matches as it always has.
 func debugOutputPatterns() []secretPattern {
 	return []secretPattern{{
 		name:  "inspect_field",
-		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'\r\n]{8,})'(?:\s*[,}\])]|[ \t]*$)|"([^"\r\n]{8,})")`),
+		regex: regexp.MustCompile(`(?im)(?:^|[\s{,(])[A-Za-z0-9_$]*(?:token|secret|password|passwd|credential|api_?key)[A-Za-z0-9_$]*\s*:\s*(?:'([^'"\r\n]{8,})'|'([^'\r\n]{8,})'(?:\s*[,}\])+;]|[ \t]*\r?$)|"([^"\r\n]{8,})")`),
 	}}
 }
