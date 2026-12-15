@@ -549,8 +549,10 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
   provider (`--vertex-wif-provider` or `inference.wif_provider`); combining
   them with the derived per-project `gitlab-oidc` provider fails before any
   write. Declare `inference.wif_provider` so `repos status` can check them
-  without the flag. `inference.service_account` must be a full email ending
-  in `.iam.gserviceaccount.com`, and `inference.wif_audience` a single line
+  without the flag. `inference.service_account` must be a full
+  `<name>@<project>.iam.gserviceaccount.com` email whose `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen, and `inference.wif_audience` a single line
   without `$`, which GitLab would expand as a variable. Set them under
   `gitlab.config` or on `gitlab.repos` entries; either key in `github.config`
   or on a `github.repos` entry fails validation. Values a GitHub repository
