@@ -1596,7 +1596,7 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Everything in `output/`. This is the default, so an unset block keeps the artifact as before. |
+| `all` | Everything in `output/`, except temporary download files (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). This is the default, so an unset block keeps the artifact as before. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
 

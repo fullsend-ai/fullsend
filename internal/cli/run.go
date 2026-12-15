@@ -3496,7 +3496,16 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printExtractedOutputFiles(printer, extracted, time.Since(extractStart), progressVerbosity)
 		}
 
-		// 9c. Extract transcripts for this iteration.
+		// 9c. Extract transcripts for this iteration. Each extraction below
+		// is bracketed by a sweep of the download working files (temporary
+		// directories, staging and rewrite files) that an earlier extraction
+		// in this process could not remove. A killed process never reaches
+		// the sweep; the artifact copy both forges upload (prepare-artifacts)
+		// leaves those names out, so its leftovers are not uploaded either.
+		sweepDownloadLeftovers := func() {
+			sweepDownloadLeftoversIn(printer, progressVerbosity, iterDir, iterTranscriptDir)
+		}
+		sweepDownloadLeftovers()
 		transcriptStart := time.Now()
 		printer.StepStart("Extracting transcripts")
 		if err := tx.ExtractTranscripts(sandboxName, agentName, iterTranscriptDir, progressVerbosity); err != nil {
@@ -3504,6 +3513,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		} else {
 			printer.StepDone(fmt.Sprintf("Transcripts extracted (%.1fs)", time.Since(transcriptStart).Seconds()))
 		}
+		sweepDownloadLeftovers()
 
 		// Extract debug log if --debug was enabled.
 		if debug != "" {
@@ -3514,6 +3524,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			} else {
 				printer.StepInfo("Extracted " + debugLogName)
 			}
+			sweepDownloadLeftovers()
 		}
 
 		// 9d. Extract target repo back to host. SafeDownload sanitizes the
@@ -5773,6 +5784,16 @@ func failureLine(label string, err error, progressVerbosity string) string {
 		return label
 	}
 	return label + ": " + err.Error()
+}
+
+// sweepDownloadLeftoversIn removes download working files from dirs
+// (agentruntime.SweepDownloadLeftovers) and warns on a failure. The error
+// names paths from the sandbox's file tree: the sweep escapes them for a log
+// line, and at quiet (ADR 0163) failureLine prints the fixed label only.
+func sweepDownloadLeftoversIn(printer *ui.Printer, progressVerbosity string, dirs ...string) {
+	if err := agentruntime.SweepDownloadLeftovers(dirs...); err != nil {
+		printer.StepWarn(failureLine("Failed to remove leftover download files", err, progressVerbosity))
+	}
 }
 
 // auditChainFailure returns the failure line and the run error for a broken
@@ -9829,7 +9850,7 @@ func providerMigrationHint(pd harness.ProviderDef, providerOverrides, profileOve
 // (%q escapes newlines and control characters) or a legacy "##[" workflow
 // command, which the runner matches anywhere in a line.
 func quotePathForLog(path string) string {
-	return strings.ReplaceAll(fmt.Sprintf("%q", path), "##[", `#\#[`)
+	return agentruntime.QuoteForLog(path)
 }
 
 // builtinProviderNames are the provider names fullsend ships an embedded

@@ -281,7 +281,9 @@ Use the gateway route above. For Claude models, the default Vertex route is the 
 The launch reads the sandbox `.env` as data and then clears variables before it starts Claude Code.
 No line of `.env` runs as shell: a `python3` resolved before anything the agent wrote parses its
 `NAME=value` assignments and ignores everything else, and `LD_PRELOAD`, `LD_LIBRARY_PATH`,
-`LD_AUDIT`, every `PYTHON*` variable, `BASH_ENV`, `ENV` and `IFS` are never taken from it (#8498).
+`LD_AUDIT`, every `PYTHON*` variable, `BASH_ENV`, `ENV`, `IFS` and the debug switches
+`GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH` (they print credentials or
+request headers to stderr) are never taken from it (#8498).
 The sandbox image therefore needs `python3` on every Claude run, including runs without sandbox
 hooks, in a `PATH` directory the sandbox user neither owns nor can write (a virtualenv or a
 `$HOME`-managed interpreter does not count); without one the launch fails with
@@ -337,8 +339,9 @@ Whether the hooks run at all is also the runner's choice. The `--settings`
 document the runner passes pins these keys:
 
 - `env`: the five hook variables, empty for any the harness did not set, and
-  every variable in the "Every run" rows of the table above, and `BASH_ENV`
-  and `ENV`, set empty; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  every variable in the "Every run" rows of the table above, `BASH_ENV`, `ENV`,
+  `GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH`, set
+  empty; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
 - `"disableAllHooks": false`.
 
 On gateway runs the `env` entries are added to the route's `env` block in the
@@ -349,8 +352,11 @@ effect. Other keys in those files still apply.
 
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is set on every run, so a harness
 that sets its own `ANTHROPIC_BASE_URL` sends no telemetry to Anthropic. The
-launch also exports it after `.env`, and a run without sandbox hooks gets an
-inline `--settings` document with only that key.
+launch also exports it after `.env`. A run without sandbox hooks gets an
+inline `--settings` document with that key and `BASH_ENV`, `ENV`,
+`GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH` set
+empty, so a repository settings file cannot set them either. On a gateway run
+without sandbox hooks, the route's inline document sets the same keys.
 
 ## Behaviour differences worth knowing
 

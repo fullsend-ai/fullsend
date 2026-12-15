@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
@@ -56,3 +57,19 @@ func sanitize(s string, preserveNewlines bool) string {
 	}
 	return buf.String()
 }
+
+// QuoteForLog quotes s for one log line: %q escapes newlines and control
+// characters, and a legacy "##[" workflow command, which the runner matches
+// anywhere in a line, is broken up.
+func QuoteForLog(s string) string {
+	return strings.ReplaceAll(fmt.Sprintf("%q", s), "##[", `#\#[`)
+}
+
+// logSafeError is an error whose text is printed through QuoteForLog, for
+// an error that names a path from the sandbox's file tree. errors.Is and
+// errors.As still see the wrapped error.
+type logSafeError struct{ err error }
+
+func (e logSafeError) Error() string { return QuoteForLog(e.err.Error()) }
+
+func (e logSafeError) Unwrap() error { return e.err }
