@@ -3432,11 +3432,17 @@ func (c *LiveClient) GetTokenScopes(ctx context.Context) ([]string, error) {
 
 // CreateRepoSecret creates or updates an encrypted repository secret.
 func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, value string) error {
+	_, err := c.CreateOrUpdateRepoSecret(ctx, owner, repo, name, value)
+	return err
+}
+
+// CreateOrUpdateRepoSecret reports whether GitHub created a repository secret.
+func (c *LiveClient) CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (bool, error) {
 	value = strings.TrimSpace(value)
 	// Step 1: Get the repo's public key for secret encryption.
 	keyResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo))
 	if err != nil {
-		return fmt.Errorf("get public key: %w", err)
+		return false, fmt.Errorf("get public key: %w", err)
 	}
 
 	var pubKey struct {
@@ -3444,13 +3450,13 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		Key   string `json:"key"`
 	}
 	if err := decodeJSON(keyResp, &pubKey); err != nil {
-		return fmt.Errorf("decode public key: %w", err)
+		return false, fmt.Errorf("decode public key: %w", err)
 	}
 
 	// Step 2: Decode the public key and encrypt the secret value.
 	keyBytes, err := base64.StdEncoding.DecodeString(pubKey.Key)
 	if err != nil {
-		return fmt.Errorf("decode public key base64: %w", err)
+		return false, fmt.Errorf("decode public key base64: %w", err)
 	}
 
 	var recipientKey [32]byte
@@ -3458,7 +3464,7 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 
 	encrypted, err := box.SealAnonymous(nil, []byte(value), &recipientKey, nil)
 	if err != nil {
-		return fmt.Errorf("encrypt secret: %w", err)
+		return false, fmt.Errorf("encrypt secret: %w", err)
 	}
 
 	// Step 3: Upload the encrypted secret. The key lookup above was a
@@ -3468,15 +3474,15 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		"key_id":          pubKey.KeyID,
 	}
 	if err := checkMutationGuard(ctx, fmt.Sprintf("create secret %s on %s/%s", name, owner, repo)); err != nil {
-		return err
+		return false, err
 	}
 
 	resp, err := c.put(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name), payload)
 	if err != nil {
-		return fmt.Errorf("create secret %s: %w", name, err)
+		return false, fmt.Errorf("create secret %s: %w", name, err)
 	}
 	resp.Body.Close()
-	return nil
+	return resp.StatusCode == http.StatusCreated, nil
 }
 
 // RepoSecretExists checks if a secret exists in a repository.
@@ -3500,11 +3506,24 @@ func (c *LiveClient) RepoSecretExists(ctx context.Context, owner, repo, name str
 // exists. GitHub encrypts secrets and masks them in logs, and they have no
 // branch-protection scoping, so an existing secret reports both controls.
 func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, name string) (forge.SecretProtection, error) {
-	exists, err := c.RepoSecretExists(ctx, owner, repo, name)
-	if err != nil || !exists {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name))
+	if isNotFound(err) {
+		return forge.SecretProtection{}, nil
+	}
+	if err != nil {
 		return forge.SecretProtection{}, err
 	}
-	return forge.SecretProtection{Exists: true, Masked: true, Protected: true}, nil
+	var metadata struct {
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return forge.SecretProtection{}, err
+	}
+	return forge.SecretProtection{
+		Exists: true, Masked: true, Protected: true,
+		CreatedAt: metadata.CreatedAt, UpdatedAt: metadata.UpdatedAt,
+	}, nil
 }
 
 // CreateOrUpdateRepoVariable creates or updates a repository Actions variable.
