@@ -1073,6 +1073,9 @@ the same `pull_request` shim, with the effects below. After the upgrade:
 - **Same-repo PRs** are reviewed automatically, as before, except while the
   PR has a merge conflict: GitHub does not run `pull_request` workflows until
   the conflict is resolved. Comment `/fs-review` or `/fs-retro` meanwhile.
+  Opening or pushing to a draft PR does not start a review either: mark the
+  PR ready for review, add the `ready-for-review` label or comment
+  `/fs-review` to review it.
 - **Fork PRs** (GitHub) are reviewed and retro'd automatically again from
   the release that adds `.github/workflows/fullsend-fork-pr.yaml`; see
   [Fork pull requests](#fork-pull-requests). On an older release, someone
@@ -1117,7 +1120,7 @@ What it does:
 
    | Event | Runs | Who must be authorized |
    |---|---|---|
-   | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
+   | Opened, pushed to, marked ready | Review (not when the PR is a draft when the shim looks it up) | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
 For any other fork PR, such as an outside contributor's, someone with

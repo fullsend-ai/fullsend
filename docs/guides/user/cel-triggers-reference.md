@@ -313,9 +313,12 @@ agent, see
 
 By default, the dispatch workflow decides when the review agent runs: when a
 same-repository pull request is opened, pushed to, marked ready or labeled
-`ready-for-review`, and on a `/fs-review` comment. To decide it
+`ready-for-review` — but not when a draft PR is opened or pushed to — and on a
+`/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
-[CEL expression](#writing-cel-triggers) over the event. The review still
+[CEL expression](#writing-cel-triggers) over the event. The trigger runs in
+place of the default rules, so it can still select a review for a draft. The
+review still
 runs in the same `Review` job; the trigger only decides whether that job
 starts.
 

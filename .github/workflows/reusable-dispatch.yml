@@ -287,6 +287,7 @@ jobs:
           PR_FILE="${WORK_DIR}/pull_request.json"
           api "repos/${GITHUB_REPOSITORY}/pulls/${NUMBER}" > "${PR_FILE}"
           STATE=$(jq -r '.state // ""' "${PR_FILE}")
+          DRAFT=$(jq -r 'if .draft == true then "true" else "false" end' "${PR_FILE}")
           AUTHOR=$(jq -r '.user.login // ""' "${PR_FILE}")
           if ! jq -e --arg sha "${WR_HEAD_SHA}" --argjson hid "${WR_HEAD_REPO_ID}" \
             '.head.sha == $sha and (.head.repo.id // -1) == $hid' "${PR_FILE}" >/dev/null; then
@@ -356,6 +357,7 @@ jobs:
             echo "resolved=true"
             echo "number=${NUMBER}"
             echo "state=${STATE}"
+            echo "draft=${DRAFT}"
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
@@ -385,6 +387,7 @@ jobs:
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           PR_USER_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_DRAFT: ${{ github.event.pull_request.draft && 'true' || 'false' }}
           EVENT_ACTOR: ${{ github.actor }}
           REPO_VISIBILITY: ${{ github.event.repository.visibility }}
           ORG_NAME: ${{ github.repository_owner }}
@@ -392,6 +395,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORK_PR_RESOLVED: ${{ steps.fork-pr.outputs.resolved }}
           FORK_PR_STATE: ${{ steps.fork-pr.outputs.state }}
+          FORK_PR_DRAFT: ${{ steps.fork-pr.outputs.draft }}
           FORK_PR_ACTION: ${{ steps.fork-pr.outputs.action }}
           FORK_PR_AUTHOR: ${{ steps.fork-pr.outputs.author }}
           FORK_PR_CLOSER: ${{ steps.fork-pr.outputs.closer }}
@@ -630,7 +634,14 @@ jobs:
               fi
               case "${EVENT_ACTION}" in
                 opened|synchronize|ready_for_review)
-                  if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
+                  # A draft PR's author is not asking for review yet, so
+                  # opening or pushing to a draft does not start one (#1715).
+                  # ready_for_review, the ready-for-review label and
+                  # /fs-review still do. These are the default rules; a
+                  # CEL trigger can still select review for a draft.
+                  if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]]; then
+                    echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it."
+                  elif [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
                     STAGE="review"
                   fi
                   ;;
@@ -671,7 +682,16 @@ jobs:
                 else
                   ROUTED_ACTION="${FORK_PR_ACTION}"
                   ROUTED_SENDER="${FORK_PR_AUTHOR}"
-                  if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
+                  # The API's current draft flag decides for a fork PR. The
+                  # action is inferred from the timeline, so ready_for_review
+                  # and draft=true can arrive together when the author marks
+                  # the PR ready, re-drafts it and pushes within the window.
+                  # A draft push followed by marking it ready before this run
+                  # resolves still reviews: the fork path reads lookup-time
+                  # state, not event-time.
+                  if [[ "${FORK_PR_DRAFT:-}" == "true" ]]; then
+                    echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review or comment /fs-review to review it."
+                  elif is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
                     STAGE="review"
                   fi
                 fi

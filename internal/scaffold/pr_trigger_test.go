@@ -268,8 +268,9 @@ func TestPullRequestTargetBranchesCoverPullRequest(t *testing.T) {
 }
 
 // TestDetermineStagePullRequest runs "Determine stage" on pull_request events:
-// same-repo PRs route like pull_request_target, fork PRs never route, and
-// only pull_request_target prints the upgrade warning.
+// same-repo PRs route like pull_request_target, fork PRs never route,
+// opening or pushing to a draft PR does not route review, and only
+// pull_request_target prints the upgrade warning.
 func TestDetermineStagePullRequest(t *testing.T) {
 	requireBash4(t)
 	requireYQ(t)
@@ -300,6 +301,15 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botOpened := pr("pull_request", "opened", "", "acme/widgets")
 	botOpened["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botOpened["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	// A draft PR is reviewed only once its author asks for it (#1715).
+	draft := func(event, action, label string) map[string]string {
+		env := pr(event, action, label, "acme/widgets")
+		env["PR_DRAFT"] = "true"
+		return env
+	}
+	botDraft := draft("pull_request", "opened", "")
+	botDraft["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
+	botDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
 	cases := []struct {
 		name      string
 		env       map[string]string
@@ -325,6 +335,16 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"pull_request_target dependabot opened", dependabot("pull_request_target", "opened"), "review", true},
 		// GitHub blocks pull_request_target only in public repositories.
 		{"pull_request_target in a private repository does not warn", privateRepo, "review", false},
+		{"same-repo opened", pr("pull_request", "opened", "", "acme/widgets"), "review", false},
+		{"same-repo synchronize", pr("pull_request", "synchronize", "", "acme/widgets"), "review", false},
+		{"same-repo ready_for_review", pr("pull_request", "ready_for_review", "", "acme/widgets"), "review", false},
+		{"draft opened", draft("pull_request", "opened", ""), "", false},
+		{"draft synchronize", draft("pull_request", "synchronize", ""), "", false},
+		{"draft opened by a bot", botDraft, "", false},
+		{"pull_request_target draft synchronize", draft("pull_request_target", "synchronize", ""), "", true},
+		{"draft marked ready for review", draft("pull_request", "ready_for_review", ""), "review", false},
+		{"draft ready-for-review label", draft("pull_request", "labeled", "ready-for-review"), "review", false},
+		{"draft closed", draft("pull_request", "closed", ""), "retro", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -340,6 +360,11 @@ func TestDetermineStagePullRequest(t *testing.T) {
 			}
 			if tc.env["EVENT_NAME"] == "pull_request" && tc.env["EVENT_ACTOR"] == "dependabot[bot]" {
 				assert.Contains(t, got.stdout, "::notice::Dependabot pull request on pull_request: not routed")
+			}
+			if tc.env["PR_DRAFT"] == "true" && tc.wantStage == "" {
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review")
+			} else {
+				assert.NotContains(t, got.stdout, "Draft pull request")
 			}
 		})
 	}

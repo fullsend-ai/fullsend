@@ -290,7 +290,7 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 		{name: "head moved between list and get", list: []forkPR{open}, pr: &moved, wantSkip: "no longer the pull request head"},
 		{
 			name: "push to an open PR", list: []forkPR{open}, pr: &open,
-			want: map[string]string{"resolved": "true", "number": "7", "state": "open", "action": "synchronize", "author": "contributor", "labeler": "", "closer": ""},
+			want: map[string]string{"resolved": "true", "number": "7", "state": "open", "draft": "false", "action": "synchronize", "author": "contributor", "labeler": "", "closer": ""},
 		},
 		{
 			name: "newly opened PR", list: []forkPR{opened}, pr: &opened,
@@ -302,9 +302,9 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 			want:   map[string]string{"resolved": "true", "action": "ready_for_review"},
 		},
 		{
-			// Drafts route as they do on pull_request today: no draft filter.
+			// The draft flag is passed on; "Determine stage" skips review.
 			name: "draft PR", list: []forkPR{draft}, pr: &draft,
-			want: map[string]string{"resolved": "true", "state": "open", "action": "synchronize"},
+			want: map[string]string{"resolved": "true", "state": "open", "draft": "true", "action": "synchronize"},
 		},
 		{
 			// A ready-for-review label never routes a fork PR: even a
@@ -493,6 +493,11 @@ esac
 func TestDetermineStageWorkflowRun(t *testing.T) {
 	requireBash4(t)
 	requireYQ(t)
+	forkDraft := func(action string) map[string]string {
+		env := forkRouteEnv("open", action, "writer", "", "")
+		env["FORK_PR_DRAFT"] = "true"
+		return env
+	}
 	cases := []struct {
 		name       string
 		env        map[string]string
@@ -513,6 +518,12 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		{"closed by a triage user", forkRouteEnv("closed", "closed", "outsider", "triager", ""), "", "closed", "triager"},
 		{"closed by the read-only author", forkRouteEnv("closed", "closed", "outsider", "outsider", ""), "", "closed", "outsider"},
 		{"closer unknown", forkRouteEnv("closed", "closed", "outsider", "", ""), "", "closed", ""},
+		// Opening or pushing to a draft does not route review (#1715).
+		// The draft flag decides even when the action is an inferred
+		// ready_for_review: the author can re-draft after marking ready.
+		{"push to a draft", forkDraft("synchronize"), "", "synchronize", "writer"},
+		{"draft opened", forkDraft("opened"), "", "opened", "writer"},
+		{"re-drafted after being marked ready", forkDraft("ready_for_review"), "", "ready_for_review", "writer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -538,6 +549,39 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
 		assert.Empty(t, got.outputs["stage"])
 		assert.NotContains(t, got.outputs, "event_action")
+	})
+
+	// Regression for #1715 spanning both steps: the resolver infers
+	// ready_for_review from the timeline while the API reports the PR is a
+	// draft again (marked ready, re-drafted, pushed within the window). The
+	// draft flag decides even for an authorized author: no review.
+	t.Run("resolver ready_for_review with a draft flag routes no review", func(t *testing.T) {
+		draft := forkPR{number: 7, state: "open", sha: forkHeadSHA, created: oldTime, draft: true}
+		files := map[string]string{
+			"bin/gh":      forkPRGHStub,
+			"pulls.json":  mustJSON(t, []any{draft.json()}),
+			"pr.json":     mustJSON(t, draft.json()),
+			"events.json": mustJSON(t, []map[string]any{{"event": "ready_for_review", "created_at": recentTime, "actor": map[string]any{"login": "contributor"}}}),
+		}
+		resolved := runRouteStep(t, "Resolve fork pull request for workflow_run", forkPRStepEnv(t.TempDir()), files)
+		require.Equal(t, "true", resolved.outputs["draft"])
+		require.Equal(t, "ready_for_review", resolved.outputs["action"])
+
+		env := forkRouteEnv("open", resolved.outputs["action"], "writer", "", "")
+		env["FORK_PR_DRAFT"] = resolved.outputs["draft"]
+		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
+		assert.Empty(t, got.outputs["stage"])
+		assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review")
+	})
+
+	// The inverse timing: a push that happened while the PR was a draft is
+	// reviewed anyway when the author marks it ready before the run
+	// resolves. The fork path reads lookup-time state, not event-time.
+	t.Run("draft push marked ready before resolution reviews", func(t *testing.T) {
+		env := forkRouteEnv("open", "ready_for_review", "writer", "", "")
+		env["FORK_PR_DRAFT"] = "false"
+		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
+		assert.Equal(t, "review", got.outputs["stage"])
 	})
 }
 

@@ -583,12 +583,14 @@ disables nothing because no agent has that harness name.
 ## Choosing when review runs
 
 By default, the dispatch workflow decides when the review agent runs: when a
-pull request is opened, pushed to or marked ready (on GitHub a fork pull
+pull request is opened or pushed to (not while it is a draft — its author has
+not asked for a review yet) or marked ready (on GitHub a fork pull
 request through [`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests); Dependabot pull
 requests need a `/fs-review` comment), when the
-`ready-for-review` label is added, and on a `/fs-review` comment. To decide it
+`ready-for-review` label is added (same-repo PRs), and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
-[CEL expression](cel-triggers-reference.md) over the event. The review still
+[CEL expression](cel-triggers-reference.md) over the event. The trigger replaces
+the default rules, so it can also start a review on a draft. The review still
 runs in the same `Review` job; the trigger only decides whether that job
 starts.
 
