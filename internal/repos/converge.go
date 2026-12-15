@@ -2464,10 +2464,14 @@ func convergeVariables(ctx context.Context,
 			if !c.Present {
 				action = "add"
 			}
+			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected)
+			if varName == forge.VarGCPServiceAccount {
+				detail = fmt.Sprintf("would %s %s", action, varName)
+			}
 			actions = append(actions, ComponentAction{
 				Component: c.Name,
 				Action:    action,
-				Detail:    fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected),
+				Detail:    detail,
 			})
 			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.Actual, expected))
 			continue
@@ -2500,11 +2504,20 @@ func convergeVariables(ctx context.Context,
 // dryRunVariableMessage returns the dry-run progress line for a managed
 // repository variable that would change, naming its current and new value
 // so a reviewer can see the effect before it is applied. Only variables
-// use it: managed variables hold configuration (URLs, region, client and
-// service account identifiers, app set) that is already readable on the
-// forge and declared in the reviewed configuration. Secrets are reported by
-// name only and must never go through this helper.
+// use it: managed variables hold configuration (mint URL, region, review
+// client ID, app set) that is already readable on the forge and declared in
+// the reviewed configuration. FULLSEND_GCP_SERVICE_ACCOUNT names a cloud
+// identity, which dry-run output posted to a PR comment should not expose,
+// so it is reported by name only. Secrets are reported by name only and
+// must never go through this helper.
 func dryRunVariableMessage(name string, present bool, current, next string) string {
+	action := "update"
+	if !present {
+		action = "add"
+	}
+	if name == forge.VarGCPServiceAccount {
+		return fmt.Sprintf("Would %s variable %s", action, name)
+	}
 	if !present {
 		return fmt.Sprintf("Would add variable %s: %s", name, next)
 	}

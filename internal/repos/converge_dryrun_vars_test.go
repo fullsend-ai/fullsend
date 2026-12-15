@@ -39,6 +39,25 @@ func TestDryRunVariableMessage(t *testing.T) {
 	}
 }
 
+func TestDryRunVariableMessageServiceAccountNameOnly(t *testing.T) {
+	tests := []struct {
+		name    string
+		present bool
+		want    string
+	}{
+		{"update", true, "Would update variable FULLSEND_GCP_SERVICE_ACCOUNT"},
+		{"add", false, "Would add variable FULLSEND_GCP_SERVICE_ACCOUNT"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := dryRunVariableMessage(forge.VarGCPServiceAccount, tt.present, "old-sa@example.iam", "new-sa@example.iam")
+			if got != tt.want {
+				t.Errorf("dryRunVariableMessage() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 	for _, forgeName := range []string{ForgeGitHub, ForgeGitLab} {
 		t.Run(forgeName, func(t *testing.T) {
@@ -47,6 +66,7 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 			components := []ComponentStatus{
 				{Name: "var:" + forge.VarAppSet, Present: true, Actual: "a", Expected: "b"},
 				{Name: "var:" + forge.VarGCPRegion, Present: false, Expected: "us-east5"},
+				{Name: "var:" + forge.VarGCPServiceAccount, Present: true, Actual: "old-sa@example.iam", Expected: "new-sa@example.iam"},
 				{Name: "var:" + forge.VarMintURL, Present: true, Actual: "https://mint", Expected: "https://mint", Match: true},
 				{Name: "secret:" + forge.SecretGCPProjectID, Present: true},
 			}
@@ -56,12 +76,18 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 			want := []string{
 				"Would update variable FULLSEND_APP_SET: a → b",
 				"Would add variable FULLSEND_GCP_REGION: us-east5",
+				"Would update variable FULLSEND_GCP_SERVICE_ACCOUNT",
 			}
 			if !slices.Equal(msgs, want) {
 				t.Errorf("dry-run messages = %q, want %q", msgs, want)
 			}
-			if len(actions) != 3 {
-				t.Errorf("got %d actions, want 3 (update, add, none): %+v", len(actions), actions)
+			if len(actions) != 4 {
+				t.Errorf("got %d actions, want 4 (update, add, update, none): %+v", len(actions), actions)
+			}
+			for _, a := range actions {
+				if strings.Contains(a.Detail, "sa@example.iam") {
+					t.Errorf("action detail leaks the service account: %q", a.Detail)
+				}
 			}
 			if len(fc.VariableValues) != 0 {
 				t.Errorf("dry run wrote variables: %v", fc.VariableValues)
