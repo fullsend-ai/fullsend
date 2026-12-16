@@ -156,7 +156,9 @@ func TestResolveFromLock_URLOverrideSurvivesTransitiveDup(t *testing.T) {
 }
 
 // TestResolveFromLock_OverridesWithoutLockEntry: a direct URL skill with
-// overrides that the lock does not cover fails instead of dropping them.
+// overrides that the lock does not cover fails instead of dropping them. The
+// skill URL itself has no lock entry, so replay refuses it before planning
+// its overrides (#10367).
 func TestResolveFromLock_OverridesWithoutLockEntry(t *testing.T) {
 	h := &harness.Harness{
 		Agent: "agents/code.md",
@@ -168,12 +170,13 @@ func TestResolveFromLock_OverridesWithoutLockEntry(t *testing.T) {
 	}
 	_, err := resolveFromLock(h, &lock.HarnessLock{}, "fullsend lock --update", t.TempDir(), nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "skills[0]: file overrides cannot be applied")
+	assert.Contains(t, err.Error(), "skills[0] https://github.com/test-org/test-repo/tree/main/skills/b#sha256=abc has no entry in the lock file")
 }
 
-// TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged: when the
-// duplicate-override merge fails after other mutations were applied, the
-// harness is restored so the caller can fall back to network resolution.
+// TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged: a URL
+// skill the lock does not cover fails replay after the agent entry was read,
+// and the harness is left as it was so the caller can fall back to network
+// resolution.
 func TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged(t *testing.T) {
 	const agentURL = "https://github.com/test-org/test-repo/blob/main/agents/code.md"
 	const skillURL = "https://github.com/test-org/test-repo/tree/main/skills/b#sha256=abc"
@@ -197,8 +200,8 @@ func TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged(t *testing.T
 
 	_, err := resolveFromLock(h, lockEntry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "skills[0]: file overrides cannot be applied")
-	assert.Equal(t, agentURL, h.Agent, "agent must be restored after a merge failure")
+	assert.Contains(t, err.Error(), "skills[0] "+skillURL+" has no entry in the lock file")
+	assert.Equal(t, agentURL, h.Agent, "agent must be left unchanged after a replay failure")
 	require.Len(t, h.Skills, 1)
 	assert.Equal(t, skillURL, h.Skills[0].Source)
 	assert.Equal(t, map[string]*string{"sub-agents/x.md": nil}, h.Skills[0].Overrides)
