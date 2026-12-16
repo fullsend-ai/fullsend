@@ -174,6 +174,13 @@ taxonomy, or explicitly remove/rename them after establishing ownership on the
 affected items. The same ownership review is advisable where other bare state
 names such as `blocked` are shared with human workflows.
 
+Check open issues carrying `duplicate` before relying on `nextwork`. During
+the transition, `nextwork` omits issues with either `duplicate` or
+`fs:triage:duplicate`, even after triage marks them ready for Code. If an
+issue is actionable, confirm who owns the bare label and remove it if stale.
+If you use it for another purpose, choose a distinct repository label so
+`nextwork` can surface the issue.
+
 Triage still applies categories deterministically, including mutual exclusion,
 and still uses structured category values to decide Code promotion. A question
 stays open; a duplicate closes. A model cannot add or remove `fs:*` or reserved
@@ -181,14 +188,25 @@ legacy labels through `label_actions`; leading/trailing whitespace and `::`
 are rejected, not repaired into privileged names. Arbitrary repository labels
 are not forced into the canonical grammar.
 
+When a review keeps the same risk level, the writer checks that the new
+label is present before removing its legacy equivalent. For example, if
+the forge cannot confirm `fs:review:risk/high`, the writer leaves
+`risk/high` in place.
+
 Scribe applies its trusted provenance separately from model-proposed extra
 labels. Missing/null labels use the canonical default; an explicit empty list
 still means no labels. Create `fs:scribe:meeting-notes` in the target GitHub
 repository before switching writers: Scribe retains its existing fallback to
 creating an issue without labels when the requested label does not exist.
-Review custom Jira Scribe allowlists before switching
-writers: an allowlist containing only `meeting-notes` will not authorize the
-new default. Include the canonical spelling intentionally.
+On Jira, either `meeting-notes` or `fs:scribe:meeting-notes` in
+`SCRIBE_JIRA_LABELS` permits the canonical provenance label. Scribe writes
+only `fs:scribe:meeting-notes`, even with a legacy-only allowlist. Update
+JQL filters and automation to match both names while older issues still
+carry `meeting-notes`.
+
+Retro now defaults to `fs:triage:ready` on Jira. An explicit
+`RETRO_JIRA_LABELS` value still takes precedence. If you pinned
+`ready-for-triage`, update your consumers before changing that setting.
 
 ## Rollback and completion
 
