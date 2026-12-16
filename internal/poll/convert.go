@@ -162,8 +162,13 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 			// silently routed to no stages and consumed — the same
 			// fail-the-event rule resolveActorRole's caller applies. An
 			// unreadable fork source does not reach here: it yields a
-			// fork state.
-			if event.Type == "mr_note" ||
+			// fork state. An mr_note whose command is /fs-fix-stop is the one
+			// exception: the router authorizes and applies the kill
+			// switch before the fork/origin gate, so it must not depend
+			// on this lookup — the note routes with no change-proposal
+			// state, as it did before the #7421 gate, and every other
+			// note (markers included) still fails the event here.
+			if (event.Type == "mr_note" && !isFixStopCommand(event.NoteBody)) ||
 				(event.Type == "mr_event" && event.Action == "synchronized") {
 				return dispatch.NormalizedEvent{}, 0, fmt.Errorf("build change proposal state: %w", err)
 			}
@@ -290,6 +295,18 @@ func extractCommand(body string) (command, instruction string) {
 	// Instruction is everything after the raw token in the full body.
 	after := strings.TrimSpace(trimmed[len(raw):])
 	return command, after
+}
+
+// isFixStopCommand reports whether an MR note's parsed command is
+// /fs-fix-stop. The router applies that one command before the
+// fork/origin gate, authorized by the commenting actor's own role, so
+// toNormalizedEvent lets the note through with no change-proposal
+// state when the state's lookups fail: the kill switch must not depend
+// on metadata it does not use. The router still requires the note body
+// to be exactly the command.
+func isFixStopCommand(body string) bool {
+	cmd, _ := extractCommand(body)
+	return cmd == "/fs-"+dispatch.FixStopStage
 }
 
 func mapRawType(eventType string) string {
