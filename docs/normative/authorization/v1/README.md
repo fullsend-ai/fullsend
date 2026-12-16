@@ -300,7 +300,7 @@ rationale.
 
 **Current compatibility behavior:** GitHub authorizes an added-label event
 without applying the ordinary `actor.role` threshold. This existing behavior
-preserves bot-to-bot handoffs such as adding `ready-to-code` after triage
+preserves bot-to-bot handoffs such as adding `fs:code:ready` after triage
 completes, including handoffs from provider bots that are not fullsend-
 registered.
 
@@ -340,8 +340,9 @@ matching GitHub's stop-fix job and ADR 0054's author escape hatch. Everyone
 else requires `write`. The router refuses bot-authored comments, mirroring
 GitHub's `comment.user.type != 'Bot'` filter, and requires the comment body
 to be exactly the command. The command is MR-only and applies the
-`fullsend-no-fix` control label; the later bot-triggered fix gate reads that
-label at dispatch time (see [Fix agent](../../../agents/fix.md)).
+`fs:fix:no-fix` control label. Either that label or the legacy
+`fullsend-no-fix` blocks later bot-triggered fixes at dispatch time
+(see [Fix agent](../../../agents/fix.md)).
 
 ### Bot-submitted reviews (GitHub)
 

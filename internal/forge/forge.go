@@ -1952,22 +1952,39 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // one); it lets a caller remove exactly this entry later.
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
+//
+// UnresolvedPrincipal is set when the forge reported a grant to a principal
+// (a group, deploy key, or user) it did not identify by ID, for example
+// because it withholds the ID from the caller. Such a grant carries no
+// UserID/GroupID/DeployKeyID, and its AccessLevel (often 0) says nothing
+// about who it admits, so callers must not read it as a role grant or as
+// "No one". GitLab reports a hidden principal with a generic label ("Group"
+// or "Deploy key") rather than its own name, so a role grant is told apart by
+// its exact role label.
 type ProtectedBranchAccess struct {
-	ID           int
-	AccessLevel  int
-	UserID       int
-	GroupID      int
-	DeployKeyID  int
-	MemberRoleID int
+	ID                  int
+	AccessLevel         int
+	UserID              int
+	GroupID             int
+	DeployKeyID         int
+	MemberRoleID        int
+	UnresolvedPrincipal bool
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
+//
+// PushAccessLevelsMissing and MergeAccessLevelsMissing are set when the forge
+// response omitted the list (or reported it as null) rather than reporting
+// it empty, so the rule was only partly read. An explicitly empty list is
+// readable and leaves the flag false.
 type ProtectedBranchRule struct {
-	Name                  string
-	PushAccessLevels      []ProtectedBranchAccess
-	MergeAccessLevels     []ProtectedBranchAccess
-	UnprotectAccessLevels []ProtectedBranchAccess
+	Name                     string
+	PushAccessLevels         []ProtectedBranchAccess
+	MergeAccessLevels        []ProtectedBranchAccess
+	UnprotectAccessLevels    []ProtectedBranchAccess
+	PushAccessLevelsMissing  bool
+	MergeAccessLevelsMissing bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.

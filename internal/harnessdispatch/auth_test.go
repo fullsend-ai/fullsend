@@ -447,6 +447,14 @@ func TestFilterAuthorizedHarnesses(t *testing.T) {
 		names(FilterAuthorizedHarnesses(candidates, jiraLabel)))
 	assert.Equal(t, []string{"review", "code", "triage", "custom", "nil-harness"},
 		names(FilterAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{JiraLabelsByEditPermission: true})))
+
+	// The partition decides each harness as the filter does, in order.
+	allowed, refused := PartitionAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{})
+	assert.Equal(t, []string{"review", "triage"}, names(allowed))
+	assert.Equal(t, []string{"code", "custom", "nil-harness"}, names(refused))
+	allowed, refused = PartitionAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{JiraLabelsByEditPermission: true})
+	assert.Len(t, allowed, len(candidates))
+	assert.Empty(t, refused)
 }
 
 func TestAuthOptionsFor(t *testing.T) {

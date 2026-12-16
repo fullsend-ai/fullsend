@@ -10,6 +10,17 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
+func TestLoadPinnedScaffold_VendoredSkipsUpstream(t *testing.T) {
+	// This resolver has no templates. Any attempt to fetch the shim fails.
+	cfg := InstallConfig{Forge: ForgeGitHub, VendorBinary: true}
+	if err := cfg.loadPinnedScaffold(t.Context(), NewRefResolver(forge.NewFakeClient()), "v1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PrebuiltScaffoldFiles != nil {
+		t.Fatal("vendored install unexpectedly loaded remote templates")
+	}
+}
+
 func TestFetchRemoteScaffold_GitLab(t *testing.T) {
 	fc := forge.NewFakeClient()
 	ref := "v0.35.0"

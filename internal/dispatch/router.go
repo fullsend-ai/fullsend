@@ -15,7 +15,10 @@ const changesRequestedMarker = forge.ChangesRequestedMarker
 
 // NoFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
 // check-fix-eligibility.sh. Applied by /fs-fix-stop; see docs/agents/fix.md.
-const NoFixLabel = "fullsend-no-fix"
+const NoFixLabel = "fs:fix:no-fix"
+
+// LegacyNoFixLabel still suppresses automatic fixes on existing items.
+const LegacyNoFixLabel = "fullsend-no-fix"
 
 // FixStopStage is the control stage /fs-fix-stop routes to. It is not an
 // agent: the GitLab poller applies NoFixLabel instead of launching a
@@ -27,7 +30,11 @@ const FixStopStage = "fix-stop"
 // docs/agents/fix.md's Control labels section (not yet enforced by this
 // router for GitLab, but kept through the transport bound so user CEL
 // triggers keyed on it see it).
-const fixOptInLabel = "fullsend-fix"
+const fixOptInLabel = "fs:fix:opt-in"
+const legacyFixOptInLabel = "fullsend-fix"
+
+const skipTriageLabel = "fs:triage:skip"
+const legacySkipTriageLabel = "skip-triage"
 
 // ControlLabels is the finite set of exact control labels reserved by the
 // transport bound, in no significant order. Both spellings remain readable
@@ -40,9 +47,9 @@ const fixOptInLabel = "fullsend-fix"
 // TransportLabelsLimit rather than silently failing open.
 func ControlLabels() []string {
 	return []string{
-		NoFixLabel, "fs:fix:no-fix",
-		fixOptInLabel, "fs:fix:opt-in",
-		"skip-triage", "fs:triage:skip",
+		LegacyNoFixLabel, NoFixLabel,
+		legacyFixOptInLabel, fixOptInLabel,
+		legacySkipTriageLabel, skipTriageLabel,
 	}
 }
 
@@ -54,10 +61,11 @@ func IsControlLabel(label string) bool {
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event
 // (issue opened, or a label added to an issue) can route to through
 // HarnessRouter: triage for a newly opened issue and code for the
-// ready-to-code label. `repos install` subscribes the project webhook to issue
-// events only while one of these stages is enabled (#10174). An issue close and
+// fs:code:ready (or leftover ready-to-code) label. `repos install` subscribes
+// the project webhook to issue events only while one of these stages is
+// enabled (#10174). An issue close and
 // an issue label other than these map to no stage, and the review and fix
-// stages act on merge requests. The ready-for-review label would also route to
+// stages act on merge requests. The fs:review:ready label would also route to
 // review on an issue, but that stage only acts on merge requests, so it does
 // not keep issue events subscribed; the poller's schedule is the backstop for
 // every issue event either way. Keep this in sync with routeOpened and
@@ -153,7 +161,7 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		// replicate that half of the gate for GitLab, so it is deferred
 		// (see docs/agents/fix.md Control labels section).
 		for _, label := range event.State.Labels {
-			if label == NoFixLabel || label == "fs:fix:no-fix" {
+			if label == NoFixLabel || label == LegacyNoFixLabel {
 				return nil, "changes-requested marker: " + label + " label is set"
 			}
 		}

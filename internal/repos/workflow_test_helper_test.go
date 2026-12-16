@@ -97,31 +97,23 @@ func newFakeClientForBatch(repos ...string) *forge.FakeClient {
 	// v1.0.0 is the current-release fixture for tests that enable GitHub
 	// Jira polling. Older pins intentionally lack this file in the fixture.
 	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+reusableJiraPollWorkflowPath+"@v1.0.0"] = []byte(jiraAuthListsWorkflowFixture)
-	// A GitHub OpenAI install that cannot fetch its explicit pin's scaffold
-	// fails closed, so the default test pin serves the embedded per-repo
-	// shim and thin callers, which forward the key and match what the
-	// embedded fallback would have produced.
-	shim, err := scaffold.PerRepoShimTemplate()
-	if err != nil {
-		panic(err)
-	}
-	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@v1.0.0"] = shim
-	stub, err := scaffold.FullsendRepoFile(scaffold.ForkPRStubTemplate)
-	if err != nil {
-		panic(err)
-	}
-	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubForkPRStubPath+"@v1.0.0"] = stub
-	for _, path := range scaffold.PerRepoThinCallerPaths() {
-		raw, err := scaffold.FullsendRepoFile(path)
-		if err != nil {
-			panic(err)
-		}
-		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/internal/scaffold/fullsend-repo/"+path+"@v1.0.0"] = raw
-	}
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "v1.0.0")
 	// The default test pin's reusable workflows forward the OpenAI WIF
 	// identifiers, so openai-wif routes pass the compatibility check.
 	serveOpenAIWIFWorkflows(fc, "v1.0.0", true)
 	return fc
+}
+
+// serveGitHubScaffold supplies the templates for a test manifest's pin.
+func serveGitHubScaffold(fc *forge.FakeClient, repo, ref string) {
+	paths := []string{"templates/shim-per-repo.yaml", scaffold.ForkPRStubTemplate}
+	for _, path := range append(paths, scaffold.PerRepoThinCallerPaths()...) {
+		raw, err := scaffold.FullsendRepoFile(path)
+		if err != nil {
+			panic(err)
+		}
+		fc.FileContentsRef[repo+"/internal/scaffold/fullsend-repo/"+path+"@"+ref] = raw
+	}
 }
 
 // serveOpenAIWIFWorkflows serves the reusable workflows at ref. When
