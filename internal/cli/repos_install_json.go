@@ -267,13 +267,18 @@ func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, result
 		}
 		rep.Repos = append(rep.Repos, entry)
 	}
-	skippedSeen := make(map[string]bool)
+	// A skipped entry never adds a second object for a repository already
+	// reported above: failed wins over skipped. Today the two sets do not
+	// overlap: trigger-account containment (the failures) is GitLab only,
+	// and trace-key refusal (a skip) never applies to GitLab repositories.
+	// The guard keeps one entry per repository if that changes. Skips
+	// repeated within the list collapse by the same check.
 	for _, r := range skipped {
 		key := r.Owner + "/" + r.Repo
-		if skippedSeen[key] {
+		if seen[key] {
 			continue
 		}
-		skippedSeen[key] = true
+		seen[key] = true
 		rep.Repos = append(rep.Repos, installJSONRepo{
 			Forge:   forgeOf(r.Owner, r.Repo),
 			Owner:   r.Owner,

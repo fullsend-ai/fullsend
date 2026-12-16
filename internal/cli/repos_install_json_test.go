@@ -25,6 +25,25 @@ func reposInstallSchemaPath(t *testing.T) string {
 	return filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos-install.schema.json")
 }
 
+// reposInstallSchemaValidatorAvailable reports whether the schema check can
+// run: not under -short, and python3 with jsonschema installed.
+func reposInstallSchemaValidatorAvailable() bool {
+	if testing.Short() {
+		return false
+	}
+	return exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil
+}
+
+// requireReposInstallSchemaValidator skips the test when the schema check
+// cannot run (see reposInstallSchemaValidatorAvailable).
+func requireReposInstallSchemaValidator(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("schema validation shells out to python3; skipped in -short mode")
+	}
+	requirePythonJSONSchema(t)
+}
+
 func validateReposInstallJSONInstance(t *testing.T, instance []byte) error {
 	t.Helper()
 	instPath := filepath.Join(t.TempDir(), "instance.json")
@@ -98,7 +117,7 @@ func TestReposInstallJSONSchema_OutcomeEnumMatchesCode(t *testing.T) {
 }
 
 func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
-	requirePythonJSONSchema(t)
+	requireReposInstallSchemaValidator(t)
 	md, err := os.ReadFile(filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos.md"))
 	require.NoError(t, err)
 	_, section, ok := bytes.Cut(md, []byte("\n### JSON output\n"))
@@ -113,7 +132,7 @@ func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
 }
 
 func TestReposInstallJSONSchema_RejectsUnknownAction(t *testing.T) {
-	requirePythonJSONSchema(t)
+	requireReposInstallSchemaValidator(t)
 	doc := `{"schema_version":1,"dry_run":false,"success":true,
 "summary":{"installed":0,"updated":1,"already_current":0,"skipped":0,"failed":0},
 "repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated",
@@ -159,7 +178,7 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	assert.NotEmpty(t, r.Actions)
 	assert.Equal(t, installJSONSummary{Installed: 1}, rep.Summary)
 
-	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+	if reposInstallSchemaValidatorAvailable() {
 		require.NoError(t, validateReposInstallJSONInstance(t, doc))
 	}
 }
@@ -187,7 +206,7 @@ func TestRunReposInstallJSON_FailedRepo(t *testing.T) {
 	assert.Equal(t, 1, rep.Summary.Failed)
 	assert.NotContains(t, string(doc), "sk-test-secret-value", "a command-line secret must never appear")
 
-	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+	if reposInstallSchemaValidatorAvailable() {
 		require.NoError(t, validateReposInstallJSONInstance(t, doc))
 	}
 }
@@ -326,9 +345,98 @@ func TestInstallJSONReport_Outcomes(t *testing.T) {
 	}
 	assert.True(t, sortedStrings(names), "repos must be sorted: %v", names)
 
-	if exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil {
+	if reposInstallSchemaValidatorAvailable() {
 		require.NoError(t, validateReposInstallJSONInstance(t, buf.Bytes()))
 	}
+}
+
+// A repository in both the failures and the skipped list is reported once,
+// as failed: failed wins over skipped, and the summary counts one repository.
+func TestInstallJSONReport_FailedWinsOverSkippedForTheSameRepo(t *testing.T) {
+	m := &repos.Manifest{
+		Version: 1,
+		GitLab:  &repos.PlatformConfig{Repos: []repos.RepoEntry{{Name: "group/both"}}},
+	}
+	failures := [][]repos.ConvergeResult{
+		{{Owner: "group", Repo: "both", Error: errors.New("GitLab trigger account recovery: x")}},
+	}
+	skipped := []repos.ConvergeResult{
+		{Owner: "group", Repo: "both", Error: errors.New("trace keys refused")},
+	}
+
+	rep := newInstallJSONReport(false)
+	rep.addInstallResults(m, nil, failures, skipped)
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, errors.New("1 repos failed")))
+
+	got := decodeInstallReport(t, buf.Bytes())
+	require.Len(t, got.Repos, 1, "one entry per repository: %+v", got.Repos)
+	assert.Equal(t, installOutcomeFailed, got.Repos[0].Outcome)
+	assert.Equal(t, "GitLab trigger account recovery: x", got.Repos[0].Error)
+	assert.Equal(t, installJSONSummary{Failed: 1}, got.Summary)
+}
+
+// Known secret values are masked in every string an action carries, and a
+// trace key ID, which is not a secret, is left as it is.
+func TestInstallJSONReport_RedactsKnownSecretsButNotKeyIDs(t *testing.T) {
+	const secret = "tok-secret-123"
+	const keyID = "e5aeb2c4d6f8a0b1c3d5e7f9a1b3c5d7"
+	m := &repos.Manifest{
+		Version: 1,
+		GitHub:  &repos.PlatformConfig{Repos: []repos.RepoEntry{{Name: "acme/api"}}},
+	}
+	current := "old-" + secret
+	next := "new-" + secret
+	keyCurrent, keyNew := keyID, keyID+"00"
+	results := []repos.ConvergeResult{{Owner: "acme", Repo: "api", Converged: true, Actions: []repos.ComponentAction{
+		{Component: "var:FULLSEND_X", Action: "update", Detail: "set X from " + secret, Current: &current, New: &next},
+		{Component: "var:FULLSEND_TRACE_SIGNING_KEY_ID", Action: "update", Detail: "key ID " + keyID, Current: &keyCurrent, New: &keyNew},
+	}}}
+
+	rep := newInstallJSONReport(false, secret)
+	rep.addInstallResults(m, results, nil, nil)
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, nil))
+	assert.NotContains(t, buf.String(), secret)
+
+	got := decodeInstallReport(t, buf.Bytes())
+	require.Len(t, got.Repos, 1)
+	require.Len(t, got.Repos[0].Actions, 2)
+	secretAction, keyAction := got.Repos[0].Actions[0], got.Repos[0].Actions[1]
+	assert.Equal(t, "set X from [REDACTED]", secretAction.Detail)
+	require.NotNil(t, secretAction.Current)
+	require.NotNil(t, secretAction.New)
+	assert.Equal(t, "old-[REDACTED]", *secretAction.Current)
+	assert.Equal(t, "new-[REDACTED]", *secretAction.New)
+	assert.Equal(t, "key ID "+keyID, keyAction.Detail)
+	require.NotNil(t, keyAction.Current)
+	require.NotNil(t, keyAction.New)
+	assert.Equal(t, keyID, *keyAction.Current)
+	assert.Equal(t, keyID+"00", *keyAction.New)
+}
+
+// Entries with the same owner and name on two forges stay separate and sort
+// by forge.
+func TestInstallJSONReport_SortsSameOwnerAndNameByForge(t *testing.T) {
+	rep := newInstallJSONReport(false)
+	rep.addForgejo([]repos.ForgejoRepoResult{
+		{Selector: "code:acme/api", Repo: "acme/api", State: repos.ForgejoStateUpToDate},
+	})
+	// The same owner and name on a second forge, added after the Forgejo
+	// entry so insertion order differs from the expected order.
+	rep.Repos = append(rep.Repos,
+		installJSONRepo{Forge: repos.ForgeGitLab, Owner: "acme", Name: "api", Outcome: installOutcomeInstalled},
+		installJSONRepo{Forge: repos.ForgeGitHub, Owner: "acme", Name: "api", Outcome: installOutcomeUpdated},
+	)
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, nil))
+
+	got := decodeInstallReport(t, buf.Bytes())
+	var forges []string
+	for _, r := range got.Repos {
+		forges = append(forges, r.Forge)
+	}
+	assert.Equal(t, []string{repos.ForgeForgejo, repos.ForgeGitHub, repos.ForgeGitLab}, forges)
 }
 
 func sortedStrings(s []string) bool {

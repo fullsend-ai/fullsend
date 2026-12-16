@@ -6,6 +6,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 // TestConvergeVariables_CurrentAndNewValues verifies that variable actions
@@ -46,5 +49,38 @@ func TestConvergeVariables_CurrentAndNewValues(t *testing.T) {
 		assert.Equal(t, "none", none.Action)
 		assert.Nil(t, none.Current)
 		assert.Nil(t, none.New)
+	}
+}
+
+// TestConvergeSecrets_RegionActionCarriesNewWithoutCurrent verifies that the
+// FULLSEND_GCP_REGION action planned or written next to the Vertex
+// credentials carries the region as New and no Current, in dry-run and in
+// live mode (#10529).
+func TestConvergeSecrets_RegionActionCarriesNewWithoutCurrent(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		fc := newFakeClientForBatch("acme/api")
+		markFullyInstalled(fc, "acme", "api")
+		// The region variable is missing, and the run supplies Vertex
+		// credentials, so convergeSecrets establishes it.
+		delete(fc.VariableValues, "acme/api/"+forge.VarGCPRegion)
+		m := newConvergeManifest("acme/api")
+		cfg := convergeCfgWithDefaults(m)
+		cfg.DryRun = dryRun
+
+		result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), (&fakeScaffoldCommit{}).fn(), noopProgress)
+		require.NoError(t, err, "dryRun=%v", dryRun)
+		require.Len(t, result.Results, 1)
+
+		var region []ComponentAction
+		for _, a := range result.Results[0].Actions {
+			if a.Component == "var:"+forge.VarGCPRegion {
+				region = append(region, a)
+			}
+		}
+		require.Len(t, region, 1, "dryRun=%v actions: %+v", dryRun, result.Results[0].Actions)
+		assert.Equal(t, "add", region[0].Action, "dryRun=%v", dryRun)
+		assert.Nil(t, region[0].Current, "dryRun=%v", dryRun)
+		require.NotNil(t, region[0].New, "dryRun=%v", dryRun)
+		assert.Equal(t, config.DefaultPerRepoInferenceRegion, *region[0].New, "dryRun=%v", dryRun)
 	}
 }

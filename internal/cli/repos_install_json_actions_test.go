@@ -209,9 +209,19 @@ func TestReposInstallJSONSchema_ActionValuesCoverProducers(t *testing.T) {
 
 	sort.Strings(problems)
 	require.Empty(t, problems)
-	// Guard the scan itself: it must see the core values.
-	for _, v := range []string{"none", "add", "update", "error", "adoption-required", "safety-rejected", "pending"} {
-		require.True(t, found[v], "scan did not find action %q; the source scan is broken", v)
+	// Guard the scan itself: it must see every published value, so a
+	// resolver regression that drops a producer shape cannot keep the
+	// check green.
+	published := make([]string, 0, len(enum))
+	for v := range enum {
+		published = append(published, v)
+	}
+	sort.Strings(published)
+	for _, v := range published {
+		require.True(t, found[v], "scan did not find action %q; the source scan is broken or the value is no longer produced", v)
+	}
+	for _, v := range []string{"upgrade", "delete", "remove", "orphan"} {
+		require.True(t, enum[v], "action %q must stay published", v)
 	}
 }
 

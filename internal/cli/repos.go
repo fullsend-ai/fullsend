@@ -741,6 +741,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
+	// setManifest must run before trigger-account containment (and every
+	// other noteFailed/noteSkipped recorder below): until the manifest is
+	// set, flushPending is a no-op, so an early return would drop the
+	// outcomes already recorded. Do not move this call later.
 	if opts.report != nil {
 		opts.report.setManifest(manifest)
 	}
