@@ -3446,11 +3446,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// Runtime output is untrusted. A negative cost would lower the
 		// aggregate and a NaN would make the cap comparison always false,
 		// so a cost that is not a finite, non-negative number counts as
-		// unreported.
-		if !validReportedCost(metrics.TotalCostUSD) {
-			printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost (%v); counting it as unreported", metrics.TotalCostUSD))
-			metrics.TotalCostUSD = 0
-		}
+		// unreported. This runs before the metrics are aggregated or put on
+		// spans, so no surface carries a cost that was rejected here.
+		zeroInvalidReportedCost(&metrics, printer)
 
 		// Accumulate behavioral metrics across iterations.
 		aggregateRunMetrics(&aggMetrics, &metrics, iteration, agentElapsed)
@@ -6148,6 +6146,41 @@ func validReportedCost(costUSD float64) bool {
 		return false
 	}
 	return costUSD >= 0
+}
+
+// zeroInvalidReportedCost zeroes the cost figures in one iteration's metrics
+// that validReportedCost rejects, and says so in the run log. Token counts
+// are kept.
+//
+// A rejected total means the iteration's cost is unreported, so every
+// per-model cost is zeroed with it and the breakdown still sums to the total.
+// A per-model cost that is rejected on its own is zeroed alone: the total is
+// what the cap is checked against, so it stays as reported. Either way no NaN
+// or infinity is left in the breakdown, where json.Marshal would fail on it
+// and the run would have no metrics.json.
+func zeroInvalidReportedCost(m *agentruntime.RunMetrics, printer *ui.Printer) {
+	totalValid := validReportedCost(m.TotalCostUSD)
+	if !totalValid {
+		printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost (%v); counting it as unreported", m.TotalCostUSD))
+		m.TotalCostUSD = 0
+	}
+	rejected := 0
+	for spec, u := range m.PerModelUsage {
+		entryValid := validReportedCost(u.CostUSD)
+		if totalValid && entryValid {
+			continue
+		}
+		if !entryValid {
+			rejected++
+		}
+		u.CostUSD = 0
+		m.PerModelUsage[spec] = u
+	}
+	// The count, not the model specs: a spec can come from a file the
+	// sandbox writes.
+	if totalValid && rejected > 0 {
+		printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost for %d model(s); counting it as unreported in per_model_usage", rejected))
+	}
 }
 
 // resolveWorkItemID returns a stable cross-run correlation key for the work

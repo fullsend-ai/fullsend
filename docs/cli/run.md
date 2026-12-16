@@ -300,6 +300,13 @@ differences in the last bullet.
   total with no per-model counterpart, so it is outside the invariant. The parent's entry is
   recorded on every iteration of an `Agent`-enabled run, including ones that dispatched no
   sub-agent, which is what keeps the invariant true across a retry.
+- **Invalid cost.** On every runtime, a cost that is negative or not a finite number is never
+  recorded (see [Cost reporting](../normative/harness-budget/v1/README.md#cost-reporting)). When an
+  iteration's reported total is invalid, the iteration counts as cost unreported: it adds `0` to
+  `total_cost_usd` and to every entry's `cost_usd`, so the cost sum still holds, and its tokens
+  are counted as usual. When only an entry's `cost_usd` is invalid, that entry's cost is recorded
+  as `0` and the total stays as reported, so the cost sum can differ from the total. The run log
+  warns in both cases.
 - **What stays parent-only.** `num_turns` and `tool_calls` are read from the parent's stream and are
   not broken down or added to per model — a child's turns and tool calls are recorded in its own
   session transcript (`transcripts/<agent>-sub<seq>-*.jsonl`; on codex

@@ -7558,6 +7558,94 @@ func TestValidReportedCost(t *testing.T) {
 	}
 }
 
+// A cost that validReportedCost rejects must not survive in the per-model
+// breakdown: metrics.json is still written, and the breakdown agrees with
+// total_cost_usd. Each case takes a valid iteration and then the one under
+// test through the calls runAgent makes: zeroInvalidReportedCost, then
+// aggregateRunMetrics, and writeMetricsJSON once at the end.
+func TestZeroInvalidReportedCost_MetricsJSON(t *testing.T) {
+	writeRun := func(t *testing.T, second *agentruntime.RunMetrics) (aggregateMetrics, string) {
+		t.Helper()
+		first := &agentruntime.RunMetrics{
+			InputTokens:  100,
+			TotalCostUSD: 0.30,
+			PerModelUsage: map[string]agentruntime.ModelUsage{
+				"parent": {InputTokens: 60, CostUSD: 0.10},
+				"child":  {InputTokens: 40, CostUSD: 0.20},
+			},
+		}
+		var log strings.Builder
+		var agg aggregateMetrics
+		for i, m := range []*agentruntime.RunMetrics{first, second} {
+			zeroInvalidReportedCost(m, ui.New(&log))
+			aggregateRunMetrics(&agg, m, i+1, 0)
+		}
+		dir := t.TempDir()
+		require.NoError(t, writeMetricsJSON(dir, agg), "an invalid cost must not leave the run without metrics.json")
+		data, err := os.ReadFile(filepath.Join(dir, metricsFile))
+		require.NoError(t, err)
+		var got aggregateMetrics
+		require.NoError(t, json.Unmarshal(data, &got))
+		return got, log.String()
+	}
+
+	tests := []struct {
+		name string
+		cost float64
+	}{
+		{"NaN", math.NaN()},
+		{"+Inf", math.Inf(1)},
+		{"-Inf", math.Inf(-1)},
+		{"negative", -0.5},
+	}
+	for _, tt := range tests {
+		// pi records the parent's stream total as the parent entry's cost,
+		// so a rejected total arrives with a rejected entry beside a valid one.
+		t.Run(tt.name+" total", func(t *testing.T) {
+			got, log := writeRun(t, &agentruntime.RunMetrics{
+				InputTokens:  100,
+				TotalCostUSD: tt.cost,
+				PerModelUsage: map[string]agentruntime.ModelUsage{
+					"parent": {InputTokens: 60, CostUSD: tt.cost},
+					"child":  {InputTokens: 40, CostUSD: 0.20},
+				},
+			})
+
+			assert.Contains(t, log, "invalid cost")
+			assert.InDelta(t, 0.30, got.TotalCostUSD, 1e-9, "the rejected iteration adds no cost to the total")
+			sum := 0.0
+			for _, u := range got.PerModelUsage {
+				sum += u.CostUSD
+			}
+			assert.InDelta(t, got.TotalCostUSD, sum, 1e-9, "sum(per_model_usage.cost_usd) must equal total_cost_usd")
+			assert.InDelta(t, 0.10, got.PerModelUsage["parent"].CostUSD, 1e-9)
+			assert.InDelta(t, 0.20, got.PerModelUsage["child"].CostUSD, 1e-9,
+				"a valid entry of an iteration whose total was rejected adds no cost either")
+			// The tokens of the rejected iteration still count.
+			assert.Equal(t, 200, got.TokenUsage.Input)
+			assert.Equal(t, 120, got.PerModelUsage["parent"].InputTokens)
+			assert.Equal(t, 80, got.PerModelUsage["child"].InputTokens)
+		})
+
+		t.Run(tt.name+" entry under a valid total", func(t *testing.T) {
+			got, log := writeRun(t, &agentruntime.RunMetrics{
+				InputTokens:  100,
+				TotalCostUSD: 0.30,
+				PerModelUsage: map[string]agentruntime.ModelUsage{
+					"parent": {InputTokens: 60, CostUSD: tt.cost},
+					"child":  {InputTokens: 40, CostUSD: 0.20},
+				},
+			})
+
+			assert.Contains(t, log, "invalid cost for 1 model(s)")
+			assert.InDelta(t, 0.60, got.TotalCostUSD, 1e-9, "a valid total stays as reported")
+			assert.InDelta(t, 0.10, got.PerModelUsage["parent"].CostUSD, 1e-9, "the rejected entry adds no cost")
+			assert.InDelta(t, 0.40, got.PerModelUsage["child"].CostUSD, 1e-9)
+			assert.Equal(t, 120, got.PerModelUsage["parent"].InputTokens)
+		})
+	}
+}
+
 func TestCostBudgetReached(t *testing.T) {
 	tests := []struct {
 		name         string

@@ -83,7 +83,11 @@ weakens the cap. Per-runtime coverage, per
 `fullsend run` emits a warning when a cap is set and a completed iteration
 reports no cost, so an inert cap is at least visible in the run log. A
 reported cost that is negative or not a finite number counts as unreported:
-it adds $0 to the aggregate, and the run log says so.
+it adds $0 to the aggregate, and the run log says so. The iteration's
+per-model costs in `metrics.json` (`per_model_usage`) are recorded as $0 with
+it, so the breakdown never carries a cost the aggregate left out. A per-model
+cost that is invalid on its own is recorded as $0 as well, and the aggregate
+keeps the reported total.
 
 Claude Code's `total_cost_usd` is a client-side estimate, computed from a
 price table bundled with the installed version
