@@ -155,10 +155,12 @@ type fakeInterpreter struct {
 	// root, as for a directory pip has not created yet; pip itself can still
 	// install there as root.
 	siteMissing bool
-	// purelibOffPath puts the interpreter's default install directory off
-	// its isolated sys.path, as /usr/local/lib/python3.X/site-packages is
-	// for a RHEL-family Python: a pip install without --prefix=/usr lands
-	// where python3 -I cannot import it.
+	// purelibOffPath puts pip's default install target off the isolated
+	// sys.path, as /usr/local/lib/python3.X/site-packages is for a
+	// RHEL-family Python: a pip install without --prefix=/usr lands where
+	// python3 -I cannot import it. sysconfig's purelib still reports the
+	// site-packages directory that is on sys.path (the distro-patched pip
+	// of RHEL 9 disagrees with sysconfig that way).
 	purelibOffPath bool
 }
 
@@ -187,8 +189,8 @@ type validationDepsEnv struct {
 // interpreter against stub jsonschema distributions: `-I -c` sees only its
 // own site-packages, a plain `-c` sees the user site first. It answers the
 // site-packages writability probe from @WRITABLE@ (or sudo), the
-// site-packages path probe with its own site, the purelib-on-sys.path probe
-// from @PURELIB_OFF_PATH@ and the pip probe from @NO_PIP@.
+// site-packages path probe with its own site (which is on its sys.path even
+// with @PURELIB_OFF_PATH@) and the pip probe from @NO_PIP@.
 // A successful fake pip install writes jsonschema 4.26.0 into its own
 // site-packages (or, with @PURELIB_OFF_PATH@ and no --prefix=/usr, into a
 // directory -I does not see); when that is not writable it fails with a
@@ -212,7 +214,6 @@ if [ "$1" = "-I" ] && [ "$2" = "-c" ]; then
   case "$3" in
     "import pip") [ "@NO_PIP@" != "1" ]; exit $? ;;
     *os.access*) [ "$writable" = "1" ]; exit $? ;;
-    *sys.path*) [ "@PURELIB_OFF_PATH@" = "1" ]; exit $? ;;
     *purelib*) echo "@SYSTEM_SITE@"; exit 0 ;;
   esac
   shift
@@ -456,14 +457,17 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	t.Run("a pip that always fails fails the step", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}})
 		require.Error(t, err)
-		require.Len(t, calls, 4, "every retry runs before the final check")
-		for _, c := range calls {
-			assert.NotContains(t, c, "--prefix", "purelib is on the isolated path, so no --prefix retry")
+		require.Len(t, calls, 8, "every retry, with and without --prefix=/usr, runs before the final check")
+		for _, c := range calls[:4] {
+			assert.NotContains(t, c, "--prefix")
+		}
+		for _, c := range calls[4:] {
+			assert.Contains(t, c, "--prefix=/usr")
 		}
 		assert.Contains(t, out, finalError)
 	})
 
-	t.Run("root retries with --prefix=/usr when purelib is off the isolated path", func(t *testing.T) {
+	t.Run("root retries with --prefix=/usr when pip's default target is off the isolated path even though sysconfig purelib is on it", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}})
 		require.NoError(t, err)
 		require.Len(t, calls, 2)
@@ -471,7 +475,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		assert.NotContains(t, calls[0], "--prefix")
 		assert.Contains(t, calls[1], "--prefix=/usr")
 		assert.Contains(t, calls[1], "jsonschema>=4.18.0")
-		assert.Contains(t, out, "not on its isolated sys.path")
+		assert.Contains(t, out, "still not importable")
 	})
 
 	t.Run("an externally managed python retries --prefix=/usr with the override flag", func(t *testing.T) {
@@ -544,7 +548,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	t.Run("a failing sudo install still reaches the final check", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}, nonRoot: true, hasSudo: true})
 		require.Error(t, err)
-		require.Len(t, calls, 4)
+		require.Len(t, calls, 8)
 		allVia(t, calls, "sudo path ")
 		assert.Contains(t, out, finalError)
 	})
@@ -656,7 +660,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 			hasSudo:      true,
 		})
 		require.NoError(t, err)
-		require.Len(t, calls, 5)
+		require.Len(t, calls, 9)
 		assert.NotContains(t, out, "::error::")
 		assert.Contains(t, out, "::warning::jsonschema>=4.18.0 is not importable by ")
 	})

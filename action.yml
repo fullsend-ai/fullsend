@@ -541,10 +541,11 @@ runs:
     # refused, then with --ignore-installed as well when pip cannot replace a
     # distro-installed jsonschema (Ubuntu's python3-jsonschema has no RECORD
     # file); the new copy goes to /usr/local, ahead of the distro copy.
-    # When a root or sudo install still is not importable because pip's
-    # default target is not on the isolated sys.path (a RHEL-family Python
-    # installs to /usr/local/lib/python3.X/site-packages, which python3 -I
-    # does not see), retry with --prefix=/usr, then with
+    # When a root or sudo install still is not importable by the isolated
+    # interpreter (pip's default target may not be on its sys.path: a
+    # RHEL-family Python installs to /usr/local/lib/python3.X/site-packages,
+    # which python3 -I does not see, even though sysconfig reports /usr),
+    # retry with --prefix=/usr, then with
     # --break-system-packages as well, as the fullsend-runner image does, then
     # with --ignore-installed as well when pip cannot replace a distro copy.
     # The python3 on PATH is required. /usr/local/bin/python3 and
@@ -598,11 +599,11 @@ runs:
             fi
           fi
           # A RHEL-family Python installs to /usr/local, which python3 -I does
-          # not see; install under /usr instead. Only root (or sudo) can. The
-          # probe succeeds only when purelib is off the isolated sys.path.
-          if "$privileged" && ! isolated_ok "$py" && "$py" -I -c 'import os, sys, sysconfig; p = os.path.realpath(sysconfig.get_path("purelib"))
-        sys.exit(1 if p in {os.path.realpath(d) for d in sys.path} else 0)' >/dev/null 2>&1; then
-            echo "The default install directory of $py is not on its isolated sys.path, retrying with --prefix=/usr"
+          # not see; install under /usr instead. Only root (or sudo) can. Do not
+          # gate on sysconfig's purelib: a distro-patched pip (RHEL 9's pip 21)
+          # installs to /usr/local while sysconfig still reports /usr.
+          if "$privileged" && ! isolated_ok "$py"; then
+            echo "jsonschema is still not importable by $py -I after the install, retrying with --prefix=/usr"
             if ! "${pip_cmd[@]}" --prefix=/usr "jsonschema>=4.18.0"; then
               echo "pip install failed, retrying with --prefix=/usr and --break-system-packages"
               if ! "${pip_cmd[@]}" --prefix=/usr --break-system-packages "jsonschema>=4.18.0"; then
