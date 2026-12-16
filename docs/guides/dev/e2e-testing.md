@@ -142,7 +142,16 @@ settings file instead.
 
 ### Cloudflare Worker mint BT credentials
 
-The behaviour job wires `TEST_CLOUDFLARE_*` into Wrangler’s standard `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` env names so CF mint BT (#5109) can upload versions of Worker **`mint-test`**. These secrets must **not** reuse the production site-deploy `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` used by `site-deploy.yml` (Worker `site`).
+The behaviour job wires `TEST_CLOUDFLARE_*` into Wrangler’s standard
+`CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` env names so CF mint BT
+(#5109) can upload versions of Worker **`mint-test`**. These test secrets must
+**not** reuse the production site-deploy `CLOUDFLARE_ACCOUNT_ID` /
+`CLOUDFLARE_API_TOKEN` used by `site-deploy.yml` (Worker `site`).
+
+The mint deployment workflow also uses the existing production Cloudflare
+account token to deploy mint Workers. This shared credential is intentional.
+Cloudflare cannot scope Workers Scripts permissions to one Worker or hostname,
+so a second token would not provide a narrower authorization boundary.
 
 Prefer **`wrangler versions upload --name=mint-test --preview-alias=…`** so runs use preview URLs (`<alias>-mint-test.<subdomain>.workers.dev`) rather than inventing new Worker names or relying on the production `mint-test.…workers.dev` route (which may stay disabled). Cloudflare Account API tokens cannot currently attach Workers Scripts permissions under a Specified-Workers-only policy; operators use a dedicated Workers Edit token (for example `fullsend-ai/fullsend-mint-test`) that is separate from site-deploy credentials and intended only for this test path.
 

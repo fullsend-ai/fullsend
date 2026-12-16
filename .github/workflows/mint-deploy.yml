@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       domain:
-        description: Cloudflare hostname to deploy (validated against supported hostnames)
+        description: Transitional hostname input; trusted code currently allows only the two supported mint domains.
         required: true
         type: string
         default: pre-prod-mint.fullsend.sh
@@ -34,6 +34,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Use prod for both hostnames. The pre-prod hostname is a temporary target
+    # for validating the GCP-to-Cloudflare migration, not a separate environment.
     environment: prod
     permissions:
       actions: read
@@ -60,6 +62,22 @@ jobs:
           RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
         run: |
           set -euo pipefail
+
+          gh_api_retry() {
+            local attempt=1 delay=2
+            while :; do
+              if gh api "$@"; then
+                return 0
+              fi
+              if (( attempt >= 3 )); then
+                return 1
+              fi
+              echo "::warning::GitHub API request failed; retrying in ${delay}s (${attempt}/3)" >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
 
           if [[ "$EVENT_NAME" == "workflow_run" ]]; then
             if [[ "$RUN_EVENT" != "push" || "$RUN_CONCLUSION" != "success" || \
@@ -100,21 +118,21 @@ jobs:
               ;;
           esac
 
-          current_main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
+          current_main_sha=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
           if [[ "$EVENT_NAME" == "workflow_run" ]]; then
             if [[ ! "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
               echo "::error::Refusing an invalid E2E run number"
               exit 1
             fi
 
-            ancestry=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status')
+            ancestry=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status')
             if [[ "$ancestry" != "ahead" && "$ancestry" != "identical" ]]; then
               echo "::notice::Skipping an E2E-tested commit that is no longer on main"
               echo "deploy=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
-            latest_successful_run=$(gh api \
+            latest_successful_run=$(gh_api_retry \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?branch=main&event=push&status=success&per_page=100" |
               jq --exit-status --arg repo "$GITHUB_REPOSITORY" \
                 '[.workflow_runs[] | select(.name == "E2E Tests" and .event == "push" and .head_branch == "main" and .conclusion == "success" and .head_repository.full_name == $repo) | .run_number] | max // 0')
@@ -128,12 +146,22 @@ jobs:
             exit 1
           fi
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] && ! gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?head_sha=${DEPLOY_SHA}&event=push&status=success&per_page=100" |
-            jq --exit-status --arg repo "$GITHUB_REPOSITORY" --arg sha "$DEPLOY_SHA" \
-              'any(.workflow_runs[]; .name == "E2E Tests" and .head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success" and .head_repository.full_name == $repo)' >/dev/null; then
-            echo "::error::Manual deployment requires a successful same-repository E2E Tests push run for this commit"
-            exit 1
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            manual_e2e_runs=$(gh_api_retry \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?head_sha=${DEPLOY_SHA}&event=push&status=success&per_page=100") || {
+              echo "::error::Could not verify the successful E2E run because the GitHub API lookup failed"
+              exit 1
+            }
+            if ! jq --exit-status '(.workflow_runs | type) == "array"' <<< "$manual_e2e_runs" >/dev/null; then
+              echo "::error::GitHub returned an invalid E2E runs response"
+              exit 1
+            fi
+            if ! jq --exit-status --arg repo "$GITHUB_REPOSITORY" --arg sha "$DEPLOY_SHA" \
+              'any(.workflow_runs[]; .name == "E2E Tests" and .head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success" and .head_repository.full_name == $repo)' \
+              <<< "$manual_e2e_runs" >/dev/null; then
+              echo "::error::Manual deployment requires a successful same-repository E2E Tests push run for this commit"
+              exit 1
+            fi
           fi
 
           {
@@ -223,6 +251,8 @@ jobs:
             FULLSEND_RETRO_APP_PRIVATE_KEY FULLSEND_PRIORITIZE_APP_PRIVATE_KEY \
             FULLSEND_E2E_APP_PRIVATE_KEY FULLSEND_SCRIBE_APP_PRIVATE_KEY
 
+          # ADR 0059 uses upstream repository provenance in public mode; the wildcard
+          # workflow-file allowlist is intentional and avoids basename restrictions.
           go run ./cmd/fullsend mint deploy \
             --platform cloudflare \
             --worker-name "$WORKER_NAME" \
@@ -235,9 +265,9 @@ jobs:
             --allowed-workflow-files '*'
 
   smoke:
-    name: Smoke-test the default mint hostname against the workflow repository
+    name: Smoke-test the deployed mint against the workflow repository
     needs: deploy
-    if: needs.deploy.outputs.deploy == 'true' && needs.deploy.outputs.domain == 'pre-prod-mint.fullsend.sh'
+    if: needs.deploy.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -260,6 +290,10 @@ jobs:
 
           add_mask() {
             local escaped="$1"
+            if [[ "$escaped" =~ [[:cntrl:]] || "$escaped" == *"::"* ]]; then
+              echo "::error::Refusing an unsafe value for the workflow mask command"
+              return 1
+            fi
             escaped="${escaped//'%'/'%25'}"
             escaped="${escaped//$'\r'/'%0D'}"
             escaped="${escaped//$'\n'/'%0A'}"
@@ -300,6 +334,7 @@ jobs:
           fi
 
           oidc_token=$(curl --silent --show-error --fail-with-body \
+            --connect-timeout 5 --max-time 30 \
             --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fullsend-mint" | jq --exit-status --raw-output '.value')
           if [[ -z "$oidc_token" || "$oidc_token" == "null" || \
@@ -315,7 +350,7 @@ jobs:
             --arg target_org "$TARGET_ORG" \
             --arg repo "$TARGET_REPO" \
             '{role:$role, level:$level, target_org:$target_org, repos:[$repo]}')
-          http_code=$(curl --silent --show-error \
+          http_code=$(curl --silent --show-error --connect-timeout 5 --max-time 30 \
             --output "$response_file" \
             --write-out '%{http_code}' \
             --request POST \
