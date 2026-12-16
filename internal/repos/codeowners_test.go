@@ -234,12 +234,29 @@ func TestCheckManifestProtection(t *testing.T) {
 		owners        []string
 		rulesets      []forge.BranchRuleset
 		listErr       error
+		seedBlockFor  []string
+		seedRaw       string
+		fileErr       bool
 		wantSupported bool
 		wantOK        bool
 		wantProblem   string
 	}{
-		{name: "satisfied", forgeName: ForgeGitHub, branch: "main", owners: owners,
+		{name: "satisfied", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantOK: true},
+		{name: "satisfied without a live code owners file", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "the default branch has no code owners file"},
+		{name: "satisfied with stale managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			seedBlockFor: []string{"@acme/other"},
+			rulesets:     []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "not current with the declared owners"},
+		{name: "satisfied with no managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			seedRaw:  "README.md @acme/admins\n",
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "no fullsend managed entries"},
+		{name: "satisfied with a code owners read error", forgeName: ForgeGitHub, branch: "main", owners: owners, fileErr: true,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "checking the code owners file on the default branch"},
 		{name: "gitlab not checked", forgeName: ForgeGitLab, branch: "main", owners: owners},
 		{name: "no code owners", forgeName: ForgeGitHub, branch: "main",
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantProblem: "declares no code_owners"},
@@ -285,7 +302,7 @@ func TestCheckManifestProtection(t *testing.T) {
 		{name: "bypass unknown", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = ""; return r }()},
 			wantSupported: true, wantProblem: "does not say whether the caller can bypass it"},
-		{name: "second ruleset satisfies", forgeName: ForgeGitHub, branch: "main", owners: owners,
+		{name: "second ruleset satisfies", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
 			rulesets: []forge.BranchRuleset{
 				func() forge.BranchRuleset {
 					r := protectedRuleset()
@@ -303,6 +320,13 @@ func TestCheckManifestProtection(t *testing.T) {
 			fc.BranchRulesets["acme/app/main"] = tt.rulesets
 			if tt.listErr != nil {
 				fc.Errors = map[string]error{"ListBranchRulesets": tt.listErr}
+			}
+			if tt.fileErr {
+				fc.GetFileContentErrors = map[string]error{"acme/app/.github/CODEOWNERS": errors.New("500")}
+			}
+			seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, tt.seedBlockFor)
+			if tt.seedRaw != "" {
+				fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(tt.seedRaw)
 			}
 			p := CheckManifestProtection(context.Background(), fc, "acme", "app", tt.forgeName, tt.branch, tt.owners)
 			assert.Equal(t, tt.wantSupported, p.Supported)
@@ -334,6 +358,19 @@ func codeOwnersResolved(fc *forge.FakeClient, forgeName string, owners []string)
 	}
 }
 
+// seedManagedCodeOwners writes the managed block for owners into the fake
+// repository's code owners file, as a merged install leaves it.
+func seedManagedCodeOwners(t *testing.T, fc *forge.FakeClient, owner, repo, forgeName string, owners []string) {
+	t.Helper()
+	if len(owners) == 0 {
+		return
+	}
+	plan, err := planCodeOwnersFile(context.Background(), fc, owner, repo, forgeName, owners)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	fc.FileContents[owner+"/"+repo+"/"+plan.Path] = plan.Content
+}
+
 func TestConvergeManifestProtection(t *testing.T) {
 	ctx := context.Background()
 	var lines []string
@@ -353,9 +390,20 @@ func TestConvergeManifestProtection(t *testing.T) {
 	assert.Contains(t, lines[0], "privileged apply prerequisites not met: no active ruleset on main")
 
 	fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
+
+	// A qualifying ruleset alone is not met: the default branch has no
+	// live code owners file, so no path has an owner to approve it.
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	require.NotNil(t, p)
+	assert.False(t, p.Satisfied())
+	require.Len(t, lines, 2)
+	assert.Contains(t, lines[1], "privileged apply prerequisites not met: the default branch has no code owners file")
+
+	seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
 	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
 	assert.True(t, p.Satisfied())
-	assert.Contains(t, lines[1], "privileged apply prerequisites met: ruleset")
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[2], "privileged apply prerequisites met: ruleset")
 
 	// Required on GitLab: checked, and not satisfied.
 	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitLab, nil), ConvergeConfig{RequireManifestProtection: true}, progress)
