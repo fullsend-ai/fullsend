@@ -223,11 +223,13 @@ actor has Developer access.
 - Remove the triggering label (`ready-to-code`) to prevent the next stage
   from starting. Note: review is triggered automatically by PR events
   (`pull_request`), so closing the PR is the way to stop review dispatch.
-  Converting the PR to a draft stops only the default open/push reviews:
-  the `ready-for-review` label (same-repo PRs), an authorized `/fs-review`
-  comment, or a custom review `trigger` can still start one, and a fix
-  loop that a forced review started keeps running through the draft (the
-  fix agent's pushes are exempt).
+  On GitHub, converting the PR to a draft stops only the default open/push
+  reviews: the `ready-for-review` label (same-repo PRs), an authorized
+  `/fs-review` comment, or a custom review `trigger` can still start one,
+  and a fix loop that a forced review started keeps running through the
+  draft (the fix agent's pushes are exempt). On GitLab there is no draft
+  skip: merge requests are reviewed on open and push whether or not they
+  are drafts.
 - Close the issue. Agents don't act on closed issues (except `/fs-triage` which explicitly reopens).
 
 ### Restarting a stage

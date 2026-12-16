@@ -10,9 +10,11 @@ Code review specialist that evaluates pull requests for correctness, security, i
 
 ## How the agent works
 
-The review agent is triggered by default when a PR is opened or updated
-while not in draft state, subject to the synchronize diff guard described
-below; a `trigger` on the `review` entry replaces these default rules. It
+On GitHub, the review agent is triggered by default when a PR is opened or
+updated while not in draft state, subject to the synchronize diff guard
+described below; a `trigger` on the `review` entry replaces these default
+rules. On GitLab there is no draft skip: merge requests are reviewed on
+open and push whether or not they are drafts. It
 follows the same pre-script / sandbox / post-script pipeline as the other
 agents.
 
@@ -28,7 +30,7 @@ If a prior review exists (e.g., re-review after fixes), it is injected into the 
 
 ## How it helps
 
-- Every PR out of draft state gets a thorough review within minutes, regardless of team availability.
+- Every non-draft GitHub PR gets a thorough review within minutes, regardless of team availability.
 - Reviews cover security, correctness, intent & coherence, style, and docs currency — dimensions humans sometimes skip under time pressure.
 - The structured output format makes it easy to see what was flagged and why.
 
@@ -90,7 +92,9 @@ On GitLab, opening an MR triggers automatic review through the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path. `fullsend repos install` provisions a project webhook with merge-request
 events enabled. Each event starts a dispatcher pipeline on the protected default
-branch, which dispatches review without waiting for a poll. Provisioning is
+branch, which dispatches review without waiting for a poll. Draft MRs are not
+skipped: the draft gate is GitHub-only, so a GitLab merge request is reviewed
+on every open and push whether or not it is a draft. Provisioning is
 deferred until the dispatcher and its scripts are on the default branch, the
 default branch is protected, and `no_one_allowed` is verified. A repository
 whose scaffold merge request is still open therefore relies on the poller alone
