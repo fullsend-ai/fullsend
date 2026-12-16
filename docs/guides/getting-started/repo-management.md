@@ -973,7 +973,7 @@ own.
 
 Per-repo settings live on the entry, never in install flags:
 `fullsend_ref`, `fullsend_repo`, `mint_url`, `app_set`, `inference.auth`,
-`vendor`, `signoff`, `config_base`, and every per-repo config field under `config`
+`vendor`, `signoff`, `code_owners`, `config_base`, and every per-repo config field under `config`
 (for example `config.roles`, `config.runtime`, or
 `config.inference.region`). For example:
 

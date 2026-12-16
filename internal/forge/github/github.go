@@ -6204,6 +6204,92 @@ func (c *LiveClient) IsProtectedBranch(ctx context.Context, owner, repo, branch 
 	return true, nil
 }
 
+// ListBranchRulesets returns the rulesets whose rules apply to branch. It
+// reads GET /repos/{owner}/{repo}/rules/branches/{branch}, which lists the
+// rules of every active ruleset that targets the branch, including
+// organization and enterprise rulesets, and then reads each ruleset for
+// its name, enforcement and current_user_can_bypass. Neither endpoint
+// needs the Administration permission. Classic branch protection is not
+// read.
+func (c *LiveClient) ListBranchRulesets(ctx context.Context, owner, repo, branch string) ([]forge.BranchRuleset, error) {
+	const perPage = 100
+	const maxPages = 20
+	type branchRule struct {
+		Type              string `json:"type"`
+		RulesetSourceType string `json:"ruleset_source_type"`
+		RulesetSource     string `json:"ruleset_source"`
+		RulesetID         int64  `json:"ruleset_id"`
+		Parameters        struct {
+			RequiredApprovingReviewCount int  `json:"required_approving_review_count"`
+			RequireCodeOwnerReview       bool `json:"require_code_owner_review"`
+			DismissStaleReviewsOnPush    bool `json:"dismiss_stale_reviews_on_push"`
+		} `json:"parameters"`
+	}
+
+	var order []int64
+	byID := map[int64]*forge.BranchRuleset{}
+	complete := false
+	for page := 1; page <= maxPages; page++ {
+		path := fmt.Sprintf("/repos/%s/%s/rules/branches/%s?per_page=%d&page=%d",
+			url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(branch), perPage, page)
+		resp, err := c.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list rules for branch %s: %w", branch, err)
+		}
+		var rules []branchRule
+		if err := decodeJSON(resp, &rules); err != nil {
+			return nil, fmt.Errorf("decode rules for branch %s: %w", branch, err)
+		}
+		for _, r := range rules {
+			rs, ok := byID[r.RulesetID]
+			if !ok {
+				rs = &forge.BranchRuleset{ID: r.RulesetID, SourceType: r.RulesetSourceType, Source: r.RulesetSource}
+				byID[r.RulesetID] = rs
+				order = append(order, r.RulesetID)
+			}
+			if r.Type != "pull_request" {
+				continue
+			}
+			if rs.PullRequest == nil {
+				rs.PullRequest = &forge.PullRequestRule{}
+			}
+			pr := rs.PullRequest
+			pr.RequiredApprovingReviewCount = max(pr.RequiredApprovingReviewCount, r.Parameters.RequiredApprovingReviewCount)
+			pr.RequireCodeOwnerReview = pr.RequireCodeOwnerReview || r.Parameters.RequireCodeOwnerReview
+			pr.DismissStaleReviewsOnPush = pr.DismissStaleReviewsOnPush || r.Parameters.DismissStaleReviewsOnPush
+		}
+		if len(rules) < perPage {
+			complete = true
+			break
+		}
+	}
+	if !complete {
+		return nil, fmt.Errorf("list rules for branch %s: pagination exceeded %d pages", branch, maxPages)
+	}
+
+	out := make([]forge.BranchRuleset, 0, len(order))
+	for _, id := range order {
+		rs := byID[id]
+		resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/rulesets/%d", url.PathEscape(owner), url.PathEscape(repo), id))
+		if err != nil {
+			return nil, fmt.Errorf("read ruleset %d: %w", id, err)
+		}
+		var detail struct {
+			Name                 string `json:"name"`
+			Enforcement          string `json:"enforcement"`
+			CurrentUserCanBypass string `json:"current_user_can_bypass"`
+		}
+		if err := decodeJSON(resp, &detail); err != nil {
+			return nil, fmt.Errorf("decode ruleset %d: %w", id, err)
+		}
+		rs.Name = detail.Name
+		rs.Enforcement = detail.Enforcement
+		rs.CurrentUserCanBypass = detail.CurrentUserCanBypass
+		out = append(out, *rs)
+	}
+	return out, nil
+}
+
 // GetProtectedBranch is not supported on GitHub. GitHub Actions does not
 // gate workflow dispatch on protected-branch merge/push access the way
 // GitLab gates CreatePipeline.

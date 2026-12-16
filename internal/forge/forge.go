@@ -1714,6 +1714,13 @@ type Client interface {
 	// expose branch-protection queries.
 	IsProtectedBranch(ctx context.Context, owner, repo, branch string) (bool, error)
 
+	// ListBranchRulesets returns the rulesets whose rules apply to the
+	// given branch, with the pull request rule each one carries. It reads
+	// rulesets only, not classic branch protection, so it needs no
+	// Administration permission. Returns ErrNotSupported if the forge has
+	// no rulesets.
+	ListBranchRulesets(ctx context.Context, owner, repo, branch string) ([]BranchRuleset, error)
+
 	// GetProtectedBranch returns who may push or merge the given branch.
 	// A nil rule with a nil error means the branch is not protected.
 	// GitLab uses these access levels to decide who may create pipelines
@@ -1998,6 +2005,34 @@ type ProtectedBranchRule struct {
 	UnprotectAccessLevels    []ProtectedBranchAccess
 	PushAccessLevelsMissing  bool
 	MergeAccessLevelsMissing bool
+}
+
+// BranchRuleset is a ruleset whose rules apply to a branch.
+type BranchRuleset struct {
+	ID   int64
+	Name string
+	// SourceType is where the ruleset is defined: "Repository",
+	// "Organization" or "Enterprise".
+	SourceType string
+	// Source names the repository, organization or enterprise that
+	// defines the ruleset.
+	Source string
+	// Enforcement is "active", "evaluate" or "disabled".
+	Enforcement string
+	// CurrentUserCanBypass is the ruleset's current_user_can_bypass value
+	// for the identity that read it: "always", "pull_requests_only",
+	// "never" or "exempt". Empty means the forge did not report it.
+	CurrentUserCanBypass string
+	// PullRequest is the ruleset's pull request rule for the branch; nil
+	// when the ruleset has none.
+	PullRequest *PullRequestRule
+}
+
+// PullRequestRule is the pull request rule of a ruleset.
+type PullRequestRule struct {
+	RequiredApprovingReviewCount int
+	RequireCodeOwnerReview       bool
+	DismissStaleReviewsOnPush    bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.

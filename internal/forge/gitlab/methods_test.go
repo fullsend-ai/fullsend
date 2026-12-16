@@ -6594,3 +6594,11 @@ func TestProjectLease(t *testing.T) {
 		require.NoError(t, client.ReleaseProjectLease(ctx, "myorg", "myrepo", "LEASE", "holder-a"))
 	})
 }
+
+func TestListBranchRulesets_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	rulesets, err := client.ListBranchRulesets(context.Background(), "myorg", "myrepo", "main")
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, rulesets)
+}
