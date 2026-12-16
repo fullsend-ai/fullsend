@@ -2460,6 +2460,62 @@ func TestADFToMarkdown_LinkTitleRoundTrips(t *testing.T) {
 	}
 }
 
+// escapeMDLinkTitle must count the whole run of consecutive backslashes
+// before a quote, not only the one character before it: an even run is a
+// run of escaped literal backslashes that leaves the quote bare, so the
+// quote still needs escaping on the way out — without it the emitted
+// CommonMark title ends early — while an odd run really does escape the
+// quote and must be left as it is. The table covers 0, 1, 2 and 3
+// consecutive backslashes before a quote, and the even-run emission
+// parses back to a title that still carries its quote and the text after
+// it instead of ending at the quote (#9335).
+func TestEscapeMDLinkTitle_BackslashRun(t *testing.T) {
+	for _, tc := range []struct{ title, escaped string }{
+		{`0 run " bare`, `0 run \" bare`},
+		{`1 run \" odd`, `1 run \" odd`},
+		{`2 runs \\" even`, `2 runs \\\" even`},
+		{`3 runs \\\" odd`, `3 runs \\\" odd`},
+	} {
+		doc := map[string]any{
+			"type":    "doc",
+			"version": 1,
+			"content": []any{
+				map[string]any{
+					"type": "paragraph",
+					"content": []any{
+						map[string]any{
+							"type": "text",
+							"text": "the docs",
+							"marks": []any{map[string]any{
+								"type":  "link",
+								"attrs": map[string]any{"href": "https://example.com/docs", "title": tc.title},
+							}},
+						},
+					},
+				},
+			},
+		}
+		want := `[the docs](https://example.com/docs "` + tc.escaped + `")`
+		got := ADFToMarkdown(doc)
+		if got != want {
+			t.Errorf("ADFToMarkdown with title %q = %q, want %q", tc.title, got, want)
+		}
+	}
+
+	// The even-run title is the one the old single-character check broke:
+	// its bare quote made the parsed CommonMark title end at the quote and
+	// lose everything after. Escaped, the emission parses back to a title
+	// that still carries the quote and the trailing text.
+	parsed := mustADF(t, `[the docs](https://example.com/docs "2 runs \\\" even")`)
+	para := asMap(t, asSlice(t, parsed["content"])[0])
+	text := asMap(t, asSlice(t, para["content"])[0])
+	link := asMap(t, asSlice(t, text["marks"])[0])
+	title, _ := asMap(t, link["attrs"])["title"].(string)
+	if title != `2 runs \\\" even` {
+		t.Errorf("parsed title = %q, want %q (the quote and trailing text intact)", title, `2 runs \\\" even`)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // MarkdownToADF — <details> → expand
 // ---------------------------------------------------------------------------

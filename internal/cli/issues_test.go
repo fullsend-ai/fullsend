@@ -433,6 +433,45 @@ func TestFindMarkedTrackerComment_Empty(t *testing.T) {
 	assert.Nil(t, found)
 }
 
+// The --only-if-exists gate matches the whole marker family, and only
+// that family, directly over mixed shapes: the legacy plain form older
+// CLIs posted, any other run's scoped form, the comment's own scoped
+// form, and the shapes that must never match — a foreign marker's
+// content-payload stems, a stem-extending marker, and another author.
+// The coverage used to ride only on the post-comment door integration
+// test.
+func TestFindMarkedTrackerComment_MixedFamilies(t *testing.T) {
+	// The marker a CI run of the door posts: run-scoped with its own ID.
+	scoped := tracker.RunScopedMarker("<!-- fullsend:review-agent -->", "9876543210")
+
+	tests := []struct {
+		name    string
+		body    string
+		author  string
+		want    string
+		wantNil bool
+	}{
+		{name: "exact run-scoped form", body: scoped + "\nown scoped", author: "bot", want: "1"},
+		{name: "legacy plain form older CLIs posted", body: "<!-- fullsend:review-agent -->\nplain", author: "bot", want: "1"},
+		{name: "another run's scoped form of the same family", body: "<!-- fullsend:review-agent:12345 -->\nforeign run", author: "bot", want: "1"},
+		{name: "content-payload stem is not the family", body: "<!-- fullsend:review-diff-hash:deadbeef -->\npayload", author: "bot", wantNil: true},
+		{name: "stem-extending marker is not the family", body: "<!-- fullsend:review-agent-extras -->\nlonger name", author: "bot", wantNil: true},
+		{name: "another author's own marker is never returned", body: scoped + "\nnot mine", author: "someone-else", wantNil: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			comments := []tracker.Comment{{ID: "1", Body: tracker.Body(tc.body), Author: tc.author}}
+			found := findMarkedTrackerComment(comments, scoped, "bot")
+			if tc.wantNil {
+				assert.Nil(t, found)
+				return
+			}
+			require.NotNil(t, found)
+			assert.Equal(t, tc.want, found.ID)
+		})
+	}
+}
+
 func TestPostTrackerStickyComment_Create(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"

@@ -11,8 +11,11 @@
 # internal/sticky/sticky.go prepends `<!-- fullsend:review-agent -->` above
 # it. In CI that marker carries the run's ID
 # (`<!-- fullsend:review-agent:<run id> -->`, #10277), so the fetcher's jq
-# selects on the shared stem, and case 15 pins that the suffixed form is
-# selected exactly like the plain one. A drift in either side (format or
+# anchors to the marker's own closing "-->", accepting exactly the plain
+# form and the run-scoped form over the [a-zA-Z0-9_-]+ scope charset;
+# case 15 pins that the suffixed form is selected exactly like the plain
+# one, and case 16 that a stem-extending marker (review-agent-foo) is not
+# fetched as a prior review. A drift in either side (format or
 # sed pattern) silently empties prior_sha and degrades every re-review to
 # a full review; cases 12-13 pin it.
 #
@@ -367,6 +370,29 @@ Review posted by a CI run of the review bot."
 run_test "run-scoped-marker-selected-like-plain" \
   "$(make_comment_json "${BODY_SCOPED_MARKER}")" \
   "cafe555" \
+  0
+
+# 16. Anchored selector: the jq pins the full plain form and the
+#     run-scoped form, so the suffixed form still selects exactly like
+#     the plain one under the anchored pattern, while a marker extending
+#     the stem (review-agent-foo) is not fetched as a prior review — a
+#     silent jq drift there would empty the prior-review lookup and read
+#     the wrong head SHA into the stale-head check.
+BODY_STEM_EXTENSION="<!-- fullsend:review-agent-foo -->
+## Review
+
+**Head SHA:** dead000
+
+A different, longer review name that must not count."
+
+run_test "anchored-selector-still-selects-run-scoped-form" \
+  "$(make_comment_json "${BODY_SCOPED_MARKER}")" \
+  "cafe555" \
+  0
+
+run_test "stem-extending-marker-not-fetched" \
+  "$(make_comment_json "${BODY_STEM_EXTENSION}")" \
+  "" \
   0
 
 # --- Summary ---

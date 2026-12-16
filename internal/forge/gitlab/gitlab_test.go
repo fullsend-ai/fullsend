@@ -3665,3 +3665,40 @@ func TestAPIError_IsDefinitiveRejection(t *testing.T) {
 		assert.Equal(t, want, forge.IsDefinitiveRejection(err), "status %d", code)
 	}
 }
+
+// The bounded note-to-parent cache evicts FIFO at noteableMemoryLimit:
+// driving the cache one note past the limit evicts the oldest association
+// first while noteOrder and noteParents stay in sync — the bookkeeping an
+// eviction regression would desync, silently reintroducing the #10276
+// finalizer-deadline exhaustion the cache exists to prevent.
+func TestRememberNoteable_FIFOEvictionAtLimit(t *testing.T) {
+	c, err := New("token")
+	require.NoError(t, err)
+
+	for i := 1; i <= noteableMemoryLimit+1; i++ {
+		c.rememberNoteable("issues", 3, i)
+	}
+
+	assert.Equal(t, noteableMemoryLimit, len(c.noteParents), "the cache holds exactly the limit")
+	assert.Equal(t, noteableMemoryLimit, len(c.noteOrder), "noteOrder grows with noteParents, never past it")
+
+	// The oldest association is evicted first; every later one survives.
+	_, ok := c.noteParents[1]
+	assert.False(t, ok, "the oldest note association is evicted")
+	assert.Equal(t, noteParent{parentType: "issues", parentIID: 3}, c.noteParents[2])
+	assert.Equal(t, noteParent{parentType: "issues", parentIID: 3}, c.noteParents[noteableMemoryLimit+1])
+
+	// noteOrder is exactly the surviving keys, in insertion order.
+	expected := make([]int, 0, noteableMemoryLimit)
+	for i := 2; i <= noteableMemoryLimit+1; i++ {
+		expected = append(expected, i)
+	}
+	assert.Equal(t, expected, c.noteOrder)
+
+	// Re-observing a note the cache still holds updates its association
+	// without evicting another or duplicating the order entry.
+	c.rememberNoteable("merge_requests", 7, 2)
+	assert.Equal(t, noteableMemoryLimit, len(c.noteOrder))
+	assert.Equal(t, noteableMemoryLimit, len(c.noteParents))
+	assert.Equal(t, noteParent{parentType: "merge_requests", parentIID: 7}, c.noteParents[2])
+}
