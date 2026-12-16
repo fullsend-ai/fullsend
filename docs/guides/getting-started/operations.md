@@ -193,9 +193,9 @@ reported as drift and reactivated only when `--reactivate-schedules` is
 passed; the GitLab webhook fast path — a trigger token, webhook secret, and
 project webhook, provisioned only once the dispatcher template defines a
 runnable dispatcher job that admits trigger pipelines and its scripts are on
-the default branch, the default branch is protected and is the project's only
-protected-branch rule (the trigger token is project-wide, so other protected
-refs are not isolated), no other root job or include is admitted to trigger
+the default branch, the default branch is protected, no other
+protected-branch rule may admit the trigger token's owner (the trigger token
+is project-wide, so other protected refs are not isolated), no other root job or include is admitted to trigger
 pipelines (user-owned jobs are never rewritten: add rules that reject
 `$CI_PIPELINE_SOURCE == "trigger"` to them), and `no_one_allowed` is verified
 — if default-branch protection disappears, or any of the last three stops

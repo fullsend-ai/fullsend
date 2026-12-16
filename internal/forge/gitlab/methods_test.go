@@ -6259,8 +6259,8 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 		handlerCalls++
 		assert.Equal(t, http.MethodGet, r.Method)
 		writeJSON(t, w, http.StatusOK, []map[string]any{
-			{"name": "main", "push_access_levels": []map[string]int{{"access_level": 40}}, "merge_access_levels": []map[string]int{{"access_level": 30}}},
-			{"name": "release/*", "unprotect_access_levels": []map[string]int{{"access_level": 40}}, "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
+			{"name": "main", "push_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}, "merge_access_levels": []map[string]any{{"access_level": 30, "access_level_description": "Developers + Maintainers"}}},
+			{"name": "release/*", "unprotect_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}, "push_access_levels": []map[string]any{{"access_level": 0, "access_level_description": "No one"}}, "merge_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}},
 		})
 	})
 
