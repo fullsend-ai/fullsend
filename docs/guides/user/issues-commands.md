@@ -144,7 +144,7 @@ The URL's shape selects the tracker:
 | Tracker | Accepted URL |
 |---------|--------------|
 | GitHub (github.com or Enterprise) | `https://<host>/<owner>/<repo>/issues/<number>`, or `/pull/<number>` where the command supports pull requests |
-| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>` |
+| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>`, or `/-/merge_requests/<iid>` where the command supports merge requests |
 | Jira | `<base_url>/browse/<PROJECT>-<number>` |
 
 A trailing slash, a query string, and a fragment (such as a comment
@@ -181,15 +181,20 @@ and field changes.
 
 **Pull and merge requests.** GitHub's issue endpoints share a pull
 request's number, so `get` and `post-comment` accept a GitHub pull request
-URL. Every other command, and every command given a GitLab merge request
-URL, sends no request and exits with code `14`. A merge request number is
-never used as an issue number.
+URL. GitLab addresses merge requests separately from issues, so only
+`post-comment` accepts a GitLab merge request URL, and it posts a merge
+request note (see
+[Commenting on a GitLab merge request](#commenting-on-a-gitlab-merge-request)).
+Every other command sends no request and exits with code `14` when given a
+pull or merge request URL it cannot act on. A merge request IID is never
+used as an issue number.
 
 **Which commands accept it:**
 
 | Command | `--from-url` |
 |---------|--------------|
-| `get`, `post-comment` | Yes, including GitHub pull requests |
+| `post-comment` | Yes, including GitHub pull requests and GitLab merge requests |
+| `get` | Yes, including GitHub pull requests |
 | `transition`, `add-label`, `remove-label`, `add-component`, `remove-component`, `get-fields`, `set-fields` | Yes, issues only |
 | `create`, `find-duplicates`, `list-components` | No. These address a project, not an issue. Pass `--project`; an originating URL never redirects where a new issue is filed or searched |
 | `link` | No. Its two endpoints are Jira keys passed as `--from` and `--to` |
@@ -795,7 +800,8 @@ after a rename), the move is refused before anything is created.
 
 ## `fullsend issues post-comment`
 
-Posts a comment carrying a hidden marker on an issue. Every run adds
+Posts a comment carrying a hidden marker on an issue, or on a GitLab merge
+request. Every run adds
 a new comment at the end of the thread: nothing is edited in place and
 there are no collapsed "Previous run" sections — the thread itself is
 the history. For GitHub and GitLab, the marker is embedded as an invisible
@@ -831,14 +837,65 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
-| `--number` | Yes, unless `--from-url` | Issue number (must be a positive integer) |
-| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL is accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
+| `--number` | Yes, unless `--from-url` | Issue number, or merge request IID with `--merge-request` (must be a positive integer) |
+| `--merge-request` | No | Post on the GitLab merge request whose IID is `--number`, not on an issue. Requires `--tracker gitlab`; implied by a GitLab merge request `--from-url`. See [Commenting on a GitLab merge request](#commenting-on-a-gitlab-merge-request) |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL and a GitLab merge request URL are accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--marker` | Yes | Marker identifying this agent's comments (e.g. `<!-- fullsend:my-agent -->`). GitHub/GitLab: hidden HTML comment in body. Jira: comment entity property. |
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--dry-run` | No | Print what would be posted without posting anything |
 | `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
+
+### Commenting on a GitLab merge request
+
+GitLab keeps merge request notes apart from issue notes, and an issue and
+a merge request in the same project can share a number. `post-comment`
+therefore posts on a merge request only when you ask for one, in either
+of two ways:
+
+```bash
+# By URL: gitlab.com or self-managed, nested groups included
+fullsend issues post-comment \
+  --from-url "https://gitlab.example.com/platform/team/svc/-/merge_requests/42" \
+  --marker fullsend-retro --result summary.md
+
+# By project path and merge request IID
+fullsend issues post-comment --tracker gitlab \
+  --project platform/team/svc --number 42 --merge-request \
+  --marker fullsend-retro --result summary.md
+```
+
+Without `--merge-request`, `--number` always names an issue. The command
+never guesses between an issue and a merge request, and never falls back
+to the issue with the same number.
+
+The note goes to the merge request notes endpoint of the GitLab instance
+the client uses: the first set of `FULLSEND_GITLAB_URL`,
+`GITLAB_API_URL`, and `CI_SERVER_URL`, otherwise `https://gitlab.com`. The
+token is `--token` or `GITLAB_TOKEN`. A merge request URL goes through the
+same instance check as an issue URL (scheme, host, port, and relative URL
+root; otherwise exit code `12`).
+
+The marker, `--only-if-exists`, and `--dry-run` work as they do on an
+issue. Each run appends a new note with the marker embedded as a hidden
+HTML comment. `--only-if-exists` looks only at notes on the merge request
+itself, not on an issue with the same number. GitLab cannot minimize
+notes, so earlier notes stay visible.
+
+These targets fail before anything is written:
+
+- `--merge-request` with `--tracker github` or `--tracker jira` exits with
+  code `14`. A GitHub pull request needs no flag, because GitHub's issue
+  endpoints share its number.
+- `--merge-request` with a `--from-url` that is not a GitLab merge request
+  URL exits with code `1`.
+- `--project` or `--number` that contradicts a merge request URL exits
+  with code `1`, and a project that is not a full `group/project` path
+  does too.
+
+Only `post-comment` accepts merge requests. The other `issues` commands
+still reject a GitLab merge request URL with exit code `14`.
 
 ### Jira marker storage
 
@@ -1445,6 +1502,9 @@ workflow action:
 fullsend issues transition --tracker github --project owner/repo \
   --number 42 --state closed --comment "Triage complete."
 
+fullsend issues transition --tracker github --project owner/repo \
+  --number 42 --state closed --reason duplicate --comment "Duplicate of #17."
+
 fullsend issues transition --fullsend-dir .fullsend --tracker jira \
   --project PROJ --number 42 --state started
 
@@ -1467,6 +1527,7 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | `--status NAME` | Exact Jira destination status name. Requires one available transition to that status. |
 | `--if-issue-type NAME_OR_ID,...` | Jira-only allowlist of issue type names or IDs. Matching is exact and surrounding whitespace is ignored. A mismatch prints `skipped: true` and a reason in the JSON result, exits 0, and leaves the issue and comments untouched. |
 | `--resolution ID_OR_NAME` | Jira resolution selected from the transition's allowed values. Required when the transition requires a resolution without a default and does not offer exactly one valid allowed value (or, for `--state closed`, does not allow the site default resolution). Not accepted with `--state started`. |
+| `--reason REASON` | GitHub only, with `--state closed`. Sets the GitHub close reason: `completed`, `not-planned`, or `duplicate` (sent as GitHub's `completed`, `not_planned`, or `duplicate`). See [Close reasons](#close-reasons). |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
 `--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
@@ -1493,6 +1554,30 @@ already closed issue instead returns an error before posting a comment: no
 transition would run to apply that resolution. Explicit named actions can run as self-transitions when the type filter is
 omitted or matches. A mismatch skips before transition lookup. The command does not infer that an unavailable action
 means the issue is already at the desired destination.
+
+### Close reasons
+
+On GitHub, `--reason` records why the issue was closed. The accepted values
+are exactly `completed`, `not-planned` (with a hyphen), and `duplicate`; other
+spellings, such as `not planned` or `not_planned`, are rejected. Without
+`--reason`, the command closes the issue as before and GitHub applies its
+default reason. GitHub's `duplicate` reason does not link the canonical issue,
+so name it in `--comment`.
+
+`--reason` fails with exit code 1 before any request, so neither the close nor
+the comment is written, when:
+
+- the value is not one of the accepted reasons;
+- `--state closed` is not the selector (for example with `--state started`,
+  `--transition`, or `--status`);
+- the tracker is GitLab or Jira (a not-supported error). On Jira, use
+  `--resolution` instead.
+
+A successful close prints `{"changed":true,"status":"closed"}` and exits 0.
+When the issue is already closed, nothing is closed again and its existing
+close reason is kept, even if it differs from `--reason`. The command prints
+`{"changed":false,"status":"closed"}`, still posts a requested comment, and
+exits 0.
 
 Jira controls allowed source states and account permissions. The account needs
 issue visibility and Transition Issues permission (and permission to add a comment
