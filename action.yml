@@ -545,7 +545,8 @@ runs:
     # default target is not on the isolated sys.path (a RHEL-family Python
     # installs to /usr/local/lib/python3.X/site-packages, which python3 -I
     # does not see), retry with --prefix=/usr, then with
-    # --break-system-packages as well, as the fullsend-runner image does.
+    # --break-system-packages as well, as the fullsend-runner image does, then
+    # with --ignore-installed as well when pip cannot replace a distro copy.
     # The python3 on PATH is required. /usr/local/bin/python3 and
     # /usr/bin/python3, when their site-packages differ from it, are also
     # prepared, best effort: a failure there is a warning.
@@ -601,8 +602,11 @@ runs:
             echo "The default install directory of $py is not on its isolated sys.path, retrying with --prefix=/usr"
             if ! "${pip_cmd[@]}" --prefix=/usr "jsonschema>=4.18.0"; then
               echo "pip install failed, retrying with --prefix=/usr and --break-system-packages"
-              # The final check below reports a failure here.
-              "${pip_cmd[@]}" --prefix=/usr --break-system-packages "jsonschema>=4.18.0" || true
+              if ! "${pip_cmd[@]}" --prefix=/usr --break-system-packages "jsonschema>=4.18.0"; then
+                echo "pip install failed again, retrying with --prefix=/usr and --ignore-installed (needed when a distro package cannot be replaced)"
+                # The final check below reports a failure here.
+                "${pip_cmd[@]}" --prefix=/usr --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+              fi
             fi
           fi
           if ! isolated_ok "$py"; then

@@ -476,6 +476,21 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		assert.Contains(t, calls[3], "--break-system-packages")
 	})
 
+	t.Run("a distro-installed jsonschema is replaced under --prefix=/usr with --ignore-installed", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, externallyManaged: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		require.Len(t, calls, 6)
+		assert.Contains(t, calls[2], "--ignore-installed")
+		assert.NotContains(t, calls[2], "--prefix")
+		for _, c := range calls[3:5] {
+			assert.Contains(t, c, "--prefix=/usr")
+			assert.NotContains(t, c, "--ignore-installed")
+		}
+		assert.Contains(t, calls[5], "--prefix=/usr")
+		assert.Contains(t, calls[5], "--break-system-packages")
+		assert.Contains(t, calls[5], "--ignore-installed")
+	})
+
 	t.Run("sudo retries with --prefix=/usr when purelib is off the isolated path", func(t *testing.T) {
 		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}, nonRoot: true, hasSudo: true})
 		require.NoError(t, err)

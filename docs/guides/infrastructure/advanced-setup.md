@@ -140,8 +140,8 @@ site-packages of the `python3` on `PATH`.
   `pip install` goes to `/usr/local/lib/python3.X/site-packages`, which
   `python3 -I` does not see. When the action installs as root or with
   `sudo -n` and that default directory is not on the isolated `sys.path`, it
-  retries with `--prefix=/usr`, and with `--break-system-packages` as well if
-  that is refused, so the package lands in
+  retries with `--prefix=/usr`, and with `--break-system-packages` and
+  `--ignore-installed` as well if that is refused, so the package lands in
   `/usr/lib{,64}/python3.X/site-packages`.
 - The action also ensures `/usr/local/bin/python3` and `/usr/bin/python3` can
   import the package the same way when their site-packages differ from the
