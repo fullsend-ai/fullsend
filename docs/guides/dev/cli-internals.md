@@ -198,10 +198,10 @@ fullsend
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
-│   ├── move                                 #   Move an issue to another GitHub or GitLab repository (close-and-recreate)
-│   │   ├── --tracker <tracker>              #     Tracker backend: github or gitlab
-│   │   ├── --source <owner/repo#n>          #     Source issue
-│   │   ├── --target <owner/repo>            #     Destination repository (must be an allowed destination)
+│   ├── move                                 #   Move an issue to another GitHub or GitLab repository, or another Jira project (close-and-recreate)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --source <owner/repo#n>          #     Source issue (Jira: PROJECT-123 or PROJECT#123)
+│   │   ├── --target <owner/repo>            #     Destination repository or Jira project key (must be an allowed destination)
 │   │   ├── --method <method>                #     close-and-recreate (default); native is not implemented
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply
 │   │   ├── --dry-run                        #     Print the plan as JSON without moving
@@ -1179,7 +1179,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~1250 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`; move is in `issues_move.go`; labels are in `issues_label.go`; components are in `issues_component.go`) |
-| `internal/cli/issues_move.go` | ~220 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab) |
+| `internal/cli/issues_move.go` | ~330 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab/Jira) |
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |

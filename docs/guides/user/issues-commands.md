@@ -32,7 +32,7 @@ commands when:
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
 - An agent needs to **move** an issue to another GitHub or GitLab
-  repository.
+  repository, or another Jira project.
 - A triage or retro script needs to **add or remove a label** on an issue
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
@@ -693,16 +693,24 @@ project.
 
 ## `fullsend issues move`
 
-Moves an issue to another GitHub or GitLab repository by creating a
-copy at the destination and closing the source with a cross-link
-(close-and-recreate). Comments and labels are not copied. Native
-tracker transfers (`--method native`) are not implemented.
+Moves an issue to another GitHub or GitLab repository, or another Jira
+project, by creating a copy at the destination and closing the source
+with a cross-link (close-and-recreate). Comments and labels are not
+copied. Native tracker transfers (`--method native`) are not implemented.
 
 ```bash
 fullsend issues move \
   --tracker github \
   --source acme/widgets#42 \
   --target acme/gadgets \
+  --fullsend-dir .fullsend
+```
+
+```bash
+fullsend issues move \
+  --tracker jira \
+  --source PROJ-42 \
+  --target OPS \
   --fullsend-dir .fullsend
 ```
 
@@ -719,46 +727,71 @@ The command prints JSON naming both sides and the method:
 }
 ```
 
-`--source` is `owner/repo#number`. GitLab uses the full project path,
-including subgroups (`group/subgroup/project#12`). `--target` is the
-destination `owner/repo` (GitLab: the full project path). The source
-and destination must be different repositories.
+`--source` is `owner/repo#number` on GitHub and GitLab (GitLab uses the
+full project path, including subgroups: `group/subgroup/project#12`).
+On Jira it is `PROJECT-123` or `PROJECT#123`. `--target` is the
+destination `owner/repo` (GitLab: the full project path) or, on Jira,
+the destination project key. The source and destination must be
+different repositories or Jira projects.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. A tracker 403 while creating the destination also
+or close anything. On Jira the source is checked the same way: both the
+`--source` project and the project the source issue currently lives in
+(Jira resolves an issue's old keys after a move) must be in
+`allowed_targets.projects`, otherwise the command exits `12` before any
+write. A Jira source that already lives in the destination project is
+refused. A tracker 403 while creating the destination also
 exits `12`. Failures after the destination exists (comment or close)
 are ordinary errors, not exit `12`.
 
 A private issue is not moved into a public repository. A GitLab
 confidential issue is refused, because destination create cannot
-preserve confidentiality. A GitHub pull request number is refused.
+preserve confidentiality. A GitHub pull request number is refused. A
+Jira sub-task is refused, because destination create requires a parent
+in the destination project. A Jira issue with a security level is
+refused, because destination create cannot preserve it. The destination
+Jira issue uses the source issue type when it is set, otherwise `Task`.
+Closing the source uses the same Done/Closed/Resolved discovery as
+`fullsend issues transition --state closed`.
+
+A recorded Jira destination is reused only while it still lives in the
+`--target` project. If that issue later moved (Jira keeps the old key),
+the command refuses instead of commenting on the relocated issue or
+closing the source against it.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.
 
-The destination issue body and a bot-authored comment on both issues
-record the move with a hidden `<!-- fullsend:move:... -->` marker. The
-marker is also appended to the source issue body right after the
-destination is created, so a later run can finish closing the source
-even if the source comment failed.
+On GitHub and GitLab, the destination issue body and a bot-authored
+comment on both issues record the move with a hidden
+`<!-- fullsend:move:... -->` marker. The marker is also appended to the
+source issue body right after the destination is created, so a later
+run can finish closing the source even if the source comment failed.
+Jira renders HTML comments as visible text, so the same payload is
+stored as the `fullsend.move` comment and issue entity properties;
+visible comments still name the other issue by key.
 
-Pass the canonical repository name in `--target`. If the destination
-repository resolves to a different name (for example after a rename),
-the move is refused before anything is created.
+Pass the canonical repository name in `--target` on GitHub and GitLab.
+If the destination repository resolves to a different name (for example
+after a rename), the move is refused before anything is created.
+
+`--token` is rejected with `--tracker jira`. Jira credentials come from
+`FULLSEND_JIRA_TOKEN` (and `FULLSEND_JIRA_EMAIL` for a bot user) or from
+`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`.
 
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--tracker` | Yes (unless config default set) | Tracker backend: `github` or `gitlab` |
-| `--source` | Yes | Source issue as `owner/repo#number` |
-| `--target` | Yes | Destination repository as `owner/repo`. Must be an [allowed destination](#allowed-destinations) |
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
+| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira |
+| `--target` | Yes | Destination repository as `owner/repo`, or Jira project key. Must be an [allowed destination](#allowed-destinations) |
 | `--method` | No | `close-and-recreate` (default). `native` is not implemented |
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
-| `--token` | No | API token (default: env var per tracker) |
+| `--token` | No | API token for GitHub/GitLab (default: env var per tracker). Not accepted for Jira |
 | `--dry-run` | No | Print the plan as JSON without moving the issue |
-| `--fullsend-dir` | GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
+| `--fullsend-dir` | GitHub/GitLab beyond the source repository; Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
 
 ## `fullsend issues post-comment`
 
