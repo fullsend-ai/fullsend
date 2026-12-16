@@ -14,7 +14,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-// MarkerStartsLine reports whether body carries marker at the start of a
+// markerStartsLine reports whether body carries marker at the start of a
 // line: as the body's first line, or on the line a merged result comment
 // (#9335) carries it on, behind the run's status preamble (status marker,
 // terminal tag, status header). A marker quoted mid-line does not match.
@@ -25,12 +25,12 @@ import (
 // turns the marker's "<" into "&lt;"), but doors outside the CLI — the
 // fullsend-ai/agents post-scripts post with gh issue comment directly —
 // do not neutralize, so a live marker line can occur inside their
-// comments' agent text. MarkerStartsLine is the line-start heuristic
+// comments' agent text. markerStartsLine is the line-start heuristic
 // only: callers that must not trust a copy bound their matching to the
 // runner-controlled preamble of the body (nextwork's run grouping reads
 // only its opening), while Minimize pairs it with an exact author match,
 // so a copy can at worst fold one of the copying bot's own comments.
-func MarkerStartsLine(body, marker string) bool {
+func markerStartsLine(body, marker string) bool {
 	return strings.HasPrefix(body, marker) || strings.Contains(body, "\n"+marker)
 }
 
@@ -70,7 +70,7 @@ func unscopedMarker(marker string) (base string, scoped bool) {
 }
 
 // resultMarkerFoldMatch returns the body test Minimize applies for
-// marker: MarkerStartsLine's exact match plus the marker's run-scoped
+// marker: markerStartsLine's exact match plus the marker's run-scoped
 // family (#10277, "<!-- fullsend:review-agent:<runID> -->" is the scoped
 // form of "<!-- fullsend:review-agent -->"): the comments a result
 // supersedes were posted by earlier runs of the same bot under their own
@@ -87,8 +87,8 @@ func resultMarkerFoldMatch(marker string) func(body string) bool {
 		"(?m)^" + regexp.QuoteMeta(strings.TrimSuffix(base, fullsendMarkerCloser)) +
 			":[a-zA-Z0-9_-]+" + regexp.QuoteMeta(fullsendMarkerCloser))
 	return func(body string) bool {
-		return MarkerStartsLine(body, marker) ||
-			MarkerStartsLine(body, base) ||
+		return markerStartsLine(body, marker) ||
+			markerStartsLine(body, base) ||
 			scopedFamily.MatchString(body)
 	}
 }
