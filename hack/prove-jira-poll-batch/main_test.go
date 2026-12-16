@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
 // sizeLimit is the driver's limit on the matrix output of one cycle on the
@@ -20,9 +22,8 @@ import (
 const sizeLimit = 768 * 1024
 
 // matrix returns the poll job's matrix output for the dispatch file at path,
-// as the managed workflow builds it with jq -c '{include: .}', and the number
-// of records in it.
-func matrix(t *testing.T, path string) (string, int) {
+// as the managed workflow builds it with jq -c '{include: .}', and its records.
+func matrix(t *testing.T, path string) (string, []json.RawMessage) {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -30,7 +31,7 @@ func matrix(t *testing.T, path string) (string, int) {
 	require.NoError(t, json.Unmarshal(data, &records))
 	out, err := json.Marshal(map[string][]json.RawMessage{"include": records})
 	require.NoError(t, err)
-	return string(out), len(records)
+	return string(out), records
 }
 
 // counted is the size GitHub counts for a job output: two bytes for each
@@ -39,31 +40,49 @@ func counted(s string) int {
 	return 2 * len(s)
 }
 
-// Every case is a batch the real driver stopped at one of its limits, with
-// no room left for another record.
+// Every case reaches a real poller's batch boundary using valid Jira labels.
 func TestRunFillsABatchToTheLimits(t *testing.T) {
-	for name, wantRecords := range map[string]int{
-		"records": config.MaxJiraPollMaxDispatchesPerCycle,
-		"size":    30,
-		// A three-byte character counts three times an ASCII one, so a
-		// third as many of the largest records fit.
-		"wide": 10,
-	} {
+	for _, name := range []string{"records", "size", "wide"} {
 		t.Run(name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "dispatches.json")
 			var stdout, stderr strings.Builder
 			require.Zero(t, run([]string{"-case", name, "-out", out}, &stdout, &stderr), stderr.String())
 
-			m, n := matrix(t, out)
-			assert.Equal(t, wantRecords, n)
-			assert.Contains(t, stdout.String(), fmt.Sprintf("case %s: %d records in ", name, n), "run reports the records it wrote")
+			m, records := matrix(t, out)
+			require.NotEmpty(t, records)
+			n := len(records)
+			assert.Contains(t, stdout.String(), fmt.Sprintf("case %s: %d records in ", name, n))
+			assert.LessOrEqual(t, counted(m), sizeLimit)
+			if name == "records" {
+				assert.Equal(t, config.MaxJiraPollMaxDispatchesPerCycle, n)
+			} else {
+				assert.Less(t, n, config.MaxJiraPollMaxDispatchesPerCycle)
+				// Include the comma before another equivalent record.
+				assert.Greater(t, counted(m)+2+counted(string(records[n-1])), sizeLimit)
+			}
 
-			size := counted(m)
-			assert.LessOrEqual(t, size, sizeLimit, "the driver keeps the batch within its size limit")
-			// One more record of the average size would not fit, so the batch
-			// is at the size limit as well as, for the records case, at the
-			// record limit.
-			assert.Greater(t, size+size/n, sizeLimit, "the batch has no room for another record")
+			seen := make(map[string]bool, n)
+			for _, raw := range records {
+				var record struct {
+					EventPayload struct {
+						Event normevent.Event `json:"_normalized_event"`
+					} `json:"event_payload"`
+				}
+				require.NoError(t, json.Unmarshal(raw, &record))
+				event := record.EventPayload.Event
+				require.NotEmpty(t, event.Entity.Key)
+				require.False(t, seen[event.Entity.Key], "duplicate dispatch for %s", event.Entity.Key)
+				seen[event.Entity.Key] = true
+				require.NotNil(t, event.Transition.Label)
+				require.LessOrEqual(t, utf8.RuneCountInString(event.Transition.Label.Name), 255)
+				require.Equal(t, "fs-triage", event.Transition.Label.Name)
+				require.Equal(t, "added", event.Transition.Label.Action)
+				require.Greater(t, len(event.State.Labels), 1)
+				for _, label := range event.State.Labels {
+					require.NotEmpty(t, label)
+					require.LessOrEqual(t, utf8.RuneCountInString(label), 255)
+				}
+			}
 		})
 	}
 }
