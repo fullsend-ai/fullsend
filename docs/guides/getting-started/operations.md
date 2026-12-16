@@ -196,15 +196,16 @@ runnable dispatcher job that admits trigger pipelines and its scripts are on
 the default branch, the default branch is protected, no other
 protected-branch rule may admit the trigger token's owner (the trigger token
 is project-wide, so other protected refs are not isolated), no other root
-job or include is admitted to trigger pipelines (user-owned jobs are never rewritten: add rules that reject
-`$CI_PIPELINE_SOURCE == "trigger"` to them), and `no_one_allowed` is verified
-— if default-branch protection disappears, or any of the last three stops
-holding or cannot be verified, converge revokes the fullsend-managed trigger
-tokens and deletes the fullsend-owned webhook instead of leaving the
-credential live, with credential-variable protection drift and pending
-superseded-token revocations repaired and hooks fullsend does not own left
-untouched; GitLab pipeline-variable override-role inspection — typed
-pipeline-input dispatch activation fails closed unless the project already has
+job or include is admitted to trigger pipelines (user-owned jobs are never
+rewritten: add rules that reject `$CI_PIPELINE_SOURCE == "trigger"` to them),
+and `no_one_allowed` is verified — if default-branch protection disappears,
+or any of the last three stops holding or cannot be verified, converge
+revokes the fullsend-managed trigger tokens and deletes the fullsend-owned
+webhook instead of leaving the credential live, with credential-variable
+protection drift and pending superseded-token revocations repaired and
+hooks fullsend does not own left untouched; GitLab pipeline-variable
+override-role inspection — typed pipeline-input dispatch activation fails
+closed unless the project already has
 `ci_pipeline_variables_minimum_override_role=no_one_allowed`; runnable typed
 templates are never delivered before that setting is verified, even with
 `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced`; a legacy variable-based
