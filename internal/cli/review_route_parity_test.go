@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -164,6 +165,17 @@ func TestReviewRouteParity(t *testing.T) {
 			payload: commentPayload(true, "writer", "User", "/fs-fix"),
 			bash:    false, cel: false,
 		},
+	}
+
+	// Every legacy queue-label case must have the same decision for the
+	// canonical spelling, through the real normalized input and CEL route.
+	for _, tc := range cases {
+		if strings.Contains(tc.payload, "ready-for-review") {
+			canonical := tc
+			canonical.name = tc.name + " (canonical label)"
+			canonical.payload = strings.ReplaceAll(tc.payload, "ready-for-review", "fs:review:ready")
+			cases = append(cases, canonical)
+		}
 	}
 
 	// Per-repo shims on the pull_request trigger (same-repo PRs) send

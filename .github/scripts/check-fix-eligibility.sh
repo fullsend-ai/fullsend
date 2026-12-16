@@ -34,9 +34,9 @@ PR_INFO=$(gh pr view "${PR_NUM}" --repo "${SOURCE_REPO}" \
   --json labels,author --jq '{labels: [.labels[].name], is_bot: .author.is_bot, login: .author.login}') \
   || { echo "::error::Failed to fetch PR info for #${PR_NUM}"; exit 1; }
 
-HAS_NO_FIX=$(echo "${PR_INFO}" | jq -r '.labels | any(. == "fullsend-no-fix")')
+HAS_NO_FIX=$(echo "${PR_INFO}" | jq -r '.labels | any(. == "fullsend-no-fix" or . == "fs:fix:no-fix")')
 if [[ "${HAS_NO_FIX}" == "true" ]]; then
-  echo "::warning::PR #${PR_NUM} has 'fullsend-no-fix' label — skipping bot-triggered fix"
+  echo "::warning::PR #${PR_NUM} has a stop label ('fullsend-no-fix' or 'fs:fix:no-fix') — skipping bot-triggered fix"
   mark_policy_skip
   exit 1
 fi
@@ -80,9 +80,9 @@ fi
 
 # Unknown bots and human-authored PRs require the fullsend-fix label.
 if [[ "${KNOWN_CODER}" != "true" ]]; then
-  HAS_FIX_LABEL=$(echo "${PR_INFO}" | jq -r '.labels | any(. == "fullsend-fix")')
+  HAS_FIX_LABEL=$(echo "${PR_INFO}" | jq -r '.labels | any(. == "fullsend-fix" or . == "fs:fix:opt-in")')
   if [[ "${HAS_FIX_LABEL}" != "true" ]]; then
-    echo "::warning::PR #${PR_NUM} (author: ${PR_LOGIN_SAFE}, is_bot: ${PR_IS_BOT_SAFE}) is not the coder bot and lacks 'fullsend-fix' label — skipping bot-triggered fix"
+    echo "::warning::PR #${PR_NUM} (author: ${PR_LOGIN_SAFE}, is_bot: ${PR_IS_BOT_SAFE}) is not the coder bot and lacks 'fullsend-fix' label or its 'fs:fix:opt-in' alias — skipping bot-triggered fix"
     mark_policy_skip
     exit 1
   fi

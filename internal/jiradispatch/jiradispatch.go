@@ -155,7 +155,11 @@ func (d GitLabDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	if err != nil {
 		return fmt.Errorf("event payload for %s: %w", record.Agent, err)
 	}
-	return d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	err = d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	if errors.Is(err, dispatch.ErrTransportBudget) {
+		return fmt.Errorf("%w: %w", jirapoll.ErrDiscardRecord, err)
+	}
+	return err
 }
 
 // WorkflowDispatcher is the GitHub dispatch surface the record dispatcher
@@ -190,6 +194,14 @@ type GitHubDispatcher struct {
 	Deadline time.Time // no dispatch call runs past it; zero means none
 }
 
+// CheckRecordBudget checks the signed inputs locally, before the poller
+// admits the issue's records to the cycle. Dispatch encodes and signs the
+// request again at send time.
+func (d GitHubDispatcher) CheckRecordBudget(record jirapoll.DispatchRecord) error {
+	_, err := d.signedInputs(record)
+	return err
+}
+
 // Dispatch implements jirapoll.RecordDispatcher. Once the deadline or the
 // cycle has passed, a call sends nothing and wraps jirapoll.ErrStopDispatch,
 // whatever the record: every later call would fail the same way. A record
@@ -216,9 +228,21 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
 	}
+	inputs, err := d.signedInputs(record)
+	if err != nil {
+		return err
+	}
+	err = d.Client.DispatchWorkflow(ctx, d.Owner, d.Repo, d.Workflow, d.Ref, inputs)
+	if err != nil && (gh.IsRateLimitError(err) || ctx.Err() != nil) {
+		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
+	}
+	return err
+}
+
+func (d GitHubDispatcher) signedInputs(record jirapoll.DispatchRecord) (map[string]string, error) {
 	raw, err := json.Marshal(record)
 	if err != nil {
-		return fmt.Errorf("encode record: %w", err)
+		return nil, fmt.Errorf("encode record: %w", err)
 	}
 	inputs := map[string]string{
 		RecordInput:    string(raw),
@@ -226,13 +250,9 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	}
 	encoded, _ := json.Marshal(inputs) // a map of strings always encodes
 	if len(encoded) > maxDispatchInputs {
-		return fmt.Errorf("its inputs take %d bytes, over GitHub's limit of %d: %w", len(encoded), maxDispatchInputs, dispatch.ErrTransportBudget)
+		return nil, fmt.Errorf("its inputs take %d bytes, over GitHub's limit of %d: %w", len(encoded), maxDispatchInputs, dispatch.ErrTransportBudget)
 	}
-	err = d.Client.DispatchWorkflow(ctx, d.Owner, d.Repo, d.Workflow, d.Ref, inputs)
-	if err != nil && (gh.IsRateLimitError(err) || ctx.Err() != nil) {
-		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
-	}
-	return err
+	return inputs, nil
 }
 
 // RecordValidity is how long a record's signature verifies after the poll

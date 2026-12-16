@@ -145,11 +145,14 @@ than depending on either.
 - `state.labels` — label names from `fields.labels` at event time; see
   [Validation and skipping](#validation-and-skipping) for how an issue served
   without the field is treated. The
-  dispatch door bounds them to a 1024-byte JSON prefix, like the
-  [GitLab dispatch payload](README.md#gitlab-dispatch-payload), so user
-  labels past the bound never reach the harness on this transport
-  (fullsend's own control labels, `fullsend-fix` and `fullsend-no-fix`,
-  are kept past the bound, like on the GitLab transport). No comment
+  dispatch door bounds their JSON to 1024 bytes, like the
+  [GitLab dispatch payload](README.md#gitlab-dispatch-payload). Fitting
+  lists stay unchanged. Overflow reserves the finite set of exact fix
+  stop/opt-in and triage-skip controls, including legacy aliases, plus the
+  smallest valid fix budget across both spellings. Other valid budgets,
+  then an ordinary-label prefix, fill the remaining space; retained labels
+  keep their input order. Arbitrary `fs:*` labels get no reservation,
+  and dropped labels never reach the harness on this transport. No comment
   reaches trigger matching or the dispatch door, because a comment starts
   no agent on Jira
   ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)),

@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -462,20 +463,29 @@ func (labelRequestMatcher) RefusedAgents(e *normevent.Event) ([]string, error) {
 // TestRun_RefusedLabelStaysWhenDispatchHoldsCheckpoint pins that with an
 // output driver a refused label comes off only with its issue's
 // checkpoint: a rejected record, or a stop on that issue or an earlier one,
-// holds the checkpoint and so the label. An issue with no records commits
-// after a stop, and a record refused for its size holds nothing back.
+// holds the checkpoint and so the label. An oversized record held for
+// retry also holds the label. A permanently discarded record does not.
 func TestRun_RefusedLabelStaysWhenDispatchHoldsCheckpoint(t *testing.T) {
 	at := time.Now().Truncate(time.Second)
 	const person = "557058:abc123def456"
 	tests := []struct {
-		name   string
-		labels [][]string // the labels added to PROJ-1, PROJ-2, ..., in order
-		d      *recordingDispatcher
-		want   string
+		name    string
+		labels  [][]string // the labels added to PROJ-1, PROJ-2, ..., in order
+		d       *recordingDispatcher
+		wantErr error
+		want    string
 	}{
-		{name: "rejected record", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{failFor: map[string]bool{"PROJ-1": true}}},
-		{name: "stop on an earlier issue", labels: [][]string{{"go", "ready-to-code"}, {"go", "ready-to-code"}, {"ready-to-code"}}, d: &recordingDispatcher{stopFor: map[string]bool{"PROJ-1": true}}, want: "PROJ-3 ready-to-code"},
-		{name: "record over the transport budget", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}}, want: "PROJ-1 ready-to-code"},
+		{name: "rejected record", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{failFor: map[string]bool{"PROJ-1": true}}, wantErr: errDispatchRejected},
+		{name: "stop on an earlier issue", labels: [][]string{{"go", "ready-to-code"}, {"go", "ready-to-code"}, {"ready-to-code"}}, d: &recordingDispatcher{stopFor: map[string]bool{"PROJ-1": true}}, wantErr: ErrStopDispatch, want: "PROJ-3 ready-to-code"},
+		{name: "oversized record held for retry", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}}, wantErr: dispatch.ErrTransportBudget},
+		{
+			name:   "oversized record permanently discarded",
+			labels: [][]string{{"go", "ready-to-code"}},
+			d: &recordingDispatcher{errFor: func(DispatchRecord) error {
+				return errors.Join(ErrDiscardRecord, dispatch.ErrTransportBudget)
+			}},
+			want: "PROJ-1 ready-to-code",
+		},
 		{name: "dispatched", labels: [][]string{{"go", "ready-to-code"}}, d: &recordingDispatcher{}, want: "PROJ-1 ready-to-code"},
 	}
 	for _, tt := range tests {
@@ -499,7 +509,10 @@ func TestRun_RefusedLabelStaysWhenDispatchHoldsCheckpoint(t *testing.T) {
 					mc.changelog[issue.Key] = append(mc.changelog[issue.Key], authTestLabelAdded(fmt.Sprintf("%d%d", i+1, j+1), person, l, at.Add(time.Duration(j-3)*time.Second)))
 				}
 			}
-			_ = newTestPoller(mc, labelRequestMatcher{}, githubTargetOptions(tt.d)).Run(context.Background())
+			err := newTestPoller(mc, labelRequestMatcher{}, githubTargetOptions(tt.d)).Run(context.Background())
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Run() error = %v, want %v", err, tt.wantErr)
+			}
 			if got := strings.Join(mc.removedLabels, ","); got != tt.want {
 				t.Errorf("removed labels = %q, want %q", got, tt.want)
 			}

@@ -10,17 +10,23 @@
 #   FULLSEND_JIRA_TRIAGE_GROUPS and FULLSEND_JIRA_TRIAGE_ACCOUNTS: the jira
 #   authorization lists that .fullsend/config.yaml reads with groups_from and
 #   accounts_from, so the lists stay out of a public repository (#9132).
+# - Optional secret FULLSEND_DISPATCH_SECRET: the key used to verify
+#   records sent by reusable-poll-jira-direct.yml.
 # - Optional inputs: runner_image (runner for both jobs) and timeout_minutes
 #   (timeout of each job; defaults to 15 minutes and can be raised by the
-#   caller).
-# - Output: matrix is the JSON include matrix for reusable-dispatch.yml; an
-#   empty include array means there were no Jira issues to dispatch. The matrix
-#   job sets it, not the poll job (see the comment on that job).
+#   caller); record and signature for record verification.
+# - Permissions: the poll and record check need only contents: read.
+# - Output: matrix is the JSON include matrix for reusable-dispatch.yml.
+#   The matrix job sets it without holding secrets.
 # Runs `fullsend poll --input-driver jira-poll` against the caller's
 # .fullsend/config.yaml and returns the dispatch matrix to the caller. The
 # caller passes it to reusable-dispatch.yml at the same ref (ADR 62).
 # The poll normally completes within 15 minutes; the caller controls the job
 # timeout through timeout_minutes to account for its runner and Jira latency.
+#
+# Direct path (#9746): reusable-poll-jira-direct.yml sends signed records.
+# The run a record starts passes it here as record and signature. The poll
+# job checks the signature and returns the record as a one-record matrix.
 #
 # Security: Jira credentials reach only the poll and check steps. They are
 # never forwarded to agents or the runner-secret bundle.
@@ -39,7 +45,22 @@ on:
         type: number
         required: false
         default: 15
+      record:
+        description: >-
+          A record that reusable-poll-jira-direct.yml sent. When set, the workflow
+          checks its signature and returns it as a one-record matrix instead
+          of polling.
+        type: string
+        required: false
+        default: ""
+      signature:
+        description: The signature sent with record.
+        type: string
+        required: false
+        default: ""
     secrets:
+      FULLSEND_DISPATCH_SECRET:
+        required: false
       FULLSEND_JIRA_TOKEN:
         required: false
       FULLSEND_JIRA_EMAIL:
@@ -60,6 +81,8 @@ on:
       matrix:
         description: Dispatch matrix accepted by reusable-dispatch.yml.
         value: ${{ jobs.matrix.outputs.matrix || '{"include":[]}' }}
+
+permissions: {}
 
 jobs:
   poll:
@@ -114,6 +137,7 @@ jobs:
           github_token: ${{ github.token }}
 
       - name: Poll Jira
+        if: ${{ inputs.record == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
@@ -132,6 +156,21 @@ jobs:
           fullsend poll \
             --input-driver jira-poll \
             --target-repo "${TARGET_REPO}" \
+            --output dispatches.json \
+            --fullsend-dir .fullsend
+
+      # A run started by the direct poll verifies the signed record instead
+      # of polling Jira. The record and signature reach the CLI through env.
+      - name: Check record
+        if: ${{ inputs.record != '' }}
+        env:
+          FULLSEND_JIRA_RECORD: ${{ inputs.record }}
+          FULLSEND_JIRA_RECORD_SIGNATURE: ${{ inputs.signature }}
+          FULLSEND_DISPATCH_SECRET: ${{ secrets.FULLSEND_DISPATCH_SECRET }}
+        run: |
+          set -euo pipefail
+          fullsend poll \
+            --input-driver jira-record \
             --output dispatches.json \
             --fullsend-dir .fullsend
 

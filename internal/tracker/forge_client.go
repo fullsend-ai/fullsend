@@ -25,6 +25,9 @@ type ForgeClient struct {
 	// are case-insensitive, but GitLab allows labels that differ only by
 	// case, so a GitLab client must compare names exactly.
 	exactLabels bool
+	// githubProject, when set, selects the GitHub project whose fields are
+	// the issue's visible fields (see WithGitHubProject).
+	githubProject *forge.GitHubProjectRef
 }
 
 // NewForgeClient returns a tracker.Client backed by fc.
@@ -78,17 +81,19 @@ func (c *ForgeClient) GetIssue(ctx context.Context, project string, number int) 
 		assignees[i] = Person{Name: login}
 	}
 	return &Issue{
-		ID:        issue.ID,
-		Number:    issue.Number,
-		Title:     issue.Title,
-		Body:      Body(issue.Body),
-		URL:       issue.URL,
-		Labels:    issue.Labels,
-		State:     issue.State,
-		CreatedAt: issue.CreatedAt,
-		UpdatedAt: issue.UpdatedAt,
-		Reporter:  reporter,
-		Assignees: assignees,
+		ID:            issue.ID,
+		Number:        issue.Number,
+		Title:         issue.Title,
+		Body:          Body(issue.Body),
+		URL:           issue.URL,
+		Labels:        issue.Labels,
+		IsPullRequest: issue.IsPullRequest,
+		Confidential:  issue.Confidential,
+		State:         issue.State,
+		CreatedAt:     issue.CreatedAt,
+		UpdatedAt:     issue.UpdatedAt,
+		Reporter:      reporter,
+		Assignees:     assignees,
 	}, nil
 }
 
@@ -377,16 +382,6 @@ func (c *ForgeClient) MinimizeSuperseded(ctx context.Context, project string, nu
 		fc = &forge.IssueComment{ID: id, Author: newest.Author, Body: string(newest.Body), HTMLURL: newest.HTMLURL}
 	}
 	supersede.Minimize(ctx, c.forge, owner, repo, number, marker, fc, printer)
-}
-
-// MoveIssue implements Mover. Both forge-backed trackers have a native
-// move — GitHub's GraphQL transferIssue mutation, GitLab's
-// POST /projects/:id/issues/:iid/move — but neither is exposed on
-// forge.Client yet, so there is nothing for this adapter to delegate to.
-// It reports ErrNotSupported rather than reporting a move it did not
-// perform.
-func (c *ForgeClient) MoveIssue(_ context.Context, sourceProject string, number int, targetProject string) (*MoveResult, error) {
-	return nil, fmt.Errorf("move issue %s#%d to %s: %w", sourceProject, number, targetProject, ErrNotSupported)
 }
 
 // wrapNotFound translates a forge.ErrNotFound-satisfying error into one

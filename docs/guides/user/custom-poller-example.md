@@ -184,6 +184,14 @@ Your external repository needs these variables and secrets configured:
 3. `reusable-dispatch.yml` skips the routing and dispatch steps (see [architecture.md](../../architecture.md) for the standard dispatch flow), directly invoking `harness-run` with your matrix
 4. [Harness](../../glossary.md#harness) agents execute according to your matrix configuration
 
+In this example, `fullsend poll` moves each Jira issue's `lastCheck` when it
+writes `dispatches.json`, before the harness job runs, so a batch that does
+not reach that job is lost. The managed Jira poll workflow instead sends each
+record as a `workflow_dispatch` event, checked by the run it starts, and moves
+an issue's `lastCheck` only after GitHub accepts the records it sends (see
+[Scheduled workflow](jira-integration.md#scheduled-workflow)). A custom poller
+keeps the matrix.
+
 ## Permissions
 
 The top-level `permissions:` block grants the maximum permissions required by `reusable-dispatch.yml`. Even though you're only running harness agents via the pre-computed matrix, GitHub validates that the caller grants sufficient permissions for all jobs in the reusable workflow (including code and fix jobs that won't actually run).

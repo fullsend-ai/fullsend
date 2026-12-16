@@ -956,8 +956,14 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"CreateLabel": func(fc *FakeClient) []any {
 			return pack(fc.CreateLabel(ctx, "o", "r", LabelDefinition{Name: "do-it", Color: "0e8a16", Description: "d"}))
 		},
-		"GetIssue":       func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
-		"CloseIssue":     func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"GetIssue":   func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
+		"CloseIssue": func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"CloseIssueWithReason": func(fc *FakeClient) []any {
+			return pack(fc.CloseIssueWithReason(ctx, "o", "r", 1, IssueCloseReasonNotPlanned))
+		},
+		"UpdateIssueBody": func(fc *FakeClient) []any {
+			return pack(fc.UpdateIssueBody(ctx, "o", "r", 1, "updated"))
+		},
 		"ListOpenIssues": func(fc *FakeClient) []any { return pack(fc.ListOpenIssues(ctx, "o", "r")) },
 		"SearchIssuesByTitle": func(fc *FakeClient) []any {
 			return pack(fc.SearchIssuesByTitle(ctx, "o", "r", IssueTitleQuery{Terms: []string{"x"}, State: IssueStateAll, MaxResults: 1}))
@@ -1190,6 +1196,24 @@ func TestFakeClient_CoversAllMethods(t *testing.T) {
 	for name := range calls {
 		assert.True(t, want[name], "fakeClientCalls has an entry for %s, which is not a FakeClient method", name)
 	}
+}
+
+func TestFakeClient_CloseIssueWithReason(t *testing.T) {
+	ctx := context.Background()
+	fc := NewFakeClient()
+	for _, reason := range []string{IssueCloseReasonCompleted, IssueCloseReasonNotPlanned, IssueCloseReasonDuplicate} {
+		require.True(t, ValidIssueCloseReason(reason))
+		require.NoError(t, fc.CloseIssueWithReason(ctx, "o", "r", 1, reason))
+	}
+	for _, reason := range []string{"", "not-planned", "reopened"} {
+		assert.False(t, ValidIssueCloseReason(reason))
+		require.ErrorContains(t, fc.CloseIssueWithReason(ctx, "o", "r", 2, reason), "unsupported issue close reason")
+	}
+	assert.Equal(t, []ClosedIssueRecord{
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonCompleted},
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonNotPlanned},
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonDuplicate},
+	}, fc.ClosedIssues)
 }
 
 func TestFakeClient_UpdateFileIfMatch(t *testing.T) {

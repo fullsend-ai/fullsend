@@ -95,17 +95,16 @@ func stubJiraBuiltins(t *testing.T, triggers map[string]string, unavailable ...s
 
 // jiraLabelEvent returns a Jira event in which a person with write access
 // adds label to a work item.
-func jiraLabelEvent(label string) *normevent.Event {
-	ev := jiraLabelAddedEvent(normevent.RoleWrite)
-	ev.Transition.Label.Name = label
-	return ev
+func jiraLabelEvent(t *testing.T, label string) *normevent.Event {
+	t.Helper()
+	return jiraLabelAddedEvent(t, label, normevent.RoleWrite)
 }
 
 // matchedAgents returns the agents m dispatches when a person with write
 // access adds label to a Jira work item.
 func matchedAgents(t *testing.T, m *celMatcher, label string) []string {
 	t.Helper()
-	records, err := m.Match(context.Background(), jiraLabelEvent(label))
+	records, err := m.Match(context.Background(), jiraLabelEvent(t, label))
 	require.NoError(t, err)
 	var agents []string
 	for _, r := range records {

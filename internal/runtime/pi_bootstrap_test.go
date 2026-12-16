@@ -728,7 +728,7 @@ exit 0
 	assert.ElementsMatch(t, []string{"triage-2026-08-22T10-00-00_abc.jsonl", "triage-2026-08-22T11-00-00_def.jsonl"}, names)
 	log, err := os.ReadFile(logPath)
 	require.NoError(t, err)
-	assert.Contains(t, string(log), "find '/sandbox/pi-config/sessions' -name '*.jsonl'")
+	assert.Contains(t, string(log), "find '/sandbox/pi-config/sessions' -type f -name '*.jsonl'")
 	assert.Empty(t, PiRuntime{}.ParseTranscriptErrors(out), "clean sessions produce no error annotations")
 }
 
@@ -746,7 +746,7 @@ echo "$@" >> '` + logPath + `'
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    if\ [\ -s\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
+    if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
     find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl' '/sandbox/pi-config/sessions/agent-1/2026-08-29T10-01-00_kid.jsonl' '/sandbox/pi-config/sessions/agent-12/repo/2026-08-29T10-01-00_kid.jsonl'; exit 0 ;;
   esac
   exit 0
@@ -796,7 +796,7 @@ func TestPiRuntime_ExtractTranscripts_UsageFileIsContained(t *testing.T) {
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    if\ [\ -s\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
+    if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
     find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl'; exit 0 ;;
   esac
   exit 0
@@ -914,8 +914,13 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 			"the publisher-qualified wire id the vendored extension registers, so xai-vertex/xai/grok-4.6 resolves and an invented Grok id does not")
 		hooksExt := cfg + "/fullsend-hooks.js"
 		editExt := cfg + "/fullsend-edit-repair.js"
-		require.Len(t, m.Agent.ExtensionDigests, 3,
+		require.Len(t, m.Agent.ExtensionDigests, 4,
 			"both child -e entries Bootstrap wrote into the config dir are digest-covered, so the extension can re-check them before every dispatch")
+		selector := cfg + "/" + piToolSelectionExtensionFile
+		assert.Equal(t, selector, m.Agent.ToolSelector)
+		assert.Equal(t, piToolSelectionDigest(), m.Agent.ExtensionDigests[selector])
+		assert.False(t, m.StrictTools)
+		assert.Empty(t, m.NativeTools)
 		require.NotEmpty(t, m.Agent.ExtensionDigests[hooksExt])
 		assert.Contains(t, piHooksGuard(hooksExt, cfg+"/fullsend-manifest.json"), m.Agent.ExtensionDigests[hooksExt],
 			"and against the same digest the launch guard checks, so the two cannot drift")
@@ -954,7 +959,7 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 		assert.Equal(t, []string{"read", "grep"}, m.Agent.Tools, "children get the built-ins only")
 		assert.Equal(t, "explicit", m.Agent.ToolMode)
 		assert.Equal(t, []string{piVertexExtensionPath}, m.Agent.Extensions, "no hook adapter without security")
-		require.Len(t, m.Agent.ExtensionDigests, 1, "the child loadout guard is always checked")
+		require.Len(t, m.Agent.ExtensionDigests, 2, "the child loadout guard is always checked")
 		assert.NotEmpty(t, m.Agent.ExtensionDigests[cfg+"/fullsend-agent.js"])
 		assert.Equal(t, piMCPResourceTools, m.Agent.MCPResourceTools)
 		assert.Empty(t, m.Agent.EditRepairExtension, "the tools: list names no edit")
@@ -970,7 +975,7 @@ func TestPiAgentTool_ManifestBlock(t *testing.T) {
 		assert.Equal(t, []string{"read", "edit"}, m.Agent.Tools, "children keep edit, minus the sub-agent tools")
 		assert.Equal(t, cfg+"/fullsend-edit-repair.js", m.Agent.EditRepairExtension, "a declared list naming Edit carries the extension")
 		assert.NotContains(t, m.Agent.Extensions, cfg+"/fullsend-edit-repair.js", "never in the shared list: a child without edit must not load it")
-		require.Len(t, m.Agent.ExtensionDigests, 2, "repair and child loadout guard are checked")
+		require.Len(t, m.Agent.ExtensionDigests, 3, "repair and child loadout guard are checked")
 		require.NotEmpty(t, m.Agent.ExtensionDigests[cfg+"/fullsend-edit-repair.js"])
 		assert.Equal(t, piEditRepairExtensionJS, storedUpload(t, store, cfg+"/fullsend-edit-repair.js"))
 	})
@@ -1328,8 +1333,8 @@ func forgetPiManifestHash(t *testing.T, sandboxName string) {
 
 // TestPiManifestHash covers the Bootstrap-to-Run seam: the digest is
 // recorded per sandbox and read back by name, and a sandbox this process
-// never bootstrapped yields "" so Run emits no guard rather than failing a
-// caller that bootstrapped elsewhere.
+// never bootstrapped yields an empty digest so Run can check whether the
+// manifest requires the strict selector.
 func TestPiManifestHash(t *testing.T) {
 	forgetPiManifestHash(t, "sb-hash")
 	assert.Empty(t, piManifestHash("sb-hash"), "not bootstrapped in this process")

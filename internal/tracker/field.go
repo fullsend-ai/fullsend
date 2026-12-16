@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -44,6 +45,83 @@ func ParseFieldType(s string) (FieldType, error) {
 	return "", fmt.Errorf("invalid field type %q: expected string, number, or date: %w", s, ErrFieldInvalid)
 }
 
+// FieldKind is an optional constraint on the kind of tracker field a
+// FieldSpec names, beyond the type its value is read and written as. For
+// example, a single select and a text field are both read and written as
+// FieldString; FieldKindSelect requires the single select.
+type FieldKind string
+
+// The field kinds a FieldSpec can require.
+const (
+	// FieldKindSelect requires a single-select field (a Jira "option"
+	// field, a GitHub single-select field, or a GitLab single-select
+	// custom field). Its value is the option's value, a FieldString.
+	FieldKindSelect FieldKind = "select"
+)
+
+// FieldKinds lists the valid FieldKind values.
+var FieldKinds = []FieldKind{FieldKindSelect}
+
+// label describes the kind in messages.
+func (k FieldKind) label() string {
+	if k == FieldKindSelect {
+		return "single select"
+	}
+	return string(k)
+}
+
+// ParseFieldTypeKind parses a field type with an optional kind
+// constraint, TYPE or TYPE/KIND (e.g. "string/select"). The type is parsed
+// as by ParseFieldType; the kind must be one of FieldKinds and requires a
+// type that can hold it.
+func ParseFieldTypeKind(s string) (FieldType, FieldKind, error) {
+	t, k, hasKind := strings.Cut(s, "/")
+	typ, err := ParseFieldType(t)
+	if err != nil {
+		return "", "", err
+	}
+	if !hasKind {
+		return typ, "", nil
+	}
+	var kind FieldKind
+	for _, fk := range FieldKinds {
+		if string(fk) == k {
+			kind = fk
+		}
+	}
+	if kind == "" {
+		return "", "", fmt.Errorf("invalid field kind %q in %q: expected select: %w", k, s, ErrFieldInvalid)
+	}
+	if err := checkFieldKind(typ, kind); err != nil {
+		return "", "", err
+	}
+	return typ, kind, nil
+}
+
+// checkFieldKind checks that a field of type typ can have kind: a single
+// select holds a FieldString.
+func checkFieldKind(typ FieldType, kind FieldKind) error {
+	switch kind {
+	case "":
+		return nil
+	case FieldKindSelect:
+		if typ != FieldString {
+			return fmt.Errorf("field kind %q requires type string, not %q: %w", kind, typ, ErrFieldInvalid)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid field kind %q: expected select: %w", kind, ErrFieldInvalid)
+}
+
+// fieldConstraintLabel describes, in messages, what a field must be to
+// match type typ and kind (e.g. "holds a number", "is a single select").
+func fieldConstraintLabel(typ FieldType, kind FieldKind) string {
+	if kind != "" {
+		return "is a " + kind.label()
+	}
+	return "holds a " + string(typ)
+}
+
 // Field storage kinds reported in FieldValue.Storage. They name where a
 // field is stored, so a caller can tell which storage served it; one is
 // never silently substituted for another.
@@ -54,11 +132,28 @@ const (
 	// StorageJiraEntityProperty is a Jira issue entity property, which is
 	// not shown in the Jira UI.
 	StorageJiraEntityProperty = "jira-entity-property"
+	// StorageGitHubIssueField is a native GitHub issue field, defined for
+	// the repository's organization by an organization administrator.
+	StorageGitHubIssueField = "github-issue-field"
+	// StorageGitHubProjectField is a field of a GitHub Project (v2),
+	// defined by a project administrator, on the issue's project item.
+	StorageGitHubProjectField = "github-project-field"
+	// StorageGitHubIssueBody is fullsend's hidden block in a GitHub issue
+	// body, an HTML comment the rendered issue does not show.
+	StorageGitHubIssueBody = "github-issue-body"
+	// StorageGitLabCustomField is a GitLab work item custom field, defined
+	// for the top-level group by a group owner.
+	StorageGitLabCustomField = "gitlab-custom-field"
+	// StorageGitLabIssueDescription is fullsend's hidden block in a GitLab
+	// issue description, an HTML comment the rendered issue does not show.
+	StorageGitLabIssueDescription = "gitlab-issue-description"
 )
 
 // ErrFieldUndefined indicates the field must be defined by a tracker
 // administrator before it can be read or written (e.g. a Jira custom
-// field that does not exist, or is not on the issue's edit screen).
+// field that does not exist, or is not on the issue's edit screen, or a
+// GitHub issue field or project field, or a GitLab custom field that does
+// not exist or is not enabled for issues).
 var ErrFieldUndefined = errors.New("field is not defined")
 
 // IsFieldUndefined reports whether err satisfies ErrFieldUndefined.
@@ -113,6 +208,12 @@ type FieldSpec struct {
 	// set a field. To get a field, an empty Type uses the type the tracker
 	// defines for a visible field, or the type a hidden value was stored as.
 	Type FieldType
+	// Kind, when not empty, requires the visible field to be of that kind
+	// (e.g. FieldKindSelect, a single select, which needs Type
+	// FieldString). On Jira it also picks among custom fields sharing a
+	// name. A field named by ID must still be of the kind. Hidden fields
+	// have no kind.
+	Kind FieldKind
 	// Hidden selects fullsend-managed storage not shown in the tracker UI,
 	// rather than the tracker's visible fields. Hidden fields need no
 	// administrator definition.
@@ -151,7 +252,9 @@ type FieldAssignment struct {
 }
 
 // Fielder is an optional capability for reading and writing typed fields
-// of an issue, several fields per call. JiraClient implements it.
+// of an issue, several fields per call. JiraClient implements it, and so
+// does a ForgeClient over a GitHub forge client (see
+// ForgeClient.WithGitHubProject), and GitLabFieldClient.
 // Consumers should type-assert their tracker.Client to Fielder and report
 // ErrNotSupported when the tracker does not implement it, never a
 // successful no-op.
@@ -165,20 +268,25 @@ type FieldAssignment struct {
 // tracker's value encoding) itself, inside the operation, so a caller
 // needs no separate field listing. A field that must be defined by an
 // administrator but is not yields an error satisfying IsFieldUndefined;
-// a validation failure yields one satisfying IsFieldInvalid. Either one
-// fails the whole call and names the field.
+// a validation failure (including a field that is not of the
+// FieldSpec.Kind required) yields one satisfying IsFieldInvalid. Either
+// one fails the whole call and names the field.
 //
 // SetIssueFields changes only the named fields and is idempotent: a value
 // equal to the current one is not written again. Every value is validated
-// before the first update is sent. Visible fields are written in one
-// request, so they are never partially applied; hidden fields are stored
-// one by one, so an update that fails midway leaves the earlier ones
-// written, and the error is a *PartialFieldsError naming the fields
-// written and the one that failed.
+// before the first update is sent. Jira visible fields, GitHub issue
+// fields, GitHub hidden fields, GitLab visible fields, and GitLab hidden
+// fields are written in one request, so they are never partially applied.
+// Jira hidden fields and GitHub project fields are stored one by one, so
+// an update that fails midway leaves the earlier ones written, and the
+// error is a *PartialFieldsError naming the fields written and the one
+// that failed.
 //
 // Authorizing the issue's project against the caller's allowlist is the
 // caller's job. SetIssueFields calls a non-nil authorize with the project
-// reported by the read the change is resolved from, before any update.
+// reported by the read the change is resolved from, before any update:
+// the Jira project key, the GitHub "owner/repo" the issue lives in now, or
+// the GitLab project path ("" when the tracker did not report it).
 type Fielder interface {
 	// GetIssueFields reads the fields specs name from the issue (project,
 	// number).
@@ -188,8 +296,8 @@ type Fielder interface {
 }
 
 // checkFieldSpecs validates the specs of one Fielder call: at least one,
-// each with a valid name, none repeated, and all hidden or all visible.
-// It returns whether the fields are hidden.
+// each with a valid name and kind, none repeated, and all hidden or all
+// visible. It returns whether the fields are hidden.
 func checkFieldSpecs(specs []FieldSpec) (hidden bool, err error) {
 	if len(specs) == 0 {
 		return false, fmt.Errorf("at least one field is required: %w", ErrFieldInvalid)
@@ -202,6 +310,14 @@ func checkFieldSpecs(specs []FieldSpec) (hidden bool, err error) {
 		}
 		if spec.Hidden != hidden {
 			return false, fmt.Errorf("fields of one call must be all hidden or all visible; field %q differs from field %q: %w", spec.Name, specs[0].Name, ErrFieldInvalid)
+		}
+		if spec.Kind != "" {
+			if spec.Hidden {
+				return false, fmt.Errorf("field %q: a hidden field cannot require a field kind (%s): %w", spec.Name, spec.Kind, ErrFieldInvalid)
+			}
+			if err := checkFieldKind(spec.Type, spec.Kind); err != nil {
+				return false, fmt.Errorf("field %q: %w", spec.Name, err)
+			}
 		}
 		if seen[spec.Name] {
 			return false, fmt.Errorf("field %q is named more than once: %w", spec.Name, ErrFieldInvalid)
@@ -248,4 +364,45 @@ func ParseFieldValue(t FieldType, value string) (any, error) {
 	default:
 		return nil, fmt.Errorf("field type %q is not one of string, number, or date: %w", t, ErrFieldInvalid)
 	}
+}
+
+// hiddenFieldValue is the JSON shape a hidden field is stored in, on Jira
+// and in the hidden block of a GitHub issue body. Jira entity property
+// values must be JSON objects for search indexing, and recording the type
+// lets a read detect a value stored as another type.
+type hiddenFieldValue struct {
+	Type  FieldType       `json:"type"`
+	Value json.RawMessage `json:"value"`
+}
+
+// decodeHiddenFieldValue decodes a stored hidden field into its type and
+// value, checking the value matches the type.
+func decodeHiddenFieldValue(raw json.RawMessage) (FieldType, any, error) {
+	var stored hiddenFieldValue
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return "", nil, fmt.Errorf("stored value is not a fullsend field")
+	}
+	if _, err := ParseFieldType(string(stored.Type)); err != nil || stored.Type == "" {
+		return "", nil, fmt.Errorf("stored value has unknown type %q", stored.Type)
+	}
+	if len(stored.Value) == 0 || string(stored.Value) == "null" {
+		return stored.Type, nil, nil
+	}
+	if stored.Type == FieldNumber {
+		var n float64
+		if err := json.Unmarshal(stored.Value, &n); err != nil {
+			return "", nil, fmt.Errorf("stored value %s is not a number", stored.Value)
+		}
+		return stored.Type, n, nil
+	}
+	var str string
+	if err := json.Unmarshal(stored.Value, &str); err != nil {
+		return "", nil, fmt.Errorf("stored value %s is not a string", stored.Value)
+	}
+	if stored.Type == FieldDate {
+		if _, err := ParseFieldValue(FieldDate, str); err != nil {
+			return "", nil, fmt.Errorf("stored value %q is not a date", str)
+		}
+	}
+	return stored.Type, str, nil
 }

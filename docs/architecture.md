@@ -472,6 +472,10 @@ flowchart TB
   ([ADR 0158](ADRs/0158-overlays-may-grant-runtime-fetch-within-the-config-allowlist.md)).
   Decided, not yet implemented.
 - Plugins are runtime-scoped harness resources: a harness declares `plugins:` as one list of directories in its own repository (same trust and fetch path as skills), and each entry's format decides which runtime loads it — a `plugin.json` bundle is Claude Code's, a directory pi's `-e` loader resolves is uploaded and loaded after a tree-hash preflight computed from the host copy. Each runtime names and skips the entries in the other format, so the list survives a runtime switch. Because `--no-extensions` plus explicit `-e` closes the set of code that can register tools, no per-tool declaration is needed ([ADR 0094](ADRs/0094-pi-extensions-are-harness-resources.md)).
+- Pi agents select native extension tools by exact registered name from vetted
+  harness extensions. Missing or ambiguous selections fail before inference;
+  empty selections exclude all extension tools. Child runs retain the parent's
+  permission intersection. See [Pi tool selection](runtimes/pi.md#extension-tools-and-tools).
 - The runner-owned native Codex child policy covers collaboration V1 and V2.
   Bootstrap requires the `Agent` tool, harness security and a direct-route
   parent selecting V1 or V2 in the bundled model catalog (absent means V1);
@@ -645,6 +649,13 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0157](ADRs/0157-require-jira-authorization-entry-for-jira-poll.md),
   rollout in [#9005](https://github.com/fullsend-ai/fullsend/issues/9005)
   and [#9006](https://github.com/fullsend-ai/fullsend/issues/9006)).
+- Jira bot label hand-off (target state): the Jira poller stops dropping
+  label-added events from its own account and from accounts the `jira` entry
+  lists by account ID. They are ADR 0107's bot label grant under the
+  repository's `labels:` rule. Label additions from other bot accounts, such as Jira Automation,
+  and all other bot events stay dropped. Harness authors keep hand-off chains
+  acyclic, and a Jira-only per-issue limit backstops them
+  ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot
@@ -772,7 +783,9 @@ The existing design principle is that [the repo is the coordinator](problems/age
   the labeler's verified effective role. Provider-verified bot label
   handoffs use a separate grant for the exact transition and its proven
   projection; label-to-agent mapping remains harness/CEL routing. At the time
-  of ADR 0107, GitHub is the only production implementation. CEL may
+  of ADR 0107, GitHub is the only production implementation; Jira is the
+  second for the label grant (target state,
+  [ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)). CEL may
   further restrict recognized bot roles but cannot authorize an unknown bot on
   non-label paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md);
   [Authorization Contract v1](normative/authorization/v1/) for current dispatch;

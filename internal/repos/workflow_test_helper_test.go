@@ -12,7 +12,8 @@ import (
 // the Jira OAuth client credential secrets. jiraPreOAuthWorkflowFixture is
 // a pre-OAuth workflow that exists but lacks those declarations.
 // jiraAuthListsWorkflowFixture also declares the jira authorization list
-// secrets, like the current release.
+// secrets. The split direct path pairs jiraRecordWorkflowFixture with
+// jiraDirectPollWorkflowFixture at the same ref (#9746).
 const (
 	jiraOAuthWorkflowFixture = `name: Jira poll
 on:
@@ -40,6 +41,22 @@ on:
         required: false
       FULLSEND_JIRA_TRIAGE_ACCOUNTS:
         required: false
+`
+	jiraRecordWorkflowFixture = jiraAuthListsWorkflowFixture + `      FULLSEND_DISPATCH_SECRET:
+        required: false
+    inputs:
+      record:
+        type: string
+      signature:
+        type: string
+`
+	jiraDirectDispatchWorkflowFixture = jiraRecordWorkflowFixture + `
+      direct_dispatch:
+        type: boolean
+        default: false
+`
+	jiraDirectPollWorkflowFixture = jiraAuthListsWorkflowFixture + `      FULLSEND_DISPATCH_SECRET:
+        required: true
 `
 )
 

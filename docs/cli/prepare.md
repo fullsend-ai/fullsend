@@ -8,9 +8,11 @@ Prepare the environment for an agent without running it. `fullsend prepare`
 resolves the agent's sandbox image the same way [`fullsend run`](run.md) does.
 It pre-pulls a private image with the CI job's registry credential (the workflow
 token for `ghcr.io` on GitHub Actions, the job's registry login for the
-instance's container registry on GitLab CI), as `fullsend run` does. Then it creates and deletes a minimal sandbox. The OpenShell gateway pulls
-the image into its own image store when that sandbox starts, which also checks
-that the gateway can start one.
+instance's container registry on GitLab CI), as `fullsend run` does. When no
+credential applies, as for a public image, it pulls the image without one. Then
+it creates and deletes a minimal sandbox. The OpenShell gateway pulls the image
+into its own image store when that sandbox starts, which also checks that the
+gateway can start one.
 
 It runs no pre-script, agent, validation, post-script, or inference, and it
 mints no tokens.
@@ -50,12 +52,18 @@ that the runs use. The image can depend on all of them.
    [Agent definitions from a Forgejo instance](run.md#agent-definitions-from-a-forgejo-instance)).
 2. Applies the `FULLSEND_SANDBOX_IMAGE` override, if set.
 3. Checks that the OpenShell CLI is installed and that a gateway is running.
-4. Pre-pulls the image the way `fullsend run` does (see
-   [Registry credentials](#registry-credentials)). This applies only to a
-   private image on `ghcr.io` on GitHub Actions or on the instance's container
-   registry on GitLab CI, and only into the local Podman store. It does not warm the gateway's image store, and `fullsend prepare`
+4. Pre-pulls the image into the local Podman store. For a private image on
+   `ghcr.io` on GitHub Actions or on the instance's container registry on
+   GitLab CI, it pulls the way `fullsend run` does (see
+   [Registry credentials](#registry-credentials)). It does not warm the gateway's image store, and `fullsend prepare`
    does not try to find out where that store is:
-   - With no credential, or for any other image, nothing is pulled locally.
+   - With no credential, or for any other image (such as a public one), an
+     image already in the local Podman store is not pulled again, and a
+     missing one is pulled without a credential. No auth file is passed, so
+     only Podman's own configuration applies. `fullsend run` does not do this
+     pull. If the pull fails, or Podman is not installed, the command warns and
+     goes on: the gateway pulls the image into its own image store during the
+     preflight.
    - With a credential, an image already in the local Podman store is not
      pulled again, and a missing one is pulled with the credential. If the
      pull fails, or Podman is not installed, the command warns and goes on, as

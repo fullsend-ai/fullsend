@@ -17,6 +17,7 @@ var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
 var _ GitLabRunnerInspector = (*FakeClient)(nil)
+var _ IssueCloseReasoner = (*FakeClient)(nil)
 
 // fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
 // ref: the upstream fullsend-ai/fullsend repository declares the current
@@ -139,6 +140,21 @@ type CreatedIssueRecord struct {
 	Title, Body string
 	Labels      []string
 	Number      int
+}
+
+// ClosedIssueRecord records a CloseIssue or CloseIssueWithReason call.
+// Reason is empty for CloseIssue.
+type ClosedIssueRecord struct {
+	Owner, Repo string
+	Number      int
+	Reason      string
+}
+
+// UpdatedIssueBodyRecord records an UpdateIssueBody call.
+type UpdatedIssueBodyRecord struct {
+	Owner, Repo string
+	Number      int
+	Body        string
 }
 
 // MinimizedCommentRecord records a comment minimize call.
@@ -474,6 +490,8 @@ type FakeClient struct {
 	CreatedOrgVariables []OrgVariableRecord
 	DeletedOrgVariables []string // "org/name"
 	CreatedIssues       []CreatedIssueRecord
+	ClosedIssues        []ClosedIssueRecord
+	UpdatedIssueBodies  []UpdatedIssueBodyRecord
 	// TitleSearches records every SearchIssuesByTitle query, in call order.
 	TitleSearches        []IssueTitleQuery
 	UpdatedComments      []UpdatedCommentRecord
@@ -1833,10 +1851,59 @@ func (f *FakeClient) GetIssue(_ context.Context, owner, repo string, number int)
 	return nil, ErrNotFound
 }
 
-func (f *FakeClient) CloseIssue(_ context.Context, _, _ string, _ int) error {
+func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.err("CloseIssue")
+	if e := f.err("CloseIssue"); e != nil {
+		return e
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+	})
+	return nil
+}
+
+// CloseIssueWithReason implements IssueCloseReasoner. It records the close
+// with its reason in ClosedIssues and, like the GitHub client, rejects an
+// unsupported reason without recording anything.
+func (f *FakeClient) CloseIssueWithReason(_ context.Context, owner, repo string, number int, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CloseIssueWithReason"); e != nil {
+		return e
+	}
+	if !ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+		Reason: reason,
+	})
+	return nil
+}
+
+// UpdateIssueBody records the call and rewrites the body of a matching
+// open issue.
+func (f *FakeClient) UpdateIssueBody(_ context.Context, owner, repo string, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("UpdateIssueBody"); e != nil {
+		return e
+	}
+	f.UpdatedIssueBodies = append(f.UpdatedIssueBodies, UpdatedIssueBodyRecord{
+		Owner: owner, Repo: repo, Number: number, Body: body,
+	})
+	key := owner + "/" + repo
+	for i := range f.OpenIssues[key] {
+		if f.OpenIssues[key][i].Number == number {
+			f.OpenIssues[key][i].Body = body
+		}
+	}
+	return nil
 }
 
 func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, labels ...string) ([]Issue, error) {

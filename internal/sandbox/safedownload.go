@@ -1212,27 +1212,40 @@ func SafeDownload(sandboxName, remoteDir, localDir string, snapshot RepositorySn
 	return fmt.Errorf("safe download from sandbox failed after %d attempts: %w", safeDownloadAttempts, errors.Join(errs...))
 }
 
-// cleanupStagingDir removes a staging tree after restoring write permission
-// to its directories. Permission restoration is best effort and does not
-// follow symlinks; os.RemoveAll provides the authoritative cleanup result.
+// cleanupStagingDir removes a staging tree with RemoveTree.
 func cleanupStagingDir(stagingDir string) error {
-	_ = filepath.WalkDir(stagingDir, func(path string, entry os.DirEntry, walkErr error) error {
+	if err := RemoveTree(stagingDir); err != nil {
+		return fmt.Errorf("removing staging directory %s: %w", stagingDir, err)
+	}
+	return nil
+}
+
+// RemoveTree removes path and everything under it after giving the owner
+// full access to each directory in it. A download keeps the directory modes
+// it had in the sandbox, and os.RemoveAll alone cannot empty a directory
+// without write permission. Permission restoration is best effort and does
+// not follow symlinks (path itself is not followed either); os.RemoveAll
+// provides the authoritative result.
+func RemoveTree(path string) error {
+	_ = filepath.WalkDir(path, func(p string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			parent := filepath.Dir(path)
+			// The directory above p is inside the tree unless p is path
+			// itself; the tree's own parent is never changed.
+			if p == path {
+				return nil
+			}
+			parent := filepath.Dir(p)
 			if info, err := os.Lstat(parent); err == nil && info.IsDir() {
-				_ = os.Chmod(parent, 0o755)
+				_ = os.Chmod(parent, 0o700)
 			}
 			return nil
 		}
 		if entry.IsDir() {
-			_ = os.Chmod(path, 0o755)
+			_ = os.Chmod(p, 0o700)
 		}
 		return nil
 	})
-	if err := os.RemoveAll(stagingDir); err != nil {
-		return fmt.Errorf("removing staging directory %s: %w", stagingDir, err)
-	}
-	return nil
+	return os.RemoveAll(path)
 }
 
 // replaceDownload publishes a sanitized staging directory at localDir by

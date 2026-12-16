@@ -39,6 +39,7 @@ managing fullsend across many repositories and organizations.`,
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
+	cmd.AddCommand(newReposMigrateTrackerCmd())
 	return cmd
 }
 
@@ -577,7 +578,12 @@ FULLSEND_JIRA_CLIENT_SECRET. A credential set is required when the repo has
 no Jira credentials yet, and an omitted flag keeps the existing secret. The
 two credential sets are mutually exclusive; supplying one removes existing
 secrets of the other. When polling is false or omitted, Fullsend-owned poll
-resources are removed and the Jira secrets are left in place.
+resources are removed and the Jira secrets are left in place. On GitHub, when
+the managed poll workflow sends each dispatch record as a signed
+workflow_dispatch event, install also writes FULLSEND_DISPATCH_SECRET, the key
+that signs and checks the records, if the repo has none. Disabling polling
+keeps that secret. Uninstall deletes the GitHub key only when the recorded
+ownership matches the secret's current timestamps.
 
 Trace signing keys (ADR 0154) are provisioned on GitHub only. A fresh
 install generates a trace installation ID and an Ed25519 key pair,
