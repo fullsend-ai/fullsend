@@ -263,6 +263,22 @@ func TestCheckManifestProtection(t *testing.T) {
 				return r
 			}()},
 			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals`},
+		{name: "zero approving reviews", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequiredApprovingReviewCount = 0
+				return r
+			}()},
+			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require at least one approving review`},
+		{name: "zero approving reviews with other prerequisites missing", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequiredApprovingReviewCount = 0
+				r.PullRequest.RequireCodeOwnerReview = false
+				r.PullRequest.DismissStaleReviewsOnPush = false
+				return r
+			}()},
+			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals or at least one approving review`},
 		{name: "caller can bypass", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = "always"; return r }()},
 			wantSupported: true, wantProblem: "the caller can bypass ruleset \"protect manifest\" (id 7) (current_user_can_bypass: always)"},
