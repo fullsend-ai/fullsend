@@ -812,6 +812,55 @@ func TestRunIssuesGet_IssueNotFound(t *testing.T) {
 
 // --- runIssuesPostComment tests ---
 
+// The issues post-comment door in CI keeps the plain marker
+// byte-for-byte with the run ID in a separate hidden run marker beside
+// it (#9335, #10277) — the review body's shape — so exact-match readers
+// outside this repo keep working while the run-scoped form drives run
+// affinity. Outside CI the plain marker alone is posted.
+func TestRunIssuesPostComment_KeepsPlainMarkerBesideRunMarker(t *testing.T) {
+	post := func(t *testing.T, marker string) string {
+		t.Helper()
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "bot"
+		tc := tracker.NewForgeClient(fc)
+		cfg := &issuesPostCommentConfig{
+			trackerName: trackerGitHub,
+			project:     "acme/widgets",
+			number:      42,
+			marker:      marker,
+			testClient:  tc,
+			testPrinter: ui.New(io.Discard),
+			testBody:    "automated comment body",
+		}
+		require.NoError(t, runIssuesPostComment(context.Background(), cfg))
+		comments, err := tc.ListComments(context.Background(), "acme/widgets", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 1)
+		return string(comments[0].Body)
+	}
+
+	t.Run("in CI the plain marker and the run marker both post", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "49670208658")
+		body := post(t, triageResultMarker)
+		assert.Equal(t,
+			"<!-- fullsend:triage-agent -->\n<!-- fullsend:triage-run:49670208658 -->\nautomated comment body",
+			body, "line 1 keeps the plain marker byte-for-byte, line 2 carries the run ID")
+	})
+
+	t.Run("outside CI the plain marker alone posts", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "")
+		t.Setenv("CI_PIPELINE_ID", "")
+		body := post(t, triageResultMarker)
+		assert.Equal(t, "<!-- fullsend:triage-agent -->\nautomated comment body", body)
+	})
+
+	t.Run("a custom marker outside the fullsend namespace keeps its plain form", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "49670208658")
+		body := post(t, "<!-- test:agent -->")
+		assert.Equal(t, "<!-- test:agent -->\nautomated comment body", body)
+	})
+}
+
 func TestRunIssuesPostComment_Create(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"

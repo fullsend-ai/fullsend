@@ -53,7 +53,9 @@ const reviewNoticeMarker = "<!-- fullsend:review-notice -->"
 // evals, autonomy-analysis, GitLab .fullsend repos scaffolded before the
 // run-scoped marker — keeps working, and the run marker gives timeline
 // analysis the run affinity the scoped review-agent form used to carry.
-const reviewRunIDMarkerBase = "<!-- fullsend:review-run -->"
+// Derived from reviewMarker so the door's base and the notifier's
+// (tracker.RunMarkerBase(preferred), run.go) cannot drift apart.
+var reviewRunIDMarkerBase = tracker.RunMarkerBase(reviewMarker)
 
 // reviewRunIDMarker returns the run marker this run's review body
 // carries: reviewRunIDMarkerBase scoped with this CI run's ID — the same

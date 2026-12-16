@@ -44,16 +44,18 @@ There are no collapsed "Previous run" sections — the thread itself is
 the history.
 
 The --marker flag identifies this agent's comments. Each agent should
-use a unique marker (e.g. "<!-- fullsend:triage-agent -->"). In CI the
-posted comment carries the marker scoped with the run's CI run ID
-("<!-- fullsend:triage-agent:<GITHUB_RUN_ID> -->"), so a later run of
-the same bot can tell its own result from this one's; outside CI the
-plain marker is posted. Lookups that match the marker (the GitHub
-minimize of superseded results) accept the whole marker family: the
-plain form and every run-scoped form of it. The status merge's claim
-is narrower for a run whose result marker the runner names (review,
-triage, prioritize): it merges into its own scoped form or the plain
-legacy form, never another run's scoped form.
+use a unique marker (e.g. "<!-- fullsend:triage-agent -->"). The body
+keeps the plain marker byte-for-byte, and in CI a second hidden line
+beside it carries the run's CI run ID
+("<!-- fullsend:triage-run:<GITHUB_RUN_ID> -->" for the triage
+marker), so a later run of the same bot can tell its own result from
+this one's; outside CI only the plain marker is posted. Lookups that
+match the marker (the GitHub minimize of superseded results) accept
+the whole marker family: the plain form and every run-scoped form of
+it. The status merge's claim is narrower for a run whose result
+marker the runner names (review, triage, prioritize): it merges into
+its own run marker's scope or the plain legacy form, never another
+run's scoped form.
 
 On GitHub, once the new comment is posted, this identity's earlier
 comments with the same marker are minimized as outdated (collapsed,
@@ -95,13 +97,18 @@ The --result flag accepts a file path or "-" for stdin.`,
 			printer.Header("Post Comment")
 
 			cfg := sticky.Config{
-				// The door scopes the marker with the CI run ID so the
-				// run's completion can tell its own result from another
-				// run's (#9335); outside CI the plain marker keeps the
-				// legacy positional rules. MinimizeSuperseded keys on the
-				// marker the caller passed: the fold matches the whole
-				// marker family either way.
-				Marker:             scopedDoorMarker(marker, os.Getenv),
+				// The door keeps the plain marker byte-for-byte in the
+				// body and carries the run ID in a separate hidden
+				// marker beside it — the review body's shape (#9335,
+				// #10277): every exact-match reader outside this repo
+				// keeps working, and the run marker keeps the claim
+				// run-affine. Outside CI there is no run marker: the
+				// plain marker alone keeps the legacy positional rules.
+				// MinimizeSuperseded keys on the marker the caller
+				// passed: the fold matches the whole marker family
+				// either way.
+				Marker:             marker,
+				RunIDMarker:        doorRunMarker(marker, os.Getenv),
 				DryRun:             dryRun,
 				MinimizeSuperseded: supersedingResultMarkers[marker],
 			}

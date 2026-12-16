@@ -17,13 +17,15 @@ import (
 // Interleaved runs of the same bot (#10277, #9335): two CI runs can
 // interleave their comments — A start, B start, A result, B result — and
 // the timeline scan must never claim another run's result as its merge
-// target. Every posting door scopes the agent result marker with the
-// posting run's CI run ID ("<!-- fullsend:triage-agent:<runID> -->",
-// stored as a Jira comment entity property there), and the preferred
-// result claim accepts only this run's scoped form, plus the plain legacy
-// marker that keeps the positional rule for older comments; the review
-// body carries the plain review marker byte-for-byte beside a separate
-// run marker (<!-- fullsend:review-run:<runID> -->). These tests
+// target. Every posting door keeps the agent result marker byte-for-byte
+// in the body and carries the posting run's CI run ID in a separate
+// hidden run marker beside it (tracker.RunMarkerBase,
+// "<!-- fullsend:triage-agent-run:<runID> -->"; the Jira comment entity
+// property stores the run-scoped form, and a marker outside the
+// fullsend namespace has no run marker and keeps its plain form alone),
+// and the preferred result claim accepts only this run's scoped form,
+// plus the plain legacy marker that keeps the positional rule for older
+// comments. These tests
 // interleave two runs per tracker and complete them in the order that
 // exercises the claim: B first — its scan sees A's result before its own
 // — then A, whose start comment B never touched.
@@ -130,6 +132,95 @@ func TestPostCompletion_InterleavedRuns_GitHubEachRunMergesOwnResult(t *testing.
 	assert.Contains(t, byID[resultB.ID].Body, "<!-- fullsend:agent-status:run-B -->",
 		"run B's merged comment is not rewritten by run A's completion")
 	assert.Equal(t, []int{startBID, startAID}, fc.DeletedComments,
+		"each run removed only its own start comment")
+}
+
+// TestPostCompletion_InterleavedRuns_GitHubACompletesFirst is the other
+// completion order of the same interleave: run A completes first, so by
+// the time run B completes the timeline holds a same-bot status comment
+// — run A's merged result — sitting before run B's own result. A run
+// with a preferred result marker is not bounded by that comment: the
+// run-affine claim picks the target, so run B merges into its own
+// result instead of finalizing its start in place (#9335). Run A's own
+// scan passes run B's start comment — a same-bot status comment — the
+// same way.
+func TestPostCompletion_InterleavedRuns_GitHubACompletesFirst(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
+	cfg := interleaveCfg()
+	tc := tracker.NewForgeClient(fc)
+
+	runA := New(tc, cfg, "org/repo", 7, "https://ci/run/A", "a1b2c3d4e5f6789", "run-A")
+	runB := New(tc, cfg, "org/repo", 7, "https://ci/run/B", "a1b2c3d4e5f6789", "run-B")
+	runA.now = fixedTime
+	runB.now = fixedTime
+	runA.SetPreferredResultMarker(testPreferredMarker)
+	runB.SetPreferredResultMarker(testPreferredMarker)
+	runA.SetRunResultMarker(reviewRunMarkerBase)
+	runB.SetRunResultMarker(reviewRunMarkerBase)
+
+	ctx := context.Background()
+	// A start, B start, A result, B result.
+	require.NoError(t, runA.PostStart(ctx, "Reviewing pull request"))
+	require.NoError(t, runB.PostStart(ctx, "Reviewing pull request"))
+	startAID := fakeForgeCommentID(t, runA.startCommentID)
+	startBID := fakeForgeCommentID(t, runB.startCommentID)
+	const resultABody = "<!-- fullsend:review-agent -->\n<!-- fullsend:review-run:run-A -->\n**Review A**\n\n- run A finding"
+	const resultBBody = "<!-- fullsend:review-agent -->\n<!-- fullsend:review-run:run-B -->\n**Review B**\n\n- run B finding"
+	resultA, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultABody)
+	require.NoError(t, err)
+	resultB, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultBBody)
+	require.NoError(t, err)
+
+	// Run A completes first: its scan passes run B's start comment — a
+	// same-bot status comment — and merges into run A's own result.
+	runA.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, runA.PostCompletion(ctx, "Reviewing pull request", "success"))
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 3, "run A's start comment is deleted, everything else remains")
+	byID := make(map[int]forge.IssueComment, len(comments))
+	for _, c := range comments {
+		byID[c.ID] = c
+	}
+	assert.Contains(t, byID[startBID].Body, "Started 2:34 PM UTC",
+		"run B's start comment must still be the one run B posted")
+	mergedA := byID[resultA.ID].Body
+	assert.Contains(t, mergedA, "**Review A**", "run A's result content survives the merge verbatim")
+	assert.Contains(t, mergedA, "Finished Reviewing pull request")
+	assert.Contains(t, mergedA, "<!-- fullsend:agent-status:run-A -->")
+	assert.Contains(t, mergedA, "<!-- fullsend:status:terminal -->")
+	assert.NotContains(t, mergedA, "run-B", "run A's merged comment carries none of run B's markers")
+	assert.Equal(t, resultBBody, byID[resultB.ID].Body,
+		"run B's result must stay exactly as posted when run A completes")
+	assert.Equal(t, []int{startAID}, fc.DeletedComments,
+		"run A removed only its own start comment")
+
+	// Run B completes last: run A's merged result is now a same-bot
+	// status comment sitting before run B's result on the timeline; the
+	// claim, not the positional bound, picks run B's own result.
+	runB.now = func() time.Time { return fixedTime().Add(6 * time.Minute) }
+	require.NoError(t, runB.PostCompletion(ctx, "Reviewing pull request", "success"))
+
+	comments = fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2,
+		"each run ends as exactly one comment: its own merged result")
+	byID = make(map[int]forge.IssueComment, len(comments))
+	for _, c := range comments {
+		byID[c.ID] = c
+	}
+	assert.Contains(t, byID[resultA.ID].Body, "<!-- fullsend:agent-status:run-A -->",
+		"run A's merged result keeps its own terminal state after run B completes")
+	assert.NotContains(t, byID[resultA.ID].Body, "run-B",
+		"run A's merged result is not rewritten by run B's completion")
+	mergedB := byID[resultB.ID].Body
+	assert.Contains(t, mergedB, "**Review B**", "run B's result content survives the merge verbatim")
+	assert.Contains(t, mergedB, "Finished Reviewing pull request")
+	assert.Contains(t, mergedB, "<!-- fullsend:agent-status:run-B -->")
+	assert.Contains(t, mergedB, "<!-- fullsend:status:terminal -->")
+	assert.Contains(t, mergedB, "<!-- fullsend:review-run:run-B -->")
+	assert.NotContains(t, mergedB, "run-A", "run B's merged comment carries none of run A's markers")
+	assert.Equal(t, []int{startAID, startBID}, fc.DeletedComments,
 		"each run removed only its own start comment")
 }
 
@@ -366,10 +457,12 @@ func TestPostCompletion_PlainLegacyResultKeepsPositionalRule(t *testing.T) {
 }
 
 // The scope-moved answer (#9335): merge-target selection is run-affine
-// for every built-in agent, not only review. The posting doors scope the
-// agent result marker with the posting run's CI run ID and the runner
-// sets the preferred result marker for every built-in agent (see
-// cli.agentResultMarker), so of two interleaved non-review runs — and of
+// for every built-in agent, not only review. The posting doors keep the
+// agent result marker byte-for-byte in the body and carry the posting
+// run's CI run ID in a separate hidden run marker beside it
+// (tracker.RunMarkerBase), and the runner sets the preferred result
+// marker for every built-in agent (see cli.agentResultMarker), so of two
+// interleaved non-review runs — and of
 // two different agents sharing one Jira account — neither rewrites the
 // other's result, and each merges into its own. The plain marker keeps
 // the legacy positional rule everywhere (see
@@ -394,15 +487,19 @@ func TestPostCompletion_InterleavedRuns_EveryBuiltInAgentIsRunAffine(t *testing.
 		runA.now, runB.now = fixedTime, fixedTime
 		runA.SetPreferredResultMarker(triageMarker)
 		runB.SetPreferredResultMarker(triageMarker)
+		// The wire shape the issues post-comment door posts in CI: the
+		// plain triage marker byte-for-byte plus the separate run marker
+		// naming the run (the runner wires the same base through
+		// SetRunResultMarker, as run.go does for every built-in agent).
+		runA.SetRunResultMarker(tracker.RunMarkerBase(triageMarker))
+		runB.SetRunResultMarker(tracker.RunMarkerBase(triageMarker))
 
 		ctx := context.Background()
-		// A start, B start, A result, B result — the results posted the
-		// way the issues post-comment door posts them in CI: the triage
-		// marker scoped with the posting run's ID.
+		// A start, B start, A result, B result.
 		require.NoError(t, runA.PostStart(ctx, "Triaging issue"))
 		require.NoError(t, runB.PostStart(ctx, "Triaging issue"))
-		const resultABody = "<!-- fullsend:triage-agent:run-A -->\n**Triage A**\n\n- run A finding"
-		const resultBBody = "<!-- fullsend:triage-agent:run-B -->\n**Triage B**\n\n- run B finding"
+		const resultABody = "<!-- fullsend:triage-agent -->\n<!-- fullsend:triage-run:run-A -->\n**Triage A**\n\n- run A finding"
+		const resultBBody = "<!-- fullsend:triage-agent -->\n<!-- fullsend:triage-run:run-B -->\n**Triage B**\n\n- run B finding"
 		resultA, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultABody)
 		require.NoError(t, err)
 		resultB, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultBBody)
@@ -460,7 +557,7 @@ func TestPostCompletion_InterleavedRuns_EveryBuiltInAgentIsRunAffine(t *testing.
 		ctx := context.Background()
 		require.NoError(t, reviewRun.PostStart(ctx, "Reviewing issue"))
 		require.NoError(t, triageRun.PostStart(ctx, "Triaging issue"))
-		triageStart := triageRun.startCommentID
+		triageStart, reviewStart := triageRun.startCommentID, reviewRun.startCommentID
 		const triageBody = "**Triage**\n\n- P1: parser drops unknown flags"
 		const reviewBody = "**Review**\n\n- run R finding"
 		triageResult, err := jiraFake.CreateCommentWithMarker(ctx, "PROJ", 42, tracker.Body(triageBody),
@@ -489,32 +586,40 @@ func TestPostCompletion_InterleavedRuns_EveryBuiltInAgentIsRunAffine(t *testing.
 			}
 		}
 
-		// The review run completes: its scan is bounded by the triage
-		// run's merged result — a status comment of the same account
-		// posted after the review's start — so it finalizes its own start
-		// in place and rewrites neither agent's result.
+		// The review run completes second: the triage run's merged
+		// result — a status comment of the same account posted after
+		// the review's start — does not bound the scan, because a run
+		// with a preferred result marker picks its result by the
+		// run-affine claim, so the review merges into its own result
+		// and removes its own start.
 		reviewRun.now = func() time.Time { return fixedTime().Add(6 * time.Minute) }
 		require.NoError(t, reviewRun.PostCompletion(ctx, "Reviewing issue", "success"))
 
 		comments, err = jiraFake.ListComments(ctx, "PROJ", 42)
 		require.NoError(t, err)
+		require.Len(t, comments, 2, "each run ends as exactly one comment: its own merged result")
 		for _, c := range comments {
 			switch c.ID {
 			case triageResult.ID:
 				assert.Contains(t, string(c.Body), "Finished Triaging issue",
 					"the triage result keeps its own terminal state after the review completes")
 			case reviewResult.ID:
-				assert.Equal(t, reviewBody, string(c.Body),
-					"the review result is not rewritten by the review run's own completion either")
+				assert.Contains(t, string(c.Body), "Finished Reviewing issue",
+					"the review run merges into its own result past the triage run's status comment")
+				assert.Contains(t, string(c.Body), "**Review**")
 			}
 			assert.NotEqual(t, triageStart, c.ID, "the triage start is gone; nothing resurrects it")
+			assert.NotEqual(t, reviewStart, c.ID, "the review start is gone; nothing resurrects it")
 		}
 	})
 }
 
 // TestPostCompletion_NoPreferredMarkerNeverClaimsForeignScopedResult is
-// the backstop of the scope-moved answer (#9335): the posting doors
-// scope every marker they post with the CI run ID, so a run whose own
+// the backstop of the scope-moved answer (#9335): the posting doors tie
+// every fullsend-namespaced result they post to the CI run ID (a
+// separate hidden run marker beside the byte-for-byte plain marker; the
+// Jira property stores the run-scoped form; a marker outside the
+// fullsend namespace keeps its plain form alone), so a run whose own
 // marker the runner cannot name — a custom agent, or a built-in whose
 // marker fullsend does not name — never rewrites another run's
 // door-scoped result; the refusal is generic over marker stems (see
@@ -535,12 +640,13 @@ func TestPostCompletion_NoPreferredMarkerNeverClaimsForeignScopedResult(t *testi
 
 		ctx := context.Background()
 		// A start, B start, A result, B result — the results posted the
-		// way the post-comment door posts them in CI: the custom marker
-		// scoped with the posting run's ID.
+		// way the post-comment door posts them in CI: the plain custom
+		// marker byte-for-byte plus the separate run marker naming the
+		// posting run.
 		require.NoError(t, runA.PostStart(ctx, "Custom task"))
 		require.NoError(t, runB.PostStart(ctx, "Custom task"))
-		const resultABody = "<!-- fullsend:custom-agent:run-A -->\n**Result A**\n\n- run A output"
-		const resultBBody = "<!-- fullsend:custom-agent:run-B -->\n**Result B**\n\n- run B output"
+		const resultABody = "<!-- fullsend:custom-agent -->\n<!-- fullsend:custom-run:run-A -->\n**Result A**\n\n- run A output"
+		const resultBBody = "<!-- fullsend:custom-agent -->\n<!-- fullsend:custom-run:run-B -->\n**Result B**\n\n- run B output"
 		resultA, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultABody)
 		require.NoError(t, err)
 		resultB, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultBBody)
@@ -632,10 +738,11 @@ func TestPostCompletion_NoPreferredMarkerNeverClaimsForeignScopedResult(t *testi
 		ctx := context.Background()
 		require.NoError(t, runA.PostStart(ctx, "Post review"))
 		require.NoError(t, runB.PostStart(ctx, "Post review"))
-		// A start, B start, A result, B result, each scoped with its
-		// posting run's ID the way the post-comment door posts them.
-		const resultABody = "<!-- fullsend:post_review:run-A -->\n**Result A**\n\n- run A output"
-		const resultBBody = "<!-- fullsend:post_review:run-B -->\n**Result B**\n\n- run B output"
+		// A start, B start, A result, B result — the plain custom marker
+		// byte-for-byte plus the separate run marker naming the posting
+		// run, the way the post-comment door posts them in CI.
+		const resultABody = "<!-- fullsend:post_review -->\n<!-- fullsend:post_review-run:run-A -->\n**Result A**\n\n- run A output"
+		const resultBBody = "<!-- fullsend:post_review -->\n<!-- fullsend:post_review-run:run-B -->\n**Result B**\n\n- run B output"
 		resultA, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultABody)
 		require.NoError(t, err)
 		resultB, err := fc.CreateIssueComment(ctx, "org", "repo", 7, resultBBody)

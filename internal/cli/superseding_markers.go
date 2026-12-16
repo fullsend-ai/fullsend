@@ -65,11 +65,32 @@ func doorRunID(getenv func(string) string) string {
 	return runID
 }
 
-// scopedDoorMarker returns the form of marker a posting door writes: the
-// marker scoped with the CI run ID when one is set, the plain marker
-// otherwise. Readers key on the marker's stem (supersede's fold match,
-// the Jira property lookups), so the scoped form stays discoverable, and
-// timeline analysis reads the scope as the claim's run affinity (#9335).
+// scopedDoorMarker returns the run-scoped form of marker a posting door
+// stores where one value is all it can write: the marker scoped with the
+// CI run ID when one is set, the plain marker otherwise. That is the
+// Jira comment entity property (#9335): the property lookups accept the
+// plain base and every scoped form of it, and timeline analysis reads
+// the scope as the claim's run affinity. The GitHub/GitLab body instead
+// keeps the plain marker byte-for-byte with the run ID in a separate
+// hidden marker beside it — see doorRunMarker, the review body's shape.
 func scopedDoorMarker(marker string, getenv func(string) string) string {
 	return tracker.RunScopedMarker(marker, doorRunID(getenv))
+}
+
+// doorRunMarker returns the separate hidden run marker a posting door
+// writes beside a result marker in the body: the marker's run base
+// (tracker.RunMarkerBase) scoped with the CI run ID —
+// "<!-- fullsend:triage-agent -->" gets "<!-- fullsend:triage-run:<runID> -->"
+// beside it, the shape the review body already has with
+// "<!-- fullsend:review-run:<runID> -->" (#9335, #10277). The plain
+// marker stays byte-for-byte on line 1, so every exact-match reader
+// outside this repo keeps working, and the run marker's scope keeps the
+// claim run-affine. It returns "" outside CI (the plain marker alone
+// keeps the legacy positional rules) and for a marker with no run base.
+func doorRunMarker(marker string, getenv func(string) string) string {
+	runID := doorRunID(getenv)
+	if runID == "" {
+		return ""
+	}
+	return tracker.RunScopedMarker(tracker.RunMarkerBase(marker), runID)
 }

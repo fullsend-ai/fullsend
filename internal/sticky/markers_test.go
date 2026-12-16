@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/tracker"
+
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -212,4 +214,34 @@ func TestPrepareBodyKeepsPlainMarkerBesideRunIDMarker(t *testing.T) {
 	}
 	_, err = prepareBody(trusted+"\nReview findings", tcfg)
 	require.Error(t, err, "the cap has no room for the trusted line after both runner markers")
+}
+
+// The plain-marker-beside-run-marker shape is every built-in agent's,
+// not only the review body's (#9335, #10277): the posting doors keep
+// the agent's plain result marker byte-for-byte on line 1 and write the
+// run-scoped form of its run base (tracker.RunMarkerBase) on line 2, so
+// exact-match readers outside this repo keep working on every agent's
+// result while the run marker carries the run affinity.
+func TestPrepareBodyKeepsPlainMarkerBesideRunIDMarkerEveryBuiltInAgent(t *testing.T) {
+	cases := []struct {
+		name   string
+		marker string
+	}{
+		{"review", "<!-- fullsend:review-agent -->"},
+		{"triage", "<!-- fullsend:triage-agent -->"},
+		{"prioritize", "<!-- fullsend:prioritize-agent -->"},
+		{"risk assessment", "<!-- fullsend:risk-assessment -->"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Marker:      tc.marker,
+				RunIDMarker: tracker.RunScopedMarker(tracker.RunMarkerBase(tc.marker), "run-1"),
+			}
+			body, err := prepareBody("Agent result", cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tc.marker+"\n"+cfg.RunIDMarker+"\nAgent result", body,
+				"the plain marker stays byte-for-byte on line 1 and the run marker on line 2")
+		})
+	}
 }
