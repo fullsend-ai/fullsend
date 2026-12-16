@@ -382,6 +382,7 @@ fullsend agent list
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
+| `--json` | `false` | Print one JSON document instead of the table (see [JSON output](#json-output)) |
 
 Read-only. Displays a table with `NAME` and `SOURCE` columns. For URL agents,
 the `#sha256=...` integrity hash suffix is stripped from the displayed source
@@ -397,6 +398,73 @@ NAME     SOURCE
 triage   https://raw.githubusercontent.com/fullsend-ai/agents/abc123/harness/triage.yaml
 my-lint  harness/my-lint.yaml
 ```
+
+### JSON output
+
+The table is for reading, not for scripts. For a script, use `--json`:
+
+```bash
+fullsend agent list --json
+```
+
+Stdout holds only the JSON document. With no registered agents, `agents` is
+`[]` and the command exits 0. Example:
+
+```json
+{
+  "schema_version": 1,
+  "agents": [
+    {
+      "name": "review",
+      "kind": "built-in",
+      "model": "sonnet",
+      "subagents": {
+        "default": "haiku"
+      },
+      "trigger": "event.transition.kind == \"comment_added\""
+    },
+    {
+      "name": "triage",
+      "kind": "url",
+      "source": "https://raw.githubusercontent.com/fullsend-ai/agents/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2/harness/triage.yaml",
+      "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "ref": "main",
+      "integrity": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    },
+    {
+      "name": "code",
+      "kind": "local",
+      "source": "harness/code.yaml",
+      "base": {
+        "source": "https://raw.githubusercontent.com/fullsend-ai/agents/b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3/harness/code.yaml",
+        "sha": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
+        "integrity": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `schema_version` | Document version. `1` is the current schema |
+| `agents` | One object per agent entry, in config order. Disabled entries are included |
+| `name` | Agent name |
+| `kind` | `built-in` (an entry without `source:` that tunes a built-in agent), `url` or `local` |
+| `source` | The source without its `#sha256=` fragment. Absent for `built-in` |
+| `sha` | The commit SHA in the URL path, when there is one |
+| `ref` | The branch ref stored when the agent was added, when there is one |
+| `integrity` | The SHA-256 hex digest from the `#sha256=` fragment, when there is one |
+| `base` | For a `local` harness with a `base:` field: its `source`, `sha` and `integrity`, read from the harness file |
+| `runtime`, `model`, `effort` | The entry's settings |
+| `subagents` | Sub-agent overrides by key; `null` marks an override this layer clears |
+| `trigger` | The full `agents[].trigger` expression |
+| `harness` | `true` when the entry has a `harness:` block |
+
+A field without a value is left out. If a local harness file cannot be read,
+the agent is listed without `base` and a warning is printed on stderr.
+
+The document matches [`agent-list.schema.json`](agent-list.schema.json).
 
 ## `agent update`
 

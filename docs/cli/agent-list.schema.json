@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fullsend.ai/cli/agent-list.schema.json",
+  "title": "fullsend agent list JSON report",
+  "description": "Stdout document written by `fullsend agent list --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "agents"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Document version. 1 is the current schema."
+    },
+    "agents": {
+      "type": "array",
+      "description": "One object per agent entry in config, in config order. Disabled entries are included. Never null; no agents is [].",
+      "items": {
+        "$ref": "#/$defs/agent"
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase SHA-256 hex digest from the source's #sha256= fragment."
+    },
+    "commitSHA": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Commit SHA found in a URL path segment."
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Agent name: the entry's name, or the name derived from its source."
+        },
+        "kind": {
+          "enum": ["built-in", "url", "local"],
+          "description": "built-in: an entry without source that tunes a built-in agent. url: a remote harness URL. local: a harness path relative to the .fullsend directory."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Harness source without its #sha256= fragment. Absent for built-in."
+        },
+        "sha": {
+          "$ref": "#/$defs/commitSHA",
+          "description": "Commit SHA the URL source is pinned to. Absent when the source has none."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Branch ref stored when the agent was added. Absent when none was stored."
+        },
+        "integrity": {
+          "$ref": "#/$defs/sha256",
+          "description": "Integrity hash of the source. Absent when the source has none."
+        },
+        "base": {
+          "$ref": "#/$defs/base"
+        },
+        "runtime": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effort": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subagents": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Sub-agent model overrides by key. null marks an override cleared by this config layer.",
+          "additionalProperties": {
+            "type": ["string", "null"]
+          }
+        },
+        "trigger": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The agents[].trigger CEL expression, verbatim."
+        },
+        "harness": {
+          "const": true,
+          "description": "Present and true when the entry has a harness: block. Absent otherwise."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "built-in" } }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                { "required": ["source"] },
+                { "required": ["sha"] },
+                { "required": ["integrity"] },
+                { "required": ["base"] }
+              ]
+            }
+          },
+          "else": {
+            "required": ["source"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "local" } }
+          },
+          "else": {
+            "not": { "required": ["base"] }
+          }
+        }
+      ]
+    },
+    "base": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source"],
+      "description": "The base: reference of a local harness. Absent when the harness declares no base or the harness file cannot be read (a warning is written to stderr).",
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "base: value without its #sha256= fragment."
+        },
+        "sha": {
+          "$ref": "#/$defs/commitSHA",
+          "description": "Commit SHA the base URL is pinned to."
+        },
+        "integrity": {
+          "$ref": "#/$defs/sha256",
+          "description": "Integrity hash of the base URL."
+        }
+      }
+    }
+  }
+}

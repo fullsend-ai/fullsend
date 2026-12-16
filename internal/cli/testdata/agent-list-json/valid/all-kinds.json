@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "agents": [
+    {"name": "triage", "kind": "built-in", "model": "sonnet", "subagents": {"default": "haiku", "correctness": null}, "harness": true},
+    {"name": "docs", "kind": "url", "source": "https://raw.githubusercontent.com/org/agents/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2/harness/docs.yaml", "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "ref": "main", "integrity": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", "trigger": "event.transition.kind == \"comment_added\""},
+    {"name": "code", "kind": "local", "source": "harness/code.yaml", "base": {"source": "https://raw.githubusercontent.com/org/agents/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2/harness/code.yaml", "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2", "integrity": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}},
+    {"name": "plain", "kind": "local", "source": "harness/plain.yaml"}
+  ]
+}
