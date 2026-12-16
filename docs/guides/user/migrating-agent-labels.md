@@ -21,9 +21,15 @@ There are two implementation stages, each with a change in both
 The writer changes must not merge into a floating `main`, or ship in a release,
 until compatible readers are available to the supported installation paths.
 There is no automatic capability handshake that makes an old consumer safe.
-Before a release, maintainers must record the exact compatibility commits and
-published tags for both repositories in the release notes, and verify this
-matrix. Do not infer a minimum compatible version from the ADR's merge date.
+
+The minimum reader revisions on `main` are
+[fullsend `547713fb`](https://github.com/fullsend-ai/fullsend/commit/547713fb9bd1b7aff7de53e9f7c7254631895fab)
+and [agents `b6e6acb7`](https://github.com/fullsend-ai/agents/commit/b6e6acb7fae0e4396b2a0fce0a31c9578efd6c87).
+Neither repository's `v0.59.0` release contains its reader change.
+Keep legacy writers until both installed revisions include these changes
+or equivalent backports. Before shipping, verify this matrix and record
+the first compatible published tags for both repositories in the release
+notes.
 
 | Consumer | Legacy output | Canonical output |
 |---|---|---|
@@ -41,8 +47,9 @@ any writer or applying canonical controls:
   `source:` entries and `.fullsend/lock.yaml` can keep an older agents revision
   even when the fullsend binary has upgraded. Inspect those pins and custom
   overlays; do not assume the two repositories advance together.
-- Repository shims, including the `/fs-fix-stop` handler. An old shim can
-  continue writing `fullsend-no-fix`, which must still be honored.
+- The GitHub repository shim and GitLab poller handle `/fs-fix-stop`.
+  Older versions apply `fullsend-no-fix`. Updated versions apply
+  `fs:fix:no-fix`. Keep both spellings effective during the rollout.
 - Configured CEL expressions, custom scripts, label allowlists, and tools
   such as `nextwork`. Updating the default harness does not replace a custom
   trigger or a copied post-script.

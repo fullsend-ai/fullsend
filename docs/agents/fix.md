@@ -204,16 +204,15 @@ in flight. Human-triggered `/fs-fix` commands still work. Remove both
 `fs:fix:no-fix` and any leftover `fullsend-no-fix` to re-enable automatic
 fixes. `/fs-fix` requests a human-triggered run without removing stops.
 
-**GitLab scope note:** on GitLab, the dispatch router enforces the
-`fs:fix:no-fix` stop valve for the changes-requested MR-note path
-described above. The `fs:fix:opt-in` opt-in gate for human-authored and
+**GitLab scope note:** The poller applies `fs:fix:no-fix` to the merge
+request on `/fs-fix-stop`. Older pollers apply `fullsend-no-fix`.
+Either label blocks bot-triggered fixes and their retries.
+The `fs:fix:opt-in` opt-in gate for human-authored and
 non-coder-bot MRs — enforced on GitHub by
 [`check-fix-eligibility.sh`](../../.github/scripts/check-fix-eligibility.sh) —
 is not yet implemented for GitLab: the router does not currently have
 enough MR-author identity information to distinguish the fullsend code
-agent from other authors. Until that parity lands, bot-triggered fix
-runs on GitLab MRs are gated only by `fs:fix:no-fix`, not by
-`fs:fix:opt-in`.
+agent from other authors.
 
 ## Control labels
 

@@ -22,7 +22,10 @@ const changesRequestedMarker = forge.ChangesRequestedMarker
 
 // NoFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
 // check-fix-eligibility.sh. Applied by /fs-fix-stop; see docs/agents/fix.md.
-const NoFixLabel = "fullsend-no-fix"
+const NoFixLabel = "fs:fix:no-fix"
+
+// LegacyNoFixLabel still suppresses automatic fixes on existing items.
+const LegacyNoFixLabel = "fullsend-no-fix"
 
 // FixStopStage is the control stage /fs-fix-stop routes to. It is not an
 // agent: the GitLab poller applies NoFixLabel instead of launching a
@@ -47,7 +50,7 @@ const fixOptInLabel = "fullsend-fix"
 // TransportLabelsLimit rather than silently failing open.
 func ControlLabels() []string {
 	return []string{
-		NoFixLabel, "fs:fix:no-fix",
+		LegacyNoFixLabel, NoFixLabel,
 		fixOptInLabel, "fs:fix:opt-in",
 		"skip-triage", "fs:triage:skip",
 	}
@@ -162,7 +165,7 @@ func (r *HarnessRouter) routeComment(event *NormalizedEvent) ([]string, string) 
 		// replicate that half of the gate for GitLab, so it is deferred
 		// (see docs/agents/fix.md Control labels section).
 		for _, label := range event.State.Labels {
-			if label == NoFixLabel || label == "fs:fix:no-fix" {
+			if label == NoFixLabel || label == LegacyNoFixLabel {
 				return nil, "changes-requested marker: " + label + " label is set"
 			}
 		}
