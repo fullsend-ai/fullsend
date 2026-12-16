@@ -1085,7 +1085,9 @@ flag is an error). See
   surrounding spaces and no `$`.
 - **`service_account`** — GitLab `vertex-wif` only. The email of a service
   account the agent job impersonates after the federated token exchange
-  (`<name>@<project>.iam.gserviceaccount.com`). `fullsend repos install`
+  (`<name>@<project>.iam.gserviceaccount.com`, where `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen). `fullsend repos install`
   writes it as the `FULLSEND_GCP_SERVICE_ACCOUNT` CI/CD variable. Default:
   unset, which keeps direct federated identity.
 
@@ -1468,6 +1470,21 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   `config.tracker` is only the raw legacy block and is absent once `tracker`
   is migrated.
 
+**Explicit migration of `repos.yaml`.**
+[`fullsend repos migrate-tracker`](../cli/repos.md#repos-migrate-tracker)
+moves the `tracker` blocks of the managed `config:` layers in `repos.yaml` to
+the same provider-named `connections` entries and `entity_sources.jira`. By
+default it only previews the changes; `--write` applies them atomically. It
+refuses, and leaves the manifest unchanged, when any affected repository would
+behave differently, when a harness overlay condition depends on
+`config.tracker` or on a connection's `origin`, or when a `config_base` preset
+declares `tracker`. Creation `allowed_targets` and enabled Jira polling migrate
+without agent bindings. Before using `--write`, deploy a Fullsend build that
+includes #10133, #10134, and #10135 and agent definitions that include
+fullsend-ai/agents#2324, #2426, and #2459 (no release version is named; v0.59.0
+does not contain all of them); see
+[Prerequisites](../cli/repos.md#prerequisites).
+
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration
 schema 4. `fullsend repos` refuses to render them for a repository whose
@@ -1596,7 +1613,7 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Everything in `output/`. This is the default, so an unset block keeps the artifact as before. |
+| `all` | Everything in `output/`, except temporary download files (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). This is the default, so an unset block keeps the artifact as before. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
 

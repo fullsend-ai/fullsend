@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -304,8 +306,9 @@ func diffLabels(from, to string, base JiraEvent) []JiraEvent {
 
 	var events []JiraEvent
 
-	// Labels added.
-	for label := range toSet {
+	// Labels added, then removed, each sorted so the events (and the record
+	// collapseIssueRecords keeps) do not depend on map order.
+	for _, label := range slices.Sorted(maps.Keys(toSet)) {
 		if !fromSet[label] {
 			evt := base
 			evt.Type = "label_changed"
@@ -316,7 +319,7 @@ func diffLabels(from, to string, base JiraEvent) []JiraEvent {
 	}
 
 	// Labels removed.
-	for label := range fromSet {
+	for _, label := range slices.Sorted(maps.Keys(fromSet)) {
 		if !toSet[label] {
 			evt := base
 			evt.Type = "label_changed"

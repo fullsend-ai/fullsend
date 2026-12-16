@@ -8,8 +8,13 @@ spec:
 
 "$[[ inputs.schedule_name | expand_vars ]]":
   stage: poll
+  # Control jobs run the slim control image, not the full runner image, so
+  # runners that pull images cold pull a much smaller one (#9527). Install
+  # renders the runner image instead for a branch or commit SHA pin (the CLI
+  # is then built from source) and when every control runner tag is also an
+  # agent runner tag (the sandbox runners accept only the runner image).
   image:
-    name: ghcr.io/fullsend-ai/fullsend-runner:__FULLSEND_RUNNER_IMAGE_TAG__
+    name: ghcr.io/fullsend-ai/fullsend-control:__FULLSEND_RUNNER_IMAGE_TAG__
     entrypoint: [""]
   tags: __CONTROL_RUNNER_TAGS__
   resource_group: "fullsend-poll-$FULLSEND_POLL_MODE"

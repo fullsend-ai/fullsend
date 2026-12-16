@@ -145,7 +145,8 @@ type mockClient struct {
 	userBot     map[int]bool
 	userBotErr  map[int]error
 
-	projectPaths map[int]string // keyed by project ID
+	projectPaths   map[int]string // keyed by project ID
+	projectPathErr map[int]error  // keyed by project ID; overrides projectPaths
 
 	emojis []emojiCall
 
@@ -222,6 +223,7 @@ func newMockClient() *mockClient {
 		userBot:          make(map[int]bool),
 		userBotErr:       make(map[int]error),
 		projectPaths:     make(map[int]string),
+		projectPathErr:   make(map[int]error),
 		branchGen:        make(map[string]int),
 		mrLabels:         make(map[int][]string),
 		postedMRNotes:    make(map[int][]string),
@@ -717,6 +719,9 @@ func (m *mockClient) GetMemberAccessLevel(_ context.Context, _, _ string, userID
 }
 
 func (m *mockClient) GetProjectPath(_ context.Context, projectID int) (string, error) {
+	if err := m.projectPathErr[projectID]; err != nil {
+		return "", err
+	}
 	path, ok := m.projectPaths[projectID]
 	if !ok {
 		return "", forge.ErrNotFound

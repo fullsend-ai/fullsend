@@ -126,6 +126,9 @@ const (
 	// auto-provisions it as a masked, protected CI/CD variable so
 	// signing is on by default; see poll.EnsureDispatchSecret.
 	SecretDispatch = "FULLSEND_DISPATCH_SECRET"
+	// VarDispatchSecretCreatedAt records when Fullsend created the GitHub
+	// dispatch secret. Uninstall compares it with the live secret metadata.
+	VarDispatchSecretCreatedAt = "FULLSEND_DISPATCH_SECRET_CREATED_AT"
 
 	// SecretTriggerToken is the GitLab pipeline trigger token used by
 	// the webhook fast-path dispatcher. Provisioned as a masked,
@@ -587,6 +590,15 @@ type SecretProtection struct {
 	// environments, so jobs that declare no environment do not receive
 	// it. Forges without environment scopes always report false.
 	EnvironmentScoped bool
+	// CreatedAt and UpdatedAt are the forge's timestamps when available.
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// RepoSecretCreationReporter is implemented by forges that distinguish a
+// new secret from an update in the write response.
+type RepoSecretCreationReporter interface {
+	CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (created bool, err error)
 }
 
 // Repository represents a repository on a git forge.
