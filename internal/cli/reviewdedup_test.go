@@ -205,6 +205,20 @@ func TestLatestVerifiedReviewComment_MatchesRunScopedMarker(t *testing.T) {
 	assert.Equal(t, 2, prior.ID, "the newest review is found through its run-scoped marker")
 }
 
+// A stem-extending marker is not a review marker: a hypothetical
+// "<!-- fullsend:review-agent-extras -->" comment must not count as a
+// prior review — the selector anchors at the marker's own closer and the
+// run-ID charset, matching the supersede fold tests' negative for the
+// same marker family.
+func TestLatestVerifiedReviewComment_RejectsStemExtension(t *testing.T) {
+	comments := []forge.IssueComment{
+		{ID: 1, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-01T00:00:00Z",
+			Body: "<!-- fullsend:review-agent-extras -->\nA different, longer review name."},
+	}
+	prior := latestVerifiedReviewComment(comments, "fullsend-ai", "", "client")
+	assert.Nil(t, prior, "a stem-extending marker does not count as a prior review")
+}
+
 func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 	const head = "0123456789012345678901234567890123456789"
 	reviews := []forge.PullRequestReview{
