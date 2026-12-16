@@ -549,8 +549,9 @@ load, such as git config or shell rc files; that is trusted like `pre_script`
 too. After the `.env.d` files are read, on Claude and pi runs the runner puts
 its own `PATH` back in front; OpenCode runs restore the `PATH` from before
 `.env`. `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, every `PYTHON*` variable,
-`BASH_ENV`, `ENV` and `IFS` are never taken from `.env` or `.env.d` on Claude,
-codex, pi or OpenCode runs. Claude runs also unset `LD_PRELOAD`,
+`BASH_ENV`, `ENV`, `IFS` and the debug switches `GOOGLE_SDK_NODE_LOGGING`,
+`NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH` (they print credentials or request headers to stderr) are never
+taken from `.env` or `.env.d` on Claude, codex, pi or OpenCode runs. Claude runs also unset `LD_PRELOAD`,
 `LD_LIBRARY_PATH`, `LD_AUDIT`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`,
 `NODE_OPTIONS`, `NODE_PATH` and `BUN_OPTIONS`, plus the Claude Code variables
 `CLAUDE_CODE_SAFE_MODE`, `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_SHELL_PREFIX` and

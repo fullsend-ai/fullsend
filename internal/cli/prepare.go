@@ -144,10 +144,11 @@ func newPrepareCmd() *cobra.Command {
 		Short: "Warm an agent's sandbox image and run a sandbox preflight",
 		Long: `Resolve the agent's sandbox image exactly as 'fullsend run' does (harness image:
 field, FULLSEND_SANDBOX_IMAGE override), pre-pull a private ghcr.io image with
-the workflow token as 'fullsend run' does, and create and delete a minimal
-sandbox under a restrictive policy to check that the gateway can start one. The
-gateway pulls the image into its own image store when that sandbox starts. It
-runs no pre-script, agent, or inference.
+the workflow token as 'fullsend run' does (or, when no CI registry credential
+applies, as for a public image, pull it without one), and create and delete a
+minimal sandbox under a restrictive policy to check that the gateway can start
+one. The gateway pulls the image into its own image store when that sandbox
+starts. It runs no pre-script, agent, or inference.
 
 Run it once before starting many 'fullsend run' invocations in parallel, so a
 missing image is pulled once and a broken environment fails fast. It exits
@@ -491,7 +492,10 @@ func writePreflightPolicy() (path string, remove func(), err error) {
 // warmPrepareImage pre-pulls a private image the way fullsend run does
 // (pullSandboxImage: the CI job's registry credential, private auth file,
 // redacted output), and records on img what happened in this host's
-// Podman store. It does not say the gateway's image store is warm: the
+// Podman store. When no credential applies, as for a public image, it pulls
+// the image without one (pullSandboxImageAnonymously), so a cold runner
+// does not pull it inside the preflight's sandbox-create wait (#10537).
+// It does not say the gateway's image store is warm: the
 // gateway pulls into its own store when the preflight sandbox starts, which
 // is what confirms the image. A failed pull is a warning, as in fullsend run,
 // so a public image still works and a full disk fails in the preflight.
@@ -508,8 +512,14 @@ func warmPrepareImage(ctx context.Context, img *prepareImage, workflowToken stri
 	case localPullFailed:
 		img.Detail = "the local pull did not complete; the gateway pulls the image without registry credentials"
 	default:
-		img.Detail = "no registry credential applies, so nothing was pulled locally; the gateway pulls the image into its own image store"
-		printer.StepInfo(img.Detail)
+		switch pullSandboxImageAnonymously(ctx, img.Ref, printer) {
+		case localPullCached:
+			img.Detail = "already in the local Podman store"
+		case localPullPulled:
+			img.Detail = "no registry credential applies; pulled into the local Podman store without one"
+		default:
+			img.Detail = "no registry credential applies, and the local pull without one did not complete; the gateway pulls the image into its own image store"
+		}
 	}
 }
 

@@ -4,7 +4,7 @@ description: >
   Use when the user wants to tag a release, cut a release candidate, or ship a
   new version. Also use when asking about release process, versioning, or how
   GoReleaser is configured.
-allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
+allowed-tools: Read, Grep, Glob, AskUserQuestion, Agent, Bash(git tag:*), Bash(git log:*), Bash(git diff:*), Bash(git pull:*), Bash(git push:*), Bash(git rev-parse:*), Bash(gh release:*), Bash(gh run:*), Bash(gh api:*), Bash(gh pr:*), Bash(gh issue:*), Bash(git checkout:*), Bash(git fetch:*), Bash(git merge-base:*), Bash(skopeo inspect:*), Bash(bash scripts/verify-published-images.sh:*), Bash(grep:*), Bash(curl:*), Bash(bash skills/cutting-releases/scripts/install-binary.sh:*), Bash(bash skills/cutting-releases/scripts/prepend-release-highlights.sh:*), Bash(bash skills/merge-queue/scripts/enqueue-pr.sh:*)
 ---
 
 # Cutting Releases

@@ -32,6 +32,7 @@ func newInstallReuseEnv(t *testing.T) *installReuseEnv {
 	require.NoError(t, os.WriteFile(e.bin, []byte("#!/bin/sh\necho fake\n"), 0o700))
 	e.jobEnv = []string{
 		"RUNNER_TEMP=" + e.runnerTemp, "GITHUB_WORKSPACE=" + e.workspace,
+		"API_URL=https://github.example.test/api/v3",
 		"GITHUB_ACTION_PATH=/work/.defaults", "GITHUB_RUN_ID=100", "GITHUB_RUN_ATTEMPT=1", "GITHUB_JOB=fix",
 	}
 	return e

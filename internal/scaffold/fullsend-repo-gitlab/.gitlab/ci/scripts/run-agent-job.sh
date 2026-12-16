@@ -15,15 +15,37 @@ set -euo pipefail
 _FS_EXIT_CLEANUP=()
 # shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap below
 _fs_exit_cleanup() {
+  local run_status=$?
+  # A cleanup failure must not skip the remaining credential files or replace
+  # the original run status. Keep diagnostics free of credential paths.
+  if ! rm -f -- ${OIDC_TOKEN_FILE:+"${OIDC_TOKEN_FILE}"}; then
+    echo "WARNING: OIDC credential cleanup failed" >&2
+  fi
+  if ! rm -f -- ${GCP_CRED_CONFIG_FILE:+"${GCP_CRED_CONFIG_FILE}"}; then
+    echo "WARNING: GCP credential cleanup failed" >&2
+  fi
   if [ "${#_FS_EXIT_CLEANUP[@]}" -gt 0 ]; then
-    rm -f -- "${_FS_EXIT_CLEANUP[@]}"
+    if ! rm -f -- "${_FS_EXIT_CLEANUP[@]}"; then
+      echo "WARNING: temporary file cleanup failed" >&2
+    fi
   fi
   if [ -n "${_FS_ARTIFACT_POLICY_DIR:-}" ]; then
-    rmdir -- "${_FS_ARTIFACT_POLICY_DIR}"
+    # Only remove publication leftovers in the directory allocated by this run.
+    # No recursive deletion: unexpected entries are retained with a warning.
+    if [ -d "${_FS_ARTIFACT_POLICY_DIR}" ] && [ ! -L "${_FS_ARTIFACT_POLICY_DIR}" ] &&
+       [ "${_FS_ARTIFACT_POLICY_DIR%/*}" = "${_FS_ARTIFACT_POLICY_ROOT%/}" ] &&
+       [[ "${_FS_ARTIFACT_POLICY_DIR##*/}" == fullsend-artifact-policy.* ]]; then
+      if ! rm -f -- "${_FS_ARTIFACT_POLICY_DIR}"/.policy-*; then
+        echo "WARNING: artifact policy temporary file cleanup failed" >&2
+      fi
+      if ! rmdir -- "${_FS_ARTIFACT_POLICY_DIR}"; then
+        echo "WARNING: artifact policy directory cleanup failed" >&2
+      fi
+    else
+      echo "WARNING: artifact policy cleanup refused an unexpected directory" >&2
+    fi
   fi
-  # The inference credential block below stays POSIX sh (its test runs it
-  # under /bin/sh), so its two temp files are removed by name here.
-  rm -f -- ${OIDC_TOKEN_FILE:+"${OIDC_TOKEN_FILE}"} ${GCP_CRED_CONFIG_FILE:+"${GCP_CRED_CONFIG_FILE}"}
+  return "${run_status}"
 }
 trap '_fs_exit_cleanup' EXIT
 
@@ -1269,7 +1291,11 @@ fullsend_check_ci_server_origin() {
 }
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
-_FS_ARTIFACT_POLICY_DIR=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fullsend-artifact-policy.XXXXXXXX")
+_FS_ARTIFACT_POLICY_ROOT="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+while [[ "${_FS_ARTIFACT_POLICY_ROOT}" == */ && "${_FS_ARTIFACT_POLICY_ROOT}" != / ]]; do
+  _FS_ARTIFACT_POLICY_ROOT="${_FS_ARTIFACT_POLICY_ROOT%/}"
+done
+_FS_ARTIFACT_POLICY_DIR=$(mktemp -d "${_FS_ARTIFACT_POLICY_ROOT%/}/fullsend-artifact-policy.XXXXXXXX")
 _FS_ARTIFACT_POLICY_FILE="${_FS_ARTIFACT_POLICY_DIR}/policy.json"
 (umask 077; touch "${_FS_ARTIFACT_POLICY_FILE}")
 _FS_EXIT_CLEANUP+=("${_FS_ARTIFACT_POLICY_FILE}")

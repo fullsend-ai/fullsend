@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -215,6 +216,16 @@ func TestTriagePrioritizeRouteParity(t *testing.T) {
 		},
 	}
 
+	// Preserve the existing human/bot and removal decisions for both
+	// queue spellings through the normalized input and default CEL route.
+	for _, tc := range cases {
+		if strings.Contains(tc.payload, "ready-for-triage") {
+			canonical := tc
+			canonical.name = tc.name + " (canonical label)"
+			canonical.payload = strings.ReplaceAll(tc.payload, "ready-for-triage", "fs:triage:ready")
+			cases = append(cases, canonical)
+		}
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			eventPath := filepath.Join(t.TempDir(), "event.json")

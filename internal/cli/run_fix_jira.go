@@ -142,13 +142,33 @@ func readFixJiraOrigin(body string) fixJiraOrigin {
 	// context path is checked against the trusted connection's base path in
 	// fetchFixJiraOrigin, so a site served under /jira keeps working.
 	u, err := url.Parse(record["url"])
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Port() != "" ||
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || !validFixJiraPort(u) ||
 		u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.ForceQuery ||
 		!strings.HasPrefix(u.Path, "/") || path.Clean(u.Path) != u.Path ||
 		!strings.HasSuffix(u.Path, "/browse/"+record["key"]) {
 		return invalid
 	}
 	return fixJiraOrigin{Status: "available", Source: "jira", Key: record["key"], URL: record["url"]}
+}
+
+// validFixJiraPort rejects empty explicit ports and ports outside the TCP range.
+func validFixJiraPort(u *url.URL) bool {
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if u.Port() == "" {
+		return true
+	}
+	port, err := strconv.Atoi(u.Port())
+	return err == nil && port > 0 && port <= 65535
+}
+
+// fixJiraPort compares HTTPS origins by effective port, including explicit 443.
+func fixJiraPort(u *url.URL) string {
+	if u.Port() == "" {
+		return "443"
+	}
+	return strings.TrimLeft(u.Port(), "0") // callers validate the port first
 }
 
 func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, number int, conn jiraConn, printer *ui.Printer) fixJiraOrigin {
@@ -189,7 +209,8 @@ func fetchFixJiraOrigin(ctx context.Context, client forge.Client, repo string, n
 	if err != nil {
 		return unavailable
 	}
-	if !strings.EqualFold(base.Host, issue.Host) || base.Scheme != issue.Scheme || issue.Path != base.Path+"/browse/"+origin.Key {
+	if !strings.EqualFold(base.Hostname(), issue.Hostname()) || base.Scheme != issue.Scheme ||
+		!validFixJiraPort(base) || fixJiraPort(base) != fixJiraPort(issue) || issue.Path != base.Path+"/browse/"+origin.Key {
 		return fixJiraOrigin{Status: "tenant_mismatch"}
 	}
 	return origin

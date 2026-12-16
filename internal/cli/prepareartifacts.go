@@ -34,7 +34,9 @@ artifacts.by_source, ADR 0161) for the run's source, then copy what that
 level allows from --output-dir into --artifact-dir. CI uploads only the
 artifact directory; --output-dir is never modified.
 
-  all       everything in --output-dir (the default)
+  all       everything in --output-dir (the default), except temporary
+            download files (names matching .fullsend-download-*,
+            .*.fullsend-staging or .*.redact-*, at any depth)
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
             each run directory

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 // Push-to-open-MR re-review (#7681): a new head on an open MR emits one
@@ -482,5 +483,49 @@ func TestRun_MRPushStateLookupFailureHoldsWatermark(t *testing.T) {
 	state, _ := mc.getPollState()
 	if got, perr := time.Parse(time.RFC3339, state.LastPollAtFull); perr != nil || got.After(pushAt) {
 		t.Errorf("watermark = %q, want held at or before the push %v", state.LastPollAtFull, pushAt)
+	}
+}
+
+// TestRun_UnreadableForkMRPushNotRetried: a push to a fork MR whose source
+// project the poller cannot read routes like any other fork push (no
+// review), instead of failing the event, retrying it and failing the poll
+// cycle on every run (#10539).
+func TestRun_UnreadableForkMRPushNotRetried(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-5 * time.Minute)
+	dev := UserRef{ID: 42, Username: "dev"}
+	mc := newMockClient()
+	mc.memberLevel[dev.ID] = 30
+	mc.projectPaths[1] = "group/project"
+	mc.projectPathErr[2] = fmt.Errorf("get project path for ID 2: %w", forge.ErrNotFound)
+	mc.setPollState(persistedPollState{LastPollAtFull: since.Format(time.RFC3339), IssueOpenCutoff: since})
+	mr := pushedMR(15, dev)
+	mr.SourceProjectID = 2
+	mr.CreatedAt = since.Add(-time.Hour)
+	mr.UpdatedAt = now
+	mc.mrs = []MergeRequest{mr}
+	mc.mrVersions[15] = []MergeRequestDiffVersion{
+		{ID: 41, HeadCommitSHA: "bbb", CreatedAt: now},
+		{ID: 40, HeadCommitSHA: "aaa", CreatedAt: mr.CreatedAt},
+	}
+
+	router := dispatch.NewHarnessRouter([]string{"triage", "code", "review", "fix", "retro"})
+	p := New(mc, router, "group/project", withTestSecret(Options{
+		Mode:        "events",
+		BotUserID:   100,
+		GitLabURL:   "https://gitlab.example.com",
+		PipelineRef: "main",
+	}))
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(mc.pipelineCalls) != 0 {
+		t.Fatalf("pipeline calls = %d, want 0 for a fork MR push: %+v", len(mc.pipelineCalls), mc.pipelineCalls)
+	}
+	state, _ := mc.getPollState()
+	for k := range state.FailedKeysFull {
+		if strings.Contains(k, "mr_event-15-") {
+			t.Errorf("failed key %q recorded, want the push consumed without a retry", k)
+		}
 	}
 }

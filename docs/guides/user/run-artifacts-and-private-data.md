@@ -74,9 +74,14 @@ artifact.
 
 | Level | Choose it when | Artifact holds |
 |---|---|---|
-| `all` (default) | The run reads only public data. | Everything in `output/`. |
+| `all` (default) | The run reads only public data. | Everything in `output/`, except temporary download files (see below). |
 | `metadata` | You want run health (cost, turns, traces) without the conversation. | `metrics.json`, `eval-measurements.jsonl` and a stripped `run-telemetry.jsonl` per run directory. |
 | `none` | Even metrics, span names and identifiers must stay private. | Nothing; no artifact is uploaded. |
+
+Under `all`, temporary files the runner uses while downloading from the sandbox
+are never copied, at any depth: names matching `.fullsend-download-*`,
+`.*.fullsend-staging` or `.*.redact-*`. An output file you name that way is left
+out of the artifact too, so pick another name for anything you want uploaded.
 
 Set the level in one of two places:
 

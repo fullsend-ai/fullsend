@@ -1630,10 +1630,12 @@ func convergeRepo(ctx context.Context,
 		cr.Error = err
 		return cr
 	}
-	if err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver); err != nil {
+	direct, err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver)
+	if err != nil {
 		cr.Error = err
 		return cr
 	}
+	d.jira.directDispatch = direct
 	if err := checkGitLabJiraOAuthSupport(ctx, d, cfg, refResolver); err != nil {
 		cr.Error = err
 		return cr
@@ -1749,7 +1751,7 @@ func convergeRepo(ctx context.Context,
 			// established-path gate, status and preflight do: the safety
 			// comparison does not check decoded values such as runtime.
 			if found {
-				if valErr := validateExistingOverlay(existing, resolved.Forge); valErr != nil {
+				if valErr := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); valErr != nil {
 					cr.Error = fmt.Errorf("convergence errors: %w", valErr)
 					return cr
 				}
