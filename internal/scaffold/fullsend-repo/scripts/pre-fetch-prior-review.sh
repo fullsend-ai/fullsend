@@ -37,7 +37,7 @@ COMMENT_JSON=$(gh api "repos/${SOURCE_REPO}/issues/${PR_NUM}/comments" \
     --arg custom_bot "${CUSTOM_REVIEW_BOT}" -s \
     '[.[] | select((.user.login == $bot or .user.login == $shared_bot
         or ($custom_bot != "" and .user.login == $custom_bot))
-      and (.body | contains("<!-- fullsend:review-agent")))] | last // empty' \
+      and (.body | test("<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->")))] | last // empty' \
   2>/dev/null || echo "")
 
 if [[ -z "${COMMENT_JSON}" || "${COMMENT_JSON}" == "null" ]]; then

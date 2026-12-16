@@ -13,26 +13,35 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
-// jiraTimestampFormats are the layouts Jira Cloud has been observed to
-// use for created/updated timestamps. Duplicated from
-// jirapoll/discover.go's unexported jiraTimestampFormats/
-// parseJiraTimestamp rather than shared, for the same reason
-// adf.go/jirapoll's ADF walkers stay duplicated for now: consolidating
-// onto one shared helper is a reasonable follow-up once the Jira tracker
-// integration stabilizes.
-var jiraTimestampFormats = []string{
+// forgeTimestampFormats are the created/updated timestamp layouts the
+// forges return: Jira Cloud's millisecond-offset form, and the RFC 3339
+// GitHub and GitLab use. This is the one shared copy of the two-layout
+// parser — the status comment timeline reads comment CreatedAt through
+// ParseForgeTimestamp too (statuscomment.parseCommentTime) — so a future
+// format change is one edit here, not one per copy (#9335).
+// jirapoll/discover.go keeps its own unexported layouts: that copy
+// predates this change and its integration is not stabilized yet.
+var forgeTimestampFormats = []string{
 	"2006-01-02T15:04:05.000-0700",
 	time.RFC3339,
 }
 
-// parseJiraTimestamp parses a Jira timestamp string.
-func parseJiraTimestamp(s string) (time.Time, error) {
-	for _, format := range jiraTimestampFormats {
+// ParseForgeTimestamp parses a created/updated timestamp a forge returns,
+// covering both layouts in forgeTimestampFormats. Callers that treat an
+// unparseable timestamp as "no time" compare the returned error and fall
+// back to the zero time.
+func ParseForgeTimestamp(s string) (time.Time, error) {
+	for _, format := range forgeTimestampFormats {
 		if t, err := time.Parse(format, s); err == nil {
 			return t, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("unparseable Jira timestamp: %q", s)
+	return time.Time{}, fmt.Errorf("unparseable timestamp: %q", s)
+}
+
+// parseJiraTimestamp parses a Jira timestamp string.
+func parseJiraTimestamp(s string) (time.Time, error) {
+	return ParseForgeTimestamp(s)
 }
 
 // stickyPropertyKey is the Jira comment entity property key under which
