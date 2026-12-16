@@ -112,7 +112,9 @@ func TestListProtectedBranches_PrincipalAndRoleShapes(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			client, mux := setupTest(t)
+			handlerCalled := false
 			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/protected_branches", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
 				writeJSON(t, w, http.StatusOK, []map[string]any{{
 					"name":                "release",
 					"push_access_levels":  []map[string]any{tc.grant},
@@ -121,6 +123,7 @@ func TestListProtectedBranches_PrincipalAndRoleShapes(t *testing.T) {
 			})
 			rules, err := client.ListProtectedBranches(context.Background(), "myorg", "myrepo")
 			require.NoError(t, err)
+			assert.True(t, handlerCalled, "handler was not called — URL path mismatch")
 			require.Len(t, rules, 1)
 			require.Len(t, rules[0].PushAccessLevels, 1)
 			got := rules[0].PushAccessLevels[0]

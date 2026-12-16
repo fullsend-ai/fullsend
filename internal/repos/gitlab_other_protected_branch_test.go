@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -193,10 +194,7 @@ func TestEnsureGitLabWebhookFastPath_NonAdmittingOtherProtectedBranches(t *testi
 	assert.True(t, needs)
 
 	res = ensureWebhook(t, c, false, false)
-	joined := ""
-	for _, d := range res.Details {
-		joined += d + "\n"
-	}
+	joined := strings.Join(res.Details, "\n")
 	assert.Contains(t, joined, `protected branch "preprod"`)
 	assert.Empty(t, c.triggers(), "managed trigger token is revoked")
 	assert.Empty(t, c.hooks(), "owned webhook is deleted")
