@@ -1471,6 +1471,12 @@ behaviour job. To debug a failure, find the run's trace ID in its trace file
 or job log. Then search `openbao/<container>/openbao.log` for that ID in the
 `traceparent` header of each login and read request.
 
+### Troubleshooting mint errors
+
+**`503 {"error":"OIDC signing key fetch failed; the token was not checked, retry later"}`** means the mint could not get GitHub's OIDC signing keys in time, so it did not check the caller's token. Each mint instance caches the keys for an hour. A new instance has none until its first fetch succeeds. The fetch fails when GitHub's discovery document or key set endpoint times out, cannot be reached, or answers 5xx or 429. On the Cloud Function mint, the same 503 means the GCP STS exchange, which checks the token, timed out or answered 5xx or 429. The mint never accepts a request it could not check. `internal/mintclient` retries a 503 like any 5xx. For `/v1/token` it makes up to 5 attempts with 1 s, 2 s, 4 s and 8 s between them, which adds 15 s of backoff on top of request latency. For `/v1/status` it makes up to 3 attempts with 1 s and 2 s between them, which adds 3 s. The rest of this paragraph uses the `/v1/token` schedule. One failed fetch uses at most the Worker's 20 s request budget, so about 115 s applies only when all five attempts use the full budget. If discovery or the key set answers 503 or 429 immediately, all five attempts finish after about 15 s, so a shorter outage can still fail a run. In the trace files under `otel-collector/`, look for a failed `mint.oidc_verify` span whose error contains `OIDC signing keys unavailable`.
+
+**`401 {"error":"authentication failed"}`** means the mint checked the token and rejected it, or could not tell why verification failed. The causes include a bad signature, the wrong audience, an expired token, a repository that is not enrolled, and a workflow host that is not approved. The mint probe scenarios count a 503 as a server failure, never as a host denial (see [Telling denials from failures](#telling-denials-from-failures)).
+
 ### Rate-limit observability
 
 When a pool org's installation token exhausts its GitHub API budget
@@ -1993,7 +1999,7 @@ The steps report a policy denial separately from an infrastructure failure. Thes
 
 - an OIDC failure: no OIDC token was obtained, or the probe could not verify it (see below);
 - a transport failure: the mint request did not complete;
-- a server failure: an unexpected HTTP status, such as a 422 for a missing App permission, or a 5xx;
+- a server failure: an unexpected HTTP status, such as a 422 for a missing App permission, or a 5xx, including the mint's 503 when it could not fetch the OIDC signing keys (see [Troubleshooting mint errors](#troubleshooting-mint-errors));
 - a malformed result: a 200 without a usable token;
 - a configuration failure: no `FULLSEND_MINT_URL`;
 - a workflow failure: the run did not succeed;
