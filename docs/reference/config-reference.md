@@ -209,7 +209,10 @@ Emergency stop. When set to `true`, all agent dispatch is disabled for the
 repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
 that does not fall through. `fullsend run` checks it too and stops before
-the agent starts; see [Kill switch](../cli/run.md#kill-switch).
+the agent starts. See [Kill switch](../cli/run.md#kill-switch). In GitHub
+Actions, the GitHub forge also checks the default branch at job start.
+The run stops if that switch is on or the check cannot verify it. See
+[Switch turned on after dispatch](../cli/run.md#switch-turned-on-after-dispatch).
 
 **Migration from `keep_history`:** the top-level `keep_history` key is
 removed. A repository's own `.fullsend/config.yaml` (and

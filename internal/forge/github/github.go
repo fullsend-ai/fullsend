@@ -2591,6 +2591,42 @@ func (c *LiveClient) GetRawFileContentAtRef(ctx context.Context, owner, repo, pa
 	return data, nil
 }
 
+// GetSymlinkTargetAtRef checks a directory component at ref. The contents
+// API returns a listing for a directory and the target for a directory
+// symlink. A regular file cannot be traversed, even when followed by "..".
+// A missing path returns an error that satisfies forge.IsNotFound.
+func (c *LiveClient) GetSymlinkTargetAtRef(ctx context.Context, owner, repo, path, ref string) (string, bool, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/contents/%s?ref=%s",
+		url.PathEscape(owner), url.PathEscape(repo), escapePathSegments(path), url.QueryEscape(ref)))
+	if err != nil {
+		return "", false, fmt.Errorf("get contents entry at ref: %w", err)
+	}
+	var raw json.RawMessage
+	if err := decodeJSON(resp, &raw); err != nil {
+		return "", false, fmt.Errorf("decode contents entry: %w", err)
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '[' {
+		return "", false, nil
+	}
+	var entry struct {
+		Type   string `json:"type"`
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return "", false, fmt.Errorf("decode contents entry: %w", err)
+	}
+	if entry.Type == "dir" {
+		return "", false, nil
+	}
+	if entry.Type != "symlink" {
+		return "", false, fmt.Errorf("%s at %s is not a directory", path, ref)
+	}
+	if entry.Target == "" {
+		return "", false, fmt.Errorf("symlink %s at %s reports no target", path, ref)
+	}
+	return entry.Target, true, nil
+}
+
 // contentsJSONEntry is one entry of the contents API's JSON
 // representation: a file, directory, symlink or submodule.
 type contentsJSONEntry struct {

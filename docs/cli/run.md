@@ -40,7 +40,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--keep-sandbox` | Skip sandbox deletion after the run |
 | `--debug [filter]` | Enable agent runtime debug logging with optional category filter (e.g. `"api,hooks"`) |
 | `--forge` | Forge platform to use (`github`, `gitlab`, `forgejo`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`. Forgejo runners also set `GITHUB_ACTIONS`, so they are detected first. See [Forgejo runs](#forgejo-runs) |
-| `--offline` | Reject network fetches; only use cached remote resources. A Jira-sourced run, or a run that mints a Jira token, stops, because resolving the Jira API gateway address needs a network lookup |
+| `--offline` | Use only cached remote resources. A GitHub Actions run using the GitHub forge stops because it must check the default branch for `kill_switch`. A Jira-sourced run or a run that mints a Jira token stops because it must look up the Jira API gateway address. |
 | `--max-depth` | Maximum dependency depth for transitive resolution (0 disables) |
 
 `--target-repo` accepts a plain directory or a valid checkout with a real root
@@ -500,8 +500,67 @@ reason stays in the job log.
 
 The dispatch workflows and the Jira poller also check the switch before they
 start a run. The check in `fullsend run` stops a run that a pipeline starts
-without them. On GitHub, turning the switch on does not stop a run that is
-already dispatched: cancel that run in GitHub Actions.
+without them.
+
+### Switch turned on after dispatch
+
+A queued GitHub Actions job or a re-run can start from an old commit.
+When the local checks find the switch off, `fullsend run` also checks the
+current default branch of `GITHUB_REPOSITORY`. This check runs only with
+the `github` forge and `GITHUB_ACTIONS=true`. It happens before the run
+resolves Vault-backed runner secrets or the harness.
+
+The check uses paths relative to the checkout root. For example, with
+`actions/checkout` at `path: checkout`, `--fullsend-dir checkout/.fullsend`
+selects `.fullsend/config.yaml`. If a symlink in the checkout points
+`.fullsend` to `cfg`, the check considers both paths on the default
+branch. It follows directory symlinks at the same commit as the config
+files. If the default branch now points `.fullsend` to `cfg-new`, the
+check reads `cfg-new` as well as `cfg`. An active switch at either path
+stops the run.
+
+Each attempt reads all files at one commit. At each path the same local
+rules apply. The check reads `config.yaml` over `config.base.yaml` first.
+If the directory has no `config.yaml`, it also checks the config that
+runtime selection uses under `.fullsend/`. This fallback also follows
+directory symlinks on the default branch. When neither directory has an
+overlay, the requested directory's base takes precedence.
+
+#### Custom GitHub Actions workflows
+
+- Check out `GITHUB_REPOSITORY` under `GITHUB_WORKSPACE`. Use a regular
+  checkout with a real `.git` directory. Worktrees and submodules with a
+  `.git` file cannot provide the checkout metadata this check requires.
+  Keep `--fullsend-dir` and its symlink target in the same checkout.
+- Use relative directory symlinks that resolve inside the repository on
+  the default branch. Replace broken links, loops and chains longer than
+  eight links. If a required link cannot be resolved, the run stops.
+- Set the checkout's `origin` to `GITHUB_REPOSITORY` on the host in
+  `GITHUB_SERVER_URL` (default `github.com`). On GitHub Enterprise Server,
+  use the HTTPS origin for `GITHUB_SERVER_URL` and the matching API endpoint
+  for `GITHUB_API_URL`.
+- Grant `contents: read` to the job token. It must be able to resolve the
+  default branch, list its root directory and read the config files. The
+  run uses `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`. The
+  shipped dispatch workflows already grant the required access.
+- Run without `--offline`. If the checkout has a config, keep a config at
+  a matching path on the default branch. When moving it, update
+  `--fullsend-dir` and dispatch a new run with the updated layout.
+
+If the checkout has a config but the check finds none at any candidate
+path, the run stops. A repository with no config in either place can
+still use the defaults. The check makes up to three attempts within
+90 seconds for read failures. An invalid checkout, a missing token or a
+config that fails to parse stops the run without retries.
+
+If the check cannot verify the switch, including during a GitHub API
+outage, the run stops with
+`could not read kill_switch from the default-branch config` and tries to
+post that reason as a failure status comment. The job log includes the
+underlying error. An active switch uses the usual kill switch message.
+
+GitLab's agent job already reads its config from the protected default
+branch when it starts.
 
 ## Preflight check
 

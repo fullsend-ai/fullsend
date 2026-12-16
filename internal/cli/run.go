@@ -703,6 +703,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// that reaches fullsend run (#5416). Status routing is known by now, but
 	// the regular status notifier is not set up yet, so report the stop here.
 	killSwitch := orgCfg != nil && orgCfg.IsKillSwitchActive()
+	var hasLocalConfig bool
 	if !killSwitch {
 		// Runtime selection reads its own config (loadRunConfig), which can
 		// be the sibling .fullsend/ config when --fullsend-dir has no
@@ -713,7 +714,24 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepFail("Failed to load config.yaml")
 			return rcErr
 		}
-		killSwitch = rc.perRepo != nil && rc.perRepo.IsKillSwitchActive()
+		hasLocalConfig = rc.perRepo != nil
+		killSwitch = hasLocalConfig && rc.perRepo.IsKillSwitchActive()
+	}
+	if !killSwitch {
+		// The local config comes from the commit the run started with, so a
+		// switch merged after dispatch is only on the default branch: a
+		// GitHub Actions run reads it there too (#10393). A failed read
+		// stops the run, since the switch may be on.
+		remote, remoteErr := checkDefaultBranchKillSwitchFn(ctx, forgePlatform, absFullsendDir, composeGitToken, os.Getenv, killSwitchReadOptions{
+			hasLocalConfig: hasLocalConfig,
+			offline:        rFlags.offline,
+		})
+		if remoteErr != nil {
+			printer.StepFail("Could not read the kill switch from the default branch")
+			reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, errDefaultBranchKillSwitchUnreadable.Error(), "Kill switch read failure", printer)
+			return remoteErr
+		}
+		killSwitch = remote
 	}
 	if killSwitch {
 		printer.StepFail("Kill switch is active — all agent dispatch halted")

@@ -8500,6 +8500,50 @@ func TestGetRawFileContentAtRef_RawMediaType(t *testing.T) {
 	assert.Equal(t, "role: triage\n", string(data))
 }
 
+func TestGetSymlinkTargetAtRef(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		status     int
+		payload    string
+		wantTarget string
+		wantLink   bool
+		wantErr    string
+		wantNotFnd bool
+	}{
+		{name: "symlink", payload: `{"type":"symlink","target":"cfg-new","path":".fullsend"}`, wantTarget: "cfg-new", wantLink: true},
+		{name: "directory", payload: `[{"type":"file","path":".fullsend/config.yaml"}]`},
+		{name: "directory object", payload: `{"type":"dir","path":".fullsend"}`},
+		{name: "file in directory path", payload: `{"type":"file","path":".fullsend","content":""}`, wantErr: "not a directory"},
+		{name: "missing type", payload: `{}`, wantErr: "not a directory"},
+		{name: "invalid entry", payload: `{"type":42}`, wantErr: "decode contents entry"},
+		{name: "invalid response", payload: `[`, wantErr: "decode contents entry"},
+		{name: "symlink without target", payload: `{"type":"symlink"}`, wantErr: "no target"},
+		{name: "missing", status: http.StatusNotFound, payload: `{"message":"Not Found"}`, wantErr: "get contents entry at ref", wantNotFnd: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/acme/widgets/contents/.fullsend", r.URL.Path)
+				assert.Equal(t, "deadbeef", r.URL.Query().Get("ref"))
+				if tt.status != 0 {
+					w.WriteHeader(tt.status)
+				}
+				_, _ = w.Write([]byte(tt.payload))
+			}))
+			defer srv.Close()
+
+			target, isLink, err := newTestClient(t, srv).GetSymlinkTargetAtRef(context.Background(), "acme", "widgets", ".fullsend", "deadbeef")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Equal(t, tt.wantNotFnd, forge.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLink, isLink)
+			assert.Equal(t, tt.wantTarget, target)
+		})
+	}
+}
+
 func TestGetRawFileContentAtRef_JSONFallback(t *testing.T) {
 	// A server that ignores the raw media type and answers with the JSON
 	// representation (the GitHub API-compatible emulators do) still works.

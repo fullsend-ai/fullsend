@@ -411,7 +411,7 @@ you can tune resolution limits:
 | `--forge` | (auto-detect) | Forge platform to use (`github`, `gitlab`, `forgejo`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`. A Forgejo run needs `FORGEJO_TOKEN` and `FULLSEND_FORGEJO_URL`; see [Forgejo runs](../../cli/run.md#forgejo-runs) |
 | `--max-depth` | 10 | Maximum dependency depth for transitive resolution (0 disables) |
 | `--max-resources` | 50 | Maximum total remote resources fetched per harness |
-| `--offline` | false | Reject network fetches; only use cached remote resources. A Jira-sourced run, or a run that mints a Jira token, stops, because resolving the Jira API gateway address needs a network lookup |
+| `--offline` | false | Use only cached remote resources. A GitHub Actions run using the GitHub forge stops because it must check the default branch for `kill_switch`. A Jira-sourced run or a run that mints a Jira token stops because it must look up the Jira API gateway address. |
 
 #### Lock files
 
