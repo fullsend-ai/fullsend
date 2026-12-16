@@ -122,8 +122,7 @@ people with the Write role writers.
 
 **What it unlocks:**
 
-- Approving pull requests. Your approval counts as the code owner
-  approval that a merge requires, except on the
+- Approving pull requests. Your approval counts toward a merge except on the
   [files reserved for maintainers](#files-reserved-for-maintainers).
   You do not approve [changes you drove](#changes-you-drove).
 - Merging approved pull requests
