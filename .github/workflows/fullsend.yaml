@@ -167,4 +167,4 @@ jobs:
           gh pr edit "$PR_NUMBER" --repo "$REPO" \
             --add-label "fs:fix:no-fix"
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
-            --body "Fix agent disabled for this PR. Remove both \`fs:fix:no-fix\` and any legacy \`fullsend-no-fix\` label, or use \`/fs-fix\` to re-engage."
+            --body "Fix agent disabled for this PR. Remove both \`fs:fix:no-fix\` and any legacy \`fullsend-no-fix\` label to resume automatic fixes, or use \`/fs-fix\` for a manual run."

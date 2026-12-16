@@ -284,8 +284,9 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 				assert.Contains(t, out, "label create fs:fix:no-fix")
 				assert.Contains(t, out, "--add-label fs:fix:no-fix")
 				assert.NotContains(t, out, "--add-label fullsend-no-fix")
-				assert.Contains(t, out, "any legacy `fullsend-no-fix` label",
+				assert.Contains(t, out, "any legacy `fullsend-no-fix` label to resume automatic fixes",
 					"resume guidance must account for a legacy stop label")
+				assert.Contains(t, out, "use `/fs-fix` for a manual run")
 				assert.NotContains(t, out, "api repos/", "author hatch must skip the permission API")
 			})
 

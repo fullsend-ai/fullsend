@@ -73,12 +73,12 @@ func (cfg *InstallConfig) loadPinnedScaffold(ctx context.Context, resolver *RefR
 		name = "GitLab"
 	}
 	if resolver == nil {
-		return fmt.Errorf("pinned %s scaffold at %s requires an upstream client", name, manifestRef)
+		return fmt.Errorf("pinned %s scaffold at %s requires an upstream client (configure upstream access and retry)", name, manifestRef)
 	}
 	files, err := resolver.fetchScaffold(ctx, manifestRef, cfg.UpstreamRef, cfg.Forge,
 		cfg.AgentRunnerTags, cfg.ControlRunnerTags, false)
 	if err != nil {
-		return fmt.Errorf("fetching pinned %s scaffold at %s: %w", name, manifestRef, err)
+		return fmt.Errorf("fetching pinned %s scaffold at %s: %w (verify access to the pinned ref and retry)", name, manifestRef, err)
 	}
 	cfg.PrebuiltScaffoldFiles = files
 	return nil

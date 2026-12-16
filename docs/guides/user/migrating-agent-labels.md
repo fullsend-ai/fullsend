@@ -22,16 +22,29 @@ The writer changes must not merge into a floating `main`, or ship in a release,
 until compatible readers are available to the supported installation paths.
 There is no automatic capability handshake that makes an old consumer safe.
 
-Check the [fullsend release notes](https://github.com/fullsend-ai/fullsend/releases)
-and [agents release notes](https://github.com/fullsend-ai/agents/releases)
-for the first compatible tags. Until the release notes list those tags,
-check that your builds include the reader changes from both
-[fullsend `547713fb`](https://github.com/fullsend-ai/fullsend/commit/547713fb9bd1b7aff7de53e9f7c7254631895fab)
-and [agents `b6e6acb7`](https://github.com/fullsend-ai/agents/commit/b6e6acb7fae0e4396b2a0fce0a31c9578efd6c87).
-Keep legacy writers until both readers or equivalent backports are in
-place. Before shipping, verify this matrix and record
-the first compatible published tags for both repositories in the release
-notes.
+### Before merging either writer
+
+Keep the legacy writers in place until the release and deployment owners
+have verified the following steps for both repositories.
+
+- [ ] Publish the first compatible tags and identify them in the
+  [fullsend release notes](https://github.com/fullsend-ai/fullsend/releases)
+  and [agents release notes](https://github.com/fullsend-ai/agents/releases).
+  In each checkout with the tags fetched, run
+  `git merge-base --is-ancestor <reader-commit> <tag>` with
+  [fullsend `547713fb`](https://github.com/fullsend-ai/fullsend/commit/547713fb9bd1b7aff7de53e9f7c7254631895fab)
+  or [agents `b6e6acb7`](https://github.com/fullsend-ai/agents/commit/b6e6acb7fae0e4396b2a0fce0a31c9578efd6c87)
+  respectively. Exit status zero confirms ancestry. For a backport, verify
+  equivalent reader behavior with the matrix below.
+- [ ] Verify the deployed workflow, poller and agents pins, including overlays.
+  Test both stop spellings against both opt-in spellings. Confirm automatic
+  fixes can resume after removing both stops.
+- [ ] Verify the downstream checks from [agents #2504](https://github.com/fullsend-ai/agents/pull/2504).
+  The `autonomy-analysis` collector and dashboards must recognize both sets of
+  verdicts and risk tiers. Code and Fix alerts must match both failure names.
+  Test old, new and mixed records and count each result once.
+- [ ] Provision the target repository labels and test the queue routes
+  described below before enabling the writers.
 
 | Consumer | Legacy output | Canonical output |
 |---|---|---|
@@ -56,6 +69,8 @@ any writer or applying canonical controls:
   `fullsend_ref`, it does not substitute the CLI's embedded template.
   A ref-only upgrade can keep the installed workflow body. Restore access
   to the pinned ref and rerun the install to pick up template changes.
+  See [pinned workflow templates](../../cli/repos.md#pinned-workflow-templates)
+  for status errors and recovery.
 - Configured CEL expressions, custom scripts, label allowlists, and tools
   such as `nextwork`. Updating the default harness does not replace a custom
   trigger or a copied post-script.

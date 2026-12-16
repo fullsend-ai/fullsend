@@ -1517,6 +1517,10 @@ func TestSupersedePinOnlyRefFiles_KeepsPinStyle(t *testing.T) {
 // pull_request_target body (no embedded template) at the new pin.
 func testRefUpgradeFetchFailure(t *testing.T, fc *forge.FakeClient, m *Manifest) {
 	t.Helper()
+	// The fork PR stub is managed by content drift and has no pin to rewrite.
+	const stub = "acme/api/" + scaffold.ForkPRStubPath
+	require.NotEmpty(t, fc.FileContents[stub])
+	fc.FileContents[stub] = append(fc.FileContents[stub], []byte("\n# stale stub\n")...)
 	var committed []forge.TreeFile
 	commitFn := func(_ context.Context, _, _ string, files []forge.TreeFile, _ bool, _ bool) error {
 		committed = files
@@ -1525,11 +1529,13 @@ func testRefUpgradeFetchFailure(t *testing.T, fc *forge.FakeClient, m *Manifest)
 	var notes []string
 	progress := func(_, _, msg string) { notes = append(notes, msg) }
 	cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
-	if _, err := Converge(context.Background(), cfg, newTestClientFactory(fc), commitFn, progress); err != nil {
-		t.Fatalf("Converge() error: %v", err)
-	}
+	result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), commitFn, progress)
+	require.NoError(t, err)
+	require.Empty(t, result.Failed())
 	var shims []forge.TreeFile
 	for _, f := range committed {
+		require.NotEqual(t, scaffold.ForkPRStubPath, f.Path, "defer stub repair while the pinned template is unavailable")
+		fc.FileContents["acme/api/"+f.Path] = f.Content
 		if slices.Contains(GitHubForgeConfig().WorkflowPaths, f.Path) {
 			shims = append(shims, f)
 		}
@@ -1546,6 +1552,19 @@ func testRefUpgradeFetchFailure(t *testing.T, fc *forge.FakeClient, m *Manifest)
 	if !slices.ContainsFunc(notes, func(n string) bool { return strings.Contains(n, "delivering the pin upgrade only") }) {
 		t.Errorf("no progress note about the pin-only fallback; notes: %q", notes)
 	}
+
+	// After access returns, the next run must repair from the selected ref.
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "v2.0.0")
+	key := shimOwner + "/" + shimRepo + "/" + scaffoldGitHubForkPRStubPath + "@v2.0.0"
+	fc.FileContentsRef[key] = append(fc.FileContentsRef[key], []byte("\n# pinned stub\n")...)
+	committed = nil
+	result, err = Converge(context.Background(), cfg, newTestClientFactory(fc), commitFn, progress)
+	require.NoError(t, err)
+	require.Empty(t, result.Failed())
+	i := slices.IndexFunc(committed, func(f forge.TreeFile) bool { return f.Path == scaffold.ForkPRStubPath })
+	require.GreaterOrEqual(t, i, 0, "expected the deferred stub repair")
+	assert.Contains(t, string(committed[i].Content), "# pinned stub")
+	assert.NotContains(t, string(committed[i].Content), "# stale stub")
 }
 
 func TestWithQueuedPin_NoPin(t *testing.T) {
@@ -1589,6 +1608,7 @@ func TestPinnedGitHubShimUnavailable(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, result.Failed(), 1)
 			assert.ErrorContains(t, result.Failed()[0].Error, "pinned GitHub scaffold")
+			assert.ErrorContains(t, result.Failed()[0].Error, "retry")
 			assert.Empty(t, sc.installed)
 		})
 	}
@@ -1606,6 +1626,7 @@ func TestPinnedGitHubShimUnavailable(t *testing.T) {
 		for _, resolver := range []*RefResolver{nil, NewRefResolver(forge.NewFakeClient())} {
 			files, err := ExpectedScaffoldContent(context.Background(), resolved, DriftConfig{}, resolver)
 			require.ErrorContains(t, err, "pinned GitHub scaffold")
+			assert.ErrorContains(t, err, "retry")
 			assert.Empty(t, files)
 		}
 	})
