@@ -195,6 +195,10 @@ func TestMatchingReleasePinRendersSameRunnerImageInAllPaths(t *testing.T) {
 			want := scaffold.RunnerImageRepository + ":" + tc.wantImage
 			found := false
 			for _, f := range files {
+				if f.Path == fullsendPollTemplatePath || f.Path == fullsendDispatcherTemplatePath {
+					assert.Contains(t, string(f.Content), "name: "+scaffold.ControlImageRef(tc.wantImage, false)+"\n", "%s: status baseline control image", f.Path)
+					continue
+				}
 				if strings.Contains(string(f.Content), scaffold.RunnerImageRepository+":") {
 					found = true
 					assert.Contains(t, string(f.Content), want, "%s: status baseline runner image", f.Path)

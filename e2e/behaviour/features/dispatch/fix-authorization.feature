@@ -1,4 +1,4 @@
-@skip:gitlab
+@skip:gitlab @layer:forge
 Feature: Fix dispatch honours actor roles and the review bot identity
 
   The bash route in reusable-dispatch.yml starts the built-in fix stage

@@ -9,6 +9,10 @@ import (
 )
 
 var progressRedactor = security.NewSecretRedactor()
+
+// debugOutputRedactor masks a CLI's stderr and debug log (redactDebugOutput),
+// which can carry inspected objects the shared patterns do not cover.
+var debugOutputRedactor = security.NewDebugOutputRedactor()
 var progressUnicodeNormalizer = security.NewUnicodeNormalizer()
 
 func taskProgressText(s string, limit int) string {

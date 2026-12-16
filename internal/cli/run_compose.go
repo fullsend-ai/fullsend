@@ -112,11 +112,9 @@ func composeRunHarness(ctx context.Context, in runHarnessInput, printer *ui.Prin
 		useAgentsRepoHostFetch(&composeOpts, fallbackForgeClient)
 	}
 
-	// The harness path is known now, so the lock-update advice can name
-	// the forge platform: for a child with no forge: block run under one,
-	// the advised re-lock must carry --forge or it composes with platform
-	// "" and drops the forge-specific base files (#8988).
-	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, in.fullsendDir, harnessPath, composeOpts.ForgePlatform, true)
+	// Offline-miss and pin-mismatch errors advise the named command for
+	// every caller (run and prepare).
+	composeOpts.LockUpdateCommand = lockUpdateHint(agentName, in.fullsendDir, "", true)
 
 	// If the harness has a URL base and org config failed to load,
 	// load it strictly now so LoadWithBase gets a proper error path
@@ -153,11 +151,10 @@ func composeRunHarness(ctx context.Context, in runHarnessInput, printer *ui.Prin
 		// --update: it would set BypassURLIndex and re-fetch every
 		// un-pinned relative base file from upstream, taking changes the
 		// user was not told about, where the URL index's cached copies
-		// re-compose the entry as before. The hint still carries --forge
-		// and --fullsend-dir exactly like run's other lock advice (#8988),
-		// and the command ends the sentence: a period right after its last
+		// re-compose the entry as before. The hint carries --fullsend-dir
+		// exactly like run's other lock advice, and the command ends the sentence: a period right after its last
 		// argument would be copied with it and break the advice as written.
-		printer.StepWarn("Harness has changed since lock file was generated; run: " + lockUpdateHint(agentName, in.fullsendDir, harnessPath, composeOpts.ForgePlatform, false))
+		printer.StepWarn("Harness has changed since lock file was generated; run: " + lockUpdateHint(agentName, in.fullsendDir, "", false))
 	case len(lockState.pins) > 0:
 		noun := "dependency"
 		if len(lockState.pins) > 1 {
@@ -176,14 +173,11 @@ func composeRunHarness(ctx context.Context, in runHarnessInput, printer *ui.Prin
 	// leaves them to the URL index (#8979).
 	if lockState.entry != nil && !lockState.stale {
 		if unpinned := unpinnedDeps(baseDeps, lockState.pins); len(unpinned) > 0 {
-			// Without --forge, lock reads forge keys from the child only
-			// (#8988), so a child with no forge: block needs the platform
-			// named. A child with forge keys is locked for all of them.
 			// The name and first dependency are control-escaped, and a
 			// name that starts with '-' is guarded behind "--", in
 			// unpinnedDepsWarning so a crafted name can neither forge log
 			// lines nor read as a flag.
-			printer.StepWarn(unpinnedDepsWarning(agentName, unpinned, in.fullsendDir, harnessPath, composeOpts.ForgePlatform))
+			printer.StepWarn(unpinnedDepsWarning(agentName, unpinned, in.fullsendDir))
 		}
 	}
 

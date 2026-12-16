@@ -158,7 +158,8 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 			// A synchronized event routes only with a known same-project
 			// origin, so a lookup failure must fail the event (recording
 			// the failure and holding the watermark) rather than be
-			// silently routed to no stages and consumed.
+			// silently routed to no stages and consumed. An unreadable
+			// fork source does not reach here: it yields a fork state.
 			if event.Type == "mr_event" && event.Action == "synchronized" {
 				return dispatch.NormalizedEvent{}, 0, fmt.Errorf("build change proposal state: %w", err)
 			}
@@ -385,10 +386,24 @@ func containsID(ids []int, id int) bool {
 
 // buildChangeProposalState populates the ChangeProposalState for MR events
 // by resolving project paths from project IDs.
+//
+// A fork the poller cannot read (typically a contributor's private fork)
+// answers the source-project lookup with 404 or 403. Whether the MR is a
+// fork is already known from the MR's own source and target project IDs,
+// so when both are set and differ, that answer yields a fork state with an
+// empty HeadRepo instead of an error: the router then treats the MR like
+// any other fork (review allowed, write stages denied). Nothing on the
+// review path reads the head repo path. Every other failure, and a zero
+// source or target ID, still fails closed.
 func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEvent) (*dispatch.ChangeProposalState, error) {
 	headRepo, err := p.client.GetProjectPath(ctx, event.MRSource)
 	if err != nil {
-		return nil, fmt.Errorf("resolve head repo: %w", err)
+		knownFork := event.MRSource != 0 && event.MRTarget != 0 && event.MRSource != event.MRTarget
+		if !knownFork || !(errors.Is(err, forge.ErrNotFound) || errors.Is(err, forge.ErrForbidden)) {
+			return nil, fmt.Errorf("resolve head repo: %w", err)
+		}
+		log.Printf("WARNING: source project %d of MR !%d is not readable (%v); treating it as a fork with an unknown head repo", event.MRSource, event.IID, err)
+		headRepo = ""
 	}
 
 	baseRepo, err := p.client.GetProjectPath(ctx, event.MRTarget)

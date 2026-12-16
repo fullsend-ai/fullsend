@@ -284,15 +284,22 @@ func TestDummyRuntime_Bootstrap_UploadsSkills(t *testing.T) {
 	require.NoError(t, os.MkdirAll(lint, 0o755))
 
 	var mkdir string
-	type upload struct{ local, remote string }
-	var uploads []upload
+	var calls int
+	var gotRoot string
+	var gotDirs []sandbox.NamedDir
 	rt := DummyRuntime{
 		ExecFn: func(_ string, cmd string, _ time.Duration) (string, string, int, error) {
 			mkdir = cmd
 			return "", "", 0, nil
 		},
-		UploadFn: func(_ string, local, remote string) error {
-			uploads = append(uploads, upload{local, remote})
+		UploadFn: func(_, _, _ string) error {
+			t.Fatal("skills must go up in one UploadDirs call, not per-skill uploads")
+			return nil
+		},
+		UploadDirsFn: func(_, remoteRoot string, dirs []sandbox.NamedDir) error {
+			calls++
+			gotRoot = remoteRoot
+			gotDirs = dirs
 			return nil
 		},
 	}
@@ -302,10 +309,12 @@ func TestDummyRuntime_Bootstrap_UploadsSkills(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, mkdir, rt.ConfigDir()+"/skills")
-	assert.Equal(t, []upload{
-		{review, rt.ConfigDir() + "/skills/pr-review"},
-		{lint, rt.ConfigDir() + "/skills/lint"},
-	}, uploads)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, rt.ConfigDir()+"/skills", gotRoot)
+	assert.Equal(t, []sandbox.NamedDir{
+		{LocalPath: review, Name: "pr-review"},
+		{LocalPath: lint, Name: "lint"},
+	}, gotDirs)
 }
 
 func TestDummyRuntime_Bootstrap_SkillUploadError(t *testing.T) {
@@ -315,7 +324,7 @@ func TestDummyRuntime_Bootstrap_SkillUploadError(t *testing.T) {
 		ExecFn: func(_ string, _ string, _ time.Duration) (string, string, int, error) {
 			return "", "", 0, nil
 		},
-		UploadFn: func(_ string, _, _ string) error {
+		UploadDirsFn: func(_, _ string, _ []sandbox.NamedDir) error {
 			return errors.New("upload refused")
 		},
 	}

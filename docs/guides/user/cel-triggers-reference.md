@@ -84,7 +84,7 @@ The `event` variable has the following top-level fields:
 | `event.actor.is_entity_author` | boolean | True when the actor is the author of the work item, change proposal, or conversation |
 | `event.actor.is_entity_assignee` | boolean | True when the actor is one of the entity's current assignees on GitHub, GitLab, Forgejo or Jira; false when it is unassigned, the actor is not an assignee, or the assignees are unknown. Reviewers are not assignees |
 | `event.state.issue_type` | object | Optional current Jira issue type: `id` (string), `name` (string), `is_subtask` (boolean). Guard access with `has(event.state.issue_type)` |
-| `event.state.labels` | list | Label names on the entity at event time. On the GitLab and Jira dispatch transports the carried list is bounded to a 1024-byte JSON prefix (entries past the bound dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept) — see the caveat below |
+| `event.state.labels` | list | Label names on the entity at event time. On the GitLab and Jira dispatch transports the carried list is bounded to 1024 JSON bytes; fitting lists stay unchanged, while overflow reserves exact controls and the smallest valid fix budget — see the caveat below |
 | `event.state.change_proposal` | object | Present when a change proposal is involved (includes `is_fork`, `head_ref`, `base_ref`) |
 | `event.state.conversation` | object | Required when `entity.kind == "conversation"` (includes `category.name`; optional `category.id` / `slug` / `format`) |
 | `event.source.system` | string | `"github"`, `"gitlab"`, `"forgejo"`, `"jira"`, `"manual"`, or `"schedule"` |
@@ -115,8 +115,8 @@ This table covers the most common trigger fields. For the complete field list �
 | `closed` | Issue or PR closed |
 | `merged` | PR merged into target branch |
 | `marked_ready` | Draft PR marked ready for review |
-| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`) |
-| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands |
+| `label_changed` | Label added or removed — check `event.transition.label.name` and `.action` (`"added"` or `"removed"`). On Jira the label whose add starts a run comes off when the run starts, so compare `.name` with exact names ([details](jira-integration.md#the-label-that-asks-for-a-run-comes-off)) |
+| `comment_added` | Comment posted — check `event.transition.comment.command` for slash commands. On Jira a comment starts no agent ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)) |
 | `review_submitted` | PR review submitted — check `event.transition.review.state` (`"approved"`, `"changes_requested"`, `"commented"`, `"dismissed"`) |
 
 On GitHub, empty-body `commented` review submissions remain available to custom
@@ -139,6 +139,13 @@ trigger: >
     && event.transition.label.name == "ready-for-my-agent"
     && event.transition.label.action == "added"
 ```
+
+On Jira, fullsend removes the label that started a run as the run starts. See
+[The label that asks for a run comes
+off](jira-integration.md#the-label-that-asks-for-a-run-comes-off). So on Jira,
+with a trigger that matches any added label, or any name that starts with a
+prefix, each label the trigger matches comes off. Name each label exactly, as
+this example does.
 
 **Run on a slash command (issues and non-fork PRs):**
 ```yaml
@@ -214,8 +221,10 @@ built-in agent such as `code` does not change GitHub stage routing (see
 [Coexistence with built-in agents](#coexistence-with-built-in-agents)). GitLab
 sets the field on its events, but its built-in router does not evaluate
 `trigger` expressions. The Jira poller evaluates harness triggers for
-built-in agents too, so a `code.yaml` override there can restrict `/fs-code`
-to the author or the assignee; see
+built-in agents too, so a `code.yaml` override there can start the code agent
+only when the author or the assignee adds the `ready-to-code` label. A comment
+starts no agent on Jira, so the override tests the label, not a command
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). See
 [Jira integration](jira-integration.md#letting-the-assignee-start-code).
 
 ### Guarding optional fields with `has()`
@@ -243,9 +252,13 @@ trigger: >
 ```
 
 > **Dispatch-transport bound caveat.** On the GitLab and Jira dispatch
-> transports, `event.state.labels` is bounded to a 1024-byte JSON prefix
-> (entries past the bound are dropped, except fullsend's own control labels,
-> `fullsend-fix` and `fullsend-no-fix`, which the bound keeps), and on the
+> transports, `event.state.labels` is bounded to 1024 JSON bytes. Fitting
+> lists stay unchanged. Overflow reserves exact fix stop/opt-in and
+> triage-skip controls (both legacy and canonical spellings), plus the
+> smallest valid fix budget across both spellings. Other valid budgets and
+> then an ordinary-label prefix fill remaining space, retaining input order;
+> arbitrary `fs:*` labels get no reservation.
+> On the
 > GitLab transport each other
 > attacker-shaped single string the event carries (branch refs, the
 > head_repo/base_repo paths, logins, the label name) is bounded to a
@@ -260,8 +273,8 @@ trigger: >
 > past the bound is invisible to the trigger, so a negative-label guard such
 > as `!("hold" in event.state.labels)` is unsafe on these transports: any
 > label the forge returns before the guarded one can push it past the bound
-> and make the guard match. The control labels `fullsend-fix` and
-> `fullsend-no-fix` are never dropped, so guards keyed on them stay safe. See the
+> and make the guard match. The finite exact control set is never dropped,
+> so guards keyed on those controls stay safe. Reservation keeps exact names from truncation, so custom negative guards must check both spellings during migration (for example, `fullsend-no-fix` and `fs:fix:no-fix`). See the
 > [GitLab dispatch payload](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
 > section of the normalized-event spec for the bounds and their rationale.
 

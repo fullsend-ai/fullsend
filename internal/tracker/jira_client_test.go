@@ -744,6 +744,7 @@ var _ Client = (*JiraClient)(nil)
 var _ StatusCommentClient = (*JiraClient)(nil)
 var _ Linker = (*JiraClient)(nil)
 var _ Mover = (*JiraClient)(nil)
+var _ Labeler = (*JiraClient)(nil)
 
 func TestJiraClient_AuthenticatedUser(t *testing.T) {
 	jc, fj, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
@@ -927,5 +928,35 @@ func TestJiraClient_AddIssueLabel(t *testing.T) {
 	}
 	if err := client.AddIssueLabel(context.Background(), "PROJ", 999, "ai-coding-agent"); err == nil {
 		t.Fatal("expected missing issue error")
+	}
+	if fake.LabelWrites != 1 {
+		t.Fatalf("LabelWrites = %d, want 1 (a repeated add changes nothing)", fake.LabelWrites)
+	}
+}
+
+func TestJiraClient_RemoveIssueLabel(t *testing.T) {
+	fake := &FakeJiraClient{Issues: map[string]*jira.Issue{"PROJ-7": {Fields: jira.IssueFields{Labels: []string{"existing", "ai-coding-agent"}}}}}
+	client := newTestJiraClient(t, fake, "https://example.atlassian.net")
+	for range 2 {
+		if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "ai-coding-agent"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	labels := fake.Issues["PROJ-7"].Fields.Labels
+	if len(labels) != 1 || labels[0] != "existing" {
+		t.Fatalf("labels = %v", labels)
+	}
+	if fake.LabelWrites != 1 {
+		t.Fatalf("LabelWrites = %d, want 1 (a repeated remove changes nothing)", fake.LabelWrites)
+	}
+	if err := client.RemoveIssueLabel(context.Background(), "PROJ", 999, "ai-coding-agent"); err == nil {
+		t.Fatal("expected missing issue error")
+	}
+	fake.LabelError = errors.New("denied")
+	if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "existing"); err == nil {
+		t.Fatal("expected LabelError")
+	}
+	if err := client.RemoveIssueLabel(context.Background(), "PROJ", 7, "absent"); err != nil {
+		t.Fatalf("removing an absent label sends no update, so LabelError is not reached: %v", err)
 	}
 }
