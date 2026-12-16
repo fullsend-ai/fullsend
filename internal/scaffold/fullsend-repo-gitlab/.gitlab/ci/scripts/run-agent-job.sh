@@ -13,10 +13,14 @@ set -euo pipefail
 # _FS_EXIT_CLEANUP+=(...) instead of installing its own EXIT trap, which
 # would replace this one.
 _FS_EXIT_CLEANUP=()
+_FS_SCAN_SNAPSHOT_DIR=''
 # shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap below
 _fs_exit_cleanup() {
   if [ "${#_FS_EXIT_CLEANUP[@]}" -gt 0 ]; then
     rm -f -- "${_FS_EXIT_CLEANUP[@]}"
+  fi
+  if [ -n "${_FS_SCAN_SNAPSHOT_DIR}" ]; then
+    rm -rf -- "${_FS_SCAN_SNAPSHOT_DIR}"
   fi
   # The inference credential block below stays POSIX sh (its test runs it
   # under /bin/sh), so its two temp files are removed by name here.
@@ -1266,9 +1270,8 @@ fullsend_check_ci_server_origin() {
 }
 # END fullsend_check_ci_server_origin
 if ! fullsend_check_ci_server_origin; then exit 1; fi
-_FS_SCAN_CLEARANCE=$(mktemp) || exit 1
-_FS_EXIT_CLEANUP+=("${_FS_SCAN_CLEARANCE}" "${_FS_SCAN_CLEARANCE}.run")
-FULLSEND_ARTIFACT_SCAN_CLEARANCE="${_FS_SCAN_CLEARANCE}" \
+_FS_SCAN_SNAPSHOT_DIR=$(mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.XXXXXX") || exit 1
+FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR="${_FS_SCAN_SNAPSHOT_DIR}" \
 fullsend run "${STAGE}" \
   --fullsend-dir .fullsend \
   --target-repo "${_FS_TARGET_REPO}" \
@@ -1305,12 +1308,12 @@ if ! command -v fullsend >/dev/null 2>&1; then
   echo "WARNING: the fullsend CLI is not installed (did install-fullsend-cli.sh fail?), so no run artifact is uploaded" >&2
 elif ! _FS_PREPARE_HELP=$(fullsend prepare-artifacts --help 2>&1); then
   echo "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded; install-fullsend-cli.sh must pin a fullsend release at least as new as this script (re-sync the .fullsend scaffold)" >&2
-elif [[ "${_FS_PREPARE_HELP}" != *--scan-clearance* ]]; then
-  echo "WARNING: the installed fullsend CLI lacks --scan-clearance; no run artifact is uploaded. Upgrade the CLI pin or re-sync the .fullsend scaffold." >&2
+elif [[ "${_FS_PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then
+  echo "WARNING: the installed fullsend CLI lacks --scan-snapshot-dir; no run artifact is uploaded. Upgrade the CLI pin or re-sync the .fullsend scaffold." >&2
 elif _FS_ARTIFACT_LEVEL=$(fullsend prepare-artifacts \
   --output-dir "${CI_PROJECT_DIR}/output" \
   --artifact-dir "${_FS_ARTIFACT_DIR}" \
-  --scan-clearance "${_FS_SCAN_CLEARANCE}" \
+  --scan-snapshot-dir "${_FS_SCAN_SNAPSHOT_DIR}" \
   --fullsend-dir .fullsend \
   ${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}); then
   echo "Run artifact content level: ${_FS_ARTIFACT_LEVEL}"

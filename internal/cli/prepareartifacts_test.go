@@ -358,45 +358,50 @@ func TestPublicTranscriptWarning_SanitizesSource(t *testing.T) {
 	assert.NotContains(t, msg, "\x1b")
 }
 
-func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
+func newSnapshotTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(t.TempDir(), "snapshot-")
+	require.NoError(t, err)
+	return dir
+}
+
+func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name, level, want   string
 		cleared, identified bool
 		emptyFlag           bool
 	}{
-		{name: "cleared full artifact", level: "all", want: "all", cleared: true, identified: true},
-		{name: "missing clearance without a current run", level: "all"},
-		{name: "explicitly empty clearance", level: "all", identified: true, emptyFlag: true},
+		{name: "complete snapshot", level: "all", want: "all", cleared: true, identified: true},
+		{name: "missing snapshot without a current run", level: "all"},
+		{name: "explicitly empty snapshot flag", level: "all", identified: true, emptyFlag: true},
 		{name: "security disabled", level: "all", want: "metadata", identified: true},
 		{name: "early return", level: "all", want: "metadata", identified: true},
-		{name: "uncontained scan with invalid clearance", level: "all", want: "metadata", identified: true},
-		{name: "metadata needs no clearance", level: "metadata", want: "metadata"},
-		{name: "none needs no clearance", level: "none", want: "none"},
+		{name: "uncontained scan", level: "all", want: "metadata", identified: true},
+		{name: "metadata needs no snapshot", level: "metadata", want: "metadata"},
+		{name: "none needs no snapshot", level: "none", want: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
 			otherRun := filepath.Join(out, "fs-cod-def456")
 			require.NoError(t, os.Mkdir(otherRun, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(otherRun, "notes.txt"), []byte("another run"), 0o600))
-			clearance := filepath.Join(t.TempDir(), "clearance")
+			snapshot := newSnapshotTestDir(t)
 			run := filepath.Join(out, prepareTestRunDir)
 			if tc.identified {
-				require.NoError(t, os.WriteFile(clearance+".run", []byte(run), 0o600))
+				require.NoError(t, artifacts.RecordSnapshotRun(snapshot, run))
 			}
 			if tc.level == "all" {
 				require.NoError(t, os.WriteFile(filepath.Join(otherRun, "metrics.json"), []byte(`{"stale":true}`), 0o600))
 			}
 			if tc.cleared {
-				require.NoError(t, os.WriteFile(clearance, []byte(run), 0o600))
-			} else if strings.Contains(tc.name, "invalid clearance") {
-				require.NoError(t, os.WriteFile(clearance, []byte("invalid clearance"), 0o600))
+				require.NoError(t, artifacts.CaptureScanSnapshot(snapshot, run))
 			}
 			require.NoError(t, os.Mkdir(dest, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("stale"), 0o600))
 			if tc.emptyFlag {
-				clearance = ""
+				snapshot = ""
 			}
-			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance="+clearance)
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-snapshot-dir="+snapshot)
 			if tc.want == "" {
 				require.ErrorIs(t, err, artifacts.ErrMissingRunIdentity)
 				assert.Empty(t, level)
@@ -405,7 +410,7 @@ func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, level)
-			assert.Equal(t, tc.level != tc.want, strings.Contains(log, "Output scan did not clear this run; staging metadata only"))
+			assert.Equal(t, tc.level != tc.want, strings.Contains(log, "No post-scan snapshot is available; staging metadata only"))
 			switch tc.want {
 			case "all":
 				want := preparedFiles(t, filepath.Join(out, prepareTestRunDir))
@@ -574,13 +579,13 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	// The wrapper checks compatibility before attempting to stage anything.
 	stageIdx := strings.Index(prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, `elif [[ "${PREPARE_HELP}" != *--scan-clearance* ]]; then`)
+	probeIdx := strings.Index(prepare, `elif [[ "${PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then`)
 	require.Greater(t, missingIdx, 0)
 	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
 	require.Greater(t, stageIdx, probeIdx)
 	assert.Contains(t, prepare, "::warning::The fullsend CLI is not installed")
 	assert.Contains(t, prepare, "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input")
-	assert.Contains(t, prepare, "::warning::The installed fullsend CLI lacks --scan-clearance")
+	assert.Contains(t, prepare, "::warning::The installed fullsend CLI lacks --scan-snapshot-dir")
 	assert.Contains(t, prepare, "::warning::Run artifact preparation failed; no run artifact is uploaded")
 
 	upload := s[uploadIdx:]

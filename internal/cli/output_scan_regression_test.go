@@ -43,7 +43,7 @@ func TestScanClearanceOutcome(t *testing.T) {
 	}
 }
 
-func TestArtifactScanClearanceDenial(t *testing.T) {
+func TestArtifactSnapshotDenial(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		outcome    error
@@ -51,7 +51,7 @@ func TestArtifactScanClearanceDenial(t *testing.T) {
 	}{
 		{name: "uncontained scan", outcome: postScanArtifactsOutcome(&outputScanError{err: errUncontainedOutput, files: 1}, nil)},
 		{name: "audit failure", outcome: postScanArtifactsOutcome(nil, errors.New("invalid audit chain"))},
-		{name: "clearance write fails", writeFails: true},
+		{name: "missing snapshot directory", writeFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, dest := t.TempDir(), t.TempDir()
@@ -61,36 +61,51 @@ func TestArtifactScanClearanceDenial(t *testing.T) {
 			}
 			writeTestFiles(t, runDir, map[string]string{"notes.txt": "fixture output"})
 			writeTestFiles(t, dest, map[string]string{"stale.txt": "previous job"})
-			clearance := filepath.Join(t.TempDir(), "clearance")
+			snapshot := newSnapshotTestDir(t)
 			if tc.writeFails {
-				clearance = filepath.Join(filepath.Dir(clearance), "missing-parent", "clearance")
-			} else if err := os.WriteFile(clearance, nil, 0o600); err != nil {
-				t.Fatal(err)
+				snapshot = filepath.Join(snapshot, "missing")
+			} else {
+				require.NoError(t, artifacts.RecordSnapshotRun(snapshot, runDir))
 			}
 			var log bytes.Buffer
-			recordArtifactScanClearance(clearance, runDir, tc.outcome, ui.New(&log))
-			data, err := os.ReadFile(clearance)
-			if tc.writeFails {
-				if !errors.Is(err, os.ErrNotExist) || !strings.Contains(log.String(), "Could not record output scan clearance") {
-					t.Errorf("failed clearance write: read error = %v, log = %q", err, log.String())
-				}
-			} else if err != nil || len(data) != 0 {
-				t.Errorf("denied clearance = %q, err = %v; want empty file", data, err)
-			}
-			if err := artifacts.PrepareClearedRun(out, dest, clearance); !errors.Is(err, artifacts.ErrMissingScanClearance) {
-				t.Errorf("PrepareClearedRun error = %v, want %v", err, artifacts.ErrMissingScanClearance)
-			}
+			captureArtifactScanSnapshot(snapshot, runDir, tc.outcome, ui.New(&log))
+			assert.Equal(t, tc.writeFails, strings.Contains(log.String(), "Could not capture the post-scan artifact snapshot"))
+			require.ErrorIs(t, artifacts.PrepareScanSnapshot(out, dest, snapshot), artifacts.ErrMissingScanSnapshot)
 			staged, err := os.ReadDir(dest)
 			if err != nil || len(staged) != 0 {
 				t.Errorf("denied staging left %v, err = %v; want empty directory", staged, err)
 			}
 		})
 	}
-	// Manual invocations need neither a clearance path nor a warning.
+	// Manual invocations need neither a snapshot path nor a warning.
 	var log bytes.Buffer
-	recordArtifactScanClearance("", t.TempDir(), nil, ui.New(&log))
+	captureArtifactScanSnapshot("", t.TempDir(), nil, ui.New(&log))
 	if log.Len() != 0 {
-		t.Errorf("without a clearance path, got log %q, want no output", log.String())
+		t.Errorf("without a snapshot path, got log %q, want no output", log.String())
+	}
+}
+
+func TestArtifactSnapshotEnvIsReserved(t *testing.T) {
+	key := artifacts.ScanSnapshotEnv
+	t.Setenv(key, t.TempDir())
+	if got := harnessEnvExpand(key); got != "" {
+		t.Error("harness expansion exposed the artifact handoff")
+	}
+	if !isReservedSandboxKey(key) {
+		t.Error("sandbox must reserve the artifact handoff key")
+	}
+	h := &harness.Harness{RunnerEnv: map[string]string{key: "fixture"}}
+	for name, env := range map[string][]string{
+		"inherited": inheritedScriptEnv(),
+		"pre":       childScriptEnv(h.RunnerEnv, ""),
+		"post":      postScriptEnv(h, ""),
+		"validate":  validationScriptEnv(h, "", ""),
+	} {
+		for _, entry := range env {
+			if strings.HasPrefix(entry, key+"=") {
+				t.Errorf("%s script environment exposed the artifact handoff", name)
+			}
+		}
 	}
 }
 

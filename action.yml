@@ -21,7 +21,7 @@ inputs:
   version:
     description: >-
       Release tag, version or long-form SHA: use latest, v0.0.1, 0.0.1 or a 40-char commit SHA.
-      If you pin the CLI, choose a version that supports `fullsend prepare-artifacts --scan-clearance`.
+      If you pin the CLI, choose a version that supports `fullsend prepare-artifacts --scan-snapshot-dir`.
       Older versions skip the run artifact upload, even at `metadata`.
     default: latest
   fullsend-dir:
@@ -674,6 +674,14 @@ runs:
         echo "path=${path}" >> "${GITHUB_OUTPUT}"
         printf '%s' "${bundle}" > "${path}"
 
+    - name: Allocate artifact snapshot directory
+      id: artifact-snapshot
+      if: inputs.agent != '__install_only__'
+      shell: bash
+      run: |
+        dir="$(mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.XXXXXX")"
+        echo "dir=${dir}" >> "${GITHUB_OUTPUT}"
+
     - name: Run fullsend
       id: run
       if: inputs.agent != '__install_only__'
@@ -692,6 +700,7 @@ runs:
         FULLSEND_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
         FULLSEND_GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
         FULLSEND_GITHUB_RUNNER_SECRETS_FILE: ${{ steps.runner-secrets.outputs.path }}
+        FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR: ${{ steps.artifact-snapshot.outputs.dir }}
         FULLSEND_JIRA_TOKEN: ${{ inputs.jira-token }}
         FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
         FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
@@ -737,9 +746,6 @@ runs:
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
         # Replace this shell so Actions cancellation signals reach the CLI.
-        FULLSEND_ARTIFACT_SCAN_CLEARANCE="$(mktemp "${RUNNER_TEMP}/fullsend-scan.XXXXXX")"
-        export FULLSEND_ARTIFACT_SCAN_CLEARANCE
-        echo "scan-clearance=${FULLSEND_ARTIFACT_SCAN_CLEARANCE}" >> "${GITHUB_OUTPUT}"
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
@@ -823,10 +829,10 @@ runs:
       shell: bash
       env:
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
-        SCAN_CLEARANCE: ${{ steps.run.outputs.scan-clearance }}
+        SCAN_SNAPSHOT_DIR: ${{ steps.artifact-snapshot.outputs.dir }}
       run: |
         set -uo pipefail
-        trap 'if [[ -n "${SCAN_CLEARANCE}" ]]; then rm -f -- "${SCAN_CLEARANCE}" "${SCAN_CLEARANCE}.run"; fi' EXIT
+        trap 'if [[ -n "${SCAN_SNAPSHOT_DIR}" ]]; then rm -rf -- "${SCAN_SNAPSHOT_DIR}"; fi' EXIT
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
         ARTIFACT_DIR="${RUNNER_TEMP}/fullsend-artifact"
         echo "dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
@@ -835,12 +841,12 @@ runs:
           echo "::warning::The fullsend CLI is not installed (check the install step), so no run artifact is uploaded."
         elif ! PREPARE_HELP="$(fullsend prepare-artifacts --help 2>&1)"; then
           echo "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
-        elif [[ "${PREPARE_HELP}" != *--scan-clearance* ]]; then
-          echo "::warning::The installed fullsend CLI lacks --scan-clearance; no run artifact is uploaded. Upgrade the version input."
+        elif [[ "${PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then
+          echo "::warning::The installed fullsend CLI lacks --scan-snapshot-dir; no run artifact is uploaded. Upgrade the version input."
         elif LEVEL="$(fullsend prepare-artifacts \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --artifact-dir "${ARTIFACT_DIR}" \
-          --scan-clearance "${SCAN_CLEARANCE}" \
+          --scan-snapshot-dir "${SCAN_SNAPSHOT_DIR}" \
           --fullsend-dir "${FULLSEND_DIR}")"; then
           echo "Run artifact content level: ${LEVEL}"
         else

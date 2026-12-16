@@ -124,8 +124,9 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	prepare := s[prepareIdx:exitIdx]
 	assert.Contains(t, prepare, `--output-dir "${CI_PROJECT_DIR}/output"`)
 	assert.Contains(t, prepare, `--artifact-dir "${_FS_ARTIFACT_DIR}"`)
-	assert.Contains(t, prepare, `--scan-clearance "${_FS_SCAN_CLEARANCE}"`)
-	assert.Contains(t, s[:measureIdx], `FULLSEND_ARTIFACT_SCAN_CLEARANCE="${_FS_SCAN_CLEARANCE}"`+" \\\n"+`fullsend run`)
+	assert.Contains(t, prepare, `--scan-snapshot-dir "${_FS_SCAN_SNAPSHOT_DIR}"`)
+	assert.Contains(t, s[:measureIdx], `FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR="${_FS_SCAN_SNAPSHOT_DIR}"`+" \\\n"+`fullsend run`)
+	assert.Contains(t, s, `rm -rf -- "${_FS_SCAN_SNAPSHOT_DIR}"`)
 	assert.Contains(t, prepare, "--fullsend-dir .fullsend")
 	assert.NotContains(t, prepare, "--forge", "the source never falls back to the forge platform")
 	assert.Contains(t, prepare, `${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}`)
@@ -133,13 +134,13 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	// The EXIT trap removes the event file after prepare; no manual rm.
 	assert.NotContains(t, prepare, `rm -f "${GITLAB_EVENT_FILE}"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
-	probeIdx := strings.Index(prepare, `elif [[ "${_FS_PREPARE_HELP}" != *--scan-clearance* ]]; then`)
+	probeIdx := strings.Index(prepare, `elif [[ "${_FS_PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then`)
 	require.Greater(t, missingIdx, 0)
 	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
 	require.Greater(t, strings.Index(prepare, `--output-dir "${CI_PROJECT_DIR}/output"`), probeIdx)
 	assert.Contains(t, prepare, "WARNING: the fullsend CLI is not installed")
 	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded")
-	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI lacks --scan-clearance")
+	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI lacks --scan-snapshot-dir")
 	assert.Contains(t, prepare, "WARNING: run artifact preparation failed")
 	assert.Contains(t, s, `_FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"`)
 

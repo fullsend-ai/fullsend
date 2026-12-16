@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -447,14 +448,26 @@ exec %s "$@"
 `, shellQuoteForTest(calls), shellQuoteForTest(milestone), shellQuoteForTest("after validation: "+fixture), shellQuoteForTest(base))
 	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
 	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	clearance := filepath.Join(t.TempDir(), "clearance")
-	// This fixture is serial: the fake runner and the clearance path use t.Setenv.
-	t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
-	validation := fmt.Sprintf("#!/bin/sh\n: > %s\n", shellQuoteForTest(milestone))
-	dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
+	snapshot := newSnapshotTestDir(t)
+	t.Setenv(artifacts.ScanSnapshotEnv, snapshot)
+	validation := fmt.Sprintf("#!/bin/sh\nset -eu\ntest -z \"${FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR+x}\"\n: > %s\nmkdir -p output\nprintf 'before' > output/note.txt\n", shellQuoteForTest(milestone))
+	post := `#!/bin/sh
+set -eu
+test -z "${FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR+x}"
+printf 'after' > iteration-1/output/note.txt
+printf 'new' > post-script.txt
+`
+	dir := writeValidationLoopFullsendDir(t, validation, post, 1, "")
 	enableValidationLoopSecurity(t, dir)
 	outputBase := t.TempDir()
-	_, err = runValidationLoopAgent(t, dir, outputBase, repo)
+	// An env file cannot change the wrapper's handoff or put it back into
+	// the child environments checked by the validation and post-scripts.
+	other := newSnapshotTestDir(t)
+	envFile := filepath.Join(t.TempDir(), "fixture.env")
+	require.NoError(t, os.WriteFile(envFile, []byte(artifacts.ScanSnapshotEnv+"="+other+"\n"), 0o600))
+	err = runAgent(context.Background(), "code", dir, outputBase, repo, fakeSandboxBinary(t),
+		[]string{envFile}, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50},
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.NoError(t, err)
 	runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
 	assert.Equal(t, []string{"sandbox", "gateway"}, readLines(t, calls))
@@ -464,29 +477,38 @@ exec %s "$@"
 		assert.Contains(t, string(log), "after validation")
 		assert.NotContains(t, string(log), fixture)
 	}
-	cleared, err := os.ReadFile(clearance)
+	dest := t.TempDir()
+	level, _, err := runPrepareCmdStderr(t, "--output-dir", outputBase, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-snapshot-dir", snapshot)
 	require.NoError(t, err)
-	assert.Equal(t, runDir, string(cleared))
+	assert.Equal(t, "all", level)
+	entries, err := os.ReadDir(other)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	staged := filepath.Join(dest, filepath.Base(runDir))
+	assert.NoFileExists(t, filepath.Join(staged, "post-script.txt"))
+	assert.FileExists(t, filepath.Join(runDir, "post-script.txt"))
+	for path, want := range map[string]string{runDir: "after", staged: "before"} {
+		got, err := os.ReadFile(filepath.Join(path, "iteration-1", "output", "note.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
 }
 
-func TestRunAgent_DeniedArtifactScanClearance(t *testing.T) {
-	for _, name := range []string{"broken audit chain", "clearance write fails"} {
+func TestRunAgent_DeniedArtifactScanSnapshot(t *testing.T) {
+	for _, name := range []string{"broken audit chain", "snapshot initialization fails"} {
 		t.Run(name, func(t *testing.T) {
 			repo := newShallowTestRepo(t)
 			useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
-			clearance := filepath.Join(t.TempDir(), "clearance")
+			snapshot := newSnapshotTestDir(t)
 			validation := passingValidationScript
 			if name == "broken audit chain" {
-				if err := os.WriteFile(clearance, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
 				fixture := t.TempDir()
 				writeAuditChain(t, fixture, true)
 				validation = fmt.Sprintf("#!/bin/sh\nset -eu\nmkdir -p ../security\ncp %s ../security/findings.jsonl\n", shellQuoteForTest(filepath.Join(fixture, "security", "findings.jsonl")))
 			} else {
-				clearance = filepath.Join(filepath.Dir(clearance), "missing-parent", "clearance")
+				snapshot = filepath.Join(snapshot, "missing")
 			}
-			t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
+			t.Setenv(artifacts.ScanSnapshotEnv, snapshot)
 			dir := writeValidationLoopFullsendDir(t, validation, "", 1, "")
 			enableValidationLoopSecurity(t, dir)
 			outputBase, dest := t.TempDir(), t.TempDir()
@@ -495,14 +517,14 @@ func TestRunAgent_DeniedArtifactScanClearance(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "audit log collection or integrity check failed") {
 					t.Fatalf("run error = %v, want failed audit verification", err)
 				}
-			} else if err != nil || !strings.Contains(out, "Could not record output scan clearance") {
-				t.Fatalf("run error = %v, want successful run with clearance write warning; output: %s", err, out)
+			} else if err != nil || !strings.Contains(out, "Could not initialize the artifact snapshot") {
+				t.Fatalf("run error = %v, want successful run with snapshot warning; output: %s", err, out)
 			}
 			if err := os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("previous job"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := artifacts.PrepareClearedRun(outputBase, dest, clearance); !errors.Is(err, artifacts.ErrMissingScanClearance) {
-				t.Errorf("PrepareClearedRun error = %v, want %v", err, artifacts.ErrMissingScanClearance)
+			if err := artifacts.PrepareScanSnapshot(outputBase, dest, snapshot); !errors.Is(err, artifacts.ErrMissingScanSnapshot) {
+				t.Errorf("PrepareScanSnapshot error = %v, want %v", err, artifacts.ErrMissingScanSnapshot)
 			}
 			staged, err := os.ReadDir(dest)
 			if err != nil || len(staged) != 0 {
@@ -568,8 +590,8 @@ func TestRunAgent_MetadataWithoutScan(t *testing.T) {
 				require.NoError(t, os.WriteFile(harnessPath, append(harness, []byte("pre_script: scripts/pre.sh\n")...), 0o644))
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "scripts", "pre.sh"), []byte("#!/bin/sh\nexit 2\n"), 0o755))
 			}
-			clearance := filepath.Join(t.TempDir(), "clearance")
-			t.Setenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE", clearance)
+			snapshot := newSnapshotTestDir(t)
+			t.Setenv(artifacts.ScanSnapshotEnv, snapshot)
 			out, dest := t.TempDir(), t.TempDir()
 			log, err := runValidationLoopAgent(t, dir, out, repo)
 			if tc.failPreScript {
@@ -578,8 +600,7 @@ func TestRunAgent_MetadataWithoutScan(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assert.NotContains(t, log, "Running post-agent output scan")
-			assert.NoFileExists(t, clearance)
-			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-clearance", clearance)
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-snapshot-dir", snapshot)
 			require.NoError(t, err)
 			assert.Equal(t, "metadata", level)
 			assert.Contains(t, log, "staging metadata only")

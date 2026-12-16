@@ -74,7 +74,7 @@ artifact.
 
 | Level | Choose it when | Artifact holds |
 |---|---|---|
-| `all` (default) | The run reads only public data. | Regular files from the current run when its agent-output scan permits staging, except temporary download files. See [what the artifact holds](#background-what-the-artifact-holds). |
+| `all` (default) | The run reads only public data. | A snapshot of the current run immediately after its output scan. See [what the artifact holds](#background-what-the-artifact-holds). |
 | `metadata` | You want run health (cost, turns, traces) without the conversation. | `metrics.json`, `eval-measurements.jsonl` and a stripped `run-telemetry.jsonl` per run directory. |
 | `none` | Even metrics, span names and identifiers must stay private. | Nothing; no artifact is uploaded. |
 
@@ -287,7 +287,7 @@ annotations on the run.
 | `Output scan did not clear this run; staging metadata only` | The policy allowed `all`, but the scan was disabled, not reached, or did not clear the output. | Use the metadata to diagnose the run. Check the scan and audit messages if you expected a full artifact. |
 | `output scan did not clear this run and no current run directory could be identified` | Fullsend could not identify this run's output directory for the metadata fallback. Nothing is uploaded. | Check for an earlier startup failure or a warning about recording the current run. |
 | `Run artifact preparation failed; no run artifact is uploaded` | The wrapper skipped the upload. The Fullsend error above distinguishes an invalid policy from a staging failure such as an oversized file. | Fix the cause named in the Fullsend error. |
-| `The installed fullsend CLI lacks --scan-clearance` | The CLI predates the clearance flag. CI skips uploads at every level. | Upgrade the CLI pin or re-sync the GitLab scaffold. See [Upgrading](#upgrading). |
+| `The installed fullsend CLI lacks --scan-snapshot-dir` | The CLI predates post-scan snapshots. CI skips uploads at every level. | Upgrade the CLI pin or re-sync the GitLab scaffold. See [Upgrading](#upgrading). |
 | `The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action.` | The workflow pins an older fullsend CLI through the action's `version` input. | Raise `version`. See [Upgrading](#upgrading). |
 | `The fullsend CLI is not installed (check the install step), so no run artifact is uploaded.` | The install step failed earlier in the job. | Fix the install step. |
 | No artifact, no warning | The level is `none`, or on GitLab the job was cancelled or timed out before the end of the job script. | Check the `Run artifact level` line in the log. |
@@ -349,7 +349,7 @@ artifacts:
 
 ## Background: what the artifact holds
 
-By default the run artifact holds the run's whole `output/` directory:
+By default the CI artifact holds a snapshot of the run's regular output files:
 
 - the raw conversation stream and transcripts of every iteration;
 - `agent-stderr.log` beside them, written only at progress level `quiet`;
@@ -372,23 +372,22 @@ Staging omits symlinks and temporary download entries. It refuses an `all`
 copy if a regular file it would stage exceeds 256 MiB, leaving no partial
 artifact to upload.
 
-The shipped CI wrappers pass `--scan-clearance` to require a recorded
-agent-output scan for the current run. Clearance is not a snapshot: CI stages
-the live run directory later, and the scan does not cover files that trusted
-host steps add or change after it runs, including post-script output. Do not
-write private data into the run directory from host scripts. Treat clearance
-and its run identity as runner bookkeeping, not a security boundary against
-host scripts. Use `metadata` or `none` if you cannot ensure later writes are
-safe to upload.
+After the output scan, `fullsend run` captures a separate copy before the
+post-script runs. The CI wrappers use `--scan-snapshot-dir` to stage `all` from
+that copy, never from the live run directory. It includes only telemetry
+present at capture time, not the final telemetry flush, later eval
+measurements, or post-script additions or changes. Those later writes still
+go to the live run directory. The snapshot costs a temporary disk copy and
+does not isolate the runner from other host processes running as the same user.
 
-If security is disabled, the run exits before the scan, or the scan cannot
-clear the output (for example, an uncontained failure), CI falls back to
-`metadata` for the current run only. It uploads only the allowed metadata
-files that exist; a failure before the runner can identify a run directory
-produces no upload. The fallback does not change the run's exit status.
-Explicit `metadata` and `none` do not need clearance. At `all`, an explicitly
-empty `--scan-clearance=` cannot identify a run, so staging fails and uploads
-nothing. Omitting the flag entirely stages eligible files from every run under
+If the scan is disabled, never finishes, cannot contain a failure, or cannot
+produce a complete snapshot, CI falls back to `metadata` for the current run
+only. Metadata comes from the live run and can include final telemetry and eval
+measurements, subject to the metadata filters. A failure before the runner
+can identify a run directory produces no upload. The fallback does not change
+the run's exit status. Explicit `metadata` and `none` do not need a snapshot.
+At `all`, an explicitly empty `--scan-snapshot-dir=` cannot identify a run, so
+staging fails and uploads nothing. Omitting the flag stages eligible files from every run under
 `--output-dir` without requiring a scan. Do this only when you intend to stage
 existing output locally or manually.
 
@@ -406,10 +405,10 @@ artifact levels do not bypass the run's scan limit.
 ### Upgrading: CLI compatibility
 
 When you upgrade the GitHub Action or GitLab scaffold, use at least the first
-`fullsend` CLI release that ships `prepare-artifacts --scan-clearance`.
+`fullsend` CLI release that ships `prepare-artifacts --scan-snapshot-dir`.
 Run `fullsend prepare-artifacts --help` with the CLI that CI uses and check
-that the help lists `--scan-clearance`.
+that the help lists `--scan-snapshot-dir`.
 
-If the CLI lacks `--scan-clearance`, CI warns that the flag is unsupported
+If the CLI lacks `--scan-snapshot-dir`, CI warns that the flag is unsupported
 and skips the upload, even at `metadata`. Upgrade the CLI rather than removing
-the flag; CI needs it to prevent uncleared `all` uploads.
+the flag; CI needs it to prevent `all` uploads from the live run directory.

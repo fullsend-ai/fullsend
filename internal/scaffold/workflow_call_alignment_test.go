@@ -1767,7 +1767,7 @@ func TestActionArtifactNameInput(t *testing.T) {
 		name, "upload must prefer the exact artifact-name and keep the legacy fallback")
 }
 
-func TestActionArtifactScanClearance(t *testing.T) {
+func TestActionArtifactScanSnapshot(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -1785,19 +1785,23 @@ func TestActionArtifactScanClearance(t *testing.T) {
 	if err := yaml.Unmarshal(data, &action); err != nil {
 		t.Fatal(err)
 	}
-	var runExports, prepareUses bool
+	const dir = "${{ steps.artifact-snapshot.outputs.dir }}"
+	var allocated, runUses, prepareUses bool
 	for _, step := range action.Runs.Steps {
-		if step.ID == "run" {
-			runExports = strings.Contains(step.Run, `export FULLSEND_ARTIFACT_SCAN_CLEARANCE`) &&
-				strings.Contains(step.Run, `echo "scan-clearance=${FULLSEND_ARTIFACT_SCAN_CLEARANCE}" >> "${GITHUB_OUTPUT}"`)
-		}
-		if step.Name == "Prepare fullsend artifacts" {
-			prepareUses = step.Env["SCAN_CLEARANCE"] == "${{ steps.run.outputs.scan-clearance }}" &&
-				strings.Contains(step.Run, `--scan-clearance "${SCAN_CLEARANCE}"`)
+		switch step.ID {
+		case "artifact-snapshot":
+			allocated = strings.Contains(step.Run, `mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.`) &&
+				strings.Contains(step.Run, `echo "dir=${dir}" >> "${GITHUB_OUTPUT}"`)
+		case "run":
+			runUses = allocated && step.Env["FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR"] == dir
+		case "prepare-artifacts":
+			prepareUses = step.Env["SCAN_SNAPSHOT_DIR"] == dir &&
+				strings.Contains(step.Run, `--scan-snapshot-dir "${SCAN_SNAPSHOT_DIR}"`) &&
+				strings.Contains(step.Run, `rm -rf -- "${SCAN_SNAPSHOT_DIR}"`)
 		}
 	}
-	if !runExports || !prepareUses {
-		t.Errorf("action clearance wiring: run exports = %t, prepare uses = %t; want both true", runExports, prepareUses)
+	if !runUses || !prepareUses {
+		t.Errorf("action snapshot wiring: run uses = %t, prepare uses = %t; want both true", runUses, prepareUses)
 	}
 }
 

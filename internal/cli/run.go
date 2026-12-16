@@ -29,6 +29,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/binary"
 	"github.com/fullsend-ai/fullsend/internal/botidentity"
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -522,11 +523,26 @@ func newRunCmd() *cobra.Command {
 }
 
 func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRepo, fullsendBinary string, envFiles []string, noPostScript bool, debug string, forgeFlag string, eventFile string, rFlags resolveFlags, sOpts statusOpts, printer *ui.Printer, keepSandbox bool, oFlags runOverrideFlags) (runErr error) {
+	// Only the wrapper can choose the handoff. Do not let env files or child
+	// scripts inherit or redirect it.
+	snapshotDir := os.Getenv(artifacts.ScanSnapshotEnv)
+	_ = os.Unsetenv(artifacts.ScanSnapshotEnv)
 	printer.Banner(Version())
 	printer.Blank()
 	printer.Header("Running agent: " + agentName)
 	printer.Blank()
 
+	if snapshotDir != "" {
+		var err error
+		outputBase, err = resolveOutputBase(outputBase)
+		if err != nil {
+			return err
+		}
+		if err := artifacts.ResetScanSnapshot(outputBase, snapshotDir); err != nil {
+			printer.StepWarn("Could not initialize the artifact snapshot; a full artifact will not be uploaded")
+			snapshotDir = ""
+		}
+	}
 	if rFlags.maxDepth < 0 {
 		return fmt.Errorf("--max-depth must be >= 0, got %d", rFlags.maxDepth)
 	}
@@ -536,7 +552,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// 0. Load env files before anything else so vars are available for harness expansion.
 	for _, ef := range envFiles {
-		if err := envfile.Load(ef); err != nil {
+		err := envfile.Load(ef)
+		_ = os.Unsetenv(artifacts.ScanSnapshotEnv)
+		if err != nil {
 			return fmt.Errorf("loading env file %s: %w", ef, err)
 		}
 	}
@@ -959,8 +977,11 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return fmt.Errorf("creating run directory: %w", err)
 	}
-	clearancePath := os.Getenv("FULLSEND_ARTIFACT_SCAN_CLEARANCE")
-	recordArtifactRunIdentity(clearancePath, runDir, printer)
+	if snapshotDir != "" {
+		if err := artifacts.RecordSnapshotRun(snapshotDir, runDir); err != nil {
+			printer.StepWarn("Could not record the current run for artifact metadata fallback")
+		}
+	}
 	runSkillDirs, err := stageRunSkills(h, runDir, absFullsendDir, agentName, printer)
 	if err != nil {
 		return err
@@ -3735,7 +3756,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepFail("Output scan failed")
 		}
 		outcome := postScanArtifactsOutcome(scanErr, auditErr)
-		recordArtifactScanClearance(clearancePath, runDir, outcome, printer)
+		captureArtifactScanSnapshot(snapshotDir, runDir, outcome, printer)
 		if err := outcome; err != nil {
 			// Join the terminal outcome rather than return the scan failure
 			// alone. A run whose agent also failed keeps its agentFailedError,
@@ -4447,7 +4468,7 @@ func jiraCredentialConfigured(runnerEnv map[string]string) bool {
 // (OTEL_EXPORTER_OTLP_HEADERS and the per-signal OTEL_EXPORTER_OTLP_*_HEADERS),
 // which carry trace collector credentials only fullsend's own exporter needs.
 func isInheritedScriptDenyKey(key string) bool {
-	if inheritedScriptDenyKeys[key] {
+	if inheritedScriptDenyKeys[key] || key == artifacts.ScanSnapshotEnv {
 		return true
 	}
 	return strings.HasPrefix(key, "OTEL_EXPORTER_OTLP_") && strings.HasSuffix(key, "_HEADERS")
@@ -4473,7 +4494,7 @@ func inheritedScriptEnv() []string {
 // env.sandbox, host_files, validation_loop.schema) and stripped from
 // pre/post/validation child environments.
 func harnessExpansionDenied(key string) bool {
-	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key)
+	return oidcDenyKeys[key] || providerOnlyKeys[key] || isBotRoleHelperSecretKey(key) || key == artifacts.ScanSnapshotEnv
 }
 
 // isBotRoleHelperSecretKey reports whether key is the bot-role helper's
@@ -4600,15 +4621,16 @@ func harnessEnvLookupForSource(key, source string, jiraFiling, oauthConfigured b
 // Entries are matched case-insensitively; every name in the map is uppercase.
 // NOTE: keep in sync with bootstrapEnv exports below for FULLSEND_* keys.
 var reservedSandboxKeys = map[string]bool{
-	"PATH":                 true,
-	"HOME":                 true,
-	"SHELL":                true,
-	"LD_PRELOAD":           true,
-	"LD_LIBRARY_PATH":      true,
-	"BASH_ENV":             true,
-	"ENV":                  true,
-	"FULLSEND_FETCH_URL":   true,
-	"FULLSEND_FETCH_TOKEN": true,
+	artifacts.ScanSnapshotEnv: true,
+	"PATH":                    true,
+	"HOME":                    true,
+	"SHELL":                   true,
+	"LD_PRELOAD":              true,
+	"LD_LIBRARY_PATH":         true,
+	"BASH_ENV":                true,
+	"ENV":                     true,
+	"FULLSEND_FETCH_URL":      true,
+	"FULLSEND_FETCH_TOKEN":    true,
 	// The bot-role helper's address and credential are runner-owned and
 	// host-side only (#9602): the sandbox never receives a genuine value,
 	// so an env.sandbox entry can only impersonate the helper.

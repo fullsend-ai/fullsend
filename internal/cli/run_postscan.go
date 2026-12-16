@@ -818,21 +818,12 @@ func postScanArtifactsOutcome(scanErr, chainErr error) error {
 	return &postScanArtifactsError{scan: scanErr, chain: chainErr}
 }
 
-func recordArtifactRunIdentity(path, runDir string, printer *ui.Printer) {
-	if path == "" {
+func captureArtifactScanSnapshot(dir, runDir string, outcome error, printer *ui.Printer) {
+	if dir == "" || !scanPermitsFullArtifact(outcome) {
 		return
 	}
-	if err := os.WriteFile(path+".run", []byte(runDir), 0o600); err != nil {
-		printer.StepWarn("Could not record the current run for artifact metadata fallback")
-	}
-}
-
-func recordArtifactScanClearance(path, runDir string, outcome error, printer *ui.Printer) {
-	if path == "" || !scanPermitsFullArtifact(outcome) {
-		return
-	}
-	if err := os.WriteFile(path, []byte(runDir), 0o600); err != nil {
-		printer.StepWarn("Could not record output scan clearance; a full artifact will not be uploaded")
+	if err := artifacts.CaptureScanSnapshot(dir, runDir); err != nil {
+		printer.StepWarn("Could not capture the post-scan artifact snapshot; a full artifact will not be uploaded")
 	}
 }
 

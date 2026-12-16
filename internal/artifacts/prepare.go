@@ -8,7 +8,7 @@
 //   - all: regular files in output/ except, at any depth, the working files
 //     the runner uses while downloading from the sandbox: names matching
 //     .fullsend-download-*, .*.fullsend-staging or .*.redact-*
-//     (runtime.IsDownloadLeftover). CI stages only the cleared run.
+//     (runtime.IsDownloadLeftover). CI stages the post-scan snapshot.
 //   - metadata: only metrics.json, eval-measurements.jsonl and
 //     run-telemetry.jsonl from the top of each host run directory, with
 //     content-capture attributes and events and the pre-script skip
@@ -44,67 +44,6 @@ const MaxOutputFileBytes = 256 << 20
 
 // ErrOutputFileTooLarge indicates that an output file exceeded the byte limit.
 var ErrOutputFileTooLarge = errors.New("output file exceeds the size limit")
-
-// ErrMissingScanClearance means the CI invocation did not clear a run for
-// full staging. Metadata staging does not need that clearance.
-var ErrMissingScanClearance = errors.New("full artifact requires clearance from this invocation's output scan")
-
-// ErrMissingRunIdentity means no current run can be selected for metadata.
-var ErrMissingRunIdentity = errors.New("output scan did not clear this run and no current run directory could be identified; nothing is prepared")
-
-// ClearedRun resolves the one run authorized by a runner-owned clearance file.
-// Its parent must be the requested output directory; other runs are not copied.
-func ClearedRun(outputDir, clearanceFile string) (string, error) {
-	return readRunMarker(outputDir, clearanceFile, ErrMissingScanClearance)
-}
-
-func readRunMarker(outputDir, marker string, invalid error) (string, error) {
-	info, err := os.Lstat(marker)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return "", invalid
-	}
-	var data bytes.Buffer
-	if err := readArtifactFile(marker, &data, 4096); err != nil {
-		return "", invalid
-	}
-	runDir := data.String()
-	base, err := filepath.Abs(outputDir)
-	if err != nil || filepath.Dir(runDir) != base || !evalmeasure.IsHostRunDir(filepath.Base(runDir)) || filepath.Clean(runDir) != runDir {
-		return "", invalid
-	}
-	info, err = os.Lstat(runDir)
-	if err != nil || !info.IsDir() {
-		return "", invalid
-	}
-	return runDir, nil
-}
-
-// PrepareRunMetadata stages only allowlisted metadata from the run named by
-// the runner's separate identity marker. The marker never grants clearance.
-func PrepareRunMetadata(outputDir, artifactDir, clearanceFile string) error {
-	return prepareCopy(outputDir, artifactDir, func() error {
-		if clearanceFile == "" {
-			return ErrMissingRunIdentity
-		}
-		runDir, err := readRunMarker(outputDir, clearanceFile+".run", ErrMissingRunIdentity)
-		if err != nil {
-			return err
-		}
-		return copyRunMetadata(runDir, filepath.Join(artifactDir, filepath.Base(runDir)), MaxOutputFileBytes)
-	})
-}
-
-// PrepareClearedRun stages only the authorized run, retaining its run folder.
-func PrepareClearedRun(outputDir, artifactDir, clearanceFile string) error {
-	if err := ResetArtifactDir(outputDir, artifactDir); err != nil {
-		return err
-	}
-	runDir, err := ClearedRun(outputDir, clearanceFile)
-	if err != nil {
-		return err
-	}
-	return prepare(runDir, filepath.Join(artifactDir, filepath.Base(runDir)), config.ArtifactContentAll, MaxOutputFileBytes)
-}
 
 // MetadataFiles is the metadata-level allowlist: the run-level files a
 // metadata artifact may hold. A file added to output/ later stays out

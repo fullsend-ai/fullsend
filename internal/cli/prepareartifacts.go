@@ -25,7 +25,7 @@ func newPrepareArtifactsCmd() *cobra.Command {
 		artifactDir string
 		fullsendDir string
 		eventFile   string
-		clearance   string
+		snapshotDir string
 	)
 	cmd := &cobra.Command{
 		Use:   "prepare-artifacts",
@@ -44,11 +44,11 @@ artifact directory; --output-dir is never modified.
             each run directory
   none      nothing; CI skips the upload
 
-For level all, CI passes --scan-clearance to require a recorded agent-output
-scan for the current run. Valid clearance stages only that run. A missing or
-invalid clearance at the supplied path stages only the current run's metadata
-if a separate run identity is available; otherwise (including an empty flag
-value) nothing is staged and the command fails. Omitting --scan-clearance
+For level all, CI passes --scan-snapshot-dir to stage only the snapshot taken
+after the current run's output scan, before post-scripts and later CI steps.
+Without a valid snapshot at the supplied path, only the current run's metadata
+is staged if a run identity is available; otherwise (including an empty flag
+value) nothing is staged and the command fails. Omitting --scan-snapshot-dir
 does not require a scan: all eligible files from every run in --output-dir
 are staged. Omit it only for deliberate local or manual use.
 
@@ -68,11 +68,11 @@ be resolved, a metadata fallback cannot identify the current run, or the
 copy fails, --artifact-dir is left empty and the command exits non-zero.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var scanClearance *string
-			if cmd.Flags().Changed("scan-clearance") {
-				scanClearance = &clearance
+			var snapshot *string
+			if cmd.Flags().Changed("scan-snapshot-dir") {
+				snapshot = &snapshotDir
 			}
-			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), scanClearance)
+			level, err := prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, cmd.ErrOrStderr(), snapshot)
 			if err != nil {
 				return err
 			}
@@ -84,7 +84,7 @@ copy fails, --artifact-dir is left empty and the command exits non-zero.`,
 	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "directory to build the copy CI uploads in; emptied first (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
-	cmd.Flags().StringVar(&clearance, "scan-clearance", "", "require this invocation's scan clearance for full artifacts (CI)")
+	cmd.Flags().StringVar(&snapshotDir, "scan-snapshot-dir", "", "stage full artifacts only from this invocation's post-scan snapshot (CI)")
 	_ = cmd.MarkFlagRequired("output-dir")
 	_ = cmd.MarkFlagRequired("artifact-dir")
 	return cmd
@@ -97,7 +97,12 @@ func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	return prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile, stderr, nil)
 }
 
-func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, clearance *string) (string, error) {
+func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, snapshot *string) (string, error) {
+	if snapshot != nil {
+		if err := artifacts.CheckSnapshotPaths(outputDir, artifactDir, *snapshot); err != nil {
+			return "", &artifactStagingError{cause: err}
+		}
+	}
 	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
 		return "", &artifactStagingError{cause: err}
 	}
@@ -115,13 +120,13 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	} else {
 		printer.StepInfo(ruleLine)
 	}
-	if clearance != nil && res.level == config.ArtifactContentAll {
-		err = artifacts.PrepareClearedRun(outputDir, artifactDir, *clearance)
-		if errors.Is(err, artifacts.ErrMissingScanClearance) {
-			if err := artifacts.PrepareRunMetadata(outputDir, artifactDir, *clearance); err != nil {
+	if snapshot != nil && res.level == config.ArtifactContentAll {
+		err = artifacts.PrepareScanSnapshot(outputDir, artifactDir, *snapshot)
+		if errors.Is(err, artifacts.ErrMissingScanSnapshot) {
+			if err := artifacts.PrepareRunMetadata(outputDir, artifactDir, *snapshot); err != nil {
 				return "", &artifactStagingError{cause: err}
 			}
-			warnArtifact(printer, stderr, "Output scan did not clear this run; staging metadata only")
+			warnArtifact(printer, stderr, "No post-scan snapshot is available; staging metadata only")
 			return config.ArtifactContentMetadata, nil
 		}
 	} else {
