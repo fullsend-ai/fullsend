@@ -106,6 +106,28 @@ func TestThenTargetLabel(t *testing.T) {
 	require.ErrorContains(t, thenTargetLabel(w, targetPullRequest, "ready-for-review", false), "include")
 }
 
+func TestThenIssueHasExactlyOneLabel(t *testing.T) {
+	t.Parallel()
+
+	const canonical, legacy = "fs:code:ready", "ready-to-code"
+	for _, labels := range [][]string{
+		{"fs:triage:category/bug", canonical}, {"bug", legacy},
+	} {
+		w := forgeStateWorld(&fakeForgeStateSCM{items: map[int]forge.Issue{
+			7: {Number: 7, Labels: labels},
+		}})
+		require.NoError(t, thenIssueHasExactlyOneLabel(w, canonical, legacy))
+	}
+	for _, labels := range [][]string{{"bug"}, {canonical, legacy}} {
+		w := forgeStateWorld(&fakeForgeStateSCM{items: map[int]forge.Issue{
+			7: {Number: 7, Labels: labels},
+		}})
+		require.ErrorContains(t, thenIssueHasExactlyOneLabel(w, canonical, legacy), "want exactly one")
+	}
+	w := forgeStateWorld(&fakeForgeStateSCM{err: errors.New("HTTP 403")})
+	require.ErrorContains(t, thenIssueHasExactlyOneLabel(w, canonical, legacy), "HTTP 403")
+}
+
 func TestThenTargetLabel_Errors(t *testing.T) {
 	t.Parallel()
 

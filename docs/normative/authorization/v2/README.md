@@ -491,7 +491,7 @@ records.
 
 **Current compatibility behavior:** GitHub authorizes an added-label event
 without applying the ordinary `actor.role` threshold. This existing behavior
-preserves bot-to-bot handoffs such as adding `ready-to-code` after triage
+preserves bot-to-bot handoffs such as adding `fs:code:ready` after triage
 completes, including handoffs from provider bots that are not fullsend-
 registered.
 

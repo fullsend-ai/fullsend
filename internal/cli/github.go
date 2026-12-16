@@ -235,6 +235,7 @@ func runGitHubSetupPerRepo(ctx context.Context, client forge.Client, printer *ui
 		existingCfg = nil
 		existingBase = nil
 	}
+	warnSetupLegacyTracker(owner, repo, cfg.configPreset, presetData, existingCfg, existingBase)
 	configFlagsChanged := setupConfigFlagsChanged(cfg)
 	keepExistingConfig := existingCfg != nil && !configFlagsChanged
 
@@ -636,6 +637,28 @@ func loadExistingPerRepoConfig(ctx context.Context, client forge.Client, owner, 
 	return parsed, baseData, nil
 }
 
+// warnSetupLegacyTracker reports the legacy tracker blocks that setup
+// loads: the --config preset (presetData, from presetSource) and the
+// repository's installed .fullsend/config.yaml and config.base.yaml
+// (existing, or existingBase alone when there is no overlay). Each is
+// reported on the diagnostic stream with its location and migration step;
+// nothing is changed.
+func warnSetupLegacyTracker(owner, repo, presetSource string, presetData []byte, existing config.PerRepoConfigReader, existingBase []byte) {
+	if len(presetData) > 0 {
+		if r, err := config.ParsePerRepoConfig(presetData); err == nil {
+			config.WarnLegacyTrackerLayers(r, config.LegacyTrackerLayer{
+				Location: "preset " + repos.DisplayPresetSource(presetSource),
+				NextStep: config.PresetTrackerMigrationStep,
+			})
+		}
+	}
+	if existing == nil && len(existingBase) > 0 {
+		existing = inheritedSetupReader(existingBase)
+	}
+	prefix := owner + "/" + repo + ":"
+	config.WarnLegacyTrackerLayers(existing, config.PerRepoTrackerLayers(prefix+preset.OverlayPath, prefix+preset.BasePath)...)
+}
+
 // readExistingPerRepoBase fetches the repo's config.base.yaml, returning
 // nil data (and no error) when the file does not exist.
 func readExistingPerRepoBase(ctx context.Context, client forge.Client, owner, repo string) ([]byte, error) {
@@ -821,7 +844,7 @@ func fetchAndValidatePreset(ctx context.Context, cfg githubSetupConfig, printer 
 	if cfg.configPreset == "" {
 		return nil, nil
 	}
-	printer.StepStart("Fetching preset from " + cfg.configPreset)
+	printer.StepStart("Fetching preset from " + repos.DisplayPresetSource(cfg.configPreset))
 	presetData, fetchErr := preset.Fetch(ctx, cfg.configPreset)
 	if fetchErr != nil {
 		printer.StepFail("Failed to fetch preset")

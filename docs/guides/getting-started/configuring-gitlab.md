@@ -456,7 +456,8 @@ subscribes only to the events the enabled agents can act on:
   events are always on.** Slash commands, review, fix and retro need them.
 * **Issue events (`issues_events`) are on unless both triage and code are
   explicitly disabled.** Those are the two agents an issue event can start:
-  triage when an issue is opened, and code when `ready-to-code` is added.
+  triage when an issue is opened, and code when `fs:code:ready` (or the
+  legacy `ready-to-code` alias) is added.
   Only when both have an `agents:` entry with `enabled: false` does install
   turn issue events off, so issue opens, closes, edits and label changes no
   longer create dispatcher pipelines. Confidential issue events are never
@@ -519,6 +520,30 @@ Install defers the fast path, and keeps polling, until all of these hold:
 * The dispatcher and its scripts are on the default branch. On a
   merge-request install, re-run `repos install` after the scaffold merges.
 * The default branch is protected. It must stay protected.
+* No other protected branch admits the trigger token's owner. The trigger
+  token works on any ref, but GitLab runs a trigger pipeline as the token's
+  owner and refuses it on a protected branch whose rule doesn't let that
+  owner push or merge. Install accepts another protected branch, such as a
+  `preprod` or `prod` promotion branch, only when its rule provably doesn't
+  admit the owner, which is held at Developer access: for example, push is
+  **No one** and merge is **Maintainers** or **No one**, with no grant for the
+  owner's account. A rule that admits Developers, grants the owner's account,
+  or has any group, custom-role, or deploy-key grant keeps the fast path
+  deferred, because install can't rule out that such a grant admits the owner.
+  The same holds for a grant to a principal GitLab doesn't identify to the
+  installer, an access level GitLab doesn't document, and a rule whose push or
+  merge list is missing from GitLab's response.
+  A grant with no readable principal ID counts as a role grant only when its
+  description is exactly GitLab's label for its access level, compared
+  case-sensitively: **No one** (0), **Developers + Maintainers** (30),
+  **Maintainers** (40), or **Instance admins** (60). Any other description,
+  including a missing or empty one, is a principal GitLab didn't identify.
+  GitLab reports a hidden group or deploy key with a null ID and the generic
+  label **Group** or **Deploy key**, never its own name, so a role label can't
+  come from a hidden principal. A visible group named after a role still
+  carries its group ID and is a group grant.
+  Install checks this on every run, so later opening such a rule to
+  Developers revokes the managed trigger and webhook.
 * `ci_pipeline_variables_minimum_override_role` is `no_one_allowed`, or the
   project [opted in to a relaxed setting](#opting-in-to-a-relaxed-setting).
 * The committed wrapper, root, and agent/poll templates carry the typed
@@ -978,8 +1003,9 @@ no drain barrier for requests accepted before revocation. Install:
    replacement account's effective access and the revocation.
 5. Confirms the trigger is owned by the replacement account, re-checks the
    project-wide trigger-safety invariants (pipeline-variable override policy,
-   no other protected branches or tags, the standard CI configuration path,
-   and trigger pipelines that run only the dispatcher), and confirms the
+   no protected tags, no other protected branch whose rule may admit the
+   replacement account, the standard CI configuration path, and trigger
+   pipelines that run only the dispatcher), and confirms the
    replacement account, at Developer access, may start pipelines on the
    protected default branch under the existing branch rule. This check reads
    the rule without changing it or starting a pipeline. The same invariants
@@ -1316,13 +1342,23 @@ reason and resource IDs.
   repair first; until then the gate refuses the child-pipeline route.
   When the pinned `fullsend_ref` is an untagged SHA, `install-fullsend-cli.sh`
   builds the CLI from source and clears the Git and Go environment variables
-  that would change the build (`GIT_CONFIG_*`, `GIT_TEMPLATE_DIR`, `GOFLAGS`,
-  `GOENV`, `GOTOOLCHAIN`, `GOROOT`, `GOCACHEPROG`). Runners that rely on one of
-  them, such as `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release
-  version instead, which downloads the release binary and leaves them untouched.
-  The job log names (never the values of) each of these settings the runner had
-  set and the build cleared. If the source build fails, the log repeats that
-  list and points to the release-version pin.
+  that would change the build (`GIT_EXEC_PATH`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_TEMPLATE_DIR`, `GOFLAGS`, `GOENV`, `GOTOOLCHAIN`, `GOROOT`,
+  `GOCACHEPROG`) and the Git TLS and trace settings (`GIT_SSL_NO_VERIFY`,
+  `GIT_SSL_CAPATH`, `GIT_CURL_VERBOSE`, `GIT_TRACE_CURL`). Its fetch from GitHub
+  and `go build` also run without any CA bundle (`GIT_SSL_CAINFO`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`), TLS key log (`SSLKEYLOGFILE`), askpass
+  program or token-printing Git trace setting in the job environment, and use
+  the system CA store. Runners that rely on one of these settings, such as
+  `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release version
+  instead, which downloads the release binary and leaves the Go settings
+  untouched. The source build's job log names (never the values of) each setting
+  from its first two lists that the runner had set. If the source build fails,
+  the log repeats that list and points to the release-version pin.
+  Whatever `fullsend_ref` pins, every agent, poll and dispatcher job also clears
+  the Git settings that can turn off TLS verification or leak the job token; see
+  [Git settings every job clears](operations.md#git-settings-every-job-clears).
   A managed schedule left by a previous installer credential remains eligible
   for adoption or hand-back when its reported owner still has project
   Maintainer access. An unknown or lower-privilege owner requires manual
@@ -1941,7 +1977,10 @@ when:
 
 - `inference.wif_provider` is not set: these keys cannot be combined with
   the derived per-project `gitlab-oidc` provider;
-- the service account is not a full `.iam.gserviceaccount.com` email;
+- the service account is not a full `<name>@<project>.iam.gserviceaccount.com`
+  email, or its `<name>` breaks Google's account ID rules (6-30 lowercase
+  letters, digits, and hyphens, starting with a letter and not ending with
+  a hyphen). The error names the rule that failed;
 - the audience is not a single line of printable ASCII, or contains `$`
   (GitLab would expand it as a CI/CD variable);
 - the `run-agent-job.sh` the project will run does not read

@@ -163,8 +163,12 @@ To run scribe:
 ## Control labels
 
 The scribe agent does not consume or apply control labels that gate agent
-workflow execution. It applies a `meeting-notes` label (or allowlisted Jira
+workflow execution. It applies a `fs:scribe:meeting-notes` label (or allowlisted Jira
 labels) to issues it creates for categorization and filtering.
+
+On GitHub, create the provenance label in the target repository before switching
+writers; Scribe can fall back to an issue without labels when it is missing.
+See [Migrating agent labels](../guides/user/migrating-agent-labels.md).
 
 ## Configuration and extension
 
@@ -313,7 +317,7 @@ fullsend agent add scribe.yaml --name scribe
 | `FULLSEND_TRACKER` | Yes (Jira) | `FULLSEND_FORGE` | Must be set to `jira` |
 | `SCRIBE_JIRA_PROJECT` | Yes (Jira) | `-` | Jira project key for backlog reads and issue creation (matches `tracker.jira.project`) |
 | `SCRIBE_JIRA_ISSUE_TYPE` | No | `Task` | Jira issue type for created issues (applied when empty) |
-| `SCRIBE_JIRA_LABELS` | No | `meeting-notes` | Comma-separated allowlist of labels scribe may apply to Jira issues |
+| `SCRIBE_JIRA_LABELS` | No | `fs:scribe:meeting-notes` | Comma-separated allowlist of labels scribe may apply to Jira issues |
 | `JIRA_BASE_URL` | Yes (Jira) | `-` | Jira Cloud instance URL (`https://<site>.atlassian.net`) |
 | `JIRA_API_URL` | No | `JIRA_BASE_URL` | Target REST API gateway URL, read by external harness scripts |
 | `JIRA_TOKEN` | Yes (Jira) | `-` | Jira API token the scripts read. The harness above maps it from the `FULLSEND_JIRA_TOKEN` repository secret |

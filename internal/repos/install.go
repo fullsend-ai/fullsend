@@ -84,9 +84,8 @@ type InstallConfig struct {
 	// pin uses the running binary's release-default UpstreamRef together
 	// with its embedded templates, which match that ref by construction —
 	// PrebuiltScaffoldFiles is unnecessary there. An explicit pin can
-	// target a different release, so GitLab requires PrebuiltScaffoldFiles
-	// fetched for that ref. Leave false for GitHub and for unpinned
-	// installs.
+	// target a different release and requires matching templates unless
+	// the install is vendored.
 	Pinned bool
 
 	// Skip flags control which install steps are executed. Set by callers
@@ -282,6 +281,9 @@ func Install(ctx context.Context, cfg InstallConfig,
 		if cfg.Pinned && cfg.PrebuiltScaffoldFiles == nil {
 			return result, fmt.Errorf("pinned GitLab installation requires matching upstream scaffold templates")
 		}
+	}
+	if cfg.Forge == ForgeGitHub && cfg.Pinned && !cfg.VendorBinary && cfg.PrebuiltScaffoldFiles == nil {
+		return result, fmt.Errorf("pinned GitHub installation requires matching upstream scaffold templates")
 	}
 
 	mintURL := cfg.MintURL
@@ -546,35 +548,13 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 			resolved.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag)
 	}
 
-	// When the manifest pins a fullsend_ref, fetch remote scaffold
-	// templates so the baseline matches the pinned version's templates
-	// rather than the running binary's embedded templates. This is the
-	// same logic the converge path uses in convergeContentDriftFiles.
-	manifestRef := resolved.FullsendRef
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && !matchingRelease && refResolver != nil && !installCfg.VendorBinary {
-		ref := manifestRef
-		if isSemver(manifestRef) {
-			if sha := refResolver.Resolve(ctx, manifestRef); sha != manifestRef {
-				ref = sha
-				installCfg.UpstreamRef = ref
-			}
+	if !matchingRelease && !installCfg.VendorBinary {
+		if refResolver != nil && isSemver(resolved.FullsendRef) {
+			installCfg.UpstreamRef = refResolver.Resolve(ctx, resolved.FullsendRef)
 		}
-		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
-			ctx,
-			manifestRef, ref, resolved.Forge,
-			dcfg.AgentRunnerTags, dcfg.ControlRunnerTags,
-			installCfg.VendorBinary,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else if resolved.Forge == ForgeGitLab {
-			return nil, fmt.Errorf("fetching pinned GitLab scaffold: %w", fetchErr)
+		if err := installCfg.loadPinnedScaffold(ctx, refResolver, resolved.FullsendRef); err != nil {
+			return nil, err
 		}
-		// GitHub may fall back to embedded templates. GitLab must preserve
-		// the pinned dispatch contract and therefore rejects fetch failures.
 	}
 
 	return BuildScaffoldFiles(installCfg)

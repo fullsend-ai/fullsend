@@ -224,12 +224,12 @@ Label added to an issue:
   "transition": {
     "kind": "label_changed",
     "label": {
-      "name": "ready-for-triage",
+      "name": "fs:triage:ready",
       "action": "added"
     }
   },
   "state": {
-    "labels": ["needs-info", "bug", "ready-for-triage"]
+    "labels": ["needs-info", "bug", "fs:triage:ready"]
   }
 }
 ```
@@ -242,7 +242,11 @@ change, not a comment (see [Transition mapping](#transition-mapping)).
 Example:
 
 ```yaml
-trigger: event.source.system == 'jira' && event.transition.kind == 'label_changed' && event.transition.label.name == 'ready-for-triage' && event.transition.label.action == 'added'
+trigger: >-
+  event.source.system == 'jira'
+  && event.transition.kind == 'label_changed'
+  && event.transition.label.name in ['ready-for-triage', 'fs:triage:ready']
+  && event.transition.label.action == 'added'
 ```
 
 Routing logic lives on harness files per
