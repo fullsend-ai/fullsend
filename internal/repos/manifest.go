@@ -672,6 +672,7 @@ func LoadManifest(ctx context.Context, pathOrURL string) (*Manifest, error) {
 	if sourceRemote {
 		m.sourceURL = sanitizeManifestSource(pathOrURL)
 	}
+	warnManifestLegacyTracker(&m, pathOrURL)
 
 	return &m, nil
 }

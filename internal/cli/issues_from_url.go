@@ -30,8 +30,18 @@ const (
 // fromURLHelp returns the --from-url paragraph of a subcommand's long help.
 // allowPullRequests matches issueURLOptions.allowPullRequests.
 func fromURLHelp(allowPullRequests bool) string {
+	return fromURLHelpFor(allowPullRequests, false)
+}
+
+// fromURLHelpFor is fromURLHelp for a subcommand that may also accept GitLab
+// merge requests; allowMergeRequests matches
+// issueURLOptions.allowMergeRequests.
+func fromURLHelpFor(allowPullRequests, allowMergeRequests bool) string {
 	kinds := "A GitHub pull request or GitLab merge request URL sends no request and\nexits with status 14."
-	if allowPullRequests {
+	switch {
+	case allowPullRequests && allowMergeRequests:
+		kinds = "A GitHub pull request URL (https://host/owner/repo/pull/N) is accepted,\nbecause GitHub's issue endpoints share its number. A GitLab merge request\nURL (https://host/group[/subgroup...]/project/-/merge_requests/N) is\naccepted and addresses the merge request, never an issue with the same\nnumber."
+	case allowPullRequests:
 		kinds = "A GitHub pull request URL (https://host/owner/repo/pull/N) is accepted,\nbecause GitHub's issue endpoints share its number; a GitLab merge request\nURL sends no request and exits with status 14."
 	}
 	return `
@@ -65,6 +75,11 @@ type issueURLOptions struct {
 	// allowPullRequests reports that the command works on a GitHub pull
 	// request through the issue endpoints, which share its number.
 	allowPullRequests bool
+	// allowMergeRequests reports that the command can act on a GitLab
+	// merge request. GitLab addresses merge requests apart from issues, so
+	// the resolved target reports mergeRequest and the command must use
+	// the merge request endpoints.
+	allowMergeRequests bool
 }
 
 // issueTargetFlags are the explicit target flags of an issues subcommand.
@@ -72,6 +87,10 @@ type issueTargetFlags struct {
 	tracker string
 	project string
 	number  int
+	// mergeRequest reports that number is a GitLab merge request IID, not
+	// an issue number. As an explicit flag it asks for a merge request;
+	// after resolution it is set when the URL names one.
+	mergeRequest bool
 }
 
 // addFromURLFlag registers --from-url on cmd and makes either it or
@@ -121,7 +140,9 @@ func addFromURLFlag(cmd *cobra.Command, target *string) {
 // the wrong instance. A pull or merge request the command cannot act on is
 // refused with exit status 14 rather than being treated as an issue
 // number. An explicit --project or --number that disagrees with the URL is
-// an error.
+// an error. A GitLab merge request URL is accepted only when
+// opts.allowMergeRequests is set, and then the result reports mergeRequest;
+// an explicit mergeRequest flag requires the URL to name a merge request.
 func applyIssueFromURL(opts issueURLOptions, fromURL string, flags issueTargetFlags) (issueTargetFlags, error) {
 	if fromURL == "" {
 		return flags, nil
@@ -130,12 +151,16 @@ func applyIssueFromURL(opts issueURLOptions, fromURL string, flags issueTargetFl
 	if err != nil {
 		return flags, err
 	}
-	if kind == urlKindMergeRequest || (kind == urlKindPullRequest && !opts.allowPullRequests) {
+	if (kind == urlKindMergeRequest && !opts.allowMergeRequests) || (kind == urlKindPullRequest && !opts.allowPullRequests) {
 		return flags, &issueOperationUnsupportedError{
 			msg: fmt.Sprintf("--from-url names a %s %s, which \"fullsend issues %s\" cannot act on; pass the URL of an issue",
 				trackerDisplayName(resolved.tracker), kind, opts.command),
 		}
 	}
+	if flags.mergeRequest && kind != urlKindMergeRequest {
+		return flags, fmt.Errorf("--merge-request contradicts --from-url, which names a %s %s", trackerDisplayName(resolved.tracker), kind)
+	}
+	resolved.mergeRequest = kind == urlKindMergeRequest
 	if p := strings.TrimSpace(flags.project); p != "" && !strings.EqualFold(p, resolved.project) {
 		return flags, fmt.Errorf("--project %q contradicts --from-url, which names project %q", flags.project, resolved.project)
 	}

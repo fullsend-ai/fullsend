@@ -2126,6 +2126,35 @@ type GitHubExtensions interface {
 	GetOrgMembership(ctx context.Context, org, username string) (OrgMembership, error)
 }
 
+// GitHub issue close reasons: the REST API's state_reason values accepted by
+// IssueCloseReasoner.CloseIssueWithReason.
+const (
+	IssueCloseReasonCompleted  = "completed"
+	IssueCloseReasonNotPlanned = "not_planned"
+	IssueCloseReasonDuplicate  = "duplicate"
+)
+
+// IssueCloseReasoner closes an issue with a forge-native close reason.
+// Callers type-assert to it before any write; only the GitHub client
+// implements it, because GitLab and Forgejo have no close reason.
+type IssueCloseReasoner interface {
+	// CloseIssueWithReason closes issue number in owner/repo and records
+	// reason, one of IssueCloseReasonCompleted, IssueCloseReasonNotPlanned
+	// or IssueCloseReasonDuplicate. Any other reason is rejected without a
+	// request. A duplicate reason does not link the canonical issue.
+	CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error
+}
+
+// ValidIssueCloseReason reports whether reason is one of the
+// IssueCloseReason values.
+func ValidIssueCloseReason(reason string) bool {
+	switch reason {
+	case IssueCloseReasonCompleted, IssueCloseReasonNotPlanned, IssueCloseReasonDuplicate:
+		return true
+	}
+	return false
+}
+
 // GitLabRunnerInspector reports whether a GitLab project has a runner that
 // can pick up untagged jobs. Callers type-assert to it; only the GitLab
 // client implements it.
