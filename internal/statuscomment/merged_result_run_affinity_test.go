@@ -3,6 +3,7 @@ package statuscomment
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -454,6 +455,65 @@ func TestPostCompletion_PlainLegacyResultKeepsPositionalRule(t *testing.T) {
 	assert.Contains(t, comments[1].Body, "<!-- fullsend:agent-status:run-42 -->")
 	assert.NotContains(t, comments[1].Body, "run-4056",
 		"the other run's marker never enters this run's merged comment")
+}
+
+// TestPostCompletion_InterleavedRuns_PlainResultBeyondForeignStartNotClaimed
+// pins the boundary the run-affine claim needs (#9335): with a preferred
+// result marker configured the scan passes another run's start comment,
+// and a plain legacy result posted after that start — the form older
+// posting CLIs and non-CI runs still write — belongs to that run's
+// window, not this one's. Completing this run must leave it exactly as
+// posted and fall back to the run's own completion comment, where the
+// same plain result inside this run's window still merges (see
+// TestPostCompletion_PlainLegacyResultKeepsPositionalRule).
+func TestPostCompletion_InterleavedRuns_PlainResultBeyondForeignStartNotClaimed(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot[bot]"
+	cfg := interleaveCfg()
+	tc := tracker.NewForgeClient(fc)
+
+	runA := New(tc, cfg, "org/repo", 7, "https://ci/run/A", "a1b2c3d4e5f6789", "run-A")
+	runB := New(tc, cfg, "org/repo", 7, "https://ci/run/B", "a1b2c3d4e5f6789", "run-B")
+	runA.now, runB.now = fixedTime, fixedTime
+	runA.SetPreferredResultMarker(triageMarker)
+	runB.SetPreferredResultMarker(triageMarker)
+	runA.SetRunResultMarker(tracker.RunMarkerBase(triageMarker))
+	runB.SetRunResultMarker(tracker.RunMarkerBase(triageMarker))
+
+	ctx := context.Background()
+	// A start, B start, then B's result as an older posting CLI wrote it:
+	// the plain marker, no run marker beside it.
+	require.NoError(t, runA.PostStart(ctx, "Triaging issue"))
+	require.NoError(t, runB.PostStart(ctx, "Triaging issue"))
+	const plainResultBody = "<!-- fullsend:triage-agent -->\n**Triage B**\n\n- plain marker, older CLI"
+	plainResult, err := fc.CreateIssueComment(ctx, "org", "repo", 7, plainResultBody)
+	require.NoError(t, err)
+
+	// Run A completes: its scan passes run B's start comment, so the plain
+	// result beyond it is run B's, never run A's merge target.
+	runA.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, runA.PostCompletion(ctx, "Triaging issue", "success"))
+
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 3,
+		"run A's start is deleted and its completion posts as its own comment; run B's start and result remain")
+	byID := make(map[int]forge.IssueComment, len(comments))
+	for _, c := range comments {
+		byID[c.ID] = c
+	}
+	assert.Equal(t, plainResultBody, byID[plainResult.ID].Body,
+		"a plain result posted under another run's window stays exactly as posted")
+	var completion *forge.IssueComment
+	for _, c := range comments {
+		if strings.Contains(c.Body, "Finished Triaging issue") {
+			completion = &c
+			break
+		}
+	}
+	require.NotNil(t, completion, "run A falls back to its own completion comment")
+	assert.Contains(t, completion.Body, "<!-- fullsend:agent-status:run-A -->")
+	assert.NotContains(t, completion.Body, "**Triage B**",
+		"run A's completion carries none of run B's result")
 }
 
 // The scope-moved answer (#9335): merge-target selection is run-affine
