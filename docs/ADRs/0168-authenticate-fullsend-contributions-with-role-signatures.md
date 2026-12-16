@@ -38,8 +38,9 @@ defines how verified attestations populate normalized actor fields and how
 each source type moves from provider lookup to signed identity.
 
 The [role attestation v1 specification](../normative/role-attestation/v1/README.md)
-defines the versioned protocol: payload, canonical content digest, envelope,
-carriers, trust configuration, and verification.
+defines the versioned protocol. [ADR 0180][adr-0180] supersedes this ADR's
+rule for events that create an object whose identity the platform assigns only
+after creation.
 
 ## Context
 
@@ -156,29 +157,14 @@ are defined. A platform adapter stores the envelope in per-object metadata
 when available, or in a versioned hidden marker when it is not. Receivers
 extract and verify the envelope before ordinary content filtering, then remove
 the marker from model-visible text. The source-specific protocol MUST bind the
-envelope to the most specific stable source identity that exists when the
-content is written, and to canonical content.
+envelope to a stable source-object identity and canonical content.
 
-If a platform assigns an object identity only after creation, the create
-request cannot contain that identity. The writer signs the original create
-request and binds the attestation to the identity that already exists before
-the request: the parent entity for a comment or review, or the container for a
-new entity. The create event is authenticated from that attestation and
-dispatches on the verified role. The writer does not make an extra platform
-write solely to attach the newly assigned object ID, and no follow-up event or
-dispatch is required. The protocol accepts the replay limits this creates,
-which the [role attestation v1 specification](../normative/role-attestation/v1/README.md#replay-and-known-limitations)
-documents.
-
-This replaces an earlier requirement that the writer attach an object-bound
-attestation after creation and cause a follow-up dispatch. The maintainers
-decided against it for v1 because it needs a second platform write per
-contribution, and not every platform emits an event for that write. It also
-leaves a window in which the contribution exists, unauthenticated, until the
-write succeeds. Binding to the pre-existing parent or container identity
-authenticates the create event directly, and the signed role, content, and
-place still limit what a replayed copy can claim. Updates to an existing
-object still bind to that object's identity.
+If a platform assigns an object identity only after creation, the initial
+create event is not authenticated as a Fullsend role and MUST NOT dispatch
+under ADR 0107 fallback. The writer waits until it can attach an
+object-bound attestation, then causes a follow-up event or dispatch. If the
+source emits no follow-up event, trusted host-side code must enqueue one; if it
+cannot, the contribution remains undispatched and fails closed.
 
 For a non-label event, Fullsend first verifies an available attestation and
 uses its role when all signature, trust, and binding checks pass. ADR 0107
@@ -238,5 +224,6 @@ trusted configuration and remains for a future ADR.
   platform account submitted it.
 
 [adr-0107]: 0107-bot-identity-resolution-for-dispatch-authorization.md
+[adr-0180]: 0180-bind-role-attestations-to-the-parent-identity-on-create.md
 [fulcio-oidc]: https://docs.sigstore.dev/certificate_authority/oidc-in-fulcio/
 [sigstore-go-docs]: https://github.com/sigstore/sigstore-go/tree/main/docs

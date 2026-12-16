@@ -50,10 +50,11 @@ new object's ID. Instead, v1 binds each attestation to the most specific
 identity that exists before the request: the parent entity for comments and
 reviews, and the container for new entities.
 
-ADR 0168 decided that the writer signs the original create request and makes no
+[ADR 0180](../../../ADRs/0180-bind-role-attestations-to-the-parent-identity-on-create.md)
+decided that the writer signs the original create request and makes no
 extra platform write solely to attach the newly assigned object ID. A receiver
 verifies a create event from that attestation and does not wait for a
-follow-up event or dispatch. The ADR rejected the alternative of a second,
+follow-up event or dispatch. The ADR replaces the alternative of a second,
 object-bound write because it needs another platform write per contribution,
 not every platform emits an event for it, and the contribution stays
 unauthenticated until it succeeds. v1 accepts the replay limits this creates.

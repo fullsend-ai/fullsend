@@ -769,7 +769,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   the protocol accepts the documented replay limits. The target protocol's
   initial carriers cover comments, reviews, and issue or pull-request content
   across forges and Jira where the platform OIDC issuer and metadata carrier
-  are supported. Signatures bind role and run context to source content, but do not
+  are supported ([ADR 0180](ADRs/0180-bind-role-attestations-to-the-parent-identity-on-create.md)
+  decides the create-event binding). Signatures bind role and run context to source content, but do not
   make that content trustworthy or grant platform permissions.
   The [role attestation v1 specification](normative/role-attestation/v1/README.md)
   defines the protocol for this target state.
