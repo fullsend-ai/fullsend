@@ -366,9 +366,10 @@ func RequireManifestProtection(repoFullName string, p ManifestProtection) error 
 }
 
 // CheckManifestProtection reports whether an active ruleset on the default
-// branch requires a pull request with a code owner review and dismisses
-// stale approvals, and whether the calling identity can bypass it (ADR
-// 0101). It reads rulesets only: classic branch protection needs the
+// branch requires a pull request with a code owner review, at least one
+// approving review and dismissal of stale approvals, and whether the
+// calling identity can bypass it (ADR 0101). It reads rulesets only:
+// classic branch protection needs the
 // Administration permission, which the installer levels do not have, so
 // a repository with only classic protection is reported as unprotected.
 //
@@ -410,6 +411,9 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 		}
 		if !rs.PullRequest.DismissStaleReviewsOnPush {
 			missing = append(missing, "dismissal of stale approvals")
+		}
+		if rs.PullRequest.RequiredApprovingReviewCount < 1 {
+			missing = append(missing, "at least one approving review")
 		}
 		if len(missing) > 0 {
 			weak = append(weak, fmt.Sprintf("%s does not require %s", label, strings.Join(missing, " or ")))
