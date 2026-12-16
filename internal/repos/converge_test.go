@@ -1562,23 +1562,53 @@ func TestWithQueuedPin_NoPin(t *testing.T) {
 	}
 }
 
-func TestWithoutRefPathRepairs(t *testing.T) {
-	tc := scaffold.PerRepoThinCallerPaths()[0]
-	files := []forge.TreeFile{{Path: ".github/workflows/fullsend.yaml"}, {Path: tc}, {Path: ".fullsend/config.yaml"}}
-	actions := []ComponentAction{
-		{Component: ".github/workflows/fullsend.yaml", Action: "update"},
-		{Component: tc, Action: "update"},
-		{Component: ".fullsend/config.yaml", Action: "update"},
-		{Component: "ref", Action: "upgrade"},
+// A newer embedded shim writes fs:fix:no-fix. A pinned dispatch may
+// still require fullsend-no-fix, so a failed fetch must never install
+// the embedded stop handler or report it as the expected baseline.
+func TestPinnedGitHubShimUnavailable(t *testing.T) {
+	const pin = "v1.0.0"
+	for _, scenario := range []string{"install", "repair", "drift"} {
+		t.Run(scenario, func(t *testing.T) {
+			fc := newFakeClientForBatch("acme/api")
+			cfg := convergeCfgWithDefaults(newConvergeManifest("acme/api"))
+			delete(fc.FileContentsRef, shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+pin)
+			if scenario != "install" {
+				cfg = withoutInferenceInputs(cfg)
+				markFullyInstalled(fc, "acme", "api")
+				populateScaffoldContent(t, fc, "acme", "api", pin, cfg.Manifest.GitHub.MintURL)
+				path := "acme/api/.github/workflows/fullsend.yaml"
+				if scenario == "repair" {
+					delete(fc.FileContents, "acme/api/"+scaffold.PerRepoThinCallerPaths()[0])
+				} else {
+					fc.FileContents[path] = []byte(strings.ReplaceAll(string(fc.FileContents[path]), "fs:fix:no-fix", "fullsend-no-fix"))
+				}
+			}
+
+			sc := &spyScaffoldCommit{}
+			result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+			require.NoError(t, err)
+			require.Len(t, result.Failed(), 1)
+			assert.ErrorContains(t, result.Failed()[0].Error, "pinned GitHub scaffold")
+			assert.Empty(t, sc.installed)
+		})
 	}
-	skip := func(p string) bool { return p == ".github/workflows/fullsend.yaml" || p == tc }
-	gotFiles, gotActions := withoutRefPathRepairs(files, actions, skip)
-	if len(gotFiles) != 1 || gotFiles[0].Path != ".fullsend/config.yaml" {
-		t.Errorf("files = %+v, want only .fullsend/config.yaml", gotFiles)
-	}
-	if len(gotActions) != 2 || gotActions[0].Component != ".fullsend/config.yaml" || gotActions[1].Component != "ref" {
-		t.Errorf("actions = %+v", gotActions)
-	}
+
+	t.Run("direct install", func(t *testing.T) {
+		sc := &spyScaffoldCommit{}
+		cfg := InstallConfig{Forge: ForgeGitHub, Pinned: true, UpstreamRef: pin}
+		_, err := Install(context.Background(), cfg, forge.NewFakeClient(), sc.fn(), nil)
+		require.ErrorContains(t, err, "pinned GitHub installation")
+		assert.Empty(t, sc.installed)
+	})
+
+	t.Run("status", func(t *testing.T) {
+		resolved := ResolvedConfig{Forge: ForgeGitHub, FullsendRef: pin}
+		for _, resolver := range []*RefResolver{nil, NewRefResolver(forge.NewFakeClient())} {
+			files, err := ExpectedScaffoldContent(context.Background(), resolved, DriftConfig{}, resolver)
+			require.ErrorContains(t, err, "pinned GitHub scaffold")
+			assert.Empty(t, files)
+		}
+	})
 }
 
 func TestConverge_SameRefNoCommit(t *testing.T) {
@@ -5052,6 +5082,7 @@ func TestConverge_GitLab_GetRepoError_ScheduleCreation(t *testing.T) {
 func TestConverge_BranchRefIdempotent(t *testing.T) {
 	repoNames := []string{"acme/api"}
 	fc := newFakeClientForBatch(repoNames...)
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "main")
 	markFullyInstalled(fc, "acme", "api")
 
 	// Populate scaffold content from the real template at "main" ref.
@@ -5144,6 +5175,7 @@ func TestConverge_BranchRefSHAPinnedIsUpgraded(t *testing.T) {
 func TestConverge_BranchRefConsistentAcrossBatch(t *testing.T) {
 	repoNames := []string{"acme/api", "acme/web", "acme/docs", "acme/infra"}
 	fc := newFakeClientForBatch(repoNames...)
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "main")
 
 	m := &Manifest{
 		Version:  1,

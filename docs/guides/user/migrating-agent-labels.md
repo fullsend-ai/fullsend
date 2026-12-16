@@ -50,6 +50,10 @@ any writer or applying canonical controls:
 - The GitHub repository shim and GitLab poller handle `/fs-fix-stop`.
   Older versions apply `fullsend-no-fix`. Updated versions apply
   `fs:fix:no-fix`. Keep both spellings effective during the rollout.
+  If Fullsend cannot fetch the GitHub workflow template for a pinned
+  `fullsend_ref`, it does not substitute the CLI's embedded template.
+  A ref-only upgrade can keep the installed workflow body. Restore access
+  to the pinned ref and rerun the install to pick up template changes.
 - Configured CEL expressions, custom scripts, label allowlists, and tools
   such as `nextwork`. Updating the default harness does not replace a custom
   trigger or a copied post-script.
