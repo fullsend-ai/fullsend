@@ -81,8 +81,18 @@ Converge repos to the desired state defined in a manifest. This is the primary c
 
 `repos.yaml` is the single source of persistent, non-secret install settings and of repository membership. Install reads every setting from the manifest; its flags supply only credentials, local vendoring artifacts, and controls for one run (see [Flags](#flags)). To change a setting or add a repository, edit `repos.yaml` or use [`repos set`](#repos-set), then run install. Moving from `github setup` or from the removed configuration flags is covered in [Migrating to manifest-driven `repos install`](../guides/getting-started/migrating-from-github-setup.md).
 
-GitLab version pins require an upstream GitHub client to fetch matching
-templates; unavailable templates are an error, not an embedded fallback.
+GitLab version pins fetch their matching templates from the upstream workflow
+repository on GitHub, with the GitHub client when there is one and otherwise
+anonymously (no token), so a GitLab-only install now reaches `api.github.com`
+for explicit pins. The anonymous fetch works for fullsend-ai/fullsend and any
+public fork. It reads each template file once per run, however many
+repositories share the pin, which is about a dozen requests per pinned ref on
+top of the ref and schema lookups. A pin whose templates cannot be fetched is
+an error, not an embedded fallback. The error reports a template that is
+missing, a repository that is not readable without credentials, or an
+exhausted unauthenticated quota (60 requests per hour per IP address); the
+quota error recommends setting `GH_TOKEN` or `GITHUB_TOKEN`, or running
+`gh auth login`. Without a GitHub client or an anonymous one, a pin is refused.
 GitLab vendor mode is rejected because its installer does not run a matching
 vendored binary. Legacy variable-based wrappers (for example, from a
 `fullsend_ref` pinned before v0.46.0) are refused. Typed activation refuses
@@ -300,7 +310,8 @@ The lookup uses the upstream GitHub client. Without a GitHub token (for
 example, a GitLab-only install), the CLI reads the workflow repository
 anonymously, which works for fullsend-ai/fullsend and any public fork.
 Unauthenticated GitHub API requests share a quota of 60 per hour per IP
-address.
+address. The lookup and the template reads are cached per run, so the requests
+for a pinned ref do not grow with the number of repositories that share it.
 When the ref or its schema cannot be determined (the ref does not resolve, the
 repository is not readable without credentials, the anonymous lookup is rate
 limited, or the ref declares a schema version this CLI does not know), install

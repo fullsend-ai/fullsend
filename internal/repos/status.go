@@ -227,8 +227,9 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	}
 
 	// Create a ref resolver for SHA-based drift detection. The resolver
-	// caches results so all repos sharing the same fullsend_ref only
-	// trigger one API call.
+	// caches results so all repos sharing the same fullsend_ref resolve it
+	// once, and scaffold template reads are cached per (repository, ref,
+	// path), so the reads do not grow with the number of repositories.
 	// The resolver is anonymous when there is no GitHub client, so a
 	// GitLab-only status still reads a public workflow repository
 	// (#10512).
@@ -527,16 +528,19 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 	if workflowPresent && cfg.FullsendRef != "" && status.CurrentRef != cfg.FullsendRef {
 		expectedSHA := cfg.FullsendRef
 		switch {
-		case resolver != nil:
-			expectedSHA = resolver.Resolve(ctx, cfg.FullsendRef)
 		case dcfg.UpstreamRef != "" && matchesRunningRelease(cfg.FullsendRepo, cfg.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag):
 			// Release-default match: the manifest ref is the running
 			// release's own tag (written back by install without a
 			// GitHub client — see ExpectedScaffoldContent's release-
 			// default support), not an explicit pin. Compare against
-			// the release's own SHA directly instead of requiring a
-			// GitHub resolver to resolve the tag it already came from.
+			// the release's own SHA directly instead of looking the tag
+			// up: Resolve returns the ref literal when a lookup fails,
+			// which would report drift on an install that has none. This
+			// case comes first so it holds whether or not a resolver
+			// exists.
 			expectedSHA = dcfg.UpstreamRef
+		case resolver != nil:
+			expectedSHA = resolver.Resolve(ctx, cfg.FullsendRef)
 		}
 		if status.CurrentRef != expectedSHA {
 			status.Drifts = append(status.Drifts, Drift{

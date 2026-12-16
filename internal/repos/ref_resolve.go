@@ -23,6 +23,12 @@ type RefResolver struct {
 	anonymous bool
 	mu        sync.Mutex
 	cache     map[string]string
+	// templates caches the workflow repository files fetchScaffold reads,
+	// so every repository on the same pinned ref shares one read per path
+	// per run instead of repeating them (#10512). Keyed by (repository, ref,
+	// path): GitLab templates always come from the canonical repository,
+	// whichever repository the resolver is bound to.
+	templates map[templateKey]*templateEntry
 	// others holds the resolvers ForRepo derived from this one, keyed by
 	// lower-cased owner/repo, so repositories sharing a source share a
 	// cache. Only set on a resolver created by NewRefResolver.
@@ -40,6 +46,20 @@ func NewRefResolver(client forge.Client) *RefResolver {
 		cache:  make(map[string]string),
 		others: make(map[string]*RefResolver),
 	}
+}
+
+// templateKey identifies a file read from a workflow repository at a ref.
+type templateKey struct {
+	repo, ref, path string
+}
+
+// templateEntry is one cached template read. Its mutex makes concurrent
+// requests for the same file wait for a single read.
+type templateEntry struct {
+	mu       sync.Mutex
+	done     bool
+	content  []byte
+	notFound error
 }
 
 // NewAnonymousRefResolver creates a resolver bound to fullsend-ai/fullsend
@@ -150,7 +170,45 @@ func (r *RefResolver) IsAncestor(ctx context.Context, potentialAncestor, descend
 	return status == "ahead", nil
 }
 
-// getFileAtRef reads path at ref from the bound repository.
+// getFileAtRef reads path at ref from the bound repository, through the
+// template cache so repositories on the same ref share the read.
 func (r *RefResolver) getFileAtRef(ctx context.Context, path, ref string) ([]byte, error) {
-	return r.client.GetFileContentAtRef(r.requestContext(ctx), r.owner, r.repo, path, ref)
+	return r.GetFileContentAtRef(r.requestContext(ctx), r.owner, r.repo, path, ref)
+}
+
+// templateReader reads a file from a workflow repository at a ref.
+type templateReader interface {
+	GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
+}
+
+// GetFileContentAtRef reads path at ref from owner/repo through the
+// resolver's template cache. Successful reads and not-found results are
+// cached for the life of the resolver; other errors (rate limits, transient
+// failures) are not, so a later call retries.
+func (r *RefResolver) GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error) {
+	key := templateKey{repo: strings.ToLower(owner + "/" + repo), ref: ref, path: path}
+	r.mu.Lock()
+	if r.templates == nil {
+		r.templates = make(map[templateKey]*templateEntry)
+	}
+	e, ok := r.templates[key]
+	if !ok {
+		e = &templateEntry{}
+		r.templates[key] = e
+	}
+	r.mu.Unlock()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.done {
+		return e.content, e.notFound
+	}
+	content, err := r.client.GetFileContentAtRef(ctx, owner, repo, path, ref)
+	switch {
+	case err == nil:
+		e.done, e.content = true, content
+	case forge.IsNotFound(err):
+		e.done, e.notFound = true, err
+	}
+	return content, err
 }

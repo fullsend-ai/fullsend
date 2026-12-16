@@ -3,11 +3,13 @@ package repos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/preset"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -255,8 +257,10 @@ func TestStatus_GitLabOnlyPinResolvesSchemaAnonymously(t *testing.T) {
 // the ref anonymously rather than refusing the embedded-template fallback
 // (#10512); with no resolver at all the refusal still fires.
 func TestConverge_GitLabOnlyPinUsesAnonymousResolver(t *testing.T) {
+	var committed bool
 	run := func(t *testing.T, anonymous forge.Client) (ConvergeBatchResult, *anonymousUpstreamFactory) {
 		t.Helper()
+		committed = false
 		fc := newFakeClientForBatch("acme/api")
 		factory := &anonymousUpstreamFactory{
 			perForgeClientFactory: perForgeClientFactory{
@@ -286,17 +290,25 @@ func TestConverge_GitLabOnlyPinUsesAnonymousResolver(t *testing.T) {
 		result, err := Converge(context.Background(), cfg, factory, sc.fn(), noopProgress)
 		require.NoError(t, err)
 		require.Len(t, result.Results, 1)
+		committed = sc.called
 		return *result, factory
 	}
 
 	t.Run("anonymous client available", func(t *testing.T) {
-		upstream := &upstreamRequestRecorder{Client: anonymousSchemaClient()}
+		// The manifest pins main, so the GitLab scaffold is fetched from
+		// main's templates: seed them with the running binary's own.
+		client := anonymousSchemaClient()
+		for _, sp := range scaffoldGitLabPaths {
+			tmpl, err := scaffold.GitLabPerRepoFile(sp.outPath)
+			require.NoError(t, err)
+			client.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@main"] = tmpl
+		}
+		upstream := &upstreamRequestRecorder{Client: client}
 		result, factory := run(t, upstream)
 		assert.Positive(t, factory.built)
 		assert.Positive(t, upstream.reads, "the pin is resolved through the anonymous client")
-		if err := result.Results[0].Error; err != nil {
-			assert.NotContains(t, err.Error(), "upstream GitHub client")
-		}
+		require.NoError(t, result.Results[0].Error)
+		assert.True(t, committed, "the pinned scaffold is committed")
 	})
 
 	t.Run("no resolver", func(t *testing.T) {
@@ -353,5 +365,156 @@ func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
 		_, err := NewRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
 		require.NoError(t, err)
 		assert.True(t, rec.waitedRead, "an authenticated resolver still waits out rate limits")
+	})
+}
+
+// A manifest fullsend_ref equal to the running release's tag is compared
+// against the release's own SHA, never looked up: a failing anonymous lookup
+// degrades to the ref literal, which would report drift on an install that
+// has none.
+func TestStatus_GitLabOnlyReleaseDefaultIgnoresFailingAnonymousLookup(t *testing.T) {
+	fc := newFakeClientWithRepo()
+	m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitLab: &PlatformConfig{FullsendRef: "v1.0.0", Repos: []RepoEntry{{Name: "acme/widgets"}}}}
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "release-sha", "v1.0.0")
+	require.NoError(t, err)
+	for _, f := range files {
+		if f.Path == fullsendPipelineInclude {
+			fc.FileContents["acme/widgets/"+fullsendPipelineInclude] = f.Content
+		}
+	}
+	require.NotEmpty(t, fc.FileContents["acme/widgets/"+fullsendPipelineInclude])
+	fc.Secrets["acme/widgets/"+forge.SecretGitLabPollerToken] = true
+
+	upstream := forge.NewFakeClient()
+	upstream.Errors = map[string]error{"GetRef": errors.New("anonymous lookup failed")}
+	rec := &upstreamRequestRecorder{Client: upstream}
+	factory := &anonymousUpstreamFactory{
+		perForgeClientFactory: perForgeClientFactory{
+			clients: map[string]forge.Client{ForgeGitLab: fc},
+			errs:    map[string]error{ForgeGitHub: errors.New("no GitHub token found")},
+		},
+		anonymous: rec,
+	}
+	result, err := Status(context.Background(), m, factory, 1, nil, DriftConfig{UpstreamRef: "release-sha", UpstreamTag: "v1.0.0"})
+	require.NoError(t, err)
+	require.Len(t, result.Repos, 1)
+	assert.Equal(t, 1, factory.built, "the anonymous resolver is still built once per run")
+	assert.Empty(t, result.Repos[0].Error)
+	assert.Equal(t, "release-sha", result.Repos[0].CurrentRef)
+	for _, d := range result.Repos[0].Drifts {
+		assert.NotEqual(t, "fullsend_ref", d.Field, "release-default status must not report fullsend_ref drift: %+v", d)
+	}
+	assert.Zero(t, rec.reads, "a release-default ref makes no upstream reads")
+}
+
+// Scaffold templates are read once per path per run and shared by every
+// repository on the pinned ref, so the anonymous quota is not spent per
+// repository.
+func TestRefResolver_ScaffoldTemplateReadsAreShared(t *testing.T) {
+	ctx := context.Background()
+	ref := "v0.42.0"
+	sha := "abcdef1234567890abcdef1234567890abcdef12"
+
+	gitlabUpstream := func(t *testing.T) *upstreamRequestRecorder {
+		t.Helper()
+		fc := forge.NewFakeClient()
+		for _, sp := range scaffoldGitLabPaths {
+			tmpl, err := scaffold.GitLabPerRepoFile(sp.outPath)
+			require.NoError(t, err)
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = tmpl
+		}
+		return &upstreamRequestRecorder{Client: fc}
+	}
+
+	t.Run("N repositories read each GitLab template once", func(t *testing.T) {
+		rec := gitlabUpstream(t)
+		resolver := NewAnonymousRefResolver(rec)
+		_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, false)
+		require.NoError(t, err)
+		perRepo := rec.reads
+		require.Positive(t, perRepo)
+		for range 5 {
+			_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, []string{"docker"}, nil, false)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, perRepo, rec.reads, "later repositories on the same ref read nothing")
+	})
+
+	t.Run("N repositories in Status read each GitLab template once", func(t *testing.T) {
+		status := func(t *testing.T, repoCount int) int {
+			t.Helper()
+			const overlay = "agents:\n  - name: review\n    harness:\n      timeout_minutes: 30\n"
+			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, sha, ref)
+			require.NoError(t, err)
+			fc := newFakeClientWithRepo()
+			entries := make([]RepoEntry, 0, repoCount)
+			for i := range repoCount {
+				name := fmt.Sprintf("acme/widgets%d", i)
+				entries = append(entries, RepoEntry{Name: name})
+				fc.FileContents[name+"/"+preset.OverlayPath] = []byte(overlay)
+				// An installed pipeline wrapper makes Status compare the
+				// installed scaffold with the pinned ref's templates.
+				for _, f := range installed {
+					fc.FileContents[name+"/"+f.Path] = f.Content
+				}
+				fc.Secrets[name+"/"+forge.SecretGitLabPollerToken] = true
+			}
+			m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitLab: &PlatformConfig{FullsendRef: ref, Repos: entries}}
+			m.Defaults.Config = mustManagedConfig(t, overlay)
+			upstream := gitlabUpstream(t)
+			upstream.Client.(*forge.FakeClient).Refs[shimOwner+"/"+shimRepo+"/tags/"+ref] = sha
+			upstream.Client.(*forge.FakeClient).FileContentsRef[schemaDeclKey(sha)] = []byte("4\n")
+			factory := &anonymousUpstreamFactory{
+				perForgeClientFactory: perForgeClientFactory{
+					clients: map[string]forge.Client{ForgeGitLab: fc},
+					errs:    map[string]error{ForgeGitHub: errors.New("no GitHub token found")},
+				},
+				anonymous: upstream,
+			}
+			result, err := Status(ctx, m, factory, 1, nil, DriftConfig{UpstreamRef: "release-sha", UpstreamTag: "v1.0.0"})
+			require.NoError(t, err)
+			for _, r := range result.Repos {
+				assert.Empty(t, r.Error)
+			}
+			return upstream.reads
+		}
+		one := status(t, 1)
+		assert.Greater(t, one, len(scaffoldGitLabPaths)-1, "the pinned templates are read")
+		assert.Equal(t, one, status(t, 4), "upstream reads do not grow with the repository count")
+	})
+
+	t.Run("a rate-limited anonymous fetch is reported as a rate limit", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Errors = map[string]error{"GetFileContentAtRef": rateLimitedError{}}
+		for _, forgeName := range []string{ForgeGitHub, ForgeGitLab} {
+			_, err := NewAnonymousRefResolver(fc).fetchScaffold(ctx, ref, sha, forgeName, nil, nil, false)
+			require.Error(t, err, forgeName)
+			assert.Contains(t, err.Error(), "GitHub rate-limited the unauthenticated lookup on fullsend-ai/fullsend", forgeName)
+			assert.Contains(t, err.Error(), "GH_TOKEN", forgeName)
+			assert.True(t, forge.IsRateLimited(err), forgeName)
+		}
+		// An authenticated resolver reports the raw fetch error.
+		_, err := NewRefResolver(fc).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "fetching GitHub shim template")
+	})
+
+	t.Run("only successes and not-found results are cached", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		rec := &upstreamRequestRecorder{Client: fc}
+		resolver := NewRefResolver(rec)
+		path := "some/file"
+		for range 2 {
+			_, err := resolver.GetFileContentAtRef(ctx, shimOwner, shimRepo, path, ref)
+			require.True(t, forge.IsNotFound(err))
+		}
+		assert.Equal(t, 1, rec.reads, "a missing file is read once")
+
+		fc.Errors = map[string]error{"GetFileContentAtRef": errors.New("connection reset")}
+		for range 2 {
+			_, err := resolver.GetFileContentAtRef(ctx, shimOwner, shimRepo, "other", ref)
+			require.Error(t, err)
+		}
+		assert.Equal(t, 3, rec.reads, "a transient failure is retried")
 	})
 }
