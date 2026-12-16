@@ -60,7 +60,7 @@ func TestMinimize_NothingStaleMinimizesNothing(t *testing.T) {
 
 // A merged result comment (#9335) carries the run's status marker and
 // terminal tag before the agent's own marker, so the plain prefix check
-// would never fold it; MarkerStartsLine matches the marker behind the
+// would never fold it; markerStartsLine matches the marker behind the
 // run's status preamble instead. A marker quoted mid-body — with or
 // without the preamble in front — still must not fold.
 func TestMinimize_FoldsMergedResultComments(t *testing.T) {
@@ -301,7 +301,7 @@ func TestMarkerStartsLine(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, MarkerStartsLine(tc.body, testMarker))
+			assert.Equal(t, tc.want, markerStartsLine(tc.body, testMarker))
 		})
 	}
 }
