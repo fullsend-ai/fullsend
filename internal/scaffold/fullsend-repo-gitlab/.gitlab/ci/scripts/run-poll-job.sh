@@ -131,6 +131,106 @@ fullsend_gate_curl \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "process_mode=${PROCESS_MODE}" > /dev/null 2>&1 || true
 
+# Cancel queued poll jobs of this mode (#10178). When the control runners
+# are busy, every schedule tick queues another poll pipeline behind this
+# mode's resource group, and each would later run a full poll cycle,
+# taking a runner slot, pulling the image and installing the CLI. One poll
+# covers everything from its mode's shared watermark (or Jira checkpoint)
+# up to the moment it runs, so a poll that starts now makes every poll of
+# this mode still queued redundant, whether it was created before or
+# after this one. This poll therefore cancels those jobs and does the
+# work itself. It does not instead exit in favour of a newer queued poll:
+# that poll cannot start until this job releases the resource group, and
+# then it waits for a runner again, so under sustained congestion no poll
+# would ever run.
+#
+# Only jobs that are still queued (created, waiting_for_resource or
+# pending) are cancelled, never running ones, so a long events discovery
+# still finishes. A job is matched by this mode's job name (the job is
+# named after its schedule description; see the rules in fullsend-poll.yml),
+# the pinned ref and a schedule-sourced pipeline other than this one. The
+# job is cancelled rather than its pipeline, so other jobs in the same
+# schedule pipeline are untouched. Dropping a queued poll cannot lose an
+# event: polls are safe to repeat (watermarks plus dispatched keys) and
+# this run, or the next schedule tick, covers the same window.
+#
+# Fails open: any API error, unexpected response or refused cancel (the
+# Poller may lack permission to cancel a pipeline on the protected ref) is
+# logged and the poll runs as before. Routed through fullsend_gate_curl
+# with the pinned API root and project ID, like the resource group call.
+fullsend_cancel_queued_poll_jobs() {
+  local _fs_job_name _fs_page _fs_body _fs_count _fs_found _fs_pair
+  local _fs_job_id _fs_pipeline_id _fs_cancelled=0
+  case "${FULLSEND_POLL_MODE:-events}" in
+    slash) _fs_job_name="fullsend slash poll" ;;
+    events) _fs_job_name="fullsend event poll" ;;
+    jira) _fs_job_name="fullsend jira poll" ;;
+    *) return 0 ;;
+  esac
+
+  # Collect every match before cancelling anything: a cancelled job leaves
+  # the queued scopes, which would shift later offset pages.
+  _fs_found=""
+  _fs_page=1
+  while :; do
+    if ! _fs_body=$(fullsend_gate_curl \
+      -H "PRIVATE-TOKEN: ${FULLSEND_JOB_TOKEN}" \
+      "${FULLSEND_PINNED_API_V4_URL}/projects/${FULLSEND_PINNED_PROJECT_ID}/jobs?scope%5B%5D=created&scope%5B%5D=waiting_for_resource&scope%5B%5D=pending&per_page=100&page=${_fs_page}"); then
+      echo "WARNING: could not list queued jobs; not cancelling queued ${FULLSEND_POLL_MODE:-events} polls" >&2
+      return 0
+    fi
+    if ! _fs_count=$(printf '%s' "${_fs_body}" | jq -e 'if type == "array" then length else error("not an array") end' 2>/dev/null); then
+      echo "WARNING: unexpected queued-jobs response; not cancelling queued ${FULLSEND_POLL_MODE:-events} polls" >&2
+      return 0
+    fi
+    # The status test repeats the scope filter so a server that ignores
+    # the scope can never get a running job cancelled.
+    if ! _fs_pair=$(printf '%s' "${_fs_body}" | jq -r \
+      --arg name "${_fs_job_name}" \
+      --arg ref "${FULLSEND_PINNED_REF}" \
+      --arg pipeline "${FULLSEND_PINNED_PIPELINE_ID}" \
+      '.[] | select(type == "object"
+          and .name == $name
+          and .ref == $ref
+          and (.status == "created" or .status == "waiting_for_resource" or .status == "pending")
+          and (.pipeline | type) == "object"
+          and .pipeline.source == "schedule"
+          and (.pipeline.id | tostring) != $pipeline)
+        | "\(.id) \(.pipeline.id)"
+        | select(test("^[0-9]+ [0-9]+$"))' 2>/dev/null); then
+      echo "WARNING: unexpected queued-jobs response; not cancelling queued ${FULLSEND_POLL_MODE:-events} polls" >&2
+      return 0
+    fi
+    if [ -n "${_fs_pair}" ]; then
+      _fs_found="${_fs_found}${_fs_pair}"$'\n'
+    fi
+    if [ "${_fs_count}" -lt 100 ] || [ "${_fs_page}" -ge 10 ]; then
+      break
+    fi
+    _fs_page=$((_fs_page + 1))
+  done
+
+  while read -r _fs_job_id _fs_pipeline_id; do
+    [ -n "${_fs_job_id}" ] || continue
+    if fullsend_gate_curl \
+      -X POST "${FULLSEND_PINNED_API_V4_URL}/projects/${FULLSEND_PINNED_PROJECT_ID}/jobs/${_fs_job_id}/cancel" \
+      -H "PRIVATE-TOKEN: ${FULLSEND_JOB_TOKEN}" > /dev/null 2>&1; then
+      echo "Cancelled queued ${FULLSEND_POLL_MODE:-events} poll job ${_fs_job_id} (pipeline ${_fs_pipeline_id}): superseded by pipeline ${FULLSEND_PINNED_PIPELINE_ID}"
+      _fs_cancelled=$((_fs_cancelled + 1))
+    else
+      # The gate already retried; a refusal that persists is most likely a
+      # missing permission that would refuse every other cancel too.
+      echo "WARNING: could not cancel queued ${FULLSEND_POLL_MODE:-events} poll job ${_fs_job_id} (pipeline ${_fs_pipeline_id}); leaving queued polls in place" >&2
+      break
+    fi
+  done <<< "${_fs_found}"
+  if [ "${_fs_cancelled}" -gt 0 ]; then
+    echo "Cancelled ${_fs_cancelled} queued ${FULLSEND_POLL_MODE:-events} poll job(s); running this poll"
+  fi
+  return 0
+}
+fullsend_cancel_queued_poll_jobs || true
+
 # Run the poller — dispatches pipelines directly via the GitLab API.
 # No child pipeline generation needed: the poller creates standalone
 # pipelines for each discovered event and logs clickable URLs. Uses
