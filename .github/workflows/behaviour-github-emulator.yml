@@ -48,8 +48,7 @@ env:
   # every scenario runs against. Bump on purpose, like an action pin.
   EMULATOR_REPO: fullsend-ai/github-emulator
   # Remove the workflow dispatch patch when this pin includes the fix.
-  EMULATOR_REF: 25587fbfc92d817ffdcf723f8cdcb4195e76b1af # 2026.12.10
-
+  EMULATOR_REF: 6738ee1e56a1acfde1f3f955e79f226255662543 # 2026.12.15
 jobs:
   behaviour-github-emulator:
     name: behaviour-github-emulator (${{ matrix.shard }})

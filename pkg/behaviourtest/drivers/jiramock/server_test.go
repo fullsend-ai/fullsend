@@ -101,6 +101,21 @@ func TestSearchSortsByUpdated(t *testing.T) {
 	}
 }
 
+func TestGetIssueReportsProjectFromKey(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	defer srv.Close()
+
+	state.AddIssue("OPS-42", nil)
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+
+	issue, err := client.GetIssue(context.Background(), "OPS-42")
+	require.NoError(t, err)
+	require.NotNil(t, issue.Fields.Project)
+	assert.Equal(t, "OPS", issue.Fields.Project.Key)
+}
+
 // An issue without labels is served with "labels": [], as Jira serves it,
 // not null.
 func TestIssueWithoutLabelsHasEmptyList(t *testing.T) {

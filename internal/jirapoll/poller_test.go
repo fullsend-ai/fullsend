@@ -76,11 +76,24 @@ type mockClient struct {
 	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
 	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
 
+	removedLabels  []string // one "KEY label" per RemoveIssueLabel call
+	removeLabelErr error    // returned by every RemoveIssueLabel call
+	// removeLabelHook, when set, answers RemoveIssueLabel instead of
+	// removeLabelErr.
+	removeLabelHook func(ctx context.Context) error
+	// recheckChangelog, when set, answers ListChangelogWithCompleteness,
+	// the read just before a refused label is removed, instead of
+	// changelog, so a test can change the history after the poller read it.
+	recheckChangelog func(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error)
+
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
 	// between reads.
 	getPropertyHook func(issueKey, propKey string)
+	// setPropertyHook, if set, runs at the start of each SetEntityProperty
+	// call, so a test can make a commit slow.
+	setPropertyHook func(issueKey, propKey string)
 }
 
 func newMockClient() *mockClient {
@@ -194,6 +207,9 @@ func (m *mockClient) GetEntityProperty(_ context.Context, issueKey, propKey stri
 }
 
 func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey string, value any) error {
+	if m.setPropertyHook != nil {
+		m.setPropertyHook(issueKey, propKey)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.propertySetCalls[issueKey]++
@@ -273,6 +289,21 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 	return nil, nil
 }
 
+func (m *mockClient) ListChangelogWithCompleteness(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error) {
+	if m.recheckChangelog != nil {
+		return m.recheckChangelog(ctx, key)
+	}
+	return m.changelog[key], true, nil
+}
+
+func (m *mockClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	m.removedLabels = append(m.removedLabels, issueIDOrKey+" "+label)
+	if m.removeLabelHook != nil {
+		return m.removeLabelHook(ctx)
+	}
+	return m.removeLabelErr
+}
+
 // labelAdd returns changelog entry id in which author adds label at t, the
 // way a person asks for an agent on Jira (ADR 0096).
 func labelAdd(id string, author jira.User, t time.Time, label string) jira.ChangelogEntry {
@@ -324,18 +355,24 @@ func TestNew(t *testing.T) {
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
 	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets = %v per label, %v in all; want the defaults 15s and 1m", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
+	}
 	if p.opts.FirstPollBackfillWindow != wantWindow {
 		t.Errorf("FirstPollBackfillWindow = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 	// A limit below zero gets the default too. Otherwise every read would
 	// start past its deadline, and a cycle would stop before its first issue.
 	// A window below zero would make a search Jira rejects, updated >= "--1h".
-	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour})
+	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour, RemoveLabelTimeout: -time.Second, RemoveLabelsTimeout: -time.Second})
 	if p.opts.MaxDispatchesPerCycle != wantMax {
 		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
 	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
 		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets below zero = %v per label, %v in all; want the defaults", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
 	}
 	if p.opts.FirstPollBackfillWindow != wantWindow {
 		t.Errorf("FirstPollBackfillWindow below zero = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
@@ -589,7 +626,7 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 			}
 			// A label event's key names the issue and the label, so the
 			// warning tells the operator which label to add again.
-			want := fmt.Sprintf("WARNING: skipping event label-PROJ-123-ready-for-triage-added-%d for issue PROJ-123: normalized event: ", now.Unix())
+			const want = "WARNING: skipping event label-PROJ-123-ready-for-triage-added-entry-50001 for issue PROJ-123: normalized event: "
 			if !strings.Contains(logBuf.String(), want) {
 				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
 			}
@@ -1980,6 +2017,22 @@ func TestDeduplicate(t *testing.T) {
 	unique := deduplicate(events)
 	if len(unique) != 2 {
 		t.Errorf("expected 2 unique events, got %d", len(unique))
+	}
+}
+
+func TestDeduplicateLabelChanges(t *testing.T) {
+	first := JiraEvent{
+		Type: "label_changed", IssueKey: "PROJ-1", UpdatedAt: time.Unix(10, 0),
+		ChangedLabel: "ready-to-code", LabelAction: "added", ChangelogID: "10",
+	}
+	again := first
+	again.ChangelogID = "12"
+
+	// Two copies of one entry count once. A different entry at the same
+	// timestamp is a separate request.
+	got := deduplicate([]JiraEvent{first, first, again})
+	if len(got) != 2 || got[0].ChangelogID != "10" || got[1].ChangelogID != "12" {
+		t.Errorf("deduplicated events = %+v, want entries 10 and 12", got)
 	}
 }
 

@@ -1594,27 +1594,66 @@ func (c *LiveClient) IsProtectedBranch(ctx context.Context, owner, repo, branch 
 	return rule != nil, nil
 }
 
+// gitlabProtectedAccess is one grant as GitLab reports it. The principal ID
+// fields are raw so a field reported as null can be told from an absent one:
+// GitLab withholds the ID of a principal the caller cannot see.
 type gitlabProtectedAccess struct {
-	ID           int  `json:"id"`
-	AccessLevel  int  `json:"access_level"`
-	UserID       *int `json:"user_id"`
-	GroupID      *int `json:"group_id"`
-	DeployKeyID  *int `json:"deploy_key_id"`
-	MemberRoleID int  `json:"member_role_id"`
+	ID                     int             `json:"id"`
+	AccessLevel            int             `json:"access_level"`
+	AccessLevelDescription string          `json:"access_level_description"`
+	UserID                 json.RawMessage `json:"user_id"`
+	GroupID                json.RawMessage `json:"group_id"`
+	DeployKeyID            json.RawMessage `json:"deploy_key_id"`
+	MemberRoleID           int             `json:"member_role_id"`
+}
+
+// gitlabRoleDescriptions are GitLab's human_access_levels labels, keyed by
+// access level. A role-based grant reports exactly this label. A grant to a
+// principal GitLab can show reports that principal's ID. A principal the
+// caller cannot see is reported with a null ID and the generic label "Group"
+// or "Deploy key" (gitlab-org/gitlab@95677df3), never its own name, so a
+// role label cannot come from a hidden principal. User IDs are never hidden.
+// Protected branches don't allow level 50 (Owner).
+var gitlabRoleDescriptions = map[int]string{
+	0:  "No one",
+	30: "Developers + Maintainers",
+	40: "Maintainers",
+	60: "Instance admins",
+}
+
+// rawID returns the ID in a raw principal field, or 0 when the field is
+// absent, null or unreadable.
+func rawID(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	var id int
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &id) != nil {
+		return 0
+	}
+	return id
+}
+
+// unresolvedPrincipal reports whether a grant that names no readable
+// principal ID nevertheless was made to a principal: its description is not
+// exactly GitLab's role label for that access level, compared
+// case-sensitively. A missing or empty description is unresolved too, because
+// GitLab always sends one.
+func (l gitlabProtectedAccess) unresolvedPrincipal() bool {
+	role, ok := gitlabRoleDescriptions[l.AccessLevel]
+	return !ok || l.AccessLevelDescription != role
 }
 
 func convertProtectedAccess(levels []gitlabProtectedAccess) []forge.ProtectedBranchAccess {
 	out := make([]forge.ProtectedBranchAccess, 0, len(levels))
 	for _, l := range levels {
 		a := forge.ProtectedBranchAccess{ID: l.ID, AccessLevel: l.AccessLevel, MemberRoleID: l.MemberRoleID}
-		if l.UserID != nil {
-			a.UserID = *l.UserID
+		for _, f := range []struct {
+			raw json.RawMessage
+			dst *int
+		}{{l.UserID, &a.UserID}, {l.GroupID, &a.GroupID}, {l.DeployKeyID, &a.DeployKeyID}} {
+			*f.dst = rawID(f.raw)
 		}
-		if l.GroupID != nil {
-			a.GroupID = *l.GroupID
-		}
-		if l.DeployKeyID != nil {
-			a.DeployKeyID = *l.DeployKeyID
+		if a.UserID == 0 && a.GroupID == 0 && a.DeployKeyID == 0 && a.MemberRoleID == 0 {
+			a.UnresolvedPrincipal = l.unresolvedPrincipal()
 		}
 		out = append(out, a)
 	}
@@ -1636,19 +1675,32 @@ func userHasProtectedBranchAccess(rule *forge.ProtectedBranchRule, userID int) b
 }
 
 type gitlabProtectedBranchRaw struct {
-	Name                  string                  `json:"name"`
-	PushAccessLevels      []gitlabProtectedAccess `json:"push_access_levels"`
-	MergeAccessLevels     []gitlabProtectedAccess `json:"merge_access_levels"`
-	UnprotectAccessLevels []gitlabProtectedAccess `json:"unprotect_access_levels"`
+	Name string `json:"name"`
+	// Push and merge lists are pointers so an omitted or null list (nil) is
+	// told apart from an explicitly empty one.
+	PushAccessLevels      *[]gitlabProtectedAccess `json:"push_access_levels"`
+	MergeAccessLevels     *[]gitlabProtectedAccess `json:"merge_access_levels"`
+	UnprotectAccessLevels []gitlabProtectedAccess  `json:"unprotect_access_levels"`
 }
 
 func (raw gitlabProtectedBranchRaw) toRule() *forge.ProtectedBranchRule {
-	return &forge.ProtectedBranchRule{
-		Name:                  raw.Name,
-		PushAccessLevels:      convertProtectedAccess(raw.PushAccessLevels),
-		MergeAccessLevels:     convertProtectedAccess(raw.MergeAccessLevels),
-		UnprotectAccessLevels: convertProtectedAccess(raw.UnprotectAccessLevels),
+	rule := &forge.ProtectedBranchRule{
+		Name:                     raw.Name,
+		PushAccessLevelsMissing:  raw.PushAccessLevels == nil,
+		MergeAccessLevelsMissing: raw.MergeAccessLevels == nil,
+		UnprotectAccessLevels:    convertProtectedAccess(raw.UnprotectAccessLevels),
 	}
+	if raw.PushAccessLevels != nil {
+		rule.PushAccessLevels = convertProtectedAccess(*raw.PushAccessLevels)
+	} else {
+		rule.PushAccessLevels = convertProtectedAccess(nil)
+	}
+	if raw.MergeAccessLevels != nil {
+		rule.MergeAccessLevels = convertProtectedAccess(*raw.MergeAccessLevels)
+	} else {
+		rule.MergeAccessLevels = convertProtectedAccess(nil)
+	}
+	return rule
 }
 
 // GetProtectedBranch returns push/merge access levels for a protected
@@ -1694,11 +1746,15 @@ func mergeProtectedBranchRules(branch string, exact *forge.ProtectedBranchRule, 
 		merged.Name = wildcards[0].Name
 	}
 	if exact != nil {
+		merged.PushAccessLevelsMissing = merged.PushAccessLevelsMissing || exact.PushAccessLevelsMissing
+		merged.MergeAccessLevelsMissing = merged.MergeAccessLevelsMissing || exact.MergeAccessLevelsMissing
 		merged.PushAccessLevels = append(merged.PushAccessLevels, exact.PushAccessLevels...)
 		merged.MergeAccessLevels = append(merged.MergeAccessLevels, exact.MergeAccessLevels...)
 		merged.UnprotectAccessLevels = append(merged.UnprotectAccessLevels, exact.UnprotectAccessLevels...)
 	}
 	for _, w := range wildcards {
+		merged.PushAccessLevelsMissing = merged.PushAccessLevelsMissing || w.PushAccessLevelsMissing
+		merged.MergeAccessLevelsMissing = merged.MergeAccessLevelsMissing || w.MergeAccessLevelsMissing
 		merged.PushAccessLevels = append(merged.PushAccessLevels, w.PushAccessLevels...)
 		merged.MergeAccessLevels = append(merged.MergeAccessLevels, w.MergeAccessLevels...)
 		merged.UnprotectAccessLevels = append(merged.UnprotectAccessLevels, w.UnprotectAccessLevels...)

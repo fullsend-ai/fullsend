@@ -148,10 +148,17 @@ func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // labelAuthorClient is the Jira client with the author of chosen changelog
 // entries replaced: jiramock records every label change as changer-001,
-// and the scenario needs label changes by other accounts.
+// and the scenario needs label changes by other accounts. It also records
+// each label the poller removes, as jiramock does not apply the removal.
 type labelAuthorClient struct {
 	*jira.LiveClient
 	authors map[string]jira.User // changelog entry ID → author
+	removed *[]string            // "KEY label" per RemoveIssueLabel call
+}
+
+func (c labelAuthorClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	*c.removed = append(*c.removed, issueIDOrKey+" "+label)
+	return c.LiveClient.RemoveIssueLabel(ctx, issueIDOrKey, label)
 }
 
 func (c labelAuthorClient) ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error) {
@@ -247,7 +254,7 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 		host:      host,
 		configDir: configDir,
 		state:     state,
-		client:    labelAuthorClient{LiveClient: client, authors: map[string]jira.User{}},
+		client:    labelAuthorClient{LiveClient: client, authors: map[string]jira.User{}, removed: &[]string{}},
 		requests:  requests,
 		matcher:   matcher,
 		pipelines: &recordingPipelineDispatcher{},
@@ -481,10 +488,13 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 			assert.Empty(t, l.mustPoll(t), "typed commands must not dispatch on Jira")
 
 			// 4. A user without a project role asks for code by removing
-			// ready-to-code and adding it back. Nothing dispatches.
+			// ready-to-code and adding it back. Nothing dispatches, and
+			// the poller asks Jira to remove the label (ADR 0096).
 			l.unlabel(lifecycleOutsider, "Outside User", "ready-to-code")
 			l.label(lifecycleOutsider, "Outside User", "ready-to-code")
 			assert.Empty(t, l.mustPoll(t), "a label added by a user without a project role must not dispatch")
+			assert.Equal(t, []string{lifecycleIssueKey + " ready-to-code"}, *l.client.removed,
+				"the poller must ask Jira to remove the label of a refused request")
 
 			// 5. A developer removes ready-to-code and adds it back: code
 			// dispatches. On GitLab the first pipeline creation fails: the

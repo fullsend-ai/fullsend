@@ -173,21 +173,109 @@ func TestPrepare_PreflightUsesRestrictivePolicy(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "the policy file is removed after the preflight")
 }
 
-// A public image is pulled by the gateway into its own store during the
-// preflight, so prepare pulls nothing locally.
-func TestPrepare_PublicImageIsLeftToGateway(t *testing.T) {
-	fake, _, _ := setupImagePull(t)
-	sb := stubPrepareSandbox(t)
-	dir := writePrepareFixture(t, "image: "+prepareTestImage)
+// unsetPrepareRegistryCredentials clears every variable a registry
+// credential could come from, so no credential applies to any image.
+func unsetPrepareRegistryCredentials(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{workflowTokenEnv, "GH_TOKEN", "GITHUB_TOKEN", "CI_REGISTRY", "CI_REGISTRY_USER", "CI_REGISTRY_PASSWORD"} {
+		t.Setenv(name, "")
+	}
+}
 
-	res, progress, err := runPrepareJSON(t, prepareOpts(dir))
+// With no registry credential — a public image, or no token — prepare pulls
+// the image into the local Podman store without one, once, before the
+// preflight, so a cold runner does not pull it inside the sandbox-create
+// wait (#10537).
+func TestPrepare_PublicImagePulledWithoutCredential(t *testing.T) {
+	for name, image := range map[string]string{
+		"image on another registry": prepareTestImage,
+		"ghcr.io image, no token":   privateImage,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, _, _ := setupImagePull(t)
+			unsetPrepareRegistryCredentials(t)
+			sb := stubPrepareSandbox(t)
+
+			res, progress, err := runPrepareJSON(t, prepareOpts(writePrepareFixture(t, "image: "+image)))
+
+			require.NoError(t, err)
+			assert.True(t, res.OK)
+			require.Equal(t, [][]string{{"image", "exists", image}, {"pull", "--quiet", image}}, fake.calls,
+				"one pull, with no auth file")
+			assert.Empty(t, fake.authFiles)
+			assert.Equal(t, prepareImageReady, res.Images[0].Status)
+			assert.Equal(t, "no registry credential applies; pulled into the local Podman store without one; the preflight sandbox started from it, so the gateway has pulled it",
+				res.Images[0].Detail)
+			assert.Contains(t, progress, "Pulled sandbox image "+image)
+			assert.Equal(t, []string{image}, sb.images, "the preflight runs after the pull")
+		})
+	}
+}
+
+// A public image already in the local Podman store is not pulled again.
+func TestPrepare_PublicImageAlreadyPresentIsNotPulled(t *testing.T) {
+	fake, _, _ := setupImagePull(t)
+	unsetPrepareRegistryCredentials(t)
+	fake.respond("image", "", nil) // already present
+	sb := stubPrepareSandbox(t)
+
+	res, _, err := runPrepareJSON(t, prepareOpts(writePrepareFixture(t, "image: "+prepareTestImage)))
 
 	require.NoError(t, err)
-	assert.Empty(t, fake.calls, "no local pull for an image the gateway can pull itself")
+	assert.Equal(t, [][]string{{"image", "exists", prepareTestImage}}, fake.calls, "no redundant pull")
 	assert.Equal(t, prepareImageReady, res.Images[0].Status)
-	assert.Contains(t, res.Images[0].Detail, "no registry credential applies")
-	assert.Contains(t, progress, "gateway pulls the image into its own image store")
-	assert.Equal(t, []string{prepareTestImage}, sb.images)
+	assert.Equal(t, "already in the local Podman store; the preflight sandbox started from it, so the gateway has pulled it", res.Images[0].Detail)
+	assert.Len(t, sb.created, 1)
+}
+
+// A failed pull without a credential is a warning naming the image; the
+// preflight still runs and alone decides whether the image is ready.
+func TestPrepare_PublicImagePullFailureIsLeftToPreflight(t *testing.T) {
+	for name, tc := range map[string]struct {
+		out        string
+		createErr  error
+		wantStatus string
+		wantWarn   string
+	}{
+		"preflight passes": {out: "Error: dial tcp: lookup quay.io: no such host", wantStatus: prepareImageReady, wantWarn: "no such host"},
+		"preflight fails":  {createErr: errors.New("sandbox \"x\" not ready after 42s"), wantStatus: prepareImageUnverified, wantWarn: "exit status 125"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, _, _ := setupImagePull(t)
+			unsetPrepareRegistryCredentials(t)
+			fake.respond("pull", tc.out, errors.New("exit status 125"))
+			sb := stubPrepareSandbox(t)
+			sb.createErr = tc.createErr
+
+			res, progress, err := runPrepareJSON(t, prepareOpts(writePrepareFixture(t, "image: "+prepareTestImage)))
+
+			assert.Equal(t, tc.createErr == nil, err == nil)
+			assert.Equal(t, []string{"image", "pull"}, fake.subcommands())
+			assert.Contains(t, progress, "pulling "+prepareTestImage+" without a registry credential failed")
+			assert.Contains(t, progress, tc.wantWarn)
+			assert.Equal(t, tc.wantStatus, res.Images[0].Status, "the preflight decides, not the local pull")
+			assert.Contains(t, res.Images[0].Detail, "the local pull without one did not complete")
+			assert.Len(t, sb.created, 1, "the preflight still runs")
+		})
+	}
+}
+
+// Without podman, the pull without a credential is skipped with a warning
+// and the preflight still runs.
+func TestPrepare_PublicImagePodmanMissingIsLeftToPreflight(t *testing.T) {
+	fake, _, _ := setupImagePull(t)
+	unsetPrepareRegistryCredentials(t)
+	imagePullLookPathFn = func(string) (string, error) { return "", errors.New("not found") }
+	sb := stubPrepareSandbox(t)
+
+	res, progress, err := runPrepareJSON(t, prepareOpts(writePrepareFixture(t, "image: "+prepareTestImage)))
+
+	require.NoError(t, err)
+	assert.Empty(t, fake.calls)
+	assert.Contains(t, progress, "podman not found; the sandbox gateway will pull "+prepareTestImage)
+	assert.Equal(t, prepareImageReady, res.Images[0].Status)
+	assert.Contains(t, res.Images[0].Detail, "the local pull without one did not complete")
+	assert.Len(t, sb.created, 1)
 }
 
 func TestPrepare_PullsGHCRImageWithWorkflowToken(t *testing.T) {
@@ -300,8 +388,8 @@ func TestPrepare_PullsGHCRImageWithoutWorkflowTokenVariable(t *testing.T) {
 	}
 }
 
-// Without any workflow credential the private image is left to the gateway.
-func TestPrepare_NoWorkflowCredentialLeavesPrivateImageToGateway(t *testing.T) {
+// Without any workflow credential the image is pulled without one.
+func TestPrepare_NoWorkflowCredentialPullsWithoutAuthFile(t *testing.T) {
 	fake, _, _ := setupImagePull(t)
 	stubPrepareSandbox(t)
 	t.Setenv(workflowTokenEnv, "")
@@ -310,7 +398,8 @@ func TestPrepare_NoWorkflowCredentialLeavesPrivateImageToGateway(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, prepareImageReady, res.Images[0].Status)
-	assert.Empty(t, fake.calls)
+	assert.Equal(t, [][]string{{"image", "exists", privateImage}, {"pull", "--quiet", privateImage}}, fake.calls)
+	assert.Empty(t, fake.authFiles)
 }
 
 func TestPrepare_MalformedActionsTokenIsWarnedAndNotUsed(t *testing.T) {
@@ -323,7 +412,8 @@ func TestPrepare_MalformedActionsTokenIsWarnedAndNotUsed(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, prepareImageReady, res.Images[0].Status)
-	assert.Empty(t, fake.calls)
+	assert.Equal(t, []string{"image", "pull"}, fake.subcommands())
+	assert.Empty(t, fake.authFiles, "the malformed token is not used for the pull")
 	assert.Contains(t, progress, "GH_TOKEN has an unexpected format")
 	assert.NotContains(t, progress, "not a token;")
 }

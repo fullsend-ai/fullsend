@@ -46,7 +46,8 @@ var updatedOrderRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(?:\s+(asc|des
 // starts equal to created; the activity helpers move it forward as Jira
 // does, while entity property calls leave it alone. An issue without
 // labels is served with an empty list, as Jira Cloud was observed serving it
-// (checked 2026-11-01).
+// (checked 2026-11-01). The issue reports the project its key names, as
+// Jira reports an issue's project.
 func (s *State) AddIssue(key string, labels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,12 +59,14 @@ func (s *State) AddIssue(key string, labels []string) {
 	s.nextID++
 	id := strconv.Itoa(s.nextID + 10000)
 	created := time.Now().Add(-1 * time.Hour).Format(jiraTimeLayout)
+	project, _, _ := strings.Cut(key, "-")
 
 	s.issues[key] = &jira.Issue{
 		ID:  id,
 		Key: key,
 		Fields: jira.IssueFields{
 			Summary: "Test issue " + key,
+			Project: &jira.ProjectRef{Key: project},
 			Status: jira.Status{
 				Name:           "Open",
 				StatusCategory: jira.StatusCategory{Key: "new"},

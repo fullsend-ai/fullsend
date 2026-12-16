@@ -193,18 +193,19 @@ reported as drift and reactivated only when `--reactivate-schedules` is
 passed; the GitLab webhook fast path — a trigger token, webhook secret, and
 project webhook, provisioned only once the dispatcher template defines a
 runnable dispatcher job that admits trigger pipelines and its scripts are on
-the default branch, the default branch is protected and is the project's only
-protected-branch rule (the trigger token is project-wide, so other protected
-refs are not isolated), no other root job or include is admitted to trigger
-pipelines (user-owned jobs are never rewritten: add rules that reject
-`$CI_PIPELINE_SOURCE == "trigger"` to them), and `no_one_allowed` is verified
-— if default-branch protection disappears, or any of the last three stops
-holding or cannot be verified, converge revokes the fullsend-managed trigger
-tokens and deletes the fullsend-owned webhook instead of leaving the
-credential live, with credential-variable protection drift and pending
-superseded-token revocations repaired and hooks fullsend does not own left
-untouched; GitLab pipeline-variable override-role inspection — typed
-pipeline-input dispatch activation fails closed unless the project already has
+the default branch, the default branch is protected, no other
+protected-branch rule may admit the trigger token's owner (the trigger token
+is project-wide, so other protected refs are not isolated), no other root
+job or include is admitted to trigger pipelines (user-owned jobs are never
+rewritten: add rules that reject `$CI_PIPELINE_SOURCE == "trigger"` to them),
+and `no_one_allowed` is verified — if default-branch protection disappears,
+or any of the last three stops holding or cannot be verified, converge
+revokes the fullsend-managed trigger tokens and deletes the fullsend-owned
+webhook instead of leaving the credential live, with credential-variable
+protection drift and pending superseded-token revocations repaired and
+hooks fullsend does not own left untouched; GitLab pipeline-variable
+override-role inspection — typed pipeline-input dispatch activation fails
+closed unless the project already has
 `ci_pipeline_variables_minimum_override_role=no_one_allowed`; runnable typed
 templates are never delivered before that setting is verified, even with
 `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced`; a legacy variable-based
@@ -348,6 +349,7 @@ For organizations that separate GCP and GitHub responsibilities across teams, fu
 | Platform Admin | `fullsend repos uninstall <repos...>` | Tear down fullsend from repos and remove from manifest |
 | Fleet Admin | `fullsend repos status` | Compare manifest against actual per-repo state: detect missing or drifted components, ref drift, scaffold content drift, declared configuration-preset drift, an existing `.fullsend/config.base.yaml` with no resolved preset, managed `.fullsend/config.yaml` drift and markerless-overlay adoption (both layers are checked before first install too), `vendored-assets` drift (stale assets from an earlier vendored install, see [Turning vendoring off](../../cli/repos.md#turning-vendoring-off)), GitLab `protected-ref-pipeline` drift, and GitLab `gitlab-webhook` drift (webhook fast-path readiness) |
 | Fleet Admin | `fullsend repos set <path> <value>` | Set or remove (`--unset <path>`) any field in the manifest: defaults, forge sections, repository entries, and nested `config` fields. Replaces the removed `repos set-default` |
+| Fleet Admin | `fullsend repos migrate-tracker` | Preview, or with `--write` apply, the move of legacy `tracker` settings in the manifest to `connections` and `entity_sources` (see [`repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker)) |
 
 | Developer | `fullsend agent new <name>` | Generate a complete custom agent and register it |
 | Developer | `fullsend agent add <url-or-path>` | Register an agent in config (URL auto-pinned to commit SHA) |
@@ -515,6 +517,14 @@ On the Kubernetes executor, `tls-ca-file` is still the contract. How the PEM get
 If `CI_SERVER_TLS_CA_FILE` is set but the file is missing, unreadable, or not a PEM certificate bundle, the job and the Go client fail with a diagnostic naming that variable. Leave it unset on public-CA instances (including gitlab.com).
 
 Local `fullsend poll` / `fullsend run --forge gitlab` against a private-CA instance can set `CI_SERVER_TLS_CA_FILE` to a readable PEM path; the GitLab client will append it to the system pool.
+
+### Git settings every job clears
+
+GitLab exports every project, group, instance and trigger CI/CD variable into each job, so a job script cannot assume git's environment is clean. Every agent, poll and dispatcher job therefore clears, when it pins its job identity, the Git settings that can turn off TLS verification or admit another CA, point git at an askpass program or helper directory that receives the job token, or print the token or the fetched pack. Every job Git call uses HTTPS, so the SSH transport settings (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`) are not on the list. [`pin-ci-job-identity.sh`](https://github.com/fullsend-ai/fullsend/blob/main/internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/pin-ci-job-identity.sh) holds the list, and the job log names (never the values of) any of them the runner had set.
+
+A runner that reached a self-signed GitLab through `GIT_SSL_NO_VERIFY`, a CA directory in `GIT_SSL_CAPATH`, or an `http.sslCAInfo` in a config file named by `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` should trust its CA through `tls-ca-file` and `CI_SERVER_TLS_CA_FILE`, as described above, or the runner image's system trust store instead. A CA in the system trust store, or a private CA through `tls-ca-file`, keeps working everywhere. `http.sslCAInfo` in `~/.gitconfig` or `/etc/gitconfig` applies to the trusted-config fetch but not to the fix stage's merge request source fetch, which reads no Git config files.
+
+**Known limitation:** because the job clears `GIT_CONFIG_GLOBAL`, a runner that sets it to a config file it relies on, such as one that defines a credential helper or `safe.directory`, makes the trusted-config fetch fail (for example with an authentication or "dubious ownership" error); the job stops and nothing leaks.
 
 ### Sandbox hosts
 

@@ -672,6 +672,7 @@ func LoadManifest(ctx context.Context, pathOrURL string) (*Manifest, error) {
 	if sourceRemote {
 		m.sourceURL = sanitizeManifestSource(pathOrURL)
 	}
+	warnManifestLegacyTracker(&m, pathOrURL)
 
 	return &m, nil
 }
@@ -2291,7 +2292,9 @@ func validateConfigSource(field, source string) error {
 	if strings.HasPrefix(strings.ToLower(source), "https://") {
 		u, err := url.Parse(source)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("%s must be a valid HTTPS URL or local file path, got %q", field, source)
+			// The source is not echoed: a malformed URL may carry userinfo,
+			// query, or fragment credentials that cannot be redacted reliably.
+			return fmt.Errorf("%s must be a valid HTTPS URL or local file path", field)
 		}
 		return nil
 	}

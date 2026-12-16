@@ -320,6 +320,7 @@ func TestBuildScaffoldFiles_UpstreamRepo(t *testing.T) {
 func TestConverge_FullsendRepo(t *testing.T) {
 	const forkSHA = "3333333333333333333333333333333333333333"
 	fc := newFakeClientForBatch("acme/api")
+	serveGitHubScaffold(fc, testForkRepo, "v1.2.3")
 	fc.Refs["myorg/fullsend-fork/tags/v1.2.3"] = forkSHA
 	m := newConvergeManifest("acme/api")
 	m.GitHub.FullsendRef = "v1.2.3"
@@ -384,6 +385,7 @@ func TestConverge_FullsendRepo(t *testing.T) {
 func TestConverge_FullsendRepoRewritesCanonicalCallers(t *testing.T) {
 	const forkSHA = "4444444444444444444444444444444444444444"
 	fc := newFakeClientForBatch("acme/api")
+	serveGitHubScaffold(fc, testForkRepo, "v1.2.3")
 	markFullyInstalled(fc, "acme", "api")
 	fc.Refs["myorg/fullsend-fork/tags/v1.2.3"] = forkSHA
 	canonical, err := BuildScaffoldFiles(InstallConfig{
@@ -453,6 +455,7 @@ func TestConverge_FullsendRepoTagMatchingRelease(t *testing.T) {
 	const canonicalSHA = "2222222222222222222222222222222222222222"
 	const forkSHA = "6666666666666666666666666666666666666666"
 	fc := newFakeClientForBatch("acme/api")
+	serveGitHubScaffold(fc, testForkRepo, "v1.2.3")
 	fc.Refs["myorg/fullsend-fork/tags/v1.2.3"] = forkSHA
 	m := newConvergeManifest("acme/api")
 	m.GitHub.FullsendRef = "v1.2.3"

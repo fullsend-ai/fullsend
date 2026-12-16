@@ -25,6 +25,22 @@ docs/.vitepress/cache/
 docs/.vitepress/.temp/
 docs/.vitepress/dist/
 coverage.out
+# Go build/test artifacts (cover*.out: make test leaves these on failure)
+*.exe
+*.test
+cover*.out
+coverage.txt
+# TypeScript/JavaScript
+*.tsbuildinfo
+*.js.map
+# Python
+*.egg-info/
+.mypy_cache/
+# Editor/OS noise
+*.log
+*.swp
+*.swo
+.DS_Store
 # make wasm-build output (also built by make mint-cf-worker-test).
 cmd/mint-wasm/mint.wasm
 # QualityFlow working directory; nothing under it belongs in a commit.

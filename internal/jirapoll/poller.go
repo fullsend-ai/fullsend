@@ -88,6 +88,12 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.IssueTimeLimit <= 0 {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
+	if opts.RemoveLabelTimeout <= 0 {
+		opts.RemoveLabelTimeout = 15 * time.Second
+	}
+	if opts.RemoveLabelsTimeout <= 0 {
+		opts.RemoveLabelsTimeout = time.Minute
+	}
 	if opts.TargetForge == TargetForgeGitLab && opts.DispatchTimeLimit <= 0 {
 		opts.DispatchTimeLimit = 5 * time.Minute
 	}
@@ -110,6 +116,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// (see Step 4). Direct GitHub dispatch and the checkpoint commit use ctx.
 	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
+	readEnd, _ := readCtx.Deadline()
 
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
@@ -480,6 +487,7 @@ reading:
 	// the next cycle re-detects the same activity and emits duplicates,
 	// which should not masquerade as a clean run.
 	var advanceErrors, advanceAttempts int
+	var committed []pendingCheckpoint
 	for _, pc := range pending {
 		if pc.t.IsZero() || pc.dispatchFailed {
 			continue
@@ -488,8 +496,15 @@ reading:
 		if err := p.advanceLastCheck(ctx, pc.issueKey, pc.t); err != nil {
 			log.Printf("WARNING: advancing lastCheck for %s: %v", pc.issueKey, err)
 			advanceErrors++
+			continue
 		}
+		committed = append(committed, pc)
 	}
+	// The removals stop RemoveLabelsTimeout after the reading budget at the
+	// latest, so they take at most that much of the time ADR 0085 leaves the
+	// poll job after reading, and none of it once sending the records and
+	// committing the checkpoints have used it.
+	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
@@ -584,6 +599,10 @@ type pendingCheckpoint struct {
 	eventsInvalid     int              // events skipped because they failed validation
 	eventsMatchErrors int              // events dropped because matcher.Match errored
 	unmatched         []unmatchedEvent // request-like events that matched no agent
+
+	// Label requests the matcher refused. Run removes their labels after
+	// it commits t, and not at all when it does not commit t.
+	refusedLabels []refusedLabel
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -939,7 +958,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		return pc, nil
 	}
 
-	// Deduplicate.
+	// A later change by a bot or by fullsend itself supersedes a refused
+	// request, so record each label's last change before filtering events.
+	lastChange := lastLabelChangeIDs(result.events)
 	events := deduplicate(result.events)
 
 	// Filter bot events (app accounts, automation display names, and
@@ -1048,6 +1069,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			// feeds the no-match warning.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
+				if lastChange[event.ChangedLabel] == event.ChangelogID {
+					p.noteRefusal(&pc, &ne, event.ChangelogID)
+				}
 			}
 			for _, record := range matched {
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})

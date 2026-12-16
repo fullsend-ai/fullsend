@@ -34,7 +34,8 @@ const fixBudgetLabelPrefix = "fullsend-fix-budget/"
 
 // fixBudgetLabelPrefixCanonical is the ADR 0103 spelling of the same
 // control. Readers accept both before writers switch, so a budget set with
-// either name reaches this gate; BoundTransportLabels reserves both.
+// either name reaches this gate. BoundTransportLabels keeps the smallest
+// valid budget across both spellings, not two copies of the same N.
 const fixBudgetLabelPrefixCanonical = "fs:fix:budget/"
 
 // fixCapReachedMarker identifies the poller's "bot fix cap reached" note,
