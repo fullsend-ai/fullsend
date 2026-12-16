@@ -408,24 +408,37 @@ func TestCollectGitLabUpgradeTemplates_IncludesPipelineWrapper(t *testing.T) {
 
 // Upgrading fullsend_ref re-renders the runner image tag in the same set of
 // upgrade templates, so a ref upgrade moves the image with the CLI (#8865).
+// Control jobs move the slim control image the same way (#9527).
 func TestCollectGitLabUpgradeTemplates_RendersRunnerImageForTarget(t *testing.T) {
-	files, err := collectGitLabUpgradeTemplates(nil, nil, "deadbeef1234567890abcdef1234567890abcdef", "v0.51.0")
-	if err != nil {
-		t.Fatalf("collectGitLabUpgradeTemplates: %v", err)
-	}
-	want := "name: " + scaffold.RunnerImageRepository + ":0.51.0\n"
-	seen := 0
-	for _, f := range files {
-		switch f.Path {
-		case fullsendAgentTemplatePath, fullsendPollTemplatePath, fullsendDispatcherTemplatePath:
+	for _, tc := range []struct{ ref, tag, controlRepo string }{
+		{"v0.60.0", "0.60.0", scaffold.ControlImageRepository},
+		// A target that predates the control image has none to run, so its
+		// control jobs keep the runner image.
+		{"v0.51.0", "0.51.0", scaffold.RunnerImageRepository},
+	} {
+		files, err := collectGitLabUpgradeTemplates(nil, nil, "deadbeef1234567890abcdef1234567890abcdef", tc.ref)
+		if err != nil {
+			t.Fatalf("collectGitLabUpgradeTemplates: %v", err)
+		}
+		seen := 0
+		for _, f := range files {
+			var want string
+			switch f.Path {
+			case fullsendAgentTemplatePath:
+				want = "name: " + scaffold.RunnerImageRepository + ":" + tc.tag + "\n"
+			case fullsendPollTemplatePath, fullsendDispatcherTemplatePath:
+				want = "name: " + tc.controlRepo + ":" + tc.tag + "\n"
+			default:
+				continue
+			}
 			seen++
 			if !strings.Contains(string(f.Content), want) {
-				t.Errorf("%s: want runner image %q", f.Path, want)
+				t.Errorf("%s (%s): want image %q", f.Path, tc.ref, want)
 			}
 		}
-	}
-	if seen != 3 {
-		t.Errorf("expected agent, poll, and dispatcher templates, saw %d", seen)
+		if seen != 3 {
+			t.Errorf("expected agent, poll, and dispatcher templates, saw %d", seen)
+		}
 	}
 }
 

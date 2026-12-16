@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -146,7 +147,7 @@ trigger: |
 	stubJiraBuiltins(t, map[string]string{})
 	m, err := newCELMatcher(context.Background(), dir)
 	require.NoError(t, err)
-	records, err := m.Match(context.Background(), jiraLabelAddedEvent(normevent.RoleWrite))
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite))
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, "code", records[0].Agent)
@@ -668,16 +669,29 @@ func TestCELMatcher_PerHarnessRoleThreshold(t *testing.T) {
 	}
 }
 
-func jiraLabelAddedEvent(role normevent.ActorRole) *normevent.Event {
-	return &normevent.Event{
-		Repo:   "acme/platform",
-		Source: normevent.Source{System: normevent.SystemJira, RawType: "changelog", RawAction: "updated"},
-		Entity: normevent.Entity{Kind: normevent.EntityWorkItem, ID: 10042, Key: "PROJ-123"},
-		Transition: normevent.Transition{
-			Kind:  normevent.TransitionLabelChanged,
-			Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"},
-		},
-		Actor: normevent.Actor{ID: "557058:abc", Kind: normevent.ActorHuman, Role: role},
+// jiraLabelAddedEvent returns the Jira poll adapter's label-added example
+// (jira-label-added.json) with label as the added label, both in the
+// transition and in the work item's labels, and role as the actor's role.
+func jiraLabelAddedEvent(t *testing.T, label string, role normevent.ActorRole) *normevent.Event {
+	t.Helper()
+	ev := loadExampleEvent(t, "jira-label-added.json")
+	i := slices.Index(ev.State.Labels, ev.Transition.Label.Name)
+	require.GreaterOrEqual(t, i, 0, "the example's labels include the added label")
+	ev.State.Labels[i] = label
+	ev.Transition.Label.Name = label
+	ev.Actor.Role = role
+	return ev
+}
+
+func TestJiraLabelAddedEvent_IsValid(t *testing.T) {
+	// The poller skips an event that fails validation before the matcher
+	// sees it, so the label-added events these tests match must be valid.
+	for _, role := range []normevent.ActorRole{normevent.RoleNone, normevent.RoleTriage, normevent.RoleWrite} {
+		ev := jiraLabelAddedEvent(t, "ready-to-code", role)
+		require.NoError(t, ev.Validate(), role)
+		assert.Equal(t, role, ev.Actor.Role)
+		assert.Equal(t, "ready-to-code", ev.Transition.Label.Name)
+		assert.Contains(t, ev.State.Labels, "ready-to-code")
 	}
 }
 
@@ -698,19 +712,19 @@ func TestCELMatcher_JiraLabelRule(t *testing.T) {
 	}
 
 	noEntry := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}}
-	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"no jira entry: the role threshold applies")
-	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleTriage)))
-	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleWrite)))
+	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)))
+	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite)))
 
 	editors := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira}}
-	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"jira entry with labels: jira_editors (default): any label author dispatches")
 
 	for _, labels := range []string{config.JiraLabelsAllowlist, config.JiraLabelsProjectRoles} {
 		m := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira, Labels: labels}}
-		assert.Empty(t, agents(m, jiraLabelAddedEvent(normevent.RoleNone)), labels)
-		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(normevent.RoleTriage)), labels)
+		assert.Empty(t, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)), labels)
+		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)), labels)
 	}
 }
 

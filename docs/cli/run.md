@@ -666,8 +666,10 @@ The marker is the single `fullsend:work-item` HTML comment under the last
 exposed `### Post-script verification` heading, as written by the code
 agent. Its `url` ends in `/browse/<key>`; for a Jira site with a context path,
 such as `https://jira.example.com/jira`, the path must be exactly the
-configured base path followed by `/browse/<key>`. Examples in Markdown code are
-ignored. The canonical configuration
+configured base path followed by `/browse/<key>`. HTTPS URLs may include an
+explicit port. An omitted port and `:443` identify the same site; other ports
+must match the trusted connection exactly. Empty or out-of-range ports are
+invalid. Examples in Markdown code are ignored. The canonical configuration
 resolver supports legacy `tracker.jira` and explicit `connections.jira`,
 including their base/overlay composition.
 

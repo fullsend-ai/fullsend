@@ -82,7 +82,7 @@ fi
 		output := filepath.Join(t.TempDir(), "outputs")
 		cmd := exec.Command("bash", "-c", steps["Clone fullsend at ref for source build"].Run)
 		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "RUNNER_TEMP="+dir, "GITHUB_OUTPUT="+output,
-			"SOURCE_REF=0123456789012345678901234567890123456789", "GH_TOKEN=fixture-token", "DOWNLOAD_OUTCOME=skipped")
+			"SOURCE_REF=0123456789012345678901234567890123456789", "GH_TOKEN=fixture-token", "DOWNLOAD_OUTCOME=skipped", "SERVER_URL=https://github.example.com")
 		logs, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(logs))
 		data, err := os.ReadFile(output)
@@ -103,7 +103,7 @@ func TestJiraPrivacyPolicyHandoffOnBothForges(t *testing.T) {
 	for _, name := range []string{"Run fullsend", "Prepare fullsend artifacts", "Remove run artifact policy"} {
 		assert.Equal(t, "${{ steps.artifact-policy.outputs.path }}", steps[name].Env["ARTIFACT_POLICY_FILE"], name)
 	}
-	assert.Contains(t, steps["Allocate run artifact policy"].Run, `${RUNNER_TEMP}/fullsend-artifact-policy.`)
+	assert.Contains(t, steps["Allocate run artifact policy"].Run, `${policy_root%/}/fullsend-artifact-policy.`)
 	assert.Contains(t, steps["Run fullsend"].Run, `--artifact-policy-file "${ARTIFACT_POLICY_FILE}"`)
 	assert.Contains(t, steps["Prepare fullsend artifacts"].Run, `--run-policy-file "${ARTIFACT_POLICY_FILE}"`)
 	assert.Contains(t, steps["Remove run artifact policy"].If, "always()")

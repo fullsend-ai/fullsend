@@ -42,6 +42,9 @@ type IssueFields struct {
 	// Project is the issue's project. Its ID is the immutable Jira
 	// container identity for trace binding; the key is display-only.
 	Project *ProjectRef `json:"project,omitempty"`
+	// Security is the issue's security level. Nil when the issue is
+	// unrestricted (Jira omits or nulls the field).
+	Security *SecurityLevel `json:"security,omitempty"`
 	// Parent is the issue's parent (an epic, or the parent of a
 	// sub-task); nil when it has none. GetIssue returns it; SearchIssues
 	// does not request it.
@@ -66,6 +69,13 @@ const customFieldPrefix = "customfield_"
 type ProjectRef struct {
 	ID  string `json:"id"`
 	Key string `json:"key"`
+}
+
+// SecurityLevel is a Jira issue security level. ID is stable; Name is
+// the label shown in the UI.
+type SecurityLevel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // UnmarshalJSON decodes the standard fields and additionally collects

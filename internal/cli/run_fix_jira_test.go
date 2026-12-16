@@ -197,7 +197,7 @@ func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
 		got = fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(testJiraSite, ""), nil)
 		assert.Equal(t, "tenant_mismatch", got.Status)
 	}
-	for _, raw := range []string{"http://jira.example.com", "https://user@jira.example.com", "https://jira.example.com:8443", "https://jira.example.com?token=x", "https://jira.example.com#fragment"} {
+	for _, raw := range []string{"http://jira.example.com", "https://user@jira.example.com", "https://jira.example.com?token=x", "https://jira.example.com#fragment"} {
 		assert.Equal(t, "invalid_origin", readFixJiraOrigin(strings.ReplaceAll(fixOriginBody, testJiraSite, raw)).Status)
 	}
 }
@@ -679,5 +679,44 @@ func TestFetchFixJiraOriginMalformedConnectionFailsClosed(t *testing.T) {
 	for _, base := range []string{"", "://", "jira.example.com", "https://[broken", "https://example.atlassian.net:%zz"} {
 		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, explicitJiraConn(base, ""), nil)
 		assert.Equal(t, "unavailable", got.Status)
+	}
+}
+
+func TestFetchFixJiraOriginPorts(t *testing.T) {
+	for _, tc := range []struct{ name, base, marker, status string }{
+		{"default implicit", "https://jira.example.com", "https://jira.example.com", "available"},
+		{"default explicit marker", "https://jira.example.com", "https://jira.example.com:443", "available"},
+		{"default explicit connection", "https://jira.example.com:443", "https://jira.example.com", "available"},
+		{"padded default port", "https://jira.example.com:00443", "https://jira.example.com", "available"},
+		{"explicit default both", "https://jira.example.com:443", "https://jira.example.com:443", "available"},
+		{"matching nondefault", "https://jira.example.com:8443", "https://jira.example.com:8443", "available"},
+		{"hostname case", "https://JIRA.example.com:8443", "https://jira.EXAMPLE.com:8443", "available"},
+		{"context path", "https://jira.example.com:8443/jira/", "https://jira.example.com:8443/jira", "available"},
+		{"default context path", "https://jira.example.com:443/jira", "https://jira.example.com/jira", "available"},
+		{"different ports", "https://jira.example.com:8443", "https://jira.example.com:9443", "tenant_mismatch"},
+		{"missing marker port", "https://jira.example.com:8443", "https://jira.example.com", "tenant_mismatch"},
+		{"missing connection port", "https://jira.example.com", "https://jira.example.com:8443", "tenant_mismatch"},
+		{"context mismatch", "https://jira.example.com:8443/jira", "https://jira.example.com:8443/other", "tenant_mismatch"},
+		{"wrong host", "https://jira.example.com:8443", "https://other.example.com:8443", "tenant_mismatch"},
+		{"non numeric", "https://jira.example.com", "https://jira.example.com:abc", "invalid_origin"},
+		{"empty port", "https://jira.example.com", "https://jira.example.com:", "invalid_origin"},
+		{"zero port", "https://jira.example.com", "https://jira.example.com:0", "invalid_origin"},
+		{"out of range", "https://jira.example.com", "https://jira.example.com:65536", "invalid_origin"},
+		{"overflow", "https://jira.example.com", "https://jira.example.com:999999999999999999999", "invalid_origin"},
+		{"invalid connection port", "https://jira.example.com:65536", "https://jira.example.com", "tenant_mismatch"},
+		{"empty connection port", "https://jira.example.com:", "https://jira.example.com", "tenant_mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.ReplaceAll(fixOriginBody, testJiraSite, tc.marker)
+			got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""), nil)
+			assert.Equal(t, tc.status, got.Status)
+			if tc.status == "available" {
+				assert.Equal(t, "PROJ-42", got.Key)
+				assert.Equal(t, tc.marker+"/browse/PROJ-42", got.URL)
+			} else {
+				assert.Empty(t, got.Key)
+				assert.Empty(t, got.URL)
+			}
+		})
 	}
 }

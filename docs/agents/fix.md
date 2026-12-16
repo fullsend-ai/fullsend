@@ -218,11 +218,18 @@ runs on GitLab MRs are gated only by `fullsend-no-fix`, not by
 
 ## Control labels
 
-| Label | Meaning |
-|-------|---------|
-| `fullsend-fix` | Enables automatic bot-triggered fix runs on human-authored PRs and PRs from bots other than the fullsend code agent. Without this label, the fix agent only runs when explicitly invoked via `/fs-fix`. PRs authored by `fullsend-ai-coder[bot]` are always eligible without this label. **GitLab:** not yet enforced — see the scope note above. |
-| `fullsend-no-fix` | Prevents bot-triggered fix runs on this PR. Applied by `/fs-fix-stop`. Human `/fs-fix` commands are unaffected. Takes priority over `fullsend-fix`. Enforced on both GitHub and GitLab. |
-| `needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when a bot-triggered fix iteration reaches the warning threshold. |
+| Label | Canonical spelling | Meaning |
+|-------|--------------------|---------|
+| `fullsend-fix` | `fs:fix:opt-in` | Enables automatic bot-triggered fix runs on human-authored PRs and PRs from bots other than the fullsend code agent. Without this label, the fix agent only runs when explicitly invoked via `/fs-fix`. PRs authored by `fullsend-ai-coder[bot]` are always eligible without this label. **GitLab:** not yet enforced — see the scope note above. |
+| `fullsend-no-fix` | `fs:fix:no-fix` | Prevents bot-triggered fix runs on this PR. Applied by `/fs-fix-stop`. Human `/fs-fix` commands are unaffected. Takes priority over `fullsend-fix`. Enforced on both GitHub and GitLab. |
+| `fullsend-fix-budget/<N>` | `fs:fix:budget/<N>` | Lowers the automatic fix iteration cap for this PR to `N`. `N` must be a positive integer of at most nine digits with no leading zeros, and it only ever tightens the bot cap. With several budget labels the smallest valid value wins, across both spellings. |
+| `needs-human` | `fs:fix:needs-human` | The fix agent is approaching its iteration cap and needs human direction. Applied automatically when a bot-triggered fix iteration reaches the warning threshold. |
+
+Labels are migrating to the `fs:<agent>:<purpose>` convention in
+[ADR 0103](../ADRs/0103-default-agent-label-naming-convention.md). Readers
+accept either spelling for the same control, so both columns work today. The
+agents still write the legacy names; the canonical ones become the default in
+a later stage. `skip-triage` / `fs:triage:skip` is read the same way.
 
 ## Configuration and extension
 

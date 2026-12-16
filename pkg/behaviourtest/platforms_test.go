@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -129,7 +130,7 @@ func TestPlatformsCoverDriverSelection(t *testing.T) {
 	}
 	ciNames := platformDriverNames(DriverKindCI)
 	for _, name := range acceptedDriverNames(t, "newCIDriver") {
-		_, err := newCIDriver(name, client, "tok")
+		_, err := newCIDriver(name, client, "tok", time.Time{})
 		require.NoError(t, err, "newCIDriver(%q)", name)
 		assert.True(t, ciNames[name], "newCIDriver accepts %q, but no Platforms() entry has a ci driver with that name; add one in platforms.go", name)
 	}
@@ -146,7 +147,7 @@ func TestPlatformsDriverNamesAreSelectable(t *testing.T) {
 		assert.NoError(t, err, "Platforms() names scm driver %q", name)
 	}
 	for name := range platformDriverNames(DriverKindCI) {
-		_, err := newCIDriver(name, client, "tok")
+		_, err := newCIDriver(name, client, "tok", time.Time{})
 		assert.NoError(t, err, "Platforms() names ci driver %q", name)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/netutil"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 	"github.com/fullsend-ai/fullsend/internal/urlutil"
 	"gopkg.in/yaml.v3"
 
@@ -671,6 +672,7 @@ func LoadManifest(ctx context.Context, pathOrURL string) (*Manifest, error) {
 	if sourceRemote {
 		m.sourceURL = sanitizeManifestSource(pathOrURL)
 	}
+	warnManifestLegacyTracker(&m, pathOrURL)
 
 	return &m, nil
 }
@@ -2070,23 +2072,17 @@ func gitlabControlRunnerTags(m *Manifest) []string {
 // poll and queue agent jobs behind them (#10200). Either set being empty
 // means no warning: an unset control_runner_tags renders as tags: [] and
 // never inherits the agent tags. This is advisory, not a validation error,
-// because some instances have no other runner pool.
+// because some instances have no other runner pool. The same condition
+// (scaffold.ControlJobsOnAgentRunners) makes the scaffold render the runner
+// image, not the control image, for the control jobs (#9527).
 func GitLabRunnerTagOverlapWarning(m *Manifest) string {
-	agent := gitlabAgentRunnerTags(m)
 	control := gitlabControlRunnerTags(m)
-	if len(agent) == 0 || len(control) == 0 {
+	if !scaffold.ControlJobsOnAgentRunners(gitlabAgentRunnerTags(m), control) {
 		return ""
-	}
-	agentSet := make(map[string]bool, len(agent))
-	for _, tag := range agent {
-		agentSet[tag] = true
 	}
 	var tags []string
 	seen := make(map[string]bool, len(control))
 	for _, tag := range control {
-		if !agentSet[tag] {
-			return ""
-		}
 		if !seen[tag] {
 			tags = append(tags, fmt.Sprintf("%q", tag))
 			seen[tag] = true
@@ -2296,7 +2292,9 @@ func validateConfigSource(field, source string) error {
 	if strings.HasPrefix(strings.ToLower(source), "https://") {
 		u, err := url.Parse(source)
 		if err != nil || u.Host == "" {
-			return fmt.Errorf("%s must be a valid HTTPS URL or local file path, got %q", field, source)
+			// The source is not echoed: a malformed URL may carry userinfo,
+			// query, or fragment credentials that cannot be redacted reliably.
+			return fmt.Errorf("%s must be a valid HTTPS URL or local file path", field)
 		}
 		return nil
 	}

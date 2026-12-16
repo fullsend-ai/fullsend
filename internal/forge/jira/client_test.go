@@ -279,23 +279,41 @@ func TestSearchIssues_TruncatedAtPageCap(t *testing.T) {
 }
 
 // SearchIssues asks for the named entity properties on every page and
-// decodes them into Issue.Properties; without names it asks for none.
+// decodes them into Issue.Properties; without names its request bodies
+// carry no "properties" key at all (not "properties": null).
 func TestSearchIssues_Properties(t *testing.T) {
 	t.Parallel()
 	client, mux := setupTest(t)
 	ctx := context.Background()
 
-	var asked [][]string
+	// pageRequest records what one page's raw request body asked for.
+	type pageRequest struct {
+		token      string
+		hasKey     bool
+		properties []string
+	}
+	var asked []pageRequest
 	mux.HandleFunc("/rest/api/3/search/jql", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]json.RawMessage
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		var props []string
-		if raw, ok := body["properties"]; ok {
-			require.NoError(t, json.Unmarshal(raw, &props))
+		var req pageRequest
+		if raw, ok := body["nextPageToken"]; ok {
+			require.NoError(t, json.Unmarshal(raw, &req.token))
 		}
-		asked = append(asked, props)
+		if raw, ok := body["properties"]; ok {
+			req.hasKey = true
+			require.NoError(t, json.Unmarshal(raw, &req.properties))
+		}
+		asked = append(asked, req)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"issues":[{"id":"1","key":"PROJ-1","fields":{},"properties":{"fullsend.poll.acme.platform.lastCheck":"2026-11-25T10:00:00Z"}},{"id":"2","key":"PROJ-2","fields":{}}],"isLast":true}`))
+		switch req.token {
+		case "":
+			_, _ = w.Write([]byte(`{"issues":[{"id":"1","key":"PROJ-1","fields":{},"properties":{"fullsend.poll.acme.platform.lastCheck":"2026-11-25T10:00:00Z"}}],"nextPageToken":"page-2-token"}`))
+		case "page-2-token":
+			_, _ = w.Write([]byte(`{"issues":[{"id":"2","key":"PROJ-2","fields":{}}],"isLast":true}`))
+		default:
+			t.Errorf("unexpected nextPageToken: %s", req.token)
+		}
 	})
 
 	issues, err := client.SearchIssues(ctx, "project = PROJ", 0, "fullsend.poll.acme.platform.lastCheck")
@@ -303,10 +321,18 @@ func TestSearchIssues_Properties(t *testing.T) {
 	require.Len(t, issues, 2)
 	assert.JSONEq(t, `"2026-11-25T10:00:00Z"`, string(issues[0].Properties["fullsend.poll.acme.platform.lastCheck"]))
 	assert.Nil(t, issues[1].Properties)
+	assert.Equal(t, []pageRequest{
+		{token: "", hasKey: true, properties: []string{"fullsend.poll.acme.platform.lastCheck"}},
+		{token: "page-2-token", hasKey: true, properties: []string{"fullsend.poll.acme.platform.lastCheck"}},
+	}, asked)
 
+	asked = nil
 	_, err = client.SearchIssues(ctx, "project = PROJ", 0)
 	require.NoError(t, err)
-	assert.Equal(t, [][]string{{"fullsend.poll.acme.platform.lastCheck"}, nil}, asked)
+	assert.Equal(t, []pageRequest{
+		{token: ""},
+		{token: "page-2-token"},
+	}, asked)
 }
 
 // ---------------------------------------------------------------------------
@@ -582,11 +608,68 @@ func TestCreateCommentWithProperties(t *testing.T) {
 	})
 
 	props := []CommentProperty{
-		{Key: "fullsend.sticky-marker", Value: json.RawMessage(`"<!-- fullsend:triage-agent -->"`)},
+		{Key: "fullsend.sticky-marker", Value: json.RawMessage(`{"marker":"<!-- fullsend:triage-agent -->"}`)},
 	}
 	comment, err := client.CreateCommentWithProperties(ctx, "PROJ-1", "hello world", props)
 	require.NoError(t, err)
 	assert.Equal(t, "10001", comment.ID)
+}
+
+// TestCreateCommentWithProperties_PropertyValuesAreObjects guards against
+// the HTTP 400 Jira returns for a comment create whose properties include
+// a value that is not a JSON object (issue #10519): every property in the
+// request, the caller's marker or status property and the write ID alike,
+// must be a JSON object, and no marker text may reach the visible body.
+func TestCreateCommentWithProperties_PropertyValuesAreObjects(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "sticky marker", key: "fullsend.sticky-marker", value: `{"marker":"<!-- fullsend:triage-agent -->"}`},
+		{name: "status, not terminal", key: "fullsend.agent-status", value: `{"marker":"<!-- fullsend:agent-status:123 -->","terminal":false}`},
+		{name: "status, terminal", key: "fullsend.agent-status", value: `{"marker":"<!-- fullsend:agent-status:123 -->","terminal":true}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client, mux := setupTest(t)
+			var writeID string
+			mux.HandleFunc("/rest/api/3/issue/PROJ-1/comment", func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				var req struct {
+					Body       json.RawMessage `json:"body"`
+					Properties []struct {
+						Key   string          `json:"key"`
+						Value json.RawMessage `json:"value"`
+					} `json:"properties"`
+				}
+				require.NoError(t, json.Unmarshal(raw, &req))
+				assert.NotContains(t, string(req.Body), "fullsend", "no marker text in the visible body")
+				require.Len(t, req.Properties, 2)
+				for _, p := range req.Properties {
+					var obj map[string]any
+					assert.NoErrorf(t, json.Unmarshal(p.Value, &obj), "property %s value %s must be a JSON object", p.Key, p.Value)
+					assert.NotNilf(t, obj, "property %s value must not be null", p.Key)
+				}
+				assert.Equal(t, tt.key, req.Properties[0].Key)
+				assert.JSONEq(t, tt.value, string(req.Properties[0].Value))
+				assert.Equal(t, writeIDPropertyKey, req.Properties[1].Key)
+				var id writeIDProperty
+				require.NoError(t, json.Unmarshal(req.Properties[1].Value, &id))
+				writeID = id.ID
+				writeJSON(t, w, http.StatusCreated, Comment{ID: "10001"})
+			})
+
+			comment, err := client.CreateCommentWithProperties(context.Background(), "PROJ-1", "result",
+				[]CommentProperty{{Key: tt.key, Value: json.RawMessage(tt.value)}})
+			require.NoError(t, err)
+			assert.Equal(t, "10001", comment.ID)
+			assert.NotEmpty(t, writeID)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

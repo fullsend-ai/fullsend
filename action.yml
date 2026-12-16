@@ -171,8 +171,13 @@ runs:
       env:
         VERSION: ${{ inputs.version }}
         GH_TOKEN: ${{ inputs.github_token }}
+        # REST API of the host this job runs against (api.github.com on
+        # github.com). github_token is issued by that host, so it must not be
+        # sent anywhere else.
+        API_URL: ${{ github.api_url }}
       run: |
         set -euo pipefail
+        API_URL="${API_URL%/}"
 
         # retry_curl: retry a curl command up to MAX_ATTEMPTS times with exponential backoff.
         # Usage: retry_curl [curl args...]
@@ -251,9 +256,9 @@ runs:
           TAG="$(retry_curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/fullsend-ai/fullsend/releases/latest" | jq -r '.tag_name')"
+            "${API_URL}/repos/fullsend-ai/fullsend/releases/latest" | jq -r '.tag_name')"
           if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
-            echo "::error::Could not resolve latest release tag"
+            echo "::error::Could not resolve latest release tag from ${API_URL}/repos/fullsend-ai/fullsend"
             exit 1
           fi
           VERSION="${TAG}"
@@ -266,7 +271,7 @@ runs:
           commit_sha=$(retry_curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
+            "${API_URL}/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
             | jq -r '.object.sha // empty') || true
           if [[ -n "${commit_sha}" ]]; then
             echo "Dereferenced annotated tag object ${VERSION:0:12} to commit ${commit_sha:0:12}"
@@ -284,7 +289,7 @@ runs:
             resp=$(retry_curl -fsSL \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/fullsend-ai/fullsend/tags?per_page=100&page=${page}") \
+              "${API_URL}/repos/fullsend-ai/fullsend/tags?per_page=100&page=${page}") \
               || { echo "::warning::Tag lookup failed on page ${page}; skipping SHA-to-tag resolution"; break; }
             match=$(echo "${resp}" | jq -r --arg sha "${VERSION}" \
               '.[] | select(.commit.sha == $sha) | .name' \
@@ -316,7 +321,7 @@ runs:
         HTTP_STATUS="$(retry_curl -sL -o /dev/null -w "%{http_code}" \
           -H "Accept: application/vnd.github+json" \
           -H "Authorization: Bearer ${GH_TOKEN}" \
-          "https://api.github.com/repos/fullsend-ai/fullsend/releases/tags/${VERSION_URL}")"
+          "${API_URL}/repos/fullsend-ai/fullsend/releases/tags/${VERSION_URL}")"
 
         if [[ "${HTTP_STATUS}" == "200" ]]; then
           echo "Found release ${VERSION_URL}; downloading pre-built binary"
@@ -328,7 +333,7 @@ runs:
           echo "install-method=source" >> "${GITHUB_OUTPUT}"
           echo "source-ref=${VERSION}" >> "${GITHUB_OUTPUT}"
         else
-          echo "::error::Unexpected HTTP ${HTTP_STATUS} checking release ${VERSION_URL}; cannot proceed"
+          echo "::error::Unexpected HTTP ${HTTP_STATUS} checking release ${VERSION_URL} at ${API_URL}/repos/fullsend-ai/fullsend; cannot proceed"
           exit 1
         fi
 
@@ -356,8 +361,10 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         GH_TOKEN: ${{ inputs.github_token }}
+        SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
+        SERVER_URL="${SERVER_URL%/}"
 
         # retry_curl: retry a curl command up to MAX_ATTEMPTS times with exponential backoff.
         # Usage: retry_curl [curl args...]
@@ -397,7 +404,7 @@ runs:
         esac
 
         ASSET_NAME="fullsend_${VERSION_ASSET}_${os}_${arch}.tar.gz"
-        URL="https://github.com/fullsend-ai/fullsend/releases/download/${VERSION_URL}/${ASSET_NAME}"
+        URL="${SERVER_URL}/fullsend-ai/fullsend/releases/download/${VERSION_URL}/${ASSET_NAME}"
 
         echo "Downloading from: ${URL}"
         retry_curl -fsSL "${URL}" -o "/tmp/${ASSET_NAME}"
@@ -413,8 +420,12 @@ runs:
         SOURCE_REF: ${{ steps.detect.outputs.source-ref || steps.detect.outputs.version-url }}
         GH_TOKEN: ${{ inputs.github_token }}
         DOWNLOAD_OUTCOME: ${{ steps.download-release.outcome }}
+        # Clone from the host this job runs against (github.com on github.com),
+        # the only host github_token is valid for.
+        SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
+        SERVER_URL="${SERVER_URL%/}"
 
         # retry_git: retry a git command up to max_attempts times with exponential
         # backoff for transient errors (e.g. HTTP 403/5xx). Permanent failures
@@ -457,7 +468,7 @@ runs:
         # followed by a real agent in the same job.
         SRC="$(mktemp -d "${RUNNER_TEMP}/fullsend-src.XXXXXXXX")"
         echo "source-dir=${SRC}" >> "${GITHUB_OUTPUT}"
-        REMOTE="https://x-access-token:${GH_TOKEN}@github.com/fullsend-ai/fullsend.git"
+        REMOTE="${SERVER_URL%%://*}://x-access-token:${GH_TOKEN}@${SERVER_URL#*://}/fullsend-ai/fullsend.git"
         echo "Cloning fullsend at ref: ${SOURCE_REF}"
         git init "${SRC}"
         git -C "${SRC}" remote add origin "${REMOTE}"
@@ -605,24 +616,109 @@ runs:
 
     # A container runner image can ship jsonschema already, or ship a Python
     # that pip refuses to modify (an externally managed environment, PEP 668).
-    # Skip the install when the package already imports and its installed
-    # version meets the 4.18.0 floor (Draft 2020-12 support); otherwise fall
-    # back to --break-system-packages when the plain install is refused. The
-    # consumers (fullsend-check-output) call the system python3, so the package
-    # must land in its site-packages rather than in a venv.
+    # The package must be importable by an isolated interpreter (python3 -I),
+    # which ignores the user site (~/.local) and PYTHON* variables, so it has
+    # to land in the interpreter's own site-packages, not in the user site.
+    # For each interpreter, skip the install when it already imports a
+    # jsonschema that meets the 4.18.0 floor and has Draft202012Validator.
+    # Otherwise install directly when its site-packages is writable (root, or
+    # a user-owned Python such as actions/setup-python), or through
+    # passwordless sudo when it is not (the system Python on GitHub-hosted
+    # runners). Retry with --break-system-packages when the plain install is
+    # refused, then with --ignore-installed as well when pip cannot replace a
+    # distro-installed jsonschema (Ubuntu's python3-jsonschema has no RECORD
+    # file); the new copy goes to /usr/local, ahead of the distro copy.
+    # The python3 on PATH is required. /usr/local/bin/python3 and
+    # /usr/bin/python3, when their site-packages differ from it, are also
+    # prepared, best effort: a failure there is a warning.
     - name: Install validation dependencies
       if: inputs.agent != '__install_only__'
       shell: bash
       run: |
         set -euo pipefail
-        if python3 -c 'import importlib.metadata as m, re, sys, jsonschema; v = re.match(r"(\d+)\.(\d+)", m.version("jsonschema")); sys.exit(0 if v and (int(v[1]), int(v[2])) >= (4, 18) else 1)' >/dev/null 2>&1; then
-          echo "jsonschema >=4.18.0 is already installed, skipping install"
-          exit 0
+        system_pythons=(/usr/local/bin/python3 /usr/bin/python3)
+        # Succeeds when the isolated interpreter $1 imports jsonschema >=4.18.0
+        # with Draft202012Validator.
+        isolated_ok() {
+          "$1" -I -c 'import importlib.metadata as m, re, sys, jsonschema; jsonschema.Draft202012Validator; v = re.match(r"(\d+)\.(\d+)", m.version("jsonschema")); sys.exit(0 if v and (int(v[1]), int(v[2])) >= (4, 18) else 1)' >/dev/null 2>&1
+        }
+        # Makes jsonschema >=4.18.0 importable by "$1" -I; returns non-zero
+        # when it still is not after the install. pip runs isolated, so the
+        # working directory is not on its path, and with PIP_USER=0, so a pip
+        # config cannot send the install to the user site.
+        ensure_jsonschema() {
+          local py="$1" pip_cmd
+          if isolated_ok "$py"; then
+            echo "jsonschema >=4.18.0 is already importable by $py -I, skipping install"
+            return 0
+          fi
+          pip_cmd=(env PIP_USER=0 "$py" -I -m pip install --quiet)
+          # Root installs directly. Otherwise check the site-packages directory,
+          # or its nearest existing parent when pip has not created it yet.
+          if [ "$(id -u)" -ne 0 ] && ! "$py" -I -c 'import os, sys, sysconfig; p = sysconfig.get_path("purelib")
+        while not os.path.exists(p) and os.path.dirname(p) != p: p = os.path.dirname(p)
+        sys.exit(0 if os.access(p, os.W_OK) else 1)' >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              echo "Installing jsonschema for $py with sudo"
+              pip_cmd=(sudo -n env PIP_USER=0 "$py" -I -m pip install --quiet)
+            else
+              echo "The site-packages of $py is not writable and passwordless sudo is not available, so jsonschema cannot be installed for it"
+              return 1
+            fi
+          fi
+          if ! "${pip_cmd[@]}" "jsonschema>=4.18.0"; then
+            echo "pip install failed, retrying with --break-system-packages (needed for an externally managed Python)"
+            if ! "${pip_cmd[@]}" --break-system-packages "jsonschema>=4.18.0"; then
+              echo "pip install failed again, retrying with --ignore-installed (needed when a distro package cannot be replaced)"
+              # The final check below reports a failure here.
+              "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+            fi
+          fi
+          if ! isolated_ok "$py"; then
+            # Show the import error behind the failure.
+            "$py" -I -c 'import importlib.metadata as m, jsonschema; jsonschema.Draft202012Validator; print("found jsonschema", m.version("jsonschema"), "at", jsonschema.__file__)' || true
+            return 1
+          fi
+          echo "jsonschema >=4.18.0 is importable by $py -I"
+        }
+        py="$(command -v python3 || true)"
+        if [ -z "$py" ]; then
+          echo "::error::python3 is not on PATH; the runner needs python3 with jsonschema>=4.18.0 to validate agent output."
+          exit 1
         fi
-        if ! python3 -m pip install --quiet "jsonschema>=4.18.0"; then
-          echo "pip install was refused, retrying with --break-system-packages (externally managed Python)"
-          python3 -m pip install --quiet --break-system-packages "jsonschema>=4.18.0"
+        if ! ensure_jsonschema "$py"; then
+          echo "::error::jsonschema>=4.18.0 is not importable by an isolated python3 ($py -I). Install it into the site-packages of the python3 on PATH, or use a runner image that ships it."
+          exit 1
         fi
+        # Also make the system interpreters importable when they differ from
+        # the python3 on PATH (actions/setup-python, a venv). Interpreters are
+        # told apart by their site-packages, not their binary: a venv's python3
+        # is often a symlink to /usr/bin/python3.
+        site_of() {
+          "$1" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))' 2>/dev/null || true
+        }
+        done_sites=("$(site_of "$py")")
+        for sys_py in "${system_pythons[@]}"; do
+          [ -x "$sys_py" ] || continue
+          site="$(site_of "$sys_py")"
+          if [ -z "$site" ]; then
+            echo "::warning::Cannot read the site-packages of $sys_py; skipping it"
+            continue
+          fi
+          seen=false
+          for d in "${done_sites[@]}"; do
+            if [ "$site" = "$d" ]; then seen=true; fi
+          done
+          "$seen" && continue
+          done_sites+=("$site")
+          if ! "$sys_py" -I -c 'import pip' >/dev/null 2>&1; then
+            echo "$sys_py has no pip; skipping it"
+            continue
+          fi
+          if ! ensure_jsonschema "$sys_py"; then
+            echo "::warning::jsonschema>=4.18.0 is not importable by $sys_py -I; tools that run the system interpreter cannot validate agent output."
+          fi
+        done
 
     - name: Set up Go for target repo pre-commit hooks
       if: inputs.agent != '__install_only__' && hashFiles(format('{0}/go.mod', inputs.target-repo)) != ''
@@ -662,7 +758,11 @@ runs:
       run: |
         set -euo pipefail
         umask 077
-        directory="$(mktemp -d "${RUNNER_TEMP}/fullsend-artifact-policy.XXXXXXXX")"
+        policy_root="${RUNNER_TEMP}"
+        while [[ "${policy_root}" == */ && "${policy_root}" != / ]]; do
+          policy_root="${policy_root%/}"
+        done
+        directory="$(mktemp -d "${policy_root%/}/fullsend-artifact-policy.XXXXXXXX")"
         path="${directory}/policy.json"
         touch "${path}"
         echo "path=${path}" >> "${GITHUB_OUTPUT}"
@@ -876,8 +976,25 @@ runs:
       env:
         ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
       run: |
-        rm -f -- "${ARTIFACT_POLICY_FILE}"
-        rmdir -- "$(dirname "${ARTIFACT_POLICY_FILE}")"
+        policy_root="${RUNNER_TEMP}"
+        while [[ "${policy_root}" == */ && "${policy_root}" != / ]]; do
+          policy_root="${policy_root%/}"
+        done
+        policy_dir="$(dirname "${ARTIFACT_POLICY_FILE}")"
+        if [[ "${ARTIFACT_POLICY_FILE##*/}" == policy.json &&
+              "${policy_dir%/*}" == "${policy_root%/}" &&
+              "${policy_dir##*/}" == fullsend-artifact-policy.* &&
+              -d "${policy_dir}" && ! -L "${policy_dir}" ]]; then
+          # Remove only our policy and interrupted atomic-publication files.
+          if ! rm -f -- "${ARTIFACT_POLICY_FILE}" "${policy_dir}"/.policy-*; then
+            echo "::warning::Artifact policy file cleanup failed"
+          fi
+          if ! rmdir -- "${policy_dir}"; then
+            echo "::warning::Artifact policy directory cleanup failed"
+          fi
+        else
+          echo "::warning::Artifact policy cleanup refused an unexpected path"
+        fi
 
     - name: Upload fullsend artifacts
       if: always() && inputs.agent != '__install_only__' && contains(fromJSON('["all","metadata"]'), steps.prepare-artifacts.outputs.level)
