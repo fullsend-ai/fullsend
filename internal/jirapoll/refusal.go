@@ -114,16 +114,11 @@ func (p *Poller) checkRefusalStands(ctx context.Context, issueKey string, rl ref
 	return errors.New("the request is not the label's last change")
 }
 
-// removeRefusedLabels removes the labels of the refused requests of
-// committed, the issues whose checkpoints Run has committed. Run calls it
-// after its last commit, so a slow removal holds back no commit. On a
-// GitHub target without a Dispatcher the poll workflow saves the cycle's
-// dispatch records only after the poll step ends, so a Jira that hangs must
-// not run the job out of time first: each removal, with the reads that
-// check it, stops after RemoveLabelTimeout, all of them together after
-// RemoveLabelsTimeout, and none runs past stop. A label whose request no
-// longer stands, that cannot be removed, or that no time is left for, is
-// left as it is with a WARNING, and the cycle carries on.
+// removeRefusedLabels runs after the last checkpoint commit and only for
+// issues whose checkpoints advanced. Each recheck and removal together
+// get RemoveLabelTimeout. All removals share RemoveLabelsTimeout and
+// the deadline set by Run. If a request has changed, a call fails or
+// time runs out, the poller logs a warning and continues.
 func (p *Poller) removeRefusedLabels(ctx context.Context, committed []pendingCheckpoint, stop time.Time) {
 	ctx, cancelAll := context.WithTimeout(ctx, p.opts.RemoveLabelsTimeout)
 	defer cancelAll()

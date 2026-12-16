@@ -365,8 +365,7 @@ func TestRun_RemovesRefusedLabelsAfterAllCommits(t *testing.T) {
 // TestRun_RefusedLabelRemovalsStopAfterReadingBudget pins that the removals
 // stop RemoveLabelsTimeout after the cycle's reading budget: commits that
 // end within that time leave time to remove a label, and commits that run
-// past it leave none, so the label stays on with a WARNING and the poll
-// step keeps the rest of the job's time for saving the dispatch records.
+// past it leave none, so the label stays on with a WARNING.
 func TestRun_RefusedLabelRemovalsStopAfterReadingBudget(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -543,5 +542,65 @@ func TestRun_RefusedRequestAnsweredByNextCycle(t *testing.T) {
 	}
 	if want := `may not start code, so label "ready-to-code" is not on PROJ-123`; !strings.Contains(logs.String(), want) {
 		t.Errorf("log missing %q:\n%s", want, logs.String())
+	}
+}
+
+// componentSearchClient models the two component filters in the multi-repo
+// guide. Both issues start with the same request label. A removal in the
+// first poll also changes what the second poll can find.
+type componentSearchClient struct{ *mockClient }
+
+func (c componentSearchClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
+	rows, err := c.mockClient.SearchIssues(ctx, jql, limit, properties...)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(rows, func(issue jira.Issue) bool {
+		component := issue.Fields.Components[0].Name
+		outside := strings.Contains(jql, `component = `) && !strings.Contains(jql, `component = "`+component+`"`)
+		return outside || slices.Contains(c.removedLabels, issue.Key+" ready-to-code")
+	}), nil
+}
+
+func TestRun_RefusalWithSeparateComponentQueries(t *testing.T) {
+	captureLog(t)
+	client := componentSearchClient{newMockClient()}
+	now := time.Now().Truncate(time.Second)
+	for i, component := range []string{"Frontend", "Backend"} {
+		issue := idleTestIssue(i+1, now.Add(-48*time.Hour), now.Add(-time.Minute))
+		issue.Fields.Project = &jira.ProjectRef{Key: "PROJ"}
+		issue.Fields.Components = []jira.Component{{Name: component}}
+		issue.Fields.Labels = []string{"ready-to-code"}
+		client.searchResult = append(client.searchResult, issue)
+		client.issues[issue.Key] = &issue
+		client.changelog[issue.Key] = []jira.ChangelogEntry{
+			authTestLabelAdded("1", "requester", "ready-to-code", now.Add(-time.Minute)),
+		}
+	}
+
+	d := &recordingDispatcher{}
+	opts := githubTargetOptions(d)
+	opts.TargetRepo = "acme/frontend"
+	opts.JQL = `component = "Frontend" AND labels in ("ready-for-triage", "ready-to-code")`
+	front := newTestPoller(client, &refusingMatcher{refused: []string{"code"}}, opts)
+	if err := front.Run(t.Context()); err != nil {
+		t.Fatalf("%s poll: %v", opts.TargetRepo, err)
+	}
+	if !slices.Equal(client.removedLabels, []string{"PROJ-1 ready-to-code"}) {
+		t.Fatalf("frontend removed %v, want only PROJ-1 ready-to-code", client.removedLabels)
+	}
+	if got := lastCheckSet(t, front, "PROJ-1", "PROJ-2"); !got["PROJ-1"] || got["PROJ-2"] {
+		t.Fatalf("frontend checkpoints = %v, want only PROJ-1", got)
+	}
+
+	opts.TargetRepo = "acme/backend"
+	opts.JQL = `component = "Backend" AND labels in ("ready-for-triage", "ready-to-code")`
+	back := newTestPoller(client, &stubMatcher{agents: []string{"code"}}, opts)
+	if err := back.Run(t.Context()); err != nil {
+		t.Fatalf("%s poll: %v", opts.TargetRepo, err)
+	}
+	if len(d.dispatched) != 1 || d.dispatched[0].SourceRepo != opts.TargetRepo ||
+		d.dispatched[0].StatusNumber != client.issues["PROJ-2"].ID || d.dispatched[0].Agent != "code" {
+		t.Fatalf("dispatches = %+v, want one backend code run for PROJ-2", d.dispatched)
 	}
 }

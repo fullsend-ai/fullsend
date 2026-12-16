@@ -469,7 +469,10 @@ Ask someone who may start that agent to add the label.
 >   agent, re-pin it with `fullsend agent update <name>` to a version whose
 >   code skill accepts a label-started Jira run without the `ready-to-code`
 >   label. Otherwise a code run can stop without changes.
-> - **Shared issues.** Upgrade all repositories that poll the same issues and
+> - **Shared projects.** If each issue belongs to one repository, [scope
+>   each poll query](#multi-repo-polling) before upgrading. Otherwise one
+>   repository can remove a label that another still needs to find the issue.
+>   Upgrade all repositories that poll the same issues and
 >   update any pinned code agents before any repository starts removing
 >   labels. Pause polling during the upgrade if needed. The code skill in
 >   `fullsend-ai/agents` v0.59.0 can stop without a commit if another repo
@@ -2271,7 +2274,7 @@ The poller uses Jira entity properties for checkpoint tracking. It keeps no per-
   next one, can dispatch a change inside the margin again and then moves the
   checkpoint to `updated`; after that the issue is skipped.
 
-These properties are namespaced per target repo, so multiple repos can poll the same Jira project without interference. GitLab targets use a separate `fullsend.poll.gitlab.*` namespace that also includes the GitLab instance (see [GitLab runtime](#gitlab-runtime)). The properties are visible in Jira's issue properties API but do not appear in the issue UI.
+Each target repo has its own property keys, so one repo cannot overwrite another repo's checkpoint. Repos that poll the same issue still [share its request labels](#multi-repo-polling). GitLab targets use a separate `fullsend.poll.gitlab.*` namespace that also includes the GitLab instance (see [GitLab runtime](#gitlab-runtime)). The properties are visible in Jira's issue properties API but do not appear in the issue UI.
 
 **Time limits.** A cycle stops reading from Jira five minutes after it starts:
 the authentication check, the search and the issues it reads all count. Reading
@@ -2481,8 +2484,21 @@ Two more scaling limits:
 ## Multi-repo polling
 
 Multiple GitHub repos can poll the same Jira project. Each repo keeps its
-own checkpoint, but all repos see the same labels. Use Jira components or
-repo-specific labels in each poll query to select the issues for that repo.
+own checkpoint, but all repos see the same labels. If each request belongs
+to one repo, give each repo a poll query that selects only its own issues.
+Use a Jira component or a repo-specific label to identify the repo.
+
+For example, two repos can use the same request labels with these queries.
+
+| Repo | Poll query |
+|---|---|
+| `acme/frontend` | `component = "Frontend" AND labels in ("ready-for-triage", "ready-to-code")` |
+| `acme/backend` | `component = "Backend" AND labels in ("ready-for-triage", "ready-to-code")` |
+
+Set exactly one of these components before adding the request label.
+With both components, both repos can pick up the request. With neither,
+both skip it. Fullsend removes the request label when it starts a run or
+refuses the request. The component stays on the issue.
 
 If repos poll overlapping issues, use the same dedicated Jira account where
 they can share permissions. Otherwise, give each fullsend account a display
@@ -2523,7 +2539,9 @@ When `acme/frontend` and `acme/backend` both poll issue `PROJ-42`:
 - `acme/frontend` writes `fullsend.poll.acme.frontend.writeCheck` and reads and writes `fullsend.poll.acme.frontend.lastCheck`.
 - `acme/backend` writes `fullsend.poll.acme.backend.writeCheck` and reads and writes `fullsend.poll.acme.backend.lastCheck`.
 
-The two repos checkpoint independently and can process the same Jira label change — each dispatching to its own agent workflows. This is intentional: the same `ready-for-triage` label on a Jira issue may be relevant to multiple repos if their harness triggers match.
+The two checkpoints track what each repo has read. They do not coordinate
+which repo acts on a request. If the queries overlap, both repos can start
+a run, or one can remove the label before the other finds the issue.
 
 ### Candidate search with multiple repos
 
