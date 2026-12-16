@@ -50,6 +50,9 @@ func (c *presetCache) Load(ctx context.Context, source, hash string) ([]byte, er
 	// intended single-flight behavior) rather than on the cache-wide lock.
 	e.once.Do(func() {
 		e.data, e.err = loadConfigPreset(ctx, source, hash)
+		if e.err == nil {
+			warnPresetLegacyTracker(source, e.data)
+		}
 	})
 	return e.data, e.err
 }
@@ -212,7 +215,7 @@ func checkDeclaredBase(ctx context.Context, resolved ResolvedConfig, presetBytes
 		return fmt.Errorf("reading %s: %w", preset.BasePath, err)
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(resolved.Owner, resolved.Repo, existing); err != nil {
 			return err
 		}
 		if bytes.Equal(existing, presetBytes) {
@@ -268,7 +271,7 @@ func checkPresetDrift(ctx context.Context, cfg ResolvedConfig, store *presetCach
 		return
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(cfg.Owner, cfg.Repo, existing); err != nil {
 			status.Error = fmt.Sprintf("%s/%s: %v", cfg.Owner, cfg.Repo, err)
 			return
 		}

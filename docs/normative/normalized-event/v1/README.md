@@ -331,6 +331,16 @@ merge. GitHub App and bot senders have `role: none`, so their close or merge
 events, including bot automerges through a merge queue, do not start retro. A
 write-authorized user can run `/fs-retro` afterward.
 
+GitLab adapters (`gitlab-poll`, `gitlab-webhook`) take `is_fork` from the
+merge request's own source and target project IDs, not from the paths. When
+the poller cannot read the source project (GitLab answers 404 or 403,
+typically for a contributor's private fork) and both IDs are set and differ,
+the event carries `is_fork: true` and an empty `head_repo`, so the merge
+request is handled like any other fork MR. Any other lookup failure, or a
+missing project ID, still fails closed: the event has no
+`state.change_proposal` (unknown origin), and a `synchronized` event fails and
+is retried.
+
 ### Change facts (`state.change_proposal.diff`, `state.change_proposal.linked_work_items`)
 
 Optional and added for

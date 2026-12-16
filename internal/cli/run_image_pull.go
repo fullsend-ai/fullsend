@@ -170,3 +170,37 @@ func pullSandboxImage(ctx context.Context, image, workflowToken string, printer 
 	printer.StepDone("Pulled sandbox image " + image)
 	return localPullPulled
 }
+
+// pullSandboxImageAnonymously pulls image into this host's Podman store
+// without a job registry credential: it passes no --authfile, so only
+// podman's own configuration applies, which for a public image means an
+// anonymous pull. fullsend prepare uses it when sandboxImageCredential finds
+// no credential (#10537), so a public image is warmed before the preflight
+// instead of inside the gateway's sandbox-create wait. fullsend run does not
+// use it. Failures are warnings: the gateway still pulls the image itself.
+func pullSandboxImageAnonymously(ctx context.Context, image string, printer *ui.Printer) localPull {
+	if _, err := imagePullLookPathFn("podman"); err != nil {
+		printer.StepWarn("podman not found; the sandbox gateway will pull " + image + " into its own image store")
+		return localPullFailed
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sandboxImagePullTimeout)
+	defer cancel()
+
+	if _, err := runPodmanFn(ctx, "image", "exists", image); err == nil {
+		return localPullCached
+	}
+
+	printer.StepStart("Pulling sandbox image without a registry credential: " + image)
+	if out, err := runPodmanFn(ctx, "pull", "--quiet", image); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		printer.StepWarn(fmt.Sprintf("pulling %s without a registry credential failed: %s; the sandbox gateway will pull it into its own image store",
+			image, detail))
+		return localPullFailed
+	}
+	printer.StepDone("Pulled sandbox image " + image)
+	return localPullPulled
+}

@@ -464,7 +464,16 @@
               "minimum": 1
             },
             "head_repo": {
-              "$ref": "#/$defs/repo_path"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/repo_path"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 0
+                }
+              ],
+              "description": "Repository path of the head (source) repository. May be the empty string only when is_fork is true and the adapter cannot read the fork (deleted fork, or a GitLab source project the poller gets 404 or 403 for); a nonempty value must be a valid repository path."
             },
             "base_repo": {
               "$ref": "#/$defs/repo_path"

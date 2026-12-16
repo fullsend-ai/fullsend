@@ -1038,7 +1038,8 @@ func checkLegacyTrackerMix(provider string, conns map[string]SecretConnection, s
 	}
 	return fmt.Errorf("tracker.%s cannot be combined with entity-source configuration (%s) in the effective configuration, even when they are set in different layers: "+
 		"move the tracker.%s settings to %s in every layer and remove tracker, "+
-		"or remove the entity connections and entity_sources; connections of kind vault may stay alongside tracker",
+		"or remove the entity connections and entity_sources; connections of kind vault may stay alongside tracker. "+
+		"For tracker settings in repos.yaml, \"fullsend repos migrate-tracker\" previews the move",
 		provider, strings.Join(conflicts, ", "), provider, target)
 }
 

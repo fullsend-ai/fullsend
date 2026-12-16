@@ -9,6 +9,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -58,6 +59,24 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 	default:
 		return nil, fmt.Errorf("unsupported tracker %q: use %q, %q, or %q", trackerName, trackerGitHub, trackerGitLab, trackerJira)
 	}
+}
+
+// newGitLabMergeRequestTrackerClient creates a tracker.Client whose comment
+// methods address GitLab merge request notes instead of issue notes. It is
+// built like the GitLab client of newForgeTrackerClient with no connection
+// base_url: the token is the explicit one or GITLAB_TOKEN, and the
+// instance is the first set gl.URLEnvVars entry or
+// gitlab.com, the instance a --from-url is checked against.
+func newGitLabMergeRequestTrackerClient(token string) (tracker.Client, error) {
+	glToken, err := resolveGitLabTrackerToken(token)
+	if err != nil {
+		return nil, err
+	}
+	fc, err := newForgeClient("gitlab", glToken, "", gl.WithNoteTarget("merge_requests"))
+	if err != nil {
+		return nil, err
+	}
+	return tracker.NewForgeClient(fc).WithExactLabels(), nil
 }
 
 // newGitHubTrackerForgeClient builds the GitHub API client for a connection

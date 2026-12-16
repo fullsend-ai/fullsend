@@ -32,7 +32,7 @@ commands when:
 - A planning or decomposition script needs to **create** issues,
   including Jira sub-tasks under a parent issue.
 - An agent needs to **move** an issue to another GitHub or GitLab
-  repository.
+  repository, or another Jira project.
 - A triage or retro script needs to **add or remove a label** on an issue
   the same way on every tracker.
 - A script needs to **list a Jira project's components**, or **add or
@@ -144,7 +144,7 @@ The URL's shape selects the tracker:
 | Tracker | Accepted URL |
 |---------|--------------|
 | GitHub (github.com or Enterprise) | `https://<host>/<owner>/<repo>/issues/<number>`, or `/pull/<number>` where the command supports pull requests |
-| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>` |
+| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>`, or `/-/merge_requests/<iid>` where the command supports merge requests |
 | Jira | `<base_url>/browse/<PROJECT>-<number>` |
 
 A trailing slash, a query string, and a fragment (such as a comment
@@ -181,15 +181,20 @@ and field changes.
 
 **Pull and merge requests.** GitHub's issue endpoints share a pull
 request's number, so `get` and `post-comment` accept a GitHub pull request
-URL. Every other command, and every command given a GitLab merge request
-URL, sends no request and exits with code `14`. A merge request number is
-never used as an issue number.
+URL. GitLab addresses merge requests separately from issues, so only
+`post-comment` accepts a GitLab merge request URL, and it posts a merge
+request note (see
+[Commenting on a GitLab merge request](#commenting-on-a-gitlab-merge-request)).
+Every other command sends no request and exits with code `14` when given a
+pull or merge request URL it cannot act on. A merge request IID is never
+used as an issue number.
 
 **Which commands accept it:**
 
 | Command | `--from-url` |
 |---------|--------------|
-| `get`, `post-comment` | Yes, including GitHub pull requests |
+| `post-comment` | Yes, including GitHub pull requests and GitLab merge requests |
+| `get` | Yes, including GitHub pull requests |
 | `transition`, `add-label`, `remove-label`, `add-component`, `remove-component`, `get-fields`, `set-fields` | Yes, issues only |
 | `create`, `find-duplicates`, `list-components` | No. These address a project, not an issue. Pass `--project`; an originating URL never redirects where a new issue is filed or searched |
 | `link` | No. Its two endpoints are Jira keys passed as `--from` and `--to` |
@@ -693,16 +698,24 @@ project.
 
 ## `fullsend issues move`
 
-Moves an issue to another GitHub or GitLab repository by creating a
-copy at the destination and closing the source with a cross-link
-(close-and-recreate). Comments and labels are not copied. Native
-tracker transfers (`--method native`) are not implemented.
+Moves an issue to another GitHub or GitLab repository, or another Jira
+project, by creating a copy at the destination and closing the source
+with a cross-link (close-and-recreate). Comments and labels are not
+copied. Native tracker transfers (`--method native`) are not implemented.
 
 ```bash
 fullsend issues move \
   --tracker github \
   --source acme/widgets#42 \
   --target acme/gadgets \
+  --fullsend-dir .fullsend
+```
+
+```bash
+fullsend issues move \
+  --tracker jira \
+  --source PROJ-42 \
+  --target OPS \
   --fullsend-dir .fullsend
 ```
 
@@ -719,50 +732,76 @@ The command prints JSON naming both sides and the method:
 }
 ```
 
-`--source` is `owner/repo#number`. GitLab uses the full project path,
-including subgroups (`group/subgroup/project#12`). `--target` is the
-destination `owner/repo` (GitLab: the full project path). The source
-and destination must be different repositories.
+`--source` is `owner/repo#number` on GitHub and GitLab (GitLab uses the
+full project path, including subgroups: `group/subgroup/project#12`).
+On Jira it is `PROJECT-123` or `PROJECT#123`. `--target` is the
+destination `owner/repo` (GitLab: the full project path) or, on Jira,
+the destination project key. The source and destination must be
+different repositories or Jira projects.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. A tracker 403 while creating the destination also
+or close anything. On Jira the source is checked the same way: both the
+`--source` project and the project the source issue currently lives in
+(Jira resolves an issue's old keys after a move) must be in
+`allowed_targets.projects`, otherwise the command exits `12` before any
+write. A Jira source that already lives in the destination project is
+refused. A tracker 403 while creating the destination also
 exits `12`. Failures after the destination exists (comment or close)
 are ordinary errors, not exit `12`.
 
 A private issue is not moved into a public repository. A GitLab
 confidential issue is refused, because destination create cannot
-preserve confidentiality. A GitHub pull request number is refused.
+preserve confidentiality. A GitHub pull request number is refused. A
+Jira sub-task is refused, because destination create requires a parent
+in the destination project. A Jira issue with a security level is
+refused, because destination create cannot preserve it. The destination
+Jira issue uses the source issue type when it is set, otherwise `Task`.
+Closing the source uses the same Done/Closed/Resolved discovery as
+`fullsend issues transition --state closed`.
+
+A recorded Jira destination is reused only while it still lives in the
+`--target` project. If that issue later moved (Jira keeps the old key),
+the command refuses instead of commenting on the relocated issue or
+closing the source against it.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.
 
-The destination issue body and a bot-authored comment on both issues
-record the move with a hidden `<!-- fullsend:move:... -->` marker. The
-marker is also appended to the source issue body right after the
-destination is created, so a later run can finish closing the source
-even if the source comment failed.
+On GitHub and GitLab, the destination issue body and a bot-authored
+comment on both issues record the move with a hidden
+`<!-- fullsend:move:... -->` marker. The marker is also appended to the
+source issue body right after the destination is created, so a later
+run can finish closing the source even if the source comment failed.
+Jira renders HTML comments as visible text, so the same payload is
+stored as the `fullsend.move` comment and issue entity properties;
+visible comments still name the other issue by key.
 
-Pass the canonical repository name in `--target`. If the destination
-repository resolves to a different name (for example after a rename),
-the move is refused before anything is created.
+Pass the canonical repository name in `--target` on GitHub and GitLab.
+If the destination repository resolves to a different name (for example
+after a rename), the move is refused before anything is created.
+
+`--token` is rejected with `--tracker jira`. Jira credentials come from
+`FULLSEND_JIRA_TOKEN` (and `FULLSEND_JIRA_EMAIL` for a bot user) or from
+`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`.
 
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
-| `--tracker` | Yes (unless config default set) | Tracker backend: `github` or `gitlab` |
-| `--source` | Yes | Source issue as `owner/repo#number` |
-| `--target` | Yes | Destination repository as `owner/repo`. Must be an [allowed destination](#allowed-destinations) |
+| `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
+| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira |
+| `--target` | Yes | Destination repository as `owner/repo`, or Jira project key. Must be an [allowed destination](#allowed-destinations) |
 | `--method` | No | `close-and-recreate` (default). `native` is not implemented |
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
-| `--token` | No | API token (default: env var per tracker) |
+| `--token` | No | API token for GitHub/GitLab (default: env var per tracker). Not accepted for Jira |
 | `--dry-run` | No | Print the plan as JSON without moving the issue |
-| `--fullsend-dir` | GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
+| `--fullsend-dir` | GitHub/GitLab beyond the source repository; Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the connection's [`allowed_targets`](#allowed-destinations) |
 
 ## `fullsend issues post-comment`
 
-Posts a comment carrying a hidden marker on an issue. Every run adds
+Posts a comment carrying a hidden marker on an issue, or on a GitLab merge
+request. Every run adds
 a new comment at the end of the thread: nothing is edited in place and
 there are no collapsed "Previous run" sections — the thread itself is
 the history. For GitHub and GitLab, the marker is embedded as an invisible
@@ -798,14 +837,65 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
 | `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
-| `--number` | Yes, unless `--from-url` | Issue number (must be a positive integer) |
-| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL is accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
+| `--number` | Yes, unless `--from-url` | Issue number, or merge request IID with `--merge-request` (must be a positive integer) |
+| `--merge-request` | No | Post on the GitLab merge request whose IID is `--number`, not on an issue. Requires `--tracker gitlab`; implied by a GitLab merge request `--from-url`. See [Commenting on a GitLab merge request](#commenting-on-a-gitlab-merge-request) |
+| `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL and a GitLab merge request URL are accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
 | `--marker` | Yes | Marker identifying this agent's comments (e.g. `<!-- fullsend:my-agent -->`). GitHub/GitLab: hidden HTML comment in body. Jira: comment entity property. |
 | `--result` | No | Path to comment body file, or `-` for stdin (default: `-`) |
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--dry-run` | No | Print what would be posted without posting anything |
 | `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
+
+### Commenting on a GitLab merge request
+
+GitLab keeps merge request notes apart from issue notes, and an issue and
+a merge request in the same project can share a number. `post-comment`
+therefore posts on a merge request only when you ask for one, in either
+of two ways:
+
+```bash
+# By URL: gitlab.com or self-managed, nested groups included
+fullsend issues post-comment \
+  --from-url "https://gitlab.example.com/platform/team/svc/-/merge_requests/42" \
+  --marker fullsend-retro --result summary.md
+
+# By project path and merge request IID
+fullsend issues post-comment --tracker gitlab \
+  --project platform/team/svc --number 42 --merge-request \
+  --marker fullsend-retro --result summary.md
+```
+
+Without `--merge-request`, `--number` always names an issue. The command
+never guesses between an issue and a merge request, and never falls back
+to the issue with the same number.
+
+The note goes to the merge request notes endpoint of the GitLab instance
+the client uses: the first set of `FULLSEND_GITLAB_URL`,
+`GITLAB_API_URL`, and `CI_SERVER_URL`, otherwise `https://gitlab.com`. The
+token is `--token` or `GITLAB_TOKEN`. A merge request URL goes through the
+same instance check as an issue URL (scheme, host, port, and relative URL
+root; otherwise exit code `12`).
+
+The marker, `--only-if-exists`, and `--dry-run` work as they do on an
+issue. Each run appends a new note with the marker embedded as a hidden
+HTML comment. `--only-if-exists` looks only at notes on the merge request
+itself, not on an issue with the same number. GitLab cannot minimize
+notes, so earlier notes stay visible.
+
+These targets fail before anything is written:
+
+- `--merge-request` with `--tracker github` or `--tracker jira` exits with
+  code `14`. A GitHub pull request needs no flag, because GitHub's issue
+  endpoints share its number.
+- `--merge-request` with a `--from-url` that is not a GitLab merge request
+  URL exits with code `1`.
+- `--project` or `--number` that contradicts a merge request URL exits
+  with code `1`, and a project that is not a full `group/project` path
+  does too.
+
+Only `post-comment` accepts merge requests. The other `issues` commands
+still reject a GitLab merge request URL with exit code `14`.
 
 ### Jira marker storage
 

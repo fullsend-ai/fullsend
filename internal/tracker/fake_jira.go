@@ -41,6 +41,13 @@ type FakeJiraClient struct {
 	CreatedIssues    []jira.CreateIssueInput
 	CreateIssueError error
 
+	// CreateCommentError, when non-nil, is returned by
+	// CreateCommentWithProperties.
+	CreateCommentError error
+
+	// ApplyTransitionError, when non-nil, is returned by ApplyTransition.
+	ApplyTransitionError error
+
 	// PropertyError, when non-nil, is returned by SetCommentProperty
 	// to simulate permission failures.
 	PropertyError error
@@ -192,6 +199,7 @@ func (f *FakeJiraClient) CreateIssue(_ context.Context, in jira.CreateIssueInput
 		Fields: jira.IssueFields{
 			Summary: in.Summary, Description: description, IssueType: issueType,
 			Project: &jira.ProjectRef{ID: f.ProjectIDs[in.ProjectKey], Key: in.ProjectKey},
+			Status:  jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}},
 		},
 	}
 	return &jira.CreatedIssue{ID: fmt.Sprintf("%d", 10000+len(f.CreatedIssues)), Key: key}, nil
@@ -258,6 +266,9 @@ func (f *FakeJiraClient) CreateComment(ctx context.Context, issueIDOrKey, body s
 }
 
 func (f *FakeJiraClient) CreateCommentWithProperties(_ context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error) {
+	if f.CreateCommentError != nil {
+		return nil, f.CreateCommentError
+	}
 	f.CreatedBody = body
 	adf, err := jira.MarkdownToADF(body) // mirrors Jira echoing back the ADF it stored
 	if err != nil {
@@ -350,7 +361,41 @@ func (f *FakeJiraClient) LinkIssues(_ context.Context, inwardIssueKey, outwardIs
 	return nil
 }
 
+// ListTransitions returns a Done transition when the issue is not already
+// in the done category, so TransitionIssue StateClosed can close it.
+func (f *FakeJiraClient) ListTransitions(ctx context.Context, issueIDOrKey string) ([]jira.Transition, error) {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if issue.Fields.Status.StatusCategory.Key == "done" {
+		return nil, nil
+	}
+	return []jira.Transition{{
+		ID:   "31",
+		Name: "Done",
+		To:   jira.Status{ID: "10001", Name: "Done", StatusCategory: jira.StatusCategory{Key: "done"}},
+	}}, nil
+}
+
+// ApplyTransition sets the issue status to the transition's target.
+func (f *FakeJiraClient) ApplyTransition(ctx context.Context, issueIDOrKey string, tr jira.Transition, _ map[string]any, comment string) error {
+	if f.ApplyTransitionError != nil {
+		return f.ApplyTransitionError
+	}
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	issue.Fields.Status = tr.To
+	if comment != "" {
+		_, err = f.CreateComment(ctx, issueIDOrKey, comment)
+	}
+	return err
+}
+
 var _ jiraClient = (*FakeJiraClient)(nil)
+var _ jiraTransitions = (*FakeJiraClient)(nil)
 
 // NewFakeJiraClient returns a tracker.Client backed by an in-memory fake
 // that round-trips comment bodies through the real

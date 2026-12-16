@@ -138,7 +138,7 @@ fullsend
 │   ├── --offline                            #   Reject network fetches
 │   ├── --max-depth <int>                    #   Max transitive dependency depth
 │   └── --max-resources <int>                #   Max total remote resources
-├── prepare          <agent-name>              # Pre-pull a private image and run a sandbox preflight
+├── prepare          <agent-name>              # Pre-pull the sandbox image and run a sandbox preflight
 │   ├── --fullsend-dir <path>                #   .fullsend configuration directory (default: .fullsend)
 │   ├── --env-file <path>                    #   Load env vars from dotenv file (repeatable)
 │   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
@@ -198,18 +198,20 @@ fullsend
 │   │   ├── --parent <key>                   #     Jira parent issue key for sub-tasks (Jira only)
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
-│   ├── move                                 #   Move an issue to another GitHub or GitLab repository (close-and-recreate)
-│   │   ├── --tracker <tracker>              #     Tracker backend: github or gitlab
-│   │   ├── --source <owner/repo#n>          #     Source issue
-│   │   ├── --target <owner/repo>            #     Destination repository (must be an allowed destination)
+│   ├── move                                 #   Move an issue to another GitHub or GitLab repository, or another Jira project (close-and-recreate)
+│   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
+│   │   ├── --source <owner/repo#n>          #     Source issue (Jira: PROJECT-123 or PROJECT#123)
+│   │   ├── --target <owner/repo>            #     Destination repository or Jira project key (must be an allowed destination)
 │   │   ├── --method <method>                #     close-and-recreate (default); native is not implemented
 │   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply
 │   │   ├── --dry-run                        #     Print the plan as JSON without moving
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker and allowed_targets)
-│   ├── post-comment                         #   Post a marked comment on an issue
+│   ├── post-comment                         #   Post a marked comment on an issue or GitLab merge request
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     Project: owner/repo (GitHub/GitLab) or key (Jira)
-│   │   ├── --number <int>                   #     Issue number
+│   │   ├── --number <int>                   #     Issue number (merge request IID with --merge-request)
+│   │   ├── --merge-request                  #     Post on the GitLab merge request --number names (GitLab only)
+│   │   ├── --from-url <url>                 #     Issue, GitHub pull request or GitLab merge request web URL
 │   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
 │   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
 │   │   └── --fullsend-dir <path>            #     .fullsend config directory
@@ -1180,13 +1182,13 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/github.go` | ~966 | GitHub setup/set/status/uninstall/sync-scaffold/enroll/unenroll |
 | `internal/cli/github_client.go` | ~130 | GitHub token resolution and authenticated client construction |
 | `internal/cli/issues.go` | ~1250 | Issue read/write commands (`fullsend issues get`, `create`, `post-comment`, `link`, `transition`; transitions are in `issues_transition.go`; move is in `issues_move.go`; labels are in `issues_label.go`; components are in `issues_component.go`) |
-| `internal/cli/issues_move.go` | ~220 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab) |
+| `internal/cli/issues_move.go` | ~330 | `fullsend issues move` close-and-recreate CLI (GitHub/GitLab/Jira) |
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
 | `internal/cli/issues_field.go` | ~570 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`), `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` and `issues move` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
-| `internal/cli/issues_from_url.go` | ~420 | Shared `--from-url` resolution for the single-issue `issues` commands: URL shape to tracker/project/number, the configured-instance check (exit code 12 before any request), explicit-flag conflicts, and the pull/merge request refusal (exit code 14) |
+| `internal/cli/issues_from_url.go` | ~420 | Shared `--from-url` resolution for the single-issue `issues` commands: URL shape to tracker/project/number, the configured-instance check (exit code 12 before any request), explicit-flag conflicts, and the pull/merge request refusal (exit code 14) unless the command opts in (`allowPullRequests`, `allowMergeRequests`; only `post-comment` accepts GitLab merge requests, which it routes to the merge request notes endpoint) |
 | `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |
 | `internal/cli/jira_grant.go` | ~315 | `fullsend jira grant add/show/remove` — the `fullsend.grants` project entity property, an object of grants keyed by repository |
 | `internal/cli/jira_serviceaccount.go` | ~200 | `fullsend jira service-account add/remove` — the gateway service account's project role membership |

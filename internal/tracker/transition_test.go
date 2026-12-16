@@ -136,7 +136,8 @@ func TestJiraTransitionAlreadyClosed(t *testing.T) {
 	_, err = c.TransitionIssue(context.Background(), "P", 2, TransitionOptions{State: "closed"})
 	require.Error(t, err)
 	assert.True(t, IsNotFound(err))
-	plain, err := NewJiraClient(&FakeJiraClient{}, "https://example.atlassian.net")
+	type noTransitions struct{ jiraClient }
+	plain, err := NewJiraClient(noTransitions{&FakeJiraClient{}}, "https://example.atlassian.net")
 	require.NoError(t, err)
 	_, err = plain.TransitionIssue(context.Background(), "P", 1, TransitionOptions{Name: "Close"})
 	assert.ErrorIs(t, err, ErrNotSupported)
