@@ -202,7 +202,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
 | [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage-re-run-append.feature#L14) | ✅ | ⏭ | ❌ |  |
-| [Triage applies ready-to-code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | ❌ | ❌ |  |
+| [Triage applies fs:code:ready and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | ❌ | ❌ |  |
 
 ## How this page is built
 

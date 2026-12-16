@@ -62,8 +62,9 @@ func IsControlLabel(label string) bool {
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event
 // (issue opened, or a label added to an issue) can route to through
 // HarnessRouter: triage for a newly opened issue and code for the
-// fs:code:ready (or leftover ready-to-code) label. `repos install` subscribes the project webhook to issue
-// events only while one of these stages is enabled (#10174). An issue close and
+// fs:code:ready (or leftover ready-to-code) label. `repos install` subscribes
+// the project webhook to issue events only while one of these stages is
+// enabled (#10174). An issue close and
 // an issue label other than these map to no stage, and the review and fix
 // stages act on merge requests. The fs:review:ready label would also route to
 // review on an issue, but that stage only acts on merge requests, so it does
