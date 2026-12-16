@@ -608,7 +608,10 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 // comment — an interleaved run's start, or a merged result finalized
 // before this run completed — is skipped and the scan continues
 // (#9335); the claim check is the whole authorization there, and a
-// comment of another run never claims this run's scoped form.
+// comment of another run never claims this run's scoped form. Past
+// such a status comment only a result explicitly scoped to this run
+// claims: a plain legacy result posted under that run's window keeps
+// the positional meaning it always had (see claimsRunScopedResult).
 //
 // Which comments count as the bot's own is an authorization decision:
 // when the client exposes a stable account ID (tracker.
@@ -666,6 +669,12 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 	}
 
 	_, hasStatusProps := n.client.(tracker.StatusCommentClient)
+	// Whether the scan has passed another same-bot status comment — an
+	// interleaved run's start, or a merged result that run finalized
+	// before this one completed. Beyond that boundary a plain legacy
+	// result was posted under that run's window, so only a result
+	// explicitly scoped to this run claims there (#9335).
+	crossedStatus := false
 	for i, c := range comments[startIdx+1:] {
 		if selfID != "" {
 			if c.AuthorID != selfID || (c.EditorID != "" && c.EditorID != selfID) {
@@ -701,6 +710,17 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 				// however the two runs' comments interleave.
 				continue
 			}
+			if crossedStatus && !n.claimsRunScopedResult(claim) {
+				// The comment claims only through the plain form, and the
+				// scan has already passed another same-bot status comment:
+				// it was posted under that run's window — the way older
+				// posting CLIs and non-CI runs still write results — so it
+				// is not this run's. Skip it and keep scanning for a
+				// result explicitly scoped to this run; with none, the
+				// caller falls back to this run's own completion comment
+				// and leaves the other run's comments alone (#9335).
+				continue
+			}
 			result = &comments[startIdx+1+i]
 			break
 		}
@@ -710,10 +730,13 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 		// run finalized before this one completed — does not bound the
 		// scan, or a second-completing run would finalize its own start
 		// in place while its own claimable result sits further down the
-		// timeline (#9335). The claim check is the whole authorization:
-		// another run's comments never claim this run's scoped form of
-		// the marker, so they are skipped and left alone.
+		// timeline (#9335). The claim check is the whole authorization
+		// there: another run's comments never claim this run's scoped
+		// form of the marker, so they are skipped and left alone, and
+		// past the boundary only a run-scoped claim counts at all (see
+		// claimsRunScopedResult).
 		if n.preferredResultMarker != "" {
+			crossedStatus = true
 			continue
 		}
 		// Another status comment of the same bot bounds this run's result:
@@ -748,7 +771,8 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 //     the plain marker that every posting door writes — the review body's
 //     "<!-- fullsend:review-run:<id> -->" shape)
 //     ties the comment to another run, in which case it is not this run's
-//     either.
+//     either. Once the scan has passed another same-bot status comment
+//     the plain form no longer claims at all: see claimsRunScopedResult.
 //   - A comment carrying neither form of the marker does not claim at all,
 //     so another agent's result sharing the bot identity is left as posted.
 //
@@ -773,6 +797,29 @@ func (n *Notifier) claimsPreferredResultMarker(claim string) bool {
 		}
 	}
 	return true
+}
+
+// claimsRunScopedResult reports whether claim names a result explicitly
+// scoped to this run: a run-scoped form of the preferred result marker,
+// or a run-scoped form of the separate run marker (SetRunResultMarker)
+// beside a plain one. Past another same-bot status comment this is the
+// only claim that counts (#9335): a plain legacy result posted under
+// that run's window keeps the positional meaning it always had, so the
+// scan skips it and the completing run falls back to its own completion
+// comment instead of rewriting another run's result.
+func (n *Notifier) claimsRunScopedResult(claim string) bool {
+	if n.preferredResultMarker == "" {
+		return false
+	}
+	if scope, scoped := tracker.RunScopeIn(claim, n.preferredResultMarker); scoped {
+		return scope == n.runID
+	}
+	if n.runResultMarker != "" {
+		if scope, scoped := tracker.RunScopeIn(claim, n.runResultMarker); scoped {
+			return scope == n.runID
+		}
+	}
+	return false
 }
 
 func (n *Notifier) buildStartBody(description string) string {

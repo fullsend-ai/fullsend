@@ -1356,15 +1356,13 @@ func resolveTrackerSelf(ctx context.Context, tc tracker.Client) (string, error) 
 	}
 }
 
-// findMarkedTrackerComment returns the first tracker comment whose body
-// contains the given marker string and whose author is exactly self, or nil
-// if none is found. An empty self matches nothing: a comment whose author
-// cannot be verified is never returned for editing.
 // findMarkedTrackerComment returns the first of the poster's own comments
 // whose body carries the marker family the door posts: the exact marker
 // (run-scoped in CI), the plain base form older CLIs posted, or any other
 // run's scoped form of it (#10277, #9335) — so the --only-if-exists gate
-// keeps finding earlier findings across CLIs and runs.
+// keeps finding earlier findings across CLIs and runs. An empty self
+// matches nothing: a comment whose author cannot be verified is never
+// returned for editing.
 func findMarkedTrackerComment(comments []tracker.Comment, marker, self string) *tracker.Comment {
 	if self == "" {
 		return nil
