@@ -912,6 +912,18 @@ body-embedded markers would be visible to users. Because the marker
 lives in a property, character restrictions do not apply — any
 characters valid in the `--marker` flag are fine for Jira.
 
+In CI the property holds the run-scoped form of the marker —
+`<!-- fullsend:triage-agent:42 -->` for the triage agent in run 42 —
+while outside CI, and for results posted by older CLIs, it holds the
+plain base form (`<!-- fullsend:triage-agent -->`), exactly as the
+`--marker` flag spells it. One property carries one value, and the
+visible Jira body cannot hold a separate run marker line, so the scope
+rides in the property itself. Fullsend's own lookups match the plain
+base and every scoped form of a marker, but an external consumer that
+matches the property by exact equality must match the base form (or
+parse the scope off) rather than the exact CI value, or it stops
+finding CI-posted results.
+
 ## `fullsend issues link`
 
 Creates a typed link from the `--from` issue to the `--to` issue. Only
