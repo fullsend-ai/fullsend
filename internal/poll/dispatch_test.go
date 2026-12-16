@@ -142,8 +142,8 @@ func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
 	if mc.pipelineCounter != 0 {
 		t.Errorf("pipelines created = %d, want 0 (control stage launches no agent)", mc.pipelineCounter)
 	}
-	if got := mc.mrLabels[7]; !slices.Equal(got, []string{"fs:fix:no-fix"}) {
-		t.Errorf("MR !7 labels = %v, want only fs:fix:no-fix", got)
+	if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
+		t.Errorf("MR !7 labels = %v, want only %s", got, dispatch.NoFixLabel)
 	}
 	notes := mc.postedMRNotes[7]
 	if len(notes) != 1 {

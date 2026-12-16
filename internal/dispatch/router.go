@@ -2,18 +2,11 @@ package dispatch
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
-
-var controlLabelSet = func() map[string]struct{} {
-	set := make(map[string]struct{}, 6)
-	for _, label := range ControlLabels() {
-		set[label] = struct{}{}
-	}
-	return set
-}()
 
 // changesRequestedMarker is the HTML comment that the review bot
 // embeds in MR notes to signal the fix stage. Aliased from forge so
@@ -37,7 +30,11 @@ const FixStopStage = "fix-stop"
 // docs/agents/fix.md's Control labels section (not yet enforced by this
 // router for GitLab, but kept through the transport bound so user CEL
 // triggers keyed on it see it).
-const fixOptInLabel = "fullsend-fix"
+const fixOptInLabel = "fs:fix:opt-in"
+const legacyFixOptInLabel = "fullsend-fix"
+
+const skipTriageLabel = "fs:triage:skip"
+const legacySkipTriageLabel = "skip-triage"
 
 // ControlLabels is the finite set of exact control labels reserved by the
 // transport bound, in no significant order. Both spellings remain readable
@@ -51,15 +48,14 @@ const fixOptInLabel = "fullsend-fix"
 func ControlLabels() []string {
 	return []string{
 		LegacyNoFixLabel, NoFixLabel,
-		fixOptInLabel, "fs:fix:opt-in",
-		"skip-triage", "fs:triage:skip",
+		legacyFixOptInLabel, fixOptInLabel,
+		legacySkipTriageLabel, skipTriageLabel,
 	}
 }
 
 // IsControlLabel reports membership in ControlLabels.
 func IsControlLabel(label string) bool {
-	_, ok := controlLabelSet[label]
-	return ok
+	return slices.Contains(ControlLabels(), label)
 }
 
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event

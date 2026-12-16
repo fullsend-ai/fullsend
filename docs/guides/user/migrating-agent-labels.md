@@ -22,12 +22,14 @@ The writer changes must not merge into a floating `main`, or ship in a release,
 until compatible readers are available to the supported installation paths.
 There is no automatic capability handshake that makes an old consumer safe.
 
-The minimum reader revisions on `main` are
+Check the [fullsend release notes](https://github.com/fullsend-ai/fullsend/releases)
+and [agents release notes](https://github.com/fullsend-ai/agents/releases)
+for the first compatible tags. Until the release notes list those tags,
+check that your builds include the reader changes from both
 [fullsend `547713fb`](https://github.com/fullsend-ai/fullsend/commit/547713fb9bd1b7aff7de53e9f7c7254631895fab)
 and [agents `b6e6acb7`](https://github.com/fullsend-ai/agents/commit/b6e6acb7fae0e4396b2a0fce0a31c9578efd6c87).
-Neither repository's `v0.59.0` release contains its reader change.
-Keep legacy writers until both installed revisions include these changes
-or equivalent backports. Before shipping, verify this matrix and record
+Keep legacy writers until both readers or equivalent backports are in
+place. Before shipping, verify this matrix and record
 the first compatible published tags for both repositories in the release
 notes.
 
