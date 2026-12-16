@@ -749,7 +749,7 @@ func TestRunEntityDedup_MultipleNotesOnSameIssue(t *testing.T) {
 func TestRunEntityDedup_TwoFixStopNotesKeepLabelApplied(t *testing.T) {
 	// Two /fs-fix-stop notes on one MR in a single cycle: the second note
 	// is skipped by entity dedup and recorded as handled, but the first
-	// dispatch already applied fullsend-no-fix, so the kill switch is
+	// dispatch already applied fs:fix:no-fix, so the kill switch is
 	// engaged at the end of the cycle. This locks the ordering invariant
 	// that makes the dedup safe for the control stage.
 	now := time.Now().Truncate(time.Second)

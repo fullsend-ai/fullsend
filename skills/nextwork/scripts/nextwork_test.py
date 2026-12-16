@@ -44,6 +44,7 @@ from nextwork import (  # noqa: E402
     is_stale,
     latest_agent_status,
     latest_completed_triage,
+    launch_signal_at,
     link_blocker,
     maybe_check_merge_queue,
     normalize_item,
@@ -3257,6 +3258,21 @@ class TestCanonicalLabels(unittest.TestCase):
                     expected = classify_issue(make_issue(labels=[old]), "alice", 6, NOW)
                     self.assertEqual(classify_issue(item, "alice", 6, NOW), expected)
                     self.assertEqual(item["labels"], labels)
+
+    def test_launch_signal_at_accepts_canonical_queue_labels(self):
+        updated = "2024-01-09T12:00:00Z"
+        for role, old, new in (
+            ("triage", "ready-for-triage", "fs:triage:ready"),
+            ("code", "ready-to-code", "fs:code:ready"),
+            ("review", "ready-for-review", "fs:review:ready"),
+        ):
+            with self.subTest(role=role, spelling=new):
+                item = make_issue(labels=[new], updated_at=updated)
+                self.assertEqual(launch_signal_at(item, role, []), updated)
+                self.assertEqual(
+                    launch_signal_at(make_issue(labels=[old], updated_at=updated), role, []),
+                    updated,
+                )
 
     def test_review_and_fix_aliases_preserve_classification(self):
         pairs = [

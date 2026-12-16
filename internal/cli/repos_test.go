@@ -665,8 +665,21 @@ func writeTestManifest(t *testing.T, content string) string {
 	return p
 }
 
+// Serve the upstream templates that match the test manifest's pin.
+func serveInstallTemplates(fc *forge.FakeClient, ref string) {
+	paths := []string{"templates/shim-per-repo.yaml", scaffold.ForkPRStubTemplate}
+	for _, path := range append(paths, scaffold.PerRepoThinCallerPaths()...) {
+		raw, err := scaffold.FullsendRepoFile(path)
+		if err != nil {
+			panic(err)
+		}
+		fc.FileContentsRef["fullsend-ai/fullsend/internal/scaffold/fullsend-repo/"+path+"@"+ref] = raw
+	}
+}
+
 func newInstallFakeClient(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Set a bot identity and write permissions so commitScaffoldViaPR
 	// takes the direct-push path. Without this, an empty
@@ -880,6 +893,7 @@ func TestReposUninstallCmd_RequiresArgs(t *testing.T) {
 
 func newInstalledFakeClientCLI(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Simulate a GitHub App bot identity with write access to each repo.
 	// Without this, commitScaffoldViaPR falls into the fork path and

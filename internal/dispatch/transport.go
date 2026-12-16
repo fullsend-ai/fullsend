@@ -35,8 +35,9 @@ const TransportLabelsLimit = 1024
 
 // BoundTransportLabels returns labels unchanged when their JSON
 // serialization fits TransportLabelsLimit. On overflow it first reserves
-// one copy of each exact control label (IsControlLabel) and the smallest
-// valid fix budget across both spellings. These finite controls together
+// one copy of each exact control label (IsControlLabel) and one copy of
+// the smallest valid fix budget (either spelling). Mixed lists do not
+// reserve two copies of the same N. These finite controls together
 // use at most 129 JSON bytes (derived from ControlLabels and the longest
 // valid budget spelling, and pinned by
 // TestControlReservationFitsTransportLimit so a longer control label
