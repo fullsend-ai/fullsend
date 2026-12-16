@@ -392,6 +392,13 @@ Use `ghcr.io/fullsend-ai/fullsend-code:latest` as the parent instead when you
 also need the toolchains it adds (Go, a JDK and Maven, Kerberos headers for
 Python C extensions, ruff and mypy). Pin the parent tag to a digest before CI use.
 
+An image that is not based on one of the published images must provide
+`python3` with the `jsonschema` package at version 4.18.0 or later. Agents run
+`fullsend-check-output` in the sandbox to validate their output against JSON
+Schema Draft 2020-12 schemas, and it fails with an error naming that minimum
+when the installed `jsonschema` is older. The published images ship a
+supported version.
+
 The published images run as the non-root `sandbox` user. If your image
 switches to `USER root` to install packages, switch back with `USER sandbox`
 at the end. With sandbox hooks on, a run whose agent user owns `/` stops with
