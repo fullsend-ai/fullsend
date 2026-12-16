@@ -896,7 +896,7 @@ keeps its earlier content and its attestation, and the writer logs that it
 refused the update because signing is disabled. For a Jira comment that carries
 no property, the writer sends the new content with no carrier and no notice.
 The same refusal and the same unsigned post apply when `signing` is omitted and
-the unconfigured-default case below holds.
+signing cannot work, which the next paragraph describes.
 
 Signing is on by default, so a repository that never configured it can be in a
 state where signing cannot work and never could: a private repository with only
