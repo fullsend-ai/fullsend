@@ -106,6 +106,7 @@ func TestRunAgent_FetchOnlyHarnessNoOrgConfigErrors(t *testing.T) {
 	// useFakeOpenshell here: it neutralizes the agents-repo prefix
 	// (#5569), and the run fails at the allowlist gate long before the
 	// sandbox gateway anyway.
+	t.Setenv("GITHUB_ACTIONS", "false") // Exercise a local offline run even on CI.
 	dir := t.TempDir()
 	sha := strings.Repeat("a", 40)
 	fetched := time.Now().UTC().Add(-time.Hour)
@@ -187,6 +188,7 @@ func TestRunAgent_URLDirFetchCapableNoOrgConfigErrors(t *testing.T) {
 	// agent resolution without a config: the companion agent and policy
 	// rewrite to local cache paths, while the skill directory stays a
 	// URL, so the composed harness is URL-referencing and fetch-capable.
+	t.Setenv("GITHUB_ACTIONS", "false") // Exercise a local offline run even on CI.
 	dir := t.TempDir()
 	sha := strings.Repeat("a", 40)
 	fetched := time.Now().UTC().Add(-time.Hour)
