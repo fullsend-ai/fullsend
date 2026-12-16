@@ -339,3 +339,65 @@ func TestFixOptIn_LabelAddedAfterFirstSightingOptsIn(t *testing.T) {
 		t.Fatalf("cycle 2 fix dispatches = %d (pipeline calls %+v), want 1: the fullsend-fix label added after the first sighting must count when the marker is evaluated", len(calls), mc.pipelineCalls)
 	}
 }
+
+// TestFixOptIn_FixStopSurvivesFailedChangeProposalLookup: the kill
+// switch must not depend on the change-proposal lookups the marker
+// gate needs. A failed change-proposal build fails every mr_note
+// except one whose command is /fs-fix-stop, which the router applies
+// before the fork/origin gate, authorized by the commenting actor's
+// own role: with the MR author's membership lookup failing, a
+// maintainer's exact /fs-fix-stop still applies the fullsend-no-fix
+// label, while the changes-requested marker under the same failure
+// still fails the event (fail closed, held for retry).
+func TestFixOptIn_FixStopSurvivesFailedChangeProposalLookup(t *testing.T) {
+	stopMaintainer := UserRef{ID: 77, Username: "maintainer"}
+
+	seedFailingAuthorLookup := func(mc *mockClient) {
+		mc.memberLevel[stopMaintainer.ID] = 40
+		mc.memberErr[alice.ID] = errors.New("gitlab 5xx")
+		mr := sameProjectMR(3, "opened") // author: alice (human)
+		mr.Labels = append(mr.Labels, "fullsend-fix")
+		mc.mr[3] = mr
+		mc.projectPaths[7] = "group/project"
+	}
+
+	t.Run("exact /fs-fix-stop applies the label", func(t *testing.T) {
+		mc := newMockClient()
+		seedFailingAuthorLookup(mc)
+		mc.mrNotes[3] = []Note{{ID: 21, Body: "/fs-fix-stop", Author: stopMaintainer, CreatedAt: recent}}
+		mc.setSlashState(persistedPollState{LastPollAtFast: beforeRecent})
+
+		if err := newWebhookPoller(mc).RunWebhook(context.Background(), notePayload(t, "MergeRequest", stopMaintainer.ID, 21, 3)); err != nil {
+			t.Fatalf("RunWebhook: %v", err)
+		}
+		labels := mc.mrLabels[3]
+		if len(labels) != 1 || labels[0] != dispatch.NoFixLabel {
+			t.Fatalf("labels applied to !3 = %v, want [%s]", labels, dispatch.NoFixLabel)
+		}
+		if calls := fixStageCalls(mc); len(calls) != 0 {
+			t.Fatalf("fix dispatches = %d (pipeline calls %+v), want none: fix-stop applies the label, not a pipeline", len(calls), mc.pipelineCalls)
+		}
+	})
+
+	t.Run("changes-requested marker still fails the event", func(t *testing.T) {
+		mc := newMockClient()
+		seedFailingAuthorLookup(mc)
+		mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: distinctAnalyst, CreatedAt: recent}}
+
+		p := New(mc, fixRouter(), "group/project", Options{
+			BotUserID:      distinctPoller.ID,
+			AnalystUserID:  distinctAnalyst.ID,
+			GitLabURL:      "https://gitlab.example.com",
+			PipelineRef:    "main",
+			DispatchSecret: testDispatchSecret,
+		})
+		p.now = func() time.Time { return webhookTestNow }
+		err := p.RunWebhook(context.Background(), notePayload(t, "MergeRequest", distinctAnalyst.ID, 21, 3))
+		if err == nil || !strings.Contains(err.Error(), "build change proposal state") {
+			t.Fatalf("RunWebhook error = %v, want the change-proposal state failure that fails the marker event", err)
+		}
+		if calls := fixStageCalls(mc); len(calls) != 0 {
+			t.Fatalf("fix dispatches = %d (pipeline calls %+v), want none on a failed lookup", len(calls), mc.pipelineCalls)
+		}
+	})
+}
