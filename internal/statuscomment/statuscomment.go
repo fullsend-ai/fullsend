@@ -22,10 +22,14 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
 
-var validRunID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+// The run-ID charset the status marker validates against is the shared
+// marker grammar's (marker.ValidRunID), so the status marker and the
+// result markers accept the same IDs the posting doors splice in
+// (#9335, #10277).
 
 var startBodyRe = regexp.MustCompile(`🤖 (.+?) · Started (\d{1,2}:\d{2} [AP]M UTC)`)
 
@@ -1262,10 +1266,10 @@ func sanitizeDetail(detail string) string {
 }
 
 func buildMarker(runID string) (string, error) {
-	if !validRunID.MatchString(runID) {
+	if !marker.ValidRunID(runID) {
 		return "", fmt.Errorf("invalid run ID %q: must match [a-zA-Z0-9_-]+", runID)
 	}
-	return statusMarkerOpener + runID + " -->", nil
+	return statusMarkerOpener + runID + marker.Closer, nil
 }
 
 func mustBuildMarker(runID string) string {
@@ -1554,30 +1558,23 @@ func authenticatedMatches(ctx context.Context, client tracker.Client, matches []
 	return authed, nil
 }
 
-// commentTimeFormats are the CreatedAt layouts the trackers return:
-// GitHub/GitLab RFC 3339 and Jira's millisecond offset form. This is the
-// third copy of that two-layout parser beside
-// tracker.jiraTimestampFormats and jirapoll's layouts; consolidating onto
-// one shared helper is a recorded follow-up.
-var commentTimeFormats = []string{
-	time.RFC3339,
-	"2006-01-02T15:04:05.000-0700",
-}
-
 // parseCommentTime parses a comment's CreatedAt, returning the zero
 // time when it is empty or unparseable: an unreadable time never counts
 // as newer than anything, so a comparison against it keeps the behavior
-// a comment with no time always had.
+// a comment with no time always had. The layouts are the shared
+// parser's (tracker.ParseForgeTimestamp) — the one copy of the
+// two-layout parser for GitHub/GitLab RFC 3339 and Jira's
+// millisecond-offset form this package used to carry beside tracker and
+// jirapoll (#9335).
 func parseCommentTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
-	for _, format := range commentTimeFormats {
-		if t, err := time.Parse(format, s); err == nil {
-			return t
-		}
+	t, err := tracker.ParseForgeTimestamp(s)
+	if err != nil {
+		return time.Time{}
 	}
-	return time.Time{}
+	return t
 }
 
 // parseStartBody extracts the description and start time from an existing

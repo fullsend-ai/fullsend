@@ -7,10 +7,10 @@ package supersede
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -34,39 +34,23 @@ func markerStartsLine(body, marker string) bool {
 	return strings.HasPrefix(body, marker) || strings.Contains(body, "\n"+marker)
 }
 
-// fullsendMarkerOpener and fullsendMarkerCloser bracket the name inside
-// every fullsend HTML-comment marker. A run-ID scope is read only
-// between them, at a colon of the marker's own — never at the one the
-// opener carries.
-const (
-	fullsendMarkerOpener = "<!-- fullsend:"
-	fullsendMarkerCloser = " -->"
-)
-
-// runScopeRe is the run-ID charset a marker's scope accepts, matching
-// the IDs the posting doors splice in (#10277).
-var runScopeRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+// The fullsend marker grammar — the "<!-- fullsend:" opener, the " -->"
+// closer, the [a-zA-Z0-9_-] run-ID charset and the colon-scope rule —
+// lives in internal/marker, the one source of truth every reader derives
+// from (#9335): tracker's result-marker helpers and the statuscomment
+// claim helpers import it too, so a copy cannot drift on where a colon
+// is accepted. marker.Unscope is the split this package used to
+// re-implement, and marker.ScopedFamilyRe the line-anchored family match
+// the fold built by hand below.
 
 // unscopedMarker splits a run-scoped result marker into its base form
 // and reports whether it carried a run scope:
 // "<!-- fullsend:review-agent:123 -->" has base
-// "<!-- fullsend:review-agent -->". The scope is stripped at the last
-// colon of the marker's name — the part between the "<!-- fullsend:"
-// opener and the " -->" closer — and only when the name before that
-// colon contains no colon and what follows the colon is a bare run ID
-// ([a-zA-Z0-9_-]+); the opener's own colon is never a boundary, and a
-// name with no colon of its own, like "<!-- fullsend:risk-assessment
-// -->", is never split (#10277).
-func unscopedMarker(marker string) (base string, scoped bool) {
-	if !strings.HasPrefix(marker, fullsendMarkerOpener) || !strings.HasSuffix(marker, fullsendMarkerCloser) {
-		return marker, false
-	}
-	name := marker[len(fullsendMarkerOpener) : len(marker)-len(fullsendMarkerCloser)]
-	colon := strings.LastIndex(name, ":")
-	if colon <= 0 || strings.Contains(name[:colon], ":") || !runScopeRe.MatchString(name[colon+1:]) {
-		return marker, false
-	}
-	return fullsendMarkerOpener + name[:colon] + fullsendMarkerCloser, true
+// "<!-- fullsend:review-agent -->" (#10277). The grammar — which colon
+// is a scope boundary, which charset a scope accepts — is
+// marker.Unscope's.
+func unscopedMarker(m string) (base string, scoped bool) {
+	return marker.Unscope(m)
 }
 
 // resultMarkerFoldMatch returns the body test Minimize applies for
@@ -78,16 +62,14 @@ func unscopedMarker(marker string) (base string, scoped bool) {
 // the whole marker family whether the new comment carries the plain form
 // or this run's scoped one — the exact form first, then the plain base,
 // then any run's scoped form.
-func resultMarkerFoldMatch(marker string) func(body string) bool {
-	base, scoped := unscopedMarker(marker)
+func resultMarkerFoldMatch(m string) func(body string) bool {
+	base, scoped := unscopedMarker(m)
 	if !scoped {
-		base = marker
+		base = m
 	}
-	scopedFamily := regexp.MustCompile(
-		"(?m)^" + regexp.QuoteMeta(strings.TrimSuffix(base, fullsendMarkerCloser)) +
-			":[a-zA-Z0-9_-]+" + regexp.QuoteMeta(fullsendMarkerCloser))
+	scopedFamily := marker.ScopedFamilyRe(base)
 	return func(body string) bool {
-		return markerStartsLine(body, marker) ||
+		return markerStartsLine(body, m) ||
 			markerStartsLine(body, base) ||
 			scopedFamily.MatchString(body)
 	}

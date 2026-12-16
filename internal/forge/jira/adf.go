@@ -1459,11 +1459,17 @@ func escapeMDText(text string) string {
 // double-quoted CommonMark link title ADFToMarkdown emits. Existing
 // backslash escape sequences are kept verbatim: MarkdownToADF stores a
 // Markdown link's title as its raw source text (escapes unresolved), so
-// re-escaping a backslash would double it and break the round-trip.
+// re-escaping a backslash would double it and break the round-trip. A
+// quote is already escaped only when an odd run of backslashes precedes
+// it: a lone backslash escapes the quote, while a double backslash is an
+// escaped literal backslash that leaves the quote bare, so the decision
+// counts the whole run of consecutive backslashes before the quote —
+// the same parity rule Markdown's own escape parsing uses — instead of
+// looking at the single preceding character.
 func escapeMDLinkTitle(title string) string {
 	needsEscape := false
 	for i := 0; i < len(title); i++ {
-		if title[i] == '"' && (i == 0 || title[i-1] != '\\') {
+		if title[i] == '"' && !escapedByPrecedingBackslashes(title, i) {
 			needsEscape = true
 			break
 		}
@@ -1473,13 +1479,25 @@ func escapeMDLinkTitle(title string) string {
 	}
 	var b strings.Builder
 	for i := 0; i < len(title); i++ {
-		if title[i] == '"' && (i == 0 || title[i-1] != '\\') {
+		if title[i] == '"' && !escapedByPrecedingBackslashes(title, i) {
 			b.WriteString(`\"`)
 			continue
 		}
 		b.WriteByte(title[i])
 	}
 	return b.String()
+}
+
+// escapedByPrecedingBackslashes reports whether the byte at i is
+// preceded by an odd run of consecutive backslashes — escaped — rather
+// than an even run, which is a run of escaped literal backslashes that
+// leaves the byte bare.
+func escapedByPrecedingBackslashes(s string, i int) bool {
+	n := 0
+	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+		n++
+	}
+	return n%2 == 1
 }
 
 // escapeMDBlockChars are the characters that only carry block-level

@@ -21,6 +21,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
@@ -29,11 +30,15 @@ import (
 )
 
 // reviewMarkerStem is the review result marker without its closing
-// " -->". A comment carries the review marker when its body contains the
-// stem: that matches the plain marker the review door posts now, the
-// run-scoped form older CLIs posted in CI (#10277), and any run's scoped
-// form — none of which contains the other.
-const reviewMarkerStem = "<!-- fullsend:review-agent"
+// " -->", opening with the shared marker grammar's opener
+// (marker.Opener) so the review marker cannot drift from the rest of the
+// family. A comment carries the review marker when its body matches the
+// family pattern anchored at the marker's own closer: the plain marker
+// the review door posts now, and any run's scoped form (#10277) —
+// neither of which contains the other. The anchored match rejects a
+// stem-extending marker (review-agent-extras), which the bare stem
+// would select.
+const reviewMarkerStem = marker.Opener + "review-agent"
 
 const reviewMarker = reviewMarkerStem + " -->"
 

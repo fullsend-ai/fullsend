@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -215,14 +217,21 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 	return result
 }
 
+// reviewMarkerFamilyRe matches both review-marker forms in a body: the
+// plain legacy marker and the run-scoped form post-review writes in CI
+// (#10277) — the scoped form does not contain the plain one. The match
+// is anchored at the marker's own closer and the shared grammar's
+// run-ID charset (marker.RunIDPattern), so a stem-extending marker
+// (review-agent-extras) never counts as a prior review — the same
+// boundary the supersede fold tests pin for this marker family.
+var reviewMarkerFamilyRe = regexp.MustCompile(
+	regexp.QuoteMeta(reviewMarkerStem) + `(:` + marker.RunIDPattern + `)?` + regexp.QuoteMeta(" -->"))
+
 func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, appClientID string) *forge.IssueComment {
 	logins := reviewBotLogins(owner, appSet)
 	var matches []forge.IssueComment
 	for _, comment := range comments {
-		// The stem matches both marker forms — the plain legacy marker
-		// and the run-scoped form post-review writes in CI (#10277);
-		// the scoped form does not contain the plain one.
-		if logins[comment.Author] && comment.AppClientID == appClientID && strings.Contains(comment.Body, reviewMarkerStem) {
+		if logins[comment.Author] && comment.AppClientID == appClientID && reviewMarkerFamilyRe.MatchString(comment.Body) {
 			matches = append(matches, comment)
 		}
 	}
