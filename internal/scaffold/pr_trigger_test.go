@@ -303,7 +303,7 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botOpened["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botOpened["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
 	// A draft PR is reviewed only once its author asks for it, or the fix
-	// bot pushes to continue a forced loop (#1715).
+	// agent pushes to continue a forced loop (#1715).
 	draft := func(event, action, label string) map[string]string {
 		env := pr(event, action, label, "acme/widgets")
 		env["PR_DRAFT"] = "true"
@@ -312,13 +312,19 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botDraft := draft("pull_request", "opened", "")
 	botDraft["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
-	// The fix bot's synchronize is a fix loop's own push: it must route
-	// review even on a draft, under every bot identity.
-	fixBotDraft := draft("pull_request", "synchronize", "")
-	fixBotDraft["EVENT_ACTOR"] = "acme-fix[bot]"
-	appSetFixDraft := draft("pull_request", "synchronize", "")
-	appSetFixDraft["EVENT_ACTOR"] = "acme-apps-fix[bot]"
-	appSetFixDraft["FULLSEND_APP_SET"] = "acme-apps"
+	// The fix role reuses the coder app (docs/contributing/bot-identities.md):
+	// a fix loop's push arrives as *-coder[bot], never as *-fix[bot]. Its
+	// synchronize is exempt from the draft skip under every coder identity.
+	fixPushDraft := draft("pull_request", "synchronize", "")
+	fixPushDraft["EVENT_ACTOR"] = "acme-coder[bot]"
+	sharedFixPushDraft := draft("pull_request", "synchronize", "")
+	sharedFixPushDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	appSetFixPushDraft := draft("pull_request", "synchronize", "")
+	appSetFixPushDraft["EVENT_ACTOR"] = "acme-apps-coder[bot]"
+	appSetFixPushDraft["FULLSEND_APP_SET"] = "acme-apps"
+	// An empty actor with an unset app set must never count as exempt.
+	emptyActorDraft := draft("pull_request", "synchronize", "")
+	emptyActorDraft["EVENT_ACTOR"] = ""
 	cases := []struct {
 		name      string
 		env       map[string]string
@@ -351,10 +357,16 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"draft synchronize", draft("pull_request", "synchronize", ""), "", false},
 		{"draft opened by a bot", botDraft, "", false},
 		{"pull_request_target draft synchronize", draft("pull_request_target", "synchronize", ""), "", true},
-		// The fix bot's push is exempt from the draft skip: a fix loop that
-		// a forced review started on a draft runs to completion.
-		{"fix bot push to a draft", fixBotDraft, "review", false},
-		{"fix bot push to a draft via an app set", appSetFixDraft, "review", false},
+		// The fix agent's push is exempt from the draft skip: a fix loop
+		// that a forced review started on a draft runs to completion. The
+		// push arrives as the coder bot under every identity.
+		{"fix push to a draft (org coder bot)", fixPushDraft, "review", false},
+		{"fix push to a draft (shared coder bot)", sharedFixPushDraft, "review", false},
+		{"fix push to a draft (app-set coder bot)", appSetFixPushDraft, "review", false},
+		// Scoped to synchronize: a coder opened on a draft (the row above)
+		// is not part of a fix loop, and an empty actor with an unset app
+		// set never counts as exempt.
+		{"empty actor on a draft synchronize", emptyActorDraft, "", false},
 		{"draft marked ready for review", draft("pull_request", "ready_for_review", ""), "review", false},
 		{"draft ready-for-review label", draft("pull_request", "labeled", "ready-for-review"), "review", false},
 		// A non-routing label on a draft routes nothing: the labeled arm has

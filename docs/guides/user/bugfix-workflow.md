@@ -115,8 +115,8 @@ The review stage runs N independent review agents in parallel. One is randomly s
 
 Every push that changes the effective diff of a GitHub PR in the review
 stage triggers a new review round, unless the PR is a draft and the push is
-not the fix bot's — a fix loop that a forced review started on a draft runs
-to completion. A GitHub
+not the fix agent's — a fix loop that a forced review started on a draft
+runs to completion. A GitHub
 synchronize event whose complete effective diff is unchanged from the
 previous approved review is skipped; use `/fs-review` to force a review.
 Reviews run normally when the prior hash or review cannot be verified, the
@@ -157,8 +157,8 @@ The code agent:
 ### Stage 3: Review
 
 **Triggered by:** `pull_request` events on same-repo PRs (PR opened or
-pushed to — not while it is a draft, except the fix bot's pushes — marked
-ready for review, or labeled
+pushed to — not while it is a draft, except the fix agent's pushes —
+marked ready for review, or labeled
 `ready-for-review`), or `/fs-review` on a PR comment. On GitHub, PRs from
 forks get the same automatic review through the managed
 `fullsend-fork-pr.yaml` workflow, which hands the event to the shim from
@@ -227,7 +227,7 @@ actor has Developer access.
   the `ready-for-review` label (same-repo PRs), an authorized `/fs-review`
   comment, or a custom review `trigger` can still start one, and a fix
   loop that a forced review started keeps running through the draft (the
-  fix bot's pushes are exempt).
+  fix agent's pushes are exempt).
 - Close the issue. Agents don't act on closed issues (except `/fs-triage` which explicitly reopens).
 
 ### Restarting a stage

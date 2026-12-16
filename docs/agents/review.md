@@ -49,11 +49,13 @@ synchronize event, or when it is moved out of draft by a user with
 triage-level repository permission or higher — but not when a draft PR is
 opened or pushed to, because its author has not asked for a review yet. On
 a draft, the `ready-for-review` label (on a same-repo PR) or a
-`/fs-review` comment still starts one, and the fix bot's own pushes are
-exempt, so a fix loop that a forced review started on a draft runs to
-completion. These are the default rules: a
+`/fs-review` comment still starts one, and the fix agent's own pushes are
+exempt (the fix role reuses the coder app, so they arrive as
+`*-coder[bot]`), so a fix loop that a forced review started on a draft
+runs to completion. These are the default rules: a
 repository that opts in with a CEL `trigger` on the `review` entry
-replaces them and can still select a review for a draft.
+replaces them and can still select a review for a draft — and cannot skip
+one either: the trigger sees no draft field.
 On GitHub, a fork PR is reviewed automatically under the same default
 rules — except that its draft state is read when the dispatch run resolves,
 not when the push happened (a bot author is checked like any other author),

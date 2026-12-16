@@ -317,7 +317,9 @@ same-repository pull request is opened, pushed to, marked ready or labeled
 `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The trigger runs in
-place of the default rules, so it can still select a review for a draft. The
+place of the default rules, so it can still select a review for a draft —
+and cannot skip one either: the event a trigger evaluates has no draft
+field. The
 review still
 runs in the same `Review` job; the trigger only decides whether that job
 starts.

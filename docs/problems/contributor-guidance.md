@@ -117,7 +117,8 @@ For exploratory contributions ("I think this might fix the issue but I'm not sur
   default GitHub dispatch does not start a review when a draft is opened
   or pushed to; marking the PR ready for review, the `ready-for-review`
   label (same-repo PRs) or a `/fs-review` comment does. A repository that
-  replaces the default rules with a CEL `trigger` decides for itself.
+  replaces the default rules with a CEL `trigger` reviews drafts too: the
+  trigger cannot see the PR's draft state, so it cannot skip them.
 - **WIP** pull request titles are another convention. These signal code is not ready for merge, however they often do have automated testing enabled. Should agents review this category of pull request?
 - Do we expect agents to generate exploratory/draft changes?
 - Draft status is about the state of the work, not about who submitted it — the same exploratory/iterative workflow applies whether the PR comes from a human experimenting or an agent exploring alternatives

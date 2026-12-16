@@ -637,16 +637,29 @@ jobs:
                   # A draft PR's author is not asking for review yet, so
                   # opening or pushing to a draft does not start one (#1715).
                   # ready_for_review, the ready-for-review label and
-                  # /fs-review still do. The fix bot's own push is exempt,
-                  # so a fix loop that a forced review started on a draft
-                  # runs to completion instead of dying after one round.
-                  # These are the default rules; a CEL trigger can still
-                  # select review for a draft.
-                  FIX_BOT="${ORG_NAME}-fix[bot]"
-                  SHARED_FIX_BOT="fullsend-ai-fix[bot]"
-                  CUSTOM_FIX_BOT="${FULLSEND_APP_SET:+${FULLSEND_APP_SET}-fix[bot]}"
-                  if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]] \
-                    && [[ "${EVENT_ACTOR:-}" != "${FIX_BOT}" && "${EVENT_ACTOR:-}" != "${SHARED_FIX_BOT}" && "${EVENT_ACTOR:-}" != "${CUSTOM_FIX_BOT}" ]]; then
+                  # /fs-review still do. The fix agent's own synchronize is
+                  # exempt, so a fix loop that a forced review started on a
+                  # draft runs to completion instead of dying after one
+                  # round. The fix role reuses the coder app
+                  # (docs/contributing/bot-identities.md): its pushes arrive
+                  # as *-coder[bot], never as a separate *-fix[bot], so the
+                  # exemption matches the coder logins. Scoped to
+                  # synchronize: a coder opened on a draft is not part of a
+                  # fix loop. These are the default rules; a CEL trigger can
+                  # still select review for a draft, and cannot skip one
+                  # either: the trigger sees no draft field.
+                  FIX_PUSHER="${ORG_NAME}-coder[bot]"
+                  SHARED_FIX_PUSHER="fullsend-ai-coder[bot]"
+                  CUSTOM_FIX_PUSHER=""
+                  if [[ -n "${FULLSEND_APP_SET:-}" ]]; then
+                    CUSTOM_FIX_PUSHER="${FULLSEND_APP_SET}-coder[bot]"
+                  fi
+                  fix_push=false
+                  if [[ "${EVENT_ACTION}" == "synchronize" && -n "${EVENT_ACTOR:-}" ]] \
+                    && [[ "${EVENT_ACTOR}" == "${FIX_PUSHER}" || "${EVENT_ACTOR}" == "${SHARED_FIX_PUSHER}" || "${EVENT_ACTOR}" == "${CUSTOM_FIX_PUSHER}" ]]; then
+                    fix_push=true
+                  fi
+                  if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]] && [[ "${fix_push}" != "true" ]]; then
                     echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it."
                   elif [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
                     STAGE="review"
