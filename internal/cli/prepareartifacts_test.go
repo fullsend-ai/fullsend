@@ -362,9 +362,11 @@ func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 	for _, tc := range []struct {
 		name, level, want   string
 		cleared, identified bool
+		emptyFlag           bool
 	}{
 		{name: "cleared full artifact", level: "all", want: "all", cleared: true, identified: true},
 		{name: "missing clearance without a current run", level: "all"},
+		{name: "explicitly empty clearance", level: "all", identified: true, emptyFlag: true},
 		{name: "security disabled", level: "all", want: "metadata", identified: true},
 		{name: "early return", level: "all", want: "metadata", identified: true},
 		{name: "uncontained scan with invalid clearance", level: "all", want: "metadata", identified: true},
@@ -391,7 +393,10 @@ func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 			}
 			require.NoError(t, os.Mkdir(dest, 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("stale"), 0o600))
-			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance", clearance)
+			if tc.emptyFlag {
+				clearance = ""
+			}
+			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-clearance="+clearance)
 			if tc.want == "" {
 				require.ErrorIs(t, err, artifacts.ErrMissingRunIdentity)
 				assert.Empty(t, level)
@@ -419,6 +424,7 @@ func TestPrepareArtifactsCmd_ScanClearance(t *testing.T) {
 
 func TestPrepareArtifactsCmd_UnsetCopiesEverything(t *testing.T) {
 	fullsendDir, outputDir, artifactDir := prepareFixture(t, "")
+	writeTestFiles(t, outputDir, map[string]string{"fs-cod-def456/notes.txt": "another run"})
 	level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir, "--fullsend-dir", fullsendDir)
 	require.NoError(t, err)
 	assert.Equal(t, "all", level)

@@ -1646,7 +1646,7 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). CI stages full output only for the cleared run; otherwise it stages metadata for the current run, if identifiable. Staging rejects eligible full-output files over 256 MiB and leaves no partial artifact on error. This is the default. |
+| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). CI requires clearance from the current run's agent-output scan; it does not rescan later host-script writes. Without clearance, CI stages metadata for the current run, if identifiable. Staging rejects eligible full-output files over 256 MiB and leaves no partial artifact on error. This is the default. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
 

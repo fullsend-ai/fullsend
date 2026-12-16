@@ -38,13 +38,19 @@ artifact directory; --output-dir is never modified.
   all       regular files (the default); omits symlinks and temporary
             download entries (names matching .fullsend-download-*,
             .*.fullsend-staging or .*.redact-*, at any depth). Fails if a
-            file being staged is larger than 256 MiB. With --scan-clearance,
-            stages only the run cleared by this invocation's output scan;
-            without clearance, stages metadata for the current run only.
+            file being staged is larger than 256 MiB.
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
             each run directory
   none      nothing; CI skips the upload
+
+For level all, CI passes --scan-clearance to require a recorded agent-output
+scan for the current run. Valid clearance stages only that run. A missing or
+invalid clearance at the supplied path stages only the current run's metadata
+if a separate run identity is available; otherwise (including an empty flag
+value) nothing is staged and the command fails. Omitting --scan-clearance
+does not require a scan: all eligible files from every run in --output-dir
+are staged. Omit it only for deliberate local or manual use.
 
 The run's source is the normalized event's source.system (trimmed and
 lowercased), read from --event-file or, without it, from the dispatch

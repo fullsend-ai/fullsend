@@ -74,7 +74,7 @@ artifact.
 
 | Level | Choose it when | Artifact holds |
 |---|---|---|
-| `all` (default) | The run reads only public data. | Regular files from the run cleared for upload, except temporary download files. See [the output size limit](#upgrading-output-size-limit). |
+| `all` (default) | The run reads only public data. | Regular files from the current run when its agent-output scan permits staging, except temporary download files. See [what the artifact holds](#background-what-the-artifact-holds). |
 | `metadata` | You want run health (cost, turns, traces) without the conversation. | `metrics.json`, `eval-measurements.jsonl` and a stripped `run-telemetry.jsonl` per run directory. |
 | `none` | Even metrics, span names and identifiers must stay private. | Nothing; no artifact is uploaded. |
 
@@ -372,18 +372,25 @@ Staging omits symlinks and temporary download entries. It refuses an `all`
 copy if a regular file it would stage exceeds 256 MiB, leaving no partial
 artifact to upload.
 
-The shipped CI wrappers pass `--scan-clearance` to stage `all` only for the
-run cleared by the current invocation. The runner uses the path in
-`FULLSEND_ARTIFACT_SCAN_CLEARANCE` for scan clearance and records the current
-run separately when it creates the run directory.
+The shipped CI wrappers pass `--scan-clearance` to require a recorded
+agent-output scan for the current run. Clearance is not a snapshot: CI stages
+the live run directory later, and the scan does not cover files that trusted
+host steps add or change after it runs, including post-script output. Do not
+write private data into the run directory from host scripts. Treat clearance
+and its run identity as runner bookkeeping, not a security boundary against
+host scripts. Use `metadata` or `none` if you cannot ensure later writes are
+safe to upload.
 
 If security is disabled, the run exits before the scan, or the scan cannot
 clear the output (for example, an uncontained failure), CI falls back to
 `metadata` for the current run only. It uploads only the allowed metadata
 files that exist; a failure before the runner can identify a run directory
 produces no upload. The fallback does not change the run's exit status.
-Explicit `metadata` and `none` do not need clearance. A manual invocation can
-omit the flag when preparing existing sample output locally.
+Explicit `metadata` and `none` do not need clearance. At `all`, an explicitly
+empty `--scan-clearance=` cannot identify a run, so staging fails and uploads
+nothing. Omitting the flag entirely stages eligible files from every run under
+`--output-dir` without requiring a scan. Do this only when you intend to stage
+existing output locally or manually.
 
 The field reference is
 [`artifacts`](../../reference/config-reference.md#artifacts).
@@ -398,9 +405,10 @@ artifact levels do not bypass the run's scan limit.
 
 ### Upgrading: CLI compatibility
 
-When you upgrade the GitHub Action or GitLab scaffold, upgrade any pinned or
-vendored `fullsend` CLI too. Run `fullsend prepare-artifacts --help` with the
-CLI that CI uses and check that the help lists `--scan-clearance`.
+When you upgrade the GitHub Action or GitLab scaffold, use at least the first
+`fullsend` CLI release that ships `prepare-artifacts --scan-clearance`.
+Run `fullsend prepare-artifacts --help` with the CLI that CI uses and check
+that the help lists `--scan-clearance`.
 
 If the CLI lacks `--scan-clearance`, CI warns that the flag is unsupported
 and skips the upload, even at `metadata`. Upgrade the CLI rather than removing
