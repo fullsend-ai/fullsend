@@ -67,6 +67,7 @@ fullsend repos install acme/api --verbose
 | `fullsend repos uninstall <repos...>` | Tear down fullsend from repos and remove from manifest |
 | `fullsend repos status` | Compare manifest against actual repo state |
 | `fullsend repos set <path> <value>` | Set or remove any field in repos.yaml (replaces `repos set-default`) |
+| `fullsend repos migrate-tracker` | Move legacy `tracker` settings in repos.yaml to `connections` and `entity_sources` |
 
 The former `repos migrate <org>` command (per-org to per-repo migration) has been removed along with per-org installation.
 
@@ -301,6 +302,21 @@ upstream client is available, or the ref declares a schema version this CLI
 does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
 repository with the ref and the reason, and `repos status` reports
 compatibility as `unknown`.
+
+### Pinned workflow templates
+
+For a non-vendored GitHub installation with an explicit `fullsend_ref`,
+`repos install` and `repos status` need an upstream client that can read
+the scaffold templates at that ref. This check is independent of the
+configuration schema check. Substituting the CLI's embedded workflow could
+pair a new stop label with an older dispatcher that ignores it.
+
+If the fetch fails, status reports a rendering error. Installation or repair
+can fail for that repository. During a ref upgrade, install can still update
+the pin in the existing workflow and defer template repairs. Check the
+reported ref and upstream permissions, restore access, then rerun
+`repos install` to finish repairs and `repos status` to verify them.
+See [upgrading readers before writers](../guides/user/migrating-agent-labels.md#upgrade-readers-before-writers).
 
 ### Selecting repositories
 
@@ -548,8 +564,10 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
   provider (`--vertex-wif-provider` or `inference.wif_provider`); combining
   them with the derived per-project `gitlab-oidc` provider fails before any
   write. Declare `inference.wif_provider` so `repos status` can check them
-  without the flag. `inference.service_account` must be a full email ending
-  in `.iam.gserviceaccount.com`, and `inference.wif_audience` a single line
+  without the flag. `inference.service_account` must be a full
+  `<name>@<project>.iam.gserviceaccount.com` email whose `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen, and `inference.wif_audience` a single line
   without `$`, which GitLab would expand as a variable. Set them under
   `gitlab.config` or on `gitlab.repos` entries; either key in `github.config`
   or on a `github.repos` entry fails validation. Values a GitHub repository
@@ -680,8 +698,10 @@ discovery setting: the managed config from `repos.yaml` layered over its
 Discovery is enabled by `tracker.jira.poll.enabled: true`, which is
 normalized in memory to the `jira` entity source, or by a Jira entity source
 with `discovery` enabled (the default). Agent `entities` bindings do not
-affect it: the `jira-poll` driver is an event poller that forwards each event
-to the agents whose triggers accept it. The Jira site, project, and query are
+affect it: the `jira-poll` driver is an event poller that forwards each event,
+except a comment, which starts no agent on Jira
+([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)), to the
+agents whose triggers accept it. The Jira site, project, and query are
 read only from that configuration. No flag or environment variable supplies
 them. Install does not rewrite the configuration: migrating `tracker` is a
 separate, explicit step.
@@ -731,7 +751,9 @@ Install does not provision credentials for that connection, and the
   every Jira entity source sets `discovery: false`).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
-  all four.
+  all four. On GitHub, disabling polling keeps `FULLSEND_DISPATCH_SECRET`.
+  Uninstall deletes the GitHub signing key when it can verify that install
+  created it and its timestamps still match.
 - **GitLab job exposure.** GitLab injects project-wide CI/CD variables into
   every protected-branch job. The scaffolded webhook dispatcher job, and the
   poll job in slash and event mode, clear the Jira variables (token, email,
@@ -757,12 +779,21 @@ Install does not provision credentials for that connection, and the
   `repos install` again to create the schedule.
 - **GitHub poll workflow.** On GitHub the managed resource is the scheduled
   caller `.github/workflows/fullsend-poll-jira.yml`. It runs every five
-  minutes and on manual dispatch. It calls Fullsend's `reusable-poll-jira.yml`
-  and hands the resulting dispatch matrix to `reusable-dispatch.yml`, both
-  pinned to the same ref as the rest of the scaffold. The poll job receives
-  selected token credentials or OAuth client credentials. Install adds,
-  updates, or removes the caller in the scaffold commit,
-  so `--direct` and pull-request delivery apply to it as they do to the shim.
+  minutes and on manual dispatch. It calls `reusable-poll-jira-direct.yml`,
+  which sends each record back to the caller as a signed `workflow_dispatch`
+  event. The run checks it with `reusable-poll-jira.yml` and hands it to
+  `reusable-dispatch.yml`. All three are pinned to the scaffold ref. If
+  that ref lacks the direct poll workflow or the record check, install
+  writes the matrix caller, which hands one dispatch matrix per cycle to
+  `reusable-dispatch.yml`. For the direct caller,
+  install writes the `FULLSEND_DISPATCH_SECRET` repository secret when the
+  repository has none (32 random bytes as hex) and keeps an existing one;
+  `--dry-run` reports it as `would add`. Uninstall keeps a pre-existing or
+  manually rotated key. The poll job receives the selected token or OAuth
+  credentials. For a direct caller you maintain, supply the signing secret
+  to the poll and record-check jobs yourself.
+  Install adds, updates, or removes the caller in the scaffold commit, so
+  `--direct` and pull-request delivery apply to it as they do to the shim.
   When install manages the caller, it checks that its upstream ref contains
   `reusable-poll-jira.yml`. An older pin fails with no credential or workflow
   changes; upgrade the pin to a ref that includes the workflow.
@@ -771,8 +802,8 @@ Install does not provision credentials for that connection, and the
   `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
   `FULLSEND_JIRA_TRIAGE_GROUPS`, or `FULLSEND_JIRA_TRIAGE_ACCOUNTS` secret it
   names. Install warns about any other name, which the caller cannot pass.
-  It also warns when a poll workflow you maintain calls
-  `reusable-poll-jira.yml` without passing a secret the entry names.
+  It also warns when a poll workflow you maintain calls a reusable Jira poll
+  workflow without passing a secret the entry names.
   You set these secrets
   yourself; install and uninstall never write or delete them. See
   [Keeping the lists out of the repository](../guides/user/jira-integration.md#keeping-the-lists-out-of-the-repository).
@@ -925,6 +956,83 @@ No fullsend code reads the signing key yet. For the whole lifecycle, see
 fullsend repos install acme/api --rotate-trace-signing-key
 ```
 
+### GitLab runner tag overlap
+
+In short: if the control runner tags would also let a job run on the agent
+(sandbox) runners, `repos install` warns.
+
+`repos install` warns when every entry in `gitlab.control_runner_tags` is also
+in `gitlab.agent_runner_tags`. GitLab runs a job only on a runner that has all
+of the job's tags, so when the control tags are a subset of the agent tags,
+control-plane jobs (the polls and the dispatcher) can land on the sandbox runner
+fleet. Every control job then pays the full sandbox setup, and agent jobs queue
+behind polls. Point `control_runner_tags` at general-purpose runners or a
+separate control fleet.
+
+The check is a conservative heuristic. It compares only the configured tags and
+cannot see the tags each runner is registered with. It assumes the sandbox
+runners carry no tags beyond `agent_runner_tags`. A sandbox runner with extra
+tags (for example `[shared, sandbox, general]`) could also take control jobs
+when the control tags only partly overlap the agent tags, and no warning is
+printed in that case.
+
+A partial overlap does not warn. With control tags `[shared, general]` and agent
+tags `[shared, sandbox]`, a control job needs a runner tagged both `shared` and
+`general`, and the agent runners lack `general`. The warning names the control
+tags.
+
+The check is a warning, not an error, because some instances have no other
+runner pool. Install continues either way. No overlap warning is printed when
+either list is empty. An unset `control_runner_tags` renders `tags: []`
+(untagged) and never inherits the agent tags. [`repos status`](#repos-status)
+reports the same condition.
+
+The overlap also decides the control jobs' image. Control jobs normally run the
+slim `fullsend-control` image. When every `control_runner_tags` entry is also
+in `agent_runner_tags`, `repos install` renders the full `fullsend-runner`
+image for control jobs instead, because the sandbox runners accept only that
+image. An unset
+`control_runner_tags` does not count as an overlap, so those control jobs run
+`fullsend-control`. See
+[Runner image version](../guides/getting-started/configuring-gitlab.md#runner-image-version).
+
+### GitLab control runner tags unset
+
+`repos install` also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not. In that case the agent job keeps its tags,
+but control-plane jobs (the polls and the dispatcher) render with `tags: []`
+(untagged). On a runner fleet that is entirely tag-restricted with no untagged
+pool, those jobs never start, or they land on a shared runner without fullsend
+tooling. The agent job keeps working, so the failure is easy to miss. Set
+`control_runner_tags` to the tag of the runners that should run control jobs:
+
+```bash
+fullsend repos set gitlab.control_runner_tags '[<control-runner-tag>]'
+```
+
+The check looks for a runner that can take untagged jobs, once per selected
+GitLab project, and warns only when there is none:
+
+1. It reads the project's `shared_runners_enabled` and `group_runners_enabled`
+   settings (`GET /projects/:id`).
+2. It lists the runners available to the project (`GET /projects/:id/runners`).
+   It skips runners that are offline or paused, instance runners while shared
+   runners are disabled, and group runners while group runners are disabled.
+3. It reads each remaining runner (`GET /runners/:id`) until one has
+   `run_untagged` set, and stops at the first.
+
+If such a runner exists, nothing is printed for the project. If none exists,
+the warning says that no runner available to that project accepts untagged
+jobs, so the poll and dispatcher jobs will never start. If the lookup fails
+(an API error or a 403), the warning falls back to the conditional text above,
+printed once. The calls need only project Maintainer access. When no GitLab
+project is selected, the conditional warning is printed without a lookup.
+
+The check is a warning, not an error, because untagged control jobs are the
+intended default on instances with a general-purpose untagged runner pool.
+Install continues either way. [`repos status`](#repos-status) runs the same
+check.
+
 ### Flags
 
 Install flags supply only secrets and sensitive provisioning inputs, local vendoring artifacts, and controls for one run. None of their values is written to `repos.yaml`. Persistent settings live in the manifest; the flags that used to set them were removed (see [Removed configuration flags](#removed-configuration-flags-breaking)).
@@ -996,8 +1104,13 @@ For GitLab repos, `repos install` also provisions the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path: a pipeline trigger token (`FULLSEND_TRIGGER_TOKEN`) and webhook secret
 (`FULLSEND_WEBHOOK_SECRET`), both stored as protected, masked CI/CD variables,
-plus a project webhook for issue, merge request, and comment events that
-triggers a pipeline on the protected default branch. The step is deferred (and
+plus a project webhook for merge request and comment events, and for issue
+events unless both triage and code are explicitly disabled
+([Which events the webhook subscribes to](../guides/getting-started/configuring-gitlab.md#which-events-the-webhook-subscribes-to)),
+that triggers a pipeline on the protected default branch. Install also writes
+the Poller and Analyst user IDs to the protected `FULLSEND_GITLAB_BOT_USER_IDS`
+variable on every run, which lets the dispatcher job end early for comments
+those accounts wrote. The step is deferred (and
 reported) until the dispatcher is on the default branch, that branch is
 protected, and `ci_pipeline_variables_minimum_override_role=no_one_allowed` is
 verified. The polling schedules stay in place as the backstop: they keep
@@ -1422,11 +1535,13 @@ activation gate (`CheckGitLabTriggerDispatchGate`) and reports either
 unmet prerequisite, or `GitLab trigger dispatch prerequisites verified`.
 When the trigger account defers instead, the gate is not reached, but install
 still warns, one line per finding, about every committed CI job or include that
-a trigger, agent child (`source=pipeline`) or scheduled (`source=schedule`)
-pipeline would run besides fullsend's own: the managed polling schedules run on
-the protected default branch whichever route dispatches. `repos status` reports
-the same findings whatever the trigger account's state (see
-`gitlab_unrelated_ci_work` below). The recheck lists every
+a trigger, agent child (`source=pipeline`), API-dispatched agent
+(`source=api`) or scheduled (`source=schedule`) pipeline would run besides
+fullsend's own: the managed polling schedules run on the protected default
+branch whichever route dispatches, and polling dispatches each agent as a
+`source=api` pipeline there. `repos status` reports the same findings whatever
+the trigger account's state (see `gitlab_unrelated_ci_work` below). The
+recheck lists every
 unmet prerequisite: managed scheduled polling no longer uses
 pipeline variables (the canonical schedule specs and every live managed
 schedule; a failed schedule read defers), the live
@@ -1437,8 +1552,8 @@ already published), CI job-token repository push
 and unreported all defer), and the trigger account is ready on the default branch,
 verified against live GitLab state. A legacy install, whose schedules still set
 `FULLSEND_POLL_MODE`, defers, and so does a committed CI job that a trigger,
-agent child (`source=pipeline`) or scheduled (`source=schedule`) pipeline would
-run besides fullsend's own. Activation also defers until the committed
+agent child (`source=pipeline`), API-dispatched agent (`source=api`) or
+scheduled (`source=schedule`) pipeline would run besides fullsend's own. Activation also defers until the committed
 dispatch scripts and their pre-authorization helpers match the shipped
 compatible scripts. The managed poll, agent, and dispatcher jobs must keep
 their shipped job configuration, including image, cache, automatic admission,
@@ -1618,8 +1733,9 @@ reasons include `reconciliation pending:` followed by the blocker.
 
 For an installed GitLab repository, `repos status` also adds a
 `gitlab_unrelated_ci_work` list. Each entry is a committed CI job or include
-on the default branch that a trigger, agent child (`source=pipeline`) or
-scheduled (`source=schedule`) pipeline would run besides fullsend's own. This
+on the default branch that a trigger, agent child (`source=pipeline`),
+API-dispatched agent (`source=api`) or scheduled (`source=schedule`) pipeline
+would run besides fullsend's own. This
 is the same scan the dispatch activation gate runs, and status runs it whatever
 the trigger account's state. If the scan cannot complete, the list holds one
 `could not verify ...` entry instead. The list is informational and adds no
@@ -1892,6 +2008,19 @@ current. JSON output carries the same result in `config_compatibility`
 (`compatible`, `incompatible`, or `unknown`), `config_compatibility_reason`,
 and `config_schema_ref`.
 
+When every `gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`,
+status prints a `WARNING:` line naming the control tags (see
+[GitLab runner tag overlap](#gitlab-runner-tag-overlap)). JSON output carries
+it in `warnings`. The warning does not count as drift and does not change the
+exit code.
+
+When `gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not,
+status looks for a runner that accepts untagged jobs for each selected GitLab
+project and prints a `WARNING:` line for each project that has none, or the
+conditional warning once when the lookup fails (see
+[GitLab control runner tags unset](#gitlab-control-runner-tags-unset)). It is
+reported in `warnings` the same way and does not count as drift.
+
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 
 ### Exit codes
@@ -2109,6 +2238,15 @@ fullsend repos set gitlab.agent_runner_tags '[fullsend-agent, gpu-runner]'
 fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 ```
 
+`gitlab.control_runner_tags` must **not** include `fullsend-gitlab-runner`
+or any other `gitlab.agent_runner_tags` value that targets the sandbox
+executor. Control jobs (the poll jobs and the webhook dispatcher) only call
+APIs. On sandbox runners, each one pays the full per-job sandbox setup and
+makes GitHub API lookups, and agent jobs queue behind them. Use the tag of
+the instance's general-purpose shared runners, or of a separate lightweight
+control fleet such as `fullsend-api` above. See
+[Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
+
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab
 repository entry. Install and status then accept the weaker setting on every
@@ -2154,6 +2292,173 @@ Differences to watch for in scripts:
 - `gitlab.runner_tags` can no longer be set; set `gitlab.agent_runner_tags` instead.
 - Keys outside the old list, including `defaults.config.*`, `github.config.*`, `gitlab.config.*`, and repository entries, can now be set directly.
 - `repos set` edits the file in place and validates the whole result, so it rejects an edit that leaves the manifest invalid (for example adding a GitLab entry before `gitlab.url` is set).
+
+## `repos migrate-tracker`
+
+Move the legacy `tracker` settings in `repos.yaml` to
+[entity-source configuration v1](../normative/entity-source-configuration/v1/).
+The command reads the managed `config:` layers: `defaults.config`,
+`github.config`, `gitlab.config`, and the `config` of every concrete or glob
+repository entry.
+
+Until the manifest is migrated, every `fullsend repos` command that loads it
+warns on stderr about each layer that sets `tracker` and points to this
+command. A `config_base` preset that sets `tracker` is reported with its
+source. The command cannot rewrite a preset, so edit the preset source. See
+[Deprecation warnings](../reference/config-reference.md#legacy-tracker-translation).
+
+### Prerequisites
+
+Deploy compatible Fullsend and agent versions **before** you run
+`migrate-tracker --write`. The migrated configuration depends on consumers
+that read the canonical model, and the command does not check which versions a
+repository runs. No released version is named here, because
+v0.59.0 does not contain all of the changes below. Confirm that the Fullsend build and the
+agent pins your repositories use include each merged change, or use a release
+that does.
+
+- **Fullsend CLI.** The build must include
+  [#10133](https://github.com/fullsend-ai/fullsend/pull/10133) (the CLI
+  enforces effective issue-creation permissions, so `allowed_targets` on a
+  connection apply),
+  [#10134](https://github.com/fullsend-ai/fullsend/pull/10134) (Jira polling
+  does not require `agents[].entities.source` bindings), and
+  [#10135](https://github.com/fullsend-ai/fullsend/pull/10135) (tracker-agnostic
+  issue label commands).
+- **Agent definitions.** The pinned agents must include
+  [fullsend-ai/agents#2324](https://github.com/fullsend-ai/agents/pull/2324),
+  [#2426](https://github.com/fullsend-ai/agents/pull/2426), and
+  [#2459](https://github.com/fullsend-ai/agents/pull/2459). With them, the
+  prioritize and retro agents delegate their Jira operations to the Fullsend
+  CLI, and the triage and retro agents create issues and change labels through
+  the CLI instead of reading `tracker.allowed_targets` themselves, so no agent
+  needs its own reader of the migrated configuration. An installation pinned
+  to older agents is not upgraded because those changes merged, so update the
+  pin first.
+
+Enabled Jira polling and a nonempty `allowed_targets` do not block the
+migration; both move to the migrated configuration unchanged.
+
+```bash
+fullsend repos migrate-tracker [-f repos.yaml] [--write]
+```
+
+Each layer that declares a `tracker` block is converted in place, using the
+same translation that runtime loading applies to `tracker`
+([Legacy `tracker` translation](../reference/config-reference.md#legacy-tracker-translation)):
+
+| Before | After |
+|--------|-------|
+| `tracker.github` or `tracker.gitlab` | `connections.github` or `connections.gitlab` with the same `allowed_targets`. No entity source is created. |
+| `tracker.jira` | `connections.jira` (`kind: jira`) with the same `base_url` and `api_url`. Its `allowed_targets.projects` also lists the primary `project`. `run_label` becomes `jira_agent_start_label`. |
+| `tracker.jira.project` and `poll` | `entity_sources.jira` with `projects: [<project>]`, the poll query (or the default query, written out), and `discovery` set from `poll.enabled` |
+
+Layer precedence, unrelated values, comments, and ordering are kept. Jira
+credentials keep their existing `FULLSEND_JIRA_*` secret names, because they
+stay bound to the connection named `jira`. Secret values are never read or
+written. The command creates no agent `entities` bindings, does not enable
+entity-based dispatch, and does not change workflow files or poll checkpoints.
+
+By default the command only previews the migration. It prints each layer's
+`tracker` block and the entries that replace it, and leaves the file
+byte-identical. `--write` applies the migration by writing a temporary file
+and renaming it over the manifest, which keeps the file's permission bits and
+replaces a symlinked manifest at its target. A manifest without `tracker`
+settings is left unchanged, so running the command again does nothing. The
+manifest must be a local file; for a manifest served over HTTPS, run the
+command on a local copy of its source (a rejected URL is shown without its
+userinfo, query, or fragment). If another process changes the manifest while
+the migration runs, `--write` stops with an error and keeps that change.
+
+### What is preserved
+
+- **Creation permissions.** `allowed_targets` and Jira's implicit
+  primary-project grant move to the connection without dropping or widening
+  any grant.
+- **Jira polling.** Enabled polling stays enabled and creates no agent
+  bindings. Omitted or `false` `poll.enabled` stays disabled, written as
+  `discovery: false`.
+- **Endpoints and defaults.** Endpoint resolution, credential scope, the
+  existing Jira secret names, `fullsend issues` defaults, project and query
+  semantics, and the run-label mapping are unchanged.
+
+### Refusals
+
+The migration is all or nothing. If any check below fails, the command lists
+every problem with the change that resolves it, exits non-zero, and does not
+write the manifest:
+
+- **Harness overlays.** An overlay `when` condition in an agent `harness:`
+  block of an affected layer or `config_base` preset could change. That is the
+  case when it references `config.tracker` (only the raw legacy block, absent
+  once `tracker` is migrated; the command does not recreate it), reads the
+  `origin` of a connection or entity source (`translated` before the
+  migration, `explicit` after it), or reaches `config` in a way the command
+  cannot check statically, such as `config['tracker']`, a computed key, or the
+  whole map. The condition is parsed with the same CEL environment the
+  runtime uses, and only `overlays[].when` is examined, so other harness text,
+  a string literal such as `"config.tracker"`, or an unrelated event field
+  such as `event.origin` does not block the migration. (A condition that does
+  not compile is judged on its raw text.) Rewrite the
+  condition first. To identify a Jira event, use
+  `event.source.system == "jira"`; to condition on configuration, use
+  `config.connections` or `config.entity_sources` without their `origin`. The
+  command does not rewrite expressions.
+- **Forgejo repositories.** `repos install` configures a Forgejo repository
+  from `defaults.config` only; it does not use a `config_base` preset. Each
+  repository declared under `forgejo.instances` is checked like a GitHub or
+  GitLab entry, except that no preset is loaded for it: an unreadable preset or
+  one that declares `tracker` does not block the migration of a Forgejo
+  repository. Its overlays must pass the check above, and its effective
+  behavior must be unchanged.
+- **Multiple YAML documents.** The manifest file contains more than one YAML
+  document. Only the first is the manifest, and a rewrite could lose the
+  rest. Move the other documents out of the file.
+- **`config_base` presets.** An affected repository's `config_base` preset
+  declares `tracker`, or cannot be read. The repository would inherit the
+  preset's `tracker` next to the migrated connections. Migrate the preset at
+  its source first. The blocker prints the source without its credentials
+  and only a fixed reason (for example the HTTP status or a line number),
+  never the loader's or parser's error text, which can echo secrets.
+- **Changed effective configuration.** A repository's effective connections,
+  entity sources, `fullsend issues` default tracker or Jira project, or Jira
+  polling would differ after the migration. For example, `tracker` blocks
+  replace each other across layers, but `connections` entries merge by name.
+  So `tracker.github` in `defaults.config` and `tracker.gitlab` in
+  `gitlab.config` would leave GitLab repositories with both connections.
+- **Conflicts and unsupported values.** A layer already declares
+  `connections.<provider>` or `entity_sources.jira` next to `tracker`. Or a
+  `tracker` block has no explicit equivalent, for example a Jira block without
+  `base_url` and `project`. Or a layer uses YAML aliases or merge keys that
+  cannot be edited in place, or still uses the removed scalar `tracker` or
+  `create_issues` form. Or the migrated manifest would fail validation.
+
+The command does not read harness files outside `repos.yaml`, such as the
+harnesses of custom agent sources. Check those for `config.tracker` before
+you run `--write`. Repositories that inherit no migrated layer are not
+checked, because their configuration does not change.
+
+`entity_sources` and entity connection kinds need a Fullsend release that
+reads managed configuration schema 4. After the migration, `repos install`
+refuses to render the configuration of a repository whose `fullsend_ref` reads
+an older schema, so upgrade those repositories first.
+
+### Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-f`, `--manifest` | `repos.yaml` | Path to repos.yaml |
+| `--write` | `false` | Apply the migration instead of previewing it |
+
+### Examples
+
+```bash
+# Preview the migration
+fullsend repos migrate-tracker
+
+# Apply it
+fullsend repos migrate-tracker -f path/to/repos.yaml --write
+```
 
 ## Forgejo instances
 

@@ -345,11 +345,9 @@ jobs:
             [[ -z "${login}" || "${login}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || skip "a login has an unexpected format"
           done
 
-          # Labels are not on the workflow_run payload. Read only whether
-          # fullsend-no-review is present from the PR already fetched
-          # above; do not put raw label names in GITHUB_OUTPUT.
-          HAS_NO_REVIEW=$(jq -r 'any(.labels[]?; .name == "fullsend-no-review")' "${PR_FILE}")
-          [[ "${HAS_NO_REVIEW}" == "true" || "${HAS_NO_REVIEW}" == "false" ]] || skip "the no-review label flag is malformed"
+          # Keep arbitrary label text out of the line-oriented step outputs.
+          REVIEW_PAUSED=$(jq -r 'any(.labels[]?; .name == "fs:review:pause")' "${PR_FILE}")
+          [[ "${REVIEW_PAUSED}" == "true" || "${REVIEW_PAUSED}" == "false" ]] || skip "invalid review pause flag"
 
           # The same fields the issue_comment path merges into the event
           # payload (see "Resolve PR head for issue_comment events").
@@ -365,7 +363,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
-            echo "no_review_label=${HAS_NO_REVIEW}"
+            echo "review_paused=${REVIEW_PAUSED}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -402,12 +400,14 @@ jobs:
           FORK_PR_ACTION: ${{ steps.fork-pr.outputs.action }}
           FORK_PR_AUTHOR: ${{ steps.fork-pr.outputs.author }}
           FORK_PR_CLOSER: ${{ steps.fork-pr.outputs.closer }}
-          FORK_PR_NO_REVIEW: ${{ steps.fork-pr.outputs.no_review_label }}
+          FORK_PR_PAUSED: ${{ steps.fork-pr.outputs.review_paused }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
           STAGE=""
           TRIGGER_SOURCE=""
+          REVIEW_PAUSED=false
 
           # Report whether the lowercased user is in an OWNERS list. An entry
           # that names an OWNERS_ALIASES key matches only that alias's members,
@@ -521,16 +521,7 @@ jobs:
 
           has_label() {
             local needle="$1"
-            # Prefer an explicit second argument (including empty) so PR-label
-            # gates do not fall through to ISSUE_LABELS under `set -u` when
-            # scaffold tests omit the workflow env: block. One-arg callers
-            # still read issue labels.
-            local csv
-            if [[ $# -ge 2 ]]; then
-              csv="$2"
-            else
-              csv="${ISSUE_LABELS:-}"
-            fi
+            local csv="${2:-${ISSUE_LABELS}}"
             IFS=',' read -ra labels <<< "${csv}"
             for l in "${labels[@]}"; do
               [[ "$l" == "$needle" ]] && return 0
@@ -599,14 +590,14 @@ jobs:
                   STAGE="triage"
                 fi
               elif [[ "${EVENT_ACTION}" == "labeled" ]]; then
-                if [[ "${TRIGGERING_LABEL}" == "ready-for-triage" ]]; then
+                if [[ "${TRIGGERING_LABEL}" == "ready-for-triage" || "${TRIGGERING_LABEL}" == "fs:triage:ready" ]]; then
                   STAGE="triage"
-                elif [[ "${TRIGGERING_LABEL}" == "ready-to-code" ]]; then
+                elif [[ "${TRIGGERING_LABEL}" == "ready-to-code" || "${TRIGGERING_LABEL}" == "fs:code:ready" ]]; then
                   # Mutation stage: write+ labeler, or bots (agent handoff).
                   if [[ "${EVENT_SENDER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${EVENT_SENDER_LOGIN}"; then
                     STAGE="code"
                   fi
-                elif [[ "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
+                elif [[ "${TRIGGERING_LABEL}" == "fs:review:ready" || "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
                   if [[ "${ISSUE_IS_PR}" == "true" ]]; then
                     STAGE="review"
                   fi
@@ -647,16 +638,25 @@ jobs:
               fi
               case "${EVENT_ACTION}" in
                 opened|synchronize|ready_for_review)
-                  # PR_LABELS may be unset in scaffold tests that extract this
-                  # step without the workflow env: block; default empty.
-                  if ! has_label "fullsend-no-review" "${PR_LABELS:-}"; then
-                    if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
-                      STAGE="review"
+                  # Match whole names in the event. A comma can be part of a label.
+                  if [[ -n "${GITHUB_EVENT_PATH:-}" ]]; then
+                    REVIEW_PAUSED=$(jq -r 'any(.pull_request.labels[]?; .name == "fs:review:pause")' "${GITHUB_EVENT_PATH}")
+                  fi
+                  # gh pr create --label applies labels in a separate request.
+                  # On open and draft promotion, also check the current PR.
+                  if [[ "${REVIEW_PAUSED}" == "false" && "${EVENT_ACTION}" != "synchronize" && -n "${PR_NUMBER:-}" ]]; then
+                    if current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" | jq -r 'any(.labels[]?; .name == "fs:review:pause")'); then
+                      REVIEW_PAUSED="${current}"
+                    else
+                      echo "::warning::Could not refresh review labels, using the pull request event"
                     fi
+                  fi
+                  if [[ "${REVIEW_PAUSED}" != "true" ]] && { [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; }; then
+                    STAGE="review"
                   fi
                   ;;
                 labeled)
-                  if [[ "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
+                  if [[ "${TRIGGERING_LABEL}" == "fs:review:ready" || "${TRIGGERING_LABEL}" == "ready-for-review" ]]; then
                     STAGE="review"
                   fi
                   ;;
@@ -692,12 +692,9 @@ jobs:
                 else
                   ROUTED_ACTION="${FORK_PR_ACTION}"
                   ROUTED_SENDER="${FORK_PR_AUTHOR}"
-                  # FORK_PR_NO_REVIEW is unset when scaffold tests omit the
-                  # fork-pr outputs; treat unset as "not paused".
-                  if [[ "${FORK_PR_NO_REVIEW:-}" != "true" ]]; then
-                    if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
-                      STAGE="review"
-                    fi
+                  REVIEW_PAUSED="${FORK_PR_PAUSED:-false}"
+                  if [[ "${REVIEW_PAUSED}" != "true" ]] && is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
+                    STAGE="review"
                   fi
                 fi
                 {
@@ -720,11 +717,11 @@ jobs:
                   # Human PRs need fullsend-fix + write+ author (not triage-only).
                   if [[ -n "${PR_HEAD_REPO}" && -n "${PR_BASE_REPO}" ]]; then
                     if [[ "${PR_HEAD_REPO}" == "${PR_BASE_REPO}" ]]; then
-                      if ! has_label "fullsend-no-fix" "${PR_LABELS:-}"; then
+                      if ! has_label "fullsend-no-fix" "${PR_LABELS}" && ! has_label "fs:fix:no-fix" "${PR_LABELS}"; then
                         if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]]; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
-                        elif has_label "fullsend-fix" "${PR_LABELS:-}" && has_repo_permission "${PR_USER_LOGIN}" write; then
+                        elif { has_label "fullsend-fix" "${PR_LABELS}" || has_label "fs:fix:opt-in" "${PR_LABELS}"; } && has_repo_permission "${PR_USER_LOGIN}" write; then
                           STAGE="fix"
                           TRIGGER_SOURCE="${REVIEW_USER_LOGIN}"
                         fi
@@ -736,6 +733,10 @@ jobs:
               ;;
           esac
 
+          if [[ "${REVIEW_PAUSED}" == "true" ]]; then
+            echo "::notice::Automatic review paused by fs:review:pause. Use /fs-review for a single review."
+            echo "review_paused=true" >> "${GITHUB_OUTPUT}"
+          fi
           if [[ -z "${STAGE}" ]]; then
             echo "No stage matched — skipping dispatch"
             echo "stage=" >> "${GITHUB_OUTPUT}"
@@ -751,7 +752,7 @@ jobs:
       # still enforce the same policy for the final routed stage.
       - name: Check review deduplication guards
         id: review-dedup-guard
-        if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
+        if: steps.bash-route.outputs.review_paused != 'true' && ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
         shell: bash
         run: |
           set -euo pipefail
@@ -974,8 +975,15 @@ jobs:
           ISSUE_IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
           BASH_STAGE: ${{ steps.bash-route.outputs.stage }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
+          REVIEW_PAUSED: ${{ steps.bash-route.outputs.review_paused }}
         run: |
           set -euo pipefail
+          # An empty Bash stage normally lets a custom trigger select review.
+          # A pause on an automatic PR event must also stop that route.
+          if [[ "${REVIEW_PAUSED:-}" == "true" ]]; then
+            echo "opt_in=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           # A fork PR's workflow_run stands for the pull_request event
           # "Determine stage" rebuilt (see "Resolve fork pull request").
           if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
@@ -2757,6 +2765,32 @@ jobs:
           FULLSEND_REPO_VARS: ${{ toJSON(vars) }}
         run: bash .github/scripts/setup-agent-env.sh
 
+      # Export the site URL only when one is configured. An empty step env
+      # entry still satisfies a harness ${JIRA_BASE_URL} reference, which
+      # would let Jira-filing scripts run with no site URL; a missing entry
+      # fails run validation early instead, naming JIRA_BASE_URL. A
+      # Jira-originated run would replace the value from tracker.jira, but
+      # retro never dispatches from Jira (#9860).
+      - name: Resolve Jira site URL
+        env:
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
+            echo "::error::JIRA_BASE_URL must not contain a newline"
+            exit 1
+          fi
+          trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -z "${trimmed}" ]]; then
+            # Distinguish an intentionally-unset site URL from a mis-set
+            # repository variable: a later validation names JIRA_BASE_URL,
+            # and this notice explains why it was not exported.
+            echo "::notice::JIRA_BASE_URL is not configured; skipping export"
+            exit 0
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
+
       - name: Run retro agent
         id: run-agent
         uses: ./.defaults/
@@ -2788,10 +2822,15 @@ jobs:
           agent: retro
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ fromJSON(needs.route.outputs.event_payload)._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          # Retro files its proposals in Jira when the repo opts in with
+          # FULLSEND_TRACKER=jira, and that path starts from a forge event
+          # (a closed PR/MR or /fs-retro). Forward the credential set on
+          # every retro run; when the secrets are absent the inputs stay
+          # empty and the credential is optional at run validation (#9860).
+          jira-token: ${{ secrets.FULLSEND_JIRA_TOKEN }}
+          jira-email: ${{ secrets.FULLSEND_JIRA_EMAIL }}
+          jira-client-id: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
+          jira-client-secret: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           fullsend-dir: .fullsend
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
@@ -3368,6 +3407,30 @@ jobs:
             echo "artifact_name=${ARTIFACT_NAME}"
           } >> "${GITHUB_OUTPUT}"
 
+      # Export the site URL only when one is configured, matching the retro
+      # stage: an empty step env entry would satisfy a harness
+      # ${JIRA_BASE_URL} reference, so a retro role in the matrix could run
+      # Jira work with no site URL instead of failing validation (#9860).
+      - name: Resolve matrix Jira site URL
+        env:
+          JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'* || "${JIRA_BASE_URL_INPUT}" == *$'\r'* ]]; then
+            echo "::error::JIRA_BASE_URL must not contain a newline"
+            exit 1
+          fi
+          trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [[ -z "${trimmed}" ]]; then
+            # Distinguish an intentionally-unset site URL from a mis-set
+            # repository variable: a later validation names JIRA_BASE_URL,
+            # and this notice explains why it was not exported.
+            echo "::notice::JIRA_BASE_URL is not configured; skipping export"
+            exit 0
+          fi
+          printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"
+
       - name: Run harness agent
         id: run-agent
         uses: ./.defaults/
@@ -3397,15 +3460,19 @@ jobs:
           # Inference gateway API key for inference.gateway.auth api-key (ADR 0138),
           # read by the runner under its own name; unused in the oidc mode.
           FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}
-          JIRA_BASE_URL: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}
         with:
           agent: ${{ matrix.agent }}
           gcp_wif_provider: ${{ secrets.FULLSEND_GCP_WIF_PROVIDER }}
           gcp_project_id: ${{ secrets.FULLSEND_GCP_PROJECT_ID }}
-          jira-token: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_TOKEN || '' }}
-          jira-email: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_EMAIL || '' }}
-          jira-client-id: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
-          jira-client-secret: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
+          # Jira-originated runs need the credential set for Jira work-item
+          # status. Retro runs need it even when the event came from the
+          # forge, because retro may file proposals in Jira when the repo
+          # opts in with FULLSEND_TRACKER=jira (#9860). Other forge-originated
+          # agents get no Jira credential.
+          jira-token: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_TOKEN || '' }}
+          jira-email: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_EMAIL || '' }}
+          jira-client-id: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}
+          jira-client-secret: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}
           role: ${{ matrix.role }}
           runner_secrets: ${{ secrets.FULLSEND_GITHUB_RUNNER_SECRETS }}
           version: ${{ inputs.fullsend_version || (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}

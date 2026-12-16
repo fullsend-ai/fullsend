@@ -260,6 +260,10 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 	moved.sha = "cccccccccccccccccccccccccccccccccccccccc"
 	labeledPR := open
 	labeledPR.labels = []string{"ready-for-review"}
+	pausedPR := open
+	pausedPR.labels = []string{"bug", "fs:review:pause", "enhancement"}
+	commaPR := open
+	commaPR.labels = []string{"topic,fs:review:pause"}
 	const labelTime = "2026-11-24T09:57:00Z" // 3 min before the run
 
 	labeled := func(at, by string) map[string]any {
@@ -279,6 +283,14 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 		wantSkip string
 		wantWarn string
 	}{
+		{
+			name: "exact pause among other labels", list: []forkPR{pausedPR}, pr: &pausedPR,
+			want: map[string]string{"resolved": "true", "review_paused": "true"},
+		},
+		{
+			name: "comma is part of the label", list: []forkPR{commaPR}, pr: &commaPR,
+			want: map[string]string{"resolved": "true", "review_paused": "false"},
+		},
 		{name: "stub run that failed", env: map[string]string{"WR_CONCLUSION": "failure"}, wantSkip: "did not succeed"},
 		{name: "stub run held for approval", env: map[string]string{"WR_CONCLUSION": "action_required"}, wantSkip: "did not succeed"},
 		{name: "another workflow with the stub's name", env: map[string]string{"WR_PATH": ".github/workflows/evil.yaml"}, wantSkip: "is not .github/workflows/fullsend-fork-pr.yaml"},
@@ -500,16 +512,14 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		wantAction string
 		wantSender string
 	}{
+		{"paused push", func() map[string]string {
+			env := forkRouteEnv("open", "synchronize", "triager", "", "")
+			env["FORK_PR_PAUSED"] = "true"
+			return env
+		}(), "", "synchronize", "triager"},
 		{"push by a triage author", forkRouteEnv("open", "synchronize", "triager", "", ""), "review", "synchronize", "triager"},
 		{"opened by a write author", forkRouteEnv("open", "opened", "writer", "", ""), "review", "opened", "writer"},
 		{"push by a read-only author", forkRouteEnv("open", "synchronize", "outsider", "", ""), "", "synchronize", "outsider"},
-		// Unset FORK_PR_NO_REVIEW must not abort under set -u (scaffold
-		// fixtures omit the fork-pr output); true pauses review.
-		{"push paused by no-review", func() map[string]string {
-			env := forkRouteEnv("open", "synchronize", "triager", "", "")
-			env["FORK_PR_NO_REVIEW"] = "true"
-			return env
-		}(), "", "synchronize", "triager"},
 		// Any registered GitHub App can open a fork PR: a bot author is
 		// checked like anyone else (the stub answers read for it).
 		{"push by a bot author", forkRouteEnv("open", "synchronize", "helper[bot]", "", ""), "", "synchronize", "helper[bot]"},
@@ -527,6 +537,10 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 			assert.Equal(t, tc.wantStage, got.outputs["stage"])
 			assert.Equal(t, tc.wantAction, got.outputs["event_action"])
 			assert.Equal(t, tc.wantSender, got.outputs["event_sender"])
+			if tc.env["FORK_PR_PAUSED"] == "true" {
+				assert.Equal(t, "true", got.outputs["review_paused"])
+				assert.Contains(t, got.stdout, "fs:review:pause")
+			}
 		})
 	}
 

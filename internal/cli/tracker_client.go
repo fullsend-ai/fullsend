@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -51,11 +53,30 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 		if err != nil {
 			return nil, err
 		}
-		return tracker.NewForgeClient(fc), nil
+		// GitLab labels that differ only by case are distinct labels.
+		return tracker.NewForgeClient(fc).WithExactLabels(), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported tracker %q: use %q, %q, or %q", trackerName, trackerGitHub, trackerGitLab, trackerJira)
 	}
+}
+
+// newGitLabMergeRequestTrackerClient creates a tracker.Client whose comment
+// methods address GitLab merge request notes instead of issue notes. It is
+// built like the GitLab client of newForgeTrackerClient with no connection
+// base_url: the token is the explicit one or GITLAB_TOKEN, and the
+// instance is the first set gl.URLEnvVars entry or
+// gitlab.com, the instance a --from-url is checked against.
+func newGitLabMergeRequestTrackerClient(token string) (tracker.Client, error) {
+	glToken, err := resolveGitLabTrackerToken(token)
+	if err != nil {
+		return nil, err
+	}
+	fc, err := newForgeClient("gitlab", glToken, "", gl.WithNoteTarget("merge_requests"))
+	if err != nil {
+		return nil, err
+	}
+	return tracker.NewForgeClient(fc).WithExactLabels(), nil
 }
 
 // newGitHubTrackerForgeClient builds the GitHub API client for a connection
@@ -148,6 +169,43 @@ func newJiraTrackerClientFromConn(j jiraConn) (tracker.Client, error) {
 // gateway with Basic auth when an email is set, and Bearer auth with the
 // token or an OAuth 2.0 access token otherwise.
 func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, error) {
+	// Only this path reuses the cloud ID a parent fullsend run exported:
+	// conn comes from the same config that run resolved. The jira grant
+	// commands take their site from --jira-url and always look the cloud
+	// ID up, so a JIRA_API_URL left in a shell cannot send a grant to
+	// another site.
+	var opts []jira.Option
+	if cloudID := exportedJiraCloudID(conn); cloudID != "" {
+		opts = append(opts, jira.WithCloudID(cloudID))
+	}
+	jc, err := newJiraLiveClient(conn, opts...)
+	if err != nil {
+		return nil, err
+	}
+	tc, err := tracker.NewJiraClient(jc, conn.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
+	}
+	return tc, nil
+}
+
+// newJiraLiveClient builds the raw Jira client the tracker client and
+// the jira grant commands share: connection settings from the validated
+// Jira connection, credentials from FULLSEND_JIRA_TOKEN and the optional
+// FULLSEND_JIRA_EMAIL, or from FULLSEND_JIRA_CLIENT_ID and
+// FULLSEND_JIRA_CLIENT_SECRET, via jira.CredentialsFromEnv. Built with
+// jira.NewScoped, so requests go through the configured API gateway
+// with Basic auth when an email is set, and Bearer auth with the token
+// or an OAuth 2.0 access token otherwise.
+//
+// The two callers build different connections on purpose: the tracker
+// path resolves connections.jira from config, while the jira grant
+// commands pass a connection built from --jira-url (see
+// jiraProjectConfig.client for why they never read the config).
+//
+// opts are applied before jiraScopedTestOptions. The client discovers
+// the site's cloud ID itself unless a caller passes jira.WithCloudID.
+func newJiraLiveClient(conn config.ResolvedConnection, opts ...jira.Option) (*jira.LiveClient, error) {
 	creds, err := jira.CredentialsFromEnv(nil)
 	if err != nil {
 		if os.Getenv("JIRA_TOKEN") != "" && os.Getenv(jira.TokenEnvVar) == "" &&
@@ -163,15 +221,34 @@ func newJiraTrackerClient(conn config.ResolvedConnection) (*tracker.JiraClient, 
 	jc, err := jira.NewScoped(jira.ScopedConfig{
 		BaseURL: conn.BaseURL,
 		APIURL:  conn.EffectiveAPIURL(),
-	}, creds, jiraScopedTestOptions...)
+	}, creds, append(slices.Clone(opts), jiraScopedTestOptions...)...)
 	if err != nil {
 		return nil, fmt.Errorf("creating Jira client: %w", err)
 	}
-	tc, err := tracker.NewJiraClient(jc, conn.BaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("creating Jira tracker client: %w", err)
+	return jc, nil
+}
+
+// exportedJiraCloudID returns the cloud ID in the JIRA_API_URL a parent
+// fullsend run exported for conn's site (see resolveJiraRunEnv), so a
+// post-script's Jira client reuses it instead of looking it up again. Each
+// lookup is another request that can fail. It returns "" when JIRA_API_URL
+// is unset, when JIRA_BASE_URL does not name conn's site, or when
+// JIRA_API_URL is not {api_url}/ex/jira/{cloudId} under conn's api_url
+// with a valid cloud ID; the client then discovers the cloud ID itself.
+// The match keeps requests on the configured gateway and site.
+func exportedJiraCloudID(conn config.ResolvedConnection) string {
+	apiURL := os.Getenv(envJiraAPIURL)
+	if apiURL == "" {
+		return ""
 	}
-	return tc, nil
+	if strings.TrimRight(os.Getenv(envJiraBaseURL), "/") != strings.TrimRight(conn.BaseURL, "/") {
+		return ""
+	}
+	cloudID, ok := strings.CutPrefix(apiURL, strings.TrimRight(conn.EffectiveAPIURL(), "/")+"/ex/jira/")
+	if !ok || validateJiraCloudID(cloudID) != nil {
+		return ""
+	}
+	return cloudID
 }
 
 // resolveEntityConfig resolves the canonical entity-source model of the

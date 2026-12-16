@@ -23,12 +23,20 @@
 # every referenced resource through the project-pinned API.
 #
 # Job behavior lives in .gitlab/ci/scripts/run-dispatcher-job.sh so the
-# shell can be linted and tested independently of this YAML.
+# shell can be linted and tested independently of this YAML. That script
+# also installs the CLI (install-fullsend-cli.sh), after a drop-only check
+# that ends the job early for webhook events the dispatcher never routes
+# (#10174), so those events do not pay for the CLI install.
 
 "fullsend webhook dispatcher":
   stage: dispatch
+  # Control jobs run the slim control image, not the full runner image, so
+  # runners that pull images cold pull a much smaller one (#9527). Install
+  # renders the runner image instead for a branch or commit SHA pin (the CLI
+  # is then built from source) and when every control runner tag is also an
+  # agent runner tag (the sandbox runners accept only the runner image).
   image:
-    name: ghcr.io/fullsend-ai/fullsend-runner:__FULLSEND_RUNNER_IMAGE_TAG__
+    name: ghcr.io/fullsend-ai/fullsend-control:__FULLSEND_RUNNER_IMAGE_TAG__
     entrypoint: [""]
   tags: __CONTROL_RUNNER_TAGS__
   rules:
@@ -47,12 +55,19 @@
     - if: $CI_PIPELINE_SOURCE == "trigger" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH && $CI_DEBUG_TRACE !~ /^(1|t|true)$/i
   variables:
     FULLSEND_FORGE: "gitlab"
+    # Control jobs read only the checked-out files (the job scripts) and
+    # never inspect history, so fetch a single commit (#9726). This
+    # overrides the project shallow clone setting: by default 20 for
+    # projects created on GitLab 14.7 or later, 50 for older ones. Depth
+    # counts history levels, so a merge-heavy repository fetches far more
+    # commits than that. A project, group or instance GIT_DEPTH CI/CD
+    # variable still takes precedence over this one.
+    GIT_DEPTH: "1"
   before_script:
     # Clear the trace-context signing seed first, so the before_script and
     # script commands after it do not inherit it. GitLab passes a
     # protected, wildcard-scoped variable to every job on a protected ref;
     # no fullsend job reads this one.
     - unset FULLSEND_TRACE_SIGNING_KEY
-    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/install-fullsend-cli.sh"
   script:
     - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-dispatcher-job.sh"

@@ -33,13 +33,62 @@ func TestIssuesTransitionCommand(t *testing.T) {
 	found, _, err := cmd.Find([]string{"transition"})
 	require.NoError(t, err)
 	assert.Equal(t, "transition", found.Name())
-	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "comment"} {
+	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "reason", "if-issue-type", "comment"} {
 		require.NotNil(t, found.Flags().Lookup(name))
 	}
 	for _, args := range [][]string{{"--number", "1"}, {"--state", "closed"}, {"--number", "1", "unexpected"}} {
 		c := newIssuesTransitionCmd()
 		c.SetArgs(args)
 		require.Error(t, c.Execute())
+	}
+	for _, value := range []string{"", ",", " , "} {
+		cmd = newIssuesTransitionCmd()
+		cmd.SetArgs([]string{"--number", "1", "--state", "closed", "--if-issue-type", value})
+		require.ErrorContains(t, cmd.Execute(), "--if-issue-type requires")
+	}
+}
+
+func TestIssuesTransitionCommandForwardsIssueTypes(t *testing.T) {
+	f := &transitionTracker{}
+	var out bytes.Buffer
+	cmd := newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{
+		testClient: f, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ"),
+	})
+	cmd.SetArgs([]string{"--tracker", "jira", "--number", "1", "--state", "closed", "--if-issue-type", "Story, Bug"})
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, []string{"Story", "Bug"}, f.opts.AllowedIssueTypes)
+}
+
+func TestIssuesTransitionCommandForwardsCloseReason(t *testing.T) {
+	for _, reason := range []string{"completed", "not-planned", "duplicate"} {
+		t.Run(reason, func(t *testing.T) {
+			f := &transitionTracker{}
+			var out bytes.Buffer
+			cmd := newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{testClient: f, testWriter: &out})
+			cmd.SetArgs([]string{"--tracker", "github", "--project", "owner/repo", "--number", "7", "--state", "closed", "--reason", reason, "--comment", "Closing"})
+			require.NoError(t, cmd.Execute())
+			assert.Equal(t, reason, f.opts.CloseReason)
+			assert.Equal(t, tracker.Body("Closing"), f.opts.Comment)
+		})
+	}
+}
+
+func TestIssuesTransitionCommandRejectsCloseReasonBeforeWrite(t *testing.T) {
+	for _, args := range [][]string{
+		{"--state", "closed", "--reason", "wontfix"},
+		{"--state", "closed", "--reason", "not planned"},
+		{"--state", "started", "--reason", "completed"},
+		{"--transition", "Close", "--reason", "duplicate"},
+	} {
+		t.Run(args[1]+"/"+args[3], func(t *testing.T) {
+			f := &transitionTracker{}
+			var out bytes.Buffer
+			cmd := newIssuesTransitionCmdWithConfig(&issuesTransitionConfig{testClient: f, testWriter: &out})
+			cmd.SetArgs(append([]string{"--tracker", "github", "--project", "owner/repo", "--number", "7", "--comment", "Closing"}, args...))
+			require.Error(t, cmd.Execute())
+			assert.Zero(t, f.number, "the tracker must not be called")
+			assert.Empty(t, out.String())
+		})
 	}
 }
 

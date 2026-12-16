@@ -120,6 +120,81 @@ func TestDispatch_CreatesAPIpipelineAndAppendsRecord(t *testing.T) {
 	}
 }
 
+// TestDispatch_FixStopAppliesNoFixLabel covers the /fs-fix-stop control
+// stage: it applies fs:fix:no-fix to the merge request (GitLab creates
+// the label when it does not exist) and launches no pipeline.
+func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
+	mc := newMockClient()
+	p := newTestPoller(mc, Options{})
+
+	event := RoutableEvent{
+		Type:         "mr_note",
+		IID:          7,
+		UpdatedAt:    time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC),
+		NoteBody:     "/fs-fix-stop",
+		NoteID:       100,
+		NoteAuthorID: 88,
+	}
+
+	if err := p.dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if mc.pipelineCounter != 0 {
+		t.Errorf("pipelines created = %d, want 0 (control stage launches no agent)", mc.pipelineCounter)
+	}
+	if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
+		t.Errorf("MR !7 labels = %v, want only %s", got, dispatch.NoFixLabel)
+	}
+	notes := mc.postedMRNotes[7]
+	if len(notes) != 1 {
+		t.Fatalf("MR !7 notes = %v, want one confirmation", notes)
+	}
+	for _, control := range []string{"`fs:fix:no-fix`", "`fullsend-no-fix`", "`/fs-fix`"} {
+		if !strings.Contains(notes[0], control) {
+			t.Errorf("confirmation %q missing %s", notes[0], control)
+		}
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("dispatch records = %+v, want none", p.dispatches)
+	}
+}
+
+func TestDispatch_FixStopFailures(t *testing.T) {
+	event := RoutableEvent{Type: "mr_note", IID: 7, NoteBody: "/fs-fix-stop"}
+
+	t.Run("non-MR event", func(t *testing.T) {
+		err := newTestPoller(newMockClient(), Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage,
+			RoutableEvent{Type: "issue_note", IID: 7, NoteBody: "/fs-fix-stop"}, nil)
+		if err == nil || !strings.Contains(err.Error(), "non-merge-request") {
+			t.Fatalf("err = %v, want non-merge-request refusal", err)
+		}
+	})
+
+	t.Run("label add fails", func(t *testing.T) {
+		mc := newMockClient()
+		mc.mrLabelErr = errors.New("boom")
+		err := newTestPoller(mc, Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil)
+		if err == nil || !strings.Contains(err.Error(), "apply") {
+			t.Fatalf("err = %v, want apply-label error", err)
+		}
+		if len(mc.postedMRNotes[7]) != 0 {
+			t.Errorf("MR !7 notes = %v, want none after label failure", mc.postedMRNotes[7])
+		}
+	})
+
+	t.Run("confirmation note failure is non-fatal", func(t *testing.T) {
+		mc := newMockClient()
+		mc.postedMRNoteErr = errors.New("boom")
+		err := newTestPoller(mc, Options{}).dispatch(context.Background(), "owner", "repo", dispatch.FixStopStage, event, nil)
+		if err != nil {
+			t.Fatalf("err = %v, want nil: the label was applied and a failed note must not fail the action", err)
+		}
+		if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
+			t.Errorf("MR !7 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+		}
+	})
+}
+
 // TestDispatch_SelectsTransportFromTargetRepositoryContract guards the
 // breaking-config bug where dispatch() called CreatePipelineWithInputs
 // unconditionally regardless of the target repository's own installed
@@ -1865,28 +1940,27 @@ func TestBoundTransportLabelsSingleOverBoundLabelDropsAll(t *testing.T) {
 }
 
 // TestBoundTransportLabels_KeepsControlLabels pins the labels bound's
-// control-label keep (dispatch.IsControlLabel): fullsend-no-fix,
-// fullsend-fix, and fullsend-no-review survive the byte cap however much
-// padding sorts ahead of them, so the router's no-fix and no-review
-// gates — which evaluate the bounded list both doors hand it — can never
-// fail open on their own kill switch, and the worst-case payload with
-// them kept still fits the chunk budget.
+// control-label keep (dispatch.IsControlLabel): fullsend-no-fix and
+// fullsend-fix survive the byte cap however much padding sorts ahead of
+// them, so the router's no-fix gate — which evaluates the bounded list
+// both doors hand it — can never fail open on its own kill switch, and
+// the worst-case payload with them kept still fits the chunk budget.
 func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	// Twenty-four forty-character pad labels overflow the 1024-byte JSON
 	// bound (2 + 24*42 + 23 = 1033 bytes with quotes and commas), pushing
-	// the control labels past it.
+	// both control labels past it.
 	pad := strings.Repeat("p", 40)
-	labels := make([]string, 0, 27)
+	labels := make([]string, 0, 26)
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
-	labels = append(labels, "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
+	labels = append(labels, "fullsend-fix", "fullsend-no-fix")
 	bounded := dispatch.LogBoundTransportLabels("test control labels", labels)
-	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") || !slices.Contains(bounded, "fullsend-no-review") {
-		t.Fatalf("bounded labels = %v, want all control labels kept past the byte cap", bounded)
+	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") {
+		t.Fatalf("bounded labels = %v, want both control labels kept past the byte cap", bounded)
 	}
-	if enc, err := json.Marshal(bounded); err != nil || len(enc) > dispatch.TransportLabelsLimit+60 {
-		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~50 bytes", len(enc), err)
+	if enc, err := json.Marshal(bounded); err != nil || len(enc) > dispatch.TransportLabelsLimit {
+		t.Errorf("bounded labels with controls are %d JSON bytes (err %v), want at most %d", len(enc), err, dispatch.TransportLabelsLimit)
 	}
 
 	// The router's no-fix gate evaluates the bounded list: a bot
@@ -1937,7 +2011,7 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	// bound still transports as the complete form within the chunk
 	// budget, control labels carried.
 	event, worst := worstCaseAttackerEvent()
-	withControl := append(append([]string{}, worst.State.Labels...), "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
+	withControl := append(append([]string{}, worst.State.Labels...), "fullsend-fix", "fullsend-no-fix")
 	worst.State.Labels = withControl
 	event.Labels = withControl
 	data, err := buildEventPayload(event, &worst)
@@ -1948,8 +2022,64 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 		t.Errorf("worst-case payload with control labels kept is %d base64 characters, over the %d budget", n, maxEventPayloadChunks*dispatchPayloadChunkSize)
 	}
 	ev := payloadEvent(t, data)
-	if !slices.Contains(ev.State.Labels, "fullsend-no-fix") || !slices.Contains(ev.State.Labels, "fullsend-fix") || !slices.Contains(ev.State.Labels, "fullsend-no-review") {
+	if !slices.Contains(ev.State.Labels, "fullsend-no-fix") || !slices.Contains(ev.State.Labels, "fullsend-fix") {
 		t.Errorf("transported labels = %d entries, want the control labels carried in the complete form", len(ev.State.Labels))
+	}
+}
+
+func TestBoundTransportLabels_PreservesReviewPause(t *testing.T) {
+	// An ordinary label alone exhausts the cap before the pause label.
+	padded := []string{strings.Repeat("x", dispatch.TransportLabelsLimit), "fs:review:pause"}
+	event := dispatch.NormalizedEvent{
+		Entity:     dispatch.Entity{Kind: "change_proposal"},
+		Transition: dispatch.Transition{Kind: "opened"},
+		State:      dispatch.State{Labels: dispatch.BoundTransportLabels(padded)},
+	}
+	router := dispatch.NewHarnessRouter([]string{"review"})
+	stages, reason, err := router.RouteWithReason(&event)
+	if err != nil || len(stages) != 0 || !strings.Contains(reason, "fs:review:pause") {
+		t.Fatalf("RouteWithReason = %v, %q, %v, want a paused review", stages, reason, err)
+	}
+}
+
+func TestBuildEventPayload_CanonicalControlsFitWorstCaseBudget(t *testing.T) {
+	for _, minimum := range []string{"fullsend-fix-budget/1", "fs:fix:budget/1"} {
+		t.Run(minimum, func(t *testing.T) {
+			event, worst := worstCaseAttackerEvent()
+			labels := make([]string, 2000)
+			for i := range labels {
+				labels[i] = "fs:custom:padding/" + strings.Repeat("<&", 20)
+			}
+			controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause", minimum}
+			labels = append(labels, "fs:fix:budget/0", "fs:fix:budget/01", "fs:fix:budget/999999999")
+			labels = append(labels, controls...)
+			worst.State.Labels, event.Labels = labels, labels
+			data, err := buildEventPayload(event, &worst)
+			if err != nil {
+				t.Fatalf("buildEventPayload: %v", err)
+			}
+			if n := base64.StdEncoding.EncodedLen(len(data)); n > maxEventPayloadChunks*dispatchPayloadChunkSize {
+				t.Fatalf("payload = %d base64 characters, exceeds transport budget", n)
+			}
+			// Parsing a complete event proves labels cannot force the
+			// comment-only fallback or bypass event-dependent guards.
+			got := payloadEvent(t, data)
+			if got.Transition.Label == nil || got.Transition.Comment == nil {
+				t.Fatal("complete transition was lost")
+			}
+			for _, label := range controls {
+				if !slices.Contains(got.State.Labels, label) {
+					t.Errorf("required control %q lost in complete event", label)
+				}
+			}
+			encoded, err := json.Marshal(got.State.Labels)
+			if err != nil || len(encoded) > dispatch.TransportLabelsLimit {
+				t.Errorf("transported labels = %d bytes, err %v", len(encoded), err)
+			}
+			if !slices.Equal(got.State.Labels, dispatch.BoundTransportLabels(labels)) {
+				t.Error("transported labels differ from the pre-routing bound")
+			}
+		})
 	}
 }
 
@@ -2052,10 +2182,7 @@ func TestEncodeJiraEventPayload_OversizedCommandBodyFailsClosed(t *testing.T) {
 // roughly 6,550-character comment-only-fallback ceiling that carried
 // command bodies whole before the carried-whole fix — and one character
 // past the boundary is refused with dispatch.ErrTransportBudget, never
-// dispatched shortened. jira-integration.md documents this boundary
-// ("about 3,000 ASCII characters, fewer when escape-heavy"), so the
-// ballpark assertion below also fails when that doc drifts from the
-// code; the GitLab door has its own pin,
+// dispatched shortened. The GitLab door has its own pin,
 // TestBuildEventPayload_CommandBudgetBoundary.
 func TestEncodeJiraEventPayload_CommandBudgetBoundary(t *testing.T) {
 	commandBody := func(total int) *normevent.Event {
@@ -2087,7 +2214,7 @@ func TestEncodeJiraEventPayload_CommandBudgetBoundary(t *testing.T) {
 		t.Fatalf("binary search found no fitting command body")
 	}
 	if lo < 2800 || lo > 3400 {
-		t.Errorf("largest dispatchable /fs-* command body is %d ASCII characters, want the documented ~3,000 (2800-3400): update jira-integration.md with the real boundary", lo)
+		t.Errorf("largest dispatchable /fs-* command body is %d ASCII characters, want about 3,000 (2800-3400)", lo)
 	}
 	if _, err := encodeJiraEventPayload("jira_comment", commandBody(lo+1)); !errors.Is(err, dispatch.ErrTransportBudget) {
 		t.Fatalf("encodeJiraEventPayload(command body one character past the boundary) error = %v, want dispatch.ErrTransportBudget", err)

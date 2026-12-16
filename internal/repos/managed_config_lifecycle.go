@@ -169,7 +169,7 @@ func checkEstablishedOverlayGateFrom(ctx context.Context, resolved ResolvedConfi
 	// Validate every found overlay, marked or not, as preflight and status do:
 	// the safety comparison does not check decoded values such as runtime.
 	if found {
-		if err := validateExistingOverlay(existing, resolved.Forge); err != nil {
+		if err := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); err != nil {
 			return fmt.Errorf("convergence errors: %w", err)
 		}
 	}
@@ -231,7 +231,7 @@ func checkManagedConfigDrift(ctx context.Context, cfg ResolvedConfig, status *Re
 	// overlay outright, marked or not; status reports the same file as an
 	// error rather than as drift or adoption guidance it could never act on.
 	if found {
-		if err := validateExistingOverlay(existing, cfg.Forge); err != nil {
+		if err := validateInstalledOverlay(cfg.Owner, cfg.Repo, existing, cfg.Forge); err != nil {
 			status.Error = fmt.Sprintf("%s/%s: %v: fix or remove it, then re-run", cfg.Owner, cfg.Repo, err)
 			return
 		}

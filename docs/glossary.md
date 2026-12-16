@@ -138,9 +138,9 @@ This is the part that reasons and acts; the rest of the architecture supports,
 constrains or coordinates it. Claude Code is the default runtime.
 [pi](https://github.com/earendil-works/pi) and
 [Codex](https://github.com/openai/codex) are opt-in runtimes (`runtime: pi`,
-`runtime: codex`). [OpenCode](https://opencode.ai) is an experimental opt-in
-runtime (`runtime: opencode`). Use it only for read-only agents until the
-security-hook adapter lands; fullsend does not enforce that limit. Other
+`runtime: codex`). [OpenCode](https://opencode.ai) is an opt-in runtime with
+shared sandbox hooks on version 1.19.1 (`runtime: opencode`; security must
+remain enabled). Other
 projects call this layer a [harness](#harness); see that entry for the naming
 difference.
 See [runtimes.md](runtimes.md), [architecture.md](architecture.md) and
@@ -175,7 +175,8 @@ as confidence grows. Automerge is opt-in and off by default. When
 `CODE_AUTO_MERGE` is `"true"`, the code agent turns on the forge's native
 auto-merge for the PRs and merge requests it opens, so the forge merges them
 when its merge requirements are met. A dedicated auto-merge agent for a narrow
-class of low-risk work is on the [roadmap](roadmap.md).
+class of low-risk work was planned in the
+[September 2026 roadmap](archived-roadmaps/2026-09.md#auto-merge).
 See [autonomy-spectrum.md](problems/autonomy-spectrum.md) and
 [Progressive auto-merge](guides/user/adoption.md#progressive-auto-merge).
 
@@ -316,8 +317,8 @@ detected, when loop limits are exceeded, or when the work falls outside the
 authorized scope (for example, a change that looks like a feature when only
 bug fixes are authorized). Agents escalate on the issue or PR itself, with
 labels that humans can filter on: the review agent applies
-`requires-manual-review` when a review needs human judgment, and the fix agent
-applies `needs-human` as it nears its iteration cap. Fullsend has no separate
+`fs:review:manual-review` when a review needs human judgment, and the fix agent
+applies `fs:fix:needs-human` as it nears its iteration cap. Fullsend has no separate
 escalation queue.
 See [autonomy-spectrum.md](problems/autonomy-spectrum.md) and [agent-architecture.md](problems/agent-architecture.md).
 
@@ -386,13 +387,13 @@ See [How fullsend authenticates](guides/user/how-fullsend-authenticates.md).
 ### Label State Machine
 
 The labels on issues and PRs that encode workflow state, and the transitions
-between them. Labels like `ready-for-triage`, `ready-to-code`, and
-`ready-for-review` drive dispatch of the built-in agents; others such as
-`ready-for-merge` and `requires-manual-review` encode review outcomes. The
-built-in routing labels carry the `ready-` prefix, but not every `ready-`
-label routes: `ready-for-merge` is a review outcome that reaches dispatch
+between them. Labels like `fs:triage:ready`, `fs:code:ready`, and
+`fs:review:ready` drive dispatch of the built-in agents; others such as
+`fs:review:ready-for-merge` and `fs:review:manual-review` encode review outcomes.
+The built-in queues use `fs:<agent>:ready`; legacy queue names remain accepted
+during migration. `fs:review:ready-for-merge` is a review outcome that reaches dispatch
 without matching a stage. Custom agents route on any label through a CEL
-[trigger](#trigger); no prefix is required. `ready-for-review` on a PR also
+[trigger](#trigger); no prefix is required. `fs:review:ready` on a PR also
 triggers review; applying it to a standalone issue does not. No single
 component validates transitions. The agents' host-side scripts add and remove
 the labels for their own stage — for example, a triage run clears downstream
@@ -499,14 +500,14 @@ See [ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md), [ADR 002
 
 ### Ready to Code
 
-A label indicating that an issue has passed triage and is cleared for the code
+The `fs:code:ready` label (legacy `ready-to-code`) indicates that an issue has passed triage and is cleared for the code
 agent. It is a key transition point in the
 [label state machine](#label-state-machine). With the default settings, the
 triage post-script applies it when the triage agent finds the issue fully
 specified and the issue's category is on the auto-promotion list
 (`TRIAGE_AUTO_CODE_CATEGORIES`; `bug`, `documentation` and `performance` by
 default). Other fully specified issues, such as feature requests, receive
-`triaged` and wait for a human. The label triggers the code agent.
+`fs:triage:triaged` and wait for a human. The label triggers the code agent.
 See [Triage agent](agents/triage.md) and
 [Ready-to-code promotion](https://github.com/fullsend-ai/agents/blob/main/docs/triage.md#ready-to-code-promotion).
 
@@ -588,11 +589,13 @@ See [Base composition](#base-composition), [ADR 0045](ADRs/0045-forge-portable-h
 
 A comment in the form `/fs-triage`, `/fs-code`, `/fs-review`, and so on, that
 manually starts an agent. Slash commands work in comments on GitHub issues and
-PRs, on GitLab, and on Jira issues. The `/fs-` prefix namespaces fullsend
+PRs and on GitLab. The `/fs-` prefix namespaces fullsend
 commands to avoid collisions with other AI tools. The dispatch layer (see
 [entry point](#entry-point)) parses slash commands and checks the commenter's
 permission, so not every user can invoke every command. They provide an
 explicit human-initiated trigger alongside the automatic label-based triggers.
+On Jira issues, a person asks for an agent by adding a label instead
+([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 See [ADR 0002](ADRs/0002-initial-fullsend-design.md) building block 2 and
 [ADR 0042](ADRs/0042-fs-prefix-for-slash-commands.md).
 
@@ -627,9 +630,9 @@ It determines whether the issue is a duplicate, classifies it (for example as
 a bug, a feature request, documentation or a question), and checks whether it
 has enough detail for the code agent. It does not attempt reproduction. Its
 only output is a structured result. The post-script applies that result as
-labels and a comment: for example `needs-info` with clarifying questions,
-`duplicate`, `not-planned`, `triaged` for work that waits for a human, or
-[`ready-to-code`](#ready-to-code). The scope of triage has been a recurring
+labels and a comment: for example `fs:triage:needs-info` with clarifying questions,
+`fs:triage:duplicate`, `fs:triage:not-planned`, `fs:triage:triaged` for work that waits for a human, or
+[`fs:code:ready`](#ready-to-code). The scope of triage has been a recurring
 discussion point, particularly around whether reproducibility and test
 generation belong in triage or implementation.
 See [Triage agent](agents/triage.md),
@@ -645,7 +648,9 @@ normalized event; fullsend runs the agent when the expression matches. On
 GitHub, the dispatch workflow routes the built-in agents by stage, and harness
 triggers start the other registered agents. A `trigger:` on the `agents:`
 entry for review, retro, triage or prioritize decides whether that agent's
-built-in job starts. Jira polling also evaluates harness triggers. GitLab uses
+built-in job starts. Jira polling also evaluates harness triggers, but not for
+a comment, which starts no agent on Jira
+([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)). GitLab uses
 its own built-in router and does not evaluate `trigger` expressions. In
 discussions the term sometimes means the raw forge event instead.
 See [CEL Triggers Reference](guides/user/cel-triggers-reference.md) and

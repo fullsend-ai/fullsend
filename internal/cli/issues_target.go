@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -14,10 +15,11 @@ import (
 // IssueTargetDeniedExitCode is the process exit code used when an issue
 // destination is not allowed: either the selected connection's
 // allowed_targets does not list it, or the tracker itself refused the
-// create (HTTP 403). It differs from 1 (any other error),
-// StaleHeadExitCode, and TransitionAmbiguousExitCode so a script can tell
-// a denied destination apart from validation, credential, API, and
-// transport failures without parsing the message.
+// create (HTTP 403). "issues get" and "issues list-components" also use
+// it when Jira refuses a read with HTTP 403. It differs from 1 (any
+// other error), StaleHeadExitCode, and TransitionAmbiguousExitCode so a
+// script can tell a denied destination apart from validation,
+// credential, API, and transport failures without parsing the message.
 const IssueTargetDeniedExitCode = 12
 
 // errIssueTargetDenied is the stable sentinel for a denied issue
@@ -75,6 +77,20 @@ func trackerDisplayName(trackerName string) string {
 func issueCreateRefused(trackerName, project string, err error) error {
 	return &issueTargetDeniedError{
 		msg: fmt.Sprintf("%s refused to create an issue in %q: %v", trackerDisplayName(trackerName), project, err),
+		err: err,
+	}
+}
+
+// jiraReadRefused wraps Jira's refusal of a read (forge.ErrForbidden, which
+// the Jira client returns for HTTP 403) in an *issueTargetDeniedError that
+// keeps err in its chain, so the read commands exit with
+// IssueTargetDeniedExitCode. action describes the refused read, such as
+// "read issue PROJ-5". Callers pass only errors satisfying
+// forge.IsForbidden; not found and every other failure stay ordinary
+// errors.
+func jiraReadRefused(action string, err error) error {
+	return &issueTargetDeniedError{
+		msg: fmt.Sprintf("Jira refused to %s: %v", action, err),
 		err: err,
 	}
 }
@@ -238,7 +254,7 @@ func githubClientTargetsServer(baseURL, server string) bool {
 	if api == "" {
 		api = "https://api.github.com"
 	}
-	return githubAPIURLForServer(server, api) != ""
+	return githubAPIURLForServer(server, normalizeInstanceURL(api)) != ""
 }
 
 // gitlabClientTargetsServer reports whether the GitLab client built for a
@@ -255,8 +271,21 @@ func gitlabClientTargetsServer(baseURL, server string) bool {
 	return normalizeInstanceURL(raw) == server
 }
 
-// normalizeInstanceURL lowercases an instance URL and drops trailing
-// slashes, so equivalent spellings compare equal.
+// normalizeInstanceURL lowercases an instance URL, drops trailing slashes,
+// and drops an explicit default port (:443 for https, :80 for http), so
+// equivalent spellings compare equal.
 func normalizeInstanceURL(u string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	u = strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return u
+	}
+	if (parsed.Scheme == "https" && parsed.Port() == "443") || (parsed.Scheme == "http" && parsed.Port() == "80") {
+		parsed.Host = parsed.Hostname()
+		if strings.Contains(parsed.Host, ":") {
+			parsed.Host = "[" + parsed.Host + "]"
+		}
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	return u
 }

@@ -417,8 +417,11 @@ func TestSameDeployKeyFingerprint(t *testing.T) {
 
 type trigState struct {
 	*forge.FakeClient
-	failWrite int
-	writes    int
+	// listProtectedBranchesHook, when set, runs before every protected-branch
+	// listing and may fail it.
+	listProtectedBranchesHook func() error
+	failWrite                 int
+	writes                    int
 	// failWhen fails (once) the first write whose ledger satisfies it.
 	failWhen func(gitLabTriggerAccountState) bool
 	// failAlwaysWhen fails every matching ledger write until cleared.
@@ -498,6 +501,15 @@ func (s *trigState) DeletePipelineSchedule(ctx context.Context, owner, repo stri
 		s.afterDelete()
 	}
 	return nil
+}
+
+func (s *trigState) ListProtectedBranches(ctx context.Context, owner, repo string) ([]forge.ProtectedBranchRule, error) {
+	if s.listProtectedBranchesHook != nil {
+		if err := s.listProtectedBranchesHook(); err != nil {
+			return nil, err
+		}
+	}
+	return s.FakeClient.ListProtectedBranches(ctx, owner, repo)
 }
 
 func (s *trigState) UpdateCIVariable(ctx context.Context, owner, repo, name, value string, protected bool) error {

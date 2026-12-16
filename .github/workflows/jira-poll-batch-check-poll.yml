@@ -1,0 +1,124 @@
+# Poll side of the Jira poll batch check (jira-poll-batch-check.yml).
+#
+# Stands in for reusable-poll-jira.yml. The matrix job is that workflow's
+# matrix job word for word, and the matrix is returned the same way: a step
+# output, then that job's only output, then this workflow's output. What
+# differs is the poll job, which builds dispatches.json with the real driver
+# reading a fake Jira (hack/prove-jira-poll-batch) and saves it under the
+# artifact name the real poll job uses.
+#
+# The record count, the digests and the size are outputs of the poll job, not
+# of the matrix job, so they still arrive when GitHub rejects the matrix.
+name: Jira poll batch check (poll)
+
+on:
+  workflow_call:
+    inputs:
+      case:
+        description: Batch to build (a case of hack/prove-jira-poll-batch).
+        type: string
+        required: true
+    outputs:
+      matrix:
+        description: Dispatch matrix, returned as reusable-poll-jira.yml returns it.
+        value: ${{ jobs.matrix.outputs.matrix || '{"include":[]}' }}
+      count:
+        description: Number of records in the batch.
+        value: ${{ jobs.poll.outputs.dispatch_count }}
+      digests:
+        description: JSON array with the digest of every record (jira-poll-record-digest.sh).
+        value: ${{ jobs.poll.outputs.digests }}
+      bytes:
+        description: Size of the matrix in bytes of UTF-8. GitHub counts each one as two.
+        value: ${{ jobs.poll.outputs.bytes }}
+
+jobs:
+  poll:
+    name: Poll a fake Jira
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      dispatch_count: ${{ steps.check.outputs.count }}
+      artifact_suffix: ${{ steps.check.outputs.artifact_suffix }}
+      digests: ${{ steps.check.outputs.digests }}
+      bytes: ${{ steps.check.outputs.bytes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run one poll cycle against a fake Jira
+        env:
+          CASE: ${{ inputs.case }}
+          TARGET_REPO: ${{ github.repository }}
+        run: go run ./hack/prove-jira-poll-batch -case "${CASE}" -target-repo "${TARGET_REPO}" -out dispatches.json
+
+      - name: Check dispatches
+        id: check
+        run: |
+          set -euo pipefail
+          matrix=$(jq -c '{include: .}' dispatches.json)
+          digests=$(jq -c '.[]' dispatches.json | while IFS= read -r record; do
+            printf '%s' "${record}" | .github/scripts/jira-poll-record-digest.sh
+          done | jq -Rcs 'split("\n") | map(select(. != ""))')
+          {
+            echo "artifact_suffix=$(openssl rand -hex 8)"
+            echo "count=$(jq length dispatches.json)"
+            echo "digests=${digests}"
+            echo "bytes=$(printf '%s' "${matrix}" | wc -c)"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Save dispatches
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fullsend-jira-dispatches-${{ steps.check.outputs.artifact_suffix }}
+          path: dispatches.json
+          if-no-files-found: error
+          retention-days: 1
+
+  matrix:
+    name: Build dispatch matrix
+    needs: poll
+    # "!= '0'", not "> 0": an empty (dropped) count still runs this job.
+    if: ${{ needs.poll.outputs.dispatch_count != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      # If both tries fail, "Re-run failed jobs" reads the artifact again
+      # while it is kept (1 day). "Re-run all jobs" would poll again and find
+      # nothing.
+      - name: Read dispatches
+        id: read
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fullsend-jira-dispatches-${{ needs.poll.outputs.artifact_suffix }}
+
+      - name: Read dispatches (second try)
+        if: ${{ steps.read.outcome == 'failure' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fullsend-jira-dispatches-${{ needs.poll.outputs.artifact_suffix }}
+
+      - name: Build dispatch matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          jq -e 'type == "array" and length > 0' dispatches.json > /dev/null
+          MATRIX=$(jq -c '{include: .}' dispatches.json)
+          DELIM="MATRIX_$(openssl rand -hex 8)"
+          {
+            echo "matrix<<${DELIM}"
+            printf '%s\n' "${MATRIX}"
+            echo "${DELIM}"
+          } >> "${GITHUB_OUTPUT}"

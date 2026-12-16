@@ -98,6 +98,11 @@ type pinAPIState struct {
 	jobHits     atomic.Int32
 	sawPAT      atomic.Bool
 	jobAuth     atomic.Bool
+	// projectJobTokenHits/branchJobTokenHits count JOB-TOKEN requests to
+	// the project-detail / branch-protection endpoints, so a test can
+	// assert how many times curl retried them.
+	projectJobTokenHits atomic.Int32
+	branchJobTokenHits  atomic.Int32
 }
 
 func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
@@ -136,6 +141,9 @@ func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
 		body := ""
 		switch {
 		case strings.Contains(path, "/repository/branches/"):
+			if !isPAT {
+				st.branchJobTokenHits.Add(1)
+			}
 			if isPAT && st.branchPATStatus != 0 {
 				status = st.branchPATStatus
 				body = st.branchPATJSON
@@ -150,6 +158,9 @@ func buildPinAPIMux(st *pinAPIState) *http.ServeMux {
 				body = st.pipelinePATJSON
 			}
 		default:
+			if !isPAT {
+				st.projectJobTokenHits.Add(1)
+			}
 			if isPAT && st.projectPATStatus != 0 {
 				status = st.projectPATStatus
 				body = st.projectPATJSON
@@ -237,6 +248,7 @@ func TestPinCIJobIdentity_AdmitsMatchingAPISource(t *testing.T) {
 	assert.Contains(t, out, "PINNED_PIPELINE=100")
 	assert.Contains(t, out, "PINNED_REF=main")
 	assert.Contains(t, out, "PINNED_SOURCE=api")
+	assert.NotContains(t, out, "NOTICE: cleared runner git settings", "a runner with none of these settings set gets no notice")
 	assert.True(t, st.jobAuth.Load(), "job lookup must send JOB-TOKEN")
 	assert.False(t, st.sawPAT.Load(), "gate curls must not send the role PAT")
 }
@@ -452,6 +464,69 @@ func TestPinCIJobIdentity_BranchLookupFallsBackToPollerPAT(t *testing.T) {
 	assert.True(t, st.sawPAT.Load(), "branch lookup must retry with the Poller-role PAT after JOB-TOKEN 404s")
 }
 
+// TestPinCIJobIdentity_JobTokenLookupsDoNotRetry404 is a regression test
+// for #10218: on GitLab versions where JOB-TOKEN cannot read the project
+// or branch (#7965), the expected 404 on those two lookups must go
+// straight to the Poller-role PAT fallback instead of being retried with
+// --retry-all-errors (8 extra 404s and ~13s per job). Every other gate
+// call keeps --retry-all-errors. The curl shim below runs the real curl
+// with the gate's real retry flags, so a retried 404 shows up in the hit
+// counters.
+func TestPinCIJobIdentity_JobTokenLookupsDoNotRetry404(t *testing.T) {
+	realCurl, err := exec.LookPath("curl")
+	require.NoError(t, err)
+
+	root, script := writePinCIJobIdentityScripts(t)
+	st := &pinAPIState{
+		jobJSON:          pinJobJSON("42", "100", "main"),
+		projectStatus:    http.StatusNotFound,
+		projectJSON:      `{"message":"404 Project Not Found"}`,
+		projectPATStatus: http.StatusOK,
+		projectPATJSON:   `{"id":42,"default_branch":"main","path_with_namespace":"group/project"}`,
+		branchStatus:     http.StatusNotFound,
+		branchJSON:       `{"message":"404 Project Not Found"}`,
+		branchPATStatus:  http.StatusOK,
+		branchPATJSON:    `{"name":"main","protected":true}`,
+		pipelineJSON:     `{"id":100,"source":"api","user":{"id":7}}`,
+	}
+	srv := startPinAPI(t, st)
+	t.Cleanup(srv.Close)
+
+	argvLog := filepath.Join(t.TempDir(), "argv.log")
+	shimDir := t.TempDir()
+	shimScript := "#!/bin/sh\nprintf '%s ' \"$@\" >> " + argvLog + "\necho >> " + argvLog + "\nexec " + realCurl + " \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(shimDir, "curl"), []byte(shimScript), 0o755))
+
+	out, err := sourcePinScript(t, root, script, append(pinTLSEnv(t, srv),
+		"PATH="+shimDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FULLSEND_GITLAB_POLLER_TOKEN=poller-pat",
+	))
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "PINNED_PROJECT=42")
+	assert.Equal(t, int32(1), st.projectJobTokenHits.Load(), "JOB-TOKEN project lookup 404 must not be retried")
+	assert.Equal(t, int32(1), st.branchJobTokenHits.Load(), "JOB-TOKEN branch lookup 404 must not be retried")
+
+	logged, readErr := os.ReadFile(argvLog)
+	require.NoError(t, readErr)
+	var transientOnly []string
+	calls := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(logged)), "\n") {
+		calls++
+		assert.Contains(t, line, "--retry 3", "every gate call keeps curl's transient-error retries: %s", line)
+		assert.NotContains(t, line, "--fs-retry-transient-only", "the wrapper option must not reach curl: %s", line)
+		if !strings.Contains(line, "--retry-all-errors") {
+			transientOnly = append(transientOnly, line)
+			assert.Contains(t, line, "--retry-connrefused", "transient-only calls must still retry a refused connection: %s", line)
+		} else {
+			assert.NotContains(t, line, "--retry-connrefused", "only the transient-only calls carry --retry-connrefused: %s", line)
+		}
+	}
+	assert.Greater(t, calls, 2, "expected the /job, PAT fallback, and pipeline calls too")
+	require.Len(t, transientOnly, 2, "only the two JOB-TOKEN lookups may drop --retry-all-errors")
+	assert.Contains(t, transientOnly[0], "/api/v4/projects/42 ")
+	assert.Contains(t, transientOnly[1], "/api/v4/projects/42/repository/branches/main ")
+}
+
 // TestPinCIJobIdentity_BranchLookupFailsClosedWithoutPollerPATConfigured
 // proves the fallback is only attempted when a Poller-role PAT is actually
 // provisioned: with none configured, a JOB-TOKEN 404 on the branch read
@@ -633,6 +708,77 @@ func TestPinCIJobIdentity_UnsetsProxyEnvInParentShellOnSuccess(t *testing.T) {
 	assert.Contains(t, got, "POST_PIN_https_proxy=UNSET")
 	assert.Contains(t, got, "POST_PIN_ALL_PROXY=UNSET")
 	assert.Contains(t, got, "POST_PIN_all_proxy=UNSET")
+}
+
+// TestPinCIJobIdentity_UnsetsGitTLSAndTraceEnvInParentShellOnSuccess
+// guards the job-wide unsets that protect every git call after the pin
+// (run-agent-job.sh's trusted-config fetch over the runner's job-token
+// origin, and the git the fullsend CLI starts): the TLS, config-override,
+// askpass and trace settings, and the notice that names them. git reads GIT_SSL_NO_VERIFY and
+// GIT_CURL_VERBOSE by presence, so an empty value counts: the check is
+// "set at all" (${VAR+SET}), not "non-empty".
+func TestPinCIJobIdentity_UnsetsGitTLSAndTraceEnvInParentShellOnSuccess(t *testing.T) {
+	root, script := writePinCIJobIdentityScripts(t)
+	st := &pinAPIState{
+		jobJSON:      pinJobJSON("42", "100", "main"),
+		projectJSON:  `{"id":42,"default_branch":"main","path_with_namespace":"group/project"}`,
+		branchJSON:   `{"name":"main","protected":true}`,
+		pipelineJSON: `{"id":100,"source":"api"}`,
+	}
+	srv := startPinAPI(t, st)
+	t.Cleanup(srv.Close)
+
+	names := []string{"GIT_SSL_NO_VERIFY", "GIT_SSL_CAPATH",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+		"GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS",
+		"GIT_CURL_VERBOSE", "GIT_TRACE_CURL", "GIT_TRACE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_PACKFILE",
+		"GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE2_ENV_VARS", "GIT_TRACE_REDACT", "GIT_TRACE2_REDACT"}
+	probe := "set -euo pipefail; . \"$SCRIPT\""
+	for _, n := range names {
+		probe += "; echo POST_PIN_" + n + "=\"${" + n + "+SET}\""
+	}
+	cmd := exec.Command("bash", "-c", probe)
+	cmd.Env = append([]string{
+		"SCRIPT=" + script,
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"CI_PROJECT_DIR=" + root,
+		"RUNNER_TEMP=" + t.TempDir(),
+		"FULLSEND_ADMIT_SOURCE=api",
+		"CI_JOB_TOKEN=job-token",
+		"GIT_SSL_NO_VERIFY=",
+		"GIT_SSL_CAPATH=/tmp/attacker-ca",
+		"GIT_CURL_VERBOSE=0",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.sslVerify",
+		"GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_PARAMETERS='http.sslverify'='false'",
+		"GIT_CONFIG_GLOBAL=/tmp/attacker.gitconfig",
+		"GIT_CONFIG_SYSTEM=/tmp/attacker.gitconfig",
+		"GIT_EXEC_PATH=/tmp/attacker-git-core",
+		"GIT_ASKPASS=/tmp/attacker-askpass",
+		"SSH_ASKPASS=/tmp/attacker-askpass",
+		"GIT_TRACE=1",
+		"GIT_TRACE_PACKFILE=1",
+		"GIT_TRACE_CURL=1",
+		"GIT_TRACE_PERFORMANCE=1",
+		"GIT_TRACE2=1",
+		"GIT_TRACE2_EVENT=1",
+		"GIT_TRACE2_PERF=1",
+		"GIT_TRACE2_ENV_VARS=CI_JOB_TOKEN",
+		"GIT_TRACE_REDACT=false",
+		"GIT_TRACE2_REDACT=false",
+	}, pinTLSEnv(t, srv)...)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	idx := strings.Index(string(out), "NOTICE: cleared runner git settings this job does not honour: ")
+	require.GreaterOrEqual(t, idx, 0, "the pin must name the git settings it cleared: %s", out)
+	notice, _, _ := strings.Cut(string(out)[idx:], "\n")
+	for _, n := range names {
+		assert.Contains(t, string(out), "POST_PIN_"+n+"=\n", "%s must be unset in the job shell after the pin", n)
+		assert.Contains(t, " "+notice+" ", " "+n+" ", "the pin's notice must name %s", n)
+	}
+	assert.NotContains(t, notice, "/tmp/attacker", "the notice must name settings, never their values")
 }
 
 // TestPinCIJobIdentity_AuthHeaderNotOnCurlArgv verifies that

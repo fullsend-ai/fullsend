@@ -10,6 +10,17 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
+func TestLoadPinnedScaffold_VendoredSkipsUpstream(t *testing.T) {
+	// This resolver has no templates. Any attempt to fetch the shim fails.
+	cfg := InstallConfig{Forge: ForgeGitHub, VendorBinary: true}
+	if err := cfg.loadPinnedScaffold(t.Context(), NewRefResolver(forge.NewFakeClient()), "v1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PrebuiltScaffoldFiles != nil {
+		t.Fatal("vendored install unexpectedly loaded remote templates")
+	}
+}
+
 func TestFetchRemoteScaffold_GitLab(t *testing.T) {
 	fc := forge.NewFakeClient()
 	ref := "v0.35.0"
@@ -80,6 +91,14 @@ func TestFetchRemoteScaffold_GitLab_RunnerImageFollowsPin(t *testing.T) {
 		{"placeholder release", "v0.50.0", "image: ghcr.io/fullsend-ai/fullsend-runner:__FULLSEND_RUNNER_IMAGE_TAG__\n", "image: ghcr.io/fullsend-ai/fullsend-runner:0.50.0\n"},
 		{"legacy release", "v0.48.1", "image: ghcr.io/fullsend-ai/fullsend-runner:dev\n", "image: ghcr.io/fullsend-ai/fullsend-runner:0.48.1\n"},
 		{"main opt-in", "main", "image: ghcr.io/fullsend-ai/fullsend-runner:__FULLSEND_RUNNER_IMAGE_TAG__\n", "image: ghcr.io/fullsend-ai/fullsend-runner:dev\n"},
+		// Control jobs run the slim control image at the same tag (#9527),
+		// except for a main pin, which builds the CLI from source and so
+		// needs the runner image's Go toolchain.
+		{"control release", "v0.60.0", "image: ghcr.io/fullsend-ai/fullsend-control:__FULLSEND_RUNNER_IMAGE_TAG__\n", "image: ghcr.io/fullsend-ai/fullsend-control:0.60.0\n"},
+		// A pin that predates the control image has none, so its control
+		// jobs keep the runner image.
+		{"control release before the control image", "v0.50.0", "image: ghcr.io/fullsend-ai/fullsend-control:__FULLSEND_RUNNER_IMAGE_TAG__\n", "image: ghcr.io/fullsend-ai/fullsend-runner:0.50.0\n"},
+		{"control main opt-in", "main", "image: ghcr.io/fullsend-ai/fullsend-control:__FULLSEND_RUNNER_IMAGE_TAG__\n", "image: ghcr.io/fullsend-ai/fullsend-runner:dev\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fc := forge.NewFakeClient()

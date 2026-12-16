@@ -259,7 +259,7 @@ func TestConverge_JiraPoll_DisabledOrOmittedRemovesResourcesKeepsSecrets(t *test
 // agents (none when empty).
 func explicitJiraConfig(discovery, agents string) string {
 	return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n" +
-		"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: 'statusCategory != Done ORDER BY updated DESC'\n" + discovery + agents
+		"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: 'statusCategory != Done'\n" + discovery + agents
 }
 
 // TestConverge_JiraPoll_ExplicitConfigWithoutBindings checks installer
@@ -314,7 +314,7 @@ func TestConverge_JiraPoll_ExplicitConfigWithoutBindings(t *testing.T) {
 			assert.True(t, req.Jira.Enabled)
 			assert.Equal(t, []string{"jira"}, req.Jira.Sources)
 			assert.Equal(t, []string{"PROJ"}, req.Jira.Projects)
-			assert.Equal(t, "statusCategory != Done ORDER BY updated DESC", req.Jira.Query)
+			assert.Equal(t, "statusCategory != Done", req.Jira.Query)
 			assert.Equal(t, "https://example.atlassian.net", req.Jira.Connection.BaseURL)
 		})
 	}

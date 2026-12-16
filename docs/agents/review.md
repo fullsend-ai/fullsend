@@ -10,7 +10,7 @@ Code review specialist that evaluates pull requests for correctness, security, i
 
 ## How the agent works
 
-The review agent is triggered when a PR is opened or updated, subject to the synchronize diff guard described below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
+The review agent runs when a PR is opened or updated, subject to the [review pause](#control-labels) and the synchronize diff guard below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
 
 1. **Pre-script** validates inputs and fetches PR metadata.
 2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator triages the change, then dispatches specialized sub-agents in parallel — each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, and optionally cross-repo contracts). Sub-agents run concurrently and return structured findings. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
@@ -39,9 +39,8 @@ maintain, or admin). Mutation stages such as `/fs-fix` still require
 write or higher.
 
 The `/fs-review` command does not accept arguments and always forces a review. The review agent also runs automatically on a same-repository PR when it is opened,
-when its effective diff changes on a synchronize event, or when it is moved out of draft by a user with triage-level repository permission or higher,
-unless the PR has the `fullsend-no-review` label (see [Control labels](#control-labels)).
-On GitHub, a fork PR is reviewed automatically under the same rules (a bot author is checked like any other author), through the managed `fullsend-fork-pr.yaml` workflow (see [Fork pull requests](../guides/getting-started/repo-management.md#fork-pull-requests)); the `ready-for-review` label does not start a fork PR review. Dependabot PRs are not reviewed automatically. On either, someone with triage access or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
+when its effective diff changes on a synchronize event, or when it is moved out of draft by a user with triage-level repository permission or higher.
+On GitHub, a fork PR is reviewed automatically under the same rules (a bot author is checked like any other author), through the managed `fullsend-fork-pr.yaml` workflow (see [Fork pull requests](../guides/getting-started/repo-management.md#fork-pull-requests)); the `fs:review:ready` label does not start a fork PR review. Dependabot PRs are not reviewed automatically. On either, someone with triage access or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
 For GitHub `pull_request` synchronize events (and `pull_request_target` from shims that have not been upgraded), the review is skipped when the complete effective diff matches the previous app-verified approved review. For each skip, the guard posts a new PR-visible `fullsend:review-skip` status comment that links the previous approved review, and minimizes the bot's earlier skip notes as outdated. A later full review edits each skip note once, in place, to name the commit that superseded it. GitLab diff metadata uses the same normalized model, but the GitLab poller does not consume this marker yet and continues to review synchronized merge requests.
 The deduplication check runs before final Bash/CEL stage selection, so CEL-selected review routes participate as well. File modes are part of the compared effective diff identity, so executable-bit changes cannot be hidden by an otherwise identical textual patch.
 The guard fails open and runs the review when there is no prior diff hash, the prior review cannot be verified, a required hash/head or base/head tree-mode API call fails,
@@ -95,39 +94,38 @@ an existing fork MR that predates the installation, someone with Developer
 access or higher comments `/fs-review` on it (the router accepts Reporter, but
 the agent job requires Developer). `/fs-review` is the only slash
 command that dispatches on a fork MR: write-capable commands such as `/fs-fix`
-and `/fs-code`, and the `ready-for-review` label, do not dispatch on fork MRs.
+and `/fs-code`, and the `fs:review:ready` label, do not dispatch on fork MRs.
 When the poller skips an event, its log names the reason.
 
 ## Control labels
 
-| Label | Meaning |
-|-------|---------|
-| `fullsend-no-review` | Pauses automatic review on this PR. `/fs-review` still runs. |
+Apply `fs:review:pause` to pause automatic reviews on one PR or MR. Remove
+it to resume on the next eligible event. Removal alone starts no review.
+Use `/fs-review` to request a review while paused. An explicit review queue
+label (`fs:review:ready` or `ready-for-review`) still works wherever label
+requests are supported. Pausing neither cancels a running job nor blocks merging.
 
-`fullsend-no-review` stops reviews that start from GitHub `opened`,
-`synchronize`, and `ready_for_review`, and from GitLab `opened` and
-`synchronized`. `/fs-review` still dispatches on a labeled PR.
+- **GitHub** checks the exact label on open, push and draft promotion before
+  the reusable workflow selects a Bash or CEL review route. The workflow
+  checks the event and, on open or draft promotion, also looks up current
+  labels if the event has no pause. This catches labels added just after
+  creation by `gh pr create --label` if they arrive before the lookup.
+  A failed lookup falls back to the event. Fork reviews use the current PR
+  fetched by the fork workflow. A label added after routing can miss that run.
+- **GitLab** checks the label on MR open and push. Before retrying an
+  automatic review that failed to start, the poller checks current labels
+  again. Retries of `/fs-review` still work.
 
-Removing the label does not start a review. After removal, a review
-comes from `/fs-review` or from the next push that would otherwise
-dispatch. On a GitHub fork PR, labels never start dispatch (the
-`workflow_run` path), so the label is read from the API on each of
-those events.
-
-This label is a manual pause. Automatic cost controls that skip review
-without a human label (for example draft synchronize, unchanged effective
-diff after a dismissed approval, or `ready-for-merge` synchronize) stay
-out of scope here; see #1014, #1356, #6950, and #9985.
-
-These outcome labels are applied by the review post-script based on the
-review outcome.
+The pause belongs to the operator. The code agent requests reviews and the
+review post-script maintains outcome labels.
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-review` | Workflow state marker on the PR. Applied by the [code agent](code.md) post-script after pushing. In per-repo installs, triggers review when applied to a PR. |
-| `ready-for-merge` | The review agent approved the PR. No blocking findings. |
-| `requires-manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. |
-| `rejected` | The review agent rejected the PR and the post-script closed it. |
+| `fs:review:pause` | Pauses automatic review on this PR or MR until removed. |
+| `fs:review:ready` | Workflow state marker on the PR. Applied by the [code agent](code.md) post-script after pushing. In per-repo installs, triggers review when applied to a PR. |
+| `fs:review:ready-for-merge` | The review agent approved the PR. No blocking findings. |
+| `fs:review:manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. |
+| `fs:review:rejected` | The review agent rejected the PR and the post-script closed it. |
 
 When the review agent requests changes (without rejecting), no outcome label is
 applied. On GitHub, the native `pull_request_review` event triggers the
@@ -202,7 +200,7 @@ The review agent omits findings below the threshold from its output. The
 post-script also filters the structured `findings` array as
 defense-in-depth. When filtering removes all findings from a
 `request-changes` or `reject` verdict, the post-script downgrades the
-verdict to `comment` (applying the `requires-manual-review` label).
+verdict to `comment` (applying the `fs:review:manual-review` label).
 
 ## Source
 

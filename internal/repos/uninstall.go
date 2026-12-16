@@ -36,7 +36,8 @@ var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, required
 // long-lived Jira credential behind.
 //
 // It also deletes the trace signing key (FULLSEND_TRACE_SIGNING_KEY,
-// ADR 0154), so a torn-down repository keeps no private key.
+// ADR 0154), so a torn-down repository keeps no private key. The GitHub
+// dispatch signing key has its own ownership check.
 var uninstallSecrets = slices.Concat(managedInferenceSecrets(), jiraManagedSecrets, []string{forge.SecretTraceSigningKey})
 
 // jiraManagedSecrets are the Jira polling credentials written by install
@@ -66,6 +67,7 @@ var gitlabUninstallVars = []string{
 	forge.VarLegacyWIFProvider,
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,
@@ -630,13 +632,19 @@ func uninstallRepoResources(ctx context.Context, cfg ResolvedConfig, direct bool
 	result.SecretsDeleted = secretsDeleted
 
 	var branchErr error
+	var dispatchKeyErr error
 	if cfg.Forge == ForgeGitLab {
 		branchErr = deleteGitLabPollStateBranches(ctx, client, owner, repo)
+	} else if cfg.Forge == ForgeGitHub || cfg.Forge == "" {
+		keys, markers, err := removeOwnedGitHubDispatchSecret(ctx, client, owner, repo)
+		result.SecretsDeleted += keys
+		result.VarsDeleted += markers
+		dispatchKeyErr = err
 	}
 
 	// Release the project lease only after every GitLab resource deletion;
 	// a failed release is reported with the cleanup result.
-	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, unlockProject()); joined != nil {
+	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, dispatchKeyErr, unlockProject()); joined != nil {
 		result.Error = joined
 		progress(fullName, "cleanup", fmt.Sprintf("Failed: %v", joined))
 		return result

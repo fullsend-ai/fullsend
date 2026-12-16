@@ -39,6 +39,7 @@ managing fullsend across many repositories and organizations.`,
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
+	cmd.AddCommand(newReposMigrateTrackerCmd())
 	return cmd
 }
 
@@ -577,7 +578,12 @@ FULLSEND_JIRA_CLIENT_SECRET. A credential set is required when the repo has
 no Jira credentials yet, and an omitted flag keeps the existing secret. The
 two credential sets are mutually exclusive; supplying one removes existing
 secrets of the other. When polling is false or omitted, Fullsend-owned poll
-resources are removed and the Jira secrets are left in place.
+resources are removed and the Jira secrets are left in place. On GitHub, when
+the managed poll workflow sends each dispatch record as a signed
+workflow_dispatch event, install also writes FULLSEND_DISPATCH_SECRET, the key
+that signs and checks the records, if the repo has none. Disabling polling
+keeps that secret. Uninstall deletes the GitHub key only when the recorded
+ownership matches the secret's current timestamps.
 
 Trace signing keys (ADR 0154) are provisioned on GitHub only. A fresh
 install generates a trace installation ID and an Ed25519 key pair,
@@ -738,6 +744,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	for _, name := range repos.GitLabPipelineVarOptInRepos(manifest) {
 		printer.StepWarn(repos.GitLabPipelineVarOptInWarning(name))
 	}
+	if w := repos.GitLabRunnerTagOverlapWarning(manifest); w != "" {
+		printer.StepWarn(w)
+	}
 
 	// Forgejo selectors resolve first: an ambiguous, unknown-alias or
 	// undeclared selector fails before any credential lookup or write.
@@ -826,6 +835,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	gitlabRepos, selErr := repos.SelectedGitLabRepos(ctx, manifest, clients, opts.repoFilter)
 	if selErr != nil {
 		printer.StepWarn(fmt.Sprintf("Could not select every GitLab repo for trigger account recovery: %v", selErr))
+	}
+	// The selected GitLab projects are known now, so the unset-control-tags
+	// check can look for an untagged runner per project (#9529). It only reads.
+	for _, w := range repos.GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, gitlabRepos) {
+		printer.StepWarn(w)
 	}
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo
@@ -1561,7 +1575,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 					roleFailInstalledCount++
 				}
 				roleFailedRepos = append(roleFailedRepos, item.r)
+				continue
 			}
+			// Dispatcher early-exit hint (#10174): the Poller and Analyst
+			// accounts settled by the stages above. A failure only warns.
+			convergeGitLabBotUserIDs(ctx, fc.Client, printer, item.r.Owner, item.r.Repo, opts.dryRun)
 		}
 	}
 

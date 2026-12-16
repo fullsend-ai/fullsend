@@ -3,6 +3,7 @@ package dispatch
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -57,22 +58,22 @@ func TestBoundTransportLabels_SingleOverBoundLabelDropsAll(t *testing.T) {
 
 func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	pad := strings.Repeat("p", 40)
-	labels := make([]string, 0, 27)
+	labels := make([]string, 0, 26)
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
-	labels = append(labels, "fullsend-fix", "fullsend-no-fix", "fullsend-no-review")
+	labels = append(labels, "fullsend-fix", "fullsend-no-fix")
 
 	bounded := BoundTransportLabels(labels)
-	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") || !slices.Contains(bounded, "fullsend-no-review") {
-		t.Fatalf("bounded labels = %v, want all control labels kept past the byte cap", bounded)
+	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") {
+		t.Fatalf("bounded labels = %v, want both control labels kept past the byte cap", bounded)
 	}
-	if enc, err := json.Marshal(bounded); err != nil || len(enc) > TransportLabelsLimit+60 {
-		t.Errorf("bounded labels with the control labels kept are %d JSON bytes (err %v), want at most the bound plus the control labels' ~50 bytes", len(enc), err)
+	if enc, err := json.Marshal(bounded); err != nil || len(enc) > TransportLabelsLimit {
+		t.Errorf("bounded labels with controls are %d JSON bytes (err %v), want at most %d", len(enc), err, TransportLabelsLimit)
 	}
 	// The original slice is untouched: the keep builds a new slice rather
 	// than mutating the caller's backing array.
-	if !slices.Equal(labels[len(labels)-3:], []string{"fullsend-fix", "fullsend-no-fix", "fullsend-no-review"}) {
+	if !slices.Equal(labels[len(labels)-2:], []string{"fullsend-fix", "fullsend-no-fix"}) {
 		t.Errorf("input labels mutated: %v", labels)
 	}
 
@@ -92,8 +93,132 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	if !slices.Contains(bounded, "fullsend-no-fix") {
 		t.Errorf("bounded labels = %v, want fullsend-no-fix kept past the cut", bounded)
 	}
-	if !slices.Contains(bounded, "fullsend-no-review") {
-		t.Errorf("bounded labels = %v, want fullsend-no-review kept past the cut", bounded)
+}
+
+func TestIsControlLabel_ExactFiniteSet(t *testing.T) {
+	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause"}
+	got := ControlLabels()
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("ControlLabels() = %q, want %q", got, want)
+	}
+	for _, label := range want {
+		if !IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = false", label)
+		}
+	}
+	for _, label := range []string{"", "FS:FIX:NO-FIX", "fs:fix:no-fix ", "fs:fix:no-fix/extra", "fs:other:stop", "fs:review:pause-extra", "fullsend-no-review", "fs:fix:budget/1", "fs:code:ready"} {
+		if IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = true, want exact closed-set membership", label)
+		}
+	}
+}
+
+func TestFixBudgetLabelValue(t *testing.T) {
+	for _, prefix := range []string{"fullsend-fix-budget/", "fs:fix:budget/"} {
+		for _, tc := range []struct {
+			value string
+			want  int
+		}{
+			{"1", 1}, {"3", 3}, {"123456789", 123456789}, {"999999999", 999999999},
+			{"", 0}, {"0", 0}, {"01", 0}, {"1000000000", 0}, {"-1", 0}, {"+1", 0},
+			{" 1", 0}, {"1 ", 0}, {"1\n", 0}, {"1/2", 0}, {"1a", 0}, {"١", 0},
+		} {
+			t.Run(prefix+tc.value, func(t *testing.T) {
+				if got := fixBudgetLabelValue(prefix + tc.value); got != tc.want {
+					t.Errorf("fixBudgetLabelValue(%q) = %d, want %d", prefix+tc.value, got, tc.want)
+				}
+			})
+		}
+	}
+	for _, label := range []string{"", "FS:FIX:BUDGET/1", "fs:other:budget/1", "fullsend-fix-budget/1/extra"} {
+		if got := fixBudgetLabelValue(label); got != 0 {
+			t.Errorf("fixBudgetLabelValue(%q) = %d, want invalid", label, got)
+		}
+	}
+}
+
+func TestBoundTransportLabels_PreservesFittingListExactly(t *testing.T) {
+	labels := []string{"fs:fix:budget/9", "fullsend-fix-budget/2", "fs:fix:budget/2", "FS:FIX:NO-FIX", "fs:fix:no-fix", "fs:fix:no-fix", "fs:unknown:value", ""}
+	want := slices.Clone(labels)
+	got := BoundTransportLabels(labels)
+	if !slices.Equal(got, want) || &got[0] != &labels[0] {
+		t.Errorf("fitting list changed: got %v, want original slice %v", got, want)
+	}
+	empty := []string{}
+	if got := BoundTransportLabels(empty); got == nil || len(got) != 0 {
+		t.Errorf("empty list = %v, want non-nil empty list", got)
+	}
+}
+
+func TestBoundTransportLabels_ReservesControlsAndMinimumBudget(t *testing.T) {
+	controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause"}
+	for _, minimum := range []string{"fullsend-fix-budget/1", "fs:fix:budget/1"} {
+		t.Run(minimum, func(t *testing.T) {
+			labels := []string{"fs:fix:budget/999999999", "fullsend-fix-budget/7", "fs:fix:budget/0", "fs:fix:budget/01"}
+			for i := 0; i < 2000; i++ {
+				labels = append(labels, fmt.Sprintf("fs:custom:label/%04d-%s", i, strings.Repeat("<&", 20)))
+			}
+			labels = append(labels, controls...)
+			labels = append(labels, minimum)
+			labels = append(labels, controls...)
+			wantInput := slices.Clone(labels)
+			got := BoundTransportLabels(labels)
+			for _, control := range append(slices.Clone(controls), minimum) {
+				count := 0
+				for _, label := range got {
+					if label == control {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Errorf("kept %d copies of required control %q, want one", count, control)
+				}
+			}
+			enc, err := json.Marshal(got)
+			if err != nil || len(enc) > TransportLabelsLimit {
+				t.Fatalf("overflow representation is %d bytes, err %v, want <= %d", len(enc), err, TransportLabelsLimit)
+			}
+			if !slices.Equal(labels, wantInput) {
+				t.Error("input labels mutated")
+			}
+			// Retained entries keep their exact spelling and relative order.
+			cursor := 0
+			for _, label := range got {
+				index := slices.Index(labels[cursor:], label)
+				if index < 0 {
+					t.Fatalf("label %q was invented or reordered", label)
+				}
+				cursor += index + 1
+			}
+		})
+	}
+}
+
+func TestBoundTransportLabels_RetainsOtherBudgetsWhenTheyFit(t *testing.T) {
+	labels := []string{strings.Repeat("<", 1500), "fullsend-fix-budget/3", "fs:fix:budget/3", "fs:fix:budget/9", "fullsend-fix-budget/1", "fs:fix:budget/1"}
+	got := BoundTransportLabels(labels)
+	if !slices.Equal(got, labels[1:]) {
+		t.Errorf("bounded labels = %v, want all fitting budgets %v", got, labels[1:])
+	}
+}
+
+func TestBoundTransportLabels_ManyBudgetsRemainBounded(t *testing.T) {
+	labels := []string{"fs:fix:no-fix", "fullsend-no-fix"}
+	for i := 2; i <= 2000; i++ {
+		labels = append(labels, fmt.Sprintf("fs:fix:budget/%d", i))
+	}
+	labels = append(labels, "fullsend-fix-budget/1")
+	got := BoundTransportLabels(labels)
+	for _, required := range []string{"fs:fix:no-fix", "fullsend-no-fix", "fullsend-fix-budget/1"} {
+		if !slices.Contains(got, required) {
+			t.Errorf("required control %q was lost", required)
+		}
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil || len(encoded) > TransportLabelsLimit {
+		t.Errorf("many budgets occupy %d bytes, err %v, want <= %d", len(encoded), err, TransportLabelsLimit)
 	}
 }
 
@@ -121,5 +246,59 @@ func TestLogBoundTransportLabels_WarnsOnDrop(t *testing.T) {
 	}
 	if msg := buf.String(); !strings.Contains(msg, "WARNING: test over-bound") || !strings.Contains(msg, "labels cut to the transport bound") {
 		t.Errorf("LogBoundTransportLabels(over-bound) logged %q, want the one-line cut warning", msg)
+	}
+}
+
+// TestControlReservationFitsTransportLimit derives BoundTransportLabels'
+// worst-case reservation from the actual control strings instead of trusting
+// the 147-byte figure in its doc comment. The reservation is unconditional:
+// the first selection loop adds every control label without a cap check, so
+// if the control set ever grew past TransportLabelsLimit the bound would
+// return a list over the cap, failing open exactly where it matters.
+func TestControlReservationFitsTransportLimit(t *testing.T) {
+	size := 1 // brackets minus the last comma, matching BoundTransportLabels
+	for _, label := range ControlLabels() {
+		enc, err := json.Marshal(label)
+		if err != nil {
+			t.Fatalf("marshal %q: %v", label, err)
+		}
+		size += len(enc) + 1
+	}
+
+	// The reservation also holds one budget label: the longest valid
+	// spelling is the legacy prefix with the maximum nine digits.
+	longestBudget := "fullsend-fix-budget/" + strings.Repeat("9", 9)
+	if fixBudgetLabelValue(longestBudget) == 0 {
+		t.Fatalf("%q should parse as a valid budget", longestBudget)
+	}
+	enc, err := json.Marshal(longestBudget)
+	if err != nil {
+		t.Fatalf("marshal %q: %v", longestBudget, err)
+	}
+	size += len(enc) + 1
+
+	if size > TransportLabelsLimit {
+		t.Fatalf("control reservation is %d bytes, over TransportLabelsLimit %d: "+
+			"BoundTransportLabels would return a list past the cap", size, TransportLabelsLimit)
+	}
+	if size != 147 {
+		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 147. "+
+			"Update the comment (and check the bound still holds) when the control set changes.", size)
+	}
+}
+
+// TestControlLabelsMatchesIsControlLabel keeps the enumerable set and the
+// predicate in lockstep, so a control label added to one but not the other
+// cannot escape the reservation sizing above.
+func TestControlLabelsMatchesIsControlLabel(t *testing.T) {
+	for _, label := range ControlLabels() {
+		if !IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = false, want true", label)
+		}
+	}
+	for _, label := range []string{"", "fs:fix:budget/1", "fs:unknown:future", "ready-to-code", "FULLSEND-NO-FIX"} {
+		if IsControlLabel(label) {
+			t.Errorf("IsControlLabel(%q) = true, want false", label)
+		}
 	}
 }

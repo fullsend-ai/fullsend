@@ -4,25 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"slices"
+	"strings"
 )
 
 // ErrTransportBudget marks a dispatch refused because its payload cannot
-// fit the transport budget (the poller's maxEventPayloadChunks *
-// dispatchPayloadChunkSize base64 characters). The refusal is
-// deterministic — the same event re-marshals to the same oversized
-// payload — so it is permanent for that event: the GitLab poller
-// (internal/poll's dispatch loop) drops the event without spending its
-// retry budget, and the Jira poller (internal/jirapoll's checkpoint
-// commit) advances the issue's checkpoint past the refused record,
-// instead of either wedging the entity behind an endless retry of a
-// refusal that cannot succeed. The webhook dispatcher (internal/poll's
-// webhook dispatch step) is the third consumer: it fails its job with
-// the error — a re-run or payload replay re-refuses the event — instead
-// of dropping or advancing. The refusal sites in internal/poll
-// (dispatch()'s outer budget check, buildEventPayload's command-note
-// fail-closed and encodeJiraEventPayload's budget error) wrap it, so
-// pollers match it with errors.Is.
+// fit the transport budget. The GitLab poller drops the event without
+// spending its retry budget. On a GitLab target the Jira poller advances
+// the issue's checkpoint once its other records dispatch. On the direct
+// GitHub path it holds the issue's checkpoint so the request can be rebuilt
+// from updated Jira data within the backfill window. The webhook dispatcher
+// fails its job. Refusal sites wrap this error so callers can match it with
+// errors.Is.
 var ErrTransportBudget = errors.New("dispatch transport budget exceeded")
 
 // TransportLabelsLimit is the byte bound the GitLab transport
@@ -42,47 +34,93 @@ var ErrTransportBudget = errors.New("dispatch transport budget exceeded")
 const TransportLabelsLimit = 1024
 
 // BoundTransportLabels returns labels unchanged when their JSON
-// serialization fits TransportLabelsLimit, and otherwise the longest
-// prefix that does — plus every control label the prefix dropped
-// (IsControlLabel): the router's no-fix and no-review gates and the
-// shipped agent triggers evaluate the bounded list, so a stop label
-// pushed past the byte cap by padding labels would fail that gate open,
-// and a kill switch must survive its own transport bound. The kept
-// control labels (~50 JSON bytes for the three) ride inside the
-// worst-case budget margin
-// (TestBoundTransportLabels_KeepsControlLabels pins both the keep and
-// the budget fit), and keeping one can only suppress or enable what the
-// gates already decided — anyone who can label the work item can add or
-// remove the label itself.
+// serialization fits TransportLabelsLimit. On overflow it first reserves
+// one copy of each exact control label (IsControlLabel) and one copy of
+// the smallest valid fix budget (either spelling). Mixed lists do not
+// reserve two copies of the same N. These finite controls together
+// use at most 147 JSON bytes (derived from ControlLabels and the longest
+// valid budget spelling, and pinned by
+// TestControlReservationFitsTransportLimit so a longer control label
+// cannot silently push the reservation past the cap), so padding can never
+// displace a stop label or increase the effective bot budget. Other valid
+// budgets fill remaining
+// space before the longest fitting prefix of ordinary labels. Retained
+// labels stay in input order. Labels are neither
+// renamed nor case-folded, and the result stays within the same byte cap.
 func BoundTransportLabels(labels []string) []string {
 	if labels == nil {
 		return nil
 	}
-	size := 2 // the brackets
-	kept := 0
+	size := 1 // brackets minus the last comma; an empty array also fits
+	costs := make([]int, len(labels))
+	minBudget := 0
+	minBudgetLabel := ""
 	for i, label := range labels {
 		// json.Marshal of a string cannot fail; it quotes and escapes.
 		enc, _ := json.Marshal(label)
-		if kept > 0 {
-			size++ // the comma
+		costs[i] = len(enc) + 1 // quoted string and comma
+		size += costs[i]
+		if budget := fixBudgetLabelValue(label); budget > 0 && (minBudget == 0 || budget < minBudget) {
+			minBudget, minBudgetLabel = budget, label
 		}
-		if size+len(enc) > TransportLabelsLimit {
+	}
+	if size <= TransportLabelsLimit {
+		return labels
+	}
+
+	selected := make([]bool, len(labels))
+	reserved := make(map[string]bool)
+	size = 1
+	for i, label := range labels {
+		if (IsControlLabel(label) || (minBudget > 0 && label == minBudgetLabel)) && !reserved[label] {
+			selected[i], reserved[label] = true, true
+			size += costs[i]
+		}
+	}
+	for i, label := range labels {
+		if !reserved[label] && fixBudgetLabelValue(label) > 0 && size+costs[i] <= TransportLabelsLimit {
+			selected[i] = true
+			size += costs[i]
+		}
+	}
+	for i, label := range labels {
+		if reserved[label] || fixBudgetLabelValue(label) > 0 {
+			continue
+		}
+		if size+costs[i] > TransportLabelsLimit {
 			break
 		}
-		size += len(enc)
-		kept = i + 1
+		selected[i] = true
+		size += costs[i]
 	}
-	bounded := labels[:kept]
-	var control []string
-	for _, label := range labels[kept:] {
-		if IsControlLabel(label) && !slices.Contains(bounded, label) && !slices.Contains(control, label) {
-			control = append(control, label)
+	bounded := make([]string, 0)
+	for i, label := range labels {
+		if selected[i] {
+			bounded = append(bounded, label)
 		}
 	}
-	if len(control) == 0 {
-		return bounded
+	return bounded
+}
+
+// fixBudgetLabelValue accepts only positive one-to-nine-digit ASCII
+// values without leading zeroes, matching the fix harness's parser.
+// Zero means the label is not a valid budget, so it gets no reservation.
+func fixBudgetLabelValue(label string) int {
+	value, ok := strings.CutPrefix(label, "fullsend-fix-budget/")
+	if !ok {
+		value, ok = strings.CutPrefix(label, "fs:fix:budget/")
 	}
-	return append(slices.Clone(bounded), control...)
+	if !ok || len(value) == 0 || len(value) > 9 || value[0] == '0' {
+		return 0
+	}
+	budget := 0
+	for i := range value {
+		if value[i] < '0' || value[i] > '9' {
+			return 0
+		}
+		budget = budget*10 + int(value[i]-'0')
+	}
+	return budget
 }
 
 // LogBoundTransportLabels bounds labels like BoundTransportLabels and
