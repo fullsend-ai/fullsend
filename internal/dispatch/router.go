@@ -2,11 +2,18 @@ package dispatch
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
+
+var controlLabelSet = func() map[string]struct{} {
+	set := make(map[string]struct{}, 6)
+	for _, label := range ControlLabels() {
+		set[label] = struct{}{}
+	}
+	return set
+}()
 
 // changesRequestedMarker is the HTML comment that the review bot
 // embeds in MR notes to signal the fix stage. Aliased from forge so
@@ -48,16 +55,17 @@ func ControlLabels() []string {
 
 // IsControlLabel reports membership in ControlLabels.
 func IsControlLabel(label string) bool {
-	return slices.Contains(ControlLabels(), label)
+	_, ok := controlLabelSet[label]
+	return ok
 }
 
 // IssueEventStages lists the built-in stages that a GitLab issue webhook event
 // (issue opened, or a label added to an issue) can route to through
 // HarnessRouter: triage for a newly opened issue and code for the
-// ready-to-code label. `repos install` subscribes the project webhook to issue
+// fs:code:ready (or leftover ready-to-code) label. `repos install` subscribes the project webhook to issue
 // events only while one of these stages is enabled (#10174). An issue close and
 // an issue label other than these map to no stage, and the review and fix
-// stages act on merge requests. The ready-for-review label would also route to
+// stages act on merge requests. The fs:review:ready label would also route to
 // review on an issue, but that stage only acts on merge requests, so it does
 // not keep issue events subscribed; the poller's schedule is the backstop for
 // every issue event either way. Keep this in sync with routeOpened and

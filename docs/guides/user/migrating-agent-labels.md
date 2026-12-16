@@ -46,6 +46,11 @@ any writer or applying canonical controls:
 - Configured CEL expressions, custom scripts, label allowlists, and tools
   such as `nextwork`. Updating the default harness does not replace a custom
   trigger or a copied post-script.
+- Commit-pinned `source:` / `base:` harness overlays. A pin at an older
+  agents SHA still writes and matches only the labels that SHA knew. Re-pin
+  those overlays (`fullsend agent update <name>`) before expecting canonical
+  names to dispatch. The notify-agent-sync digest covers `.fullsend` only
+  and is manual; it does not refresh every consumer pin.
 
 Validate old, canonical, and mixed names on a test repository before promoting
 the release. Check each existing queue route; all four old/new stop and opt-in
