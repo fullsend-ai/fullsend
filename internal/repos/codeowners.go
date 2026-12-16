@@ -319,6 +319,36 @@ func checkResolvedManifestProtection(ctx context.Context, resolved ResolvedConfi
 	return CheckManifestProtection(ctx, client, resolved.Owner, resolved.Repo, resolved.Forge, defaultBranch, resolved.CodeOwners)
 }
 
+// PreflightManifestProtection checks every selected repository's manifest
+// protection (ADR 0101) before install plans a manifest edit or writes to
+// the forge. It runs the same check convergence runs per repository, so a
+// refusal names the same prerequisites. A refused repository is returned
+// as a ConvergeResult whose Error is the refusal; a client configuration
+// error fails the run.
+func PreflightManifestProtection(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter []string) ([]ConvergeResult, error) {
+	selected, err := selectManifestRepos(ctx, m, clients, filter)
+	if err != nil {
+		return nil, err
+	}
+	var refused []ConvergeResult
+	var errs []error
+	for _, rr := range selected {
+		resolved := m.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
+		name := rr.Owner + "/" + rr.Repo
+		fc, err := clients.ConfigFor(rr.Forge)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("creating %q client for %s: %w", rr.Forge, name, err))
+			continue
+		}
+		resolved.ForgeConfig = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
+		p := checkResolvedManifestProtection(ctx, resolved)
+		if !p.Satisfied() {
+			refused = append(refused, ConvergeResult{Owner: rr.Owner, Repo: rr.Repo, Error: RequireManifestProtection(name, p)})
+		}
+	}
+	return refused, errors.Join(errs...)
+}
+
 // ManifestProtection is the result of CheckManifestProtection.
 type ManifestProtection struct {
 	// Supported is false when the forge has no ruleset check; Reason

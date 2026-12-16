@@ -44,10 +44,15 @@ type ConvergeConfig struct {
 	// Force allows downgrades when upgrading refs.
 	Force bool
 
-	// RequireManifestProtection refuses, before any write, a GitHub
-	// repository whose default branch no active ruleset protects with a
-	// required code owner review, or whose manifest declares no
-	// code_owners (ADR 0101). The privileged apply workflow sets it.
+	// RequireManifestProtection refuses, before convergence writes, a
+	// GitHub repository whose default branch no active ruleset protects
+	// with a required code owner review, at least one approving review and
+	// dismissal of stale approvals, or whose manifest declares no
+	// code_owners (ADR 0101). repos install also runs the same check as a
+	// preflight before its first write, making this per-repository check
+	// defense in depth; the recovery of an interrupted GitLab
+	// trigger-account bootstrap still runs before both (#8437). The
+	// privileged apply workflow sets it.
 	RequireManifestProtection bool
 
 	// ReactivateSchedules opts in to reactivating a required GitLab
