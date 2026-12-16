@@ -118,6 +118,7 @@ fullsend
 │   │   └── --dry-run                        #   Validate and print, writing nothing
 │   ├── add          <url-or-path>            # Register an agent (URL auto-pinned)
 │   ├── list                                  # List registered agents
+│   │   └── --json                           #   Emit JSON output instead of table
 │   ├── set          <name>                   # Set an agent's runtime, model or effort (per-repo)
 │   │   ├── --runtime <claude|pi|codex|opencode> # Runtime for this agent
 │   │   ├── --model <alias|id|provider/id>   #   Model for this agent
