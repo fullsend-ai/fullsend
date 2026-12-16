@@ -211,3 +211,118 @@ defaults:
 		})
 	}
 }
+
+// A --require-manifest-protection refusal stops `repos install` before the
+// manifest is persisted or the forge is written to: the preflight runs
+// after the GitLab trigger-account recovery (#8437) but before every later
+// stage, the manifest write-back and the GitLab schedule repair, so a
+// refused repository — a GitHub repository without a protecting ruleset,
+// one without code_owners, or any GitLab repository (ADR 0101) — sees no
+// write at all and repos.yaml stays byte-identical.
+func TestRunReposInstall_ManifestProtectionRefusalLeavesManifestByteIdentical(t *testing.T) {
+	scenarios := []struct {
+		name         string
+		manifestYAML string
+		gitlab       bool
+		want         string
+	}{
+		{
+			name: "github repository without a protecting ruleset",
+			manifestYAML: `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+      code_owners:
+        - "@acme/admins"
+`,
+			want: "no active ruleset on main requires a pull request with code owner review",
+		},
+		{
+			name: "github repository without code owners",
+			manifestYAML: `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+`,
+			want: "declares no code_owners",
+		},
+		{
+			name: "gitlab repository is refused for privileged apply",
+			manifestYAML: `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+gitlab:
+  url: https://gitlab.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: group/project
+      code_owners:
+        - "@acme/admins"
+`,
+			gitlab: true,
+			want:   "privileged apply is decided for GitHub only (ADR 0101)",
+		},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			manifestPath := writeTestManifest(t, sc.manifestYAML)
+
+			var fc *forge.FakeClient
+			var opts *reposInstallConfig
+			var contained []string
+			if sc.gitlab {
+				fc = forge.NewFakeClient()
+				fc.InstallationToken = true
+				fc.AuthenticatedUser = "fullsend-app[bot]"
+				fc.CollaboratorPermissions = map[string]string{
+					"group/project/fullsend-app[bot]": "write",
+				}
+				fc.Repos = []forge.Repository{{
+					FullName:      "group/project",
+					Name:          "project",
+					DefaultBranch: "main",
+				}}
+				opts = gitlabInstallOpts(manifestPath, fc)
+				// The interrupted-bootstrap recovery is the one documented
+				// exception: it still runs before the refusal (#8437).
+				opts.testContainTriggerAccount = func(_ context.Context, _ forge.Client, owner, repo string) error {
+					contained = append(contained, owner+"/"+repo)
+					return nil
+				}
+			} else {
+				fc = newInstallFakeClient("acme/api")
+				opts = githubManagedInstallOpts(manifestPath, fc)
+			}
+			opts.requireManifestProtection = true
+
+			var err error
+			out := captureStdout(t, func() { err = runReposInstall(context.Background(), opts) })
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "repos failed")
+			assert.Contains(t, out, sc.want)
+			// Compared without printing: a seed the refused run generated is
+			// never written, so none can be checked for first.
+			assert.False(t, strings.Contains(out, "Persisted"), "a refused run reports no repos.yaml edit")
+			data, readErr := os.ReadFile(manifestPath)
+			require.NoError(t, readErr)
+			assert.Equal(t, sc.manifestYAML, string(data), "repos.yaml must be byte-identical after a refusal")
+			assertNoInstallWrites(t, fc)
+			if sc.gitlab {
+				assert.Equal(t, []string{"group/project"}, contained,
+					"the interrupted-bootstrap recovery still runs before the refusal (#8437)")
+			}
+		})
+	}
+}

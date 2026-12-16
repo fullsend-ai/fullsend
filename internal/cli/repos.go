@@ -436,8 +436,13 @@ type reposInstallConfig struct {
 	direct              bool
 	force               bool
 	reactivateSchedules bool
-	// requireManifestProtection refuses a repository whose repos.yaml no
-	// ruleset protects (ADR 0101) before any write.
+	// requireManifestProtection refuses, before install's first write, a
+	// repository whose default branch no active ruleset protects with a
+	// required code owner review, at least one approving review and
+	// dismissal of stale approvals, or whose repos.yaml declares no
+	// code_owners (ADR 0101). The preflight runs after the GitLab
+	// trigger-account recovery (#8437), which still repairs an
+	// interrupted bootstrap first.
 	requireManifestProtection bool
 	gitlabToken               string
 	jsonOutput                bool
@@ -663,7 +668,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
-	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before any write, a repository whose default branch no active ruleset protects with a required code owner review, or whose repos.yaml declares no code_owners (ADR 0101 privileged apply; GitHub only)")
+	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before install's first write, a repository whose default branch no active ruleset protects with a required code owner review, at least one approving review and dismissal of stale approvals, or whose repos.yaml declares no code_owners (ADR 0101 privileged apply; GitHub only; the GitLab trigger-account recovery of an interrupted bootstrap still runs first)")
 	cmd.Flags().BoolVar(&opts.reactivateSchedules, "reactivate-schedules", false, "reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted)")
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
@@ -971,6 +976,42 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		}
 	}
 
+	// ADR 0101: with --require-manifest-protection, refuse every selected
+	// repository whose default branch no active ruleset protects before
+	// install plans any manifest edit or writes to the forge. The preflight
+	// runs after the trigger-account recovery above, which still repairs an
+	// interrupted GitLab bootstrap first (#8437), and before every later
+	// preflight, the manifest write-back and the GitLab schedule repair, so
+	// a refused repository sees no write at all. A refused repository is
+	// skipped and reported as failed, like adoption, so the other repos
+	// still converge.
+	protectionRefused := make(map[string]bool)
+	if opts.requireManifestProtection {
+		refused, err := repos.PreflightManifestProtection(ctx, manifest, preflightClients, opts.repoFilter)
+		if err != nil {
+			return fmt.Errorf("manifest protection preflight: %w", err)
+		}
+		alreadySkipped := make(map[string]bool, len(adoptionSkip)+len(containFailed))
+		for _, n := range adoptionSkip {
+			alreadySkipped[n] = true
+		}
+		for n := range containFailed {
+			alreadySkipped[n] = true
+		}
+		for _, r := range refused {
+			name := r.Owner + "/" + r.Repo
+			printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Error))
+			protectionRefused[name] = true
+			if alreadySkipped[name] {
+				// Already excluded and counted as failed by an earlier
+				// stage.
+				continue
+			}
+			adoptionSkip = append(adoptionSkip, name)
+			skippedRepos = append(skippedRepos, r)
+		}
+	}
+
 	// The token-scope check only reads, so it runs before install plans any
 	// manifest edit: a failure leaves repos.yaml unchanged instead of
 	// recording a trace key whose seed is never written (ADR 0154). The
@@ -1256,12 +1297,16 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// cannot edit it as the installer (#8508). It runs only here, after the
 	// repository selection and every configuration preflight succeeded, so an
 	// install that fails those checks leaves live schedules untouched. A repo
-	// whose containment failed is skipped. A failure here is only reported; a
-	// schedule left carrying variables fails the convergence or override-role
-	// check that rejects it.
+	// whose containment failed is skipped, and so is a repo the
+	// manifest-protection preflight refused. A failure here is only
+	// reported; a schedule left carrying variables fails the convergence or
+	// override-role check that rejects it.
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo
 		if _, failed := containFailed[key]; failed {
+			continue
+		}
+		if protectionRefused[key] {
 			continue
 		}
 		fc, fcErr := clients.ConfigFor(repos.ForgeGitLab)
