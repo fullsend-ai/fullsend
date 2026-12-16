@@ -131,7 +131,9 @@ site-packages of the `python3` on `PATH`.
   managed environment. If an older distro package such as Ubuntu's
   `python3-jsonschema` cannot be replaced, it retries with
   `--ignore-installed`, which installs the new version and its dependencies
-  in `/usr/local`, alongside the distro copies.
+  in `/usr/local`, alongside the distro copies. An older pip that does not
+  know `--break-system-packages` (pip 21 on RHEL 9) gets that retry without
+  the flag.
 - The step fails with `jsonschema>=4.18.0 is not importable by an isolated
   python3` if `python3 -I` still cannot import it. This happens, for example,
   on a non-root runner without passwordless sudo. Install the package in your

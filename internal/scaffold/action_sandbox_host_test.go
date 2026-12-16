@@ -145,6 +145,9 @@ type fakeInterpreter struct {
 	// unless --ignore-installed is given, like Ubuntu's python3-jsonschema,
 	// which has no RECORD file.
 	distroInstalled bool
+	// oldPip makes pip reject --break-system-packages as an unknown option,
+	// like pip 21 on RHEL 9; it has no externally managed check either.
+	oldPip bool
 	// noPip makes `import pip` fail, as for a distro python3 without
 	// python3-pip.
 	noPip bool
@@ -221,6 +224,11 @@ fi
 if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
   if [ "$FAKE_VIA_SUDO" = "1" ]; then echo "sudo @NAME@ $args" >> "$FAKE_PIP_LOG"; else echo "@NAME@ $args" >> "$FAKE_PIP_LOG"; fi
   [ "@PIP_BROKEN@" = "1" ] && exit 1
+  if [ "@OLD_PIP@" = "1" ]; then
+    case "$*" in
+      *--break-system-packages*) echo "no such option: --break-system-packages" >&2; exit 2 ;;
+    esac
+  fi
   if [ "@EXTERNALLY_MANAGED@" = "1" ]; then
     case "$*" in
       *--break-system-packages*) ;;
@@ -307,6 +315,7 @@ func runInstallValidationDeps(t *testing.T, script string, env validationDepsEnv
 			"@EXTERNALLY_MANAGED@", flag(fi.externallyManaged),
 			"@DISTRO@", flag(fi.distroInstalled),
 			"@NO_PIP@", flag(fi.noPip),
+			"@OLD_PIP@", flag(fi.oldPip),
 			"@PURELIB_OFF_PATH@", flag(fi.purelibOffPath),
 		).Replace(fakePythonScript)
 	}
@@ -447,7 +456,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	t.Run("a pip that always fails fails the step", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}})
 		require.Error(t, err)
-		require.Len(t, calls, 3, "every retry runs before the final check")
+		require.Len(t, calls, 4, "every retry runs before the final check")
 		for _, c := range calls {
 			assert.NotContains(t, c, "--prefix", "purelib is on the isolated path, so no --prefix retry")
 		}
@@ -491,6 +500,23 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 		assert.Contains(t, calls[5], "--ignore-installed")
 	})
 
+	t.Run("an old pip that rejects --break-system-packages replaces a distro package with --ignore-installed only", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{oldPip: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		last := calls[len(calls)-1]
+		assert.Contains(t, last, "--ignore-installed")
+		assert.NotContains(t, last, "--break-system-packages")
+	})
+
+	t.Run("an old pip replaces a distro package under --prefix=/usr without --break-system-packages", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, oldPip: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		last := calls[len(calls)-1]
+		assert.Contains(t, last, "--prefix=/usr")
+		assert.Contains(t, last, "--ignore-installed")
+		assert.NotContains(t, last, "--break-system-packages")
+	})
+
 	t.Run("sudo retries with --prefix=/usr when purelib is off the isolated path", func(t *testing.T) {
 		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}, nonRoot: true, hasSudo: true})
 		require.NoError(t, err)
@@ -518,7 +544,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	t.Run("a failing sudo install still reaches the final check", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}, nonRoot: true, hasSudo: true})
 		require.Error(t, err)
-		require.Len(t, calls, 3)
+		require.Len(t, calls, 4)
 		allVia(t, calls, "sudo path ")
 		assert.Contains(t, out, finalError)
 	})
@@ -630,7 +656,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 			hasSudo:      true,
 		})
 		require.NoError(t, err)
-		require.Len(t, calls, 4)
+		require.Len(t, calls, 5)
 		assert.NotContains(t, out, "::error::")
 		assert.Contains(t, out, "::warning::jsonschema>=4.18.0 is not importable by ")
 	})

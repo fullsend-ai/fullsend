@@ -590,8 +590,11 @@ runs:
             echo "pip install failed, retrying with --break-system-packages (needed for an externally managed Python)"
             if ! "${pip_cmd[@]}" --break-system-packages "jsonschema>=4.18.0"; then
               echo "pip install failed again, retrying with --ignore-installed (needed when a distro package cannot be replaced)"
-              # The final check below reports a failure here.
-              "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+              # pip older than 23.0 (RHEL 9 ships 21) rejects --break-system-packages
+              # but has no externally managed check, so retry without it. The
+              # final check below reports a failure here.
+              "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" \
+                || "${pip_cmd[@]}" --ignore-installed "jsonschema>=4.18.0" || true
             fi
           fi
           # A RHEL-family Python installs to /usr/local, which python3 -I does
@@ -604,8 +607,10 @@ runs:
               echo "pip install failed, retrying with --prefix=/usr and --break-system-packages"
               if ! "${pip_cmd[@]}" --prefix=/usr --break-system-packages "jsonschema>=4.18.0"; then
                 echo "pip install failed again, retrying with --prefix=/usr and --ignore-installed (needed when a distro package cannot be replaced)"
-                # The final check below reports a failure here.
-                "${pip_cmd[@]}" --prefix=/usr --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+                # An older pip rejects --break-system-packages (see above). The
+                # final check below reports a failure here.
+                "${pip_cmd[@]}" --prefix=/usr --break-system-packages --ignore-installed "jsonschema>=4.18.0" \
+                  || "${pip_cmd[@]}" --prefix=/usr --ignore-installed "jsonschema>=4.18.0" || true
               fi
             fi
           fi
