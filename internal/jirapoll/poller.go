@@ -893,13 +893,9 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		return pc, nil
 	}
 
-	// Read each label's last change before deduplicate, which keeps one
-	// change per label, action and second, and before bots' events are
-	// dropped: a refused label request is answered only when nothing
-	// changed the label after it, a bot or fullsend itself included.
-	lastChanged := labelsLastChanged(result.events)
-
-	// Deduplicate.
+	// A later change by a bot or by fullsend itself supersedes a refused
+	// request, so record each label's last change before filtering events.
+	lastChange := lastLabelChangeIDs(result.events)
 	events := deduplicate(result.events)
 
 	// Filter bot events (app accounts, automation display names, and
@@ -996,7 +992,7 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 			// Jira.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
-				if !lastChanged[event.ChangedLabel].After(event.UpdatedAt) {
+				if lastChange[event.ChangedLabel] == event.ChangelogID {
 					p.noteRefusal(&pc, &ne, event.ChangelogID)
 				}
 			}

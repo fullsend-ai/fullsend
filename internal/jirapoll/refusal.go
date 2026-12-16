@@ -33,15 +33,13 @@ type refusedLabel struct {
 	agents []string
 }
 
-// labelsLastChanged maps each label to the time of its latest change in
-// events. processIssue builds it before it deduplicates events or drops
-// bots' events, so every later change counts, a bot's or fullsend's own
-// included.
-func labelsLastChanged(events []JiraEvent) map[string]time.Time {
-	last := make(map[string]time.Time)
+// lastLabelChangeIDs records the last changelog entry that changed each
+// label. Jira returns entries oldest first, including when timestamps tie.
+func lastLabelChangeIDs(events []JiraEvent) map[string]string {
+	last := make(map[string]string)
 	for _, e := range events {
-		if e.ChangedLabel != "" && e.UpdatedAt.After(last[e.ChangedLabel]) {
-			last[e.ChangedLabel] = e.UpdatedAt
+		if e.ChangedLabel != "" {
+			last[e.ChangedLabel] = e.ChangelogID
 		}
 	}
 	return last

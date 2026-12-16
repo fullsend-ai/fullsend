@@ -205,6 +205,10 @@ func (e JiraEvent) Key() string {
 		return fmt.Sprintf("comment-%s", e.CommentID)
 	}
 	if e.ChangedLabel != "" {
+		// Adding a label again is a new request, even at the same timestamp.
+		if e.ChangelogID != "" {
+			return fmt.Sprintf("label-%s-%s-%s-entry-%s", e.IssueKey, e.ChangedLabel, e.LabelAction, e.ChangelogID)
+		}
 		return fmt.Sprintf("label-%s-%s-%s-%d", e.IssueKey, e.ChangedLabel, e.LabelAction, e.UpdatedAt.Unix())
 	}
 	return fmt.Sprintf("%s-%s-%d", e.Type, e.IssueKey, e.UpdatedAt.Unix())

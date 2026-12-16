@@ -162,6 +162,8 @@ func TestRun_RefusedLabelChangedLaterStaysOn(t *testing.T) {
 		{name: "fullsend removed it in an earlier cycle", later: []jira.ChangelogEntry{removed("2", self, 2*time.Second)}},
 		{name: "a bot adds it back", later: []jira.ChangelogEntry{removed("2", person, 2*time.Second), added("3", self, time.Second)}},
 		{name: "a bot adds it back in the same second", later: []jira.ChangelogEntry{removed("2", person, 3*time.Second), added("3", self, 2500*time.Millisecond)}},
+		{name: "the person adds it back in the same second", later: []jira.ChangelogEntry{removed("2", person, 2800*time.Millisecond), added("3", person, 2500*time.Millisecond)}, want: "PROJ-123 ready-to-code"},
+		{name: "a bot adds it back at the same timestamp", later: []jira.ChangelogEntry{removed("2", person, 3*time.Second), added("3", self, 3*time.Second)}},
 		{name: "the person adds it again", later: []jira.ChangelogEntry{removed("2", person, 2*time.Second), added("3", person, time.Second)}, want: "PROJ-123 ready-to-code"},
 	}
 	for _, tt := range tests {
@@ -225,7 +227,7 @@ func TestRun_RefusedLabelCheckedBeforeRemoval(t *testing.T) {
 		{name: "someone takes it off after the read", later: []jira.ChangelogEntry{removed("2", other, time.Second)}, wantLog: isOff},
 		{name: "a bot adds it back after the read, in the same second", later: []jira.ChangelogEntry{removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
 		{name: "a person adds it back after the read", later: []jira.ChangelogEntry{removed("2", person, time.Second), added("3", other, 2*time.Second)}, wantLog: notLast},
-		{name: "a bot adds it back in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 0), added("3", self, 0)}, wantLog: notLast},
+		{name: "another person adds it back at the same timestamp", read: []jira.ChangelogEntry{request, removed("2", person, 0), added("3", other, 0)}, want: "PROJ-123 ready-to-code", wantLog: other + " " + isOff},
 		{name: "a bot adds it back later in the same second, before the read", read: []jira.ChangelogEntry{request, removed("2", person, 100*time.Millisecond), added("3", self, 200*time.Millisecond)}},
 		{name: "fullsend removed it earlier in the same second", read: []jira.ChangelogEntry{removed("0", self, 0), request}, want: "PROJ-123 ready-to-code"},
 		{name: "request without a changelog ID", read: []jira.ChangelogEntry{added("", person, 0)}, wantLog: notLast},

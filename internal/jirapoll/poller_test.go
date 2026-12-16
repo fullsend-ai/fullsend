@@ -2019,6 +2019,22 @@ func TestDeduplicate(t *testing.T) {
 	}
 }
 
+func TestDeduplicateLabelChanges(t *testing.T) {
+	first := JiraEvent{
+		Type: "label_changed", IssueKey: "PROJ-1", UpdatedAt: time.Unix(10, 0),
+		ChangedLabel: "ready-to-code", LabelAction: "added", ChangelogID: "10",
+	}
+	again := first
+	again.ChangelogID = "12"
+
+	// Two copies of one entry count once. A different entry at the same
+	// timestamp is a separate request.
+	got := deduplicate([]JiraEvent{first, first, again})
+	if len(got) != 2 || got[0].ChangelogID != "10" || got[1].ChangelogID != "12" {
+		t.Errorf("deduplicated events = %+v, want entries 10 and 12", got)
+	}
+}
+
 func TestFilterBotEvents(t *testing.T) {
 	events := []JiraEvent{
 		{
