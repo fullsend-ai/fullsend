@@ -222,8 +222,9 @@ built-in agent such as `code` does not change GitHub stage routing (see
 sets the field on its events, but its built-in router does not evaluate
 `trigger` expressions. The Jira poller evaluates harness triggers for
 built-in agents too, so a `code.yaml` override there can start the code agent
-only when the author or the assignee adds the `ready-to-code` label. A comment
-starts no agent on Jira, so the override tests the label, not a command
+only when the author or the assignee adds `fs:code:ready` or the legacy
+`ready-to-code` label. Jira starts agents on label additions, so the
+override tests the label
 ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). See
 [Jira integration](jira-integration.md#letting-the-assignee-start-code).
 

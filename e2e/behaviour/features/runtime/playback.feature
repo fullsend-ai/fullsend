@@ -28,6 +28,7 @@ Feature: Playback runtime serves canned results
 
   Scenario: Playback pipeline
     Given the enrolled test repository
+    And the label "fs:triage:ready" exists
     And a triage agent that returns "triage/bug"
     And a code agent that returns "code/bug-fix"
     And a review agent that returns "review/request-changes"
@@ -37,7 +38,7 @@ Feature: Playback runtime serves canned results
     And the issue is labeled "fs:triage:ready"
     Then the triage agent is triggered
     And the triage agent completes successfully
-    And the issue has label "fs:code:ready"
+    And the issue has exactly one of the labels "fs:code:ready" or "ready-to-code"
     Then the code agent is triggered
     And the code agent completes successfully
     And a pull request exists

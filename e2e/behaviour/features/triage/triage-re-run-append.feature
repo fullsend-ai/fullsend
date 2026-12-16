@@ -13,13 +13,14 @@ Feature: Re-running triage appends a new comment
 
   Scenario: A second triage run posts a new comment and leaves the first unchanged
     Given the enrolled test repository
+    And the label "ready-for-triage" exists
     And a dummy agent that would:
       | description      | op            | args                                                      |
       | Emit triage JSON | write_fixture | output/agent-result.json, fixtures/triage/sufficient.json |
     And an issue
     When the issue is labeled "ready-for-triage"
     Then the triage agent completes successfully
-    And the issue has label "fs:code:ready"
+    And the issue has exactly one of the labels "fs:code:ready" or "ready-to-code"
     And the issue has 1 comment containing "<!-- fullsend:triage-agent -->"
     When a dummy agent that would:
       | description      | op            | args                                                              |

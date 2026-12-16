@@ -456,7 +456,8 @@ subscribes only to the events the enabled agents can act on:
   events are always on.** Slash commands, review, fix and retro need them.
 * **Issue events (`issues_events`) are on unless both triage and code are
   explicitly disabled.** Those are the two agents an issue event can start:
-  triage when an issue is opened, and code when `fs:code:ready` (or the legacy `ready-to-code` alias) is added.
+  triage when an issue is opened, and code when `fs:code:ready` (or the
+  legacy `ready-to-code` alias) is added.
   Only when both have an `agents:` entry with `enabled: false` does install
   turn issue events off, so issue opens, closes, edits and label changes no
   longer create dispatcher pipelines. Confidential issue events are never
