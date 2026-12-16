@@ -27,6 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Test the canonical handoff with the companion writers. Remove this pin
+  # once fullsend-ai/agents#2504 lands so the emulator follows main again.
+  AGENTS_REF: 41ecd6cd5f9880e8af84e63724e9e362d29dae07
   # The 85 behaviour scenarios in sixteen shards (e2e/behaviour/github-emulator/shards.txt),
   # one VM each, balanced on measured scenario time: a shard takes about as
   # long as its longest scenario chain, so wider shards cut wall time until
