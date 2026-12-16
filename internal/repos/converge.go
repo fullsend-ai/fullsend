@@ -1819,24 +1819,25 @@ func convergeRepo(ctx context.Context,
 		}
 
 		installCfg := InstallConfig{
-			Owner:             rr.Owner,
-			Repo:              rr.Repo,
-			Forge:             resolved.Forge,
-			Roles:             installRoles,
-			MintURL:           resolved.MintURL,
-			InferenceAuth:     auth,
-			InferenceRegion:   installRegion,
-			UpstreamRef:       ref,
-			UpstreamTag:       tag,
-			UpstreamRepo:      resolved.FullsendRepo,
-			Pinned:            manifestRef != "",
-			WIFProvider:       wifProvider,
-			ReviewAppClientID: d.reviewClientID,
-			AppSet:            d.appSet,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-			Runtime:           resolved.Runtime,
-			Direct:            cfg.Direct,
+			Owner:                  rr.Owner,
+			Repo:                   rr.Repo,
+			Forge:                  resolved.Forge,
+			Roles:                  installRoles,
+			MintURL:                resolved.MintURL,
+			InferenceAuth:          auth,
+			InferenceRegion:        installRegion,
+			UpstreamRef:            ref,
+			UpstreamTag:            tag,
+			UpstreamRepo:           resolved.FullsendRepo,
+			Pinned:                 manifestRef != "",
+			WIFProvider:            wifProvider,
+			ReviewAppClientID:      d.reviewClientID,
+			AppSet:                 d.appSet,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+			Runtime:                resolved.Runtime,
+			Direct:                 cfg.Direct,
 			// GitLab existing-provider options (validated by
 			// applyEffectiveInfrastructure and vertexCredentialInputs).
 			InferenceWIFAudience:    resolved.DeclaredWIFAudience,
@@ -2222,7 +2223,7 @@ func checkPinnedOpenAICredentialContract(ctx context.Context, resolved ResolvedC
 	}
 	files, err := refResolver.fetchScaffold(ctx,
 		rref.manifestRef, rref.ref, resolved.Forge,
-		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 	if err != nil {
 		// Verify the pinned workflow declares FULLSEND_OPENAI_API_KEY
 		// before changing any credentials.
@@ -3323,11 +3324,11 @@ func convergeRefFiles(ctx context.Context,
 		// abort an upgrade that the embedded templates already satisfy.
 		templateRef, templateTag := newRef, newTag
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, templateTag,
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, templateTag,
 		)
 		if resolver != nil && !resolved.Vendor && isExplicitPin {
 			remote, remoteErr := FetchRemoteScaffold(ctx, resolver.client, targetRef, newRef, ForgeGitLab,
-				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 			if remoteErr != nil {
 				return nil, []ComponentAction{{Component: "ref", Action: "error",
 					Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", remoteErr)}}
@@ -3443,18 +3444,19 @@ func convergeScaffoldFiles(ctx context.Context,
 	repairVendor := resolved.Vendor
 
 	installCfg := InstallConfig{
-		Owner:             resolved.Owner,
-		Repo:              resolved.Repo,
-		Forge:             resolved.Forge,
-		Roles:             config.PerRepoDefaultRoles(),
-		MintURL:           resolved.MintURL,
-		UpstreamRef:       ref,
-		UpstreamTag:       tag,
-		UpstreamRepo:      resolved.FullsendRepo,
-		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-		Runtime:           resolved.Runtime,
-		VendorBinary:      repairVendor,
+		Owner:                  resolved.Owner,
+		Repo:                   resolved.Repo,
+		Forge:                  resolved.Forge,
+		Roles:                  config.PerRepoDefaultRoles(),
+		MintURL:                resolved.MintURL,
+		UpstreamRef:            ref,
+		UpstreamTag:            tag,
+		UpstreamRepo:           resolved.FullsendRepo,
+		AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+		Runtime:                resolved.Runtime,
+		VendorBinary:           repairVendor,
 	}
 
 	if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
@@ -3503,7 +3505,7 @@ func convergeScaffoldFiles(ctx context.Context,
 			templateRef = rref.ref
 		}
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, "",
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, "",
 		)
 		if tplErr == nil {
 			templateFiles, tplErr = applyGitLabExistingWIFTemplates(templateFiles, resolved.DeclaredWIFAudience, resolved.DeclaredServiceAccount)
@@ -4024,9 +4026,10 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 	contentDriftFiles, contentDriftActions := convergeContentDriftFiles(
 		ctx, resolved, cfg, refResolver, driftCoveredPaths,
 		DriftConfig{
-			ReviewAppClientID: d.reviewClientID,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
+			ReviewAppClientID:      d.reviewClientID,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
 		},
 		unstampedWorkflow(resolved.Forge, d.components),
 		pinUpgrade,

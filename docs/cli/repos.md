@@ -2247,6 +2247,19 @@ the instance's general-purpose shared runners, or of a separate lightweight
 control fleet such as `fullsend-api` above. See
 [Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
 
+Set CI/CD variables on the GitLab control jobs (the poll jobs and the webhook
+dispatcher), for example Kubernetes executor resource requests and limits.
+Values are written as quoted strings, and names the control job templates
+already set can't be overridden:
+
+```bash
+fullsend repos set gitlab.control_runner_variables '{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}'
+fullsend repos set 'gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]' 1
+```
+
+See
+[Control job variables and sizing](../guides/getting-started/configuring-gitlab.md#control-job-variables-and-sizing).
+
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab
 repository entry. Install and status then accept the weaker setting on every

@@ -138,6 +138,10 @@ type InstallConfig struct {
 	// unset renders an empty (untagged) tag list, not the agent tags.
 	ControlRunnerTags []string
 
+	// ControlRunnerVariables are GitLab CI/CD variables merged into the
+	// control-plane jobs' variables: block (gitlab.control_runner_variables).
+	ControlRunnerVariables map[string]string
+
 	// Direct controls scaffold delivery: true pushes directly to the default
 	// branch; false creates a PR.
 	Direct bool
@@ -478,6 +482,10 @@ type DriftConfig struct {
 	// resolved through gitlabControlRunnerTags; independent of
 	// AgentRunnerTags, so an unset control_runner_tags stays empty here.
 	ControlRunnerTags []string
+
+	// ControlRunnerVariables are the GitLab CI/CD variables from the
+	// manifest's GitLab platform section merged into control-plane jobs.
+	ControlRunnerVariables map[string]string
 }
 
 // driftInstallConfig constructs the InstallConfig used by both the
@@ -488,21 +496,22 @@ type DriftConfig struct {
 func driftInstallConfig(resolved ResolvedConfig, dcfg DriftConfig) InstallConfig {
 	ref := resolved.FullsendRef
 	return InstallConfig{
-		Owner:             resolved.Owner,
-		Repo:              resolved.Repo,
-		Forge:             resolved.Forge,
-		Roles:             config.PerRepoDefaultRoles(),
-		MintURL:           resolved.MintURL,
-		UpstreamRef:       ref,
-		UpstreamTag:       ref,
-		UpstreamRepo:      resolved.FullsendRepo,
-		Runtime:           resolved.Runtime,
-		VendorBinary:      resolved.Vendor,
-		InferenceAuth:     resolved.InferenceAuth,
-		InferenceRegion:   resolved.InferenceRegion,
-		ReviewAppClientID: dcfg.ReviewAppClientID,
-		AgentRunnerTags:   dcfg.AgentRunnerTags,
-		ControlRunnerTags: dcfg.ControlRunnerTags,
+		Owner:                  resolved.Owner,
+		Repo:                   resolved.Repo,
+		Forge:                  resolved.Forge,
+		Roles:                  config.PerRepoDefaultRoles(),
+		MintURL:                resolved.MintURL,
+		UpstreamRef:            ref,
+		UpstreamTag:            ref,
+		UpstreamRepo:           resolved.FullsendRepo,
+		Runtime:                resolved.Runtime,
+		VendorBinary:           resolved.Vendor,
+		InferenceAuth:          resolved.InferenceAuth,
+		InferenceRegion:        resolved.InferenceRegion,
+		ReviewAppClientID:      dcfg.ReviewAppClientID,
+		AgentRunnerTags:        dcfg.AgentRunnerTags,
+		ControlRunnerTags:      dcfg.ControlRunnerTags,
+		ControlRunnerVariables: dcfg.ControlRunnerVariables,
 		// The configured token audience is rendered into the GitLab agent
 		// template, so content drift compares against the rendered file.
 		InferenceWIFAudience:    resolved.DeclaredWIFAudience,
@@ -625,7 +634,7 @@ func BuildScaffoldFiles(cfg InstallConfig) ([]forge.TreeFile, error) {
 			opts.UpstreamRepo = cfg.UpstreamRepo
 			installFiles, err = scaffold.CollectPerRepoInstallFilesWith(opts)
 		case ForgeGitLab:
-			installFiles, err = scaffold.CollectGitLabPerRepoInstallFiles(cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.UpstreamRef, cfg.UpstreamTag)
+			installFiles, err = scaffold.CollectGitLabPerRepoInstallFiles(cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.ControlRunnerVariables, cfg.UpstreamRef, cfg.UpstreamTag)
 		default:
 			return nil, fmt.Errorf("unsupported forge %q for scaffold generation", cfg.Forge)
 		}

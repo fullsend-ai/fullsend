@@ -686,7 +686,7 @@ func checkPinnedOpenAIWIFContract(ctx context.Context, resolved ResolvedConfig, 
 	// remain absent, matching FetchRemoteScaffold's installation behavior.
 	callers, err := scaffold.CollectPerRepoInstallFilesWith(scaffold.RenderOptions{UpstreamRef: rref.ref, UpstreamTag: rref.tag, UpstreamRepo: refResolver.Repo()})
 	if rref.manifestRef != "" {
-		callers, err = refResolver.fetchScaffold(ctx, rref.manifestRef, rref.ref, resolved.Forge, nil, nil, false)
+		callers, err = refResolver.fetchScaffold(ctx, rref.manifestRef, rref.ref, resolved.Forge, nil, nil, nil, false)
 	}
 	if err != nil {
 		return fmt.Errorf("fetching callers at the %s to verify %s support (existing credentials were left unchanged): %w", what, InferenceAuthOpenAIWIF, err)
