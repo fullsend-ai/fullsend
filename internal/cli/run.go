@@ -2697,6 +2697,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				printer.StepWarn(gate.message)
 			}
 			if !gate.run {
+				// A removed result blocks posting even after a clean scan. Let
+				// the earlier status defers report failure, without replacing an
+				// existing terminal, scan or audit error.
+				if runErr == nil {
+					runErr = gate.failure
+				}
 				return
 			}
 			postStart := time.Now()

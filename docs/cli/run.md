@@ -560,7 +560,9 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
   post-script can still run. With validation, it uses the validated iteration's
   output, even when that isn't the final iteration. A removed or unscanned result,
   uncontained output, or an audit-chain failure blocks posting; a scan failure
-  does not make a timed-out run or a transcript error eligible.
+  does not make a timed-out run or a transcript error eligible. If the scan
+  replaced the selected result with a removal marker, skipping the post-script
+  also fails an otherwise successful run.
 
 ## Provider profiles in run output
 

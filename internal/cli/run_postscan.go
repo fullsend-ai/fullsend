@@ -138,9 +138,12 @@ func (e *agentFailedError) Error() string {
 type postScriptDecision struct {
 	run           bool
 	message       string
+	failure       error // fails an otherwise successful run when posting is blocked
 	agentExitCode int
 	scanOnly      bool // the post-script is running despite a contained scan-only failure
 }
+
+var errOutputScanRemovedResult = errors.New("the output scan removed the result file")
 
 // postScriptGate decides whether the post-script runs once the agent is done.
 // With a validation_loop it needs a validated result (ADR 0022). Without one
@@ -176,7 +179,10 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 		}
 		if data, err := readOutputFile(resultFile, agentResultMaxBytes); err == nil {
 			if _, removed := security.OutputRemoval(data); removed {
-				return postScriptDecision{message: "Skipping post-script: the output scan removed the result file"}
+				return postScriptDecision{
+					message: "Skipping post-script: " + errOutputScanRemovedResult.Error(),
+					failure: errOutputScanRemovedResult,
+				}
 			}
 		}
 	}

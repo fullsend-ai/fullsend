@@ -31,6 +31,11 @@ import (
 // repository downloads happened.
 func useFakeOpenshellRepoDownload(t *testing.T, policy, outputFile string) func() int {
 	t.Helper()
+	return useFakeOpenshellRepoDownloadWithOutput(t, policy, outputFile, "iteration output\n")
+}
+
+func useFakeOpenshellRepoDownloadWithOutput(t *testing.T, policy, outputFile, outputBody string) func() int {
+	t.Helper()
 	t.Setenv("GITHUB_ACTIONS", "false")
 	// Keep ambient run overrides from changing the fixture's runtime or
 	// starting a mint or OIDC exchange.
@@ -56,7 +61,7 @@ func useFakeOpenshellRepoDownload(t *testing.T, policy, outputFile string) func(
 		quotedOutput := shellQuoteForTest(outputFile)
 		listCountPath := filepath.Join(stubDir, "output-listings")
 		outputArm = "    case \"$4\" in\n" +
-			"      " + quotedOutput + ") printf 'iteration output\\n' > \"$dest/$(basename \"$4\")\"; exit 0 ;;\n" +
+			"      " + quotedOutput + ") printf '%s' " + shellQuoteForTest(outputBody) + " > \"$dest/$(basename \"$4\")\"; exit 0 ;;\n" +
 			"    esac\n"
 		execArm = "  'sandbox exec')\n" +
 			"    case \"$*\" in\n" +
@@ -638,6 +643,8 @@ fi
 			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
 			if tc.oversizedIteration != 0 {
 				require.ErrorIs(t, err, artifacts.ErrOutputFileTooLarge)
+			} else if !tc.wantPost {
+				require.ErrorIs(t, err, errOutputScanRemovedResult)
 			} else {
 				require.NoError(t, err)
 			}
@@ -667,6 +674,28 @@ fi
 				bytes.Contains(trace, []byte("fullsend.post_script.completed_after_scan_failure")))
 		})
 	}
+}
+
+func TestRunAgent_RemovedResultWithoutValidation(t *testing.T) {
+	repo := newShallowTestRepo(t)
+	marker, ok := security.OutputRemovalDocument(security.RemovalReasonSplitPrivateKey)
+	require.True(t, ok)
+	useFakeOpenshellRepoDownloadWithOutput(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/",
+		"/sandbox/workspace/output/result.json", string(marker))
+	posted := filepath.Join(t.TempDir(), "posted")
+	dir := writeValidationLoopFullsendDir(t, passingValidationScript, "#!/bin/sh\n: > "+shellQuoteForTest(posted)+"\n", 1, "")
+	enableValidationLoopSecurity(t, dir)
+	harnessPath := filepath.Join(dir, "harness", "code.yaml")
+	h, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	harness, _, found := strings.Cut(string(h), "validation_loop:\n")
+	require.True(t, found)
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harness), 0o644))
+
+	out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
+	require.ErrorIs(t, err, errOutputScanRemovedResult)
+	assert.Contains(t, out, "Skipping post-script: the output scan removed the result file")
+	assert.NoFileExists(t, posted)
 }
 
 // TestRunAgent_RelativeTargetRepoExportsAbsoluteDir proves a relative

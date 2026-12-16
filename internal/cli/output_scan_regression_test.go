@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,6 +121,36 @@ func TestPostScriptGateSecondaryResultVeto(t *testing.T) {
 				t.Errorf("gate run = %t, message = %q; want run = %t, veto = %q", got.run, got.message, tc.veto == "", tc.veto)
 			}
 		})
+	}
+}
+
+func TestPostScriptGate_RemovedResultFailsRun(t *testing.T) {
+	for _, validation := range []bool{false, true} {
+		for _, candidate := range []string{"report.json", "result.json"} {
+			for _, reason := range []string{
+				security.RemovalReasonInvalidJSON, security.RemovalReasonCrossRecord,
+				security.RemovalReasonUnwritable, security.RemovalReasonSplitPrivateKey,
+			} {
+				t.Run(fmt.Sprintf("validation=%t/%s/%s", validation, candidate, reason), func(t *testing.T) {
+					dir := t.TempDir()
+					marker, ok := security.OutputRemovalDocument(reason)
+					if !ok {
+						t.Fatalf("missing marker for %q", reason)
+					}
+					files := map[string]string{"report.json": `{"ok":true}`, "result.json": `{"ok":true}`}
+					files[candidate] = string(marker)
+					writeTestFiles(t, dir, files)
+					h := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_OUTPUT_FILE": "report.json"}}
+					if validation {
+						h.ValidationLoop = &harness.ValidationLoop{}
+					}
+					gate := postScriptGate(h, validation, false, nil, dir)
+					if gate.run || gate.failure == nil || gate.failure.Error() != "the output scan removed the result file" {
+						t.Errorf("gate = %+v, want posting blocked with a path-free failure", gate)
+					}
+				})
+			}
+		}
 	}
 }
 
