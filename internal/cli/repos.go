@@ -391,6 +391,21 @@ func printStatusTable(cmd *cobra.Command, result *repos.StatusResult) {
 		}
 	}
 
+	// ADR 0101 privileged apply prerequisites: informational, adds no
+	// drift. Ruleset names come from the forge, so they are sanitized.
+	for _, s := range result.Repos {
+		p := s.ManifestProtection
+		if p == nil {
+			continue
+		}
+		verdict := "met"
+		if !p.Satisfied {
+			verdict = "not met"
+		}
+		fmt.Fprintf(out, "\n%s privileged apply prerequisites (ADR 0101): %s\n", s.Owner+"/"+s.Repo, verdict)
+		fmt.Fprintf(out, "  %s\n", scaffold.SanitizeDisplayText(p.Summary))
+	}
+
 	// Unrelated CI work in Fullsend pipelines (#9708): informational, adds
 	// no drift. Findings embed repository text, so each is sanitized.
 	for _, s := range result.Repos {
@@ -421,8 +436,11 @@ type reposInstallConfig struct {
 	direct              bool
 	force               bool
 	reactivateSchedules bool
-	gitlabToken         string
-	jsonOutput          bool
+	// requireManifestProtection refuses a repository whose repos.yaml no
+	// ruleset protects (ADR 0101) before any write.
+	requireManifestProtection bool
+	gitlabToken               string
+	jsonOutput                bool
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -645,6 +663,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
+	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before any write, a repository whose default branch no active ruleset protects with a required code owner review, or whose repos.yaml declares no code_owners (ADR 0101 privileged apply; GitHub only)")
 	cmd.Flags().BoolVar(&opts.reactivateSchedules, "reactivate-schedules", false, "reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted)")
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
@@ -1196,29 +1215,30 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	defer vendoredWorkflowCleanup()
 
 	convergeCfg := repos.ConvergeConfig{
-		Manifest:                manifest,
-		DryRun:                  opts.dryRun,
-		RepoFilter:              opts.repoFilter,
-		ExcludeRepos:            append(containFailedKeys(containFailedRepos), skipped...),
-		MaxConcurrency:          opts.concurrency,
-		UpstreamRef:             upstreamRef,
-		UpstreamTag:             upstreamTag,
-		Direct:                  opts.direct,
-		Force:                   opts.force,
-		ReactivateSchedules:     opts.reactivateSchedules,
-		InferenceProject:        opts.inferenceProject,
-		InferenceProjectNumber:  opts.inferenceProjectNumber,
-		WIFProvider:             opts.inferenceWIFProvider,
-		ResolveProjectNumber:    resolveProjectNumber,
-		OpenAIAPIKey:            opts.openAIAPIKey,
-		JiraToken:               opts.jiraToken,
-		JiraEmail:               opts.jiraEmail,
-		JiraClientID:            opts.jiraClientID,
-		JiraClientSecret:        opts.jiraClientSecret,
-		TraceKeyPlans:           traceKeyPlans,
-		ReviewAppClientID:       reviewAppClientID,
-		ReviewAppClientIDAppSet: reviewAppSet,
-		ReadVendoredWorkflow:    readVendoredWorkflow,
+		Manifest:                  manifest,
+		DryRun:                    opts.dryRun,
+		RepoFilter:                opts.repoFilter,
+		ExcludeRepos:              append(containFailedKeys(containFailedRepos), skipped...),
+		MaxConcurrency:            opts.concurrency,
+		UpstreamRef:               upstreamRef,
+		UpstreamTag:               upstreamTag,
+		Direct:                    opts.direct,
+		Force:                     opts.force,
+		ReactivateSchedules:       opts.reactivateSchedules,
+		RequireManifestProtection: opts.requireManifestProtection,
+		InferenceProject:          opts.inferenceProject,
+		InferenceProjectNumber:    opts.inferenceProjectNumber,
+		WIFProvider:               opts.inferenceWIFProvider,
+		ResolveProjectNumber:      resolveProjectNumber,
+		OpenAIAPIKey:              opts.openAIAPIKey,
+		JiraToken:                 opts.jiraToken,
+		JiraEmail:                 opts.jiraEmail,
+		JiraClientID:              opts.jiraClientID,
+		JiraClientSecret:          opts.jiraClientSecret,
+		TraceKeyPlans:             traceKeyPlans,
+		ReviewAppClientID:         reviewAppClientID,
+		ReviewAppClientIDAppSet:   reviewAppSet,
+		ReadVendoredWorkflow:      readVendoredWorkflow,
 	}
 
 	progressFn := func(repo, phase, msg string) {

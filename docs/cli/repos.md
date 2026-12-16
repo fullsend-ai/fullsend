@@ -476,6 +476,27 @@ A repo entry (or the glob entry that matches the repo) takes precedence over its
 
 When signoff is enabled for any selected repo, the identity is resolved once per forge before anything is committed. A repo that install skips, such as one that needs adoption or whose trace signing keys it refuses, gets no commit, so its signoff setting needs no identity, unless a glob entry with signoff may also select other repos. A missing identity, such as a GitHub App installation token that cannot read `/user`, or an identity without a name or email fails the install before any scaffold commit is made. `--dry-run` runs the same identity check and reports the trailer that would be added. When signoff is disabled, no trailer is added and no identity lookup is made. Uninstall commits (file deletions) do not add a trailer.
 
+### Code owners and privileged apply
+
+[ADR 0101](../ADRs/0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md) applies `repos.yaml` after a merge, with a privileged token. A change to `repos.yaml`, to the managed workflow files or to the code owners file then needs a code owner's approval. Declare the code owners in `repos.yaml` with a `code_owners` list, at the same three levels as `signoff`:
+
+```yaml
+defaults:
+  code_owners: ["@acme/platform"]   # every repo
+github:
+  repos:
+    - name: acme/api
+      code_owners: ["@acme/api-admins", "ops@example.com"]   # repo entry wins
+```
+
+A repo entry (or the glob entry that matches the repo) takes precedence over its forge section, which takes precedence over `defaults`. A non-empty list replaces the inherited one; the lists are not merged. Each owner is a `@user`, `@org/team`, `@group/subgroup` (GitLab) or an email address. Install does not guess an owner: with no `code_owners`, it writes no code owners entries. Forgejo repositories ignore `code_owners`.
+
+With `code_owners`, install and upgrades write a block of entries into the repository's code owners file. The block names the owners for `repos.yaml` in any directory, for the code owners file itself and for each managed workflow file: the files under `.github/` on GitHub, and `.gitlab-ci.yml` and the files under `.gitlab/` on GitLab. Install uses the file the forge reads (`.github/CODEOWNERS`, `CODEOWNERS`, then `docs/CODEOWNERS` on GitHub; `CODEOWNERS`, `docs/CODEOWNERS`, then `.gitlab/CODEOWNERS` on GitLab) and creates `.github/CODEOWNERS` or `.gitlab/CODEOWNERS` when there is none. It keeps the other lines of the file and moves its block to the end, where it takes precedence over earlier patterns. On GitLab the block is a `[fullsend]` section of its own, so a rule in another section cannot replace it. Install rewrites the block between its `BEGIN` and `END` lines on each run; edit `code_owners` instead of the block. An incomplete or repeated block stops that repository before any write. Removing `code_owners` leaves an existing block in place. `repos status` reports a missing or out-of-date block as `code-owners` drift.
+
+The entries alone do not stop a merge or a push: experiment 0033 found that a GitHub App merged and pushed changes to `repos.yaml` past a code owners entry. Only an active ruleset that requires code owner review does. An admin of the repository creates the ruleset; install cannot, because the `installer` token has no Administration permission. On GitHub, for each repository that declares `code_owners`, `repos install` (also with `--dry-run`) and `repos status` read the rulesets that apply to the default branch and report whether the privileged apply prerequisites are met. They are met when an active ruleset has a pull request rule that requires code owner review and dismisses stale approvals, and the identity that runs the check cannot bypass it (its `current_user_can_bypass` is `never`). The check reads rulesets only, without the Administration permission. Classic branch protection is not read, so a repository protected only by classic branch protection is reported as unprotected: add a ruleset. Under the `installer` token, the bypass test describes the `installer` App. When an admin runs install, it describes the admin, so a ruleset that admins can bypass is reported as not met; the mint repeats the check for the `installer` App when it issues the token.
+
+The report is informational: it adds no drift and does not change the exit code. `--require-manifest-protection` makes it a gate. Each selected repository that fails the check, or that declares no `code_owners`, stops before any write with an error that names each missing prerequisite. The check is decided for GitHub only, so the flag also stops every GitLab repository. The privileged apply workflow runs install with this flag.
+
 ### Signed commits
 
 The DCO trailer is message text; it is independent of the cryptographic signature a repository's rules may require. On GitHub, scaffold commits are created with the `createCommitOnBranch` GraphQL mutation, which GitHub signs on behalf of the authenticated user, so every commit that `repos install`, upgrades and `repos uninstall` make shows as **Verified** and is accepted by rulesets that require verified signatures — with a `gh auth` token, a fine-grained PAT or a classic PAT alike. The author is the user who owns the token and the committer is GitHub, as for commits made in the web interface; no signing key is involved on the operator's machine. See [ADR 0140](../ADRs/0140-sign-github-scaffold-commits-via-createcommitonbranch.md).
@@ -1051,6 +1072,7 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |
 | `--force` | `false` | Allow scaffold ref downgrades |
+| `--require-manifest-protection` | `false` | Refuse, before any write, a repository whose default branch no active ruleset protects with a required code owner review, or whose `repos.yaml` declares no `code_owners`. GitHub only: GitLab repositories are refused. See [Code owners and privileged apply](#code-owners-and-privileged-apply) |
 | `--reactivate-schedules` | `false` | Reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted). A schedule the GitLab trigger account owns can be edited only by that account, so the trigger-account stage reactivates it by replacing it |
 | `--vertex-project` | | GCP project ID for Vertex inference, written as the `FULLSEND_GCP_PROJECT_ID` secret. Optional when the effective configuration declares `inference.project`; a different value from the declared one fails that repo. See [Effective infrastructure values](#effective-infrastructure-values) |
 | `--vertex-wif-provider` | | Full WIF provider resource name (`projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}`), written as the `FULLSEND_GCP_WIF_PROVIDER` secret instead of deriving per-repo providers. The project number is embedded in the path, so no lookup is needed. Optional when the effective configuration declares `inference.wif_provider`; a different value from the declared one fails that repo. Requires a project |
@@ -2143,6 +2165,8 @@ project and prints a `WARNING:` line for each project that has none, or the
 conditional warning once when the lookup fails (see
 [GitLab control runner tags unset](#gitlab-control-runner-tags-unset)). It is
 reported in `warnings` the same way and does not count as drift.
+
+For each GitHub repository that declares `code_owners`, status prints the privileged apply prerequisites (`met` or `not met`) and the ruleset that meets them or each missing prerequisite (see [Code owners and privileged apply](#code-owners-and-privileged-apply)). The JSON output has them in `manifest_protection`. They add no drift and do not change the exit code.
 
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 

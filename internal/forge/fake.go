@@ -50,6 +50,7 @@ func NewFakeClient() *FakeClient {
 		Refs:                     make(map[string]string),
 		ProtectedBranches:        make(map[string]bool),
 		ProtectedBranchRules:     make(map[string]*ProtectedBranchRule),
+		BranchRulesets:           make(map[string][]BranchRuleset),
 		ProtectedTags:            make(map[string]bool),
 		PipelineSchedules:        make(map[string][]PipelineSchedule),
 		ForceReachableCommits:    make(map[string]int),
@@ -321,6 +322,10 @@ type FakeClient struct {
 
 	// Protected branches for IsProtectedBranch.
 	ProtectedBranches map[string]bool // key: "owner/repo/branch"
+
+	// BranchRulesets lists the rulesets ListBranchRulesets returns.
+	// Key: "owner/repo/branch".
+	BranchRulesets map[string][]BranchRuleset
 
 	// ProtectedBranchRules stores push/merge access for GetProtectedBranch.
 	// Key: "owner/repo/branch". When a key is present, the branch is
@@ -2945,6 +2950,27 @@ func (f *FakeClient) DeleteOrgVariable(_ context.Context, org, name string) erro
 	f.DeletedOrgVariables = append(f.DeletedOrgVariables, org+"/"+name)
 	delete(f.OrgVariables, org+"/"+name)
 	return nil
+}
+
+// ListBranchRulesets returns copies of the rulesets stored for the branch.
+func (f *FakeClient) ListBranchRulesets(_ context.Context, owner, repo, branch string) ([]BranchRuleset, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("ListBranchRulesets"); e != nil {
+		return nil, e
+	}
+
+	stored := f.BranchRulesets[owner+"/"+repo+"/"+branch]
+	out := make([]BranchRuleset, len(stored))
+	for i, rs := range stored {
+		out[i] = rs
+		if rs.PullRequest != nil {
+			pr := *rs.PullRequest
+			out[i].PullRequest = &pr
+		}
+	}
+	return out, nil
 }
 
 func (f *FakeClient) IsProtectedBranch(_ context.Context, owner, repo, branch string) (bool, error) {

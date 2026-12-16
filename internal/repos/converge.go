@@ -44,6 +44,12 @@ type ConvergeConfig struct {
 	// Force allows downgrades when upgrading refs.
 	Force bool
 
+	// RequireManifestProtection refuses, before any write, a GitHub
+	// repository whose default branch no active ruleset protects with a
+	// required code owner review, or whose manifest declares no
+	// code_owners (ADR 0101). The privileged apply workflow sets it.
+	RequireManifestProtection bool
+
 	// ReactivateSchedules opts in to reactivating a required GitLab
 	// pipeline schedule (fullsend slash poll / fullsend event poll) that
 	// exists but is disabled. Defaults to false: operators running
@@ -162,6 +168,11 @@ type ConvergeResult struct {
 	Owner   string
 	Repo    string
 	Actions []ComponentAction
+
+	// ManifestProtection is the ADR 0101 ruleset check, when it ran: for a
+	// GitHub repository that declares code_owners or when
+	// RequireManifestProtection is set.
+	ManifestProtection *ManifestProtection
 
 	// Installed is true when the repo was not previously installed and
 	// received a full install.
@@ -1703,6 +1714,17 @@ func convergeRepo(ctx context.Context,
 		return cr
 	}
 	d.staleVendored = staleVendored
+	// ADR 0101: report the ruleset that protects repos.yaml, and refuse
+	// before any write when privileged apply requires it.
+	if prot := convergeManifestProtection(ctx, resolved, cfg, progress); prot != nil {
+		cr.ManifestProtection = prot
+		if cfg.RequireManifestProtection {
+			if err := RequireManifestProtection(repoFullName, *prot); err != nil {
+				cr.Error = err
+				return cr
+			}
+		}
+	}
 	// Treat the repo as new until the workflow file is on the default
 	// branch. Variables and secrets are written before the scaffold
 	// commit (see Install), so anyComponentPresent is true while an
@@ -1856,6 +1878,7 @@ func convergeRepo(ctx context.Context,
 			Preset:         d.preset,
 			ManagedConfig:  d.managedConfig,
 			ExistingConfig: existingUnmanagedConfig,
+			CodeOwners:     resolved.CodeOwners,
 		}
 		if d.openAISupplied {
 			installCfg.OpenAIAPIKey = cfg.OpenAIAPIKey
@@ -1954,6 +1977,12 @@ func convergeRepo(ctx context.Context,
 					Action:    "add",
 					Detail:    "would write managed configuration as " + preset.OverlayPath,
 				})
+			}
+			_, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, true, progress)
+			cr.Actions = append(cr.Actions, ownersActions...)
+			if ownersErr != nil {
+				cr.Error = ownersErr
+				return cr
 			}
 			progress(repoFullName, "dry-run", "Would install (new)")
 			return cr
@@ -4166,6 +4195,15 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 		allScaffoldFiles, staleActions = applyStaleVendoredPlan(allScaffoldFiles, plan, cfg.DryRun, resolved.Owner+"/"+resolved.Repo, progress)
 		actions = append(actions, staleActions...)
 	}
+
+	// 2d-vi: Code owners (ADR 0101) — rewrite the managed block of the
+	// code owners file when repos.yaml declares code_owners.
+	ownersFiles, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, cfg.DryRun, progress)
+	actions = append(actions, ownersActions...)
+	if ownersErr != nil {
+		return allScaffoldFiles, actions, ownersErr
+	}
+	allScaffoldFiles = append(allScaffoldFiles, ownersFiles...)
 	return allScaffoldFiles, actions, nil
 }
 
