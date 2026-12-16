@@ -43,6 +43,8 @@ on:
       - '.github/scripts/**'
       - '.github/workflows/e2e.yml'
       - '.github/workflows/e2e-ok-to-test.yml'
+      # Mint deploy workflow changes must pass live STAGE before deployment.
+      - '.github/workflows/mint-deploy.yml'
       - '.github/workflows/reusable-dispatch.yml'
       - '.github/workflows/reusable-prioritize.yml'
       - 'action.yml'

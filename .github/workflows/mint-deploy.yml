@@ -57,6 +57,7 @@ jobs:
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_REPOSITORY: ${{ github.event.workflow_run.repository.full_name }}
           RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
         run: |
           set -euo pipefail
 
@@ -100,12 +101,29 @@ jobs:
           esac
 
           current_main_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
-          if [[ "$EVENT_NAME" == "workflow_run" && "$DEPLOY_SHA" != "$current_main_sha" ]]; then
-            echo "::notice::Skipping a successful E2E run for a commit that is no longer the main head"
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ "$DEPLOY_SHA" != "$current_main_sha" ]]; then
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ ! "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Refusing an invalid E2E run number"
+              exit 1
+            fi
+
+            ancestry=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status')
+            if [[ "$ancestry" != "ahead" && "$ancestry" != "identical" ]]; then
+              echo "::notice::Skipping an E2E-tested commit that is no longer on main"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            latest_successful_run=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?branch=main&event=push&status=success&per_page=100" |
+              jq --exit-status --arg repo "$GITHUB_REPOSITORY" \
+                '[.workflow_runs[] | select(.name == "E2E Tests" and .event == "push" and .head_branch == "main" and .conclusion == "success" and .head_repository.full_name == $repo) | .run_number] | max // 0')
+            if (( latest_successful_run > RUN_NUMBER )); then
+              echo "::notice::Skipping this run because a newer successful main E2E run exists"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [[ "$DEPLOY_SHA" != "$current_main_sha" ]]; then
             echo "::error::Manual deployment must use the current main commit"
             exit 1
           fi
