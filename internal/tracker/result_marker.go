@@ -104,16 +104,15 @@ func RunScopeIn(s, base string) (scope string, ok bool) {
 // boundary, and a name with no colon of its own (the plain markers) is
 // never split.
 func UnscopeMarker(marker string) (string, bool) {
-	const opener = "<!-- fullsend:"
-	if !strings.HasPrefix(marker, opener) || !strings.HasSuffix(marker, resultMarkerClose) {
+	if !strings.HasPrefix(marker, markerOpener) || !strings.HasSuffix(marker, resultMarkerClose) {
 		return marker, false
 	}
-	name := marker[len(opener) : len(marker)-len(resultMarkerClose)]
+	name := marker[len(markerOpener) : len(marker)-len(resultMarkerClose)]
 	colon := strings.LastIndex(name, ":")
 	if colon <= 0 || strings.Contains(name[:colon], ":") || !runIDRe.MatchString(name[colon+1:]) {
 		return marker, false
 	}
-	return opener + name[:colon] + resultMarkerClose, true
+	return markerOpener + name[:colon] + resultMarkerClose, true
 }
 
 // runScopedMarkerRe matches the run-scoped form of a fullsend marker
