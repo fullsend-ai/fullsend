@@ -541,6 +541,11 @@ runs:
     # refused, then with --ignore-installed as well when pip cannot replace a
     # distro-installed jsonschema (Ubuntu's python3-jsonschema has no RECORD
     # file); the new copy goes to /usr/local, ahead of the distro copy.
+    # When a root or sudo install still is not importable because pip's
+    # default target is not on the isolated sys.path (a RHEL-family Python
+    # installs to /usr/local/lib/python3.X/site-packages, which python3 -I
+    # does not see), retry with --prefix=/usr, then with
+    # --break-system-packages as well, as the fullsend-runner image does.
     # The python3 on PATH is required. /usr/local/bin/python3 and
     # /usr/bin/python3, when their site-packages differ from it, are also
     # prepared, best effort: a failure there is a warning.
@@ -559,12 +564,13 @@ runs:
         # working directory is not on its path, and with PIP_USER=0, so a pip
         # config cannot send the install to the user site.
         ensure_jsonschema() {
-          local py="$1" pip_cmd
+          local py="$1" pip_cmd privileged=false
           if isolated_ok "$py"; then
             echo "jsonschema >=4.18.0 is already importable by $py -I, skipping install"
             return 0
           fi
           pip_cmd=(env PIP_USER=0 "$py" -I -m pip install --quiet)
+          if [ "$(id -u)" -eq 0 ]; then privileged=true; fi
           # Root installs directly. Otherwise check the site-packages directory,
           # or its nearest existing parent when pip has not created it yet.
           if [ "$(id -u)" -ne 0 ] && ! "$py" -I -c 'import os, sys, sysconfig; p = sysconfig.get_path("purelib")
@@ -573,6 +579,7 @@ runs:
             if sudo -n true 2>/dev/null; then
               echo "Installing jsonschema for $py with sudo"
               pip_cmd=(sudo -n env PIP_USER=0 "$py" -I -m pip install --quiet)
+              privileged=true
             else
               echo "The site-packages of $py is not writable and passwordless sudo is not available, so jsonschema cannot be installed for it"
               return 1
@@ -584,6 +591,18 @@ runs:
               echo "pip install failed again, retrying with --ignore-installed (needed when a distro package cannot be replaced)"
               # The final check below reports a failure here.
               "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+            fi
+          fi
+          # A RHEL-family Python installs to /usr/local, which python3 -I does
+          # not see; install under /usr instead. Only root (or sudo) can. The
+          # probe succeeds only when purelib is off the isolated sys.path.
+          if "$privileged" && ! isolated_ok "$py" && "$py" -I -c 'import os, sys, sysconfig; p = os.path.realpath(sysconfig.get_path("purelib"))
+        sys.exit(1 if p in {os.path.realpath(d) for d in sys.path} else 0)' >/dev/null 2>&1; then
+            echo "The default install directory of $py is not on its isolated sys.path, retrying with --prefix=/usr"
+            if ! "${pip_cmd[@]}" --prefix=/usr "jsonschema>=4.18.0"; then
+              echo "pip install failed, retrying with --prefix=/usr and --break-system-packages"
+              # The final check below reports a failure here.
+              "${pip_cmd[@]}" --prefix=/usr --break-system-packages "jsonschema>=4.18.0" || true
             fi
           fi
           if ! isolated_ok "$py"; then

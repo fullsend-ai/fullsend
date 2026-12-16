@@ -136,11 +136,13 @@ site-packages of the `python3` on `PATH`.
   python3` if `python3 -I` still cannot import it. This happens, for example,
   on a non-root runner without passwordless sudo. Install the package in your
   runner image as root to fix it.
-- On a RHEL-family Python (UBI, Fedora, CentOS Stream), a root `pip install`
-  goes to `/usr/local/lib/python3.X/site-packages`, which `python3 -I` does
-  not see, so the step fails there too. Install the package in your runner
-  image with `pip install --prefix=/usr "jsonschema>=4.18.0"` instead. The
-  published `fullsend-runner` image already does this.
+- On a RHEL-family Python (RHEL, UBI, Fedora, CentOS Stream), a root
+  `pip install` goes to `/usr/local/lib/python3.X/site-packages`, which
+  `python3 -I` does not see. When the action installs as root or with
+  `sudo -n` and that default directory is not on the isolated `sys.path`, it
+  retries with `--prefix=/usr`, and with `--break-system-packages` as well if
+  that is refused, so the package lands in
+  `/usr/lib{,64}/python3.X/site-packages`.
 - The action also ensures `/usr/local/bin/python3` and `/usr/bin/python3` can
   import the package the same way when their site-packages differ from the
   `python3` on `PATH`, for example with `actions/setup-python`. It skips one
