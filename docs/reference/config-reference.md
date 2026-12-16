@@ -1085,7 +1085,9 @@ flag is an error). See
   surrounding spaces and no `$`.
 - **`service_account`** — GitLab `vertex-wif` only. The email of a service
   account the agent job impersonates after the federated token exchange
-  (`<name>@<project>.iam.gserviceaccount.com`). `fullsend repos install`
+  (`<name>@<project>.iam.gserviceaccount.com`, where `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen). `fullsend repos install`
   writes it as the `FULLSEND_GCP_SERVICE_ACCOUNT` CI/CD variable. Default:
   unset, which keeps direct federated identity.
 

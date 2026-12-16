@@ -1941,7 +1941,10 @@ when:
 
 - `inference.wif_provider` is not set: these keys cannot be combined with
   the derived per-project `gitlab-oidc` provider;
-- the service account is not a full `.iam.gserviceaccount.com` email;
+- the service account is not a full `<name>@<project>.iam.gserviceaccount.com`
+  email, or its `<name>` breaks Google's account ID rules (6-30 lowercase
+  letters, digits, and hyphens, starting with a letter and not ending with
+  a hyphen). The error names the rule that failed;
 - the audience is not a single line of printable ASCII, or contains `$`
   (GitLab would expand it as a CI/CD variable);
 - the `run-agent-job.sh` the project will run does not read
