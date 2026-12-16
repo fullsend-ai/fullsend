@@ -541,8 +541,11 @@ func checkAffectedRepos(ctx context.Context, before, after *Manifest, candidates
 	return blockers
 }
 
-// displayPresetSource returns source in a form safe to print: a URL source
+// DisplayPresetSource returns source in a form safe to print: a URL source
 // loses its userinfo (a token may be the username), query, and fragment.
+func DisplayPresetSource(source string) string { return displayPresetSource(source) }
+
+// displayPresetSource is DisplayPresetSource for callers in this package.
 func displayPresetSource(source string) string {
 	u, err := url.Parse(source)
 	if err != nil {
