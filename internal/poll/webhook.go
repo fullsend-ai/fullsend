@@ -506,12 +506,20 @@ func (p *Poller) webhookIssueEvents(ctx context.Context, payload webhookPayload)
 	return []RoutableEvent{ev}, nil
 }
 
-// webhookIssueLabelEvents validates every diffed label against the
-// re-fetched label set and binds each to the payload-named actor through
-// resource label events: the most recent event for the label must be the
-// claimed action (add/remove), performed by that actor, recently. This
-// rejects naming any member for a label someone else applied, or for one
-// applied long ago. All diffs must pass or the whole payload fails.
+// webhookIssueLabelEvents validates every diffed label and binds each to
+// the payload-named actor through resource label events. An addition must
+// be present in the re-fetched label set, and the most recent event for
+// the label must be an add performed by that actor, recently. A removal
+// is bound to the most recent remove event for the label, which must
+// likewise be by that actor and recent. This rejects naming any member
+// for a label change someone else made, or for one made long ago. All
+// diffs must pass or the whole payload fails.
+//
+// A removal is not checked against the current label set, and its remove
+// event need not be the label's latest event: the label can be
+// legitimately re-added while the removal's dispatcher job waits for a
+// runner, and the removal is still a real, recent change by the named
+// actor. Additions stay strict, because they are routed.
 //
 // Only additions become RoutableEvents. The poll stack has no
 // removed-label transition (toNormalizedEvent always emits "added" and
@@ -524,7 +532,7 @@ func (p *Poller) webhookIssueLabelEvents(ctx context.Context, actorID int, issue
 		current[l] = true
 	}
 	for _, d := range diffs {
-		if d.added != current[d.title] {
+		if d.added && !current[d.title] {
 			return nil, fmt.Errorf("issue #%d label %q: claimed change contradicts current labels", issue.IID, d.title)
 		}
 	}
@@ -536,25 +544,31 @@ func (p *Poller) webhookIssueLabelEvents(ctx context.Context, actorID int, issue
 
 	var events []RoutableEvent
 	for _, d := range diffs {
+		if !d.added {
+			removal, ok := latestLabelRemoval(labelEvents, d.title)
+			if !ok {
+				return nil, fmt.Errorf("issue #%d label %q: no remove resource label event", issue.IID, d.title)
+			}
+			if err := bindActor(actorID, removal.User, "label remove actor"); err != nil {
+				return nil, fmt.Errorf("issue #%d label %q: %w", issue.IID, d.title, err)
+			}
+			if err := p.checkFresh(removal.CreatedAt, "label event created_at"); err != nil {
+				return nil, fmt.Errorf("issue #%d label %q: %w", issue.IID, d.title, err)
+			}
+			continue
+		}
 		latest, ok := latestLabelEvent(labelEvents, d.title)
 		if !ok {
 			return nil, fmt.Errorf("issue #%d label %q: no resource label event", issue.IID, d.title)
 		}
-		wantAction := "remove"
-		if d.added {
-			wantAction = "add"
+		if latest.Action != "add" {
+			return nil, fmt.Errorf("issue #%d label %q: latest label event is %q, not %q", issue.IID, d.title, latest.Action, "add")
 		}
-		if latest.Action != wantAction {
-			return nil, fmt.Errorf("issue #%d label %q: latest label event is %q, not %q", issue.IID, d.title, latest.Action, wantAction)
-		}
-		if err := bindActor(actorID, latest.User, "label "+wantAction+" actor"); err != nil {
+		if err := bindActor(actorID, latest.User, "label add actor"); err != nil {
 			return nil, fmt.Errorf("issue #%d label %q: %w", issue.IID, d.title, err)
 		}
 		if err := p.checkFresh(latest.CreatedAt, "label event created_at"); err != nil {
 			return nil, fmt.Errorf("issue #%d label %q: %w", issue.IID, d.title, err)
-		}
-		if !d.added {
-			continue
 		}
 		// The validated event's actor and time are carried into the
 		// RoutableEvent so normalization does not re-resolve them from
@@ -641,6 +655,18 @@ func webhookLabelTitles(labels []webhookLabel) (map[string]bool, error) {
 func latestLabelEvent(events []ResourceLabelEvent, title string) (ResourceLabelEvent, bool) {
 	for i := len(events) - 1; i >= 0; i-- {
 		if events[i].Label.Name == title {
+			return events[i], true
+		}
+	}
+	return ResourceLabelEvent{}, false
+}
+
+// latestLabelRemoval returns the most recent "remove" resource label event
+// (by ascending-ID API order) for the named label, skipping any later
+// events with another action.
+func latestLabelRemoval(events []ResourceLabelEvent, title string) (ResourceLabelEvent, bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Label.Name == title && events[i].Action == "remove" {
 			return events[i], true
 		}
 	}

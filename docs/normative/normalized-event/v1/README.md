@@ -688,8 +688,8 @@ before either is ignored.
 A **rejected** event names a transition that the re-fetch contradicts or
 cannot check. This includes every issue `update` that carries
 `changes.labels`: a diff that does not resolve to discrete add/remove pairs,
-a label entry without a `title`, a claimed end state the re-fetched labels
-contradict, or a failed actor or resource-label-event binding. A merge
+a label entry without a `title`, an added label the re-fetched labels
+do not contain, or a failed actor or resource-label-event binding. A merge
 request `update` whose `changes.labels` is malformed (a diff that does not
 resolve, or a label entry without a `title`) is rejected the same way. A
 rejected event MUST fail closed: the job fails and nothing is dispatched.
@@ -786,6 +786,16 @@ real wire strings, not the v1 vocabulary:
   transition) or `action == "remove"` (for `removed`) and whose
   `label.name` equals the diffed `title`, failing closed when none links the
   claimed actor to the change.
+
+The shipped builder validates `removed` diffs but does not route them,
+because the poll dispatch stack has no removed-label transition. A removal
+skips the present/absent snapshot check and binds to the label's most
+recent `remove` event, even when a later event follows it. That event must
+still name the payload actor and fall inside the event-time window. This way
+a legitimate removal is still accepted when its webhook waited in the
+runner queue while the label was re-added. An `added` diff stays strict:
+the label must be present, and its latest resource label event must be the
+matching `add`.
 
 Copying `.name` straight off the webhook object, or equality-matching the
 schema's `added`/`removed` against a resource label event's `add`/`remove`,

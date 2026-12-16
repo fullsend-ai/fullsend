@@ -268,6 +268,30 @@ func TestBuildWebhookEvents_IssueLabelRemovedOnly(t *testing.T) {
 	}
 }
 
+// TestBuildWebhookEvents_IssueLabelRemovalStaleAfterReAdd: a legitimate
+// removal webhook whose dispatcher job ran only after the label was
+// re-added is validated against its own remove event and accepted
+// without routing anything.
+func TestBuildWebhookEvents_IssueLabelRemovalStaleAfterReAdd(t *testing.T) {
+	mc := newMockClient()
+	mc.issue[5] = &Issue{IID: 5, State: "opened", Labels: []string{"needs-info"}, UpdatedAt: recent}
+	mc.labelEvents[5] = []ResourceLabelEvent{
+		labelEvent(1, "add", "needs-info", bob, recent.Add(-time.Hour)),
+		labelEvent(2, "remove", "needs-info", alice, recent.Add(-4*time.Minute)),
+		labelEvent(3, "add", "needs-info", bob, recent),
+	}
+	p := newWebhookPoller(mc)
+
+	got, err := p.BuildWebhookEvents(context.Background(),
+		issuePayload(t, "update", alice.ID, 5, labelChange([]string{"needs-info"}, nil)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("got %d events, want 0 (removals are not routable)", len(got))
+	}
+}
+
 func TestBuildWebhookEvents_IssueLabelFailClosed(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -305,9 +329,51 @@ func TestBuildWebhookEvents_IssueLabelFailClosed(t *testing.T) {
 			wantErr: "contradicts current labels",
 		},
 		{
-			name:    "removed label still present",
-			labels:  []string{"ready-to-code"},
+			name:   "removed label still present without a remove event",
+			labels: []string{"ready-to-code"},
+			events: []ResourceLabelEvent{
+				labelEvent(1, "add", "ready-to-code", alice, recent),
+			},
 			change:  labelChange([]string{"ready-to-code"}, nil),
+			wantErr: "no remove resource label event",
+		},
+		{
+			name:    "no remove event",
+			labels:  []string{},
+			change:  labelChange([]string{"ready-to-code"}, nil),
+			wantErr: "no remove resource label event",
+		},
+		{
+			// The label was removed by bob and re-added: naming alice for
+			// bob's removal must still fail the actor binding.
+			name:   "re-added label removal by another actor",
+			labels: []string{"ready-to-code"},
+			events: []ResourceLabelEvent{
+				labelEvent(1, "remove", "ready-to-code", bob, recent),
+				labelEvent(2, "add", "ready-to-code", alice, recent),
+			},
+			change:  labelChange([]string{"ready-to-code"}, nil),
+			wantErr: "label remove actor does not match the payload user",
+		},
+		{
+			name:   "re-added label stale removal",
+			labels: []string{"ready-to-code"},
+			events: []ResourceLabelEvent{
+				labelEvent(1, "remove", "ready-to-code", alice, webhookTestNow.Add(-3*time.Hour)),
+				labelEvent(2, "add", "ready-to-code", bob, recent),
+			},
+			change:  labelChange([]string{"ready-to-code"}, nil),
+			wantErr: "older than",
+		},
+		{
+			// A stale addition whose label was later removed stays strict.
+			name:   "added label removed again",
+			labels: []string{},
+			events: []ResourceLabelEvent{
+				labelEvent(1, "add", "ready-to-code", alice, recent),
+				labelEvent(2, "remove", "ready-to-code", bob, recent),
+			},
+			change:  labelChange(nil, []string{"ready-to-code"}),
 			wantErr: "contradicts current labels",
 		},
 		{
