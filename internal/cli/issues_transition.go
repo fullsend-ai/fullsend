@@ -75,6 +75,14 @@ one valid allowed value and no default, or, for --state closed, when the site
 default resolution is among the allowed values. No arbitrary workflow action or
 resolution is chosen.
 
+On GitHub, --reason sets the close reason for --state closed: completed,
+not-planned or duplicate (GitHub's completed, not_planned and duplicate).
+GitHub does not link a duplicate to its canonical issue, so name it in
+--comment. --reason is rejected before any request when it is not one of these
+values, when --state closed is not given, or on GitLab or Jira. An issue that is
+already closed is not closed again, so its existing close reason is kept; the
+result reports "changed": false and any --comment is still posted.
+
 An optional --comment is sent in the same request as the Jira transition, or after closing
 on GitHub/GitLab. A comment failure on a forge leaves the issue closed and
 returns an error. Inspect the issue after an uncertain failure before retrying.` + fromURLHelp(false),
@@ -103,6 +111,7 @@ returns an error. Inspect the issue after an uncertain failure before retrying.`
 	cmd.Flags().StringVar(&cfg.opts.Name, "transition", "", "exact Jira transition name")
 	cmd.Flags().StringVar(&cfg.opts.Status, "status", "", "exact Jira target status name")
 	cmd.Flags().StringVar(&cfg.opts.Resolution, "resolution", "", "Jira resolution ID or name allowed by the transition")
+	cmd.Flags().StringVar(&cfg.opts.CloseReason, "reason", "", "GitHub close reason for --state closed: completed, not-planned, or duplicate")
 	cmd.Flags().StringVar(&issueTypes, "if-issue-type", "", "comma-separated Jira issue type names or IDs")
 	cmd.Flags().StringVar(&cfg.comment, "comment", "", "optional Markdown comment explaining the transition")
 	addFromURLFlag(cmd, &cfg.fromURL)
