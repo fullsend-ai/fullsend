@@ -92,11 +92,19 @@ func codeOwnersLookupOrder(forgeName string) []string {
 }
 
 // managedCodeOwnersPatterns returns the code owners patterns for
-// repos.yaml, the code owners file at ownersPath and the managed workflow
-// files among scaffold: the files under .github/ on GitHub, and the root
-// .gitlab-ci.yml and the files under .gitlab/ on GitLab.
-func managedCodeOwnersPatterns(forgeName, ownersPath string, scaffold []forge.TreeFile) []string {
-	set := map[string]bool{"/" + ownersPath: true}
+// repos.yaml, the code owners file in every location the forge reads and
+// the managed workflow files among scaffold: the files under .github/ on
+// GitHub, and the root .gitlab-ci.yml and the files under .gitlab/ on
+// GitLab. Each forge reads one file, so a pattern for a location that does
+// not exist yet would stay inert until a pull request creates the file,
+// which is exactly when it must force a code owner review; naming every
+// location keeps a higher-precedence file from taking the managed entries
+// out of review.
+func managedCodeOwnersPatterns(forgeName string, scaffold []forge.TreeFile) []string {
+	set := map[string]bool{}
+	for _, loc := range codeOwnersLocations(forgeName) {
+		set["/"+loc] = true
+	}
 	if forgeName == ForgeGitLab {
 		set["/.gitlab-ci.yml"] = true
 	}
@@ -203,7 +211,7 @@ func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 	if created {
 		path = codeOwnersLocations(forgeName)[0]
 	}
-	block := renderCodeOwnersBlock(forgeName, managedCodeOwnersPatterns(forgeName, path, scaffold), owners)
+	block := renderCodeOwnersBlock(forgeName, managedCodeOwnersPatterns(forgeName, scaffold), owners)
 	merged, err := mergeCodeOwnersBlock(existing, block)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)

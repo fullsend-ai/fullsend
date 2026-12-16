@@ -82,24 +82,24 @@ func TestManifestValidateCodeOwners(t *testing.T) {
 }
 
 func TestManagedCodeOwnersPatterns(t *testing.T) {
-	gh := managedCodeOwnersPatterns(ForgeGitHub, ".github/CODEOWNERS", []forge.TreeFile{
+	gh := managedCodeOwnersPatterns(ForgeGitHub, []forge.TreeFile{
 		{Path: ".github/workflows/fullsend.yaml"},
 		{Path: ".fullsend/config.yaml"},
 		{Path: ".github/workflows/old.yaml", Delete: true},
 	})
-	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml"}, gh)
+	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gh)
 
-	gl := managedCodeOwnersPatterns(ForgeGitLab, "CODEOWNERS", []forge.TreeFile{
+	gl := managedCodeOwnersPatterns(ForgeGitLab, []forge.TreeFile{
 		{Path: ".gitlab/ci/fullsend-agent.yml"},
 		{Path: ".fullsend/config.yaml"},
 	})
-	assert.Equal(t, []string{"repos.yaml", "/.gitlab-ci.yml", "/.gitlab/ci/fullsend-agent.yml", "/CODEOWNERS"}, gl)
+	assert.Equal(t, []string{"repos.yaml", "/.gitlab-ci.yml", "/.gitlab/CODEOWNERS", "/.gitlab/ci/fullsend-agent.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gl)
 }
 
 func TestManagedScaffoldFilesCoverWorkflows(t *testing.T) {
 	files, err := managedScaffoldFiles("acme", "app", ForgeGitHub)
 	require.NoError(t, err)
-	patterns := managedCodeOwnersPatterns(ForgeGitHub, ".github/CODEOWNERS", files)
+	patterns := managedCodeOwnersPatterns(ForgeGitHub, files)
 	assert.Contains(t, patterns, "/.github/workflows/fullsend.yaml")
 	assert.NotContains(t, patterns, "/.fullsend/config.yaml")
 }
