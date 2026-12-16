@@ -1,0 +1,124 @@
+# Direct Jira polling for the managed caller (#9746).
+# Sends each signed record to the caller's workflow_dispatch trigger.
+# The dispatch checkpoint advances after GitHub accepts the records sent
+# for the issue. The caller uses reusable-poll-jira.yml to verify records.
+#
+# workflow_call contract:
+# - runner_image and timeout_minutes configure the poll job.
+# - FULLSEND_DISPATCH_SECRET signs the records. Jira credentials and
+#   authorization list secrets are the same as in reusable-poll-jira.yml.
+# - The calling job must grant contents: read and actions: write.
+# - Serialize poll cycles in the caller's poll job with cancel-in-progress
+#   disabled. Keep record runs outside that group so they can verify and
+#   dispatch while a poll is running.
+name: Jira poll and dispatch
+
+on:
+  workflow_call:
+    inputs:
+      runner_image:
+        description: GitHub Actions runner image for the direct Jira poll job.
+        type: string
+        required: false
+        default: "ubuntu-24.04"
+      timeout_minutes:
+        description: Maximum runtime in minutes for the direct Jira poll job.
+        type: number
+        required: false
+        default: 15
+    secrets:
+      FULLSEND_DISPATCH_SECRET:
+        required: true
+      FULLSEND_JIRA_TOKEN:
+        required: false
+      FULLSEND_JIRA_EMAIL:
+        required: false
+      FULLSEND_JIRA_CLIENT_ID:
+        required: false
+      FULLSEND_JIRA_CLIENT_SECRET:
+        required: false
+      FULLSEND_JIRA_WRITE_GROUPS:
+        required: false
+      FULLSEND_JIRA_WRITE_ACCOUNTS:
+        required: false
+      FULLSEND_JIRA_TRIAGE_GROUPS:
+        required: false
+      FULLSEND_JIRA_TRIAGE_ACCOUNTS:
+        required: false
+
+permissions: {}
+
+jobs:
+  poll:
+    name: Poll Jira
+    runs-on: ${{ inputs.runner_image }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .fullsend/
+            .defaults/action.yml
+            .fullsend/.defaults/action.yml
+          sparse-checkout-cone-mode: false
+
+      - name: Detect CLI install mode
+        id: mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f .defaults/action.yml || -f .fullsend/.defaults/action.yml ]]; then
+            echo "mode=vendored" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mode=upstream" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout upstream install action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflow-actions
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions/install-fullsend-cli/
+          sparse-checkout-cone-mode: false
+
+      - name: Install fullsend CLI
+        uses: ./.workflow-actions/.github/actions/install-fullsend-cli
+        with:
+          mode: ${{ steps.mode.outputs.mode }}
+          vendored_path: .fullsend/bin/fullsend
+          workflow_repository: ${{ job.workflow_repository }}
+          workflow_sha: ${{ job.workflow_sha }}
+          github_token: ${{ github.token }}
+
+      - name: Poll Jira
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULLSEND_JIRA_TOKEN: ${{ secrets.FULLSEND_JIRA_TOKEN }}
+          FULLSEND_JIRA_EMAIL: ${{ secrets.FULLSEND_JIRA_EMAIL }}
+          FULLSEND_JIRA_CLIENT_ID: ${{ secrets.FULLSEND_JIRA_CLIENT_ID }}
+          FULLSEND_JIRA_CLIENT_SECRET: ${{ secrets.FULLSEND_JIRA_CLIENT_SECRET }}
+          # The poller reads these only when config.yaml names them with
+          # groups_from or accounts_from, and never prints them.
+          FULLSEND_JIRA_WRITE_GROUPS: ${{ secrets.FULLSEND_JIRA_WRITE_GROUPS }}
+          FULLSEND_JIRA_WRITE_ACCOUNTS: ${{ secrets.FULLSEND_JIRA_WRITE_ACCOUNTS }}
+          FULLSEND_JIRA_TRIAGE_GROUPS: ${{ secrets.FULLSEND_JIRA_TRIAGE_GROUPS }}
+          FULLSEND_JIRA_TRIAGE_ACCOUNTS: ${{ secrets.FULLSEND_JIRA_TRIAGE_ACCOUNTS }}
+          TARGET_REPO: ${{ github.repository }}
+          # In a called workflow, github.workflow_ref names the caller.
+          DISPATCH_WORKFLOW: ${{ github.workflow_ref }}
+          FULLSEND_DISPATCH_SECRET: ${{ secrets.FULLSEND_DISPATCH_SECRET }}
+        run: |
+          set -euo pipefail
+          fullsend poll \
+            --input-driver jira-poll \
+            --target-repo "${TARGET_REPO}" \
+            --dispatch-workflow "${DISPATCH_WORKFLOW}" \
+            --fullsend-dir .fullsend

@@ -263,7 +263,9 @@ func TestRouteBuiltinAgent_FallbackCompanionsOnConfiguredHost(t *testing.T) {
 	paths, _ := srv.requests()
 	require.NotEmpty(t, paths, "the configured host's API should have served the harness and its resources")
 	for _, p := range paths {
-		assert.True(t, strings.HasPrefix(p, "/api/v3/repos/fullsend-ai/agents/"),
+		// The ref lookup may use git's smart-HTTP ref advertisement.
+		assert.True(t, strings.HasPrefix(p, "/api/v3/repos/fullsend-ai/agents/") ||
+			strings.HasPrefix(p, "/fullsend-ai/agents.git/info/refs?"),
 			"every request must go through the host's contents API, got %s", p)
 	}
 	joined := strings.Join(paths, "\n")

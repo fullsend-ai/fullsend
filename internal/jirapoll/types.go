@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,8 +16,11 @@ type JiraClient interface {
 	// SearchIssues executes a JQL search and returns up to limit matching
 	// issues, stopping pagination once that many results are collected.
 	// A limit <= 0 returns all matching issues (bounded by the
-	// implementation's own pagination cap).
-	SearchIssues(ctx context.Context, jql string, limit int) ([]jira.Issue, error)
+	// implementation's own pagination cap; a search cut short by that cap
+	// returns the issues read so far with jira.ErrSearchTruncated). Each
+	// issue carries the entity properties named in properties that it has,
+	// in Issue.Properties.
+	SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error)
 	GetIssue(ctx context.Context, issueIDOrKey string) (*jira.Issue, error)
 	// GetStatus resolves a status name to its statusCategory, used to
 	// classify status transitions (closed/reopened) without relying on
@@ -24,8 +28,16 @@ type JiraClient interface {
 	GetStatus(ctx context.Context, idOrName string) (*jira.Status, error)
 	ListComments(ctx context.Context, issueIDOrKey string) ([]jira.Comment, error)
 	ListChangelog(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, error)
+	// ListChangelogWithCompleteness is ListChangelog that also reports
+	// whether the listing reached the newest entry, so the poller can
+	// check a refused label's last change before it removes the label.
+	ListChangelogWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.ChangelogEntry, bool, error)
 	GetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string) (json.RawMessage, error)
 	SetEntityProperty(ctx context.Context, issueIDOrKey, propertyKey string, value any) error
+	// RemoveIssueLabel removes a label from the issue, the answer to a
+	// refused label request (ADR 0096). It sends no update when the issue
+	// does not have the label.
+	RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error
 	GetMyself(ctx context.Context) (*jira.User, error)
 	// GetProjectRoleActors returns direct users and group assignments per
 	// role without enumerating group members (no pagination cap).
@@ -47,29 +59,58 @@ const (
 // RecordDispatcher schedules dispatch records directly on the target forge
 // (an output driver). When Options.Dispatcher is set, Run hands each issue's
 // records to it after the dispatch file is written, and commits an issue's
-// lastCheck only when every one of its records was dispatched.
+// lastCheck only when every one of its records was dispatched. GitLab's
+// transport-budget refusals do not hold the checkpoint.
 type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
 }
+
+// RecordBudgetChecker is an optional dispatcher capability. An issue is held
+// before cycle accounting if any of its records fails this check.
+type RecordBudgetChecker interface {
+	CheckRecordBudget(record DispatchRecord) error
+}
+
+// ErrStopDispatch marks a dispatch failure that every later record would
+// meet too, such as a rate limit or a passed deadline. Run then sends
+// nothing more in the cycle, and every issue it did not finish keeps its
+// lastCheck.
+var ErrStopDispatch = errors.New("dispatching stopped for this cycle")
+
+// ErrDiscardRecord marks a record the dispatcher has permanently refused.
+// Siblings still dispatch and determine whether the checkpoint advances.
+// ErrStopDispatch takes precedence if an error wraps both.
+var ErrDiscardRecord = errors.New("dispatch record permanently refused")
 
 // Options configures the Jira poller.
 type Options struct {
 	TargetRepo              string           // Repo where agents run: a GitHub owner/repo slug, or the full GitLab project path (nested groups allowed)
 	TargetForge             string           // TargetForgeGitHub (default when empty) or TargetForgeGitLab
 	GitLabURL               string           // GitLab instance URL when TargetForge is TargetForgeGitLab; part of the coordination namespace
-	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab)
+	Dispatcher              RecordDispatcher // Optional output driver that schedules records directly (GitLab, or GitHub with a dispatch workflow)
 	JiraBaseURL             string           // Jira instance base URL
 	JiraProjects            []string         // Jira project keys every search is scoped to; required, non-empty, no duplicates
 	JQL                     string           // JQL predicate (optionally with a trailing ORDER BY) scoped to JiraProjects; empty means config.DefaultJiraPollQuery
 	OutputPath              string           // Path to write dispatch records JSON
-	M                       int              // Max candidate issues per cycle (default: 50)
-	N                       int              // Max issues to process per cycle (default: 5)
-	FirstPollBackfillWindow time.Duration    // How far back to backfill comments/changelog on an issue's first poll (default: 24h)
+	MaxDispatchesPerCycle   int              // Dispatch records at which a cycle stops reading issues (default: 100, ADR 0085)
+	FirstPollBackfillWindow time.Duration    // Length of the backfill window: how far back the search reaches, a first poll reads and an old lastCheck is clamped to (default: 24h, ADR 0085)
+	CycleTimeLimit          time.Duration    // Reading budget per cycle, from its start through the last issue read (default: 5m, ADR 0085)
+	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
+	RemoveLabelTimeout      time.Duration    // Budget for reading an issue and its changelog again and removing one refused label (default: 15s); a history too long to read in that time leaves the label on
+	RemoveLabelsTimeout     time.Duration    // Budget for removing all of a cycle's refused labels, which also stop this long after CycleTimeLimit runs out (default: 1m)
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event
-	// through the Jira project role roster.
+	// but a comment through the Jira project role roster.
 	Authorization Authorization
+
+	// Credentials maps each Jira credential variable to its value. An
+	// issue with a dispatch record that contains one of the values is
+	// held: none of its records are sent, its lastCheck stays, and Run
+	// fails naming the issue and the variable. Set it only with a
+	// Dispatcher: without one, a later workflow step sends the dispatch
+	// file, and the failed run would stop that step.
+	Credentials map[string]string
 }
 
 // Values of Authorization.Labels. They match the config package's
@@ -92,7 +133,7 @@ type ActorList struct {
 type Authorization struct {
 	// Configured records that a jira provider entry is present in
 	// config.yaml; the zero value means no entry and selects the
-	// project-role model for every event.
+	// project-role model for every event but a comment.
 	Configured bool
 	Write      ActorList
 	Triage     ActorList
@@ -109,7 +150,8 @@ type Authorization struct {
 // HasLists reports whether the jira lists are authoritative: the provider
 // configured a write or triage list (ListsConfigured), or a list names at
 // least one group or account. When it does, the lists decide every event
-// that does not use the label rule, and an actor they do not name is denied.
+// that is not a comment and does not use the label rule, and an actor they
+// do not name is denied.
 func (a Authorization) HasLists() bool {
 	return a.ListsConfigured ||
 		len(a.Write.Groups)+len(a.Write.Accounts)+len(a.Triage.Groups)+len(a.Triage.Accounts) > 0
@@ -146,6 +188,8 @@ type JiraEvent struct {
 
 	// Changelog author (label changes, status changes, edits)
 	ChangeAuthor jira.User
+	// ID of the changelog entry the change was read from
+	ChangelogID string
 
 	// Issue reporter (for is_entity_author check)
 	Reporter jira.User
@@ -161,6 +205,10 @@ func (e JiraEvent) Key() string {
 		return fmt.Sprintf("comment-%s", e.CommentID)
 	}
 	if e.ChangedLabel != "" {
+		// Adding a label again is a new request, even at the same timestamp.
+		if e.ChangelogID != "" {
+			return fmt.Sprintf("label-%s-%s-%s-entry-%s", e.IssueKey, e.ChangedLabel, e.LabelAction, e.ChangelogID)
+		}
 		return fmt.Sprintf("label-%s-%s-%s-%d", e.IssueKey, e.ChangedLabel, e.LabelAction, e.UpdatedAt.Unix())
 	}
 	return fmt.Sprintf("%s-%s-%d", e.Type, e.IssueKey, e.UpdatedAt.Unix())

@@ -160,11 +160,11 @@ jobs:
     # Scalar form keeps default deployment: true so runs list under Environments.
     environment: ${{ github.event_name == 'push' && 'stage' || 'dev' }}
     runs-on: ubuntu-24.04
-    # 90m: one infra-classified retry via scripts/run-with-infra-retry.sh
+    # 100m: one infra-classified retry via scripts/run-with-infra-retry.sh
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
-    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 40m attempt 1.
-    timeout-minutes: 90
+    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
+    timeout-minutes: 100
     permissions:
       contents: read
       id-token: write
@@ -259,9 +259,9 @@ jobs:
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
-          # Refuse the infra retry after a 40m attempt 1, so attempt 2 (up to
+          # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
-          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"
+          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # Inference gateway BTs (#8280): the E2E test gateway URL (embeds
@@ -280,6 +280,9 @@ jobs:
           # repo secrets (not the prod site-deploy CLOUDFLARE_* secrets).
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.TEST_CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.TEST_CLOUDFLARE_API_TOKEN }}
+          # Dedicated, test-zone-scoped credential for per-run OpenBao tunnels (#10376).
+          CLOUDFLARE_TUNNEL_API_TOKEN: ${{ secrets.TEST_CLOUDFLARE_TUNNEL_API_TOKEN }}
+          CLOUDFLARE_TUNNEL_ZONE: ${{ vars.TEST_CLOUDFLARE_TUNNEL_ZONE }}
           # Human-like actor PATs (write / triage / outsider) for behaviour SCM ops.
           # Env names match repo secret names; consumption is driver/step work (#6027).
           TEST_ACTOR_WRITE_PAT: ${{ secrets.TEST_ACTOR_WRITE_PAT }}
@@ -317,6 +320,7 @@ jobs:
           E2E_GCP_SERVICE_ACCOUNT: ${{ secrets.E2E_GCP_SERVICE_ACCOUNT }}
           E2E_INFERENCE_GATEWAY_URL: ${{ secrets.E2E_INFERENCE_GATEWAY_URL }}
           E2E_INFERENCE_GATEWAY_TEST_KEY: ${{ secrets.E2E_INFERENCE_GATEWAY_TEST_KEY }}
+          CLOUDFLARE_TUNNEL_API_TOKEN: ${{ secrets.TEST_CLOUDFLARE_TUNNEL_API_TOKEN }}
         run: |
           exec /usr/bin/env -i \
             PATH=/usr/bin:/bin \
@@ -339,6 +343,7 @@ jobs:
             E2E_GCP_SERVICE_ACCOUNT="${E2E_GCP_SERVICE_ACCOUNT}" \
             E2E_INFERENCE_GATEWAY_URL="${E2E_INFERENCE_GATEWAY_URL}" \
             E2E_INFERENCE_GATEWAY_TEST_KEY="${E2E_INFERENCE_GATEWAY_TEST_KEY}" \
+            CLOUDFLARE_TUNNEL_API_TOKEN="${CLOUDFLARE_TUNNEL_API_TOKEN}" \
             /usr/bin/bash "${{ github.workspace }}/base-scripts/scripts/redact-behaviour-artifacts.sh"
 
       - name: Upload behaviour debug artifacts
@@ -372,7 +377,7 @@ jobs:
     environment: ${{ github.event_name == 'push' && 'forgejo-stage' || 'forgejo-dev' }}
     runs-on: ubuntu-24.04
     # Match behaviour-test's 45m attempt plus one bounded infrastructure retry.
-    timeout-minutes: 90
+    timeout-minutes: 100
     permissions:
       contents: read
     outputs:
@@ -410,7 +415,7 @@ jobs:
           GODOG_CONCURRENCY: "2"
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/forgejo-behaviour-artifacts
           # Keep a full second 45m attempt inside the job timeout.
-          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"
+          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
 
       - name: Check out redaction script from base branch
         if: always()
@@ -470,11 +475,11 @@ jobs:
     # Scalar form keeps default deployment: true so runs list under Environments.
     environment: ${{ github.event_name == 'push' && 'stage' || 'dev' }}
     runs-on: ubuntu-24.04
-    # 90m: one infra-classified retry via scripts/run-with-infra-retry.sh
+    # 100m: one infra-classified retry via scripts/run-with-infra-retry.sh
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
-    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 40m attempt 1.
-    timeout-minutes: 90
+    # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
+    timeout-minutes: 100
     permissions:
       contents: read
       id-token: write
@@ -571,9 +576,9 @@ jobs:
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/playback-artifacts
-          # Refuse the infra retry after a 40m attempt 1, so attempt 2 (up to
+          # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
-          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "2400"
+          INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # CF mint BT path: temp Worker deploy needs role PEMs + Cloudflare creds

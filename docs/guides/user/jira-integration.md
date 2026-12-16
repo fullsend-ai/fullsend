@@ -2,7 +2,10 @@
 
 > **Pre-alpha.** This feature is under active development and not ready for general use. If you're reading this, you're probably helping build it — thank you. Expect rough edges, breaking changes, and missing pieces.
 
-Connect fullsend to a Jira project so that Jira issue activity — comments, label changes — triggers the same agents that run on GitHub and GitLab.
+Connect fullsend to a Jira project so that Jira issue activity, such as an
+added label, starts the same agents that run on GitHub and GitLab. On Jira, a
+person asks for an agent by adding a label, not by commenting. See [Ask for an
+agent with a label](#ask-for-an-agent-with-a-label).
 
 > [!WARNING]
 > **Connect a private Jira project to a private repository.** A public
@@ -32,6 +35,59 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
 > [Private Jira projects need a private
 > repository](../infrastructure/private-repositories.md#private-jira-projects-need-a-private-repository).
 
+## Ask for an agent with a label
+
+On Jira, a person asks for an agent by adding a label to an issue, for
+example `fs:triage:ready` for the triage agent or `fs:code:ready` for the
+code agent. Triage also starts by itself when a person with triage access
+or above opens or edits an issue. See
+[ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md).
+
+Comments do not start agents on Jira, whether the code is hosted on GitHub or
+GitLab. This holds for every comment, new or edited:
+
+- A typed command such as `/fs-code` or `/fs-triage` starts nothing.
+- A custom agent's `trigger:` rule that reads comment text starts nothing.
+
+A comment stays part of the issue. An agent reads the issue's comments when
+it runs, so a comment can still give the agent context.
+
+GitHub and GitLab issues, pull requests and merge requests keep both ways to
+ask: typed commands such as `/fs-code` and labels start agents there.
+
+On Jira, a run removes the label that started it (see
+[The label that asks for a run comes off](#the-label-that-asks-for-a-run-comes-off)),
+so to ask again, add the label again. The person who adds the label must be
+allowed to ask for that agent. See
+[Actor role resolution](#actor-role-resolution).
+
+> **Upgrading:** typed commands no longer start agents from Jira issues.
+>
+> - A repository or custom agent that relies on typed commands on Jira needs
+>   a label trigger before it upgrades. The built-in triage and code agents
+>   match `fs:triage:ready` and `fs:code:ready` (see step 6 of the
+>   [Setup overview](#setup-overview)). A custom agent needs a harness
+>   `trigger:` that matches an added label. For an example, see
+>   [Letting the assignee start Code](#letting-the-assignee-start-code).
+> - `/fs-code --force` is not available from a Jira issue. When the code
+>   agent skips a run because a person's pull request is open, close that
+>   pull request and ask again. When it skips because the issue has child
+>   issues, ask for the code agent on the child issues instead. See
+>   [If the code agent skips the run](#if-the-code-agent-skips-the-run).
+> - `/fs-triage` no longer overrides a skip label such as `skip-triage` on
+>   Jira. To triage such an issue, remove every skip label from it, then add
+>   `fs:triage:ready`, removing it first if it is still on the issue.
+> - A comment an agent posts on a Jira issue can still say to type
+>   `/fs-code`, `/fs-code --force` or `/fs-triage`, for example one posted
+>   before the upgrade. On Jira, add the label instead. A harness registered
+>   with `source:` or composed with `base:` pins a fullsend-ai/agents commit
+>   and posts that commit's texts until you re-pin it with
+>   `fullsend agent update <name>`.
+> - When triage promotes an issue, it adds `fs:code:ready` from the poller's
+>   own account. This poller ignores the change. If other repositories
+>   poll the issue, check [how they recognize bots](#multi-repo-polling).
+>   To start the code agent, a person removes the label and adds it back.
+
 ## Setup overview
 
 1. **Create a dedicated Jira account** for fullsend and choose an API token
@@ -49,11 +105,12 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      `.fullsend/config.yaml`. The poller account then also needs the
      Browse users and groups global permission, but only if the lists name
      groups.
-   - **Project roles:** with no `jira` entry, every Jira event is authorized by
-     the actor's Jira project role; with an entry that sets no lists, slash
-     commands are. Reading project roles needs the **Administrators** project
-     role (Administer Projects). With `labels: project_roles`, label-added
-     events are too, and with no lists every event is. See
+   - **Project roles:** with no `jira` entry, every Jira event but a comment is
+     authorized by the actor's Jira project role. Reading project roles needs
+     the **Administrators** project role (Administer Projects). A `jira` entry
+     that does not select `labels: project_roles` never reads them. With
+     `labels: project_roles`, label-added events go through project roles,
+     and with no lists every event but a comment does. See
      [Keeping project roles](#keeping-project-roles-as-today).
 
    With no `jira` entry, label-added events also go through project roles, so
@@ -75,7 +132,9 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    translated, and refuses sources on Jira connections with any other name.
    `fullsend repos install` manages the scheduled workflow from effective Jira
    discovery: `tracker.jira.poll.enabled`, or a Jira entity source with
-   `discovery` enabled that an agent binds. Install rejects discovery through
+   `discovery` enabled (the default). The poller is an event poller, so a
+   Jira source does not need an `agents[].entities` binding; set
+   `discovery: false` on a source it must not poll. Install rejects discovery through
    a Jira connection other than `connections.jira` before any write.
 5. **Run `fullsend repos install`** with either `--jira-token` (and optional
    `--jira-email`) or `--jira-client-id` and `--jira-client-secret`. On GitHub,
@@ -102,10 +161,15 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
      `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth`. The shipped GitHub workflow
      passes its read-only job token to the poll step as `GH_TOKEN`. On GitLab,
      supply `GITHUB_TOKEN` as a CI/CD variable (see
-     [GitLab requirements](#requirements)). With no token, the lookup is
-     anonymous and shares GitHub's unauthenticated API rate limit with other
-     jobs using the same public IP address. A refused lookup fails the poll
-     before checkpoints advance.
+     [GitLab requirements](#requirements)). With no token, the ref is resolved
+     through git's smart-HTTP protocol (the ref advertisement `git ls-remote`
+     reads), which is not subject to GitHub's unauthenticated API rate limit
+     shared with other jobs using the same public IP address; the REST API is
+     tried only if that fails. With a token, the REST API is tried first and
+     git's protocol is the fallback, for example when the rate limit is
+     exhausted. Both lookups share a 30-second budget and never wait for a
+     rate limit to reset. If neither resolves the ref in that time, the poll
+     fails before checkpoints advance.
    - Every agent registered under `agents:` with a `source:` harness. An
      entry with a `source:` that has a built-in agent's name replaces that
      built-in.
@@ -123,14 +187,20 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
 
    | Built-in agent | Jira events its trigger matches | From |
    |---|---|---|
-   | triage | A `/fs-triage` comment from a human, the `ready-for-triage` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
-   | code | A `/fs-code` comment from a human, or the `ready-to-code` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
+   | triage | The `fs:triage:ready` label being added, or a human opening or editing an issue | The agents release that follows v0.49.0 |
+   | code | The `fs:code:ready` label being added | The agents release that follows v0.52.0 ([agents#1842](https://github.com/fullsend-ai/agents/pull/1842)) |
 
+   The versions above introduced the routes with the legacy names
+   `ready-for-triage` and `ready-to-code`. Canonical `fs:*` names require
+   the compatibility readers described in [Migrating agent labels](migrating-agent-labels.md).
+   Both names remain accepted after that upgrade.
+
+   A comment starts no agent on Jira, typed command or not. See
+   [Ask for an agent with a label](#ask-for-an-agent-with-a-label).
    The actor still needs the role the agent requires. See
    [Actor role resolution](#actor-role-resolution). The built-in prioritize
-   agent is not dispatched from Jira: a `/fs-prioritize` comment on a Jira
-   issue produces no dispatch, because prioritize has no Jira support yet
-   ([#2266](https://github.com/fullsend-ai/fullsend/issues/2266)). Review,
+   agent is not dispatched from Jira, because prioritize has no Jira support
+   yet ([#2266](https://github.com/fullsend-ai/fullsend/issues/2266)). Review,
    fix and retro do not run from Jira events either: see
    [How it works](#how-it-works). An agent you register with a `source:` is
    considered whatever its name, so a custom harness with a valid Jira
@@ -146,10 +216,10 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    replaces the built-in, which is then not fetched). The
    same holds when it cannot resolve or load any other selected, enabled
    agent. The failure happens before any checkpoint advances, so the next
-   run tries again. When a cycle selects issues but no agent matches a
-   `/fs-*` command or a label change on them, it logs a
-   `jira-poll: selected N issue(s) but no agent matched` warning. Ordinary
-   comments never trigger it. That
+   run tries again. When a cycle serves issues but no agent matches a
+   label change on them, it logs a
+   `jira-poll: served N issue(s) but no agent matched` warning. Comments,
+   typed commands included, never trigger it. That
    warning names each event and the agents considered. See
    [Troubleshooting](#troubleshooting).
 
@@ -176,12 +246,12 @@ Connect fullsend to a Jira project so that Jira issue activity — comments, lab
    > A harness you registered with `source:` that points at a default
    > harness, or composes it with `base:`, and sets no trigger of its own
    > inherits the default trigger when you re-pin its ref to a release that
-   > ships one. For code (from the agents release that follows v0.52.0), a
-   > `/fs-code` comment or an added `ready-to-code` label on a Jira issue then
-   > dispatches it. For triage (from the agents release that follows
-   > v0.49.0), every Jira issue that a person with triage access or above
-   > opens or edits dispatches triage, not only
-   > `/fs-triage`, and on GitHub an entry registered under another name, such
+   > ships one. For code (from the agents release that follows v0.52.0), an
+   > added `fs:code:ready` label on a Jira issue then dispatches it. For
+   > triage (from the agents release that follows v0.49.0), every Jira issue
+   > that a person with triage access or above opens or edits dispatches
+   > triage, not only an added `fs:triage:ready` label, and on GitHub an
+   > entry registered under another name, such
    > as `my-triage`, is dispatched on every issue a person opens or edits.
    > Set your own trigger to keep a narrower one.
    > On Jira, an issue opener or editor gets triage access or above from the
@@ -197,38 +267,52 @@ A scheduled GitHub Actions workflow runs `fullsend poll --input-driver jira-poll
 1. Queries Jira for recently updated issues in your project.
 2. Detects new comments and label changes since the last poll.
 3. Converts each change to a [NormalizedEvent](../../normative/normalized-event/v1/) — the forge-neutral event struct that all input drivers (GitHub, GitLab, Jira) produce.
-4. Routes through the standard agent routing rules.
-5. Writes dispatch records that trigger agent workflows, or, for a GitLab target, starts the agent pipelines directly.
+4. Routes through the standard agent routing rules. On Jira, a comment
+   starts no agent. One poll cycle starts at most one run per agent for an
+   issue, even when several of the issue's changes match that agent.
+5. On GitHub, sends each dispatch record as a `workflow_dispatch` event.
+   The run it starts checks the record and starts the agent. On the
+   [matrix path](#scheduled-workflow), the poll writes the records for the
+   workflow's dispatch job. For a GitLab target, the poll starts the
+   agent pipelines directly.
 
 For architectural details on the polling protocol, see [Architecture](../../architecture.md#agent-dispatch-and-coordination-layer).
 
-The same conventions work across forges:
+On Jira, these actions start the built-in agents (see
+[Ask for an agent with a label](#ask-for-an-agent-with-a-label)):
 
 | Jira action | Agent triggered |
 |---|---|
-| Comment starting with `/fs-triage` | triage |
-| Comment starting with `/fs-code` | code |
-| Label `ready-to-code` added | code |
+| Label `fs:triage:ready` added | triage |
+| A person with triage access or above opens or edits an issue | triage |
+| Label `fs:code:ready` added | code |
 
 After the code agent has opened a pull request or merge request, see
 [Changing direction after a pull request
-exists](#changing-direction-after-a-pull-request-exists) before you comment
-`/fs-code` again.
+exists](#changing-direction-after-a-pull-request-exists) before you ask for
+the code agent again.
 
-A slash command is only recognized as the **first token of the comment's first
-line**. The rest of that line is recorded in the normalized event as
-`transition.comment.instruction`. Later lines are not part of it. No built-in
-agent that runs from Jira reads that field: only the fix agent receives an
-instruction today, parsed from the `/fs-fix` comment on the pull or merge
-request, and fix does not run from Jira events. The built-in triage and code
-agents instead read the Jira issue and its comments through the read-only Jira
-provider (`jira-ro`). So the whole comment, including any lines after the
-command, reaches them as part of the issue context, together with every other
-comment on the issue. A custom agent's `trigger` can test
-`event.transition.comment.instruction`.
-A command buried mid-sentence ("please /fs-triage this") or on a later line does not trigger. Slash commands follow the `/fs-{agent}` pattern for stages that can legitimately run against a bare Jira issue. `review`, `fix`, and `retro` are **not** among them: per the [jira-poll adapter spec](../../normative/normalized-event/v1/jira-poll-adapter.md#state), those stages are change-proposal-scoped (they act on an existing PR) and harness CEL triggers for them MUST require `entity.kind == 'change_proposal'` — which a Jira issue comment alone never has. A `/fs-review` comment on a Jira issue is not expected to dispatch anything.
+The built-in triage and code agents read the Jira issue and its comments
+through the read-only Jira provider (`jira-ro`) when they run. So every
+comment on the issue reaches them as part of the issue context, even though
+no comment starts a run.
 
-Comments and changelog entries from the **authenticated poller account** are classified as `actor.kind: bot` and do not dispatch agents. The poller learns that identity from Jira's `/myself` endpoint during the auth preflight, so a dedicated regular Atlassian account (plain display name, `accountType: atlassian`) is recognized without renaming it or adding display-name heuristics. This is the invariant that a mutation performed by fullsend — applying `needs-info`, posting a triage comment, writing a run-status update — cannot trigger the same agent again. Human comments, including `/fs-triage`, still dispatch. Filtered self-authored events still advance the per-issue checkpoint, so they are not reconsidered on the next poll.
+`review`, `fix`, and `retro` do not run from Jira events: per the
+[jira-poll adapter spec](../../normative/normalized-event/v1/jira-poll-adapter.md#state),
+those stages are change-proposal-scoped (they act on an existing PR) and
+harness CEL triggers for them MUST require
+`entity.kind == 'change_proposal'`, which a Jira issue event never has.
+
+### How the poller recognizes bots
+
+Comments and changelog entries from the **authenticated poller account** are
+classified as `actor.kind: bot` and do not dispatch agents. The poller learns
+that identity from Jira's `/myself` endpoint during the auth preflight, so a
+dedicated regular Atlassian account (plain display name,
+`accountType: atlassian`) is recognized without renaming it or adding
+display-name heuristics. When the poller's account adds `fs:triage:needs-info`,
+posts a triage comment or updates a run's status, the poller ignores its own
+changes and advances the issue's checkpoint past them.
 
 The poller also classifies an actor as a bot, and drops its events, when
 either of these holds:
@@ -240,7 +324,7 @@ either of these holds:
   followed by a closing `]`. `Release Bot`, `ci-bot`, `[automation]` and
   Atlassian's `Automation for Jira` match. `Dependabot` and `Marbot` do not.
   A person whose display name matches is treated as a bot too, so their
-  comments and label changes do not dispatch.
+  label changes, and the issues they open or edit, do not dispatch.
 
 ### Route by issue type
 
@@ -326,35 +410,101 @@ skills to read the token file, is tracked in
 [fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
 
 Use the same Jira account for the poller, status notifications, and agent
-result writes. The poller treats only its own account as a bot, so writes from
-another account dispatch agents again. If the token belongs to a person:
+result writes. A different account can trigger agents unless the poller
+[recognizes it as a bot](#how-the-poller-recognizes-bots). If the token
+belongs to a person:
 
-- That person's own comments and label changes never dispatch agents,
-  including their `/fs-triage` and `/fs-code` commands.
+- That person's own label changes, and the issues they open or edit, never
+  dispatch agents.
 - Jira history and comments cannot tell what the person did from what
   fullsend did, because both appear under the person's name.
 - The poller runs with every Jira permission the person holds, not only the
   ones it needs, and stops working if the person leaves or loses access.
 
+### The label that asks for a run comes off
+
+When a person adds a label that starts an agent, fullsend removes that label
+from the issue as the run starts, before the agent works
+([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). To ask
+for the agent again, add the label again, removing it first if the issue still
+has it.
+
+When the person who adds the label may not start any of the agents it
+matches (see [Actor role resolution](#actor-role-resolution)), fullsend
+refuses the request: the poll step removes the label and logs
+`WARNING: <account ID> may not start <agents>, so label "<label>" is not on <KEY>`.
+Ask someone who may start that agent to add the label.
+
+- Only that label comes off, and other labels stay. When a run starts, the
+  [run label](#tracking-runs-with-an-optional-label) stays too, even when it
+  has the same name.
+- A run started by opening or editing an issue removes no label.
+- If a harness trigger matches any added label, or any name that starts with
+  a prefix, each label it matches comes off. Name each label exactly in a
+  trigger, as `event.transition.label.name == "fs:code:ready"` does.
+- The label comes off even when the run then stops without changes, for
+  example when the code agent [skips the run](#if-the-code-agent-skips-the-run).
+  Fix the cause, then add the label again.
+- The poller ignores labels added by its own account, Jira apps and accounts
+  whose display names [match the bot rules](#how-the-poller-recognizes-bots).
+  Another repository's fullsend account can look like a person to this
+  poller. See [Multi-repo polling](#multi-repo-polling).
+- A label stays on when no agent's trigger matches it or when the kill
+  switch is on as fullsend handles the request.
+- fullsend answers only the last change of a label. If the label changes
+  again after a refused request, fullsend leaves it as it is, and an add
+  that comes later is a new request.
+- The label of a refused request also stays on when the issue moves to a
+  project the poll does not read, when the issue's history is too long to
+  read in full, or when the trigger of an agent the person may start fails
+  to evaluate. The poll log says why. If a trigger fails, fix it, then
+  remove the label and add it again.
+- If fullsend cannot remove the label, the run or the poll step logs a
+  warning and carries on.
+  A label left on the issue starts no second run: the poller reacts to a label
+  being added, not to a label being present.
+
+> **Upgrading:** Fullsend now removes the label that started a Jira run, and
+> the label of a request it refuses.
+>
+> - **Who is affected:** repositories that start Jira agents by adding a
+>   label.
+> - **Before you upgrade fullsend:** if a harness registered with `source:`
+>   or composed with `base:` pins a fullsend-ai/agents commit of the code
+>   agent, re-pin it with `fullsend agent update <name>` to a version whose
+>   code skill accepts a label-started Jira run without the `fs:code:ready`
+>   label. Otherwise a code run can stop without changes.
+> - **Shared projects.** If each issue belongs to one repository, [scope
+>   each poll query](#multi-repo-polling) before upgrading. Otherwise one
+>   repository can remove a label that another still needs to find the issue.
+>   Upgrade all repositories that poll the same issues and
+>   update any pinned code agents before any repository starts removing
+>   labels. Pause polling during the upgrade if needed. The code skill in
+>   `fullsend-ai/agents` v0.59.0 can stop without a commit if another repo
+>   removes the legacy `ready-to-code` label and the skill sees no other
+>   sign that triage finished.
+>   Check that the harness sets `CODE_STARTED_BY_LABEL=true` for Jira label
+>   requests and that the skill accepts that signal.
+> - **Queries:** a poll query or JQL filter that selects issues by the label
+>   that starts a run no longer finds an issue once its run starts or the
+>   request is refused. To find issues an agent has worked on, use the
+>   [run label](#tracking-runs-with-an-optional-label).
+
 ### Labels present when an issue is created
 
-A label-added trigger, such as the code agent's `ready-to-code`, does not fire
+A label-added trigger, such as the code agent's `fs:code:ready`, does not fire
 for an issue that was created with the label already applied. The poller
 builds `label_changed` events from the issue's changelog, and Jira records no
 changelog entry for labels set at creation. On an issue's first poll, the
 poller instead emits a single `opened` event with the reporter as the actor
 and the issue's current labels in `state.labels`. It does this only when the
-issue was created within the 24-hour backfill window (see
+issue was created within the backfill window, 24 hours by default (see
 [Poll coordination](#poll-coordination)). The default triage trigger matches
 that `opened` event. The default code trigger does not.
 
-To start the code agent on such an issue, do one of the following:
-
-1. Comment `/fs-code` on the issue.
-2. Remove the `ready-to-code` label, then add it again.
-
-The person who comments or re-adds the label needs the role the code agent
-requires, as for any other trigger. See
+To start the code agent on such an issue, remove the `fs:code:ready` label,
+then add it again. The person who re-adds the label must be allowed to ask
+for the code agent, as for any other label. See
 [Actor role resolution](#actor-role-resolution).
 
 ### Changing direction after a pull request exists
@@ -367,10 +517,10 @@ request" for "pull request".
 | You want to | Do this | Result |
 |---|---|---|
 | Adjust the pull request you have | Comment `/fs-fix <instruction>` on the pull request | The fix agent pushes new commits to the same pull request |
-| Throw the work away and build from the edited Jira issue | Wait for the code run to end, close the pull request, then comment `/fs-code` on the Jira issue | The code agent opens one new pull request |
-| Run the code agent after it skipped the run | Comment `/fs-code --force` on the Jira issue (GitHub only; [GitLab route](#if-the-code-agent-skips-the-run)) | The code agent runs despite an open human pull request or child issues |
+| Throw the work away and build from the edited Jira issue | Wait for the code run to end, close the pull request, then add the `fs:code:ready` label to the Jira issue again, removing it first if the issue still has it | The code agent opens one new pull request |
+| Run the code agent after it skipped the run | Remove the cause of the skip, then ask again. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) | The code agent runs on the issue, or on its child issues |
 
-Do not comment `/fs-code` again while the pull request is still open. See
+Do not ask for the code agent again while the pull request is still open. See
 [If you rerun without closing the pull
 request](#if-you-rerun-without-closing-the-pull-request) for what happens.
 
@@ -399,13 +549,13 @@ run for the same issue, whether that run is queued or already working. The
 cancelled run's work is lost. Runs of other agents, such as triage, do not
 cancel it. On a GitLab target, the new run waits for the earlier one.
 
-So before you comment `/fs-code` or re-add the label, read the **newest**
+So before you re-add the `fs:code:ready` label, read the **newest**
 run-status comment on the Jira issue. An older "Started" comment can stay on
 the issue after its run has ended.
 
 | Newest run-status comment starts with | Meaning |
 |---|---|
-| `🤖 Code · Started` | The run is in progress. A new `/fs-code` cancels it |
+| `🤖 Code · Started` | The run is in progress. A new code request cancels it |
 | `🤖 Finished Code` | The run has ended, whatever the result |
 | `🤖 Code · ⚠ Cancelled` or `🤖 Code · ❌ Terminated` | The run was stopped. It has ended |
 
@@ -421,13 +571,8 @@ the pipeline in GitLab.
    ended](#check-whether-a-code-run-has-ended). The newest run-status comment
    on the Jira issue must not start with `🤖 Code · Started`.
 2. Close the pull request.
-3. Comment on the Jira issue:
-
-   ```text
-   /fs-code
-   ```
-
-   Removing the `ready-to-code` label and adding it again starts a run too.
+3. On the Jira issue, add the `fs:code:ready` label. If the issue still has
+   it, remove it first.
 4. Wait for the code agent's comment on the Jira issue. It now carries the URL
    of the new pull request.
 
@@ -460,8 +605,8 @@ comment nor the run log names the blocking commit yet
 the pull request's commit list for a commit that is not the code agent's.
 
 You cannot choose the outcome. To adjust the pull request, comment `/fs-fix`
-on it. To start over, close the pull request, then comment `/fs-code` on the
-Jira issue again.
+on it. To start over, close the pull request, then add the `fs:code:ready` label to
+the Jira issue again, removing it first if the issue still has it.
 
 #### If the code agent skips the run
 
@@ -473,34 +618,29 @@ comment on the Jira issue:
 | `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Pull requests written by bots, including the code agent's own, do not count |
 | `<KEY> has child issues — skipping automated implementation.` | The issue has child issues, open or closed. Subtasks do not count, so an issue split into subtasks still runs |
 
-To run the code agent anyway, comment on the Jira issue:
+`/fs-code --force` is not available from a Jira issue (see
+[Ask for an agent with a label](#ask-for-an-agent-with-a-label)). Remove the
+cause of the skip instead:
 
-```text
-/fs-code --force
-```
-
-Put `--force` directly after `/fs-code` on the first line of the comment. It
-is ignored anywhere else. A run started by the `ready-to-code` label has no
-comment, so it cannot be forced.
-
-The forced run then behaves like any code run: a `🤖 Code · Started` comment
-appears on the Jira issue, and the code agent comments with the pull request
-URL when it is done.
-
-On a GitLab target, `--force` does nothing yet
-([#9187](https://github.com/fullsend-ai/fullsend/issues/9187)). Until that is
-fixed, remove the cause of the skip:
-
-- **Open merge request by a person:** close it, or edit its title and
-  description so they no longer name the issue key. Then comment `/fs-code`.
-- **Child issues:** run the code agent on the child issues.
+- **Open pull request by a person:** close it, or edit its title and
+  description so they no longer name the issue key. Then add the
+  `fs:code:ready` label to the Jira issue again, removing it first if the
+  issue still has it.
+- **Child issues:** ask for the code agent on the child issues instead, by
+  adding `fs:code:ready` to each of them.
 
 On GitLab, a merge request counts as bot-written when its author's username
 starts with `fullsend`, or ends in `[bot]` or `_bot`.
 
 ## Event semantics — input only
 
-The `event_type` field in dispatch records (e.g. `"comment_added"`, `"label_changed"`) describes the Jira-side activity that **triggered** the dispatch — it is an **input** event, not a description of what the agent will do. When you see `event_type: "comment_added"` in `dispatches.json`, it means "a comment was added to a Jira issue, and that comment matched a routing rule." It says nothing about the agent's output.
+The `event_type` field in dispatch records describes the Jira-side activity
+that **triggered** the dispatch — it is an **input** event, not a description
+of what the agent will do. It holds the event's `source.raw_type`:
+`"changelog"` for a change in the issue's history, such as an added label, and
+`"issue"` for a newly opened issue. When you see `event_type: "changelog"` in
+`dispatches.json`, it means "the Jira issue's history recorded a change, and
+that change matched a routing rule." It says nothing about the agent's output.
 
 For a Jira-sourced run, `fullsend run` exports the tracker-independent `FULLSEND_WORK_ITEM_SOURCE` (`jira`), `FULLSEND_WORK_ITEM_KEY` (for example `PROJ-123`), and `FULLSEND_WORK_ITEM_URL` variables from the normalized event, replacing any inherited values, and clears `ISSUE_NUMBER` because a Jira key has no GitHub or GitLab issue number. The run fails closed, rather than guessing an identity, when the dispatch payload declares Jira but its key or URL is missing or malformed. Harness scripts that handle Jira work items should read the `FULLSEND_WORK_ITEM_*` variables instead of `ISSUE_NUMBER`.
 
@@ -520,19 +660,21 @@ With a [`connections.jira`](../../reference/config-reference.md#connections)
 entry instead of `tracker.jira`, set the label as
 `connections.jira.jira_agent_start_label`. It behaves the same way.
 
-`tracker.jira.run_label` has no default. Omit it or set it to `""` to disable
-label writes; Jira-sourced runs log that labeling was skipped. A configured
-name must not contain whitespace or control characters. Configuration validation
-rejects invalid names. If an invalid name reaches runtime, labeling logs a
-warning and is skipped; Jira runs and polling continue. The setting applies to
+`tracker.jira.run_label` has no default. Omit it or set it to `""` to turn off
+the run label; Jira-sourced runs log that it was skipped. A configured name
+must not contain whitespace or control characters. Configuration validation
+rejects invalid names. If an invalid name reaches runtime, the run label is
+skipped with a warning; Jira runs and polling continue. The setting applies to
 all Jira-sourced agents, so choose a role-appropriate name for your repository.
 
 The runner adds the label alongside the start-status notification, before
 sandbox setup, even when status comments are disabled. It remains on failed
-or cancelled runs. Existing labels are preserved, and an issue already carrying
-it receives no label update. A failed label read or write produces a warning
-and does not fail the run. **Edit Issues**, already in the bot's minimum
-permission set, covers the write.
+or cancelled runs. Other labels stay, except the label that asked for the run
+(see [The label that asks for a run comes
+off](#the-label-that-asks-for-a-run-comes-off)). Adding the run label sends no
+update when the issue already has it. A failed label read or write produces a
+warning and does not fail the run. **Edit Issues**, already in the bot's
+minimum permission set, covers the write.
 
 Use `labels = "fs-code-agent"` in JQL to find these issues. Choose a label
 that does not collide with your poll query's trigger or exclusion labels.
@@ -547,7 +689,7 @@ For a Jira-sourced run, `fullsend run` also sets two Jira URLs and the Jira acco
 | Variable | Value |
 |---|---|
 | `JIRA_BASE_URL` | The `base_url` of `connections.jira` (or `tracker.jira.base_url`). It replaces any inherited value, such as the `JIRA_BASE_URL` repository variable or the `jira_base_url` dispatch input, so config is the only source. |
-| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `connections.jira.api_url` (or `tracker.jira.api_url`; default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. |
+| `JIRA_API_URL` | The per-site API gateway base `{api_url}/ex/jira/{cloudId}`, with no trailing slash, where `api_url` is `connections.jira.api_url` (or `tracker.jira.api_url`; default `https://api.atlassian.com`). It is the same base fullsend's own Jira client uses, and the cloud ID is discovered the same way, from `{base_url}/_edge/tenant_info`. `fullsend` commands that the run's scripts start, such as `fullsend issues post-comment` in a post-script, reuse this cloud ID instead of looking it up again, but only when `JIRA_BASE_URL` and the gateway match the configured connection. |
 | `JIRA_USER_EMAIL` | The trimmed `FULLSEND_JIRA_EMAIL`, or empty when that secret is unset or blank. A set value selects Basic auth for a bot account's token; an empty value selects Bearer auth for a service account's token. It replaces any inherited value. |
 
 The built-in agents send Jira REST calls to `${JIRA_API_URL:-${JIRA_BASE_URL}}/rest/api/3/...`. Because `fullsend run` always sets `JIRA_API_URL` for a Jira-sourced run that starts, those calls go through the gateway, which accepts a service account's scoped token and an OAuth 2.0 access token; a bot user's classic token has been observed to work there too, though Atlassian does not promise it.
@@ -557,11 +699,11 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 | Case | Result |
 |---|---|
 | Discovery succeeds | The variables are set; the run continues |
-| Discovery fails or times out (10-second limit) | The run stops; the error names the site URL |
+| Discovery fails or times out | The run stops; the error names the site URL. A dropped connection, a timeout, a rate limit or a server error is first retried, up to five attempts within about a minute |
 | `fullsend run --offline` | The run stops: the gateway address needs a network lookup |
 | `connections.jira` (or `tracker.jira`) connection settings missing or invalid (for example `base_url` or `api_url` not `https`, or with credentials, a query, or a fragment) | The run stops; the URL is never printed |
 
-Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). On a GitHub- or GitLab-sourced run, fullsend leaves them as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
+Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). The one exception is a forge-originated overlay that files results in Jira, such as the [retro overlay](#retro-proposals-in-jira): it may reference `${JIRA_BASE_URL}`, which dispatch supplies from the repository variable or the `jira_base_url` input when either holds a non-empty value (see [Retro proposals in Jira](#retro-proposals-in-jira) for the resolve step), and may map `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL` for a bot user. On that run fullsend does not set `JIRA_API_URL` or `JIRA_USER_EMAIL` itself, so an unmapped `${JIRA_API_URL}` or `${JIRA_USER_EMAIL}` stays unset. On a GitHub- or GitLab-sourced run, fullsend leaves these variables as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
 
 For sandboxed use, the network profile must allow the gateway host. The built-in agents' `jira-ro` provider profile allows `api.atlassian.com`. The legacy `atlassian-cloud` profile below allows only `*.atlassian.net`, so it serves bot-user calls to the site URL only.
 
@@ -580,8 +722,10 @@ run-status updates.
 | triage | The triage comment, label and component updates, and close actions as Jira transitions | No code artifacts |
 | code | A short code-stage update with the URL of the created or updated PR (GitHub target) or MR (GitLab target) | Branch, commits, PR or MR, review, and merge |
 
-Review, fix, and retro act on pull or merge request events on the code host and
-do not write to Jira.
+Review and fix act on pull or merge request events on the code host and do
+not write to Jira. Retro also starts from a code-host event, but it can file
+its proposals in Jira when the repository opts in with `FULLSEND_TRACKER=jira`;
+see [Retro proposals in Jira](#retro-proposals-in-jira).
 
 The post-scripts write to the issue at `FULLSEND_WORK_ITEM_URL`. Triage stops
 before any write if `FULLSEND_WORK_ITEM_KEY` does not match that URL, or if an
@@ -594,7 +738,9 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   `Duplicate`, `Won't Do`, and `Obsolete`). Override them in a harness if your
   Jira workflow uses different names. Custom agents can use the shared
   [`fullsend issues transition`](issues-commands.md#fullsend-issues-transition)
-  command to discover and apply Jira transitions.
+  command to discover and apply Jira transitions. Pass `--if-issue-type Bug,Story`
+  to limit a transition to those issue types. Other issue types produce a
+  successful skip without a status change or comment.
 - **Updates Jira cannot apply:** triage lists them under **Not applied in
   Jira** in its comment instead of dropping them. This covers a label add for
   a label not used anywhere on the Jira site (triage does not create new
@@ -617,14 +763,15 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   optional `FULLSEND_JIRA_EMAIL`, the same account the poller classifies as
   `actor.kind: bot`, so they do not dispatch agents again. See
   [How it works](#how-it-works).
-- **Credentials:** the triage and code harnesses map `FULLSEND_JIRA_TOKEN` and
-  `FULLSEND_JIRA_EMAIL` in `env.runner` for runner-side scripts only.
+- **Credentials:** the triage and code harnesses map `JIRA_TOKEN` and
+  `JIRA_USER_EMAIL` in `env.runner` for runner-side scripts only, expanding
+  from `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`.
   The `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` on the host, and the
   sandbox gets the provider's placeholder, not the real token.
 
 When the code agent makes no PR or MR, or the run fails, no code-stage result
 is written to Jira. Run-status updates and a configured run label may already
-have been applied.
+have been applied, and the label that asked for the run may already be gone.
 
 Custom agents can use `fullsend issues post-comment --tracker jira` to post
 results back to Jira, and `fullsend issues create --tracker jira` to create
@@ -645,8 +792,8 @@ implementation
   for a [dedicated non-human account](#use-a-dedicated-account-for-the-poller)
   with the [minimum Jira permissions](#minimum-jira-permissions). That is
   usually the **Developers** project role. The **Administrators** role is
-  needed only when project roles are used: with no `jira` entry, for slash
-  commands when the `jira` entry sets no lists, or for `labels: project_roles`.
+  needed only when project roles are used: with no `jira` entry, or with
+  `labels: project_roles`.
 
 ## Credential setup
 
@@ -695,15 +842,19 @@ optional email or the OAuth client ID and secret. They take the Jira site and
 API gateway from `tracker.jira` in `.fullsend/config.yaml`. `fullsend repos
 install --jira-token --jira-email` or `--jira-client-id --jira-client-secret`
 writes the selected credentials for repositories whose effective Jira
-discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a bound Jira
+discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira
 entity source has `discovery` enabled).
 
 `fullsend run` uses the `FULLSEND_JIRA_*` credentials for Jira status updates.
 It does not pass them to host-side pre/post/validation scripts by default. A
 harness whose scripts call Jira must declare their credentials under
-`env.runner` (for example `FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`). The built-in triage
-and code harnesses do this in their Jira overlays, so their post-scripts can
-write results to the Jira issue. See
+`env.runner` under the names the scripts read: `JIRA_TOKEN`, which expands from
+`FULLSEND_JIRA_TOKEN`, and optionally `JIRA_USER_EMAIL`, which expands from
+`FULLSEND_JIRA_EMAIL` (for example `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`).
+Mapping the `FULLSEND_` name alone does not authenticate a script, because the
+host-side scripts pass only `JIRA_TOKEN` to their auth selector. The built-in
+triage and code harnesses map `JIRA_TOKEN` in their Jira overlays, so their
+post-scripts can write results to the Jira issue. See
 [Harness reference § `env.runner`](../../reference/harness-reference.md#field-details).
 
 ### Jira repository secrets in agent runs
@@ -733,23 +884,60 @@ Host-side scripts receive them only when the harness declares them in
   auth; a token with an email selects bot-user Basic auth. The client ID and
   secret select OAuth 2.0 client-credentials auth.
 - **Declaring them in a harness.** Host-side scripts do not inherit either
-  variable from the `fullsend run` environment. A harness whose scripts call
-  Jira declares both:
+  credential from the `fullsend run` environment. A harness whose scripts call
+  Jira declares both under the names the scripts read:
 
   ```yaml
   env:
     runner:
-      FULLSEND_JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
-      FULLSEND_JIRA_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+      JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+      JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
   ```
 
   The email reference does not fail validation when the secret is absent.
-  The entry is dropped instead, so the script sees no `FULLSEND_JIRA_EMAIL`.
-  A missing `FULLSEND_JIRA_TOKEN` still fails the run when the harness
-  references it. A harness may also declare `FULLSEND_JIRA_CLIENT_ID` and
-  `FULLSEND_JIRA_CLIENT_SECRET`. These are optional in the same way, and with
-  client credentials set, `FULLSEND_JIRA_TOKEN` is optional too. One harness
-  can therefore declare both credential types.
+  The entry is dropped instead, so the script sees no `JIRA_USER_EMAIL`.
+  `FULLSEND_JIRA_TOKEN`, and so the `JIRA_TOKEN` mapping that expands from it,
+  is required on a Jira-originated run and on a retro run whose
+  `ORIGINATING_URL` is a Jira issue URL, because retro posts its summary back
+  to that issue. A Jira issue URL alone does not require credentials for
+  other roles. If neither condition applies and the harness does not opt in
+  to Jira filing, the repository can run the agent without the credential
+  (#9860). The mapping then expands empty and is dropped. A harness that sets
+  `FULLSEND_TRACKER: jira` asks to file results in Jira and makes the token
+  required again, so a missing credential fails validation before the
+  pre-script instead of starting a run that cannot post. A harness may also
+  declare `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. These
+  are optional in the same way, and with the complete client-credential pair
+  mapped, `FULLSEND_JIRA_TOKEN` is optional on every run; one half of the pair
+  cannot mint an access token and does not make the token optional. One
+  harness can therefore declare both credential types. A
+  `FULLSEND_TRACKER: jira` opt-in must carry a complete credential set the
+  scripts can read — a non-empty `JIRA_TOKEN` mapping, or both
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` — so an
+  OAuth-only overlay with neither configured, or an overlay that relies on a
+  credential present only in the `fullsend run` process environment, fails
+  before the pre-script instead of starting and then exiting. The opt-in is
+  either a `FULLSEND_TRACKER: jira` declared in `env.runner` (or the
+  deprecated top-level `runner_env`), which always counts, or one inherited
+  from the environment the scripts receive, such as a GitLab project CI/CD
+  variable. An inherited opt-in counts only when the harness also maps a Jira
+  credential under `env.runner`: an entry for `JIRA_TOKEN`,
+  `FULLSEND_JIRA_CLIENT_ID`, or `FULLSEND_JIRA_CLIENT_SECRET`. A harness that
+  maps no Jira credential is not gated by an inherited
+  `FULLSEND_TRACKER=jira`, so a workflow- or GitLab-project-level variable
+  does not make the token required for an unrelated agent. A
+  `FULLSEND_JIRA_TOKEN` entry on its own does not satisfy it: the host-side
+  scripts pass only `JIRA_TOKEN` to their auth selector, so an overlay must map
+  `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`. The one exception is
+  `RETRO_MODE: summary_only` on a run that originates from the forge: it files
+  no issue and skips every Jira requirement, so it needs no credential. The
+  exemption is scoped to the retro harness role (`role: retro`, the field
+  dispatch keys its Jira credential forwarding on), so a custom retro harness
+  under another name gets it and an agent named `retro` under another role
+  does not. A run that started from a Jira issue — a Jira-originated run, or
+  one whose
+  `ORIGINATING_URL` is a Jira issue URL — still posts its summary back to that
+  issue, so the credential stays required even in `summary_only`.
 - **Breaking change: sandbox-bound expansion.** On every forge:
   - **What changed:** `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}`
     references in `env.sandbox`, expanded `host_files` content,
@@ -789,6 +977,125 @@ In their Jira overlays, the built-in triage and code harnesses set
 `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"` under `env.runner`, because their
 post-scripts read the `JIRA_*` names. Their `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` for the sandbox
 (see [Sandbox credentials and network access](#sandbox-credentials-and-network-access)).
+
+### Retro proposals in Jira
+
+Retro starts from a code-host event (a closed PR/MR or `/fs-retro`) but can
+file its validated proposals in Jira instead of the forge. The destination is
+a harness configuration, not a dispatch trigger: add a `base:` overlay to the
+retro harness with `FULLSEND_TRACKER: jira`, `RETRO_JIRA_PROJECT`, and the
+Jira credential mapping. Set `FULLSEND_TRACKER: jira` only when the
+repository has a complete Jira credential: that opt-in makes `fullsend run`
+require a `JIRA_TOKEN` mapping, or both `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`, and refuse a run without them before the
+pre-script starts. A repository without the overlay runs retro exactly as
+before. `RETRO_MODE: summary_only` is the exception, and only on a run that
+originates from the forge: that mode files no issue and the retro scripts
+skip every Jira requirement, so `fullsend run` does not require a credential
+for it, and the overlay's `${JIRA_BASE_URL}` reference resolves empty there
+instead of failing validation (see the `JIRA_BASE_URL` row below). The
+exemption follows the harness `role:` — the field dispatch keys its Jira
+credential forwarding on, so a custom retro harness under `role: retro` is
+exempt whatever its name, and an agent named `retro` registered under
+another role is not. A run that started from a Jira issue (a
+Jira-originated run, or a manually
+dispatched one whose `ORIGINATING_URL` is a Jira issue URL) still needs a
+credential in `summary_only`, because its summary is posted back to the
+Jira issue.
+
+The overlay maps the credentials under the names the retro scripts read:
+
+```yaml
+env:
+  runner:
+    FULLSEND_TRACKER: jira
+    RETRO_MODE: all
+    RETRO_JIRA_PROJECT: PROJ
+    JIRA_BASE_URL: "${JIRA_BASE_URL}"
+    JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"
+    # Bot user only. Omit for a service-account token (Bearer auth).
+    JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"
+    # The retro scripts read tracker.jira (site, project, gateway) from here.
+    FULLSEND_DIR: "${FULLSEND_DIR}"
+    # Instead of the token, map both client credentials under their
+    # FULLSEND_ names — jira_auth_select reads those, not a JIRA_CLIENT_ID
+    # alias:
+    # FULLSEND_JIRA_CLIENT_ID: "${FULLSEND_JIRA_CLIENT_ID}"
+    # FULLSEND_JIRA_CLIENT_SECRET: "${FULLSEND_JIRA_CLIENT_SECRET}"
+```
+
+A mapping of `FULLSEND_JIRA_TOKEN` on its own does not authenticate the
+pre-script, because the scripts pass only `JIRA_TOKEN` to their auth
+selector. A repository without the credential that keeps the overlay can set
+`RETRO_MODE: summary_only` to post the forge summary without filing issues:
+on a forge-originated run in that mode, both the credential mapping and the
+`${JIRA_BASE_URL}` reference resolve empty instead of failing validation.
+
+**GitHub Actions upgrade note:** The reusable dispatch workflow previously
+forwarded Jira secrets to matrix jobs only for Jira-originated events. It
+now also forwards the four optional `FULLSEND_JIRA_*` secrets below as
+action inputs to every `role: retro` matrix run, regardless of event source
+or Jira filing opt-in. Other matrix roles still receive them only for
+Jira-originated events. Review which custom harnesses use `role: retro`.
+To keep the credentials out of a harness's scripts, omit its `env.runner`
+credential mappings. To prevent the caller from forwarding credentials at
+all, leave the corresponding secrets unset or do not pass them to the
+reusable workflow.
+
+| Name | Where | Required for retro Jira filing |
+|---|---|---|
+| `FULLSEND_JIRA_TOKEN` | Repository secret, forwarded as the `jira-token` action input | Yes, unless the OAuth client credentials are used |
+| `FULLSEND_JIRA_EMAIL` | Repository secret, forwarded as `jira-email` | Only for a bot user's token; map it as `JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"`, because the scripts inherit no `FULLSEND_` email. Omit it for a service account |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Repository secrets, forwarded as `jira-client-id` and `jira-client-secret` | Alternative to the token; set both |
+| `JIRA_BASE_URL` | Repository variable (or the `jira_base_url` dispatch input), exported only when non-empty | Yes when the overlay references `${JIRA_BASE_URL}`; otherwise set the site URL literally in the overlay. Not required on a forge-originated `summary_only` retro: the reference resolves empty there |
+| `RETRO_JIRA_PROJECT` | Retro harness `env.runner` | Yes; it must match `tracker.jira.project` or an allowed target |
+| `FULLSEND_DIR` | Retro harness `env.runner` | Yes; the scripts read `tracker.jira` from it. `fullsend run` expands `${FULLSEND_DIR}` but does not pass it to the scripts unless the overlay maps it |
+| `tracker.jira.base_url`, `tracker.jira.project` | `.fullsend/config.yaml` | Yes, even when polling is disabled; the CLI reads the site, project, allowed targets and API gateway from this block |
+| `connections.jira` (alternative) | `.fullsend/config.yaml` | The explicit-connection equivalent when you declare `connections.jira` instead of `tracker.jira` |
+
+Dispatch now exports `JIRA_BASE_URL` to the job environment for every
+matrix role, including non-retro roles, when a site URL is configured.
+The `jira_base_url` dispatch input takes precedence over the repository
+variable `JIRA_BASE_URL`. Use a single-line site URL and remove any carriage
+return or line feed, including a trailing newline from a pasted value.
+Either character fails the matrix job or dedicated retro job before the
+agent starts, even if the harness does not use Jira. The steps trim other
+surrounding whitespace and skip the export with a notice if the result is
+empty. If a matrix harness references
+`${JIRA_BASE_URL}`, configure the input or variable: an empty value no
+longer satisfies that reference, except for the forge-originated
+`summary_only` retro case above. That exception allows an absent URL, not
+a value containing a carriage return or line feed.
+
+`JIRA_BASE_URL` and the `tracker.jira` block serve different consumers. The
+variable is the REST base the retro harness scripts use; the CLI creates Jira
+issues from `tracker.jira.base_url` (or `connections.jira.base_url`) and
+`project`, and never from `JIRA_BASE_URL`. A retro-only repository must set
+both, because omitting the config lets the agent run and then fail at issue
+creation.
+
+`fullsend repos install` writes the Jira secret set when the repository has
+Jira discovery enabled (see [Jira polling](../../cli/repos.md#jira-polling)).
+A repository that only files retro proposals in Jira without polling must
+provision the same secrets, variables and `tracker.jira` config itself.
+
+On a GitLab-originated run the project's CI/CD variables already reach the
+agent job, so the same overlay works without a dispatch change. GitLab has
+no dispatch input or repository variable for the site URL: define
+`JIRA_BASE_URL` as a project CI/CD variable (or a group one), or set the
+site URL literally in the overlay — the only Jira value the overlay may
+hold literally. The credential must never be written into the overlay:
+define `FULLSEND_JIRA_TOKEN` (or the `FULLSEND_JIRA_CLIENT_ID` /
+`FULLSEND_JIRA_CLIENT_SECRET` pair) as a project CI/CD variable under the
+name the overlay maps. Note that `fullsend repos install` stores the Jira
+secrets as protected, masked variables, and a protected variable reaches
+only pipelines on protected refs (branches or tags), so a retro triggered
+from an unprotected branch cannot see them. Prefer running such a retro
+from a protected ref, or provisioning a separate, scoped and rotatable
+credential for that branch, over unprotecting the shared Jira secret,
+which would expose it to pipelines on every branch. Jira-originated runs
+are unchanged: they require the credential, and retro is not dispatched
+from Jira.
 
 ### Sandbox credentials and network access
 
@@ -892,6 +1199,18 @@ warning and is used for now, like other reserved ids. The ids of the per-site
 copies (`fullsend-jira-` followed by 12 hex digits) are reserved in every
 mode: `fullsend run` refuses a harness profile with such an id.
 
+Where a deployment runs the separate fullsend Jira gateway — a secretless
+proxy, distinct from the Atlassian API gateway (`api.atlassian.com`)
+described above, that authorizes repositories against a Jira project — a
+Jira project manager connects the two with the
+[`fullsend jira grant`](../../cli/jira.md) and
+[`fullsend jira service-account`](../../cli/jira.md) commands: they add,
+show, and remove repositories' grants in the project's
+`fullsend.grants` entity property and manage the gateway service
+account's membership in a project role (Developers by default) that
+grants it Browse Projects — and, for write grants, the write
+permissions the gateway needs.
+
 ## Repo configuration
 
 The Jira poller produces the same
@@ -954,14 +1273,20 @@ sends reasoning and tool content only to that backend.
 See [`progress`](../../reference/config-reference.md#progress) for what each
 level prints.
 
+The poll job's log is public on a public repository too. When fullsend
+refuses a label request, that log names the account ID of the person who
+added the label (see
+[The label that asks for a run comes off](#the-label-that-asks-for-a-run-comes-off)).
+
 ### Letting the assignee start Code
 
 The developer who works a Jira issue is usually its **assignee**, while a
 product manager, QE engineer or partner is often the **reporter**. By default
-any human with the required role can start Code with `/fs-code`. To accept
-`/fs-code` only from the reporter or the assignee, override the code
+anyone allowed to add the `fs:code:ready` label can start Code with it. To
+accept the label only from the reporter or the assignee, override the code
 harness's `trigger` and test `event.actor.is_entity_author` (the reporter)
-and `event.actor.is_entity_assignee` (the current assignee).
+and `event.actor.is_entity_assignee` (the current assignee). On a label
+event, both compare the person who added the label with the issue.
 
 **`harness/code.yaml`:**
 
@@ -972,38 +1297,32 @@ trigger: >
   event.entity.kind == "work_item"
     && !has(event.entity.linked_change_proposal)
     && event.source.system in ["github", "gitlab", "jira"]
-    && ((event.transition.kind == "comment_added"
-        && has(event.transition.comment.command)
-        && event.transition.comment.command == "/fs-code"
-        && event.actor.kind == "human"
-        && (event.actor.is_entity_author || event.actor.is_entity_assignee))
-      || (event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-to-code"
-        && event.transition.label.action == "added"))
+    && event.transition.kind == "label_changed"
+    && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
+    && event.transition.label.action == "added"
+    && (event.actor.is_entity_author || event.actor.is_entity_assignee)
 ```
 
 Register it with `name: code` and `source: harness/code.yaml` under `agents:`
 in `.fullsend/config.yaml`. The override changes Jira runs only: on GitHub, a
 harness `trigger` on the built-in `code` agent does not change how GitHub
-starts it. A child `trigger` replaces the base trigger, so
-the expression above copies the default code trigger and adds the
-author-or-assignee clause to its `/fs-code` arm. The `ready-to-code` label arm
-is unchanged, because triage applies that label when it promotes an issue.
+starts it. A child `trigger` replaces the base trigger, so the expression
+above keeps the default code trigger's `fs:code:ready` label arm (and the
+legacy `ready-to-code` spelling) and adds the author-or-assignee clause to
+it. It leaves out the default trigger's `/fs-code` arm, which never matches
+on Jira (see [Ask for an agent with a label](#ask-for-an-agent-with-a-label)).
 
-The clause only narrows who can start Code with `/fs-code`. Anyone the label
-rules allow can still start Code by adding `ready-to-code`. To limit that path
-too, add the same author-or-assignee clause to the label arm.
+The clause only narrows who the trigger accepts. The person must still be
+allowed to add the label (see
+[Actor role resolution](#actor-role-resolution)), and anyone with permission
+to assign issues can assign themselves. The poller reads the assignee when it
+polls, so a reassignment between the poll and the run does not change a run
+that was already dispatched.
 
-The actor still needs the role that
-[Actor role resolution](#actor-role-resolution) assigns, and anyone with
-permission to assign issues can assign themselves. The poller reads the
-assignee when it polls, so a reassignment between the poll and the run does
-not change a run that was already dispatched.
-
-To check it works, post `/fs-code` on an issue assigned to someone else, as a
-user who is neither its reporter nor its assignee: after the next poll, no
-Code run starts. Then post `/fs-code` as the assignee: the next poll starts a
-Code run.
+To check it works, add `fs:code:ready` to an issue assigned to someone else,
+as a user who is neither its reporter nor its assignee: after the next poll,
+no Code run starts. Then, as the assignee, remove the label and add it again:
+the next poll starts a Code run.
 
 ## Scheduled workflow
 
@@ -1013,7 +1332,12 @@ Code run.
    `tracker.jira.poll.enabled: true` in the repository's configuration (its
    `config:` block in `repos.yaml`, or a `config_base` preset; see
    [Custom JQL](#custom-jql)).
-2. Run `fullsend repos install` with one credential set:
+2. If your GitHub Actions policy allowlists individual reusable workflows,
+   allow `fullsend-ai/fullsend/.github/workflows/reusable-poll-jira-direct.yml`
+   at the selected Fullsend ref before installing or upgrading to direct
+   dispatch. The matrix caller needs only its existing allowlist entries.
+   See [GitHub Actions policy settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#allowing-select-actions-and-reusable-workflows-to-run).
+3. Run `fullsend repos install` with one credential set:
 
    - API token: `--jira-token "$FULLSEND_JIRA_TOKEN"`, with optional
      `--jira-email "$FULLSEND_JIRA_EMAIL"` for a bot user's token.
@@ -1027,11 +1351,16 @@ Code run.
 Install writes `.github/workflows/fullsend-poll-jira.yml` in the same scaffold
 commit or pull request as the rest of the installation. The workflow:
 
-- runs every five minutes and on manual dispatch (`workflow_dispatch`);
-- calls Fullsend's shared `reusable-poll-jira.yml`, which runs
+- runs every five minutes and on manual dispatch (`workflow_dispatch`).
+  For a manual direct poll, select a branch in the workflow picker and leave
+  `record` and `signature` blank. The upstream workflow's `fullsend_ref`
+  can still be a release tag;
+- calls Fullsend's `reusable-poll-jira-direct.yml`, which runs
   `fullsend poll --input-driver jira-poll` against the repository's
-  `.fullsend/config.yaml` and returns the dispatch matrix;
-- hands that matrix to `reusable-dispatch.yml`, which runs the agents;
+  `.fullsend/config.yaml`;
+- sends each dispatch record back to itself as a `workflow_dispatch` event,
+  and in the run that the record starts, checks it with
+  `reusable-poll-jira.yml` and hands it to `reusable-dispatch.yml`;
 - passes the selected Jira credential set to the poll job. For Jira-originated
   runs, it passes the same set to Fullsend's status writer; the values do not
   enter the runner-secret bundle or sandbox. The built-in agents' harnesses
@@ -1041,7 +1370,7 @@ commit or pull request as the rest of the installation. The workflow:
   [Keeping the lists out of the repository](#keeping-the-lists-out-of-the-repository)).
 
 The workflow has no Jira URL, project, or query inputs. The poller reads them
-from the configuration. Both reusable workflows are pinned to the scaffold's
+from the configuration. All reusable workflows are pinned to the scaffold's
 `fullsend_ref`, so that ref must be a Fullsend release that ships
 `reusable-poll-jira.yml`. When install manages the caller, it checks that the
 selected ref includes the reusable workflow before writing credentials or
@@ -1056,22 +1385,89 @@ earlier version of this guide, it has no marker: install reports it and
 leaves it untouched. Delete that file and re-run `repos install` to switch to
 the managed workflow.
 
-**How this works:** The poll job queries Jira and saves the dispatch records.
-A second job, which receives no secrets, turns them into a dispatch matrix in
-the format expected by `reusable-dispatch.yml`. When the `matrix` input is
-provided, `reusable-dispatch.yml` skips its routing and dispatch steps and
-goes directly to running harness agents with the pre-computed matrix. Because
-both reusable workflows are pinned to the same ref, the poller, dispatch, and
-the agents always come from the same fullsend version. Custom pollers can
+If you maintain your own direct caller, supply the same
+`FULLSEND_DISPATCH_SECRET` to its poll and record-check jobs. Set the secret
+again when reinstalling after `repos uninstall` removes it.
+
+**How this works:** In a scheduled run, the poll job queries Jira and sends
+each dispatch record to this workflow as a `workflow_dispatch` event, with the
+record and its signature as the `record` and `signature` inputs. The job's
+`GITHUB_TOKEN` sends them, so the poll job is granted `actions: write`. The
+signature carries the time it expires, 25 hours after the poll signs the
+record, and an HMAC-SHA256 of the repository name, that time and the record
+under `FULLSEND_DISPATCH_SECRET`, a random key that install writes as a
+repository secret when the repository has none. The poller moves an issue's
+`lastCheck` only after GitHub has accepted every record for the issue. If a
+record exceeds the input budget, the poller holds the whole issue (see
+[Poll coordination](#poll-coordination)). When GitHub refuses a record, or a
+rate limit or the 10-minute limit on sending stops the poll part way through
+an issue, the issue keeps its `lastCheck`, and its records go out again from
+the first in each later cycle until GitHub accepts all that are sent, or until
+the requests are older than the backfill window and are lost. Each record that
+GitHub accepted before the refusal or the stop therefore starts another run in
+each of those cycles. A new run of an agent on an issue cancels that agent's
+earlier run on the same issue while it is queued or running, and record runs
+reach their agent in no fixed order, so a record sent again can cancel the run
+of a newer request for the same agent on the same issue. An earlier run that
+has already finished is not cancelled, so the agent can act on the same
+request twice. After a failed cycle, look for cancelled agent runs, and for an
+agent that acted twice, on each issue that the poll log names in a
+`WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; ...)`
+line. In the run that a record starts, the poll job is skipped, and the check
+job verifies the signature for this repository and turns the record into a
+one-record dispatch matrix in the format `reusable-dispatch.yml` expects. A
+record with a wrong or expired signature fails that run and starts no agent.
+The check job receives only `FULLSEND_DISPATCH_SECRET`. When the `matrix`
+input is provided, `reusable-dispatch.yml` skips its routing and dispatch
+steps and goes directly to running harness agents with the pre-computed
+matrix. All reusable workflows are pinned to the same ref, so within one run
+the check, dispatch and the agents come from one fullsend version. A record's
+run uses this workflow as it is when GitHub accepts the record, so after an
+upgrade it can run a later version than the poll that sent the record.
+
+> **Security note: a signed record can be replayed.** The signature covers
+> the repository, the record and the time it expires, 25 hours after the
+> poll signs it. It names no branch, so until then any job in the repository
+> whose `GITHUB_TOKEN` has `actions: write`, an agent job included, can start
+> this workflow with a record and signature copied from the log of an earlier
+> record run, on any branch. That runs the request again, as it was
+> authorized when it was polled. A record changed in any way fails the check.
+> To make every earlier record fail the check before it expires, delete the
+> `FULLSEND_DISPATCH_SECRET` repository secret and run
+> `fullsend repos install` again, which writes a new key. A record run whose
+> check job has not started when you delete the secret fails too, and its
+> request is lost.
+
+**The matrix path.** Install writes the direct caller when `fullsend_ref`
+contains `reusable-poll-jira-direct.yml` and a `reusable-poll-jira.yml` with
+the record check. Older pins and CLI releases use the matrix caller. Re-run
+install with a current CLI and ref to switch. In the matrix workflow, the
+poll job saves the cycle's dispatch records. A second job receives no secrets
+and turns the records into one matrix, which the dispatch job hands to
+`reusable-dispatch.yml`. The poller moves the checkpoints before that dispatch
+job runs, so a batch that does not reach it is lost (see **A lost batch** in
+[Upgrading the Jira poller](#upgrading-the-jira-poller)). Custom pollers can
 reuse fullsend's harness infrastructure the same way. See
 [Custom Poller Example](custom-poller-example.md) for more details on this
 pattern.
 
-**The poll job's concurrency group (`cancel-in-progress: false`)** makes overlapping poll cycles queue rather than cancel each other, so only one poll cycle for this workflow runs at a time, including manually triggered runs. The poller relies on it: it keeps no per-issue lock, so two overlapping cycles for one repository dispatch the same requests twice. The group covers this workflow file only, so do not poll the same repository from a second workflow: nothing queues the two against each other. A scheduler other than the managed workflow or the managed GitLab schedule must itself keep cycles for one repository from overlapping.
+**The poll job's concurrency group (`cancel-in-progress: false`)** makes a new
+poll cycle wait for the running one instead of cancelling it, so only one poll
+cycle for this workflow runs at a time, including manually triggered runs.
+GitHub keeps only the newest waiting run per group; a waiting run it drops
+loses nothing, because the next cycle reads the same checkpoints. The poller
+relies on the group: it keeps no per-issue lock, so two overlapping cycles for
+one repository dispatch the same requests twice. The group covers this
+workflow file only, so do not poll the same repository from a second workflow:
+nothing queues the two against each other. A scheduler other than the managed
+workflow or the managed GitLab schedule must itself keep cycles for one
+repository from overlapping. A run that a dispatch record starts skips the
+poll job and stays out of its group, so record runs run side by side and never
+take the place of a waiting cycle.
 
 ### Custom JQL
 
-By default the poller searches for all non-done issues in the project, ordered by most recently updated.
+By default the poller searches for all non-done issues in the project that changed within the last 24 hours, oldest change first.
 
 The poller reads the Jira site, project, and query only from
 [`tracker.jira`](../../reference/config-reference.md#trackerjira-connection-and-polling-settings)
@@ -1085,27 +1481,41 @@ tracker:
     project: PROJ
     poll:
       enabled: true
-      query: 'labels = "fullsend" AND statusCategory != Done ORDER BY updated DESC'
+      query: 'labels = "fullsend" AND statusCategory != Done'
 ```
 
 `base_url` and `project` are required. `api_url` defaults to
 `https://api.atlassian.com`. The poller always scopes the query as
-`project = "<project>" AND (<query>)`, keeping a trailing `ORDER BY` at the
-end, so the example above runs as
-`project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done) ORDER BY updated DESC`.
+`project = "<project>" AND (<query>)`, limits it to the issues whose
+`updated` time falls within the backfill window (24 hours by default), and keeps a trailing
+`ORDER BY` at the end, so the example above runs as
+`(project = "PROJ" AND (labels = "fullsend" AND statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`.
 The parentheses in `poll.query` must be balanced. When `poll.query` is
 omitted, the poller uses the default filter above. Unless `poll.enabled` is
 `true`, the poller skips the cycle without contacting Jira.
 
+Leave `ORDER BY` out of `poll.query` unless you need a particular order:
+without one the poller sorts oldest change first (`ORDER BY updated ASC`),
+which is the recommended order. A query with its own `ORDER BY` is served
+in that order. The order decides who waits when a cycle cannot serve every
+issue (see [Poll coordination](#poll-coordination)): under a sustained
+backlog an order other than oldest change first can leave older requests
+waiting until they leave the window, where they are lost. A query that
+sorts newest change first (`ORDER BY updated DESC`, or `ORDER BY updated`
+with no direction, which Jira sorts the same way) logs a WARNING every
+cycle that recommends oldest change first. Oldest change first has a cost
+of its own: any change to a waiting issue, including a comment from anyone
+allowed to comment, moves it to the back of the line.
+
 The `--jira-url`, `--jira-project`, and `--jql` flags were removed and are
 rejected, and `JIRA_BASE_URL` is not read. Because the query is always
-scoped to `project`, the poller can always resolve Jira project roles for
-slash commands and label events.
+scoped to `project`, the poller can always resolve Jira project roles for the
+events that use them.
 
 ## GitLab runtime
 
 Jira work items can also dispatch agents in a GitLab project. When
-Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a bound Jira
+Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a Jira
 entity source has `discovery` enabled), `repos install` provisions the
 `fullsend jira poll` schedule, and the managed poll job runs the poller with
 `--target-forge gitlab`. The poller does
@@ -1137,12 +1547,13 @@ for issues and merge requests.
   the CLI uses it for the ref lookup. GitLab does not supply a GitHub token
   automatically. `GH_TOKEN`, if also set, takes precedence for the poller.
   GitLab job/role tokens and Jira credentials cannot replace this token.
-  Without a GitHub token or `gh auth`, the lookup is anonymous: GitHub allows
+  Without a GitHub token or `gh auth`, the lookup is anonymous. It tries
+  git's smart-HTTP protocol first, which is not subject to the
   [60 unauthenticated API requests per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-unauthenticated-users)
-  per public IP address, shared by every repository polling from that address.
-  Five repositories polling every five minutes can consume all 60 requests
-  with one ref lookup per cycle, before retries or other API calls. A
-  rate-limited lookup fails the poll without advancing checkpoints.
+  per public IP address that GitHub applies to the REST API, shared by every
+  repository polling from that address. The REST API is tried only if the git
+  protocol lookup fails, so a token is still recommended. If both lookups
+  fail, the poll fails without advancing checkpoints.
 - The poll job receives `FULLSEND_JIRA_TOKEN` and, for a bot user,
   `FULLSEND_JIRA_EMAIL`. A service account can use
   `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` instead (see
@@ -1157,7 +1568,7 @@ for issues and merge requests.
   code result-write scripts.
 
 For projects whose effective Jira discovery is enabled
-(`tracker.jira.poll.enabled` is `true`, or a bound Jira entity source has
+(`tracker.jira.poll.enabled` is `true`, or a Jira entity source has
 `discovery` enabled), `repos install` writes the `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`
 variables from `--jira-token` and `--jira-email`, or
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` from
@@ -1211,12 +1622,12 @@ typed pipeline inputs signed by the `FULLSEND_DISPATCH_SECRET` HMAC:
 | Input | Value |
 |---|---|
 | `stage` | The matched agent |
-| `event_type` | `jira_` plus the event's `source.raw_type`, for example `jira_comment` |
+| `event_type` | `jira_` plus the event's `source.raw_type`, for example `jira_changelog` for a label change |
 | `resource_key` | `jira-` plus the Jira key, for example `jira-PROJ-123` |
 | `originating_url` | The Jira browse URL |
 | `repo_full_name` | The full GitLab project path |
 | `is_fork` | `false` |
-| event payload | `{"type": ..., "_normalized_event": ...}`. The comment body and instruction are shortened, ending in `[…truncated]` when shortened and dropped entirely (no marker) at the shortening ladder's last step, when needed to fit the dispatch chunk budget — except a `/fs-*` command body, which is carried untruncated and fails the dispatch when it does not fit, exactly as on the GitLab transport. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (entries past the bound are dropped, except fullsend's control labels `fullsend-fix` and `fullsend-no-fix`, which are kept), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
+| event payload | `{"type": ..., "_normalized_event": ...}`. The event carries no comment, because a comment starts no agent on Jira. On this transport the carried event's `state.labels` is bounded to a 1024-byte JSON prefix (on overflow, one copy of each exact control label — both spellings of stop (`fullsend-no-fix`, `fs:fix:no-fix`), opt-in (`fullsend-fix`, `fs:fix:opt-in`), and skip (`skip-triage`, `fs:triage:skip`) — and the smallest valid fix budget across `fullsend-fix-budget/N` and `fs:fix:budget/N` are kept, then other valid budgets and an ordinary-label prefix fill any remaining space, and the rest are dropped), like on the GitLab transport, so an overlay keyed on a user label past the bound does not match |
 
 `actor_id` and `status_iid` are empty: a Jira actor has no GitLab user ID, and
 a Jira issue has no GitLab IID.
@@ -1256,19 +1667,8 @@ a transport-budget refusal (`dispatch transport budget exceeded`, logged as a
 WARNING): the refusal is deterministic — the same record re-marshals to the
 same oversized payload — so the refused record never holds the checkpoint
 back; the checkpoint advances past it once the issue's other records have
-dispatched. That event's activity is lost, not repeated: an
-oversized `/fs-*` command, for example, never runs and leaves only the
-WARNING log line. The largest one-line `/fs-*` command that still dispatches
-is about 3,000 ASCII characters — fewer when the text is escape-heavy, since
-JSON encoding expands `<`, `>`, and `&` sixfold — because the event carries a
-one-line command's text twice (as `comment.body` and as the re-derived
-`comment.instruction`, which is the first line only); a multi-line command
-with a short first line can be about twice as long. Earlier releases
-shortened every `/fs-*` command
-longer than 800 characters with the shortening ladder — 800, 400, 200, 100,
-then only the `[…truncated]` marker — and ran it shortened. A one-line
-command up to about 3,000 ASCII characters now runs whole, and a longer one
-is refused instead of dispatched.
+dispatched. That event's activity is lost, not repeated, and leaves only the
+WARNING log line.
 
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
@@ -1331,7 +1731,7 @@ Key fields in each dispatch record:
 | Field | Description |
 |---|---|
 | `agent` | Agent to dispatch (e.g., `triage`, `code`) |
-| `event_type` | What triggered the dispatch (e.g., `comment_added`, `label_changed`) |
+| `event_type` | What triggered the dispatch: the event's `source.raw_type`, such as `changelog` for an added label |
 | `event_payload` | Wrapped execution payload object — inspect NormalizedEvent with `jq '.[].event_payload._normalized_event' dispatches.json` |
 | `source_repo` | GitHub repo slug where the agent runs |
 | `status_repo` | GitHub repo slug for status tracking |
@@ -1339,9 +1739,17 @@ Key fields in each dispatch record:
 
 ### Dry-run tip
 
-To inspect what the poller *would* dispatch without triggering any agent workflows, run the `fullsend poll` command above and stop there — do not run the "Dispatch agent workflows" step from the [scheduled workflow](#scheduled-workflow). The poll step writes `dispatches.json` and advances Jira checkpoints, but no workflows are dispatched until the separate dispatch script reads that file and calls `gh workflow run`.
+To inspect what the poller would dispatch without starting any agent run,
+run the `fullsend poll` command above with `--output`. It writes the records
+to `dispatches.json`. The [scheduled workflow](#scheduled-workflow) uses
+`--dispatch-workflow` to send each record as a `workflow_dispatch` event.
 
-If you want to avoid advancing Jira checkpoints during testing, poll against a dedicated test project or use a narrowly scoped `tracker.jira.poll.query` that selects only test issues.
+Even with `--output`, the poller advances Jira checkpoints and removes
+request labels on refusal. The scheduled workflow skips requests that the
+command has already checkpointed.
+
+To keep these changes off real issues, use a dedicated test project or set
+`tracker.jira.poll.query` to select only test issues.
 
 ## Dispatch record format
 
@@ -1353,8 +1761,8 @@ The poll step writes an array of dispatch records to `dispatches.json`. Each rec
 |---|---|---|
 | `agent` | string | Agent to run (e.g., `"triage"`, `"code"`). Determined by CEL trigger evaluation. |
 | `role` | string | Harness role for this agent. |
-| `event_type` | string | Jira event type that triggered the dispatch (e.g., `"comment_added"`, `"label_changed"`, `"opened"`, `"reopened"`, `"edited"`, `"closed"`). |
-| `event_payload` | object | Wrapped execution payload object (`{issue, comment, _normalized_event}`). Example below. |
+| `event_type` | string | The `source.raw_type` of the Jira event that triggered the dispatch: `"changelog"` for a label change, an edit to the summary or description, or a status change, and `"issue"` for an opened issue. |
+| `event_payload` | object | Wrapped execution payload object (`{issue, _normalized_event}`). Example below. |
 | `source_repo` | string | GitHub repo slug where the agent workflow runs. |
 | `trigger_source` | string | (Optional) Trigger source identifier. |
 | `status_repo` | string | GitHub repo slug for status tracking. |
@@ -1362,16 +1770,17 @@ The poll step writes an array of dispatch records to `dispatches.json`. Each rec
 
 ### `event_payload` example
 
-The `event_payload` field is a structured execution payload object wrapping issue or pull request details, comment information, and the full forge-neutral [NormalizedEvent](../../normative/normalized-event/v1/) under `_normalized_event`. An example for a `/fs-triage` comment on `PROJ-101`:
+The `event_payload` field is a structured execution payload object wrapping
+the issue details and the full forge-neutral
+[NormalizedEvent](../../normative/normalized-event/v1/) under
+`_normalized_event`. An example for the `fs:triage:ready` label added to
+`PROJ-101`:
 
 ```json
 {
   "issue": {
     "number": 10042,
     "html_url": "https://myteam.atlassian.net/browse/PROJ-101"
-  },
-  "comment": {
-    "body": "/fs-triage please triage this bug"
   },
   "_normalized_event": {
     "repo": "acme/platform",
@@ -1382,11 +1791,10 @@ The `event_payload` field is a structured execution payload object wrapping issu
       "url": "https://myteam.atlassian.net/browse/PROJ-101"
     },
     "transition": {
-      "kind": "comment_added",
-      "comment": {
-        "body": "/fs-triage please triage this bug",
-        "command": "/fs-triage",
-        "instruction": "please triage this bug"
+      "kind": "label_changed",
+      "label": {
+        "name": "fs:triage:ready",
+        "action": "added"
       }
     },
     "actor": {
@@ -1397,12 +1805,12 @@ The `event_payload` field is a structured execution payload object wrapping issu
       "is_entity_assignee": false
     },
     "state": {
-      "labels": ["bug", "fullsend"]
+      "labels": ["bug", "fullsend", "fs:triage:ready"]
     },
     "source": {
       "system": "jira",
-      "raw_type": "comment",
-      "raw_action": "created"
+      "raw_type": "changelog",
+      "raw_action": "updated"
     }
   }
 }
@@ -1415,8 +1823,8 @@ The `_normalized_event.entity.key` field is required when `source.system` is `"j
 The `jira` provider under `authorization:` in `.fullsend/config.yaml` is
 opt-in
 ([ADR 0153](../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)).
-With no `jira` entry, the poller resolves every event, label-added events
-included, through the Jira project roles (see
+With no `jira` entry, the poller resolves every event but a comment,
+label-added events included, through the Jira project roles (see
 [Project role mapping](#project-role-mapping)), which needs Administer
 Projects. To authorize actors without that permission, add a `jira` entry:
 
@@ -1441,27 +1849,33 @@ authorization:
   the Developers role. Set `labels: allowlist` to check label authors
   against the lists below, or `labels: project_roles` to keep the
   project-role rule described below.
-- **Slash commands and other activity, with lists.** When the `jira` entry
-  sets a `write` or `triage` list, the lists decide, and Jira project roles
-  are not read. A list left empty (for example after removing its last
-  entry) still counts as set, so everyone is denied; remove the `write` and
+- **Other activity, with lists.** When the `jira` entry sets a `write` or
+  `triage` list, the lists decide every event other than a label addition or
+  a comment, such as an issue being opened or edited. Jira project roles are
+  not read for those events. A list left empty (for example after removing
+  its last entry) still counts as set, so everyone is denied; remove the `write` and
   `triage` keys entirely to stop using the lists (see the next bullet for
   what then decides). An actor listed under `write` (by account ID,
   or through a listed group) can run every agent. An actor listed only under
-  `triage` can run `/fs-triage` and custom agents whose harness
-  sets `role: triage` or `role: review`. Everyone else is denied. This also
-  applies to issues being opened or edited.
-- **Slash commands without lists.** Slash commands are authorized by the
-  actor's Jira project role, as in the table below. When a `jira` entry exists
-  but sets no lists and does not set `labels: project_roles`, issues being
-  opened, edited, closed, or reopened, plain comments, and label removals are
-  not authorized for any agent. With no `jira` entry, or with
-  `labels: project_roles` and no lists, every event takes the project-role
-  rule.
+  `triage` can run the triage agent and custom agents whose harness
+  sets `role: triage` or `role: review`. Everyone else is denied.
+- **Other activity, without lists.** When a `jira` entry exists but sets no
+  lists and does not set `labels: project_roles`, every event other than a
+  label addition is left unresolved. Issues being opened, edited, closed, or
+  reopened, and label removals, are then not authorized for any agent. With
+  no `jira` entry, or with `labels: project_roles` and no lists, every event
+  but a comment takes the project-role rule (see
+  [Project role mapping](#project-role-mapping)).
+
+A `jira` entry that does not select `labels: project_roles` never reads the
+project roles, so the poller account needs no Administer Projects.
+Whatever the rule, a comment starts no agent on Jira, so it needs no role:
+the poller reads no project roles and looks up no groups for a comment. See
+[Ask for an agent with a label](#ask-for-an-agent-with-a-label).
 
 ### Keeping project roles as today
 
-To keep authorizing every Jira event through project roles, as with no
+To keep authorizing Jira events through project roles, as with no
 `jira` entry, write the two-line entry:
 
 ```yaml
@@ -1471,7 +1885,7 @@ authorization:
 ```
 
 It needs no lists. If you add a `write` or `triage` list to it, the lists
-decide every event except label-added ones.
+decide every event except label-added ones and comments.
 
 Group entries match a Jira group's name or group ID and are checked with
 Jira's user-groups API, once per actor per poll cycle. Account entries are
@@ -1525,8 +1939,12 @@ authorization:
 - The poller never prints the values or the groups it resolves.
 - The lists stay out of the repository, but the account that acts is not
   hidden. On GitHub, when an account triggers an agent, its account ID is in
-  that run's dispatch record. The record is in the poll run's artifact and in
-  the agent job's log, as it is with inline lists. Groups are never in it.
+  that run's dispatch record. The record is in the inputs, log and artifact of
+  the run that the poll starts for it (in the poll run's artifact on the
+  matrix path), and in the agent job's log, as it is with inline lists. Groups
+  are never in it. GitHub also sends those inputs in its `workflow_dispatch`
+  webhook event, which any GitHub App with read access to the repository's
+  contents can receive.
 - Every job runs the CLI at the repository's `fullsend_ref`, and a release
   that predates `groups_from` and `accounts_from` can't load the config. When
   the `jira` entry uses them and `fullsend_ref` pins such a release,
@@ -1671,13 +2089,13 @@ setting: it replaces a Jira poll schedule that has variables.
 |---|---|
 | Browse Projects, Edit Issues, Add Comments, Edit Own Comments | Always |
 | Browse users and groups (global permission) | When the `jira` lists name groups, or when project-role resolution finds a project role granted to a group (the poller then calls `GET /user/groups` for the actor) |
-| Administer Projects (the **Administrators** project role) | Only when project roles are used: no `jira` entry, `labels: project_roles`, or slash commands when the `jira` entry sets no lists |
+| Administer Projects (the **Administrators** project role) | Only when project roles are used: no `jira` entry, or `labels: project_roles` |
 
 The poller reads the project role list only in a cycle that has an event
-needing it. A setup whose `jira` entry uses the lists without
-`labels: project_roles`, or only label triggers under `jira_editors`, never
-needs Administer Projects. With no `jira` entry,
-or with `labels: project_roles` and no lists, every event needs the role list.
+needing it. A setup whose `jira` entry does not select
+`labels: project_roles` never reads it, so it never needs Administer
+Projects. With no `jira` entry,
+or with `labels: project_roles` and no lists, every event but a comment needs the role list.
 
 ### Project role mapping
 
@@ -1693,8 +2111,13 @@ When project roles are used, the poller maps each event actor to a dispatch auth
 
 This does **not** check the project's permission scheme, so it can be wrong in both directions:
 
-- An org with a custom role literally named `Developers` that has *not* been granted edit permissions will be over-privileged for write-gated dispatch (e.g. `/fs-code`).
-- An org using differently-named roles (e.g. `Contributors`, `Engineering`) for people who *do* have edit access will be silently downgraded to `read`, and their slash commands will be ignored.
+- An org with a custom role literally named `Developers` that has *not* been
+  granted edit permissions will be over-privileged for write-gated dispatch
+  (for example the code agent's `fs:code:ready` label).
+- An org using differently-named roles (e.g. `Contributors`, `Engineering`)
+  for people who *do* have edit access will be silently downgraded to
+  `read`, and their requests will be refused: nothing starts, and a label
+  they add comes off.
 
 If your project uses Jira's default role names ("Administrators"/"Developers") with their default permissions, this works as expected. If you use custom role names, expect actors to resolve to `read` regardless of their real permissions until real permission-scheme resolution is implemented (tracked as future work, not planned for the MVP).
 
@@ -1702,7 +2125,13 @@ If your project uses Jira's default role names ("Administrators"/"Developers") w
 
 > **Known limitation.** No cross-system identity check is performed between Jira and GitHub. The Jira project is the entire authorization boundary for Jira-sourced events.
 
-The role resolved above feeds directly into the dispatch authorization gate (see [Architecture](../../architecture.md#agent-dispatch-and-coordination-layer)) — there is no separate check against the target GitHub repo's actual collaborators. This means anyone holding a Jira project role that maps to `write` (Jira's default "Developers" role, by default) can trigger write-gated slash commands like `/fs-code` against your repo, **even if that person has no GitHub access to it at all**.
+The role resolved above feeds directly into the dispatch authorization gate
+(see [Architecture](../../architecture.md#agent-dispatch-and-coordination-layer)):
+there is no separate check against the target GitHub repo's actual
+collaborators. This means anyone holding a Jira project role that maps to
+`write` (Jira's default "Developers" role, by default) can start write-gated
+agents, such as the code agent through its `fs:code:ready` label, against
+your repo, **even if that person has no GitHub access to it at all**.
 
 The same holds for a [GitLab target](#gitlab-runtime): the agent job skips its GitLab Developer-access check for Jira dispatches, so project membership in GitLab is not checked either.
 
@@ -1710,14 +2139,140 @@ If your Jira project's membership is broader than your GitHub repo's collaborato
 
 The same applies to the `jira` lists and to label triggers. Under a `jira`
 entry's default `labels: jira_editors`, anyone with Edit Issues on the project can
-add a label such as `ready-to-code` and dispatch the agent whose trigger
+add a label such as `fs:code:ready` and dispatch the agent whose trigger
 matches it. Use `labels: allowlist` if that group is broader than you want.
+
+## Upgrading the Jira poller
+
+Releases after fullsend v0.58.0 change which issues the poller serves in a
+cycle and how two cycles are kept apart
+([ADR 0085](../../ADRs/0085-serve-every-changed-jira-issue.md)). The change affects every repository that polls
+Jira, on GitHub and on GitLab. The Jira credential and the permissions the
+poller needs do not change.
+
+Two more changes affect how a person asks for an agent on Jira, each with
+its own upgrade note: comments no longer start agents (see
+[Ask for an agent with a label](#ask-for-an-agent-with-a-label)), and the
+label that asks for a run comes off when the run starts or the request is
+refused (see
+[The label that asks for a run comes off](#the-label-that-asks-for-a-run-comes-off)).
+
+| | Up to v0.58.0 | After v0.58.0 |
+|---|---|---|
+| Issues served in a cycle | Five, picked at random from the first 50 the query returned | Every issue with new activity, in the query's order, until the cycle holds 100 dispatch records |
+| What the search covers | The first 50 issues of the query, newest change first by default | Every issue that matches the query and changed within the backfill window, 24 hours (a setting after v0.59.0), oldest change first by default |
+| Default `poll.query` | `statusCategory != Done ORDER BY updated DESC` | `statusCategory != Done` |
+| Two cycles at the same time | Kept apart by a lock on each issue | Not kept apart: the scheduler runs one cycle at a time |
+| Time a cycle may take | Limited only by the job's timeout | Reading stops after five minutes, and after two minutes on one issue; what is left waits for the next cycle |
+| Dispatch records from one issue | No limit beyond 100 events per look | Also at most 250 records and, on the [matrix path](#scheduled-workflow), 768 KB; the oldest are kept |
+
+A repository on the managed poll workflow or the managed GitLab schedule
+needs no change before the upgrade: both already run one cycle at a time.
+
+**Before you upgrade:**
+
+- **Your own scheduler.** If anything other than the managed workflow or the
+  managed GitLab schedule runs `fullsend poll --input-driver jira-poll`, make
+  sure it never runs two cycles for one repository at the same time, and that
+  only one workflow or job polls a repository. On GitHub Actions, give the
+  poll job a concurrency group with `cancel-in-progress: false`, as the
+  [custom poller example](custom-poller-example.md) does. The workflow that
+  earlier versions of this guide had you copy has one. Without the lock,
+  overlapping cycles dispatch the same requests twice.
+- **The new settings.** Upgrade `fullsend_ref`, and any CLI your own
+  scheduler installs, before you set
+  `tracker.jira.poll.max_dispatches_per_cycle` or
+  `tracker.jira.poll.backfill_window_hours` (see
+  [Rolling out a new fullsend version](../getting-started/repo-management.md#rolling-out-a-new-fullsend-version)).
+  Fullsend v0.58.0 and older can't load a configuration that sets either,
+  and v0.59.0 can't load one that sets `backfill_window_hours`, so polling
+  and every other command that reads the configuration stop. For the same
+  reason, remove each setting before you go back to a version that can't
+  load it.
+  A configuration that declares `connections.jira` directly sets them under
+  `connections.jira.poll` instead. Fullsend v0.59.0 ignores them in
+  `.fullsend/config.yaml` and polls with the defaults, and its
+  `fullsend repos` rejects a `repos.yaml` that sets them.
+- **`poll` keys under a connection.** Fullsend v0.59.0 ignores a `poll` key
+  under a connection in `.fullsend/config.yaml` and
+  `.fullsend/config.base.yaml`, and later releases check it. Before you
+  upgrade past v0.59.0, look for `poll` under each entry of `connections` in
+  every repository and every `config_base` preset. Remove it from a
+  connection that is not `kind: jira`. Under a Jira connection, keep only
+  `max_dispatches_per_cycle`, a whole number from 1 to 250, and
+  `backfill_window_hours`, a whole number from 1 to 2,562,047 (see
+  [`connections`](../../reference/config-reference.md#connections)).
+  Otherwise agent runs and polling stop for that repository, `fullsend repos`
+  refuses the preset, and `fullsend repos install` stops without writing
+  anything.
+
+**After you upgrade:**
+
+- **More agent runs per cycle.** A cycle starts up to 100 agent runs where it
+  used to read five issues, and more than 100 when a single issue produces
+  more. The first cycles also serve the requests from the last 24 hours
+  that were still waiting to be picked. To start fewer runs per cycle, set
+  `tracker.jira.poll.max_dispatches_per_cycle` to a lower number, from 1 to
+  250. Requests then wait longer, and one that waits longer than the
+  backfill window is lost. A configuration that declares `connections.jira`
+  directly sets `connections.jira.poll.max_dispatches_per_cycle` instead, on
+  a release after v0.59.0.
+- **A lost batch.** On the matrix path (see
+  [Scheduled workflow](#scheduled-workflow)), the poller moves each issue's
+  `lastCheck` before the dispatch jobs start. A batch that does not reach
+  them fails the run. "Re-run failed jobs" can still deliver it for a day,
+  while the poll job's saved copy is kept. A batch the poll job cannot save,
+  for example one that holds a Jira credential, is lost. With more runs per
+  cycle, one such failure loses more requests. The managed workflow that
+  sends each record as a `workflow_dispatch` event has no batch: re-run
+  install with a ref that has it
+  ([#9746](https://github.com/fullsend-ai/fullsend/issues/9746)). A record
+  run of that workflow that fails can be re-run within 25 hours of the poll
+  that sent it: its record is in the run's inputs. After that, ask for the
+  agent again: add its label to the Jira issue, removing the label first if
+  the issue still has it.
+- **The kill switch.** While
+  [`kill_switch`](../../reference/config-reference.md#kill_switch) is
+  `true`, a cycle still drops the requests it reads and moves each issue's
+  `lastCheck`, as before. It now does that for every active issue it reads,
+  where it read five.
+- **A longer window.** On a release after v0.59.0, set
+  `tracker.jira.poll.backfill_window_hours` to let requests wait longer, or
+  to survive a longer stop of the poller; [Poll coordination](#poll-coordination)
+  says what a longer window costs. A configuration that declares
+  `connections.jira` directly sets `connections.jira.poll.backfill_window_hours`
+  instead.
+- **`ORDER BY updated DESC`.** If `poll.query` ends in that clause, or in
+  `ORDER BY updated` with no direction, which Jira sorts the same way, remove
+  it. The query still runs, and the poller logs a WARNING every cycle: under
+  a sustained backlog, newest change first can leave the older requests
+  waiting until they leave the backfill window. Fullsend v0.59.0 logs no
+  WARNING for `ORDER BY updated` with no direction. See
+  [Custom JQL](#custom-jql).
+- **Log lines.** If you search the run logs for the poller's lines, the
+  summary now reads
+  `poll complete: <N> candidates, <N> active, <N> served, <N> dispatches`,
+  where it reported `unlocked` and `selected`. A cycle in which every issue
+  failed ends with `all <N> active issues failed to process`, where it said
+  `selected`. On a release after v0.59.0, the no-match warning reads
+  `jira-poll: served <N> issue(s) but no agent matched`, where v0.59.0 said
+  `selected`.
+- **Issue properties.** The poller no longer reads or removes a lock
+  property that an earlier version left on an issue
+  (`fullsend.poll.{owner}.{repo}.lock`, or its `fullsend.poll.gitlab.*`
+  counterpart). Delete it or leave it. The poller writes a new property,
+  `writeCheck`, beside `lastCheck` on each issue it reads.
+- **After a long stop.** Requests more than 24 hours old were already lost
+  when polling stopped for that long. They now leave no WARNING in the run
+  log unless the issue changed again within the backfill window.
+
+[Poll coordination](#poll-coordination) describes each of these in full.
 
 ## Poll coordination
 
-The poller uses Jira entity properties for checkpoint tracking. It keeps no per-issue lock: it relies on one poll cycle at a time per target repository (see [Scheduled workflow](#scheduled-workflow)). Each cycle first drops the candidates with no new activity, then randomly selects up to N (default 5) of the rest for processing, spreading load across cycles. A candidate has new activity when its `updated` time is after its `lastCheck`, clamped as described below; a candidate with no usable `lastCheck` (missing, unreadable, not a timestamp, or more than two minutes in the future) or no usable `updated` time counts as new. Two properties are stored on each processed issue:
+The poller uses Jira entity properties for checkpoint tracking. It keeps no per-issue lock: it relies on one poll cycle at a time per target repository (see [Scheduled workflow](#scheduled-workflow)). Each cycle searches for every issue that matches the query and changed within the backfill window (24 hours by default), with no row limit, drops the candidates with no new activity, then serves the rest in the search's order, oldest change first by default, until the cycle is full (see **Per-cycle limit** below). A candidate has new activity when its `updated` time is after its `lastCheck`, which the search returns with each row, clamped as described below; a candidate with no usable `lastCheck` (missing, unreadable, not a timestamp, or more than two minutes in the future) or no usable `updated` time counts as new. Two properties are stored on each processed issue:
 
-- **Write check** (`fullsend.poll.{owner}.{repo}.writeCheck`) — written before the poller reads an issue's comments and history, to confirm the credential can write to the issue and so commit its `lastCheck`; nothing reads it. It stays on the issue and is overwritten on the next look: the poller does not delete it, because a delete would cost a second call per issue every cycle. An issue that fails the check is skipped with `WARNING: processing <KEY>: check write access to <KEY>: ...`, and a cycle in which every selected issue fails ends in an error, so a credential that cannot write shows as a failed run. Earlier versions kept a lock at `fullsend.poll.{owner}.{repo}.lock`; the poller no longer reads, writes or removes it.
+- **Write check** (`fullsend.poll.{owner}.{repo}.writeCheck`) — written before the poller reads an issue's comments and history, to confirm the credential can write to the issue and so commit its `lastCheck`; nothing reads it. It stays on the issue and is overwritten on the next look: the poller does not delete it, because a delete would cost a second call per issue every cycle. An issue that fails the check is skipped with `WARNING: processing <KEY>: check write access to <KEY>: ...`, and a cycle in which every issue it reads fails ends in an error, so a credential that cannot write shows as a failed run. Earlier versions kept a lock at `fullsend.poll.{owner}.{repo}.lock`; the poller no longer reads, writes or removes it.
 - **Last check** (`fullsend.poll.{owner}.{repo}.lastCheck`) — tracks the timestamp of the most recent processed change. Only changes newer than this timestamp trigger agent dispatch. After each look at an issue it also advances to the issue's `updated` time when that is later, so an issue with nothing new since is skipped the next cycle.
   If `updated` is less than 10 seconds before the look, the checkpoint stops
   10 seconds before the look (the safety margin), so the issue stays active.
@@ -1725,51 +2280,239 @@ The poller uses Jira entity properties for checkpoint tracking. It keeps no per-
   next one, can dispatch a change inside the margin again and then moves the
   checkpoint to `updated`; after that the issue is skipped.
 
-These properties are namespaced per target repo, so multiple repos can poll the same Jira project without interference. GitLab targets use a separate `fullsend.poll.gitlab.*` namespace that also includes the GitLab instance (see [GitLab runtime](#gitlab-runtime)). The properties are visible in Jira's issue properties API but do not appear in the issue UI.
+Each target repo has its own property keys, so one repo cannot overwrite another repo's checkpoint. Repos that poll the same issue still [share its request labels](#multi-repo-polling). GitLab targets use a separate `fullsend.poll.gitlab.*` namespace that also includes the GitLab instance (see [GitLab runtime](#gitlab-runtime)). The properties are visible in Jira's issue properties API but do not appear in the issue UI.
 
-> **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old comments. Per-issue dispatch is capped to bound the blast radius. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that the authorization gate keys on the *comment's* Jira role, so who can edit issues (and comments) matters as much as who holds `write`.
+**Time limits.** A cycle stops reading from Jira five minutes after it starts:
+the authentication check, the search and the issues it reads all count. Reading
+one issue stops after two minutes. An issue that takes longer is skipped with
+`WARNING: reading <KEY> took longer than 2m0s; ...`: none of its records are
+dispatched and its `lastCheck` stays where it was, so a later cycle tries it
+again. An issue that is over the limit every time is never served, and its
+requests are lost once they are older than the backfill window. When the five
+minutes run out, the poller dispatches what it finished, commits those
+checkpoints and exits normally; the issue it was reading and any it had not
+reached wait for the next cycle, and the run log names them or says how many.
+Dispatching and committing are not counted against the five minutes. Running
+into the five minutes is not a failure by itself, so a cycle whose search used
+them up reads no issue and still exits normally, with a WARNING. The
+authentication check is the exception: if it has not answered when the five
+minutes run out, the run fails, as it does for any failed authentication check.
+A cycle in which every issue it read failed or took longer than two minutes does
+fail, so a poller blocked by slow issues shows as a failed run. When the cycle
+read every active issue, the error is `all N active issues failed to process`.
+A cycle stopped by the five-minute limit still fails when every issue read
+before the cut-off failed or took longer than two minutes. The issue the
+cut-off interrupted is not counted as failed. The error is
+`all N issues read before the 5m0s cycle time limit failed or timed out; the other M active issues wait for the next cycle`,
+where N counts the issues that failed and M counts the rest, including the
+interrupted issue. The limits are not configurable.
+
+**Per-issue limits.** One look at an issue handles at most 100 events, and the
+dispatch records they produce (one for each agent an event matches) are limited
+to 250 per issue and, on the matrix path (see
+[Scheduled workflow](#scheduled-workflow)), to 768 KB of the poll job's
+`matrix` output. The size is counted the way GitHub counts job outputs, at two
+bytes for each byte of the output's UTF-8 text, so 768 KB is about 384 KB of
+JSON. Over a limit the poller keeps the oldest records, drops the rest, logs
+`WARNING: <KEY> produced <N> dispatch records this cycle; ...`, and still
+advances `lastCheck`, so the dropped requests are not retried. The limits bound
+the agent runs that a rewound `lastCheck` or a bulk change can start from one
+issue: 250 is GitHub's limit of 256 jobs in a matrix less a small margin, and
+768 KB is three quarters of GitHub's 1 MB limit on a job's outputs. The size
+limit does not apply on GitLab, which starts each pipeline separately.
+
+**Per-cycle limit.** The poller reads the issues with new activity one by one,
+in the search's order, and stops when the cycle holds the number of dispatch
+records that `connections.jira.poll.max_dispatches_per_cycle` or
+`tracker.jira.poll.max_dispatches_per_cycle` sets (default 100, from 1 to
+250). All of an issue's records go out in the same cycle: an issue whose
+records do not fit in the room left waits for the next cycle, and so do the
+issues behind it, because the poller does not skip ahead to a smaller one. An
+issue is always taken when the cycle holds no records yet, so an issue with more
+records than the limit is dispatched alone and the cycle exceeds the limit by
+that one issue. On the matrix path the cycle also stops before the issue whose
+records would take the `matrix` output past 768 KB. An issue that waits keeps
+its `lastCheck`, so nothing is lost by waiting unless its request leaves the
+backfill window first. The run log says how many issues wait:
+`the cycle holds <N> dispatch records, at its limit of <M>; <K> active issue(s) wait for the next cycle`.
+The limit sets how fast a backlog drains: raise it if requests wait too long,
+and lower it to start fewer agent runs per cycle.
+
+**Records sent one by one (GitHub).** The managed workflow sends each record
+in its own `workflow_dispatch` event (see
+[Scheduled workflow](#scheduled-workflow)). The limits above apply, except the
+768 KB limit: the poll job's `matrix` output does not hold these records, so
+the records of one issue or one cycle can take more than 768 KB. GitHub
+accepts at most 65,535 characters of inputs in one event, so the record and
+its signature, JSON-encoded together, may take at most 65,535 bytes (text
+never has fewer bytes than characters). Before sending any records for an
+issue, the poller checks each record against that limit. If any record is too
+large, the poller sends none of the issue's records and keeps its
+`lastCheck`. Other issues can still dispatch and advance. The poll fails
+and reports the held issue's key and the size of its encoded inputs.
+A record carries no comment text, because a comment starts no agent on Jira
+(see [Ask for an agent with a label](#ask-for-an-agent-with-a-label)). A record
+with a few short labels takes about 1 KB of inputs, but every record of an
+issue carries all of the issue's labels, and the encoding counts characters
+such as `<`, `>` and `&` at 7 bytes each. For example, 250 labels of 255 letters
+can put an issue over the limit. Remove unnecessary labels while keeping the
+agent's trigger label. The poller rebuilds the original request from the
+updated issue on a later cycle while the trigger addition is still in the
+configured backfill window (see **Backfill window** below). Once it ages
+out, remove the trigger label if it is still present and add it again to
+make a fresh request.
+
+Before an issue's records are sent, the poller looks in them for the values
+of `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID` and
+`FULLSEND_JIRA_CLIENT_SECRET`. An issue with a hit is held: none of its
+records are sent, it takes no room in the cycle, its `lastCheck` stays, and
+the run fails with
+`held <N> issue(s) whose dispatch records contain a Jira credential: <KEY> (<name>); ...`,
+naming the secret, never its value. The other issues are sent. A held issue
+is read again every cycle. A value in a label holds it until the label is
+removed. If adding or removing that label matches an agent's trigger, the hold
+also lasts until that change is older than the backfill window. A held issue's
+requests are lost once they are older than the backfill window.
+
+When GitHub refuses a record, the issue's later records are not sent, it keeps
+its `lastCheck`, and the run fails. When GitHub answers with a rate limit, the
+poller waits and sends the record again, up to five attempts, but never waits
+past 10 minutes from the start of the poll. It waits the number of seconds
+that a `Retry-After` header gives, when that is 300 or fewer. Without that
+header, when GitHub says no requests are left, it waits for the reset time
+that GitHub gives, or stops at once when that time is past the 10 minutes. In
+other cases, a longer `Retry-After` included, it waits 30 to 70 seconds
+between attempts after a 403 answer, and at most 15 seconds in all after a 429
+answer. When it stops at once, uses up its attempts, or reaches 10 minutes
+from the start of the poll, the poller sends nothing more in that cycle: every
+issue it did not finish keeps its `lastCheck`, and the run fails. The next
+cycle sends the issue it stopped in again from its first record (see
+[Scheduled workflow](#scheduled-workflow)). An issue that meets such a limit
+in every cycle never has its `lastCheck` advanced, the issues behind it are
+not sent in those cycles, and its requests are lost once they are older than
+the backfill window. The poller also sends a record again after a server
+error or a timeout, so one record can start more than one run.
+
+Each record costs at least one request against the `GITHUB_TOKEN` limit of
+1,000 requests an hour per repository (15,000 on GitHub Enterprise Cloud),
+which the repository's other jobs use too. The run that a record starts uses
+it as well: unless the CLI is vendored, its check job installs the CLI again,
+which takes several requests. A cycle that sends 100 records, the default
+per-cycle limit, can use several hundred requests, so a backlog that fills
+cycle after cycle can use up the hour's requests, and later cycles meet the
+rate limit until it resets. To send fewer records a cycle, lower the per-cycle
+limit (see **Per-cycle limit** above).
+
+**Backfill window.** The window is 24 hours long unless
+`connections.jira.poll.backfill_window_hours` or
+`tracker.jira.poll.backfill_window_hours` sets another length (whole hours,
+1 to 2,562,047). One length serves three purposes: the search reads the issues
+that changed within the window, the first poll of an issue reads only the
+activity within it, and a `lastCheck` older than the window is clamped to its
+start. So it is also how long a request can wait, and how long polling can stay
+stopped, before requests are lost. Set it to the longest stop your deployment
+must survive and no longer, because a longer window costs more. A missing or
+rewound `lastCheck` replays requests as old as the window. An issue the poller
+cannot write to, or cannot read in time, is retried every cycle for as long as
+the window. And every cycle lists every issue that changed within the window
+(see **Every cycle lists the whole backfill window** below), so a window that
+holds more issues than a cycle can list makes the poller fall behind while its
+runs still succeed.
+
+> **Security note — coordination state is tamperable by any project editor.** Writing an issue entity property requires only Jira's **Edit Issues** permission, which is typically far broader than the project roles this driver maps to `write`. That means anyone who can edit a polled issue can write its `lastCheck` property. The driver treats it as untrusted: a `lastCheck` dated more than two minutes in the future is ignored (it would otherwise suppress all detection on the issue), one that is not a timestamp is ignored too (logged as `WARNING: lastCheck for <KEY> is not a timestamp; treating as unset`, without the stored value), and in both cases the issue gets one look bounded by the backfill window, which saves a valid `lastCheck`; one rewound before the backfill window is clamped to the window's start, so a rewind can replay at most one backfill window of history rather than the whole issue — but within that window it can still re-surface old label changes. Per-issue dispatch is capped, and so is the number of dispatch records in one cycle, to bound the blast radius. A rewind does not move an issue in the line, so an editor who keeps rewinding issues near the front can hold back the requests behind them. Even so, **treat Edit-Issues on a polled project as part of the trust boundary**: prefer scoping the poll to a project whose editors you trust, and remember that a replayed event is authorized as the person who made the original change, not as the person who rewound the checkpoint, so who can edit issues matters as much as who holds `write`.
 
 Three edge cases of checkpoint tracking are worth knowing:
 
-- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by a fixed 24-hour backfill window (not currently configurable): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are silently checkpointed without dispatching. If you want the initial rollout scoped even tighter, narrow the candidate set with a custom `--jql`.
-- **Resuming after a gap longer than 24 hours permanently drops events in the
-  gap.** The same 24-hour backfill window that bounds a first poll also bounds
-  resumption. When the poller reads a stored `lastCheck` older than
-  `now − 24h`, it clamps the checkpoint forward to `now − 24h` — the clamping
+- **First enable on an existing backlog.** Every issue starts with an unset `lastCheck`, so on the first poll of an issue the poller has no checkpoint to filter by. Activity is instead bounded by the backfill window (24 hours unless `connections.jira.poll.backfill_window_hours` or `tracker.jira.poll.backfill_window_hours` sets another length): an `opened` event is emitted only for issues created within the window, and only comments and changelog entries from within the window produce events. Backlog issues with no activity (including comment edits) inside the window are not returned by the search, so nothing is dispatched for them. If you want the initial rollout scoped even tighter, narrow `tracker.jira.poll.query` or the Jira entity source's `query`.
+- **Resuming after a gap longer than the backfill window permanently drops
+  events in the gap.** The same window that bounds a first poll also bounds
+  resumption. When the poller reads a stored `lastCheck` older than the
+  window's start (`now − 24h` by default), it clamps the checkpoint forward to
+  the window's start — the clamping
   is a security control (it prevents a rewound `lastCheck` from replaying an
   issue's entire history), but it cannot distinguish a malicious rewind from a
   legitimate long stop. Any Jira activity between the true checkpoint and the
   clamped value is silently skipped. The cycle succeeds, and the only evidence
-  is in the run log: an issue that is selected logs
-  `WARNING: lastCheck for <KEY> ("<timestamp>") predates the backfill window; clamping to <floor>`,
-  and an issue that is skipped, because its `updated` time is more than a second
-  after its `lastCheck` but still older than the window, is named in one
-  `WARNING: activity filter: …` line per cycle that contains the same phrase
-  `predates the backfill window`. Activity on such an issue may have been
-  missed. Treat either line as an alert, not noise. Because detection
+  is in the run log, and only for an issue that changed again within the
+  window: when it is processed it logs
+  `WARNING: lastCheck for <KEY> ("<timestamp>") predates the backfill window; clamping to <floor>`.
+  An issue whose last change is older than the window is not returned by the
+  search, so activity on it that fell out of the window leaves no line in the
+  log. The `WARNING: activity filter: …` line that contains the same phrase
+  `predates the backfill window` now appears only for an issue at the very
+  edge of the window. Treat either line as an alert, not noise. Because detection
   is checkpoint-based, ordinary cron jitter and occasional skipped ticks are
   harmless (schedule accuracy affects latency, not correctness); the guarantee
-  simply ends at 24 hours. A realistic trigger: **GitHub disables scheduled
+  simply ends at the window's length. A realistic trigger: **GitHub disables scheduled
   workflows after 60 days of repository inactivity**, which stops the poller
-  with no error anywhere. After a long gap, the starvation limit (M = 50, see
-  below) compounds the problem — many issues may have accumulated new activity
-  simultaneously, and there is no rotation across cycles to reach issues
-  beyond the top M. If your deployment cannot tolerate the 24-hour bound, the
-  scheduler is pluggable: an external cron or Kubernetes CronJob that runs
+  with no error anywhere. After a long gap many issues may have new activity
+  at once; the poller serves them oldest change first, up to the per-cycle
+  limit, so the newest requests wait for later cycles. If
+  your deployment cannot tolerate the 24-hour default, set a longer
+  `tracker.jira.poll.backfill_window_hours` on a release after v0.59.0. A
+  configuration that declares `connections.jira` directly sets
+  `connections.jira.poll.backfill_window_hours` instead. The
+  scheduler is also pluggable: an external cron or Kubernetes CronJob that runs
   independently of GitHub Actions avoids the auto-disable risk.
-- **Comment edits count as new activity, and are attributed to the editor.** The poller filters comments on the later of their created and updated timestamps, so editing a comment (for example, adding a slash command to an old comment) is detected on the next cycle. Jira bumps a comment's updated timestamp on modifications other than body edits too (such as visibility changes), and any such bump counts as activity. The flip side: modifying a comment whose slash command was already dispatched makes it look new again and can re-dispatch it. An edit-detected comment is attributed to the account that last modified it (Jira's `updateAuthor`), not the original author — so a user who edits someone else's comment to inject a command is authorized on *their own* role, not the original author's.
+- **Comment edits count as new activity.** The poller filters comments on the
+  later of their created and updated timestamps, so editing a comment is
+  detected on the next cycle. Jira bumps a comment's updated timestamp on
+  modifications other than body edits too (such as visibility changes), and
+  any such bump counts as activity. An edited comment, like a new one, starts
+  no agent on Jira: the poller processes the issue and advances its
+  checkpoint, and dispatches nothing for the comment.
 
-Because each cron run is a fresh process, per-cycle Jira API cost is worth sizing for: a cycle loads the project's role structure (a role-list call plus one detail call per role) only when some selected issue has an event that needs project-role resolution (no `jira` entry, `labels: project_roles`, or a slash command when the `jira` entry sets no lists), then, in such a cycle, makes one additional call for each distinct actor below the highest role priority the first time they're seen that cycle, to check their group memberships (cached per actor for the rest of the cycle, but not across cron runs). Cost scales with the number of distinct commenting actors per cycle rather than the size of the groups backing a role. The activity filter adds one property read per candidate (at most M per cycle); a candidate with nothing new costs no property write, no comment or changelog listing and no `lastCheck` write. Each selected issue costs one property write for the write-access check.
+Because each cron run is a fresh process, per-cycle Jira API cost is worth sizing for: a cycle loads the project's role structure (a role-list call plus one detail call per role) only when some issue it reads has an event that needs project-role resolution (no `jira` entry, or `labels: project_roles`), then, in such a cycle, makes one additional call for each distinct actor of those events below the highest role priority the first time they're seen that cycle, to check their group memberships (cached per actor for the rest of the cycle, but not across cron runs). A comment adds none of these calls. Cost scales with the number of distinct actors of those events per cycle rather than the size of the groups backing a role. The search returns each candidate's `lastCheck` with its row, so the activity filter makes no call of its own; a candidate with nothing new costs no property read or write and no comment or changelog listing. An issue's `lastCheck` is still read from the issue before it is processed. Each issue the poller reads costs one property write for the write-access check.
 
 Two more scaling limits:
 
-- **Issues beyond the top M candidates can be starved.** Each cycle's JQL search returns at most M (default 50) candidates, ordered by `updated DESC`. If a project has more than M issues with in-scope activity at once, whichever issues aren't in that top-M window this cycle are simply never selected — there's no rotation across cycles to eventually reach them. Issues with nothing new still take rows of the top M, because the activity filter runs on the rows the search returned. This is expected to self-resolve for most projects (an issue with new activity moves toward the front of `updated DESC` on its own), but a project that consistently has more than M simultaneously-active issues will have some starved indefinitely. Narrow the default `--jql` (e.g. scope to a label or a subset of issue types) if this applies to you.
+- **Every cycle lists the whole backfill window.** The search reads every issue
+  that matches the query and changed within the window (the last 24 hours by
+  default), 50 rows per call, including issues already handled. A longer
+  window lists more issues. A project where
+  many issues change each day pays for that listing every cycle, and it counts
+  against the cycle's five-minute time limit. The search stops after 200 calls
+  (10,000 issues at 50 per call) and logs
+  `WARNING: the search stopped after <N> issues with more remaining; ...`; the
+  issues beyond them are not examined that cycle. Narrow
+  `tracker.jira.poll.query` (for example to a label or a subset of issue types)
+  if this applies to you.
 - **Comments are re-listed in full, oldest-first, every cycle.** The Jira REST API has no way to filter comments server-side by date, so `ListComments` always paginates from the start of an issue's comment history; the poller then filters client-side by timestamp. For issues with very long comment histories, this means re-fetching (and re-decoding) old comments every cycle just to discard them. Listings are capped at 10,000 entries per issue; an issue beyond that cap has its newest activity invisible to the poller (a WARNING is logged when the cap is hit). Each API response is bounded to 10MB, but the accumulated per-issue comment history is bounded only by the page cap — a per-issue byte budget is a tracked follow-up; against real Jira Cloud (which caps individual comments) the realistic worst case is tens of MB per issue.
-- **Sustained Jira errors can stall a cycle.** Each Jira call retries up to 5 times with exponential backoff, honoring `Retry-After` (capped at 5 minutes). Under a sustained 429 or outage a single cycle can therefore run long; the workflow's concurrency group queues subsequent cron runs rather than stacking them, and a failed cycle simply retries from its checkpoints on the next run.
+- **Sustained Jira errors slow a cycle down.** Each Jira call retries up to 5
+  times with exponential backoff, honoring `Retry-After` (capped at 5 minutes).
+  While the poller is reading, those waits count against the time limits above,
+  so retries cannot hold one issue for more than two minutes or the reading for
+  more than five. Committing checkpoints is not limited and can still run long
+  under a sustained 429 or outage; the workflow's concurrency group queues
+  subsequent cron runs rather than stacking them, and a failed cycle simply
+  retries from its checkpoints on the next run.
 
 ## Multi-repo polling
 
-Multiple GitHub repos can poll the same Jira project. Each repo runs its own poll workflow and gets an isolated view of coordination state — no cross-repo configuration is needed. Before adding pollers, use Jira Components or labels to segment your project so each repo's `tracker.jira.poll.query` filter only matches issues relevant to it — this avoids redundant API calls and keeps each poller's candidate window focused.
+Multiple GitHub repos can poll the same Jira project. Each repo keeps its
+own checkpoint, but all repos see the same labels. If each request belongs
+to one repo, give each repo a poll query that selects only its own issues.
+Use a Jira component or a repo-specific label to identify the repo.
+
+These queries select one component per repo and accept both the canonical
+and legacy request labels during [label migration](migrating-agent-labels.md).
+
+| Repo | Poll query |
+|---|---|
+| `acme/frontend` | `component = "Frontend" AND labels in ("fs:triage:ready", "fs:code:ready", "ready-for-triage", "ready-to-code")` |
+| `acme/backend` | `component = "Backend" AND labels in ("fs:triage:ready", "fs:code:ready", "ready-for-triage", "ready-to-code")` |
+
+Set exactly one of these components before adding the request label.
+With both components, both repos can pick up the request. With neither,
+both skip it. Fullsend removes the request label when it starts a run or
+refuses the request. The component stays on the issue.
+
+If repos poll overlapping issues, use the same dedicated Jira account where
+they can share permissions. Otherwise, give each fullsend account a display
+name that [every poller recognizes as a bot](#how-the-poller-recognizes-bots),
+such as `Frontend Bot`. With an ordinary name, one repo's triage agent can
+add `fs:code:ready` and another repo can treat it as a person's request.
+That repo can start a run or refuse the request and remove the label.
 
 ### Should each repo have its own poll workflow?
 
@@ -1778,10 +2521,16 @@ The `--target-repo` flag passed to `fullsend poll` (defaulting to
 `${{ github.repository }}`; an `owner/repo` slug, and one that contains `..`
 is refused) controls two things:
 
-1. **Entity property namespace.** Checkpoint and write-check properties are keyed as `fullsend.poll.{owner}.{repo}.*`, so repos `acme/frontend` and `acme/backend` polling the same Jira project write to separate property keys on each issue and never interfere with each other.
+1. **Entity property namespace.** Checkpoint and write-check properties are keyed as `fullsend.poll.{owner}.{repo}.*`, so repos `acme/frontend` and `acme/backend` polling the same Jira project write to separate property keys on each issue.
 2. **GHA concurrency group.** The workflow's `concurrency.group` is scoped to the workflow file, which lives in the repo — so each repo's poll cycles queue independently.
 
-This means each repo discovers and dispatches changes on its own schedule, with its own credentials and its own `tracker.jira.poll.query` filter. There is no shared state between repos.
+Each repo polls on its own schedule. When one repo removes a request label
+at run start or on refusal, it removes it for every repo. The original add
+stays in Jira's history, but a query that requires the label can miss the
+issue. A trigger that checks `event.state.labels` can also miss the request.
+Even if another repo starts the code agent, an older skill can stop when
+the label is missing. See the
+[upgrade steps](#the-label-that-asks-for-a-run-comes-off).
 
 ### How entity properties namespace across repos
 
@@ -1797,13 +2546,15 @@ When `acme/frontend` and `acme/backend` both poll issue `PROJ-42`:
 - `acme/frontend` writes `fullsend.poll.acme.frontend.writeCheck` and reads and writes `fullsend.poll.acme.frontend.lastCheck`.
 - `acme/backend` writes `fullsend.poll.acme.backend.writeCheck` and reads and writes `fullsend.poll.acme.backend.lastCheck`.
 
-The two repos checkpoint independently and can process the same Jira comment — each dispatching to its own agent workflows. This is intentional: the same `/fs-triage` comment on a Jira issue may be relevant to multiple repos if their harness triggers match.
+Each checkpoint tracks what one repo has read. If two queries select the
+same issue, both repos can act on the same `fs:triage:ready` label. One repo
+can also remove the label before the other finds the issue.
 
-### 50-candidate cap with multiple repos
+### Candidate search with multiple repos
 
-Each repo's poller runs its own JQL query and gets its own top-M (default 50) candidate window. The cap is per-poller, not global — three repos polling the same project each see up to 50 candidates per cycle, not 50 shared across all three.
+Each repo's poller runs its own JQL query and lists every matching issue that changed within the backfill window. Three repos polling the same project each run the whole search, and each has its own per-cycle limit.
 
-However, more pollers against the same Jira project means more API calls per cycle. Each poller independently reads an entity property per candidate for the activity filter, fetches changelogs, and paginates comments. For large multi-repo deployments, consider:
+However, more pollers against the same Jira project means more API calls per cycle. Each poller independently runs its search, fetches changelogs, and paginates comments. For large multi-repo deployments, consider:
 
 - **Narrowing `tracker.jira.poll.query` per repo** to reduce candidate overlap. Use Jira Components or labels to segment the project (see the recommendation above), then scope each repo's query — e.g., `component = Frontend` or `labels = frontend` — so it skips issues that belong to other repos.
 - **Staggering cron schedules** so pollers from different repos don't hit the Jira API simultaneously. For example, offset each repo's schedule by one or two minutes.
@@ -1817,36 +2568,39 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `jira: OAuth token request to "https://auth.atlassian.com/oauth/token" with FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET: unexpected status 401 (invalid_client)` | The service account's OAuth 2.0 client ID or secret is wrong, expired, or revoked | Create a new OAuth 2.0 credential for the service account and update `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` with `repos install --jira-client-id --jira-client-secret` |
 | `jira: set either FULLSEND_JIRA_TOKEN or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both` | Both credential types are set | Keep one. `repos install` removes the other set when you supply new credentials |
 | 200 on `/myself` but 403 on issue search | Org restricts personal API tokens for project data | Ask your Atlassian org admin to allow API token access for project data |
-| `::warning::jira-poll: selected N issue(s) but no agent matched any of their events` | The poller evaluated a `/fs-*` command or label change on the selected issues, but none matched an agent (ordinary comments are not counted). The warning lists each issue key and event, for example `PROJ-1 (comment_added /fs-code)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
+| `::warning::jira-poll: served N issue(s) but no agent matched any of their events` | The poller evaluated a label change on the served issues, but none matched an agent. Only label changes count: comments, typed commands included, start no agent on Jira and are not counted. The warning lists each issue key and event, for example `PROJ-1 (label_changed fs:code:ready added)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
 | `list triggered harnesses: no agents could be loaded` or `list triggered harnesses: some agents could not be loaded` | The poller could not fetch or load the harness of every agent it considers (`no agents`) or of at least one of them (`some agents`). The poller fails in both cases, so an event only the unavailable agent could match is not dropped. One cause is a network failure reaching the `fullsend-ai/agents` repository. Another is an `allowed_remote_resources` list that leaves it out | Check the `::error::harness dispatch: skipping` lines for each agent. No checkpoint advances, so the next poll run retries the same events |
 | No dispatches produced | No changes since last poll | Check the `lastCheck` entity property on the issue — the poller only dispatches for changes newer than this timestamp |
-| Agent comments or label changes re-dispatch in a loop | A different Jira account posted the agent output than the one the poller authenticates as | The poller classifies its own `/myself` account as `actor.kind: bot` and filters those events. The built-in agents post with the poller's own `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. Confirm that a custom agent which posts comments or labels uses the same credential, not another account's token. Human follow-up, including `/fs-triage`, still dispatches |
-| Your own comments or label changes never dispatch | The poller's `FULLSEND_JIRA_TOKEN` belongs to your own Jira account | The poller classifies its own `/myself` account as `actor.kind: bot`, so that account's comments (including `/fs-triage`) and label changes are filtered with no error. Give the poller a dedicated account; see [Use a dedicated account for the poller](#use-a-dedicated-account-for-the-poller) |
-| `load project roles for PROJ: ... 401 You cannot edit the configuration of this project` | The poller read Jira project roles without Administer Projects. That happens with no `jira` entry in `.fullsend/config.yaml`, with `labels: project_roles`, or on a slash command when the entry sets no lists | Add a `jira` entry with `write`/`triage` lists so project roles are not read, or grant the poller account the **Administrators** project role. See [Minimum Jira permissions](#minimum-jira-permissions) |
+| Agent label changes or issue edits re-dispatch in a loop | A different Jira account made the agent's changes than the one the poller authenticates as | The poller classifies its own `/myself` account as `actor.kind: bot` and filters those events. The built-in agents write with the poller's own `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. Confirm that a custom agent which adds labels or edits issues uses the same credential, not another account's token. A person's follow-up, such as adding a label, still dispatches |
+| Your own label changes never dispatch | The poller's `FULLSEND_JIRA_TOKEN` belongs to your own Jira account | The poller classifies its own `/myself` account as `actor.kind: bot`, so that account's label changes, and the issues it opens or edits, are filtered with no error. Give the poller a dedicated account; see [Use a dedicated account for the poller](#use-a-dedicated-account-for-the-poller) |
+| `load project roles for PROJ: ... 401 You cannot edit the configuration of this project` | The poller read Jira project roles without Administer Projects. That happens with no `jira` entry in `.fullsend/config.yaml`, or with `labels: project_roles` | Add a `jira` entry with `write`/`triage` lists and without `labels: project_roles`, so project roles are not read, or grant the poller account the **Administrators** project role. See [Minimum Jira permissions](#minimum-jira-permissions) |
 | `resolve jira list groups: ... get user groups` errors | The `jira` lists name groups, or project-role resolution found a role granted to a group, but the poller account lacks the Browse users and groups global permission | Grant Browse users and groups, or list account IDs instead of groups |
-| Slash command ignored (with `jira` lists) | Actor is not in the `write` list (or the `triage` list for triage-level agents) | Add the actor's account ID or one of their groups to the right list — see [Actor role resolution](#actor-role-resolution) |
-| Everyone is denied after a list moves to `groups_from` or `accounts_from`, and the poll log shows `<NAME> is unset or empty, so it grants no one` | The variable is unset or empty in the poll job: the secret is missing, or the managed GitHub workflow cannot pass its name (install warns) | Set the variable. On GitHub with the managed workflow, use one of the four `FULLSEND_JIRA_*` secret names and run `fullsend repos install` — see [Keeping the lists out of the repository](#keeping-the-lists-out-of-the-repository) |
+| A typed command such as `/fs-code` on a Jira issue starts nothing | Comments do not start agents on Jira, whoever writes them | Add the agent's label instead, for example `fs:code:ready`. See [Ask for an agent with a label](#ask-for-an-agent-with-a-label) |
+| Request refused (with `jira` lists): nothing starts, and a label the actor added comes off | Actor is not in the `write` list (or the `triage` list for triage-level agents). The lists decide an issue being opened or edited, and a label being added under `labels: allowlist` | Add the actor's account ID or one of their groups to the right list — see [Actor role resolution](#actor-role-resolution) |
+| Everyone is denied after a list moves to `groups_from` or `accounts_from`, a label they add comes off under `labels: allowlist`, and the poll log shows `<NAME> is unset or empty, so it grants no one` | The variable is unset or empty in the poll job: the secret is missing, or the managed GitHub workflow cannot pass its name (install warns) | Set the variable. On GitHub with the managed workflow, use one of the four `FULLSEND_JIRA_*` secret names and run `fullsend repos install` — see [Keeping the lists out of the repository](#keeping-the-lists-out-of-the-repository) |
 | `pinned fullsend_ref "..." does not support` or `the installed scaffold's ref "..." does not support` from `repos install` | The repository's jobs run a release that predates `groups_from` and `accounts_from` | Set `fullsend_ref` to a release that includes them and run install again |
 | `set groups or groups_from, not both` (or `accounts`) | One role sets both the inline list and its `*_from` form | Keep one form for that field |
-| Slash command ignored (without `jira` lists) | Actor lacks `write` role in Jira project | The actor must be a member of a Jira project role named exactly "Developers" or "Administrators" — see [Project role mapping](#project-role-mapping) if you use custom role names |
+| Request refused (project roles: no `jira` entry, or `labels: project_roles`): nothing starts, and a label the actor added comes off | Actor lacks `write` role in Jira project | The actor must be a member of a Jira project role named exactly "Developers" or "Administrators" — see [Project role mapping](#project-role-mapping) if you use custom role names |
 | Issue opened or edited on Jira never dispatches triage | A `jira` entry is present but sets no `write` or `triage` list and not `labels: project_roles`, so opened and edited events are unresolved (with no `jira` entry, or with `labels: project_roles` and no lists, they resolve through project roles) | Add `write`/`triage` lists to the entry, or set `labels: project_roles`. See [Actor role resolution](#actor-role-resolution) |
-| Label added but nothing dispatched | There is no `jira` entry, or it sets `labels: allowlist` or `labels: project_roles`, and the label author is not authorized by it | Add the author to the lists, or add a `jira` entry with the default `labels: jira_editors` |
+| A label comes off and nothing is dispatched, and the poll log shows `WARNING: <account ID> may not start <agents>` | There is no `jira` entry, or it sets `labels: allowlist` or `labels: project_roles`, and the label author is not authorized by it | Add the author to the lists, or add a `jira` entry with the default `labels: jira_editors` |
 | `--jira-url, --jira-project no longer supported` | The workflow still passes the removed poller flags | Remove them and set `tracker.jira.base_url`, `tracker.jira.project`, and `tracker.jira.poll.query` in `.fullsend/config.yaml` — see [Custom JQL](#custom-jql) |
 | `the jira-poll driver requires tracker.jira in config.yaml` | The effective config has no `tracker.jira` site and project | Set `tracker.jira.base_url` and `tracker.jira.project` — see [Custom JQL](#custom-jql) |
-| `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true` | Set `tracker.jira.poll.enabled: true` |
+| `Jira polling is disabled` and no dispatches | `tracker.jira.poll.enabled` is not `true`, or every Jira entity source sets `discovery: false` | Set `tracker.jira.poll.enabled: true`, or remove `discovery: false` from the Jira entity source to poll |
 | Duplicate dispatches | `lastCheck` was cleared or missing | The poller treats a missing `lastCheck` as "never polled" and processes all recent changes. This is self-correcting — the next cycle advances `lastCheck` past the duplicates |
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
-| `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, or the poll fails with `all N selected issues failed to process` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed; the `WARNING: processing <KEY>: ...` lines above the error give each issue's cause, which can be other than write access |
-| Old comment or label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the 24-hour backfill window is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone re-trigger by commenting again |
-| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the 24-hour backfill window | The same 24-hour window that bounds a first poll also bounds resumption — any `lastCheck` older than 24 hours is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. Have affected users re-trigger by commenting again. See [Poll coordination](#poll-coordination) |
+| `WARNING: holding <KEY>: its inputs take <N> bytes, over GitHub's limit` | A dispatch record exceeds the input budget. The poller holds the issue's records and keeps its `lastCheck` | Remove unnecessary labels so the original request can be retried. After the backfill window, add the agent's trigger label again as a new request. See [Poll coordination](#poll-coordination) |
+| Duplicate dispatches every cycle for one issue, and the poll run fails (GitHub) | In every cycle, GitHub refuses one of the issue's records, or a rate limit or the 10-minute limit on sending stops the poll part way through the issue. The issue keeps its `lastCheck`, and the records sent before the refusal or the stop go out again each time; after a stop, the issues behind it are not sent either. The poll log shows `WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; the issue is retried next cycle)`, which says `dispatching stopped for this cycle` after a stop | Fix the cause the warning names; for a rate limit, see [Poll coordination](#poll-coordination). The repeats stop once GitHub accepts every record of the issue that the poller sends, or once its requests are older than the backfill window, when they are lost. Each repeat starts another run, so the agent can act on the same request more than once |
+| `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` or `all N issues read before the 5m0s cycle time limit failed or timed out; ...` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit. A cycle stopped by the five-minute limit fails with the second error when every issue read before the cut-off failed or took longer than two minutes; the issue the cut-off interrupted is not counted as failed (see **Time limits** in [Poll coordination](#poll-coordination)). The `WARNING` lines above the error give each issue's cause, which can be other than write access |
+| Old label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone ask again by removing the label and adding it back |
+| Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users ask again by removing the label and adding it back. If stops that long can happen again, set a longer `tracker.jira.poll.backfill_window_hours` on a release after v0.59.0. A configuration that declares `connections.jira` directly sets `connections.jira.poll.backfill_window_hours` instead. See [Poll coordination](#poll-coordination) |
 | GitLab Jira dispatch fails with `does not accept Jira work items` | The project's scaffold predates Jira dispatch | Rerun `fullsend repos install` for the project and merge the scaffold update. See [GitLab runtime](#gitlab-runtime) |
-| `WARNING: skipping event … for issue …: normalized event: …` in the poll log | The poller could not map the Jira event to a valid normalized event (for example a non-numeric issue id, or an author with neither an `accountId` nor a `name`) | The event is never dispatched: the checkpoint advances past it (for a GitLab target, once the issue's other dispatches succeed; until then each retry logs the warning again, see [Failures](#failures)) — unless *every* event of the cycle was dropped (failed validation or failed matching), in which case the poll fails and no checkpoint advances (see the next two rows). For an author with neither `accountId` nor `name`, a comment from another account maps cleanly and re-triggers. A non-numeric issue id belongs to the issue, so no new activity on it maps; report it to fullsend with the log line, which names the raw id Jira sent (an id the Jira UI does not show). An issue served without a `labels` field is treated as unlabeled, not skipped |
-| The poll fails with `all N events this cycle failed normalized-event validation` | Every event of the cycle was dropped for failing normalized-event validation — either a systemic cause (a Jira response-shape change, or an adapter gap) or the cycle's one event being bad: the guard counts events, not issues, so a single bad event in a one-event cycle is "every event" | No checkpoint was advanced, so the events are retried next cycle — and, while the dropped events are the cycle's only activity, every cycle: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another selected issue produces a valid event. Read the per-event `WARNING: skipping event …` lines above the error for the cause; if they name one cause for every issue, the Jira response shape may have changed — report it to fullsend with the log lines |
-| The poll fails with `all N events this cycle were dropped before dispatch (… failed matching)` | Every event of the cycle was dropped before dispatch and at least one failed trigger matching — either the matcher errored on each event, or a mixed cycle where the remaining events failed validation; the error's counts say how many of each | No checkpoint was advanced, so the events are retried next cycle — with the same bound as failed validation: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another selected issue produces a valid event. Read the per-event `WARNING: skipping event …` and `WARNING: matching event …` lines above the error for the cause — when the error lists both counts, inspect both kinds of warning. A matcher that errors on every event is a harness trigger or execution-ref problem, not a Jira problem |
+| `WARNING: skipping event … for issue …: normalized event: …` in the poll log | The poller could not map the Jira event to a valid normalized event (for example a non-numeric issue id, or an author with neither an `accountId` nor a `name`) | The event is never dispatched: the checkpoint advances past it (for a GitLab target, once the issue's other dispatches succeed; until then each retry logs the warning again, see [Failures](#failures)) — unless *every* event of the cycle was dropped (failed validation or failed matching), in which case the poll fails and no checkpoint advances (see the next two rows). For an author with neither `accountId` nor `name`, have another account remove the label and add it back: that change maps cleanly. A non-numeric issue id belongs to the issue, so no new activity on it maps; report it to fullsend with the log line, which names the raw id Jira sent (an id the Jira UI does not show). An issue served without a `labels` field is treated as unlabeled, not skipped |
+| The poll fails with `all N events this cycle failed normalized-event validation` | Every event of the cycle was dropped for failing normalized-event validation — either a systemic cause (a Jira response-shape change, or an adapter gap) or the cycle's one event being bad: the guard counts events, not issues, so a single bad event in a one-event cycle is "every event" | No checkpoint was advanced, so the events are retried next cycle — and, while the dropped events are the cycle's only activity, every cycle: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` lines above the error for the cause; if they name one cause for every issue, the Jira response shape may have changed — report it to fullsend with the log lines |
+| The poll fails with `all N events this cycle were dropped before dispatch (… failed matching)` | Every event of the cycle was dropped before dispatch and at least one failed trigger matching — either the matcher errored on each event, or a mixed cycle where the remaining events failed validation; the error's counts say how many of each | No checkpoint was advanced, so the events are retried next cycle — with the same bound as failed validation: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` and `WARNING: matching event …` lines above the error for the cause — when the error lists both counts, inspect both kinds of warning. A matcher that errors on every event is a harness trigger or execution-ref problem, not a Jira problem |
 | The poll fails with `all N events this cycle failed normalized-event validation` and the per-event warnings name `entity.key "P-1" is not a Jira work item key` (every cycle) | The Jira project's key is a single character, which exists only on legacy Server/Data Center deployments: the config gate accepts it (`jiraProjectKeyRe`), but a Jira work item key requires a two-or-more-character project part, so every event of the project fails validation | Such a project cannot be polled by this driver. No checkpoint advances, so the failure repeats every cycle; report it to fullsend with the log lines |
 | Triage or code results do not appear on the Jira issue | The built-in agents are pinned to a release that predates Jira result writes | Use built-in agents from the agents release that follows v0.52.0, or later. Re-pin a harness registered with `source:` or composed with `base:` with `fullsend agent update <name>`. See [Where built-in agent results appear](#where-built-in-agent-results-appear) |
-| Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | GitHub: comment `/fs-code --force` on the Jira issue. GitLab: close the merge request, then comment `/fs-code`. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
-| Code run skipped; the Jira issue has a comment starting `<KEY> has child issues — skipping automated implementation.` | The issue has child issues, open or closed. Subtasks do not count | Run the code agent on the child issues. On GitHub you can also comment `/fs-code --force` to implement the parent issue. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
+| Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | Close the pull request, or edit its title and description so they no longer name the issue key. Then add the `fs:code:ready` label to the Jira issue again, removing it first if the issue still has it. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
+| Code run skipped; the Jira issue has a comment starting `<KEY> has child issues — skipping automated implementation.` | The issue has child issues, open or closed. Subtasks do not count | Ask for the code agent on the child issues instead. `/fs-code --force` is not available from a Jira issue. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |
 | Code step fails after the PR or MR was created | The Jira write of the code-stage update failed | Check the step log for the Jira error, and confirm the Jira credentials reach the agent job, that `tracker.jira.base_url` is set (a missing or invalid setting stops a Jira-sourced run before the sandbox, with a `jira-sourced run:` error in the run log), and that the account can comment on the issue. A re-run posts a new update comment rather than editing the earlier one |
 
 ## See also
@@ -1854,5 +2608,5 @@ However, more pollers against the same Jira project means more API calls per cyc
 - [CEL Triggers Reference](cel-triggers-reference.md) — NormalizedEvent fields and routing rules
 - [Bring Your Own Agent](bring-your-own-agent.md) — adding custom agents
 - [Configuring agent behavior](customizing-agents.md) — harness configuration
-- [Issue commands](issues-commands.md) — `fullsend issues get`, `create`, `post-comment`, and `transition`, including Jira
+- [Issue commands](issues-commands.md) — `fullsend issues get`, `find-duplicates`, `create`, `post-comment`, `transition`, `add-label`, `remove-label`, `list-components`, `add-component`, `remove-component`, `get-fields`, and `set-fields`, including Jira
 - [Enabling fullsend on private repositories](../infrastructure/private-repositories.md#private-jira-projects-need-a-private-repository) — why a private Jira project needs a private repository

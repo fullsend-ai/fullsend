@@ -7,9 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 )
 
 func TestCFMintWorkerName(t *testing.T) {
@@ -274,6 +277,299 @@ func TestCFMintInstall_NoMintURLInOutput(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, mintURL)
 	assert.Contains(t, err.Error(), "could not parse mint URL")
+}
+
+// cfDeployCall records one fake CLI call made by the CF mint driver.
+type cfDeployCall struct {
+	verb  string // "deploy" or "delete"
+	alias string
+}
+
+// recordingCFRunner returns a CLI runner that records each call and
+// answers deploys from deployResults in order (deletes always succeed).
+func recordingCFRunner(t *testing.T, deployResults []func() (string, error)) (CLIRunnerFunc, *[]cfDeployCall) {
+	t.Helper()
+	var calls []cfDeployCall
+	deploys := 0
+	runner := func(_, _ string, args ...string) (string, error) {
+		require.GreaterOrEqual(t, len(args), 2)
+		alias := ""
+		for i, a := range args {
+			if a == "--preview" && i+1 < len(args) {
+				alias = args[i+1]
+			}
+		}
+		calls = append(calls, cfDeployCall{verb: args[1], alias: alias})
+		if args[1] != "deploy" {
+			return "", nil
+		}
+		require.Less(t, deploys, len(deployResults), "unexpected extra deploy")
+		res := deployResults[deploys]
+		deploys++
+		return res()
+	}
+	return runner, &calls
+}
+
+const cfError10013Output = "Deploying preview (alias=bt-x) Worker\n" +
+	"✗ Worker deployment failed\n" +
+	"An unknown error has occurred. Please try again later. [code: 10013]\n"
+
+func cfError10013() (string, error) {
+	return cfError10013Output, fmt.Errorf("[cli] fullsend mint deploy failed: exit status 1\n%s", cfError10013Output)
+}
+
+func TestCloudflareDeployError(t *testing.T) {
+	tests := []struct {
+		name     string
+		output   string
+		wantOK   bool
+		wantLine string
+		wantCode string
+	}{
+		{
+			name:     "code line",
+			output:   cfError10013Output,
+			wantOK:   true,
+			wantLine: "An unknown error has occurred. Please try again later. [code: 10013]",
+			wantCode: "10013",
+		},
+		{
+			name:     "last code line wins",
+			output:   "first [code: 10013]\nsecond [code: 10013]\n",
+			wantOK:   true,
+			wantLine: "second [code: 10013]",
+			wantCode: "10013",
+		},
+		{
+			name:   "auth error code is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: wrangler versions upload failed: exit status 1\nAuthentication error [code: 10000]\n",
+		},
+		{
+			name:   "code not in the transient list is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: wrangler versions upload failed: exit status 1\nYour Worker exceeded the size limit [code: 10027]\n",
+		},
+		{
+			name:   "any non-transient code wins over a transient one",
+			output: "first [code: 10013]\nsecond [code: 10027]\n",
+		},
+		{
+			name:   "transient code next to a known credential cause",
+			output: "✗ Worker deployment failed\nError: CLOUDFLARE_API_TOKEN is invalid\nAn unknown error has occurred. [code: 10013]\n",
+		},
+		{
+			name:     "deployment failed without code after a failed API request",
+			output:   "✗ Worker deployment failed\nError: deploying worker: wrangler versions upload failed: exit status 1\n✘ [ERROR] A request to the Cloudflare API (/accounts/x/workers/scripts/bt-mint/versions) failed.\n",
+			wantOK:   true,
+			wantLine: "✘ [ERROR] A request to the Cloudflare API (/accounts/x/workers/scripts/bt-mint/versions) failed.",
+		},
+		{
+			name:     "deployment failed without code after a network error",
+			output:   "✗ Worker deployment failed\nError: deploying worker: wrangler versions upload failed: exit status 1\n✘ [ERROR] fetch failed\n",
+			wantOK:   true,
+			wantLine: "✘ [ERROR] fetch failed",
+		},
+		{
+			name:   "wrangler bundling failure is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: wrangler versions upload failed: exit status 1\n✘ [ERROR] Build failed with 1 error:\nsrc/index.ts:3:1: ERROR: Unexpected \"}\"\n",
+		},
+		{
+			name:   "empty workers.dev subdomain is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: wrangler output did not contain preview URL and subdomain lookup failed: Cloudflare subdomain API returned empty subdomain: {}\n",
+		},
+		{
+			name:     "subdomain API 5xx is retried",
+			output:   "✗ Worker deployment failed\nError: deploying worker: wrangler output did not contain preview URL and subdomain lookup failed: Cloudflare subdomain API returned 503: busy\n",
+			wantOK:   true,
+			wantLine: "Error: deploying worker: wrangler output did not contain preview URL and subdomain lookup failed: Cloudflare subdomain API returned 503: busy",
+		},
+		{
+			name:   "deployment failed without code or wrangler step",
+			output: "✗ Worker deployment failed\nError: deploying worker: upload timed out\n",
+		},
+		{
+			name:   "mint-wasm build failure is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: staging WASM artifacts: auto-building mintcore.wasm: go build cmd/mint-wasm: exit status 1\n./main.go:3:1: syntax error\n",
+		},
+		{
+			name:   "validation failure is not retried",
+			output: "✗ Worker deployment failed\nError: deploying worker: DeployPreview requires a non-empty PreviewAlias\n",
+		},
+		{
+			name:   "deployment failed with known credential cause",
+			output: "✗ Worker deployment failed\nError: CLOUDFLARE_API_TOKEN is set but CLOUDFLARE_ACCOUNT_ID is missing\n",
+		},
+		{
+			name:   "bad flag",
+			output: "Error: unknown flag: --bogus\n",
+		},
+		{
+			name:   "missing credentials",
+			output: "Error: no Cloudflare credentials: CLOUDFLARE_API_TOKEN is not set\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			line, code, ok := cloudflareDeployError(tt.output)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantLine, line)
+			assert.Equal(t, tt.wantCode, code)
+		})
+	}
+}
+
+func TestCFMintInstall_RetriesCloudflareAPIError(t *testing.T) {
+	const wantMintURL = "https://bt-abc12345-bt-mint.fullsend-ai.workers.dev"
+	runner, calls := recordingCFRunner(t, []func() (string, error){
+		cfError10013,
+		func() (string, error) { return "✓ Worker deployed at " + wantMintURL, nil },
+	})
+	d := newTestCFMintDriver(runner)
+	var waits []time.Duration
+	d.retryWait = func(_ context.Context, delay time.Duration) error {
+		waits = append(waits, delay)
+		return nil
+	}
+	var logs []string
+	d.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	mintURL, err := d.Install(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, wantMintURL, mintURL)
+
+	require.Len(t, *calls, 3, "deploy, teardown of the failed alias, deploy")
+	first, teardown, second := (*calls)[0], (*calls)[1], (*calls)[2]
+	assert.Equal(t, "deploy", first.verb)
+	assert.Equal(t, "delete", teardown.verb)
+	assert.Equal(t, first.alias, teardown.alias, "the failed alias is torn down")
+	assert.Equal(t, "deploy", second.verb)
+	assert.NotEqual(t, first.alias, second.alias, "the retry uses a new alias")
+	assert.Equal(t, second.alias, d.previewAlias, "Teardown must remove the alias that was deployed")
+	assert.Equal(t, []time.Duration{10 * time.Second}, waits)
+	assert.Contains(t, strings.Join(logs, "\n"), "Cloudflare code: 10013")
+}
+
+func TestCFMintInstall_CloudflareAPIErrorExhausted_MarkedInfrastructure(t *testing.T) {
+	runner, calls := recordingCFRunner(t, []func() (string, error){cfError10013, cfError10013, cfError10013})
+	d := newTestCFMintDriver(runner)
+	var waits []time.Duration
+	d.retryWait = func(_ context.Context, delay time.Duration) error {
+		waits = append(waits, delay)
+		return nil
+	}
+
+	mintURL, err := d.Install(context.Background())
+	require.Error(t, err)
+	assert.Empty(t, mintURL)
+	assert.True(t, behaviourfail.Is(err), "exhausted Cloudflare retries are an infrastructure failure: %v", err)
+	assert.Contains(t, err.Error(), "[code: 10013]", "the last Cloudflare error line is quoted")
+	assert.Contains(t, err.Error(), "3 attempts")
+
+	var deploys []string
+	for _, c := range *calls {
+		if c.verb == "deploy" {
+			deploys = append(deploys, c.alias)
+		}
+	}
+	assert.Len(t, deploys, 3)
+	assert.Len(t, *calls, 5, "3 deploys and 2 teardowns between them")
+	assert.Equal(t, deploys[2], d.previewAlias, "the last alias is left for Teardown")
+	assert.Equal(t, []time.Duration{10 * time.Second, 30 * time.Second}, waits)
+}
+
+func TestCFMintInstall_NonCloudflareFailure_NotRetried(t *testing.T) {
+	runner, calls := recordingCFRunner(t, []func() (string, error){
+		func() (string, error) {
+			out := "Error: no Cloudflare credentials: CLOUDFLARE_API_TOKEN is not set and 'wrangler whoami' failed\n"
+			return out, fmt.Errorf("[cli] fullsend mint deploy failed: exit status 1\n%s", out)
+		},
+	})
+	d := newTestCFMintDriver(runner)
+	d.retryWait = func(context.Context, time.Duration) error {
+		t.Fatal("a non-Cloudflare failure must not wait for a retry")
+		return nil
+	}
+
+	_, err := d.Install(context.Background())
+	require.Error(t, err)
+	assert.False(t, behaviourfail.Is(err), "a non-Cloudflare failure stays unmarked")
+	assert.Len(t, *calls, 1, "no retry and no teardown")
+}
+
+func TestCFMintInstall_DeterministicFailures_NotRetried(t *testing.T) {
+	tests := map[string]string{
+		"auth error code": "✗ Worker deployment failed\n" +
+			"Error: deploying worker: wrangler versions upload failed: exit status 1\n" +
+			"Authentication error [code: 10000]\n",
+		"mint-wasm build failure": "✗ Worker deployment failed\n" +
+			"Error: deploying worker: staging WASM artifacts: auto-building mintcore.wasm: go build cmd/mint-wasm: exit status 1\n",
+		"wrangler bundling failure": "✗ Worker deployment failed\n" +
+			"Error: deploying worker: wrangler versions upload failed: exit status 1\n" +
+			"✘ [ERROR] Build failed with 1 error:\n",
+	}
+	for name, out := range tests {
+		t.Run(name, func(t *testing.T) {
+			runner, calls := recordingCFRunner(t, []func() (string, error){
+				func() (string, error) {
+					return out, fmt.Errorf("[cli] fullsend mint deploy failed: exit status 1\n%s", out)
+				},
+			})
+			d := newTestCFMintDriver(runner)
+			d.retryWait = func(context.Context, time.Duration) error {
+				t.Fatal("a deterministic failure must not wait for a retry")
+				return nil
+			}
+
+			_, err := d.Install(context.Background())
+			require.Error(t, err)
+			assert.False(t, behaviourfail.Is(err), "a deterministic failure stays unmarked")
+			assert.Len(t, *calls, 1, "no retry and no teardown")
+		})
+	}
+}
+
+func TestCFMintInstall_CodelessWranglerFailureExhausted_MarkedInfrastructure(t *testing.T) {
+	out := "✗ Worker deployment failed\n" +
+		"Error: deploying worker: wrangler versions upload failed: exit status 1\n" +
+		"✘ [ERROR] A request to the Cloudflare API (/accounts/x/workers/scripts/bt-mint/versions) failed.\n"
+	fail := func() (string, error) {
+		return out, fmt.Errorf("[cli] fullsend mint deploy failed: exit status 1\n%s", out)
+	}
+	runner, calls := recordingCFRunner(t, []func() (string, error){fail, fail, fail})
+	d := newTestCFMintDriver(runner)
+	d.retryWait = func(context.Context, time.Duration) error { return nil }
+	var logs []string
+	d.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	_, err := d.Install(context.Background())
+	require.Error(t, err)
+	assert.True(t, behaviourfail.Is(err), "exhausted wrangler-step retries are an infrastructure failure: %v", err)
+	assert.Contains(t, err.Error(), "wrangler versions upload failed")
+	assert.Len(t, *calls, 5, "3 deploys and 2 teardowns between them")
+	assert.Contains(t, strings.Join(logs, "\n"), "Cloudflare code: none")
+}
+
+func TestCFMintInstall_RetryWaitCancelled(t *testing.T) {
+	runner, calls := recordingCFRunner(t, []func() (string, error){cfError10013})
+	d := newTestCFMintDriver(runner)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := d.Install(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "[code: 10013]")
+	assert.False(t, behaviourfail.Is(err))
+	assert.Len(t, *calls, 2, "deploy and teardown of the failed alias, no second deploy")
+	assert.Empty(t, d.previewAlias, "the torn-down alias is cleared")
+}
+
+func TestWaitCFMintRetry(t *testing.T) {
+	require.NoError(t, waitCFMintRetry(context.Background(), time.Millisecond))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, waitCFMintRetry(ctx, time.Hour), context.Canceled)
 }
 
 func TestCFMintTeardown_WithPreview(t *testing.T) {

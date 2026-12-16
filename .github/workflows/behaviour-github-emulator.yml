@@ -47,8 +47,8 @@ env:
   # scripts/ci-seed-mint-apps.py run the stack, so a bump changes what
   # every scenario runs against. Bump on purpose, like an action pin.
   EMULATOR_REPO: fullsend-ai/github-emulator
-  EMULATOR_REF: 504ed2280235330c80378bc242f37f8e97b7be91 # 2026.11.21
-
+  # Remove the workflow dispatch patch when this pin includes the fix.
+  EMULATOR_REF: 6738ee1e56a1acfde1f3f955e79f226255662543 # 2026.12.15
 jobs:
   behaviour-github-emulator:
     name: behaviour-github-emulator (${{ matrix.shard }})
@@ -73,6 +73,10 @@ jobs:
           ref: ${{ env.EMULATOR_REF }}
           path: .emulator
           persist-credentials: false
+
+      - name: Apply emulator workflow dispatch patch
+        working-directory: .emulator
+        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -157,6 +161,10 @@ jobs:
           path: .emulator
           persist-credentials: false
 
+      - name: Apply emulator workflow dispatch patch
+        working-directory: .emulator
+        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
+
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
@@ -239,6 +247,10 @@ jobs:
           ref: ${{ env.EMULATOR_REF }}
           path: .emulator
           persist-credentials: false
+
+      - name: Apply emulator workflow dispatch patch
+        working-directory: .emulator
+        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0

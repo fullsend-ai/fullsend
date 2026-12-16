@@ -1,4 +1,4 @@
-@skip:gitlab
+@skip:gitlab @layer:forge
 Feature: An overlay that references a runner secret reads only runtime.forge and config
 
   A harness overlay that references a runner secret (ADR 0136) may guard

@@ -221,11 +221,10 @@ cross-field equality.
 
 For `comment_added`, adapters extract `command` and `instruction` from the
 **raw** comment body before applying the 4096-character truncation stored in
-`comment.body` (a `/fs-*` command body is exempt on the GitLab target: the
-Jira source carries it whole past the cap there so the dispatch door can
-measure and refuse it, while the GitHub target keeps the cap for command
-bodies too — its transport has no chunk budget; JSON Schema `maxLength` counts
-Unicode code points). This keeps slash-command routing and
+`comment.body` (on the GitLab target the Jira source carries a `/fs-*` command
+body whole past the cap, while the GitHub target keeps the cap for command
+bodies too: see [Jira poll adapter](jira-poll-adapter.md); JSON Schema
+`maxLength` counts Unicode code points). This keeps slash-command routing and
 fix instructions intact even when the stored body is truncated for transport.
 
 This moves instruction extraction from downstream workflow steps (e.g.
@@ -332,6 +331,16 @@ merge. GitHub App and bot senders have `role: none`, so their close or merge
 events, including bot automerges through a merge queue, do not start retro. A
 write-authorized user can run `/fs-retro` afterward.
 
+GitLab adapters (`gitlab-poll`, `gitlab-webhook`) take `is_fork` from the
+merge request's own source and target project IDs, not from the paths. When
+the poller cannot read the source project (GitLab answers 404 or 403,
+typically for a contributor's private fork) and both IDs are set and differ,
+the event carries `is_fork: true` and an empty `head_repo`, so the merge
+request is handled like any other fork MR. Any other lookup failure, or a
+missing project ID, still fails closed: the event has no
+`state.change_proposal` (unknown origin), and a `synchronized` event fails and
+is retried.
+
 ### Change facts (`state.change_proposal.diff`, `state.change_proposal.linked_work_items`)
 
 Optional and added for
@@ -393,9 +402,9 @@ Harness `trigger` expressions are CEL booleans over `event`:
 // Triage on new issues
 event.entity.kind == "work_item" && event.transition.kind == "opened"
 
-// Code when ready-to-code label added
+// Code when either supported queue label is added
 event.transition.kind == "label_changed"
-  && event.transition.label.name == "ready-to-code"
+  && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
   && event.transition.label.action == "added"
 
 // Fix on review changes requested
@@ -542,13 +551,20 @@ two forms:
   `state.change_proposal` (including `head_sha` where the poller discovered
   it). `run-agent-job.sh` passes it to `fullsend run --event-file`, so
   overlays and root-span telemetry see the same fields as on GitHub — with
-  two bounds: `state.labels` is truncated to a 1024-byte JSON prefix
-  (entries past the bound are dropped, except fullsend's own control
-  labels, `fullsend-fix` and `fullsend-no-fix`, which the bound keeps
-  so the fix kill switch survives it), and each other attacker-shaped
+  two bounds: `state.labels` stays unchanged when its JSON fits 1024 bytes.
+  On overflow, the bound reserves one copy of each exact control label
+  (`fullsend-no-fix`, `fs:fix:no-fix`, `fullsend-fix`, `fs:fix:opt-in`,
+  `skip-triage`, `fs:triage:skip`) and the smallest valid budget across
+  `fullsend-fix-budget/N` and `fs:fix:budget/N`. Valid budgets are positive
+  one-to-nine-digit ASCII integers without leading zeroes. These controls
+  use at most 129 JSON bytes. Other valid budgets fill remaining space,
+  followed by the longest fitting prefix of ordinary labels; retained
+  labels keep their input order and never exceed 1024 bytes. No label
+  is renamed or case-folded, and arbitrary `fs:*` labels get no reservation.
+  Each other attacker-shaped
   single string the event carries (branch refs, the head_repo/base_repo
   paths, logins,
-  the label name) to a 258-byte JSON prefix — a same-project MR carries
+  the label name) is truncated to a 258-byte JSON prefix — a same-project MR carries
   the project's own path in head_repo/base_repo, and it stays cut there
   even though `repo` travels whole — both like the
   comment-body bound below, so a trigger or overlay keyed on a value past
@@ -564,12 +580,11 @@ two forms:
   `state.labels` see different values. A label past the bound is
   invisible, so a negative-label guard (`!("hold" in event.state.labels)`)
   is unsafe: any label the forge returns before the guarded one can push it
-  past the bound and make the guard match. The control labels
-  `fullsend-fix` and `fullsend-no-fix` are the exception: the bound
-  keeps them, so the repo's own no-fix gate cannot be pushed out by
-  padding labels. The payload's flat top-level
-  `labels` key is dropped in this form — labels travel only at
-  `_normalized_event.state.labels`.
+  past the bound and make the guard match. The bound preserves the
+  controls listed above, including both `fullsend-no-fix` and
+  `fs:fix:no-fix`. A custom stop guard must check both spellings.
+  The payload's flat top-level `labels` key is dropped in this form —
+  labels travel only at `_normalized_event.state.labels`.
 - **Comment-only fallback.** Otherwise, for a note event, `_normalized_event`
   is a **partial** map containing only `transition`, with `transition.kind`
   set to `comment_added` and `transition.comment.body` set to the note body.
@@ -586,10 +601,9 @@ as a full NormalizedEvent. Both forms carry the note body at
 the `/fs-fix` instruction and the retro comment.
 
 A body that starts with `/fs-` is carried untruncated through this door, and
-dispatch fails closed when the payload exceeds the chunk budget; the
-Jira-sourced GitHub target keeps the 4096-code-point adapter cap for command
-bodies instead, its transport having no chunk budget. Any other body is bounded to 270
-Unicode code points, with a truncation marker appended when it is cut. The
+dispatch fails closed when the payload exceeds the chunk budget. Any other
+body is bounded to 270 Unicode code points, with a truncation marker appended
+when it is cut. The
 bound came down from the 800 of earlier releases. The chunk budget is the sum
 of every attacker-controlled field plus the config: an escape-heavy body, a
 full labels bound and maximal — separately bounded — branch refs,
@@ -614,7 +628,7 @@ GitLab is a normative v1 source system ([gitlab-implementation.md](../../../prob
 | MR events | Cron-polled MR or `gitlab-webhook` `merge_request` payload → `entity.kind: change_proposal`. The webhook fast path accepts only the `open`, `merge`, and `close` actions; see [GitLab webhook transition provenance](#gitlab-webhook-transition-provenance-gitlab-webhook) (native `merge_request_event` CI dispatch removed in [#7322](https://github.com/fullsend-ai/fullsend/issues/7322); see [ADR 0067](../../../ADRs/0067-gitlab-cron-polling-event-dispatch.md) and [ADR 0125](../../../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)) |
 | Issue opened | Cron poll (`created_at` > both the discovery watermark and a persisted installation cutoff, `state == "opened"`) → `entity.kind: work_item`, `transition.kind: opened`; backstop for a missed webhook delivery, keyed like the webhook's issue open so a delivered webhook is not dispatched twice. The cutoff is set when install/converge seeds the events branch, falling back to the start of the first events poll when none is persisted; it is persisted once and independent of the watermark, so an issue created before installation is never recovered. |
 | MR opened | Cron poll (`created_at` > watermark) → `transition.kind: opened` (review) |
-| MR pushed | Cron poll (`state == "opened"`, the version that introduced the current head replaced a different head, version `created_at` > watermark) → `transition.kind: synchronized` (review); keyed on the head SHA so a head is dispatched once; the actor is the MR author because diff versions record no pusher, so fork MRs are not dispatched (re-review a fork MR with `/fs-review`, the only slash command the router accepts on fork MRs) |
+| MR pushed | Cron poll (`state == "opened"`, the version that introduced the current head replaced a different head, version `created_at` > watermark) → `transition.kind: synchronized` (review); keyed on the head SHA so a head is dispatched once; the actor is the MR author because diff versions record no pusher, so fork MRs are not dispatched (re-review a fork MR with `/fs-review`, the only agent-dispatching slash command the router accepts on fork MRs; the `/fs-fix-stop` control command is also accepted — it applies the `fs:fix:no-fix` label and needs no origin metadata) |
 | MR merge | Cron poll (`merged_at` > watermark) → `transition.kind: merged` (retro; GitLab merge and close are distinct events) |
 | MR closed (unmerged) | Cron poll (`closed_at` > watermark, `merged_at` empty) → `transition.kind: closed` (retro) |
 | Notes | `note` → `transition.kind: comment_added` |

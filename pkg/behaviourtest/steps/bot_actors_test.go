@@ -4,11 +4,15 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,6 +183,106 @@ func TestRenderBotActorWorkflow_ScriptSyntax(t *testing.T) {
 	cmd.Stdin = strings.NewReader(doc.Jobs["act"].Steps[0].Run)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
+}
+
+// TestRenderBotActorWorkflow_ScriptReportsStepStatus runs the rendered
+// step against stub OIDC, mint and GitHub endpoints and checks that the
+// output names each request with its HTTP status, so a failed token
+// exchange shows whether the OIDC or the mint request failed.
+func TestRenderBotActorWorkflow_ScriptReportsStepStatus(t *testing.T) {
+	t.Parallel()
+
+	var missing []string
+	for _, tool := range []string{"bash", "curl", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			missing = append(missing, tool)
+		}
+	}
+	if len(missing) > 0 {
+		t.Skipf("%v not available", missing)
+	}
+
+	spec := validBotActorSpec()
+	rendered, err := renderBotActorWorkflow(spec)
+	require.NoError(t, err)
+	var doc struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Env map[string]string `yaml:"env"`
+				Run string            `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(rendered, &doc))
+	step := doc.Jobs["act"].Steps[0]
+
+	const oidcToken = "oidc.jwt.value"
+	run := func(t *testing.T, mintStatus int) (string, *atomic.Int32, error) {
+		t.Helper()
+		var revoked atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/oidc":
+				_, _ = io.WriteString(w, `{"value":"`+oidcToken+`"}`)
+			case r.URL.Path == "/v1/token":
+				w.WriteHeader(mintStatus)
+				if mintStatus == http.StatusOK {
+					_, _ = io.WriteString(w, `{"token":"ghs_minted"}`)
+				} else {
+					_, _ = io.WriteString(w, `{"error":"authentication failed"}`)
+				}
+			case r.URL.Path == "/installation/token" && r.Method == http.MethodDelete:
+				revoked.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/repos/"+spec.Repo+"/issues/9/comments":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		t.Cleanup(cancel)
+		cmd := exec.CommandContext(ctx, "bash", "-c", step.Run)
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"TMPDIR=" + t.TempDir(),
+			"MINT_URL=" + srv.URL,
+			"ACTIONS_ID_TOKEN_REQUEST_URL=" + srv.URL + "/oidc?api-version=2.0",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token",
+			"GITHUB_API_URL=" + srv.URL,
+		}
+		for _, k := range []string{"ROLE", "REPO", "REPO_NAME", "ISSUE", "ACTION", "VALUE"} {
+			cmd.Env = append(cmd.Env, k+"="+step.Env[k])
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), &revoked, err
+	}
+
+	t.Run("mint rejects", func(t *testing.T) {
+		t.Parallel()
+		out, _, err := run(t, http.StatusUnauthorized)
+		require.Error(t, err, out)
+		assert.Contains(t, out, "OIDC token request: HTTP 200")
+		assert.Contains(t, out, "mint token request: HTTP 401")
+		assert.Contains(t, out, "mint token request failed (curl exit 22): authentication failed")
+		assert.NotContains(t, out, "GitHub comment request")
+		assert.Equal(t, 1, strings.Count(out, oidcToken), "the OIDC token appears only in add-mask")
+	})
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		out, revoked, err := run(t, http.StatusOK)
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "OIDC token request: HTTP 200")
+		assert.Contains(t, out, "mint token request: HTTP 200")
+		assert.Contains(t, out, "GitHub comment request: HTTP 201")
+		assert.Equal(t, int32(1), revoked.Load(), "the minted token is revoked")
+	})
 }
 
 func TestRenderBotActorWorkflow_RejectsUnsafeValues(t *testing.T) {

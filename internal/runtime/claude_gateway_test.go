@@ -244,7 +244,7 @@ func TestClaudeRunnerSettings(t *testing.T) {
 		}
 	}
 	// pinned are the names the launch clears after .env, set "" as well.
-	pinned := append(strings.Fields(strings.TrimPrefix(claudeLoaderEnvUnset, "unset ")+" "+strings.TrimPrefix(claudeSettingsEnvUnset, "unset ")), claudeShellStartupEnv...)
+	pinned := append(append(strings.Fields(strings.TrimPrefix(claudeLoaderEnvUnset, "unset ")+" "+strings.TrimPrefix(claudeSettingsEnvUnset, "unset ")), claudeShellStartupEnv...), claudeDebugPrintEnv...)
 	withPinned := func(env map[string]any) map[string]any {
 		for _, key := range pinned {
 			env[key] = ""
@@ -258,6 +258,22 @@ func TestClaudeRunnerSettings(t *testing.T) {
 		assert.Contains(t, pinned, "CLAUDE_CODE_SHELL_PREFIX")
 		assert.Contains(t, pinned, "LD_PRELOAD")
 		assert.Contains(t, pinned, "BASH_ENV")
+		for _, key := range []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"} {
+			assert.Contains(t, pinned, key)
+		}
+	})
+
+	t.Run("debug switches that print credentials are empty on every route", func(t *testing.T) {
+		gateway := map[string]any{"env": map[string]any{"ANTHROPIC_BASE_URL": "https://gw.example.com"}}
+		for name, extra := range map[string]map[string]any{"vertex": nil, "gateway": gateway} {
+			env, ok := claudeRunnerSettings(recorded, extra)["env"].(map[string]any)
+			require.True(t, ok, name)
+			for _, key := range []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"} {
+				v, ok := env[key]
+				assert.True(t, ok, "%s: %s", name, key)
+				assert.Equal(t, "", v, "%s: %s", name, key)
+			}
+		}
 	})
 
 	t.Run("nonessential traffic is off on every route", func(t *testing.T) {
@@ -319,7 +335,7 @@ func TestInstallClaudeHooks_PinsRunnerSettings(t *testing.T) {
 			wantHookEnv[key] = ""
 		}
 	}
-	for _, key := range claudeShellStartupEnv {
+	for _, key := range append(append([]string{}, claudeShellStartupEnv...), claudeDebugPrintEnv...) {
 		wantHookEnv[key] = ""
 	}
 	wantHookEnv["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
@@ -704,4 +720,32 @@ func TestClaudeGatewaySettings_PathPrefix(t *testing.T) {
 	env, ok := ClaudeRuntime{}.claudeGatewaySettings(sb)["env"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "https://gw.example.com/team-a", env["ANTHROPIC_BASE_URL"])
+}
+
+// TestBuildRunCommand_GatewayNoHooksPinsDebugAndShellStartupEnv: a gateway
+// run without sandbox hooks records no hooks document, so the inline
+// --settings is claudeGatewaySettings alone; it must still pin the shell
+// startup and debug-print variables to "" above the repository's settings
+// files, in both auth modes.
+func TestBuildRunCommand_GatewayNoHooksPinsDebugAndShellStartupEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		apiKey bool
+	}{{"oidc", false}, {"api-key", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := "fs-claude-gw-nohooks-pins-" + tc.name
+			registerClaudeGateway(t, sb, tc.apiKey)
+			require.Empty(t, claudeGatewayRunFor(sb).settings, "no hooks document is recorded")
+			cmd := buildRunCommand(RunParams{SandboxName: sb, AgentBaseName: "agent", RepoDir: "/r", Model: "gateway/m"})
+			env, ok := inlineGatewaySettings(t, cmd)["env"].(map[string]any)
+			require.True(t, ok, cmd)
+			for _, name := range []string{"BASH_ENV", "ENV", "GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"} {
+				v, present := env[name]
+				assert.True(t, present, "%s is pinned", name)
+				assert.Equal(t, "", v, name)
+			}
+			assert.Equal(t, "https://gw.example.com", env["ANTHROPIC_BASE_URL"], "the route env is kept")
+			assert.Equal(t, "1", env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"])
+		})
+	}
 }

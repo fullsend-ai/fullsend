@@ -33,9 +33,11 @@ jobs:
   poll:
     runs-on: ubuntu-24.04
     # The jira-poll driver keeps no per-issue lock: two overlapping cycles
-    # for one repository dispatch the same requests twice. This group queues
-    # the runs of this workflow; do not poll the same repository from a
-    # second workflow.
+    # for one repository dispatch the same requests twice. This group runs
+    # one cycle of this workflow at a time: a new run waits for the running
+    # one, and GitHub keeps only the newest waiting run. A dropped waiting
+    # run loses nothing, the next cycle reads the same checkpoints. Do not
+    # poll the same repository from a second workflow.
     concurrency:
       group: ${{ github.workflow }}-poll
       cancel-in-progress: false
@@ -106,7 +108,8 @@ jobs:
 
 The poller reads the Jira site, project, and query from `tracker.jira` in
 `.fullsend/config.yaml`, and polls only when `poll.enabled` is `true`. It
-always scopes the query to the project:
+always scopes the query to the project and to the issues that changed within
+the backfill window (the last 24 hours by default), oldest change first:
 
 ```yaml
 tracker:
@@ -115,7 +118,7 @@ tracker:
     project: MYPROJECT
     poll:
       enabled: true
-      query: 'statusCategory != Done AND updated > -1w AND type = Bug'
+      query: 'statusCategory != Done AND type = Bug'
 ```
 
 See [Jira Integration § Custom JQL](jira-integration.md#custom-jql).
@@ -180,6 +183,14 @@ Your external repository needs these variables and secrets configured:
 2. **Harness job** calls `reusable-dispatch.yml` with the pre-computed matrix
 3. `reusable-dispatch.yml` skips the routing and dispatch steps (see [architecture.md](../../architecture.md) for the standard dispatch flow), directly invoking `harness-run` with your matrix
 4. [Harness](../../glossary.md#harness) agents execute according to your matrix configuration
+
+In this example, `fullsend poll` moves each Jira issue's `lastCheck` when it
+writes `dispatches.json`, before the harness job runs, so a batch that does
+not reach that job is lost. The managed Jira poll workflow instead sends each
+record as a `workflow_dispatch` event, checked by the run it starts, and moves
+an issue's `lastCheck` only after GitHub accepts the records it sends (see
+[Scheduled workflow](jira-integration.md#scheduled-workflow)). A custom poller
+keeps the matrix.
 
 ## Permissions
 

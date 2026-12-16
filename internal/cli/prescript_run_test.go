@@ -441,6 +441,20 @@ func TestRunAgent_VertexPrepareErrorFailsBeforePreScript(t *testing.T) {
 	assert.NoFileExists(t, marker)
 }
 
+// Retries of the GitHub OIDC request are logged so a transient endpoint
+// failure is visible in the job log (#9317).
+func TestPrepareActionsWIF_LogsOIDCRetries(t *testing.T) {
+	stub := stubPrepareGitHubWIF(t, nil)
+	var out bytes.Buffer
+	cleanup, err := prepareActionsWIF(context.Background(), "test-project", testGCPWIFProvider, ui.New(&out), func(string, string) {})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.NotNil(t, stub.cfg.OnRetry)
+
+	stub.cfg.OnRetry(1, errors.New("GitHub OIDC endpoint returned HTTP 503"), 2*time.Second)
+	assert.Contains(t, out.String(), "GitHub OIDC token request attempt 1 failed (GitHub OIDC endpoint returned HTTP 503); retrying in 2s")
+}
+
 // The prepared credentials reach the pre-script and the rest of the run,
 // the OIDC URL stays runner-only, and everything is undone on return.
 func TestRunAgent_VertexPreparedWIFReachesRun(t *testing.T) {

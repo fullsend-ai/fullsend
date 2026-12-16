@@ -1203,29 +1203,139 @@ func TestIsRunnerImageTag(t *testing.T) {
 
 func TestRenderRunnerImageTag_RewritesPlaceholderAndLegacyDev(t *testing.T) {
 	in := "a: " + RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\nb: " + RunnerImageRepository + ":dev\nc: other/image:dev\n"
-	got := RenderRunnerImageTag(in, "0.42.0")
-	assert.Equal(t, "a: "+RunnerImageRepository+":0.42.0\nb: "+RunnerImageRepository+":0.42.0\nc: other/image:dev\n", got)
+	for _, onAgentRunners := range []bool{false, true} {
+		got := RenderRunnerImageTag(in, "0.42.0", onAgentRunners)
+		assert.Equal(t, "a: "+RunnerImageRepository+":0.42.0\nb: "+RunnerImageRepository+":0.42.0\nc: other/image:dev\n", got)
+	}
 }
 
-// gitlabRunnerImageTemplates are the GitLab CI templates whose jobs run in
-// the fullsend-runner image.
-var gitlabRunnerImageTemplates = []string{
-	".gitlab/ci/fullsend-agent.yml",
-	".gitlab/ci/fullsend-dispatcher.yml",
-	".gitlab/ci/fullsend-poll.yml",
+func TestRenderRunnerImageTag_ControlImage(t *testing.T) {
+	in := "a: " + ControlImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\nb: " + RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\n"
+	for tag, want := range map[string]string{
+		"0.60.0":      "a: " + ControlImageRepository + ":0.60.0\nb: " + RunnerImageRepository + ":0.60.0\n",
+		"0.60.0-rc.1": "a: " + ControlImageRepository + ":0.60.0-rc.1\nb: " + RunnerImageRepository + ":0.60.0-rc.1\n",
+		"0.61.2":      "a: " + ControlImageRepository + ":0.61.2\nb: " + RunnerImageRepository + ":0.61.2\n",
+		// Releases before the first control image release have no control
+		// image, so their control jobs keep the runner image.
+		"0.59.0": "a: " + RunnerImageRepository + ":0.59.0\nb: " + RunnerImageRepository + ":0.59.0\n",
+		"0.42.0": "a: " + RunnerImageRepository + ":0.42.0\nb: " + RunnerImageRepository + ":0.42.0\n",
+		// No release has published control:latest yet (#10503).
+		"latest": "a: " + RunnerImageRepository + ":latest\nb: " + RunnerImageRepository + ":latest\n",
+		"dev":    "a: " + RunnerImageRepository + ":dev\nb: " + RunnerImageRepository + ":dev\n",
+	} {
+		assert.Equal(t, want, RenderRunnerImageTag(in, tag, false), tag)
+		// Control jobs that can land on the sandbox runners keep the
+		// runner image, whatever the tag.
+		assert.Equal(t, "a: "+RunnerImageRepository+":"+tag+"\nb: "+RunnerImageRepository+":"+tag+"\n",
+			RenderRunnerImageTag(in, tag, true), tag)
+	}
+}
+
+func TestControlImageRef(t *testing.T) {
+	assert.Equal(t, ControlImageRepository+":"+ControlImageFirstRelease, ControlImageRef(ControlImageFirstRelease, false))
+	assert.Equal(t, ControlImageRepository+":0.60.0-rc.1", ControlImageRef("0.60.0-rc.1", false))
+	assert.Equal(t, ControlImageRepository+":1.0.0", ControlImageRef("1.0.0", false))
+	// A release before the first control image release has no control
+	// image: keep the runner image.
+	assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
+	assert.Equal(t, RunnerImageRepository+":0.9.9", ControlImageRef("0.9.9", false))
+	// A dev (branch or SHA) pin builds the CLI from source, which needs the
+	// Go toolchain in the full runner image.
+	assert.Equal(t, RunnerImageRepository+":dev", ControlImageRef(RunnerImageDevTag, false))
+	// The sandbox runners' executor accepts only runner images.
+	assert.Equal(t, RunnerImageRepository+":0.42.0", ControlImageRef("0.42.0", true))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+}
+
+func TestControlImageRef_Latest(t *testing.T) {
+	orig := controlImageLatestPublished
+	t.Cleanup(func() { controlImageLatestPublished = orig })
+
+	// Until a release publishes control:latest, an unset pin keeps the
+	// runner image in its control jobs (#10503).
+	controlImageLatestPublished = false
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	controlImageLatestPublished = true
+	assert.Equal(t, ControlImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	// Release, dev, and agent-runner results do not depend on it.
+	for _, published := range []bool{false, true} {
+		controlImageLatestPublished = published
+		assert.Equal(t, ControlImageRepository+":0.60.0", ControlImageRef("0.60.0", false))
+		assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
+		assert.Equal(t, RunnerImageRepository+":dev", ControlImageRef(RunnerImageDevTag, false))
+		assert.Equal(t, RunnerImageRepository+":0.60.0", ControlImageRef("0.60.0", true))
+	}
+}
+
+func TestControlJobsOnAgentRunners(t *testing.T) {
+	for name, tc := range map[string]struct {
+		agent, control []string
+		want           bool
+	}{
+		"both unset":       {nil, nil, false},
+		"control unset":    {[]string{"sandbox"}, nil, false},
+		"agent unset":      {nil, []string{"shared"}, false},
+		"same tags":        {[]string{"sandbox"}, []string{"sandbox"}, true},
+		"control subset":   {[]string{"sandbox", "gpu"}, []string{"sandbox"}, true},
+		"duplicate subset": {[]string{"sandbox"}, []string{"sandbox", "sandbox"}, true},
+		"separate fleet":   {[]string{"sandbox"}, []string{"fullsend-api"}, false},
+		"partial overlap":  {[]string{"shared", "sandbox"}, []string{"shared", "general"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ControlJobsOnAgentRunners(tc.agent, tc.control))
+		})
+	}
+}
+
+// gitlabImageTemplates maps each GitLab CI template whose job runs a
+// Fullsend image to whether it is a control job (poll, webhook
+// dispatcher), which runs the slim control image (#9527), rather than an
+// agent job, which runs the full runner image.
+var gitlabImageTemplates = map[string]bool{
+	".gitlab/ci/fullsend-agent.yml":      false,
+	".gitlab/ci/fullsend-dispatcher.yml": true,
+	".gitlab/ci/fullsend-poll.yml":       true,
+}
+
+func TestGitLabTemplates_ControlJobsUseControlImage(t *testing.T) {
+	for path, control := range gitlabImageTemplates {
+		s := gitlabPerRepoText(t, path)
+		if control {
+			assert.Contains(t, s, "name: "+ControlImageRepository+":__FULLSEND_RUNNER_IMAGE_TAG__\n", path)
+			assert.NotContains(t, s, RunnerImageRepository, path)
+		} else {
+			assert.Contains(t, s, "name: "+RunnerImageRepository+":__FULLSEND_RUNNER_IMAGE_TAG__\n", path)
+			assert.NotContains(t, s, ControlImageRepository, path)
+		}
+	}
 }
 
 func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
+	hub := []string{"fullsend-gitlab-runner"}
 	tests := []struct {
-		name, ref, tag, wantTag string
+		name, ref, tag, wantTag, wantControlImage string
+		agentTags, controlTags                    []string
 	}{
-		{"release", "abc123def", "v0.42.0", "0.42.0"},
-		{"no ref", "", "", "latest"},
-		{"main opt-in", "main", "", "dev"},
+		{name: "release", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0"},
+		// A release that predates the control image has none to run.
+		{name: "release before the control image", ref: "abc123def", tag: "v0.42.0", wantTag: "0.42.0", wantControlImage: RunnerImageRepository + ":0.42.0"},
+		// No release has published control:latest yet (#10503).
+		{name: "no ref", wantTag: "latest", wantControlImage: RunnerImageRepository + ":latest"},
+		{name: "main opt-in", ref: "main", wantTag: "dev", wantControlImage: RunnerImageRepository + ":dev"},
+		{name: "separate control fleet", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0",
+			agentTags: hub, controlTags: []string{"fullsend-api"}},
+		// Control jobs that can land on the sandbox runners keep the runner
+		// image: the sandbox executor accepts only runner images.
+		{name: "control jobs on sandbox runners", ref: "abc123def", tag: "v0.42.0", wantTag: "0.42.0", wantControlImage: RunnerImageRepository + ":0.42.0",
+			agentTags: hub, controlTags: hub},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			files, err := CollectGitLabPerRepoInstallFiles(nil, nil, tt.ref, tt.tag)
+			files, err := CollectGitLabPerRepoInstallFiles(tt.agentTags, tt.controlTags, tt.ref, tt.tag)
 			require.NoError(t, err)
 			byPath := map[string]string{}
 			for _, f := range files {
@@ -1234,10 +1344,14 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 					"%s should have the runner image tag rendered", f.Path)
 				byPath[f.Path] = s
 			}
-			for _, path := range gitlabRunnerImageTemplates {
+			for path, control := range gitlabImageTemplates {
 				s, ok := byPath[path]
 				require.True(t, ok, "%s not collected", path)
-				assert.Contains(t, s, "name: "+RunnerImageRepository+":"+tt.wantTag+"\n", path)
+				want := RunnerImageRepository + ":" + tt.wantTag
+				if control {
+					want = tt.wantControlImage
+				}
+				assert.Contains(t, s, "name: "+want+"\n", path)
 				if tt.wantTag != "dev" {
 					assert.NotContains(t, s, RunnerImageRepository+":dev", path)
 				}

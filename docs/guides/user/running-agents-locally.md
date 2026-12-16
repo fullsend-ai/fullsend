@@ -442,10 +442,12 @@ entry and run the command again.
 
 When `--forge` is specified, only that platform variant is locked. When omitted,
 all forge variants defined in the harness are resolved and the union of their
-dependencies is locked. If your agent's forge-specific files come only from a
-`base:` harness (your harness has no `forge:` block), pass `--forge <platform>`,
-for example `--forge github`, so `fullsend lock` pins them. Without it, the run
-warns that the lock entry does not pin them.
+dependencies is locked. When it is omitted and your harness has no `forge:`
+block of its own but inherits a `base:` harness, `fullsend lock` locks every
+platform declared in its inherited bases, so the base's `forge.<platform>.*`
+files are pinned too. If a platform you don't run on fails to resolve (the
+output names it, for example `(forge: gitlab)`), lock only the platform you run:
+`fullsend lock <agent> --forge <platform>`.
 
 When the lock entry is current (the SHA256 of the harness and its `harness:`
 block matches), dependencies are resolved from the local cache without network
@@ -467,14 +469,28 @@ cache has since fetched newer content for the same URL. `fullsend run` prints
 content is missing from the cache, an `--offline` run fails and its error
 suggests rerunning without `--offline` to fetch the pinned content, naming
 `fullsend lock <agent> --update` (with `--fullsend-dir` when the directory is
-not the default, and `--forge <platform>` when the run composed forge-specific
-files for a child with no `forge:` block) only as the way to re-pin to what the
+not the default) only as the way to re-pin to what the
 source now serves, and an online run re-fetches it and fails if it no longer
 matches the lock (the same command re-pins it). A lock entry for
 an agent fetched from a URL that was written before fullsend recorded these
 files does not pin them; run `fullsend lock <agent> --update` to add them.
 `fullsend run` warns when a current lock entry leaves any of these files
 unpinned.
+
+An overlay whose `when` matches only with an event is invisible to
+`fullsend lock`, which composes the harness without one. When such an overlay
+re-pins a `skills`, `providers` or `openshell.profiles` URL the lock holds to
+another revision, adds a URL the lock has no entry for, or reuses under one
+list a URL the lock records only under another, lock replay fails naming the
+field and URL, and `fullsend run` falls back to normal resolution. That
+resolution runs the composed harness, so it succeeds only when it selects one
+revision per URL: the overlay merge appends `providers` and
+`openshell.profiles` entries, so an overlay that adds a second pin for a URL
+the base still holds does not replace the base reference, and the run fails
+on the conflicting integrity hashes instead of running either revision. With
+`--offline` the fallback resolves from the cache, so the revision the overlay
+picked must already be cached or the run fails. Skill file override URLs the
+lock does not hold fail the same way.
 
 Use `--update` to force re-resolution even if the lock entry appears current.
 It re-resolves the URLs the lock entry records, and the files the base names
