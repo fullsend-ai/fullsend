@@ -564,6 +564,10 @@ block, `fullsend repos migrate-tracker` previews its replacement by
 compatible Fullsend and agent versions listed under
 [Prerequisites](../../cli/repos.md#prerequisites) before you use `--write`. See
 [`fullsend repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker).
+Until you migrate, each `fullsend` command that loads such a layer, a preset,
+or a repository's `.fullsend/config.yaml` warns on stderr. The warning names
+the layer and the next step. See
+[Deprecation warnings](../../reference/config-reference.md#legacy-tracker-translation).
 
 ### Editing the manifest from the command line
 

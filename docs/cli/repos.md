@@ -549,8 +549,10 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
   provider (`--vertex-wif-provider` or `inference.wif_provider`); combining
   them with the derived per-project `gitlab-oidc` provider fails before any
   write. Declare `inference.wif_provider` so `repos status` can check them
-  without the flag. `inference.service_account` must be a full email ending
-  in `.iam.gserviceaccount.com`, and `inference.wif_audience` a single line
+  without the flag. `inference.service_account` must be a full
+  `<name>@<project>.iam.gserviceaccount.com` email whose `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen, and `inference.wif_audience` a single line
   without `$`, which GitLab would expand as a variable. Set them under
   `gitlab.config` or on `gitlab.repos` entries; either key in `github.config`
   or on a `github.repos` entry fails validation. Values a GitHub repository
@@ -2283,6 +2285,12 @@ Move the legacy `tracker` settings in `repos.yaml` to
 The command reads the managed `config:` layers: `defaults.config`,
 `github.config`, `gitlab.config`, and the `config` of every concrete or glob
 repository entry.
+
+Until the manifest is migrated, every `fullsend repos` command that loads it
+warns on stderr about each layer that sets `tracker` and points to this
+command. A `config_base` preset that sets `tracker` is reported with its
+source. The command cannot rewrite a preset, so edit the preset source. See
+[Deprecation warnings](../reference/config-reference.md#legacy-tracker-translation).
 
 ### Prerequisites
 

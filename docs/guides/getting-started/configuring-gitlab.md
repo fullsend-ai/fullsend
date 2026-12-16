@@ -1316,13 +1316,23 @@ reason and resource IDs.
   repair first; until then the gate refuses the child-pipeline route.
   When the pinned `fullsend_ref` is an untagged SHA, `install-fullsend-cli.sh`
   builds the CLI from source and clears the Git and Go environment variables
-  that would change the build (`GIT_CONFIG_*`, `GIT_TEMPLATE_DIR`, `GOFLAGS`,
-  `GOENV`, `GOTOOLCHAIN`, `GOROOT`, `GOCACHEPROG`). Runners that rely on one of
-  them, such as `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release
-  version instead, which downloads the release binary and leaves them untouched.
-  The job log names (never the values of) each of these settings the runner had
-  set and the build cleared. If the source build fails, the log repeats that
-  list and points to the release-version pin.
+  that would change the build (`GIT_EXEC_PATH`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_TEMPLATE_DIR`, `GOFLAGS`, `GOENV`, `GOTOOLCHAIN`, `GOROOT`,
+  `GOCACHEPROG`) and the Git TLS and trace settings (`GIT_SSL_NO_VERIFY`,
+  `GIT_SSL_CAPATH`, `GIT_CURL_VERBOSE`, `GIT_TRACE_CURL`). Its fetch from GitHub
+  and `go build` also run without any CA bundle (`GIT_SSL_CAINFO`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`), TLS key log (`SSLKEYLOGFILE`), askpass
+  program or token-printing Git trace setting in the job environment, and use
+  the system CA store. Runners that rely on one of these settings, such as
+  `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release version
+  instead, which downloads the release binary and leaves the Go settings
+  untouched. The source build's job log names (never the values of) each setting
+  from its first two lists that the runner had set. If the source build fails,
+  the log repeats that list and points to the release-version pin.
+  Whatever `fullsend_ref` pins, every agent, poll and dispatcher job also clears
+  the Git settings that can turn off TLS verification or leak the job token; see
+  [Git settings every job clears](operations.md#git-settings-every-job-clears).
   A managed schedule left by a previous installer credential remains eligible
   for adoption or hand-back when its reported owner still has project
   Maintainer access. An unknown or lower-privilege owner requires manual
@@ -1941,7 +1951,10 @@ when:
 
 - `inference.wif_provider` is not set: these keys cannot be combined with
   the derived per-project `gitlab-oidc` provider;
-- the service account is not a full `.iam.gserviceaccount.com` email;
+- the service account is not a full `<name>@<project>.iam.gserviceaccount.com`
+  email, or its `<name>` breaks Google's account ID rules (6-30 lowercase
+  letters, digits, and hyphens, starting with a letter and not ending with
+  a hyphen). The error names the rule that failed;
 - the audience is not a single line of printable ASCII, or contains `$`
   (GitLab would expand it as a CI/CD variable);
 - the `run-agent-job.sh` the project will run does not read
