@@ -54,8 +54,9 @@ without running triage. A Developer-or-higher member can then comment
 `/fs-triage` on the issue to start triage.
 
 On Jira, comments start no agent, so `/fs-triage` starts nothing there. To
-run triage on a Jira issue, add the `ready-for-triage` label, removing it
-first if the issue still has it. See
+run triage on a Jira issue, add `fs:triage:ready`. The legacy
+`ready-for-triage` label also works. To repeat a request, remove and
+re-add the label you used. See
 [Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
 
 ## Control labels
