@@ -590,9 +590,10 @@ requests need a `/fs-review` comment), when the
 `ready-for-review` label is added (same-repo PRs), and on a `/fs-review` comment. To decide it
 yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](cel-triggers-reference.md) over the event. The trigger replaces
-the default rules, so it can also start a review on a draft — and it cannot
-skip one either: the trigger sees no draft field, so a repository with a
-review trigger reviews every draft push. The review still
+the default rules, so it does not inherit the draft gate: it reviews only
+the events its expression matches, but it sees no draft field — a trigger
+matching `opened` or `synchronize` reviews draft pushes too and cannot
+exclude them. The review still
 runs in the same `Review` job; the trigger only decides whether that job
 starts.
 

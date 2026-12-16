@@ -643,11 +643,15 @@ jobs:
                   # round. The fix role reuses the coder app
                   # (docs/contributing/bot-identities.md): its pushes arrive
                   # as *-coder[bot], never as a separate *-fix[bot], so the
-                  # exemption matches the coder logins. Scoped to
-                  # synchronize: a coder opened on a draft is not part of a
-                  # fix loop. These are the default rules; a CEL trigger can
-                  # still select review for a draft, and cannot skip one
-                  # either: the trigger sees no draft field.
+                  # exemption matches the coder logins — the same naming
+                  # dependency the review-bot check has; a renamed coder app
+                  # needs bot-identities.md and both checks updated. Scoped
+                  # to synchronize: a coder opened on a draft is not part
+                  # of a fix loop. These are the default rules; a CEL
+                  # trigger replaces them: it reviews only events its
+                  # expression matches, but it sees no draft field, so a
+                  # trigger matching opened or synchronize cannot exclude
+                  # drafts.
                   FIX_PUSHER="${ORG_NAME}-coder[bot]"
                   SHARED_FIX_PUSHER="fullsend-ai-coder[bot]"
                   CUSTOM_FIX_PUSHER=""
