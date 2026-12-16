@@ -21,11 +21,11 @@
   "transition": {
     "kind": "label_changed",
     "label": {
-      "name": "ready-for-triage",
+      "name": "fs:triage:ready",
       "action": "added"
     }
   },
   "state": {
-    "labels": ["needs-info", "bug", "ready-for-triage"]
+    "labels": ["needs-info", "bug", "fs:triage:ready"]
   }
 }
