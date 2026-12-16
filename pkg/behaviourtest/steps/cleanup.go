@@ -130,7 +130,12 @@ func ValidateSlotClean(w *world.World) error {
 // (a sibling repo the sweep did not reach — the harness-hosting repo —
 // stays; the next scenario adopts it as-is).
 // A value, not a const, so the truncation test can shrink the bound and
-// observe the cut (cleanup_truncation_test.go).
+// observe the cut (cleanup_truncation_test.go). Tests that shrink this
+// value or cleanupBaseDelay mutate those globals without
+// synchronization and restore them through t.Cleanup, so a test
+// holding a shrunk value must not use t.Parallel: the shrinking tests
+// stay sequential, and a parallel test in this package could read
+// either global mid-shrink.
 var cleanupContextTimeout = 10 * time.Minute
 
 // CleanupScenario undoes the scenario's changes to the leased repository
