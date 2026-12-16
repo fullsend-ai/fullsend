@@ -741,18 +741,22 @@ behave on a merge request exactly as on an issue.
 
 The --marker flag identifies this agent's comments. Each agent
 should use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
-In CI the posted comment carries the marker scoped with the run's
-CI run ID ("<!-- fullsend:triage-agent:<GITHUB_RUN_ID> -->"), so a
-later run of the same bot can tell its own result from this one's;
-outside CI the plain marker is posted. Lookups that match the marker
-(--only-if-exists, the GitHub minimize of superseded results) accept
-the whole marker family: the plain form and every run-scoped form of
-it. The status merge's claim is narrower for a run whose result marker
-the runner names (review, triage, prioritize): it merges into its own
-scoped form or the plain legacy form, never another run's scoped form.
+The body keeps the plain marker byte-for-byte, and in CI a second
+hidden line beside it carries the run's CI run ID
+("<!-- fullsend:triage-run:<GITHUB_RUN_ID> -->" for the triage
+marker), so a later run of the same bot can tell its own result
+from this one's; outside CI only the plain marker is posted.
+Lookups that match the marker (--only-if-exists, the GitHub
+minimize of superseded results) accept the whole marker family:
+the plain form and every run-scoped form of it. The status merge's
+claim is narrower for a run whose result marker the runner names
+(review, triage, prioritize): it merges into its own run marker's
+scope or the plain legacy form, never another run's scoped form.
 For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
-so marker character restrictions do not apply.
+so marker character restrictions do not apply; in CI the property
+carries the marker scoped with the run's CI run ID
+("<!-- fullsend:triage-agent:<GITHUB_RUN_ID> -->").
 
 On GitHub, once the new comment is posted, this identity's earlier
 comments with the same marker are minimized as outdated (collapsed,
@@ -872,15 +876,16 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	printer.Header("Post Comment")
 
 	stickyCfg := sticky.Config{
-		// The door scopes the marker with the CI run ID so the run's
-		// completion can tell its own result from another run's (#9335);
-		// outside CI the plain marker keeps the legacy positional rules.
+		// The door keeps the plain marker byte-for-byte in the body and
+		// carries the run ID in a separate hidden marker beside it — the
+		// review body's shape (#9335, #10277): every exact-match reader
+		// outside this repo keeps working, and the run marker keeps the
+		// claim run-affine. Outside CI there is no run marker: the plain
+		// marker alone keeps the legacy positional rules.
 		// MinimizeSuperseded keys on the marker the caller passed: the
-		// fold matches the whole marker family either way. On Jira the
-		// scoped form is what CreateCommentWithMarker stores as the
-		// sticky property, and the property lookups accept the plain
-		// base and every scoped form of it.
-		Marker:             scopedDoorMarker(cfg.marker, os.Getenv),
+		// fold matches the whole marker family either way.
+		Marker:             cfg.marker,
+		RunIDMarker:        doorRunMarker(cfg.marker, os.Getenv),
 		DryRun:             cfg.dryRun,
 		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
 	}
@@ -892,6 +897,14 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	// path; otherwise fall back to the body-embedded path used by
 	// GitHub/GitLab.
 	if jc, ok := tc.(*tracker.JiraClient); ok {
+		// One property carries one value, and the visible Jira body
+		// cannot hold a hidden run marker line, so the Jira property
+		// keeps the run-scoped form of the marker: the property lookups
+		// accept the plain base and every scoped form of it, and
+		// timeline analysis reads the scope as the claim's run affinity
+		// (#9335).
+		stickyCfg.Marker = scopedDoorMarker(cfg.marker, os.Getenv)
+		stickyCfg.RunIDMarker = ""
 		// The Jira write path routes every body through
 		// jira.MarkdownToADF, which hard-rejects input over
 		// jira.MaxMarkdownBytes — fullsend's own 32 KiB parse cap,
@@ -995,8 +1008,14 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 	}
 
 	// Escape marker syntax in the agent-written body before the runner's
-	// own marker is prepended, so the runner's marker is the only live one.
-	markedBody := cfg.Marker + "\n" + statuscomment.NeutralizeMarkers(body)
+	// own markers are prepended, so the runner's markers are the only live
+	// ones: the plain marker byte-for-byte on line 1, the separate run
+	// marker beside it when the door wrote one (see doorRunMarker).
+	markedBody := cfg.Marker + "\n"
+	if cfg.RunIDMarker != "" {
+		markedBody += cfg.RunIDMarker + "\n"
+	}
+	markedBody += statuscomment.NeutralizeMarkers(body)
 	// The create path has no history trimming, so cap the body at the
 	// configured size before creating: an oversized single result would
 	// otherwise fail the post.

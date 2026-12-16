@@ -2603,9 +2603,11 @@ func TestReviewRunIDMarker(t *testing.T) {
 	assert.Equal(t, "", reviewRunIDMarker(env(map[string]string{})),
 		"outside CI there is no run marker: the plain review marker keeps the positional rules")
 
-	// The door-scoped result markers behave the same way for every
-	// posting door (#9335): in CI the marker carries the run's ID, and
-	// outside CI the plain marker is posted unchanged.
+	// The run-scoped marker is what a posting door stores where one value
+	// is all it can write — the Jira comment entity property (#9335); the
+	// GitHub/GitLab body instead keeps the plain marker byte-for-byte
+	// with the run ID in a separate hidden run marker beside it (see
+	// doorRunMarker), and outside CI the plain marker is posted unchanged.
 	assert.Equal(t, "<!-- fullsend:triage-agent:9876543210 -->",
 		scopedDoorMarker("<!-- fullsend:triage-agent -->", env(map[string]string{"GITHUB_RUN_ID": "9876543210"})))
 	assert.Equal(t, "<!-- fullsend:triage-agent -->",

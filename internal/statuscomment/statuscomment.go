@@ -108,7 +108,9 @@ type Notifier struct {
 	preferredResultMarker string
 	// runResultMarker, when set, is the base form of the separate hidden
 	// marker that names the CI run a result comment was posted under —
-	// the review body's "<!-- fullsend:review-run:<runID> -->". The
+	// every built-in agent's "<!-- fullsend:<agent>-run:<runID> -->"
+	// beside the plain marker, the review body's
+	// "<!-- fullsend:review-run:<runID> -->" shape. The
 	// preferred-marker claim is run-affine through it on the plain form:
 	// a comment carrying another run's run marker is never this run's
 	// merge target (#9335).
@@ -129,25 +131,29 @@ func (n *Notifier) SetCancellationGuidance(guidance string) {
 // merge target; a run without a preferred marker keeps the first-result
 // rule: the bot's first non-status comment after the start is the result.
 //
-// The claim is run-affine (#10277, #9335): the posting door scopes the
-// marker with the posting run's CI run ID — see claimsPreferredResultMarker —
-// and this run claims only its own scoped form, plus the plain marker older
-// CLIs and non-CI runs post. When no comment after the start carries
-// either, nothing merges and the start-comment rules apply, so a run whose
-// preferred result failed to post — or another run's result — never becomes
-// this run's merge target.
+// The claim is run-affine (#10277, #9335): the posting door keeps the
+// plain marker byte-for-byte and carries the CI run ID in a separate
+// hidden run marker beside it (a stored run-scoped form on Jira) — see
+// claimsPreferredResultMarker — and this run claims only its own scoped
+// form, plus the plain marker older CLIs and non-CI runs post. When no
+// comment after the start carries either, nothing merges and the
+// start-comment rules apply, so a run whose preferred result failed to
+// post — or another run's result — never becomes this run's merge
+// target.
 func (n *Notifier) SetPreferredResultMarker(marker string) {
 	n.preferredResultMarker = marker
 }
 
 // SetRunResultMarker names the base form of the hidden marker the posting
-// door writes beside the plain result marker to carry the CI run ID (the
-// review door's "<!-- fullsend:review-run:<runID> -->", base
-// "<!-- fullsend:review-run -->"). It only affects a run with a preferred
-// result marker, and only comments that carry the plain form: the run
-// marker's scope ties those to the run that posted them, where the plain
-// marker alone cannot (#9335). A comment with no run marker — an older
-// agents release, a non-CI run — keeps the legacy positional rule.
+// door writes beside the plain result marker to carry the CI run ID
+// ("<!-- fullsend:review-run:<runID> -->" for review,
+// "<!-- fullsend:triage-run:<runID> -->" for triage — the base the door
+// derives with tracker.RunMarkerBase). It only affects a run with a
+// preferred result marker, and only comments that carry the plain form:
+// the run marker's scope ties those to the run that posted them, where
+// the plain marker alone cannot (#9335). A comment with no run marker —
+// an older agents release, a non-CI run — keeps the legacy positional
+// rule.
 func (n *Notifier) SetRunResultMarker(base string) {
 	n.runResultMarker = base
 }
@@ -583,18 +589,26 @@ func (n *Notifier) postCompletionReaction(ctx context.Context, status string, cl
 //     there is none
 //   - finalizeInPlace: whether the run should finalize its start comment
 //     in place — true when the start comment is the last on the timeline,
-//     and also when the status-comment bound below stops the scan, since
-//     finalizing in place is the safe answer there as well (no
-//     non-terminal marker of the run survives for reconcile-status)
+//     and also when the status-comment bound below stops the scan of a
+//     positional run, since finalizing in place is the safe answer there
+//     as well (no non-terminal marker of the run survives for
+//     reconcile-status)
 //   - startMissing: the start comment is not on the timeline at all
 //     (deleted externally before this run completed), so the separate-
 //     completion path has nothing to clean up (#9335)
 //
-// Another status comment of the same bot after the start bounds the scan:
-// the comments beyond it belong to that run, not this one, so result is
-// nil and finalizeInPlace is reported true, routing the caller to finalize
-// the start comment in place (no non-terminal marker of this run survives
-// for reconcile-status, and the other run's comments are left alone).
+// Another status comment of the same bot after the start bounds the scan
+// of a positional run: the comments beyond it belong to that run, not
+// this one, so result is nil and finalizeInPlace is reported true,
+// routing the caller to finalize the start comment in place (no
+// non-terminal marker of this run survives for reconcile-status, and
+// the other run's comments are left alone). A run with a preferred
+// result marker is not bounded: its result is picked by the run-affine
+// claim wherever it sits on the timeline, so another same-bot status
+// comment — an interleaved run's start, or a merged result finalized
+// before this run completed — is skipped and the scan continues
+// (#9335); the claim check is the whole authorization there, and a
+// comment of another run never claims this run's scoped form.
 //
 // Which comments count as the bot's own is an authorization decision:
 // when the client exposes a stable account ID (tracker.
@@ -690,6 +704,18 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 			result = &comments[startIdx+1+i]
 			break
 		}
+		// A run with a preferred result marker picks its result by the
+		// run-affine claim, not by position: another same-bot status
+		// comment — an interleaved run's start, or a merged result that
+		// run finalized before this one completed — does not bound the
+		// scan, or a second-completing run would finalize its own start
+		// in place while its own claimable result sits further down the
+		// timeline (#9335). The claim check is the whole authorization:
+		// another run's comments never claim this run's scoped form of
+		// the marker, so they are skipped and left alone.
+		if n.preferredResultMarker != "" {
+			continue
+		}
 		// Another status comment of the same bot bounds this run's result:
 		// anything after it was posted under that run — or under a run that
 		// terminated inside this window — so it is not this run's result.
@@ -718,7 +744,9 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 //     interleave.
 //   - The plain marker keeps the legacy positional rule for comments older
 //     CLIs and non-CI runs posted — unless the separate run marker
-//     (SetRunResultMarker, the review body's "<!-- fullsend:review-run:<id> -->")
+//     (SetRunResultMarker, the "<!-- fullsend:<agent>-run:<id> -->" beside
+//     the plain marker that every posting door writes — the review body's
+//     "<!-- fullsend:review-run:<id> -->" shape)
 //     ties the comment to another run, in which case it is not this run's
 //     either.
 //   - A comment carrying neither form of the marker does not claim at all,
@@ -1230,10 +1258,14 @@ type ReconcileOptions struct {
 // beside a start comment a hard kill interrupted before its cleanup.
 // Jira uses comment properties; GitHub and GitLab use the
 // fullsend:agent-status and fullsend:status:terminal HTML markers. When
-// any matching comment is terminal the run reached its end, so the
-// non-terminal matches are stale starts: they are deleted — the cleanup
-// the killed completion was about to do — and nothing is reported as
-// interrupted. When no match is terminal, the first match is a start
+// any matching comment is terminal the run reached its end: a
+// non-terminal match older than the newest terminal record is a stale
+// start — the cleanup the killed completion was about to do — and is
+// deleted, while a non-terminal match newer than it (a workflow re-run
+// keeps its run ID, so a start posted after the earlier attempt's
+// terminal record belongs to the killed re-run) is finalized as
+// "Interrupted" in place so that attempt keeps its record. When no
+// match is terminal, the first match is a start
 // still waiting for its completion: it is updated to "Interrupted" and
 // recorded as terminal.
 //
@@ -1277,7 +1309,11 @@ type ReconcileOptions struct {
 // reactions have no equivalent identity that survives the process, so a
 // hard-killed run can leave a stray 👀 reaction behind indefinitely.
 //
-// Returns an error if runID contains characters outside [a-zA-Z0-9_-].
+// Returns an error if runID contains characters outside [a-zA-Z0-9_-],
+// or if the authenticated account the client posts as cannot be
+// resolved or resolves to an empty identity: reconciliation fails
+// closed before any comment is trusted, rewritten or deleted (see
+// authenticatedMatches).
 func ReconcileOrphaned(ctx context.Context, client tracker.Client, project string, number int, runID, runURL, sha string, reason TerminationReason, completionMode, jobStatus string, wasSkipped bool, agentDescription string, options ReconcileOptions) error {
 	marker, err := buildMarker(runID)
 	if err != nil {
@@ -1306,6 +1342,21 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 	}
 
 	if len(matches) > 0 {
+		// Authenticate every match before acting on it (#9335): the run
+		// marker is public text anyone can quote or forge, so only
+		// comments authored — and, when edited, last edited — by the
+		// account this client posts as can supply a terminal record or
+		// be deleted as a stale start. A human comment quoting the
+		// marker beside the terminal tag is not the run's bookkeeping:
+		// it is ignored, so a crashed run is still reported as
+		// interrupted and no one else's comment is deleted.
+		authed, err := authenticatedMatches(ctx, client, matches)
+		if err != nil {
+			return err
+		}
+		matches = authed
+	}
+	if len(matches) > 0 {
 		// Resolve the run's state within its own comments (#9335),
 		// never on the first match alone: whichever of the run's
 		// comments appears first, a terminal match means the run reached
@@ -1313,17 +1364,33 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 		// non-terminal matches are stale starts from a kill between the
 		// terminal write and its cleanup; delete them — the cleanup the
 		// killed completion was about to do — where one already gone is
-		// nothing to clean up.
+		// nothing to clean up. A start newer than every terminal record
+		// is not stale: a workflow re-run keeps its run ID, so both
+		// attempts share one marker, and a start posted after the
+		// earlier attempt's terminal record belongs to the killed re-run
+		// — finalize it as interrupted in place so the attempt keeps its
+		// record.
 		terminal := false
+		var terminalAt time.Time
 		for _, m := range matches {
 			if m.Terminal {
 				terminal = true
-				break
+				if t := parseCommentTime(m.Comment.CreatedAt); t.After(terminalAt) {
+					terminalAt = t
+				}
 			}
 		}
 		if terminal {
 			for _, m := range matches {
 				if m.Terminal {
+					continue
+				}
+				if startAt := parseCommentTime(m.Comment.CreatedAt); !startAt.IsZero() && startAt.After(terminalAt) {
+					desc, startTimeStr := parseStartBody(string(m.Comment.Body))
+					body := buildInterruptedBody(marker, runURL, sha, desc, startTimeStr, now().UTC(), reason, options.CancellationGuidance)
+					if err := updateStatusComment(ctx, client, project, number, m.Comment.ID, tracker.Body(body), marker, true); err != nil {
+						return fmt.Errorf("finalizing the re-run attempt's start comment %s: %w", m.Comment.ID, err)
+					}
 					continue
 				}
 				if err := client.DeleteComment(ctx, project, number, m.Comment.ID); err != nil && !tracker.IsNotFound(err) {
@@ -1380,6 +1447,90 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 	}
 
 	return nil
+}
+
+// authenticatedLoginResolver is the optional capability of a tracker
+// whose Comment.Author is a stable login (GitHub, GitLab): the login
+// this client posts as. It is the login counterpart of
+// tracker.CommentAuthorIdentity; reconciliation checks the account-ID
+// capability first, so a tracker exposing both is read by account ID.
+type authenticatedLoginResolver interface {
+	AuthenticatedUser(ctx context.Context) (string, error)
+}
+
+// authenticatedMatches filters matches down to the comments authored by
+// the account this client posts as (#9335): the run marker is public
+// text anyone can quote or forge, so a comment anyone wrote can carry
+// it, and reconciliation must never let a human comment supply a
+// terminal record or become a deletion target. The identity is resolved
+// the way timeline analysis resolves it: the stable account ID where
+// the tracker exposes one (Jira — a missing account ID is not the
+// account's, and a foreign last editor disqualifies the comment the
+// same way), else the authenticated login. A tracker that cannot name
+// the authenticated account, or one that resolves none, fails closed:
+// the error stops reconciliation before anything is trusted, rewritten
+// or deleted.
+func authenticatedMatches(ctx context.Context, client tracker.Client, matches []tracker.StatusCommentMatch) ([]tracker.StatusCommentMatch, error) {
+	var selfID, selfLogin string
+	if idc, ok := client.(tracker.CommentAuthorIdentity); ok {
+		id, err := idc.AuthenticatedAccountID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolving the authenticated account for reconciliation: %w", err)
+		}
+		if id == "" {
+			return nil, fmt.Errorf("the authenticated account resolved to an empty account ID for reconciliation")
+		}
+		selfID = id
+	} else if uc, ok := client.(authenticatedLoginResolver); ok {
+		login, err := uc.AuthenticatedUser(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolving the authenticated user for reconciliation: %w", err)
+		}
+		if login == "" {
+			return nil, fmt.Errorf("the authenticated user resolved to an empty login for reconciliation")
+		}
+		selfLogin = login
+	} else {
+		return nil, fmt.Errorf("the tracker cannot name the authenticated account for reconciliation")
+	}
+	authed := make([]tracker.StatusCommentMatch, 0, len(matches))
+	for _, m := range matches {
+		if selfID != "" {
+			if m.Comment.AuthorID != selfID || (m.Comment.EditorID != "" && m.Comment.EditorID != selfID) {
+				continue
+			}
+		} else if m.Comment.Author != selfLogin {
+			continue
+		}
+		authed = append(authed, m)
+	}
+	return authed, nil
+}
+
+// commentTimeFormats are the CreatedAt layouts the trackers return:
+// GitHub/GitLab RFC 3339 and Jira's millisecond offset form. This is the
+// third copy of that two-layout parser beside
+// tracker.jiraTimestampFormats and jirapoll's layouts; consolidating onto
+// one shared helper is a recorded follow-up.
+var commentTimeFormats = []string{
+	time.RFC3339,
+	"2006-01-02T15:04:05.000-0700",
+}
+
+// parseCommentTime parses a comment's CreatedAt, returning the zero
+// time when it is empty or unparseable: an unreadable time never counts
+// as newer than anything, so a comparison against it keeps the behavior
+// a comment with no time always had.
+func parseCommentTime(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	for _, format := range commentTimeFormats {
+		if t, err := time.Parse(format, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // parseStartBody extracts the description and start time from an existing

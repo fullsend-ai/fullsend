@@ -34,6 +34,38 @@ func RunScopedMarker(marker, runID string) string {
 	return strings.TrimSuffix(marker, resultMarkerClose) + ":" + runID + resultMarkerClose
 }
 
+// markerOpener is the literal text every fullsend namespaced marker
+// opens with.
+const markerOpener = "<!-- fullsend:"
+
+// RunMarkerBase returns the base form of the separate hidden run marker
+// that accompanies a result marker in the body a posting door writes:
+// the marker's name with a trailing "-agent" dropped and "-run"
+// appended — "<!-- fullsend:review-agent -->" has "<!-- fullsend:review-run -->",
+// "<!-- fullsend:triage-agent -->" has "<!-- fullsend:triage-run -->", and
+// "<!-- fullsend:risk-assessment -->" has "<!-- fullsend:risk-assessment-run -->".
+// The plain result marker stays byte-for-byte beside it (#9335, #10277):
+// exact-match readers outside this repo keep working, and the run
+// marker's scope carries the run affinity the claim reads (see
+// statuscomment.Notifier.claimsPreferredResultMarker). It returns ""
+// for a marker outside the fullsend namespace, a name carrying a colon,
+// or no name at all: a custom agent's own marker keeps its plain form
+// alone, the legacy shape such markers always had.
+func RunMarkerBase(marker string) string {
+	if !strings.HasPrefix(marker, markerOpener) || !strings.HasSuffix(marker, resultMarkerClose) {
+		return ""
+	}
+	name := marker[len(markerOpener) : len(marker)-len(resultMarkerClose)]
+	if name == "" || strings.Contains(name, ":") {
+		return ""
+	}
+	name = strings.TrimSuffix(name, "-agent")
+	if name == "" {
+		return ""
+	}
+	return markerOpener + name + "-run" + resultMarkerClose
+}
+
 // RunScopeIn reports the run ID of the run-scoped form of base that s
 // contains, and whether s contains one at all. A comment body (or a
 // stored marker value) carrying "<!-- fullsend:triage-agent:42 -->"
@@ -90,11 +122,12 @@ func UnscopeMarker(marker string) (string, bool) {
 // accepts for a custom --marker — the doors validate only the form
 // (opener, colon-free name, " -->" closer), not a character set, and the
 // built-ins are all lowercase-hyphen while a custom agent may pick
-// "post_review" or an uppercase name — so the stem carries the same
-// [A-Za-z0-9_-] grammar as the run ID, minus the colon the opener
-// already contributes. The stem names no segment of its own, so the
+// "post_review", an uppercase name or "my.agent" — so the stem
+// deliberately matches anything but the colon that separates it from
+// the scope and the whitespace and markup delimiters that end the
+// comment. The stem names no segment of its own, so the
 // scope is the part a posting door appended (#9335).
-var runScopedMarkerRe = regexp.MustCompile(`<!-- fullsend:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+) -->`)
+var runScopedMarkerRe = regexp.MustCompile(`<!-- fullsend:([^:\s>]+):([A-Za-z0-9_-]+) -->`)
 
 // notRunScopedMarkerStems are the marker stems whose colon suffix is a
 // content payload — a diff hash, a commit SHA, a findings projection
@@ -110,16 +143,24 @@ var notRunScopedMarkerStems = map[string]bool{
 // ForeignRunScope reports whether s carries a run-scoped form of a
 // fullsend marker whose run ID is not runID: the text was posted under
 // another run, so it is not this run's to claim (#9335). The posting
-// doors scope EVERY marker they post with the posting run's CI run ID,
-// so the check is generic over stems: a run whose own marker the runner
-// cannot name (a custom agent, or one whose marker fullsend does not
-// name) still never rewrites another run's door-scoped result — an
-// interleaved built-in's, another custom agent's, or a review run's
-// risk assessment. The plain marker form carries no scope and keeps the
-// legacy positional rule; the content-payload stems above never count
-// as a run scope. Agent-written text has its marker syntax escaped by
-// the posting doors (see statuscomment.NeutralizeMarkers), so a live
-// scoped marker in a bot comment is one a door wrote.
+// doors tie every fullsend-namespaced result they post to the posting
+// run's CI run ID — a separate hidden run marker beside the
+// byte-for-byte plain marker in the body (see RunMarkerBase), the
+// run-scoped marker as the Jira property; a marker outside the
+// fullsend namespace has no run marker and keeps its plain form alone,
+// the legacy shape such markers always had — so the check is generic
+// over stems: a run whose own marker the runner cannot name (a custom
+// agent, or one whose marker fullsend does not name) still never
+// rewrites another run's door-scoped result — an interleaved
+// built-in's, another fullsend-namespaced custom agent's, or a review
+// run's risk assessment. The plain marker form carries no scope and
+// keeps the legacy positional rule; the content-payload stems above
+// never count as a run scope. The escape guarantee holds only for
+// door-posted comments: agent-written text has its marker syntax
+// escaped by the posting doors (see statuscomment.NeutralizeMarkers),
+// but a bot comment posted without a door — the agents' post scripts
+// posting raw with gh — can carry a live injected scoped marker, so a
+// scoped form in a bot comment is not proof a door wrote it.
 func ForeignRunScope(s, runID string) bool {
 	for _, m := range runScopedMarkerRe.FindAllStringSubmatch(s, -1) {
 		if m[2] != runID && !notRunScopedMarkerStems["fullsend:"+m[1]] {

@@ -81,3 +81,31 @@ func TestUnscopeMarkerAndRunScopeIn(t *testing.T) {
 	assert.False(t, ForeignRunScope("<!-- fullsend:review-findings-v2:abc123 -->\nbody", "run-42"),
 		"a findings projection id is a content payload, not a run ID")
 }
+
+// RunMarkerBase derives the base of the separate hidden run marker a
+// posting door writes beside a result marker (#9335, #10277): the name
+// with a trailing "-agent" dropped and "-run" appended, "" for anything
+// that is not a plain fullsend namespaced marker.
+func TestRunMarkerBase(t *testing.T) {
+	cases := []struct {
+		marker string
+		want   string
+	}{
+		{"<!-- fullsend:review-agent -->", "<!-- fullsend:review-run -->"},
+		{"<!-- fullsend:triage-agent -->", "<!-- fullsend:triage-run -->"},
+		{"<!-- fullsend:prioritize-agent -->", "<!-- fullsend:prioritize-run -->"},
+		{"<!-- fullsend:risk-assessment -->", "<!-- fullsend:risk-assessment-run -->"},
+		{"<!-- fullsend:my-agent -->", "<!-- fullsend:my-run -->"},
+		{"<!-- fullsend:custom-thing -->", "<!-- fullsend:custom-thing-run -->"},
+		{"<!-- fullsend:agent -->", "<!-- fullsend:agent-run -->"},
+		{"<!-- fullsend:-agent -->", ""},
+		{"<!-- fullsend:review-agent:42 -->", ""},
+		{"<!-- test:agent -->", ""},
+		{"<!-- myagent -->", ""},
+		{"", ""},
+		{"not a marker", ""},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, RunMarkerBase(tc.marker), "marker %q", tc.marker)
+	}
+}
