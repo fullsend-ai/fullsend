@@ -2464,11 +2464,11 @@ func convergeVariables(ctx context.Context,
 			if !c.Present {
 				action = "add"
 			}
-			current := c.Actual
+			current, next := c.Actual, expected
 			if c.ActualSensitive {
-				current = redactedVariableValue
+				current, next = redactedVariableValue, redactedVariableValue
 			}
-			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, current, expected)
+			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, current, next)
 			if varName == forge.VarGCPServiceAccount {
 				detail = fmt.Sprintf("would %s %s", action, varName)
 			}
@@ -2494,10 +2494,14 @@ func convergeVariables(ctx context.Context,
 		if !c.Present {
 			action = "add"
 		}
+		detail := fmt.Sprintf("set %s = %s", varName, expected)
+		if varName == forge.VarGCPServiceAccount || c.ActualSensitive {
+			detail = fmt.Sprintf("set %s", varName)
+		}
 		actions = append(actions, ComponentAction{
 			Component: c.Name,
 			Action:    action,
-			Detail:    fmt.Sprintf("set %s = %s", varName, expected),
+			Detail:    detail,
 		})
 		progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", varName))
 	}
@@ -2505,9 +2509,10 @@ func convergeVariables(ctx context.Context,
 	return actions
 }
 
-// redactedVariableValue replaces a stored variable value in dry-run output
-// when the forge reports the value as masked or file-delivered. The raw
-// value still drives drift comparison; only the display is redacted.
+// redactedVariableValue replaces a variable's current and new value in
+// dry-run output when the forge reports the stored value as masked or
+// file-delivered. The raw value still drives drift comparison; only the
+// display is redacted.
 const redactedVariableValue = "(redacted)"
 
 // dryRunVariableMessage returns the dry-run progress line for a managed
@@ -2518,8 +2523,9 @@ const redactedVariableValue = "(redacted)"
 // the reviewed configuration. FULLSEND_GCP_SERVICE_ACCOUNT names a cloud
 // identity, which dry-run output posted to a PR comment should not expose,
 // so it is reported by name only. A stored value the forge reports as
-// masked or file-delivered renders as (redacted) instead of its current
-// value; the new value from the reviewed configuration is still shown.
+// masked or file-delivered hides both values: an administrator who masked
+// the variable expects its value to stay out of logs and PR comments, even
+// though the new value also appears in the reviewed configuration.
 // Secrets are reported by name only and must never go through this helper.
 func dryRunVariableMessage(name string, present bool, currentSensitive bool, current, next string) string {
 	action := "update"
@@ -2533,7 +2539,7 @@ func dryRunVariableMessage(name string, present bool, currentSensitive bool, cur
 		return fmt.Sprintf("Would add variable %s: %s", name, next)
 	}
 	if currentSensitive {
-		current = redactedVariableValue
+		current, next = redactedVariableValue, redactedVariableValue
 	}
 	return fmt.Sprintf("Would update variable %s: %s → %s", name, current, next)
 }

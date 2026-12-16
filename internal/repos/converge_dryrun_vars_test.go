@@ -29,7 +29,7 @@ func TestDryRunVariableMessage(t *testing.T) {
 		{"update", true, false, "a", "b", "Would update variable FULLSEND_APP_SET: a → b"},
 		{"add", false, false, "", "b", "Would add variable FULLSEND_APP_SET: b"},
 		{"update from empty", true, false, "", "b", "Would update variable FULLSEND_APP_SET:  → b"},
-		{"masked update", true, true, "a", "b", "Would update variable FULLSEND_APP_SET: (redacted) → b"},
+		{"masked update", true, true, "a", "b", "Would update variable FULLSEND_APP_SET: (redacted) → (redacted)"},
 		{"masked add", false, true, "", "b", "Would add variable FULLSEND_APP_SET: b"},
 	}
 	for _, tt := range tests {
@@ -81,7 +81,7 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 				"Would update variable FULLSEND_APP_SET: a → b",
 				"Would add variable FULLSEND_GCP_REGION: us-east5",
 				"Would update variable FULLSEND_GCP_SERVICE_ACCOUNT",
-				"Would update variable FULLSEND_REVIEW_CLIENT_ID: (redacted) → client-new-value",
+				"Would update variable FULLSEND_REVIEW_CLIENT_ID: (redacted) → (redacted)",
 			}
 			if !slices.Equal(msgs, want) {
 				t.Errorf("dry-run messages = %q, want %q", msgs, want)
@@ -89,14 +89,14 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 			if len(actions) != 5 {
 				t.Errorf("got %d actions, want 5 (update, add, update, none, update): %+v", len(actions), actions)
 			}
-			wantSensitiveDetail := "would update " + forge.VarReviewClientID + ": (redacted) → client-new-value"
+			wantSensitiveDetail := "would update " + forge.VarReviewClientID + ": (redacted) → (redacted)"
 			if !slices.ContainsFunc(actions, func(a ComponentAction) bool {
 				return a.Action == "update" && a.Detail == wantSensitiveDetail
 			}) {
 				t.Errorf("missing redacted update action %q; got %+v", wantSensitiveDetail, actions)
 			}
 			for _, m := range msgs {
-				if strings.Contains(m, "client-secret-value") {
+				if strings.Contains(m, "client-secret-value") || strings.Contains(m, "client-new-value") {
 					t.Errorf("dry-run message leaks a masked value: %q", m)
 				}
 			}
@@ -104,7 +104,7 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 				if strings.Contains(a.Detail, "sa@example.iam") {
 					t.Errorf("action detail leaks the service account: %q", a.Detail)
 				}
-				if strings.Contains(a.Detail, "client-secret-value") {
+				if strings.Contains(a.Detail, "client-secret-value") || strings.Contains(a.Detail, "client-new-value") {
 					t.Errorf("action detail leaks a masked value: %q", a.Detail)
 				}
 			}
@@ -112,6 +112,34 @@ func TestConvergeVariablesDryRunShowsValues(t *testing.T) {
 				t.Errorf("dry run wrote variables: %v", fc.VariableValues)
 			}
 		})
+	}
+}
+
+func TestConvergeVariablesApplyHidesServiceAccountAndMaskedValues(t *testing.T) {
+	fc := forge.NewFakeClient()
+	resolved := ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitLab, ForgeConfig: ForgeConfig{Client: fc}}
+	components := []ComponentStatus{
+		{Name: "var:" + forge.VarAppSet, Present: true, Actual: "a", Expected: "b"},
+		{Name: "var:" + forge.VarGCPServiceAccount, Present: true, Actual: "old-sa@example.iam", Expected: "new-sa@example.iam"},
+		{Name: "var:" + forge.VarReviewClientID, Present: true, Actual: "client-secret-value", Expected: "client-new-value", ActualSensitive: true},
+	}
+	actions := convergeVariables(context.Background(), resolved, components, false, func(_, _, _ string) {})
+
+	want := map[string]string{
+		"var:" + forge.VarAppSet:            "set " + forge.VarAppSet + " = b",
+		"var:" + forge.VarGCPServiceAccount: "set " + forge.VarGCPServiceAccount,
+		"var:" + forge.VarReviewClientID:    "set " + forge.VarReviewClientID,
+	}
+	if len(actions) != len(want) {
+		t.Fatalf("got %d actions, want %d: %+v", len(actions), len(want), actions)
+	}
+	for _, a := range actions {
+		if a.Detail != want[a.Component] {
+			t.Errorf("%s detail = %q, want %q", a.Component, a.Detail, want[a.Component])
+		}
+	}
+	if got := fc.VariableValues["acme/api/"+forge.VarGCPServiceAccount]; got != "new-sa@example.iam" {
+		t.Errorf("service account not written: got %q", got)
 	}
 }
 
