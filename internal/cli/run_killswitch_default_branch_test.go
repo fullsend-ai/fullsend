@@ -17,13 +17,17 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
-// Most runAgent tests set GITHUB_ACTIONS=true without a GitHub Actions
-// workspace, which the default-branch check would fail closed on. They run
-// with the check stubbed out; setupDefaultBranchRun restores the real one.
-func init() {
+// stubDefaultBranchKillSwitch replaces the default-branch check with a no-op
+// for the test and restores the original in t.Cleanup. runAgent tests that
+// set GITHUB_ACTIONS=true without a GitHub Actions workspace would otherwise
+// fail closed on the check; setupDefaultBranchRun uses the real one.
+func stubDefaultBranchKillSwitch(t *testing.T) {
+	t.Helper()
+	orig := checkDefaultBranchKillSwitchFn
 	checkDefaultBranchKillSwitchFn = func(context.Context, string, string, string, func(string) string, killSwitchReadOptions) (bool, error) {
 		return false, nil
 	}
+	t.Cleanup(func() { checkDefaultBranchKillSwitchFn = orig })
 }
 
 // newCheckoutDir creates dir (and its parents) under root with a .git

@@ -1201,10 +1201,13 @@ func TestParseGHAErrorLine(t *testing.T) {
 // usePreScriptStub puts an openshell stub on PATH that passes the gateway
 // check but refuses sandbox creation, so a run that gets that far fails
 // recognizably. It also replaces sandbox.RetrySleepFn with a no-op so
-// retry backoff does not add real delays (see #6060).
+// retry backoff does not add real delays (see #6060). Tests that then set
+// GITHUB_ACTIONS=true have no checkout to read, so it also stubs the
+// default-branch kill switch check.
 func usePreScriptStub(t *testing.T) {
 	t.Helper()
 	t.Setenv("GITHUB_ACTIONS", "false")
+	stubDefaultBranchKillSwitch(t)
 	stubDir, err := filepath.Abs(filepath.Join("testdata", "prescript-stub"))
 	require.NoError(t, err)
 	t.Setenv("PATH", stubDir+string(filepath.ListSeparator)+os.Getenv("PATH"))

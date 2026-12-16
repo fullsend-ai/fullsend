@@ -9646,6 +9646,7 @@ func TestRunAgent_MintURLFromFileFailsClosedWhenEnvAlsoSet(t *testing.T) {
 // must only apply to a genuine local (non-Actions) run.
 func TestRunAgent_MintURLFromFileFailsClosedInGitHubActions(t *testing.T) {
 	useFakeOpenshell(t)
+	stubDefaultBranchKillSwitch(t)
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
