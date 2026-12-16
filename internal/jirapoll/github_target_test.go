@@ -664,7 +664,7 @@ func TestCredentialIn(t *testing.T) {
 	})
 }
 
-func TestRunCommentOnlyIssueCannotMaskFailedLabelMatch(t *testing.T) {
+func TestRunGitHubTarget_CommentOnlyIssueCannotMaskFailedLabelMatch(t *testing.T) {
 	mc := newMockClient()
 	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	delete(mc.changelog, "PROJ-2")
