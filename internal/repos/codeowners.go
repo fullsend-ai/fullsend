@@ -397,11 +397,17 @@ func RequireManifestProtection(repoFullName string, p ManifestProtection) error 
 
 // CheckManifestProtection reports whether an active ruleset on the default
 // branch requires a pull request with a code owner review, at least one
-// approving review and dismissal of stale approvals, and whether the
-// calling identity can bypass it (ADR 0101). It reads rulesets only:
-// classic branch protection needs the
+// approving review and dismissal of stale approvals, whether the calling
+// identity can bypass it, and whether the default branch's effective code
+// owners file already carries the managed entries for codeOwners (ADR
+// 0101). Classic branch protection needs the
 // Administration permission, which the installer levels do not have, so
 // a repository with only classic protection is reported as unprotected.
+//
+// A ruleset can only require a code owner's approval for paths that have
+// owners, so a qualifying ruleset is not met while the live code owners
+// file is missing, holds no fullsend managed entries, or names other
+// owners than codeOwners: a planned or unmerged update does not count.
 //
 // The bypass test uses current_user_can_bypass, which describes the
 // identity that runs the check. Under the installer token that is the
@@ -462,6 +468,7 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 		}
 	}
 	if p.Ruleset != nil {
+		checkLiveCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners, &p)
 		return p
 	}
 	switch {
@@ -473,6 +480,34 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 		p.Problems = append(p.Problems, fmt.Sprintf("no active ruleset on %s requires a pull request with code owner review; an admin must add one (classic branch protection is not checked)", defaultBranch))
 	}
 	return p
+}
+
+// checkLiveCodeOwnersFile appends a problem to p when the default
+// branch's effective code owners file does not already carry the managed
+// entries for codeOwners. A ruleset that requires code owner review can
+// only enforce an approval for paths that have owners, so a missing,
+// stale or unmanaged file leaves the privileged apply prerequisites not
+// met even when a ruleset qualifies. A planned or unmerged update never
+// satisfies the gate; only the file on the default branch does.
+func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, codeOwners []string, p *ManifestProtection) {
+	if len(codeOwners) == 0 {
+		return
+	}
+	plan, err := planCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners)
+	if err != nil {
+		p.Problems = append(p.Problems, safeAPIError("checking the code owners file on the default branch", err).Error())
+		return
+	}
+	switch {
+	case plan == nil:
+		p.Problems = append(p.Problems, "no code owners file is in use, so no path requires a code owner review; run repos install and merge its code owners change before enabling privileged apply")
+	case plan.Created:
+		p.Problems = append(p.Problems, "the default branch has no code owners file, so repos.yaml and the managed workflow files have no owners; run repos install and merge its code owners change before enabling privileged apply")
+	case plan.Changed && !plan.HadBlock:
+		p.Problems = append(p.Problems, "the code owners file on the default branch has no fullsend managed entries, so repos.yaml and the managed workflow files have no owners; run repos install and merge its code owners change before enabling privileged apply")
+	case plan.Changed:
+		p.Problems = append(p.Problems, "the fullsend managed code owners entries on the default branch are not current with the declared owners; run repos install and merge its code owners change before enabling privileged apply")
+	}
 }
 
 // ManifestProtectionStatus is the repos status form of ManifestProtection.
