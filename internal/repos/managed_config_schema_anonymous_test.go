@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -517,4 +519,60 @@ func TestRefResolver_ScaffoldTemplateReadsAreShared(t *testing.T) {
 		}
 		assert.Equal(t, 3, rec.reads, "a transient failure is retried")
 	})
+}
+
+// templateReadCounter counts the workflow-repository file reads made through
+// a client, so a test can tell how often upstream templates are fetched.
+type templateReadCounter struct {
+	forge.Client
+	mu    sync.Mutex
+	reads int
+}
+
+func (c *templateReadCounter) GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error) {
+	if owner == shimOwner && repo == shimRepo {
+		c.mu.Lock()
+		c.reads++
+		c.mu.Unlock()
+	}
+	return c.Client.GetFileContentAtRef(ctx, owner, repo, path, ref)
+}
+
+// Upgrading GitLab repositories to the same pinned ref reads each upstream
+// template once per run, not once per repository: the GitLab ref-upgrade path
+// goes through the resolver's template cache (#10512).
+func TestConverge_GitLabRefUpgradeSharesTemplateReadsAcrossRepos(t *testing.T) {
+	run := func(t *testing.T, names ...string) int {
+		t.Helper()
+		fc := newFakeClientForBatch(names...)
+		for _, name := range names {
+			owner, repo, _ := strings.Cut(name, "/")
+			populateGitLabInstalled(fc, owner, repo)
+			populateGitLabScaffoldContent(t, fc, owner, repo, "v2.5.0")
+		}
+		fc.Refs["fullsend-ai/fullsend/tags/v3.0.0"] = "def456abc789012345678901234567890abcd1234"
+		counter := &templateReadCounter{Client: fc}
+
+		cfg := gitlabConvergeCfg(names[0])
+		cfg.Manifest.GitLab.Repos = nil
+		for _, name := range names {
+			cfg.Manifest.GitLab.Repos = append(cfg.Manifest.GitLab.Repos, RepoEntry{Name: name})
+		}
+		cfg.Manifest.GitLab.FullsendRef = "v3.0.0"
+
+		sc := &spyScaffoldCommit{}
+		result, err := Converge(context.Background(), cfg, newTestClientFactory(counter), sc.fn(), noopProgress)
+		require.NoError(t, err)
+		require.Empty(t, result.Failed())
+		require.Len(t, result.Results, len(names))
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		assert.Len(t, sc.installed, len(names), "every repository is upgraded")
+		return counter.reads
+	}
+
+	one := run(t, "acme/api")
+	require.Positive(t, one, "the pinned templates are read from upstream")
+	assert.Equal(t, one, run(t, "acme/api", "acme/web", "acme/docs"),
+		"upstream template reads do not grow with the repository count")
 }

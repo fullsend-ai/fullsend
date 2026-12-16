@@ -3381,7 +3381,7 @@ func convergeRefFiles(ctx context.Context,
 			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, templateTag,
 		)
 		if resolver != nil && !resolved.Vendor && isExplicitPin {
-			remote, remoteErr := FetchRemoteScaffold(resolver.requestContext(ctx), resolver.client, targetRef, newRef, ForgeGitLab,
+			remote, remoteErr := resolver.fetchScaffold(ctx, targetRef, newRef, ForgeGitLab,
 				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 			if remoteErr != nil {
 				return nil, []ComponentAction{{Component: "ref", Action: "error",
