@@ -37,6 +37,12 @@ func (r *transcriptReport) line(format string, args ...any) {
 	fmt.Fprintf(r.w, "  [%s] %s\n", r.label, fmt.Sprintf(format, args...))
 }
 
+// transcriptNameIsSafe reports whether a local transcript name can be saved
+// and printed as is. A name whose redaction would change it carries a
+// credential the agent chose, and the artifact name and the report line would
+// leak it, so such a transcript is not kept.
+func transcriptNameIsSafe(name string) bool { return redactSummary(name) == name }
+
 // noneFound reports that nothing was listed; msg is the runtime's wording.
 func (r *transcriptReport) noneFound(msg string) {
 	r.none = true

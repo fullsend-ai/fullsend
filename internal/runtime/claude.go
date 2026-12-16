@@ -616,8 +616,12 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 	defer root.Close()
 
 	configDir := r.ConfigDir()
+	// NUL-separated: the config dir is agent-writable, and a file name with a
+	// newline in it would otherwise split into two paths, either of which can
+	// name a file outside the config dir. Each path is then checked as codex
+	// checks its rollouts (codexValidSessionPath).
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("find %s -type f -name '*.jsonl' 2>/dev/null || true", configDir),
+		fmt.Sprintf("find %s -type f -name '*.jsonl' -print0 2>/dev/null || true", configDir),
 		10*time.Second,
 	)
 	if err != nil {
@@ -625,22 +629,31 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 	}
 	defer rep.end()
 
-	trimmed := strings.TrimSpace(stdout)
-	if trimmed == "" {
+	if strings.TrimSpace(strings.ReplaceAll(stdout, "\x00", "")) == "" {
 		rep.noneFound("No transcripts found")
 		return nil
 	}
 
-	for _, remotePath := range strings.Split(trimmed, "\n") {
-		remotePath = strings.TrimSpace(remotePath)
-		if remotePath == "" {
+	for _, remotePath := range strings.Split(stdout, "\x00") {
+		// Whitespace alone (a trailing newline after the last NUL) names no
+		// file and is not counted as a skip.
+		if strings.TrimSpace(remotePath) == "" {
+			continue
+		}
+		if vErr := codexValidSessionPath(configDir, remotePath); vErr != nil {
+			rep.skip("Skipping transcript (path rejected): %s",
+				logSafeError{fmt.Errorf("%s: %w", redactSummary(remotePath), vErr)})
 			continue
 		}
 		localName := fmt.Sprintf("%s-%s", agentLabel, filepath.Base(remotePath))
+		if !transcriptNameIsSafe(localName) {
+			rep.skip("Skipping transcript (the name carries a secret): %s", redactSummary(localName))
+			continue
+		}
 
 		f, createErr := root.Create(localName)
 		if createErr != nil {
-			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 			continue
 		}
 		f.Close()
@@ -651,10 +664,10 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 		// directory would otherwise unpack its contents into outputDir. The
 		// transcript is redacted there before it is moved into place.
 		if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
-			rep.skip("Failed to copy transcript: %v", dlErr)
+			rep.skip("Failed to copy transcript: %v", logSafeError{dlErr})
 			continue
 		}
-		rep.saved("Saved transcript: %s", localName)
+		rep.saved("Saved transcript: %s", QuoteForLog(localName))
 	}
 
 	return nil

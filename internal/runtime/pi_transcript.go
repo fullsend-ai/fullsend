@@ -89,12 +89,12 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 		localPath, createErr := reserveContainedFile(root, outputDir, localName)
 		switch {
 		case createErr != nil:
-			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", localName, createErr)
+			rep.skip("Skipping the sub-agent usage file (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 		default:
 			if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
-				rep.skip("Failed to copy the sub-agent usage file: %v", dlErr)
+				rep.skip("Failed to copy the sub-agent usage file: %v", logSafeError{dlErr})
 			} else {
-				rep.saved("Saved sub-agent usage: %s", localName)
+				rep.saved("Saved sub-agent usage: %s", QuoteForLog(localName))
 			}
 		}
 	}
@@ -123,20 +123,25 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 			continue
 		}
 		if vErr := codexValidSessionPath(r.piSessionsDir(), remotePath); vErr != nil {
-			rep.skip("Skipping transcript (path rejected): %s: %v", sanitizeOutput(remotePath), vErr)
+			rep.skip("Skipping transcript (path rejected): %s",
+				logSafeError{fmt.Errorf("%s: %w", redactSummary(remotePath), vErr)})
 			continue
 		}
 		localName := piSubagentTranscriptName(agentLabel, remotePath)
+		if !transcriptNameIsSafe(localName) {
+			rep.skip("Skipping transcript (the name carries a secret): %s", redactSummary(localName))
+			continue
+		}
 		localPath, createErr := reserveContainedFile(root, outputDir, localName)
 		if createErr != nil {
-			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 			continue
 		}
 		if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
-			rep.skip("Failed to copy transcript: %v", dlErr)
+			rep.skip("Failed to copy transcript: %v", logSafeError{dlErr})
 			continue
 		}
-		rep.saved("Saved transcript: %s", localName)
+		rep.saved("Saved transcript: %s", QuoteForLog(localName))
 	}
 	return nil
 }

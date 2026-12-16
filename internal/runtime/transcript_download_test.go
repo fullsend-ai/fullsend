@@ -106,7 +106,7 @@ func TestClaudeExtractTranscripts_RefusesADirectorySource(t *testing.T) {
 	planted := dir + "aaaa.jsonl"
 	logPath := filepath.Join(t.TempDir(), "openshell.log")
 	fakeOpenshellTranscriptDownloads(t, logPath, []transcriptFakeExec{
-		{"find\\ *", planted + "\n" + dir + "bbbb.jsonl\n"},
+		{"find\\ *", planted + "\x00" + dir + "bbbb.jsonl\x00"},
 	}, planted, plantedTranscriptContents("aaaa.jsonl"), fakeTranscriptBody)
 
 	outDir := outputWithEarlierTranscript(t)
@@ -198,7 +198,7 @@ func TestClaudeExtractTranscripts_RefusesASymlinkArrival(t *testing.T) {
 	listed := dir + "aaaa.jsonl"
 	contents, target := symlinkTranscriptSource(t, "aaaa.jsonl")
 	fakeOpenshellTranscriptDownloads(t, filepath.Join(t.TempDir(), "openshell.log"), []transcriptFakeExec{
-		{"find\\ *", listed + "\n" + dir + "bbbb.jsonl\n"},
+		{"find\\ *", listed + "\x00" + dir + "bbbb.jsonl\x00"},
 	}, listed, contents, fakeTranscriptBody)
 
 	outDir := outputWithEarlierTranscript(t)

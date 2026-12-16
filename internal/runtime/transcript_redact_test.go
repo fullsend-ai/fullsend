@@ -122,26 +122,28 @@ func TestDownloadRedactedTranscript_UnredactableTranscriptIsNotKept(t *testing.T
 
 // The redaction error names the agent-chosen basename, and the caller
 // prints it to the job log, so it carries no control character and no
-// legacy "##[" workflow command, which the runner matches anywhere in a line.
+// legacy "##[" workflow command, which the runner matches anywhere in a line,
+// and the reason stays visible.
 func TestDownloadRedactedTranscript_ErrorIsSanitized(t *testing.T) {
-	t.Parallel()
-	const remote = "/sandbox/.claude/x\x1b[31m##[warning]x.jsonl"
-	err := downloadRedactedTranscriptWith(func(_, _, dst string) error {
-		f, err := os.Create(dst)
-		require.NoError(t, err)
-		require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
-		return f.Close()
-	}, "sb", remote, filepath.Join(t.TempDir(), "triage-x.jsonl"))
-	require.ErrorContains(t, err, "artifact limit")
-	assert.NotContains(t, err.Error(), "\x1b")
-	assert.NotContains(t, err.Error(), "##[")
+	remote := ClaudeRuntime{}.ConfigDir() + "/projects/x##[warning]x.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: remote + "\x00"}},
+		map[string]string{filepath.Base(remote): transcriptOversize},
+	)
+	logBuf := captureTranscriptLog(t)
+	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+
+	log := logBuf.String()
+	assert.Contains(t, log, "artifact limit", "the reason stays visible")
+	assert.NotContains(t, log, "##[")
+	assert.NotContains(t, log, `\"`, "the error is quoted once")
 }
 
 func TestClaudeExtractTranscripts_RedactsAtDownload(t *testing.T) {
 	registerTranscriptTestOpaque(t)
 	r := ClaudeRuntime{}
 	fakeOpenshellTranscriptBodies(t,
-		[]transcriptFakeExec{{pattern: `"find "*`, output: r.ConfigDir() + "/projects/w/good.jsonl\n" + r.ConfigDir() + "/projects/w/huge.jsonl\n"}},
+		[]transcriptFakeExec{{pattern: `"find "*`, output: r.ConfigDir() + "/projects/w/good.jsonl\x00" + r.ConfigDir() + "/projects/w/huge.jsonl\x00"}},
 		map[string]string{"good.jsonl": transcriptTestBody, "huge.jsonl": transcriptOversize},
 	)
 	out := filepath.Join(t.TempDir(), "transcripts")
@@ -255,6 +257,176 @@ func TestPiExtractTranscripts_RejectedPathIsSanitizedInTheLog(t *testing.T) {
 	assert.Contains(t, log, "path rejected")
 	assert.NotContains(t, log, "\x1b")
 	assert.Equal(t, 1, strings.Count(log, "\n"), "the rejected path does not break the skip line")
+}
+
+// Claude's session paths get the same checks as pi's: a name with a line
+// break is one path, not two, and a path outside the config dir, with
+// "..", or with a control character is skipped and counted.
+func TestClaudeExtractTranscripts_RejectsUnsafeSessionPaths(t *testing.T) {
+	r := ClaudeRuntime{}
+	dir := r.ConfigDir()
+	good := dir + "/projects/w/root.jsonl"
+	tests := map[string]string{
+		"newline":           dir + "/projects/x\n/etc/outside.jsonl",
+		"carriage return":   dir + "/projects/x\r.jsonl",
+		"escape":            dir + "/projects/x\x1b[31m.jsonl",
+		"outside the dir":   "/etc/outside.jsonl",
+		"parent-dir escape": dir + "/../outside.jsonl",
+	}
+	for name, bad := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeOpenshellTranscriptBodies(t,
+				[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: bad + "\x00" + good + "\x00"}},
+				map[string]string{
+					filepath.Base(bad): transcriptTestBody,
+					"root.jsonl":       transcriptTestBody,
+				},
+			)
+			logBuf := captureTranscriptLog(t)
+			out := filepath.Join(t.TempDir(), "transcripts")
+			require.NoError(t, r.ExtractTranscripts("sb", "triage", out, "quiet"))
+
+			entries, err := os.ReadDir(out)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			assert.Equal(t, "triage-root.jsonl", entries[0].Name())
+			assert.Contains(t, logBuf.String(), "1 file(s) saved, 1 skipped")
+		})
+	}
+}
+
+// An agent label that would traverse out of the output directory is
+// rejected before the download, and the line names it quoted.
+func TestClaudeExtractTranscripts_RejectsATraversingLabel(t *testing.T) {
+	dir := ClaudeRuntime{}.ConfigDir() + "/projects/w"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: dir + "/root.jsonl\x00"}},
+		map[string]string{"root.jsonl": transcriptTestBody},
+	)
+	logBuf := captureTranscriptLog(t)
+	out := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "../escape", out, ""))
+
+	assert.Contains(t, logBuf.String(), "path rejected")
+	entries, err := os.ReadDir(out)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+// A transcript whose name carries a credential is not kept: the artifact
+// name and the report line would leak it even with the body redacted.
+func TestExtractTranscripts_SkipsASecretInTheName(t *testing.T) {
+	claude := ClaudeRuntime{}
+	claudeRemote := claude.ConfigDir() + "/projects/" + codexTestSecret + ".jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: claudeRemote + "\x00"}},
+		map[string]string{codexTestSecret + ".jsonl": transcriptTestBody},
+	)
+	claudeLog := captureTranscriptLog(t)
+	claudeOut := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, claude.ExtractTranscripts("sb", "triage", claudeOut, ""))
+
+	pi := PiRuntime{}
+	piRemote := pi.piSessionsDir() + "/" + codexTestSecret + ".jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: piRemote + "\x00"}},
+		map[string]string{codexTestSecret + ".jsonl": transcriptTestBody},
+	)
+	piLog := captureTranscriptLog(t)
+	piOut := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, pi.ExtractTranscripts("sb", "triage", piOut, ""))
+
+	for name, c := range map[string]struct{ out, log string }{
+		"claude": {claudeOut, claudeLog.String()},
+		"pi":     {piOut, piLog.String()},
+	} {
+		entries, err := os.ReadDir(c.out)
+		require.NoError(t, err)
+		assert.Empty(t, entries, "%s: nothing is saved under a name carrying a secret", name)
+		assert.NotContains(t, c.log, codexTestSecret, "%s: the secret is not printed", name)
+		assert.Contains(t, c.log, "the name carries a secret")
+	}
+}
+
+// A copy error from the sandbox names the agent's file, and the skip line
+// breaks up the marker in it too. (Also covers that the error is quoted
+// once: a doubled quote would show as an escaped quote in the line.)
+func TestDownloadErrors_BreakWorkflowCommands(t *testing.T) {
+	const marker = "##[warning]"
+	remote := ClaudeRuntime{}.ConfigDir() + "/projects/" + marker + "copy.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: remote + "\x00"}},
+		map[string]string{filepath.Base(remote): transcriptOversize},
+	)
+	logBuf := captureTranscriptLog(t)
+	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+	log := logBuf.String()
+	assert.Contains(t, log, "Failed to copy transcript")
+	assert.Contains(t, log, "artifact limit", "the reason stays visible")
+	assert.NotContains(t, log, marker, "the marker is broken up in a copy error")
+	assert.NotContains(t, log, `\"`, "the error is quoted once")
+}
+
+// An over-long agent-chosen name makes root.Create fail; the error text
+// carries the name, so the marker in it is broken up too.
+func TestExtractTranscripts_QuotesALongRejectedName(t *testing.T) {
+	const marker = "##[warning]"
+	remote := ClaudeRuntime{}.ConfigDir() + "/projects/" + marker + strings.Repeat("a", 240) + ".jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: remote + "\x00"}},
+		map[string]string{filepath.Base(remote): transcriptTestBody},
+	)
+	logBuf := captureTranscriptLog(t)
+	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+	assert.Contains(t, logBuf.String(), "path rejected")
+	assert.NotContains(t, logBuf.String(), marker)
+}
+
+// Claude: no session listed, or only whitespace after the NULs, is "none
+// found", not a skipped transcript.
+func TestClaudeExtractTranscripts_NoSessionsListed(t *testing.T) {
+	for name, output := range map[string]string{"empty": "", "NUL only": "\x00", "trailing newline": "\n"} {
+		t.Run(name, func(t *testing.T) {
+			fakeOpenshellTranscriptBodies(t, []transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: output}}, nil)
+			logBuf := captureTranscriptLog(t)
+			require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+			assert.Contains(t, logBuf.String(), "No transcripts found")
+			assert.NotContains(t, logBuf.String(), "Skipping")
+		})
+	}
+}
+
+// A report line never carries the legacy "##[" workflow command, which the
+// runner matches anywhere in a line: the rejection line, the saved line,
+// and a copy error that names the agent's file.
+func TestExtractTranscripts_ReportLinesBreakWorkflowCommands(t *testing.T) {
+	const marker = "##[warning]"
+	claude := ClaudeRuntime{}
+	pi := PiRuntime{}
+	// Outside the config dir, so it takes the rejection line; inside, with a
+	// body, so it takes the saved line.
+	claudeBad := "/etc/" + marker + "rejected.jsonl"
+	claudeGood := claude.ConfigDir() + "/projects/" + marker + "saved.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: claudeBad + "\x00" + claudeGood + "\x00"}},
+		map[string]string{filepath.Base(claudeGood): transcriptTestBody},
+	)
+	claudeLog := captureTranscriptLog(t)
+	require.NoError(t, claude.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+
+	piBad := "/etc/" + marker + "rejected.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: piBad + "\x00"}},
+		nil,
+	)
+	piLog := captureTranscriptLog(t)
+	require.NoError(t, pi.ExtractTranscripts("sb", "triage", filepath.Join(t.TempDir(), "out"), ""))
+
+	for name, log := range map[string]string{"claude": claudeLog.String(), "pi": piLog.String()} {
+		assert.NotContains(t, log, marker, "%s: the marker is broken up", name)
+		assert.Contains(t, log, "Skipping", "%s: the skip line still prints", name)
+	}
+	assert.Contains(t, claudeLog.String(), "Saved transcript", "the saved line still prints")
 }
 
 // No session listed, or only whitespace after the NULs, is "none found",
