@@ -31,6 +31,18 @@ type FakeJiraClient struct {
 	// property store.
 	CommentProperties map[string]map[string]json.RawMessage
 
+	// GetIssueError, when non-nil, is returned by GetIssue once
+	// GetIssueErrorAfter reads have succeeded (0 fails the first).
+	// GetIssueReads counts the reads that succeeded, including the ones
+	// other fake methods make through GetIssue.
+	GetIssueError      error
+	GetIssueErrorAfter int
+	GetIssueReads      int
+
+	// ListCommentsError, when non-nil, is returned by ListComments and
+	// the listings built on it.
+	ListCommentsError error
+
 	CreatedBody      string
 	UpdatedIssueKey  string
 	UpdatedCommentID string
@@ -149,10 +161,14 @@ func (f *FakeJiraClient) GetMyself(_ context.Context) (*jira.User, error) {
 }
 
 func (f *FakeJiraClient) GetIssue(_ context.Context, issueIDOrKey string) (*jira.Issue, error) {
+	if f.GetIssueError != nil && f.GetIssueReads >= f.GetIssueErrorAfter {
+		return nil, f.GetIssueError
+	}
 	issue, ok := f.Issues[issueIDOrKey]
 	if !ok {
 		return nil, fmt.Errorf("get issue %s: %w", issueIDOrKey, forge.ErrNotFound)
 	}
+	f.GetIssueReads++
 	return issue, nil
 }
 
@@ -206,6 +222,9 @@ func (f *FakeJiraClient) CreateIssue(_ context.Context, in jira.CreateIssueInput
 }
 
 func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([]jira.Comment, error) {
+	if f.ListCommentsError != nil {
+		return nil, f.ListCommentsError
+	}
 	comments := f.Comments[issueIDOrKey]
 	// Attach properties to each comment, mirroring the
 	// ?expand=properties behavior of the real API.
