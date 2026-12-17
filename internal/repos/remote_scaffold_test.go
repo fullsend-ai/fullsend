@@ -36,7 +36,7 @@ func TestFetchRemoteScaffold_GitLab(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte(content)
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, []string{"api"}, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, []string{"api"}, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestFetchRemoteScaffold_GitLab_RunnerImageFollowsPin(t *testing.T) {
 			if !isSemver(tt.ref) {
 				resolved = tt.ref
 			}
-			files, err := FetchRemoteScaffold(context.Background(), fc, tt.ref, resolved, ForgeGitLab, nil, nil, false)
+			files, err := FetchRemoteScaffold(context.Background(), fc, tt.ref, resolved, ForgeGitLab, nil, nil, nil, false)
 			if err != nil {
 				t.Fatalf("FetchRemoteScaffold() error: %v", err)
 			}
@@ -141,7 +141,7 @@ func TestFetchRemoteScaffold_GitLab_PreDispatcherPin(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte("---\n# pre-dispatcher\n")
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, nil, nil, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error for pre-dispatcher pin: %v", err)
 	}
@@ -152,6 +152,63 @@ func TestFetchRemoteScaffold_GitLab_PreDispatcherPin(t *testing.T) {
 		if slices.Contains(gitlabDispatcherPaths(), f.Path) {
 			t.Errorf("pre-dispatcher pin must not produce %s", f.Path)
 		}
+	}
+}
+
+// gitlab.control_runner_variables render into a pinned ref's control job
+// templates when they carry the placeholder, and fail the fetch when the ref
+// predates it rather than silently dropping the variables (#9726).
+func TestFetchRemoteScaffold_GitLab_ControlRunnerVariables(t *testing.T) {
+	ref := "v0.70.0"
+	sha := "deadbeef1234567890abcdef1234567890abcdef"
+	vars := map[string]string{"KUBERNETES_CPU_REQUEST": "0.5"}
+	seed := func(withPlaceholder bool) *forge.FakeClient {
+		fc := forge.NewFakeClient()
+		for _, sp := range scaffoldGitLabPaths {
+			content := "---\n"
+			switch {
+			case sp.outPath == fullsendPipelineInclude:
+				content += "# include: " + fullsendDispatcherTemplatePath + "\n"
+			case scaffold.IsGitLabControlJobTemplate(sp.outPath):
+				content += "job:\n  variables:\n    FULLSEND_FORGE: \"gitlab\"\n"
+				if withPlaceholder {
+					content += "    # " + scaffold.ControlRunnerVariablesPlaceholder + "\n"
+				}
+				content += "  script:\n    - true\n"
+			}
+			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte(content)
+		}
+		return fc
+	}
+
+	files, err := FetchRemoteScaffold(context.Background(), seed(true), ref, sha, ForgeGitLab, nil, nil, vars, false)
+	if err != nil {
+		t.Fatalf("FetchRemoteScaffold() error: %v", err)
+	}
+	rendered := 0
+	for _, f := range files {
+		s := string(f.Content)
+		if strings.Contains(s, scaffold.ControlRunnerVariablesPlaceholder) {
+			t.Errorf("%s: placeholder was not rendered", f.Path)
+		}
+		if scaffold.IsGitLabControlJobTemplate(f.Path) {
+			rendered++
+			if !strings.Contains(s, "    FULLSEND_FORGE: \"gitlab\"\n    \"KUBERNETES_CPU_REQUEST\": \"0.5\"\n") {
+				t.Errorf("%s: control runner variables not merged into the variables block:\n%s", f.Path, s)
+			}
+		}
+	}
+	if rendered != 2 {
+		t.Errorf("expected poll and dispatcher templates, rendered %d", rendered)
+	}
+
+	_, err = FetchRemoteScaffold(context.Background(), seed(false), ref, sha, ForgeGitLab, nil, nil, vars, false)
+	if err == nil || !strings.Contains(err.Error(), "predates control_runner_variables") {
+		t.Fatalf("expected a pinned ref without the placeholder to fail, got %v", err)
+	}
+
+	if _, err := FetchRemoteScaffold(context.Background(), seed(false), ref, sha, ForgeGitLab, nil, nil, nil, false); err != nil {
+		t.Fatalf("a pinned ref without the placeholder must still install when no variables are set: %v", err)
 	}
 }
 
@@ -173,13 +230,13 @@ func TestFetchRemoteScaffold_GitLab_DispatcherReferencedButMissing(t *testing.T)
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte(content)
 	}
 
-	if _, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, nil, nil, false); err == nil {
+	if _, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, nil, nil, nil, false); err == nil {
 		t.Fatal("expected error when the wrapper references the dispatcher but its script is missing")
 	}
 }
 
 func TestGitLabScaffoldListsIncludePinCIJobIdentityScript(t *testing.T) {
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	if err != nil {
 		t.Fatalf("CollectGitLabPerRepoInstallFiles() error: %v", err)
 	}
@@ -206,7 +263,7 @@ func TestGitLabScaffoldListsIncludePinCIJobIdentityScript(t *testing.T) {
 }
 
 func TestGitLabScaffoldListsIncludeTrustScript(t *testing.T) {
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	if err != nil {
 		t.Fatalf("CollectGitLabPerRepoInstallFiles() error: %v", err)
 	}
@@ -281,7 +338,7 @@ func TestFetchRemoteScaffold_GitLab_IncludesTrustScript(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = content
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, nil, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, nil, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -315,7 +372,7 @@ func TestFetchRemoteScaffold_GitLab_LegacyRunnerTagsPlaceholder(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = content
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, []string{"api"}, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitLab, []string{"docker"}, []string{"api"}, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -365,7 +422,7 @@ func TestFetchRemoteScaffold_GitHub_IncludesThinCallers(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+remotePath+"@"+ref] = []byte("---\n# fullsend-stage: prioritize\nname: thin-caller\nuses: __REUSABLE_WORKFLOW__\ninstall_mode: per-org\nrunner_image: __GH_RUNNER__\n")
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -400,7 +457,7 @@ func TestFetchRemoteScaffold_GitHub_ThinCallerNotFound(t *testing.T) {
 
 	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\nuses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@__FULLSEND_AI_REF__\n")
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -422,7 +479,7 @@ func TestFetchRemoteScaffold_GitHub_VendoredRendersLocalRefs(t *testing.T) {
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+remotePath+"@"+ref] = []byte("---\n# fullsend-stage: prioritize\nname: thin-caller\nuses: __REUSABLE_WORKFLOW__\ninstall_mode: per-org\nrunner_image: __GH_RUNNER__\n")
 	}
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, true)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, nil, true)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -455,7 +512,7 @@ func TestFetchRemoteScaffold_GitHub_NonVendoredRendersCrossRepoRefs(t *testing.T
 
 	fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\nuses: __REUSABLE_DISPATCH__\nref: __FULLSEND_AI_REF__\n")
 
-	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, false)
+	files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("FetchRemoteScaffold() error: %v", err)
 	}
@@ -471,7 +528,7 @@ func TestFetchRemoteScaffold_GitHub_NonVendoredRendersCrossRepoRefs(t *testing.T
 
 func TestFetchRemoteScaffold_UnsupportedForge(t *testing.T) {
 	fc := forge.NewFakeClient()
-	_, err := FetchRemoteScaffold(context.Background(), fc, "v1.0.0", "sha", "unsupported", nil, nil, false)
+	_, err := FetchRemoteScaffold(context.Background(), fc, "v1.0.0", "sha", "unsupported", nil, nil, nil, false)
 	if err == nil {
 		t.Fatal("expected error for unsupported forge")
 	}

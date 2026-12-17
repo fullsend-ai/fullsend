@@ -380,7 +380,8 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 	return v.Value, exists, err
 }
 
-// GetRepoVariableInfo returns stored contents and the GitLab delivery type.
+// GetRepoVariableInfo returns stored contents, the GitLab delivery type, and
+// whether GitLab masks the value from job logs.
 func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
 	path := wildcardVariablePath(owner, repo, name)
 	resp, err := c.do(ctx, http.MethodGet, path, nil)
@@ -399,11 +400,12 @@ func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name 
 	var result struct {
 		Value        string `json:"value"`
 		VariableType string `json:"variable_type"`
+		Masked       bool   `json:"masked"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return forge.RepoVariable{}, false, fmt.Errorf("decode variable %s: %w", name, err)
 	}
-	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file"}, true, nil
+	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file", Masked: result.Masked}, true, nil
 }
 
 // ListRepoVariables returns all CI/CD variables for a project as a
@@ -1172,12 +1174,13 @@ func (c *LiveClient) CreatePipeline(ctx context.Context, owner, repo, ref string
 
 type pipelineCallerKey struct{}
 
-// WithPipelineDispatchTimeout bounds preflight reads, retry waits and the
-// start of each create attempt. Once GitLab has received a create, cancelling
-// the POST can lose the acknowledgement and cause a duplicate next cycle.
-// Let that attempt finish under the caller's cancellation and HTTP timeout.
-func WithPipelineDispatchTimeout(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithValue(parent, pipelineCallerKey{}, parent), limit)
+// WithPipelineDispatchDeadline bounds preflight reads, retry waits and the
+// start of each create attempt by deadline. Once GitLab has received a
+// create, cancelling the POST can lose the acknowledgement and cause a
+// duplicate next cycle. Let that attempt finish under the caller's
+// cancellation and HTTP timeout.
+func WithPipelineDispatchDeadline(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(context.WithValue(parent, pipelineCallerKey{}, parent), deadline)
 }
 
 func pipelineRequestContext(ctx context.Context) (context.Context, error) {
@@ -1187,12 +1190,21 @@ func pipelineRequestContext(ctx context.Context) (context.Context, error) {
 	return ctx, nil
 }
 
+// pipelineCreationLimitPrefix starts the validation error GitLab returns,
+// as HTTP 400, when a project has created too many pipelines in the last
+// minute (lib/gitlab/ci/pipeline/chain/limit/rate_limit.rb in GitLab). GitLab
+// sends no machine-readable code for it, so the stable start of the
+// sentence is matched rather than the whole sentence.
+const pipelineCreationLimitPrefix = "Too many pipelines created"
+
 // IsPipelineCreationLimit distinguishes GitLab's per-minute pipeline
-// validation error from unrelated 400s and the general API's 429.
+// creation limit from unrelated 400s and the general API's 429. A 400 whose
+// message does not start that way, such as a reworded or translated one, is
+// not recognized and fails like any other validation error.
 func IsPipelineCreationLimit(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
-		strings.Contains(apiErr.Message, "Too many pipelines created in the last minute. Try again later.")
+		strings.Contains(apiErr.Message, pipelineCreationLimitPrefix)
 }
 
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
