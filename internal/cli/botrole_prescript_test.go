@@ -163,7 +163,7 @@ func TestRunAgent_BotRoleHelperEnvReachedPreScriptWithoutOIDC(t *testing.T) {
 	dir := newSkipHarnessDir(t, "env > "+marker+"\n"+
 		`echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"`+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
 
@@ -269,7 +269,7 @@ func TestRunAgent_BotRoleHelperResolvesThroughRunsOwnMint(t *testing.T) {
 			"\"$FULLSEND_BOT_ROLE_URL\" > "+shellQuoteForTest(marker)+"\n"+
 			"echo \"skipped=true\" >> \"${FULLSEND_PRESCRIPT_OUTPUT}\"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
 
@@ -345,7 +345,7 @@ func TestRunAgent_BotRoleHelperSkippedWhenLookupImpossible(t *testing.T) {
 	dir := newSkipHarnessDir(t, "env > "+marker+"\n"+
 		`echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"`+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
 

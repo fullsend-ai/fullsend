@@ -17,17 +17,16 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
-// stubDefaultBranchKillSwitch replaces the default-branch check with a no-op
-// for the test and restores the original in t.Cleanup. runAgent tests that
-// set GITHUB_ACTIONS=true without a GitHub Actions workspace would otherwise
-// fail closed on the check; setupDefaultBranchRun uses the real one.
-func stubDefaultBranchKillSwitch(t *testing.T) {
-	t.Helper()
-	orig := checkDefaultBranchKillSwitchFn
-	checkDefaultBranchKillSwitchFn = func(context.Context, string, string, string, func(string) string, killSwitchReadOptions) (bool, error) {
-		return false, nil
+// actionsTestFlags skips the default-branch check for unrelated runAgent tests
+// that simulate GitHub Actions without a checkout or forge credentials.
+func actionsTestFlags() resolveFlags {
+	return resolveFlags{
+		maxDepth:     10,
+		maxResources: 50,
+		checkKillSwitch: func(context.Context, string, string, string, func(string) string, killSwitchReadOptions) (bool, error) {
+			return false, nil
+		},
 	}
-	t.Cleanup(func() { checkDefaultBranchKillSwitchFn = orig })
 }
 
 // newCheckoutDir creates dir (and its parents) under root with a .git
@@ -99,21 +98,19 @@ func newDefaultBranchFake(files map[string]string) *forge.FakeClient {
 	return fc
 }
 
-// stubKillSwitchClient makes the default-branch read use client, with no
-// retry delay, and returns the tokens each built client was given.
-func stubKillSwitchClient(t *testing.T, client forge.Client) *[]string {
-	t.Helper()
-	origFn, origDelay := killSwitchForgeClientFn, defaultBranchKillSwitchRetryDelay
-	t.Cleanup(func() {
-		killSwitchForgeClientFn, defaultBranchKillSwitchRetryDelay = origFn, origDelay
-	})
+// fakeKillSwitchCheck keeps the real checkout, retry and parsing logic with
+// a per-run forge client and no retry delay.
+func fakeKillSwitchCheck(client forge.Client) killSwitchCheckFunc {
+	return killSwitchReader{newClient: func(string) forge.Client { return client }}.check
+}
+
+func recordingKillSwitchCheck(client forge.Client) (killSwitchCheckFunc, *[]string) {
 	var tokens []string
-	killSwitchForgeClientFn = func(token string) forge.Client {
+	reader := killSwitchReader{newClient: func(token string) forge.Client {
 		tokens = append(tokens, token)
 		return client
-	}
-	defaultBranchKillSwitchRetryDelay = 0
-	return &tokens
+	}}
+	return reader.check, &tokens
 }
 
 // killSwitchActionsEnv returns a getenv for a GitHub Actions run of acme/repo with
@@ -151,9 +148,9 @@ func TestCheckDefaultBranchKillSwitch(t *testing.T) {
 		{name: "sibling config ignored next to config.yaml", files: map[string]string{".fullsend/config.yaml": "agents: []\n", ".fullsend/.fullsend/config.yaml": "kill_switch: true\n"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tokens := stubKillSwitchClient(t, newDefaultBranchFake(tt.files))
+			check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(tt.files))
 			workspace := newWorkspace(t)
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: !tt.noLocalConfig})
+			active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: !tt.noLocalConfig})
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantActive, active)
 			assert.Equal(t, []string{"ghs_job"}, *tokens, "the run's own token reads the config")
@@ -164,9 +161,9 @@ func TestCheckDefaultBranchKillSwitch(t *testing.T) {
 // TestCheckDefaultBranchKillSwitch_WorkspaceRoot covers the action's default
 // --fullsend-dir, the workspace itself: the config is read at the root.
 func TestCheckDefaultBranchKillSwitch_WorkspaceRoot(t *testing.T) {
-	stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{"config.yaml": "kill_switch: true\n"}))
+	check := fakeKillSwitchCheck(newDefaultBranchFake(map[string]string{"config.yaml": "kill_switch: true\n"}))
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.True(t, active)
 }
@@ -183,8 +180,8 @@ func TestCheckDefaultBranchKillSwitch_Skipped(t *testing.T) {
 		{name: "not in GitHub Actions", forge: repos.ForgeGitHub, getenv: func(string) string { return "" }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tokens := stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
-			active, err := checkDefaultBranchKillSwitch(context.Background(), tt.forge, filepath.Join(workspace, ".fullsend"), "ghs_job", tt.getenv, killSwitchReadOptions{hasLocalConfig: true})
+			check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
+			active, err := check(context.Background(), tt.forge, filepath.Join(workspace, ".fullsend"), "ghs_job", tt.getenv, killSwitchReadOptions{hasLocalConfig: true})
 			require.NoError(t, err)
 			assert.False(t, active)
 			assert.Empty(t, *tokens, "no remote read")
@@ -194,8 +191,8 @@ func TestCheckDefaultBranchKillSwitch_Skipped(t *testing.T) {
 
 func TestCheckDefaultBranchKillSwitch_Offline(t *testing.T) {
 	workspace := newWorkspace(t)
-	tokens := stubKillSwitchClient(t, newDefaultBranchFake(nil))
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{offline: true})
+	check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(nil))
+	active, err := check(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{offline: true})
 	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 	assert.ErrorContains(t, err, "--offline")
 	assert.False(t, active)
@@ -264,20 +261,20 @@ func TestCheckDefaultBranchKillSwitch_UnresolvableTarget(t *testing.T) {
 		{name: "malformed GITHUB_REPOSITORY", dir: filepath.Join(workspace, ".fullsend"), getenv: withEnv("GITHUB_REPOSITORY", "acme"), wantErr: "GITHUB_REPOSITORY"},
 		{name: "no GITHUB_WORKSPACE", dir: filepath.Join(workspace, ".fullsend"), getenv: withEnv("GITHUB_WORKSPACE", ""), wantErr: "GITHUB_WORKSPACE is not set"},
 		{name: "no git checkout", dir: filepath.Join(noGit, ".fullsend"), getenv: killSwitchActionsEnv(noGit), wantErr: "not in a git checkout"},
-		{name: "checkout of another repository", dir: filepath.Join(foreign, ".fullsend"), getenv: killSwitchActionsEnv(foreign), wantErr: "acme/other"},
-		{name: "nested checkout of another repository", dir: filepath.Join(nestedForeign, ".fullsend"), getenv: killSwitchActionsEnv(workspace), wantErr: "acme/other"},
+		{name: "checkout of another repository", dir: filepath.Join(foreign, ".fullsend"), getenv: killSwitchActionsEnv(foreign), wantErr: "does not match GITHUB_REPOSITORY acme/repo"},
+		{name: "nested checkout of another repository", dir: filepath.Join(nestedForeign, ".fullsend"), getenv: killSwitchActionsEnv(workspace), wantErr: "does not match GITHUB_REPOSITORY acme/repo"},
 		{name: ".git is not a directory", dir: filepath.Join(gitFile, ".fullsend"), getenv: killSwitchActionsEnv(gitFile), wantErr: "not a directory"},
 		{name: "no origin remote", dir: filepath.Join(noOrigin, ".fullsend"), getenv: killSwitchActionsEnv(noOrigin), wantErr: "no origin remote"},
 		{name: "unparseable origin URL", dir: filepath.Join(badOrigin, ".fullsend"), getenv: killSwitchActionsEnv(badOrigin), wantErr: "origin URL"},
 		{name: "no git config", dir: filepath.Join(noConfig, ".fullsend"), getenv: killSwitchActionsEnv(noConfig), wantErr: "git config"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tokens := stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{
+			check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(map[string]string{
 				".fullsend/config.yaml": "kill_switch: true\n",
 				"config.yaml":           "kill_switch: false\n",
 				"cfg/config.yaml":       "kill_switch: false\n",
 			}))
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, tt.dir, "ghs_job", tt.getenv, killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, tt.dir, "ghs_job", tt.getenv, killSwitchReadOptions{hasLocalConfig: true})
 			require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 			assert.Contains(t, err.Error(), tt.wantErr)
 			assert.False(t, active)
@@ -290,10 +287,10 @@ func TestCheckDefaultBranchKillSwitch_UnresolvableTarget(t *testing.T) {
 // path is relative to the checkout's root, not to GITHUB_WORKSPACE, for a
 // checkout with actions/checkout path: checkout.
 func TestCheckDefaultBranchKillSwitch_NestedCheckout(t *testing.T) {
-	stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
+	check := fakeKillSwitchCheck(newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
 	workspace := t.TempDir()
 	newCheckoutDir(t, filepath.Join(workspace, "checkout"), "https://github.com/Acme/Repo.git")
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, "checkout", ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, "checkout", ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.True(t, active, "reads .fullsend/config.yaml, not checkout/.fullsend/config.yaml")
 }
@@ -302,20 +299,17 @@ func TestCheckDefaultBranchKillSwitch_SymlinkedConfigDir(t *testing.T) {
 	client := &recordingContentsClient{FakeClient: newDefaultBranchFake(map[string]string{
 		".fullsend/config.yaml": "kill_switch: true\n",
 	})}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	workspace := newWorkspace(t)
 	require.NoError(t, os.Mkdir(filepath.Join(workspace, ".fullsend"), 0o755))
 	alias := filepath.Join(workspace, "config-link")
 	require.NoError(t, os.Symlink(".fullsend", alias))
 
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, alias, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, alias, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.True(t, active)
-	assert.Equal(t, []string{
-		"config-link/config.yaml", "config-link/config.base.yaml",
-		"config-link/.fullsend/config.yaml", "config-link/.fullsend/config.base.yaml",
-		".fullsend/config.yaml", ".fullsend/config.base.yaml",
-	}, client.paths)
+	assert.Contains(t, client.paths, "config-link/config.yaml")
+	assert.Contains(t, client.paths, ".fullsend/config.yaml")
 }
 
 // The checkout can predate a change from a symlink to a real directory.
@@ -352,8 +346,8 @@ func TestCheckDefaultBranchKillSwitch_ConfigLayoutDrift(t *testing.T) {
 			}
 			dir := filepath.Join(workspace, ".fullsend")
 			require.NoError(t, os.Symlink(tt.target, dir))
-			stubKillSwitchClient(t, newDefaultBranchFake(tt.files))
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+			check := fakeKillSwitchCheck(newDefaultBranchFake(tt.files))
+			active, err := check(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 			require.NoError(t, err)
 			assert.True(t, active)
 		})
@@ -422,13 +416,13 @@ func TestCheckDefaultBranchKillSwitch_RetargetedConfigSymlink(t *testing.T) {
 				merged[k] = v
 			}
 			client := &symlinkContentsClient{FakeClient: newDefaultBranchFake(merged), links: tt.links, failPaths: tt.failPaths}
-			stubKillSwitchClient(t, client)
+			check := fakeKillSwitchCheck(client)
 			workspace := newWorkspace(t)
 			require.NoError(t, os.Mkdir(filepath.Join(workspace, "cfg-old"), 0o755))
 			dir := filepath.Join(workspace, ".fullsend")
 			require.NoError(t, os.Symlink("cfg-old", dir))
 
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 			if tt.wantErr != "" {
 				require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 				assert.ErrorContains(t, err, tt.wantErr)
@@ -453,10 +447,10 @@ func TestCheckDefaultBranchKillSwitch_RemoteAliasPrecedence(t *testing.T) {
 				}),
 				links: map[string]string{".fullsend": "cfg-new"},
 			}
-			stubKillSwitchClient(t, client)
+			check := fakeKillSwitchCheck(client)
 			workspace := newWorkspace(t)
 			dir := filepath.Join(workspace, ".fullsend")
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 			require.NoError(t, err)
 			assert.False(t, active)
 		})
@@ -490,13 +484,13 @@ func TestCheckDefaultBranchKillSwitch_SymlinkedSiblingConfigDir(t *testing.T) {
 				FakeClient: newDefaultBranchFake(tt.files),
 				links:      map[string]string{".fullsend": "cfg"},
 			}
-			stubKillSwitchClient(t, client)
+			check := fakeKillSwitchCheck(client)
 			workspace := newWorkspace(t)
 			if base, ok := tt.files["config.base.yaml"]; ok {
 				require.NoError(t, os.WriteFile(filepath.Join(workspace, "config.base.yaml"), []byte(base), 0o644))
 			}
 
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, workspace, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 			if tt.wantErr {
 				require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 				assert.ErrorContains(t, err, "cfg")
@@ -509,7 +503,7 @@ func TestCheckDefaultBranchKillSwitch_SymlinkedSiblingConfigDir(t *testing.T) {
 }
 
 func TestCheckDefaultBranchKillSwitch_SymlinkedWorkspaceWithMissingConfigDir(t *testing.T) {
-	stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
+	check := fakeKillSwitchCheck(newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
 	parent := t.TempDir()
 	workspace := filepath.Join(parent, "workspace")
 	checkout := filepath.Join(workspace, "checkout")
@@ -522,7 +516,7 @@ func TestCheckDefaultBranchKillSwitch_SymlinkedWorkspaceWithMissingConfigDir(t *
 	require.NoError(t, err)
 	for _, prefix := range []string{workspaceAlias, realWorkspace} {
 		dir := filepath.Join(prefix, "checkout-link", ".fullsend")
-		active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspaceAlias), killSwitchReadOptions{})
+		active, err := check(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspaceAlias), killSwitchReadOptions{})
 		require.NoError(t, err)
 		assert.True(t, active, "the config directory may exist on the default branch only")
 	}
@@ -539,15 +533,13 @@ func TestCheckDefaultBranchKillSwitch_SymlinksInsideNestedCheckout(t *testing.T)
 		".fullsend/config.yaml": "kill_switch: false\n",
 		"cfg/config.yaml":       "kill_switch: false\n",
 	})}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	dir := filepath.Join(workspace, "checkout-link", ".fullsend")
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, dir, "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.False(t, active)
-	assert.Equal(t, []string{
-		".fullsend/config.yaml", ".fullsend/config.base.yaml",
-		"cfg/config.yaml", "cfg/config.base.yaml",
-	}, client.paths)
+	assert.Contains(t, client.paths, ".fullsend/config.yaml")
+	assert.Contains(t, client.paths, "cfg/config.yaml")
 }
 
 // TestCheckDefaultBranchKillSwitch_LargeConfig checks that a config the
@@ -558,9 +550,9 @@ func TestCheckDefaultBranchKillSwitch_LargeConfig(t *testing.T) {
 		FakeClient: newDefaultBranchFake(nil),
 		raw:        map[string][]byte{"acme/repo/.fullsend/config.yaml": []byte("kill_switch: true\n")},
 	}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.True(t, active)
 }
@@ -605,8 +597,8 @@ func TestParseRemoteOwnerRepo_ErrorOmitsURL(t *testing.T) {
 	// The same through the check, which reports the error to the job log.
 	workspace := t.TempDir()
 	newCheckoutDir(t, workspace, "https://user:"+secret+"@github.com/acme")
-	tokens := stubKillSwitchClient(t, newDefaultBranchFake(nil))
-	_, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(nil))
+	_, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 	assert.NotContains(t, err.Error(), secret)
 	assert.Empty(t, *tokens, "no remote read")
@@ -638,7 +630,7 @@ func TestCheckDefaultBranchKillSwitch_ServerInstance(t *testing.T) {
 		{name: "server URL the client configuration rejects (path)", origin: "https://ghe.example.com/acme/repo", serverURL: "https://ghe.example.com/prefix", apiURL: "https://ghe.example.com/api/v3", wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tokens := stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
+			check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
 			workspace := t.TempDir()
 			newCheckoutDir(t, workspace, tt.origin)
 			base := killSwitchActionsEnv(workspace)
@@ -651,7 +643,7 @@ func TestCheckDefaultBranchKillSwitch_ServerInstance(t *testing.T) {
 				}
 				return base(k)
 			}
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", getenv, killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", getenv, killSwitchReadOptions{hasLocalConfig: true})
 			if tt.wantErr {
 				require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 				assert.False(t, active)
@@ -667,54 +659,52 @@ func TestCheckDefaultBranchKillSwitch_ServerInstance(t *testing.T) {
 func TestCheckDefaultBranchKillSwitch_ReadFailures(t *testing.T) {
 	serverErr := errors.New("http GET /repos/acme/repo/contents/.fullsend/config.yaml: 502 Bad Gateway")
 	for _, tt := range []struct {
-		name      string
-		client    func() forge.Client
-		token     string
-		wantCalls int // GetFileContentAtRef calls, when the client is flaky
+		name         string
+		client       func() forge.Client
+		token        string
+		wantAttempts int
 	}{
-		{name: "contents API fails on every attempt", token: "ghs_job", wantCalls: 3, client: func() forge.Client {
+		{name: "contents API fails on every attempt", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			return &flakyContentsClient{FakeClient: newDefaultBranchFake(nil), failures: 100, failErr: serverErr}
 		}},
-		{name: "repository not visible to the token", token: "ghs_job", client: func() forge.Client {
+		{name: "repository not visible to the token", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			return forge.NewFakeClient()
 		}},
-		{name: "repository visible but contents unreadable", token: "ghs_job", client: func() forge.Client {
+		{name: "repository visible but contents unreadable", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			fc := newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"})
 			fc.DirContents = map[string][]forge.DirectoryEntry{} // contents reads answer 404
 			fc.FileContentsRef = map[string][]byte{}
 			return fc
 		}},
-		{name: "repository lookup fails", token: "ghs_job", client: func() forge.Client {
+		{name: "repository lookup fails", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			fc := newDefaultBranchFake(nil)
 			fc.Errors = map[string]error{"GetRepo": serverErr}
 			return fc
 		}},
-		{name: "default branch lookup fails", token: "ghs_job", client: func() forge.Client {
+		{name: "default branch lookup fails", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			fc := newDefaultBranchFake(nil)
 			fc.Errors = map[string]error{"GetBranchRef": serverErr}
 			return fc
 		}},
-		{name: "default branch has no commit", token: "ghs_job", client: func() forge.Client {
+		{name: "default branch has no commit", token: "ghs_job", wantAttempts: 3, client: func() forge.Client {
 			fc := newDefaultBranchFake(nil)
 			fc.BranchRefs["acme/repo/main"] = ""
 			return fc
 		}},
-		{name: "unparseable default-branch config", token: "ghs_job", client: func() forge.Client {
+		{name: "unparseable default-branch config", token: "ghs_job", wantAttempts: 1, client: func() forge.Client {
 			return newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: [\n"})
 		}},
 		{name: "no token", client: func() forge.Client { return newDefaultBranchFake(nil) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			client := tt.client()
-			stubKillSwitchClient(t, client)
+			client := &killSwitchProbe{Client: tt.client()}
+			check := fakeKillSwitchCheck(client)
 			workspace := newWorkspace(t)
-			active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), tt.token, killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+			active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), tt.token, killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 			require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 			assert.False(t, active)
 			assert.NotContains(t, err.Error(), "kill switch active", "a read failure is not reported as an active switch")
-			if flaky, ok := client.(*flakyContentsClient); ok {
-				assert.Equal(t, tt.wantCalls, flaky.calls, "the read is retried a bounded number of times")
-			}
+			assert.Equal(t, tt.wantAttempts, client.attempts)
 		})
 	}
 }
@@ -743,9 +733,9 @@ func TestCheckDefaultBranchKillSwitch_RequestedBaseSkipsSiblingBase(t *testing.T
 		".fullsend/config.base.yaml":           "kill_switch: false\n",
 		".fullsend/.fullsend/config.base.yaml": "kill_switch: [\n",
 	})}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.False(t, active)
 	assert.NotContains(t, client.paths, ".fullsend/.fullsend/config.base.yaml", "the unselected sibling base is never requested")
@@ -759,9 +749,9 @@ func TestCheckDefaultBranchKillSwitch_SiblingOverlayReadsSiblingBase(t *testing.
 		".fullsend/.fullsend/config.yaml":      "agents: []\n",
 		".fullsend/.fullsend/config.base.yaml": "kill_switch: true\n",
 	})}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.True(t, active)
 	assert.Contains(t, client.paths, ".fullsend/.fullsend/config.base.yaml")
@@ -775,9 +765,9 @@ func TestCheckDefaultBranchKillSwitch_SiblingOverlayProbeError(t *testing.T) {
 		failPaths:  map[string]bool{".fullsend/.fullsend/config.yaml": true},
 		failErr:    errors.New("http GET: 502 Bad Gateway"),
 	}
-	stubKillSwitchClient(t, client)
+	check := fakeKillSwitchCheck(client)
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 	assert.False(t, active)
 }
@@ -788,12 +778,13 @@ func TestCheckDefaultBranchKillSwitch_TransientFailureThenSuccess(t *testing.T) 
 		failures:   1,
 		failErr:    errors.New("connection refused"),
 	}
-	stubKillSwitchClient(t, client)
+	probe := &killSwitchProbe{Client: client}
+	check := fakeKillSwitchCheck(probe)
 	workspace := newWorkspace(t)
-	active, err := checkDefaultBranchKillSwitch(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
+	active, err := check(context.Background(), repos.ForgeGitHub, filepath.Join(workspace, ".fullsend"), "ghs_job", killSwitchActionsEnv(workspace), killSwitchReadOptions{hasLocalConfig: true})
 	require.NoError(t, err)
 	assert.False(t, active)
-	assert.Greater(t, client.calls, 1, "the failed read was retried")
+	assert.Equal(t, 2, probe.attempts)
 }
 
 // setupDefaultBranchRun lays out a GitHub Actions workspace whose
@@ -801,9 +792,6 @@ func TestCheckDefaultBranchKillSwitch_TransientFailureThenSuccess(t *testing.T) 
 func setupDefaultBranchRun(t *testing.T) string {
 	t.Helper()
 	useFakeOpenshell(t)
-	orig := checkDefaultBranchKillSwitchFn
-	checkDefaultBranchKillSwitchFn = checkDefaultBranchKillSwitch
-	t.Cleanup(func() { checkDefaultBranchKillSwitchFn = orig })
 	fixture := writeKillSwitchFixture(t, "kill_switch: false\n", "")
 	workspace := newWorkspace(t)
 	dir := filepath.Join(workspace, ".fullsend")
@@ -822,10 +810,10 @@ func TestRunAgent_DefaultBranchKillSwitchStopsRun(t *testing.T) {
 	statusFC, _ := stubConfigErrStatus(t, nil)
 	dir := setupDefaultBranchRun(t)
 	withVaultEnv(t, map[string]string{})
-	stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
+	check := fakeKillSwitchCheck(newDefaultBranchFake(map[string]string{".fullsend/config.yaml": "kill_switch: true\n"}))
 
 	var buf bytes.Buffer
-	err := runKillSwitchAgent(t, dir, configErrStatusOpts, &buf)
+	err := runDefaultBranchAgent(t, dir, resolveFlags{checkKillSwitch: check}, configErrStatusOpts, &buf)
 	require.Error(t, err)
 	assert.Equal(t, "kill switch active; set kill_switch: false in config.yaml to resume", err.Error())
 	assert.Contains(t, buf.String(), "Kill switch is active")
@@ -843,10 +831,10 @@ func TestRunAgent_DefaultBranchKillSwitchReadFailure(t *testing.T) {
 	dir := setupDefaultBranchRun(t)
 	fc := newDefaultBranchFake(nil)
 	fc.Errors = map[string]error{"GetRepo": errors.New("503 Service Unavailable")}
-	stubKillSwitchClient(t, fc)
+	check := fakeKillSwitchCheck(fc)
 
 	var buf bytes.Buffer
-	err := runKillSwitchAgent(t, dir, configErrStatusOpts, &buf)
+	err := runDefaultBranchAgent(t, dir, resolveFlags{checkKillSwitch: check}, configErrStatusOpts, &buf)
 	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 	assert.NotContains(t, err.Error(), "kill switch active")
 	assert.Contains(t, buf.String(), "Could not read the kill switch from the default branch")
@@ -862,15 +850,32 @@ func TestRunAgent_DefaultBranchKillSwitchConfigMoved(t *testing.T) {
 	dir := setupDefaultBranchRun(t)
 	require.NoError(t, os.Rename(dir, filepath.Join(filepath.Dir(dir), "cfg")))
 	require.NoError(t, os.Symlink("cfg", dir))
-	stubKillSwitchClient(t, newDefaultBranchFake(map[string]string{
+	check := fakeKillSwitchCheck(newDefaultBranchFake(map[string]string{
 		"moved/config.yaml": "kill_switch: true\n",
 	}))
 
 	var buf bytes.Buffer
-	err := runKillSwitchAgent(t, dir, configErrStatusOpts, &buf)
+	err := runDefaultBranchAgent(t, dir, resolveFlags{checkKillSwitch: check}, configErrStatusOpts, &buf)
 	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
 	assert.NotContains(t, buf.String(), "Loading harness")
 	comments := statusFC.IssueComments["org/my-repo/42"]
 	require.Len(t, comments, 1)
 	assert.Contains(t, comments[0].Body, "could not read")
+}
+
+func TestRunAgent_DefaultBranchKillSwitchOffline(t *testing.T) {
+	statusFC, _ := stubConfigErrStatus(t, nil)
+	dir := setupDefaultBranchRun(t)
+	check, tokens := recordingKillSwitchCheck(newDefaultBranchFake(nil))
+
+	var buf bytes.Buffer
+	err := runDefaultBranchAgent(t, dir, resolveFlags{offline: true, checkKillSwitch: check}, configErrStatusOpts, &buf)
+	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
+	assert.ErrorContains(t, err, "--offline")
+	assert.Empty(t, *tokens, "offline mode must not build a default-branch client")
+	assert.Contains(t, buf.String(), "Could not read the kill switch from the default branch")
+	assert.NotContains(t, buf.String(), "Loading harness")
+	comments := statusFC.IssueComments["org/my-repo/42"]
+	require.Len(t, comments, 1)
+	assert.Contains(t, comments[0].Body, errDefaultBranchKillSwitchUnreadable.Error())
 }

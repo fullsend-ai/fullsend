@@ -150,7 +150,7 @@ fullsend
 │   ├── --forge <platform>                   #   Forge platform (github, gitlab, forgejo); auto-detected from CI env
 │   ├── --no-post-script                     #   Skip post-script execution
 │   ├── --debug [filter]                     #   Enable agent runtime debug logging
-│   ├── --offline                            #   Reject network fetches
+│   ├── --offline                            #   Use cached remote resources only (unavailable with the GitHub forge in GitHub Actions)
 │   ├── --max-depth <int>                    #   Max transitive dependency depth (0 disables)
 │   ├── --max-resources <int>                #   Max total remote resources per harness
 │   ├── --run-url <url>                      #   CI/CD run URL for status comments

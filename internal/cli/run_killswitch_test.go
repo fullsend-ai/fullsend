@@ -48,8 +48,14 @@ func writeKillSwitchFixture(t *testing.T, overlay, base string) string {
 
 func runKillSwitchAgent(t *testing.T, dir string, sOpts statusOpts, out io.Writer) error {
 	t.Helper()
+	return runDefaultBranchAgent(t, dir, resolveFlags{}, sOpts, out)
+}
+
+func runDefaultBranchAgent(t *testing.T, dir string, rFlags resolveFlags, sOpts statusOpts, out io.Writer) error {
+	t.Helper()
+	rFlags.maxDepth, rFlags.maxResources = 10, 50
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, sOpts, ui.New(out), false, runOverrideFlags{})
+		rFlags, sOpts, ui.New(out), false, runOverrideFlags{})
 }
 
 // TestRunAgent_KillSwitch checks that fullsend run reads kill_switch from the

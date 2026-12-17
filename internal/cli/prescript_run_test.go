@@ -158,7 +158,7 @@ func TestRunAgent_OpenAISkipsVertexCredentialSetup(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "pre-script-ran")
 	dir := newSkipHarnessDir(t, "touch "+marker+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.ErrorContains(t, err, "creating sandbox")
@@ -208,7 +208,7 @@ func TestRunAgent_VertexMissingGCPInputsFailsBeforePreScript(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "pre-script-ran")
 	dir := newSkipHarnessDir(t, "touch "+marker+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.ErrorContains(t, err, "FULLSEND_GCP_PROJECT_ID")
@@ -270,7 +270,7 @@ func setActionsGCPEnv(t *testing.T, runtimeName, projectID, wifProvider string) 
 
 func runSkipHarnessAgent(t *testing.T, dir string, printer *ui.Printer) error {
 	t.Helper()
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, printer, false, runOverrideFlags{})
 }
@@ -739,7 +739,7 @@ func TestRunAgent_PreScriptNoSkip_ProceedsToSandboxAndRelaysFalse(t *testing.T) 
 	t.Setenv("GITHUB_OUTPUT", out)
 	dir := newSkipHarnessDir(t, "true\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.Error(t, err)
@@ -764,7 +764,7 @@ func TestRunAgent_NoPreScript_StillRelaysSkippedFalse(t *testing.T) {
 	t.Setenv("GITHUB_OUTPUT", out)
 	dir := newSkipHarnessDir(t, "")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.Error(t, err)
@@ -789,7 +789,7 @@ func TestRunAgent_PreScriptSkip_RelaysSkippedTrue(t *testing.T) {
 	dir := newSkipHarnessDir(t, `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"`+"\n"+
 		`echo "reason=open PR exists" >> "${FULLSEND_PRESCRIPT_OUTPUT}"`+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
 		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
 
@@ -811,7 +811,7 @@ func TestRunAgent_PreScriptRelayFailureIsHardError(t *testing.T) {
 	t.Setenv("GITHUB_OUTPUT", t.TempDir())
 	dir := newSkipHarnessDir(t, `echo "skipped=true" >> "${FULLSEND_PRESCRIPT_OUTPUT}"`+"\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.ErrorContains(t, err, "relaying pre-script outputs")
@@ -976,7 +976,7 @@ func TestRunAgent_PreScriptExit78_RelaysSkippedTrue(t *testing.T) {
 	t.Setenv("GITHUB_OUTPUT", out)
 	dir := newSkipHarnessDir(t, "echo \"Nothing to do\"\nexit 78\n")
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
 		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
 
@@ -1201,13 +1201,10 @@ func TestParseGHAErrorLine(t *testing.T) {
 // usePreScriptStub puts an openshell stub on PATH that passes the gateway
 // check but refuses sandbox creation, so a run that gets that far fails
 // recognizably. It also replaces sandbox.RetrySleepFn with a no-op so
-// retry backoff does not add real delays (see #6060). Tests that then set
-// GITHUB_ACTIONS=true have no checkout to read, so it also stubs the
-// default-branch kill switch check.
+// retry backoff does not add real delays (see #6060).
 func usePreScriptStub(t *testing.T) {
 	t.Helper()
 	t.Setenv("GITHUB_ACTIONS", "false")
-	stubDefaultBranchKillSwitch(t)
 	stubDir, err := filepath.Abs(filepath.Join("testdata", "prescript-stub"))
 	require.NoError(t, err)
 	t.Setenv("PATH", stubDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
@@ -1340,7 +1337,7 @@ func TestRunAgent_VertexSubagentCredentials(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "pre-script-ran")
 			dir := newVertexChildDir(t, marker, tc.runtime, tc.model, tc.extra, tc.subagents)
 			var out bytes.Buffer
-			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+			rFlags := actionsTestFlags()
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 				statusOpts{}, ui.New(&out), false, runOverrideFlags{})
 			require.Error(t, err, "the stub never creates a sandbox")

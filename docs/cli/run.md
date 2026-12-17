@@ -526,17 +526,26 @@ runtime selection uses under `.fullsend/`. This fallback also follows
 directory symlinks on the default branch. When neither directory has an
 overlay, the requested directory's base takes precedence.
 
+A workflow can create a local symlink after checkout. For example, if
+`--fullsend-dir` points to the workspace root and runtime selection uses
+a local `.fullsend -> cfg` link, the check also looks for the config in
+`cfg/` on the default branch. The link itself can be absent from Git.
+
 #### Custom GitHub Actions workflows
 
 - Check out `GITHUB_REPOSITORY` under `GITHUB_WORKSPACE`. Use a regular
   checkout with a real `.git` directory. Worktrees and submodules with a
   `.git` file cannot provide the checkout metadata this check requires.
-  Keep `--fullsend-dir` and its symlink target in the same checkout.
+  Keep `--fullsend-dir` and any selected `.fullsend` symlink target in
+  the same checkout.
 - Use relative directory symlinks that resolve inside the repository on
   the default branch. Replace broken links, loops and chains longer than
   eight links. If a required link cannot be resolved, the run stops.
-- Set the checkout's `origin` to `GITHUB_REPOSITORY` on the host in
-  `GITHUB_SERVER_URL` (default `github.com`). On GitHub Enterprise Server,
+- Install Git on the runner and keep it on `PATH`. Set the first fetch
+  URL for `origin` directly in the checkout's regular `.git/config` file.
+  The check ignores includes and global settings. The URL must point to
+  `GITHUB_REPOSITORY` on the host in `GITHUB_SERVER_URL` (default
+  `github.com`). On GitHub Enterprise Server,
   use the HTTPS origin for `GITHUB_SERVER_URL` and the matching API endpoint
   for `GITHUB_API_URL`.
 - Grant `contents: read` to the job token. It must be able to resolve the
@@ -553,11 +562,14 @@ still use the defaults. The check makes up to three attempts within
 90 seconds for read failures. An invalid checkout, a missing token or a
 config that fails to parse stops the run without retries.
 
-If the check cannot verify the switch, including during a GitHub API
-outage, the run stops with
-`could not read kill_switch from the default-branch config` and tries to
-post that reason as a failure status comment. The job log includes the
-underlying error. An active switch uses the usual kill switch message.
+A sustained GitHub API outage can stop every queued or re-run job that
+needs this check, even when the switch is off. There is no per-run
+bypass. Re-run affected jobs once GitHub access is restored.
+
+For a failed read, the job log includes the underlying error and the run
+tries to post `could not read kill_switch from the default-branch config`
+as a failure status comment. A confirmed active switch reports
+`kill switch active` instead.
 
 GitLab's agent job already reads its config from the protected default
 branch when it starts.

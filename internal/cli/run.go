@@ -203,11 +203,12 @@ var agentWorkingDirExcludes = []string{
 
 // resolveFlags groups CLI flags that control remote resource resolution.
 type resolveFlags struct {
-	offline      bool
-	maxDepth     int
-	maxResources int
-	treeFetcher  gitfetch.TreeFetchFunc // injected by tests; nil means use default
-	gitToken     string                 // injected by tests; empty means resolve from env
+	offline         bool
+	maxDepth        int
+	maxResources    int
+	treeFetcher     gitfetch.TreeFetchFunc // injected by tests; nil means use default
+	gitToken        string                 // injected by tests; empty means resolve from env
+	checkKillSwitch killSwitchCheckFunc    // nil uses the default-branch check
 }
 
 // statusOpts holds the optional status notification parameters for a run.
@@ -326,43 +327,46 @@ type runConfig struct {
 	perRepo config.PerRepoConfigReader
 }
 
-// loadRunConfig reads the config for `fullsend run` (see runConfig). A
-// missing file is not an error: the zero runConfig means "use defaults".
-func loadRunConfig(path string) (runConfig, error) {
-	_, readErr := os.ReadFile(path)
-	source := path
-	if readErr != nil && os.IsNotExist(readErr) {
-		alt := filepath.Join(filepath.Dir(path), ".fullsend", config.OverlayConfigFile)
-		_, readErr = os.ReadFile(alt)
-		if readErr == nil {
-			source = alt
+// selectRunConfigFile is shared by local and pinned-ref reads. Both
+// overlays take precedence over either base. Probe lazily so a broken
+// file in an unselected directory cannot block a run.
+func selectRunConfigFile(requested, sibling string, probe func(dir, name string) (bool, error)) (dir, name string, err error) {
+	for _, file := range []string{config.OverlayConfigFile, config.BaseConfigFile} {
+		for _, candidate := range []string{requested, sibling} {
+			if ok, err := probe(candidate, file); ok || err != nil {
+				return candidate, file, err
+			}
 		}
 	}
-	if readErr != nil {
-		if !os.IsNotExist(readErr) {
-			return runConfig{source: source}, fmt.Errorf("reading config.yaml for runtime selection: %w", readErr)
+	return "", "", nil
+}
+
+// loadRunConfig reads the config for fullsend run. A missing file is
+// not an error: the zero runConfig means "use defaults".
+func loadRunConfig(path string) (runConfig, error) {
+	root := filepath.Dir(path)
+	probe := func(dir, name string) (bool, error) {
+		if name == config.BaseConfigFile {
+			_, err := os.Stat(filepath.Join(dir, name))
+			return err == nil, nil
 		}
-		// No overlay anywhere: a base-only directory (config.base.yaml
-		// without config.yaml) still counts, next to the requested path
-		// or under the sibling .fullsend/.
-		for _, dir := range []string{filepath.Dir(path), filepath.Join(filepath.Dir(path), ".fullsend")} {
-			base := filepath.Join(dir, config.BaseConfigFile)
-			if _, statErr := os.Stat(base); statErr != nil {
-				continue
-			}
-			cfg, loadErr := config.LoadConfig(dir, config.LoadOpts{MissingOK: false})
-			if loadErr != nil {
-				return runConfig{source: base}, fmt.Errorf("%w: %w", errParsingConfigRuntime, loadErr)
-			}
-			if perRepoCfg, ok := cfg.(config.PerRepoConfigReader); ok {
-				return runConfig{source: base, perRepo: perRepoCfg}, nil
-			}
+		_, err := os.ReadFile(filepath.Join(dir, name))
+		if os.IsNotExist(err) {
+			return false, nil
 		}
+		return err == nil, err
+	}
+	dir, name, err := selectRunConfigFile(root, filepath.Join(root, ".fullsend"), probe)
+	if name == "" {
 		return runConfig{}, nil
 	}
-	cfg, loadErr := config.LoadConfig(filepath.Dir(source), config.LoadOpts{MissingOK: false})
-	if loadErr != nil {
-		return runConfig{source: source}, fmt.Errorf("%w: %w", errParsingConfigRuntime, loadErr)
+	source := filepath.Join(dir, name)
+	if err != nil {
+		return runConfig{source: source}, fmt.Errorf("reading config.yaml for runtime selection: %w", err)
+	}
+	cfg, err := config.LoadConfig(dir, config.LoadOpts{MissingOK: false})
+	if err != nil {
+		return runConfig{source: source}, fmt.Errorf("%w: %w", errParsingConfigRuntime, err)
 	}
 	perRepoCfg, ok := cfg.(config.PerRepoConfigReader)
 	if !ok {
@@ -704,6 +708,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// the regular status notifier is not set up yet, so report the stop here.
 	killSwitch := orgCfg != nil && orgCfg.IsKillSwitchActive()
 	var hasLocalConfig bool
+	var localSource string
 	if !killSwitch {
 		// Runtime selection reads its own config (loadRunConfig), which can
 		// be the sibling .fullsend/ config when --fullsend-dir has no
@@ -715,6 +720,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			return rcErr
 		}
 		hasLocalConfig = rc.perRepo != nil
+		localSource = rc.source
 		killSwitch = hasLocalConfig && rc.perRepo.IsKillSwitchActive()
 	}
 	if !killSwitch {
@@ -722,8 +728,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		// switch merged after dispatch is only on the default branch: a
 		// GitHub Actions run reads it there too (#10393). A failed read
 		// stops the run, since the switch may be on.
-		remote, remoteErr := checkDefaultBranchKillSwitchFn(ctx, forgePlatform, absFullsendDir, composeGitToken, os.Getenv, killSwitchReadOptions{
+		check := rFlags.checkKillSwitch
+		if check == nil {
+			check = checkDefaultBranchKillSwitch
+		}
+		remote, remoteErr := check(ctx, forgePlatform, absFullsendDir, composeGitToken, os.Getenv, killSwitchReadOptions{
 			hasLocalConfig: hasLocalConfig,
+			localSource:    localSource,
 			offline:        rFlags.offline,
 		})
 		if remoteErr != nil {

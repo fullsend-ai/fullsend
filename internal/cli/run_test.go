@@ -5468,7 +5468,7 @@ func TestRunAgent_PreflightCheck_TopLevelRunsOnceBeforePreScriptAndSandbox(t *te
 		"agent: agents/code.md\nrole: test\npreflight_check: 'echo preflight-check >> %q'\npre_script: %s\n",
 		orderFile, preScript))
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	// The stub never creates a sandbox, so a run that passed the top-level
@@ -5512,7 +5512,7 @@ func TestRunAgent_PreflightCheck_TopLevelFailureGatesAllLaterStages(t *testing.T
 			"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
 		preScript, orderFile))
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.Error(t, err)
@@ -5564,7 +5564,7 @@ func TestRunAgent_PreflightCheck_TopLevelTimeoutGatesAllLaterStages(t *testing.T
 			"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
 		preScript, orderFile))
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	require.Error(t, err)
@@ -5607,7 +5607,7 @@ func TestRunAgent_PreflightCheck_TopLevelRunsBeforePreScriptSkip(t *testing.T) {
 		"agent: agents/code.md\nrole: test\npreflight_check: 'echo preflight-check >> %q'\npre_script: %s\n",
 		orderFile, preScript))
 
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	// A skip is neutral: the passing eager gate must neither fail the
@@ -5680,7 +5680,7 @@ func TestRunAgent_PreflightCheck_TopLevelAbsentOrWhitespaceKeepsStatusQuo(t *tes
 			var runOutput bytes.Buffer
 			printer := ui.New(&runOutput)
 
-			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+			rFlags := actionsTestFlags()
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 				statusOpts{}, printer, false, runOverrideFlags{})
 			// Status-quo terminal state: the run proceeded through every
@@ -5739,7 +5739,7 @@ func TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating(t *testing.T) {
 				"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
 			orderFile, preScript, orderFile))
 
-		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+		rFlags := actionsTestFlags()
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 		// Both checks pass and the pre-script runs; the stub never creates
@@ -5773,7 +5773,7 @@ func TestRunAgent_PreflightCheck_BothFieldsOrderingAndGating(t *testing.T) {
 				"validation_loop:\n  script: scripts/validate.sh\n  preflight_check: 'echo nested-preflight >> %q'\n  max_iterations: 2\n",
 			orderFile))
 
-		rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+		rFlags := actionsTestFlags()
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
 			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 		require.Error(t, err)
@@ -9646,7 +9646,6 @@ func TestRunAgent_MintURLFromFileFailsClosedWhenEnvAlsoSet(t *testing.T) {
 // must only apply to a genuine local (non-Actions) run.
 func TestRunAgent_MintURLFromFileFailsClosedInGitHubActions(t *testing.T) {
 	useFakeOpenshell(t)
-	stubDefaultBranchKillSwitch(t)
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "agents"), 0o755))
@@ -9678,7 +9677,7 @@ func TestRunAgent_MintURLFromFileFailsClosedInGitHubActions(t *testing.T) {
 	t.Setenv("GH_TOKEN", "fake-gh-token")
 
 	var buf bytes.Buffer
-	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	rFlags := actionsTestFlags()
 	printer := ui.New(&buf)
 	repoDir := t.TempDir()
 	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
