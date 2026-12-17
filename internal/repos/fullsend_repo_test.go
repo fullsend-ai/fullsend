@@ -258,7 +258,7 @@ func TestRefResolverFetchScaffold_FromConfiguredRepo(t *testing.T) {
 		fc.FileContentsRef["myorg/fullsend-fork/internal/scaffold/fullsend-repo/"+path+"@"+ref] = raw
 	}
 
-	files, err := NewRefResolver(fc).ForRepo(testForkRepo).fetchScaffold(context.Background(), ref, sha, ForgeGitHub, nil, nil, false)
+	files, err := NewRefResolver(fc).ForRepo(testForkRepo).fetchScaffold(context.Background(), ref, sha, ForgeGitHub, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("fetchScaffold() error: %v", err)
 	}

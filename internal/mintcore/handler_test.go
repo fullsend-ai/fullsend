@@ -3752,6 +3752,100 @@ func TestHandler_RepoLevelForeignGrant_Denied(t *testing.T) {
 	}
 }
 
+// TestHandler_CrossOrgPolicyTokenErrorLogged checks that when GitHub
+// rejects the policy-check token (for example a 422 naming a repository
+// that left the org), its message reaches the service log while the
+// client response stays generic and the span records only the status.
+func TestHandler_CrossOrgPolicyTokenErrorLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantError  string
+	}{
+		{"org-level", `{"role":"e2e","target_org":"pool-org","repos":["*"]}`, http.StatusBadGateway, "mint failed"},
+		{"repo-level", `{"role":"e2e","target_org":"pool-org","repos":["gone-repo"]}`, http.StatusForbidden, "mint failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PER_REPO_WIF_REPOS", "fullsend-ai/fullsend")
+			t.Setenv("ROLE_APP_IDS", `{"e2e":"300"}`)
+
+			pemData, err := generateTestRSAKey()
+			if err != nil {
+				t.Fatalf("generating test key: %v", err)
+			}
+			env := newTestOIDCEnv(t, &fakePEMAccessor{pems: map[string][]byte{"e2e": pemData}})
+			token := env.signToken(t, map[string]interface{}{
+				"repository":       "fullsend-ai/fullsend",
+				"repository_owner": "fullsend-ai",
+			})
+			collector := newTestCollector(t, http.StatusOK, 0)
+			env.handler.SetTracer(mustNewTracer(t, collector.server.URL+"/v1/traces", 0))
+
+			github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case (r.URL.Path == "/orgs/pool-org/installation" || r.URL.Path == "/repos/pool-org/gone-repo/installation") && r.Method == http.MethodGet:
+					json.NewEncoder(w).Encode(installationResponse{ID: 999, Account: struct {
+						Login string `json:"login"`
+					}{Login: "pool-org"}})
+				case r.URL.Path == "/app/installations/999/access_tokens" && r.Method == http.MethodPost:
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					_, _ = w.Write([]byte("{\n  \"message\": \"" + policyToken422Message + "\"\n}"))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer github.Close()
+			env.handler.githubBaseURL = github.URL
+
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(os.Stderr)
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/v1/token", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("traceparent", "00-"+testParentTraceID+"-"+testParentSpanID+"-01")
+			env.handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected %d, got %d: %s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			var resp map[string]string
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Fatalf("decoding response: %v", err)
+			}
+			if resp["error"] != tc.wantError {
+				t.Errorf("client error = %q, want %q", resp["error"], tc.wantError)
+			}
+
+			var logLine string
+			for _, line := range strings.Split(logBuf.String(), "\n") {
+				if strings.Contains(line, "status 422") {
+					logLine = line
+				}
+			}
+			if !strings.Contains(logLine, policyToken422Message) {
+				t.Errorf("expected a log line with the status and GitHub message, got:\n%s", logBuf.String())
+			}
+
+			grant := spanByName(collector.spans(), "mint.foreign_grant_check")
+			if grant == nil {
+				t.Fatalf("foreign grant span missing")
+			}
+			if grant.Status.Code != spanStatusError || !strings.HasSuffix(grant.Status.Message, "status 422") {
+				t.Errorf("unexpected span status: code=%d message=%q", grant.Status.Code, grant.Status.Message)
+			}
+			for _, raw := range collector.raw {
+				if strings.Contains(raw, policyToken422Message) {
+					t.Fatalf("exported spans contain the upstream GitHub message")
+				}
+			}
+		})
+	}
+}
+
 func TestHandler_RepoLevelForeignGrant_OrgLevelForInstallationWide(t *testing.T) {
 	t.Setenv("PER_REPO_WIF_REPOS", "fullsend-ai/fullsend")
 	t.Setenv("ROLE_APP_IDS", `{"e2e":"300"}`)

@@ -45,6 +45,11 @@ func (c *readCountingClient) GetRepoVariable(ctx context.Context, owner, repo, n
 	return c.Client.GetRepoVariable(ctx, owner, repo, name)
 }
 
+func (c *readCountingClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
+	c.record("var:" + owner + "/" + repo + "/" + name)
+	return c.Client.GetRepoVariableInfo(ctx, owner, repo, name)
+}
+
 func (c *readCountingClient) RepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error) {
 	c.record("secret:" + owner + "/" + repo + "/" + name)
 	return c.Client.RepoSecretExists(ctx, owner, repo, name)
@@ -182,7 +187,7 @@ func TestPreflightReadCache_VariablesSecretsAndListings(t *testing.T) {
 
 	// Errors are returned and retried, never cached.
 	boom := errors.New("boom")
-	fc.Errors = map[string]error{"GetRepoVariable": boom, "RepoSecretExists": boom, "ListOrgRepos": boom}
+	fc.Errors = map[string]error{"GetRepoVariableInfo": boom, "RepoSecretExists": boom, "ListOrgRepos": boom}
 	for range 2 {
 		_, _, err := cfg.Client.GetRepoVariable(ctx, "acme", "web", forge.VarMintURL)
 		require.ErrorIs(t, err, boom)
