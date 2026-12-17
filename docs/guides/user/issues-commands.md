@@ -978,12 +978,18 @@ and fires no new label event. A missing issue is an error.
   the label only when the tracker already knows it: a GitHub repository
   label (matched without regard to letter case), a GitLab project label
   or a label inherited from one of its groups (matched exactly), or a
-  label in the Jira site's label catalog, which lists labels already
-  used on the site (matched exactly). When the tracker does not know the
-  label, the issue is left unchanged and the command exits with code
-  `13`, so a script can tell a skipped add apart from success (`0`), a
-  denial (`12`), and a failure (`1`). `--only-if-exists` cannot be
-  combined with `--color` or `--description`.
+  label already used on the Jira site (matched exactly). Jira is asked
+  with its label suggestions for the labels field and, when the label is
+  not among them, a JQL search for issues carrying it, so a label seen
+  only on issues the token cannot browse may be missed. When the tracker
+  does not know the label, the issue is left unchanged and the command
+  exits with code `13`, so a script can tell a skipped add apart from
+  success (`0`), a denial (`12`), and a failure (`1`).
+  `--only-if-exists` cannot be combined with `--color` or
+  `--description`.
+- **Labels already on the issue.** When the issue already has the label
+  (matched exactly), `add-label` succeeds without looking the label up
+  or creating a label definition, with or without `--only-if-exists`.
 - **Letter case.** GitHub label names are case-insensitive, so both
   commands match GitHub labels without regard to letter case.
   `remove-label` removes the label under the name the issue carries, and

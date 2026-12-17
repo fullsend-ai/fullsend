@@ -692,8 +692,8 @@ func (c *JiraClient) RemoveIssueComponent(ctx context.Context, project string, n
 }
 
 // LabelExists implements LabelCatalog. Jira labels have no per-project
-// definition, so a label exists when it is in the site's label catalog
-// (labels already used on the site); project is not consulted.
+// definition, so a label exists when it is already used on the site;
+// project is not consulted.
 func (c *JiraClient) LabelExists(ctx context.Context, _ string, label string) (bool, error) {
 	return c.jira.LabelExists(ctx, label)
 }

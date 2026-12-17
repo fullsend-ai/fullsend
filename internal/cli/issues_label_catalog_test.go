@@ -99,6 +99,24 @@ func TestRunIssuesLabel_OnlyIfExists(t *testing.T) {
 			assert.Equal(t, []string{"bug", "triaged"}, fakeIssueLabels(t, fc, "src/repo"))
 		}
 	})
+
+	t.Run("label already on the issue needs no lookup or write", func(t *testing.T) {
+		unexpected := errors.New("unexpected request")
+		for _, c := range []issuesLabelConfig{cfg, {trackerName: trackerGitHub, project: "src/repo", number: 5, label: "triaged", color: "0e8a16"}} {
+			fc := newLabelFake("src/repo", "bug", "triaged")
+			fc.Errors = map[string]error{"LabelExists": unexpected, "CreateLabel": unexpected, "AddIssueLabels": unexpected}
+			require.NoError(t, runForgeLabel(t, c, labelAdd, fc))
+			assert.Equal(t, []string{"bug", "triaged"}, fakeIssueLabels(t, fc, "src/repo"))
+			assert.Empty(t, fc.CreatedLabels)
+		}
+	})
+
+	t.Run("label differing only in case is still looked up", func(t *testing.T) {
+		fc := newLabelFake("src/repo", "Triaged")
+		fc.Errors = map[string]error{"LabelExists": errors.New("connection reset")}
+		err := runForgeLabel(t, cfg, labelAdd, fc)
+		require.ErrorContains(t, err, `look up label "triaged"`)
+	})
 }
 
 func TestRunIssuesLabel_CreateWithMetadata(t *testing.T) {
@@ -253,6 +271,20 @@ func TestRunIssuesLabel_JiraCatalog(t *testing.T) {
 		cfg.testConfigReader = jiraCreateConfig(t, "PROJ")
 		require.NoError(t, runIssuesLabel(context.Background(), &cfg, labelAdd))
 		assert.Equal(t, []string{"keep", "triaged"}, fake.Issues["PROJ-5"].Fields.Labels)
+	})
+
+	t.Run("only-if-exists accepts a label already on the issue without a catalog lookup", func(t *testing.T) {
+		tc, fake := newLabelJiraFake(t, "keep", "triaged")
+		// A catalog lookup would fail, as it did on sites with more
+		// labels than could be paged through.
+		fake.CatalogError = fmt.Errorf("list labels: %w", forge.ErrPaginationLimit)
+		cfg := base
+		cfg.onlyIfExists = true
+		cfg.testClient = tc
+		cfg.testConfigReader = jiraCreateConfig(t, "PROJ")
+		require.NoError(t, runIssuesLabel(context.Background(), &cfg, labelAdd))
+		assert.Equal(t, []string{"keep", "triaged"}, fake.Issues["PROJ-5"].Fields.Labels)
+		assert.Zero(t, fake.LabelWrites)
 	})
 
 	t.Run("catalog refusal is a denial", func(t *testing.T) {

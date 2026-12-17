@@ -115,76 +115,129 @@ func TestRemoveIssueLabel(t *testing.T) {
 	}
 }
 
+// labelLookupServer serves Jira's label suggestions and JQL search for
+// LabelExists. It answers suggestions with suggested and the search with
+// one issue per entry of searched, and records the requests it saw.
+type labelLookupServer struct {
+	suggested   []string
+	searched    [][]string
+	suggestCode int
+	searchCode  int
+
+	suggestQueries []string
+	searches       []searchRequest
+}
+
+func (s *labelLookupServer) serve(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/api/3/jql/autocompletedata/suggestions":
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "labels", r.URL.Query().Get("fieldName"))
+			s.suggestQueries = append(s.suggestQueries, r.URL.Query().Get("fieldValue"))
+			if s.suggestCode != 0 {
+				w.WriteHeader(s.suggestCode)
+				fmt.Fprint(w, `{"errorMessages":["denied"]}`)
+				return
+			}
+			results := make([]map[string]string, 0, len(s.suggested))
+			for _, v := range s.suggested {
+				results = append(results, map[string]string{"value": v, "displayName": "<b>" + v + "</b>"})
+			}
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"results": results}))
+		case "/rest/api/3/search/jql":
+			assert.Equal(t, http.MethodPost, r.Method)
+			var req searchRequest
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			s.searches = append(s.searches, req)
+			if s.searchCode != 0 {
+				w.WriteHeader(s.searchCode)
+				fmt.Fprint(w, `{"errorMessages":["denied"]}`)
+				return
+			}
+			issues := make([]map[string]any, 0, len(s.searched))
+			for _, labels := range s.searched {
+				issues = append(issues, map[string]any{"fields": map[string]any{"labels": labels}})
+			}
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"issues": issues, "isLast": true}))
+		default:
+			t.Errorf("unexpected request %s %s (the site label list must not be read)", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
 func TestLabelExists(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		label string
-		want  bool
-		pages int
+		name      string
+		label     string
+		suggested []string
+		searched  [][]string
+		want      bool
+		searches  int
 	}{
-		{"first page", "triaged", true, 1},
-		{"later page", "needs-info", true, 2},
-		{"exact match only", "Triaged", false, 2},
-		{"absent", "missing", false, 2},
+		{"suggested exactly", "langfuse", []string{"langfuse", "langfuse-old"}, nil, true, 0},
+		{"prefix is not a match", "lang", []string{"langfuse"}, nil, false, 1},
+		{"case-sensitive", "triaged", []string{"Triaged"}, [][]string{{"Triaged"}}, false, 1},
+		{"missing from capped suggestions, found by search", "bug", []string{"bug-1", "bug-2"}, [][]string{{"other", "bug"}}, true, 1},
+		{"absent", "missing", nil, nil, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var starts []string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, http.MethodGet, r.Method)
-				assert.Equal(t, "/rest/api/3/label", r.URL.Path)
-				assert.Equal(t, "1000", r.URL.Query().Get("maxResults"))
-				start := r.URL.Query().Get("startAt")
-				starts = append(starts, start)
-				if start == "0" {
-					fmt.Fprint(w, `{"values":["bug","triaged"],"isLast":false}`)
-					return
-				}
-				assert.Equal(t, "2", start)
-				fmt.Fprint(w, `{"values":["needs-info"],"isLast":true}`)
-			}))
+			s := &labelLookupServer{suggested: tc.suggested, searched: tc.searched}
+			server := s.serve(t)
 			defer server.Close()
 			client, err := New("token", WithBaseURL(server.URL))
 			require.NoError(t, err)
 			got, err := client.LabelExists(context.Background(), tc.label)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
-			assert.Len(t, starts, tc.pages)
+			assert.Equal(t, []string{tc.label}, s.suggestQueries)
+			require.Len(t, s.searches, tc.searches)
+			for _, req := range s.searches {
+				assert.Equal(t, `labels = "`+tc.label+`"`, req.JQL)
+				assert.Equal(t, []string{"labels"}, req.Fields)
+				assert.Equal(t, labelSearchLimit, req.MaxResults)
+			}
 		})
 	}
 }
 
+func TestLabelExists_EscapesLabel(t *testing.T) {
+	label := `a&b+c "d"\e`
+	s := &labelLookupServer{}
+	server := s.serve(t)
+	defer server.Close()
+	client, err := New("token", WithBaseURL(server.URL))
+	require.NoError(t, err)
+	got, err := client.LabelExists(context.Background(), label)
+	require.NoError(t, err)
+	assert.False(t, got)
+	assert.Equal(t, []string{label}, s.suggestQueries, "the label reaches Jira intact as one query value")
+	require.Len(t, s.searches, 1)
+	assert.Equal(t, `labels = "a&b+c \"d\"\\e"`, s.searches[0].JQL)
+}
+
 func TestLabelExists_Errors(t *testing.T) {
-	t.Run("refused", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusForbidden)
-			fmt.Fprint(w, `{"errorMessages":["denied"]}`)
-		}))
+	t.Run("suggestions refused", func(t *testing.T) {
+		s := &labelLookupServer{suggestCode: http.StatusForbidden}
+		server := s.serve(t)
 		defer server.Close()
 		client, err := New("token", WithBaseURL(server.URL))
 		require.NoError(t, err)
 		_, err = client.LabelExists(context.Background(), "triaged")
 		require.Error(t, err)
 		assert.True(t, forge.IsForbidden(err))
+		assert.Empty(t, s.searches)
 	})
-	t.Run("empty page ends the listing", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, `{"values":[],"isLast":false}`)
-		}))
-		defer server.Close()
-		client, err := New("token", WithBaseURL(server.URL))
-		require.NoError(t, err)
-		got, err := client.LabelExists(context.Background(), "triaged")
-		require.NoError(t, err)
-		assert.False(t, got)
-	})
-	t.Run("pagination limit", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			fmt.Fprint(w, `{"values":["bug"],"isLast":false}`)
-		}))
+	t.Run("search refused", func(t *testing.T) {
+		s := &labelLookupServer{searchCode: http.StatusForbidden}
+		server := s.serve(t)
 		defer server.Close()
 		client, err := New("token", WithBaseURL(server.URL))
 		require.NoError(t, err)
 		_, err = client.LabelExists(context.Background(), "triaged")
-		require.ErrorIs(t, err, forge.ErrPaginationLimit)
+		require.Error(t, err)
+		assert.True(t, forge.IsForbidden(err))
 	})
 }

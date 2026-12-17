@@ -905,39 +905,53 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label s
 	return nil
 }
 
-// labelPageSize is the page size LabelExists asks for; Jira caps the
-// label listing at 1000 per page.
-const labelPageSize = 1000
-
-// labelPage is one page of GET /rest/api/3/label.
-type labelPage struct {
-	Values []string `json:"values"`
-	IsLast bool     `json:"isLast"`
+// labelSuggestions is the response of GET
+// /rest/api/3/jql/autocompletedata/suggestions.
+type labelSuggestions struct {
+	Results []struct {
+		Value string `json:"value"`
+	} `json:"results"`
 }
 
-// LabelExists reports whether label is in the site's label catalog (the
-// labels already used on the site, which Jira suggests), matched exactly.
-// Jira labels need no definition, so this catalog is the only record of
-// which labels Jira knows. A catalog longer than the pagination cap is
-// reported as an error wrapping forge.ErrPaginationLimit rather than as
-// absent.
+// labelSearchLimit bounds the issues LabelExists reads from its JQL
+// fallback. JQL may match labels without regard to case, so the issues it
+// returns are checked for an exact match.
+const labelSearchLimit = 50
+
+// LabelExists reports whether Jira knows label (labels already used on the
+// site), matched exactly. Jira labels need no definition, so the labels in
+// use are the only record of which labels Jira knows.
+//
+// The site's full label list (GET /rest/api/3/label) cannot be filtered
+// and can hold more labels than a client may page through, so it is not
+// read. Instead Jira's JQL value suggestions for the labels field, which
+// are filtered by prefix on the server, are checked for an exact match.
+// Suggestions are capped, so a label with many longer labels sharing its
+// prefix can be missing from them; when it is, a JQL search for at most
+// labelSearchLimit issues carrying the label decides. That search only
+// sees issues the caller can browse and may lag a label applied moments
+// ago.
 func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error) {
-	startAt := 0
-	for page := 0; page < maxListPages; page++ {
-		path := fmt.Sprintf("/label?startAt=%d&maxResults=%d", startAt, labelPageSize)
-		var result labelPage
-		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return false, fmt.Errorf("list labels (startAt=%d): %w", startAt, err)
-		}
-		if slices.Contains(result.Values, label) {
+	query := url.Values{"fieldName": {"labels"}, "fieldValue": {label}}
+	var suggestions labelSuggestions
+	if err := c.do(ctx, http.MethodGet, "/jql/autocompletedata/suggestions?"+query.Encode(), nil, &suggestions); err != nil {
+		return false, fmt.Errorf("suggest labels: %w", err)
+	}
+	for _, s := range suggestions.Results {
+		if s.Value == label {
 			return true, nil
 		}
-		if result.IsLast || len(result.Values) == 0 {
-			return false, nil
-		}
-		startAt += len(result.Values)
 	}
-	return false, fmt.Errorf("list labels: %w", forge.ErrPaginationLimit)
+	issues, _, err := c.SearchIssuesBounded(ctx, "labels = "+jqlQuote(label), []string{"labels"}, labelSearchLimit)
+	if err != nil {
+		return false, fmt.Errorf("search issues labelled %q: %w", label, err)
+	}
+	for _, issue := range issues {
+		if slices.Contains(issue.Fields.Labels, label) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // CreateIssueInput describes a new Jira issue for CreateIssue.
