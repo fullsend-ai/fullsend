@@ -1,0 +1,436 @@
+package repos
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+)
+
+// changedCountingFactory records every forge client request and every org
+// listing, so tests can prove how many forge calls a selection made.
+type changedCountingFactory struct {
+	client forge.Client
+
+	mu       sync.Mutex
+	configs  int
+	listings []string
+}
+
+func (f *changedCountingFactory) ConfigFor(forgeName string) (ForgeConfig, error) {
+	f.mu.Lock()
+	f.configs++
+	f.mu.Unlock()
+	if f.client == nil {
+		return ForgeConfig{}, errors.New("no forge access expected")
+	}
+	cfg := ForgeConfigFor(forgeName)
+	cfg.Client = &changedListingCounter{Client: f.client, f: f}
+	return cfg, nil
+}
+
+type changedListingCounter struct {
+	forge.Client
+	f *changedCountingFactory
+}
+
+func (c *changedListingCounter) ListOrgRepos(ctx context.Context, org string, includePrivate bool) ([]forge.Repository, error) {
+	c.f.mu.Lock()
+	c.f.listings = append(c.f.listings, org)
+	c.f.mu.Unlock()
+	return c.Client.ListOrgRepos(ctx, org, includePrivate)
+}
+
+const changedBaseManifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config:
+    kill_switch: false
+github:
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+    - name: acme/web
+      fullsend_ref: v2.0.0
+      config_base:
+        source: none
+      config:
+        kill_switch: true
+gitlab:
+  url: https://gitlab.example.com
+  repos:
+    - name: grp/proj
+`
+
+func TestChangedRepoSelectors_ExplicitEntries(t *testing.T) {
+	tests := []struct {
+		name   string
+		after  func(string) string
+		filter []string
+		want   []string
+	}{
+		{
+			name:  "identical manifests select nothing",
+			after: func(s string) string { return s },
+			want:  []string{},
+		},
+		{
+			name: "entry setting selects only that repository",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: acme/api\n", "    - name: acme/api\n      config:\n        runtime: codex\n", 1)
+			},
+			want: []string{"acme/api"},
+		},
+		{
+			name: "defaults change selects inheriting repositories, not overriding ones",
+			after: func(s string) string {
+				return strings.Replace(s, "    kill_switch: false\n", "    kill_switch: true\n", 1)
+			},
+			want: []string{"acme/api", "grp/proj"},
+		},
+		{
+			name: "forge section fullsend_ref selects repositories that inherit it",
+			after: func(s string) string {
+				return strings.Replace(s, "  fullsend_ref: v1.0.0\n", "  fullsend_ref: v2.0.0\n", 1)
+			},
+			want: []string{"acme/api"},
+		},
+		{
+			name: "default preset selects repositories that do not opt out",
+			after: func(s string) string {
+				return strings.Replace(s, "defaults:\n", "defaults:\n  config_base:\n    source: presets/base.yaml\n", 1)
+			},
+			want: []string{"acme/api", "grp/proj"},
+		},
+		{
+			name: "gitlab runner tags select gitlab repositories only",
+			after: func(s string) string {
+				return strings.Replace(s, "  url: https://gitlab.example.com\n", "  url: https://gitlab.example.com\n  control_runner_tags: [control]\n", 1)
+			},
+			want: []string{"grp/proj"},
+		},
+		{
+			name: "added repository is selected",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: acme/api\n", "    - name: acme/api\n    - name: acme/new\n", 1)
+			},
+			want: []string{"acme/new"},
+		},
+		{
+			name: "removed repository is not selected",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: grp/proj\n", "    - name: grp/other\n", 1)
+			},
+			want: []string{"grp/other"},
+		},
+		{
+			name: "reordered entries and name case select nothing",
+			after: func(s string) string {
+				s = strings.Replace(s, "    - name: acme/api\n", "", 1)
+				return strings.Replace(s, "gitlab:\n", "    - name: Acme/API\ngitlab:\n", 1)
+			},
+			want: []string{},
+		},
+		{
+			name: "repository moved to another forge is selected",
+			after: func(s string) string {
+				s = strings.Replace(s, "    - name: acme/api\n", "", 1)
+				return s + "    - name: acme/api\n"
+			},
+			want: []string{"acme/api"},
+		},
+		{
+			name: "positional repository intersects the changed set",
+			after: func(s string) string {
+				return strings.Replace(s, "    kill_switch: false\n", "    kill_switch: true\n", 1)
+			},
+			filter: []string{"grp/proj", "acme/web"},
+			want:   []string{"grp/proj"},
+		},
+		{
+			name: "positional glob intersects the changed set",
+			after: func(s string) string {
+				return strings.Replace(s, "    kill_switch: false\n", "    kill_switch: true\n", 1)
+			},
+			filter: []string{"acme/*"},
+			want:   []string{"acme/api"},
+		},
+		{
+			name: "positional repository outside the changed set selects nothing",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: acme/api\n", "    - name: acme/api\n      config:\n        runtime: codex\n", 1)
+			},
+			filter: []string{"acme/web"},
+			want:   []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := parseTestManifest(t, changedBaseManifest)
+			after := parseTestManifest(t, tt.after(changedBaseManifest))
+			clients := &changedCountingFactory{}
+			got, err := ChangedRepoSelectors(context.Background(), before, after, clients, tt.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.Zero(t, clients.configs, "explicit entries are compared without forge access")
+		})
+	}
+}
+
+func TestChangedRepoSelectors_UndeclaredPositionalRepository(t *testing.T) {
+	m := parseTestManifest(t, changedBaseManifest)
+	_, err := ChangedRepoSelectors(context.Background(), m, m, &changedCountingFactory{}, []string{"acme/missing"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "acme/missing is not declared")
+}
+
+func TestChangedRepoSelectors_LocalPresetPathComparedAsDeclared(t *testing.T) {
+	const manifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+  config_base:
+    source: presets/base.yaml
+github:
+  repos:
+    - name: acme/api
+`
+	load := func(content string) *Manifest {
+		p := filepath.Join(t.TempDir(), "repos.yaml")
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+		m, err := LoadManifest(context.Background(), p)
+		require.NoError(t, err)
+		require.NoError(t, m.Validate())
+		return m
+	}
+	before, after := load(manifest), load(manifest)
+	got, err := ChangedRepoSelectors(context.Background(), before, after, &changedCountingFactory{}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got, "the same relative preset in another directory is not a change")
+
+	hashed := load(strings.Replace(manifest, "    source: presets/base.yaml\n",
+		"    source: presets/base.yaml\n    sha256: "+strings.Repeat("a", 64)+"\n", 1))
+	got, err = ChangedRepoSelectors(context.Background(), before, hashed, &changedCountingFactory{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme/api"}, got)
+}
+
+const changedGlobManifest = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  fullsend_ref: v1.0.0
+  repos:
+    - name: tools/c
+      config:
+        kill_switch: true
+    - name: tools/*
+    - name: other/*
+`
+
+func newChangedGlobClient() *forge.FakeClient {
+	fc := forge.NewFakeClient()
+	fc.OrgRepos = map[string][]forge.Repository{
+		"tools": {
+			{FullName: "tools/a", Name: "a"},
+			{FullName: "tools/b", Name: "b"},
+			{FullName: "tools/c", Name: "c"},
+			{FullName: "tools/old", Name: "old", Archived: true},
+		},
+		"other": {{FullName: "other/x", Name: "x"}},
+	}
+	return fc
+}
+
+func TestChangedRepoSelectors_Globs(t *testing.T) {
+	tests := []struct {
+		name         string
+		after        func(string) string
+		filter       []string
+		want         []string
+		wantListings []string
+	}{
+		{
+			name:  "identical globs select nothing without listing",
+			after: func(s string) string { return s },
+			want:  []string{},
+		},
+		{
+			name: "changed glob lists its organization and selects its repositories",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/*\n", "    - name: tools/*\n      config:\n        runtime: codex\n", 1)
+			},
+			want:         []string{"tools/a", "tools/b"},
+			wantListings: []string{"tools"},
+		},
+		{
+			name: "glob inserted before another selects only the repositories it wins",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/*\n", "    - name: tools/a*\n      vendor: true\n    - name: tools/*\n", 1)
+			},
+			want:         []string{"tools/a"},
+			wantListings: []string{"tools"},
+		},
+		{
+			name: "defaults change lists every glob organization it affects",
+			after: func(s string) string {
+				return strings.Replace(s, "defaults:\n", "defaults:\n  vendor: true\n", 1)
+			},
+			want:         []string{"other/x", "tools/a", "tools/b", "tools/c"},
+			wantListings: []string{"other", "tools"},
+		},
+		{
+			name: "explicit entry removed under a glob is selected through the listing",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/c\n      config:\n        kill_switch: true\n", "", 1)
+			},
+			want:         []string{"tools/c"},
+			wantListings: []string{"tools"},
+		},
+		{
+			name: "explicit entry matching its former glob settings selects nothing",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/*\n", "    - name: tools/a\n    - name: tools/*\n", 1)
+			},
+			want: []string{},
+		},
+		{
+			name: "concrete positional repository under a changed glob needs no listing",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/*\n", "    - name: tools/*\n      vendor: true\n", 1)
+			},
+			filter: []string{"tools/b"},
+			want:   []string{"tools/b"},
+		},
+		{
+			name: "positional glob narrows the listed repositories",
+			after: func(s string) string {
+				return strings.Replace(s, "    - name: tools/*\n", "    - name: tools/*\n      vendor: true\n", 1)
+			},
+			filter:       []string{"tools/a*"},
+			want:         []string{"tools/a"},
+			wantListings: []string{"tools"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := parseTestManifest(t, changedGlobManifest)
+			after := parseTestManifest(t, tt.after(changedGlobManifest))
+			clients := &changedCountingFactory{client: newChangedGlobClient()}
+			got, err := ChangedRepoSelectors(context.Background(), before, after, clients, tt.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			listings := append([]string(nil), clients.listings...)
+			if len(listings) == 0 {
+				listings = nil
+			}
+			assert.ElementsMatch(t, tt.wantListings, listings)
+		})
+	}
+}
+
+func TestChangedRepoSelectors_GlobListingErrorFails(t *testing.T) {
+	before := parseTestManifest(t, changedGlobManifest)
+	after := parseTestManifest(t, strings.Replace(changedGlobManifest, "    - name: tools/*\n", "    - name: tools/*\n      vendor: true\n", 1))
+	fc := newChangedGlobClient()
+	fc.Errors["ListOrgRepos"] = errors.New("listing unavailable")
+	_, err := ChangedRepoSelectors(context.Background(), before, after, &changedCountingFactory{client: fc}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "listing unavailable")
+}
+
+func TestChangedRepoSelectors_Forgejo(t *testing.T) {
+	const hosted = `version: 1
+forgejo:
+  instances:
+    - alias: home
+      url: https://git.example.com/forgejo
+      repos:
+        - name: org/host
+          workflow_host: true
+        - name: org/app
+        - name: org/lib
+          vendor: true
+    - alias: code-berg
+      url: https://codeberg.org
+      repos:
+        - name: team/tool
+          vendor: true
+`
+	tests := []struct {
+		name   string
+		after  func(string) string
+		filter []string
+		want   []string
+	}{
+		{
+			name:  "identical",
+			after: func(s string) string { return s },
+			want:  []string{},
+		},
+		{
+			name: "vendor change selects that repository",
+			after: func(s string) string {
+				return strings.Replace(s, "        - name: org/app\n", "        - name: org/app\n          vendor: true\n", 1)
+			},
+			want: []string{"forgejo:home/org/app"},
+		},
+		{
+			name: "instance URL change selects its repositories",
+			after: func(s string) string {
+				return strings.Replace(s, "https://codeberg.org", "https://codeberg.example.org", 1)
+			},
+			want: []string{"forgejo:code-berg/team/tool"},
+		},
+		{
+			name: "added repository is selected and removed one is not",
+			after: func(s string) string {
+				return strings.Replace(s, "        - name: team/tool\n", "        - name: team/new\n", 1)
+			},
+			want: []string{"forgejo:code-berg/team/new"},
+		},
+		{
+			name: "defaults vendor selects consumers without an override",
+			after: func(s string) string {
+				return strings.Replace(s, "version: 1\n", "version: 1\ndefaults:\n  vendor: true\n", 1)
+			},
+			want: []string{"forgejo:home/org/app"},
+		},
+		{
+			name: "qualified positional selector intersects",
+			after: func(s string) string {
+				return strings.Replace(s, "https://git.example.com/forgejo", "https://git2.example.com/forgejo", 1)
+			},
+			filter: []string{"forgejo:home/org/lib"},
+			want:   []string{"forgejo:home/org/lib"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := parseTestManifest(t, hosted)
+			after := parseTestManifest(t, tt.after(hosted))
+			clients := &changedCountingFactory{}
+			got, err := ChangedRepoSelectors(context.Background(), before, after, clients, tt.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.Zero(t, clients.configs)
+		})
+	}
+}
+
+func TestChangedRepoSelectors_InvalidSelector(t *testing.T) {
+	m := parseTestManifest(t, twoInstanceManifest)
+	_, err := ChangedRepoSelectors(context.Background(), m, m, &changedCountingFactory{}, []string{"forgejo:nope/org/app"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown Forgejo instance")
+}

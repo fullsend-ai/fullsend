@@ -407,6 +407,61 @@ GitLab, stop the run before any write with the exact edit to make. See
 
 On GitHub, a `fullsend_ref` pinned to an older release needs the CLI from that release: this CLI's shim passes `FULLSEND_GITHUB_RUNNER_SECRETS` ([ADR 0136](../ADRs/0136-runner-secrets-through-one-stored-secret.md)), and GitHub rejects the call when the older reusable workflow does not declare it.
 
+### Selecting changed repositories
+
+`--changed-from <older repos.yaml>` limits install to the repositories whose
+configuration changed between an older version of the manifest and the
+current one. It is meant for a workflow that applies `repos.yaml` after each
+merge: the caller supplies the older file, and install never reads git
+history.
+
+```bash
+git show HEAD~1:repos.yaml > /tmp/repos.before.yaml
+fullsend repos install --changed-from /tmp/repos.before.yaml --dry-run
+fullsend repos install --changed-from /tmp/repos.before.yaml
+```
+
+- **Validation.** Install loads and validates both files before any forge
+  call. A missing, unparsable or invalid older file fails the run.
+- **Comparison.** Install resolves each repository in both files the same
+  way it resolves it for an install: an explicit entry first, then the first
+  matching glob entry, layered over the forge section and `defaults`. The comparison covers the
+  resolved settings (`fullsend_ref`, `fullsend_repo`, `mint_url`,
+  `mint_mode`, `app_set`, `inference.auth`, `vendor`, `signoff`,
+  `config_base`), the managed configuration rendered from the `config`
+  layers, and the forge-section settings install reads (`url`, and on
+  GitLab the runner tags and `control_runner_variables`). For a Forgejo
+  repository it covers the instance URL and OAuth client ID, the repository's
+  role (workflow host, vendored or consumer), and the workflow host a consumer
+  calls. A change to `defaults`, a forge section, a preset reference or a glob
+  entry therefore selects only the repositories whose resolved value changes.
+  Reordering entries or changing the case of a name selects nothing.
+- **Selection.** A repository is selected when its resolved configuration
+  differs or when the older file does not declare it. A repository that only
+  the older file declares is not selected; remove it with
+  [`repos uninstall`](#repos-uninstall). With positional arguments, only the
+  changed repositories they select are installed. Install checks the
+  positional arguments against the manifest's declarations without forge
+  calls (see [Selecting repositories](#selecting-repositories)).
+- **Nothing changed.** When no repository is selected, install prints
+  `No repository configuration changed since <file>; nothing to install` and
+  exits 0 without a forge call.
+- **Dry run.** `--dry-run` selects the same repositories as a live install,
+  before any preflight or write.
+- **Glob entries.** Repositories that a glob entry covers are compared
+  without forge calls when that organization's glob entries are unchanged in
+  both files (same patterns, same order, same resolved settings), and when a
+  positional argument names the repository. Otherwise install lists the
+  organization's repositories, as it does to expand globs, to find the
+  repositories whose settings changed. It also lists the organization when
+  an explicit entry was removed and a glob now covers that repository. A
+  listing error fails the run.
+- **Limits.** Only the two manifests are compared. A local `config_base`
+  path is compared as written, so the older file can be saved anywhere; the
+  content of the preset file is not compared unless its `config_base.sha256`
+  changes. Drift on the forge is not considered; use
+  [`repos status`](#repos-status) to find it.
+
 ### Removed configuration flags (breaking)
 
 `repos install` no longer accepts flags that set persistent repository state. Passing one fails immediately with an error that names the `repos.yaml` key and shows a `fullsend repos set` example; nothing is read or written. Declare the value in the manifest instead:
@@ -1047,6 +1102,7 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 |------|---------|-------------|
 | `-f`, `--manifest` | `repos.yaml` | Path or URL to repos.yaml manifest. The file must exist |
 | `--dry-run` | `false` | Preview what would change without making modifications |
+| `--changed-from` | | Path to an older version of `repos.yaml`. Selects only the repositories whose resolved configuration differs from that file, or that it does not declare; with positional arguments, only those in both. See [Selecting changed repositories](#selecting-changed-repositories) |
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |
 | `--force` | `false` | Allow scaffold ref downgrades |
@@ -1911,6 +1967,13 @@ Install specific repos:
 
 ```bash
 fullsend repos install acme/api acme/web
+```
+
+Install only the repos that the last change to `repos.yaml` affects (see [Selecting changed repositories](#selecting-changed-repositories)):
+
+```bash
+git show HEAD~1:repos.yaml > /tmp/repos.before.yaml
+fullsend repos install --changed-from /tmp/repos.before.yaml
 ```
 
 Declare a GitLab repo and install it:

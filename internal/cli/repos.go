@@ -422,6 +422,11 @@ type reposInstallConfig struct {
 	reactivateSchedules bool
 	gitlabToken         string
 
+	// changedFrom is the path of an older repos.yaml; install then selects
+	// only the repositories whose effective configuration differs from it
+	// (#10532). A one-run control: never persisted.
+	changedFrom string
+
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
 	inferenceProject       string
@@ -528,6 +533,18 @@ status select the same way. For example:
 When no repos are specified, all manifest repos are converged. Credentials
 are required only for the forges of the selected repos.
 
+--changed-from <older repos.yaml> selects only the repositories whose
+effective configuration differs between that file and the manifest, or that
+the older file does not declare; with positional arguments, only those in
+both. Both files are validated and each repository is resolved in each file
+the way install resolves it (entry, glob entry, forge section, defaults,
+fullsend_ref, config_base), so a change to defaults or a glob entry selects
+only the repositories whose resolved value changes. Repositories removed
+from the manifest are not selected (use 'repos uninstall'). When nothing is
+selected, install says so and exits 0 without a forge call. Organizations
+are listed only when a glob entry's repositories may resolve differently.
+Dry run selects the same way.
+
 Every selected repo must resolve an inference authentication method
 (inference.auth: vertex-wif, openai-api-key or openai-wif, or a list mixing
 them) from its manifest entry, its forge section, or defaults; there is no
@@ -621,7 +638,11 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
   fullsend repos install acme/api --vertex-project my-gcp-project
 
   # Converge every declared repository
-  fullsend repos install`,
+  fullsend repos install
+
+  # Converge only the repositories the last commit to repos.yaml changed
+  git show HEAD~1:repos.yaml > /tmp/repos.before.yaml
+  fullsend repos install --changed-from /tmp/repos.before.yaml`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.repoFilter = args
@@ -636,6 +657,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
+	cmd.Flags().StringVar(&opts.changedFrom, "changed-from", "", "path to an older version of repos.yaml; select only the repositories whose resolved configuration differs from it, or that it does not declare (intersected with any positional repositories)")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -738,6 +760,33 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
+
+	// The factory creates each forge client lazily, on its first use.
+	var clients repos.ForgeClientFactory
+	switch {
+	case opts.testFactory != nil:
+		clients = opts.testFactory
+	case opts.testClient != nil:
+		clients = newSingleClientFactory(opts.testClient)
+	default:
+		clients = newForgeClientFactory(opts.gitlabToken, manifest)
+	}
+
+	// --changed-from narrows the selection to the repositories whose
+	// effective configuration changed (#10532) before anything else reads
+	// the forge, so live install and dry run converge the same repositories
+	// and an empty selection ends here with no forge call.
+	if opts.changedFrom != "" {
+		narrowed, err := selectChangedRepos(ctx, opts, manifest, clients, printer)
+		if err != nil {
+			return err
+		}
+		if narrowed == nil {
+			return nil
+		}
+		opts = narrowed
+	}
+
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
 	ctx = repos.WithGitLabPipelineVarOptIns(ctx, manifest)
@@ -783,16 +832,6 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// manifest or forge write.
 	if err := requireDeclaredSelections(manifest, opts.repoFilter); err != nil {
 		return err
-	}
-
-	var clients repos.ForgeClientFactory
-	switch {
-	case opts.testFactory != nil:
-		clients = opts.testFactory
-	case opts.testClient != nil:
-		clients = newSingleClientFactory(opts.testClient)
-	default:
-		clients = newForgeClientFactory(opts.gitlabToken, manifest)
 	}
 
 	// Every selector must also match a declared repository once glob
@@ -2068,6 +2107,43 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 		}
 	}
 	return trailers, nil
+}
+
+// selectChangedRepos loads and validates the older manifest named by
+// --changed-from and returns opts with the repository selection narrowed
+// to the repositories whose effective configuration changed (#10532),
+// intersected with the positional selection, which is checked against the
+// manifest first as install checks it. It returns nil, after saying so,
+// when nothing changed: install then ends with no forge call.
+func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest *repos.Manifest, clients repos.ForgeClientFactory, printer *ui.Printer) (*reposInstallConfig, error) {
+	printer.StepStart(fmt.Sprintf("Comparing with %s", opts.changedFrom))
+	before, err := repos.LoadManifest(ctx, opts.changedFrom)
+	if err != nil {
+		return nil, fmt.Errorf("loading --changed-from manifest: %w", err)
+	}
+	if err := before.Validate(); err != nil {
+		return nil, fmt.Errorf("--changed-from manifest validation failed: %w", err)
+	}
+	sel, err := manifest.SplitForgejoSelectors(opts.repoFilter)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDeclaredSelections(manifest, sel.Rest); err != nil {
+		return nil, err
+	}
+	selected, err := repos.ChangedRepoSelectors(ctx, before, manifest, clients, opts.repoFilter)
+	if err != nil {
+		return nil, fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
+	}
+	if len(selected) == 0 {
+		printer.StepDone(fmt.Sprintf("No repository configuration changed since %s; nothing to install", opts.changedFrom))
+		return nil, nil
+	}
+	printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
+		len(selected), opts.changedFrom, strings.Join(selected, ", ")))
+	narrowed := *opts
+	narrowed.repoFilter = selected
+	return &narrowed, nil
 }
 
 // requireDeclaredSelections rejects positional repository selections that

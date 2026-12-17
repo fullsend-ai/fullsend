@@ -1,0 +1,203 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/repos"
+)
+
+// changedFromFactory counts forge client requests. With no client it fails
+// every request, so a test can prove install made no forge call.
+type changedFromFactory struct {
+	client forge.Client
+
+	mu    sync.Mutex
+	calls int
+}
+
+func (f *changedFromFactory) ConfigFor(forgeName string) (repos.ForgeConfig, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	if f.client == nil {
+		return repos.ForgeConfig{}, errors.New("unexpected forge access")
+	}
+	return newSingleClientFactory(f.client).ConfigFor(forgeName)
+}
+
+func (f *changedFromFactory) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+const changedFromManifestYAML = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+    - name: acme/web
+`
+
+// changedFromAfterYAML changes only acme/web.
+var changedFromAfterYAML = strings.Replace(changedFromManifestYAML, "    - name: acme/web\n",
+	"    - name: acme/web\n      config:\n        kill_switch: true\n", 1)
+
+func writeChangedFromManifests(t *testing.T, before, after string) (beforePath, afterPath string) {
+	t.Helper()
+	afterPath = writeTestManifest(t, after)
+	beforePath = filepath.Join(t.TempDir(), "repos.before.yaml")
+	require.NoError(t, os.WriteFile(beforePath, []byte(before), 0o644))
+	return beforePath, afterPath
+}
+
+func TestReposInstallCmd_ChangedFromFlag(t *testing.T) {
+	flag := newReposInstallCmd().Flags().Lookup("changed-from")
+	require.NotNil(t, flag)
+	assert.Equal(t, "", flag.DefValue)
+}
+
+func TestRunReposInstall_ChangedFromNoChangeMakesNoForgeCall(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		t.Run(map[bool]string{true: "dry-run", false: "live"}[dryRun], func(t *testing.T) {
+			beforePath, afterPath := writeChangedFromManifests(t, changedFromManifestYAML, changedFromManifestYAML)
+			clients := &changedFromFactory{}
+			var err error
+			out := captureStdout(t, func() {
+				err = runReposInstall(context.Background(), &reposInstallConfig{
+					manifest:    afterPath,
+					changedFrom: beforePath,
+					dryRun:      dryRun,
+					concurrency: 4,
+					testFactory: clients,
+				})
+			})
+			require.NoError(t, err)
+			assert.Contains(t, out, "No repository configuration changed since "+beforePath+"; nothing to install")
+			assert.Zero(t, clients.count(), "an empty selection makes no forge call")
+		})
+	}
+}
+
+func TestRunReposInstall_ChangedFromSelectsOnlyChangedRepos(t *testing.T) {
+	selections := make(map[bool]string)
+	for _, dryRun := range []bool{true, false} {
+		beforePath, afterPath := writeChangedFromManifests(t, changedFromManifestYAML, changedFromAfterYAML)
+		fc := newInstallFakeClient("acme/api", "acme/web")
+		var err error
+		out := captureStdout(t, func() {
+			err = runReposInstall(context.Background(), &reposInstallConfig{
+				manifest:               afterPath,
+				changedFrom:            beforePath,
+				dryRun:                 dryRun,
+				direct:                 true,
+				concurrency:            4,
+				inferenceProject:       "inf-proj",
+				inferenceProjectNumber: "123456789",
+				testClient:             fc,
+			})
+		})
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "Selected 1 repositories whose configuration changed since "+beforePath+": acme/web")
+		assert.Contains(t, out, "[acme/web]")
+		assert.NotContains(t, out, "[acme/api]", "an unchanged repository is not converged")
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "Selected 1 repositories") {
+				selections[dryRun] = strings.Replace(line, beforePath, "<before>", 1)
+			}
+		}
+	}
+	assert.Equal(t, selections[true], selections[false], "dry run and live install select the same repositories")
+}
+
+func TestRunReposInstall_ChangedFromIntersectsPositionalRepos(t *testing.T) {
+	beforePath, afterPath := writeChangedFromManifests(t, changedFromManifestYAML, changedFromAfterYAML)
+	clients := &changedFromFactory{}
+	var err error
+	out := captureStdout(t, func() {
+		err = runReposInstall(context.Background(), &reposInstallConfig{
+			manifest:    afterPath,
+			changedFrom: beforePath,
+			repoFilter:  []string{"acme/api"},
+			dryRun:      true,
+			concurrency: 4,
+			testFactory: clients,
+		})
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out, "nothing to install")
+	assert.Zero(t, clients.count())
+}
+
+func TestRunReposInstall_ChangedFromErrorsBeforeForgeAccess(t *testing.T) {
+	tests := []struct {
+		name    string
+		before  string
+		missing bool
+		filter  []string
+		wantErr string
+	}{
+		{name: "missing file", missing: true, wantErr: "loading --changed-from manifest"},
+		{name: "unparsable file", before: "version: [", wantErr: "loading --changed-from manifest"},
+		{name: "invalid file", before: strings.Replace(changedFromManifestYAML, "version: 1", "version: 2", 1), wantErr: "--changed-from manifest validation failed"},
+		{name: "undeclared positional repository", before: changedFromManifestYAML, filter: []string{"acme/missing"}, wantErr: "not declared in repos.yaml: acme/missing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			beforePath, afterPath := writeChangedFromManifests(t, tt.before, changedFromAfterYAML)
+			if tt.missing {
+				require.NoError(t, os.Remove(beforePath))
+			}
+			clients := &changedFromFactory{}
+			var err error
+			captureStdout(t, func() {
+				err = runReposInstall(context.Background(), &reposInstallConfig{
+					manifest:    afterPath,
+					changedFrom: beforePath,
+					repoFilter:  tt.filter,
+					dryRun:      true,
+					concurrency: 4,
+					testFactory: clients,
+				})
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Zero(t, clients.count())
+		})
+	}
+}
+
+func TestRunReposInstall_ChangedFromGlobListingError(t *testing.T) {
+	before := strings.Replace(changedFromManifestYAML, "    - name: acme/web\n", "    - name: tools/*\n", 1)
+	after := strings.Replace(before, "    - name: tools/*\n", "    - name: tools/*\n      vendor: true\n", 1)
+	beforePath, afterPath := writeChangedFromManifests(t, before, after)
+	fc := forge.NewFakeClient()
+	fc.Errors["ListOrgRepos"] = errors.New("listing unavailable")
+	var err error
+	captureStdout(t, func() {
+		err = runReposInstall(context.Background(), &reposInstallConfig{
+			manifest:    afterPath,
+			changedFrom: beforePath,
+			dryRun:      true,
+			concurrency: 4,
+			testClient:  fc,
+		})
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "selecting the repositories changed since")
+	assert.Contains(t, err.Error(), "listing unavailable")
+}
