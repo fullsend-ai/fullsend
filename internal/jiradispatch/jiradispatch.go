@@ -18,12 +18,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -138,28 +140,97 @@ type EventPipelineDispatcher interface {
 // record's agent.
 type GitLabDispatcher struct {
 	Poller EventPipelineDispatcher
+
+	// CreationLimitWait is how long to wait after GitLab's pipeline
+	// creation limit before trying the record again (default: 1m). The
+	// limit counts the pipelines a project creates per minute (25 on
+	// GitLab.com), so a minute lets it reset.
+	CreationLimitWait time.Duration
 }
 
-// Dispatch implements jirapoll.RecordDispatcher.
+var _ jirapoll.DeadlineDispatcher = GitLabDispatcher{}
+
+// DefaultCreationLimitWait is GitLabDispatcher's default CreationLimitWait.
+const DefaultCreationLimitWait = time.Minute
+
+// Dispatch implements jirapoll.RecordDispatcher. It is DispatchBy with
+// ctx's deadline, if any, as the dispatch deadline.
 func (d GitLabDispatcher) Dispatch(ctx context.Context, record jirapoll.DispatchRecord) error {
-	var payload struct {
-		NormalizedEvent json.RawMessage `json:"_normalized_event"`
-	}
-	if err := json.Unmarshal([]byte(record.EventPayload), &payload); err != nil {
-		return fmt.Errorf("parse event payload for %s: %w", record.Agent, err)
-	}
-	if len(payload.NormalizedEvent) == 0 {
-		return fmt.Errorf("event payload for %s has no _normalized_event", record.Agent)
-	}
-	event, err := normevent.ParseJSON(payload.NormalizedEvent)
+	deadline, _ := ctx.Deadline()
+	return d.DispatchBy(ctx, deadline, record)
+}
+
+// DispatchBy implements jirapoll.DeadlineDispatcher. Preflight reads, retry
+// waits and the start of each create are bounded by deadline (zero for
+// none); a create GitLab has already received finishes under ctx and the
+// HTTP client's timeout, so its acknowledgement is not lost.
+//
+// When GitLab refuses the create with its pipeline creation limit (HTTP
+// 400, see gitlab.IsPipelineCreationLimit), DispatchBy waits
+// CreationLimitWait and tries the same record again, for as long as the
+// wait ends before deadline. Otherwise, or without a deadline, it wraps
+// jirapoll.ErrStopDispatch, so the poll stops sending for the cycle and the
+// issue is sent again from its first record in the next cycle. A 400 that
+// is not recognized as the creation limit fails only this record.
+func (d GitLabDispatcher) DispatchBy(ctx context.Context, deadline time.Time, record jirapoll.DispatchRecord) error {
+	event, err := recordEvent(record)
 	if err != nil {
-		return fmt.Errorf("event payload for %s: %w", record.Agent, err)
+		return err
 	}
-	err = d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	wait := d.CreationLimitWait
+	if wait <= 0 {
+		wait = DefaultCreationLimitWait
+	}
+	for {
+		err = d.dispatchEvent(ctx, deadline, record.Agent, event)
+		if !gitlab.IsPipelineCreationLimit(err) {
+			break
+		}
+		if deadline.IsZero() || !time.Now().Add(wait).Before(deadline) {
+			return fmt.Errorf("%w: GitLab's pipeline creation limit would not reset before the dispatch deadline: %w", jirapoll.ErrStopDispatch, err)
+		}
+		log.Printf("GitLab's pipeline creation limit was reached dispatching %s; waiting %s before trying it again", record.Agent, wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: waiting out GitLab's pipeline creation limit: %w", jirapoll.ErrStopDispatch, ctx.Err())
+		}
+	}
 	if errors.Is(err, dispatch.ErrTransportBudget) {
 		return fmt.Errorf("%w: %w", jirapoll.ErrDiscardRecord, err)
 	}
 	return err
+}
+
+// dispatchEvent starts the agent pipeline for event with deadline applied.
+func (d GitLabDispatcher) dispatchEvent(ctx context.Context, deadline time.Time, agent string, event *normevent.Event) error {
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = gitlab.WithPipelineDispatchDeadline(ctx, deadline)
+		defer cancel()
+	}
+	return d.Poller.DispatchJiraEvent(ctx, agent, event)
+}
+
+// recordEvent recovers the normalized event embedded in record's
+// event_payload.
+func recordEvent(record jirapoll.DispatchRecord) (*normevent.Event, error) {
+	var payload struct {
+		NormalizedEvent json.RawMessage `json:"_normalized_event"`
+	}
+	if err := json.Unmarshal([]byte(record.EventPayload), &payload); err != nil {
+		return nil, fmt.Errorf("parse event payload for %s: %w", record.Agent, err)
+	}
+	if len(payload.NormalizedEvent) == 0 {
+		return nil, fmt.Errorf("event payload for %s has no _normalized_event", record.Agent)
+	}
+	event, err := normevent.ParseJSON(payload.NormalizedEvent)
+	if err != nil {
+		return nil, fmt.Errorf("event payload for %s: %w", record.Agent, err)
+	}
+	return event, nil
 }
 
 // WorkflowDispatcher is the GitHub dispatch surface the record dispatcher
