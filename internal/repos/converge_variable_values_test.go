@@ -52,6 +52,26 @@ func TestConvergeVariables_CurrentAndNewValues(t *testing.T) {
 	}
 }
 
+func TestConvergeVariables_OmitsSensitiveValuesFromReport(t *testing.T) {
+	components := []ComponentStatus{
+		{Name: "var:" + forge.VarReviewClientID, Present: true, ActualSensitive: true, Actual: "old-masked", Expected: "new-masked"},
+		{Name: "var:" + forge.VarGCPServiceAccount, Present: true, Actual: "old-identity", Expected: "new-identity"},
+	}
+	for _, dryRun := range []bool{true, false} {
+		fc := newFakeClientForBatch("acme/api")
+		resolved := ResolvedConfig{Owner: "acme", Repo: "api", ForgeConfig: ForgeConfig{Client: fc}}
+		actions := convergeVariables(context.Background(), resolved, components, dryRun, noopProgress)
+		require.Len(t, actions, len(components))
+		for i, a := range actions {
+			assert.Equal(t, "update", a.Action)
+			assert.Nil(t, a.Current, "dryRun=%v component=%s", dryRun, a.Component)
+			assert.Nil(t, a.New, "dryRun=%v component=%s", dryRun, a.Component)
+			assert.NotContains(t, a.Detail, components[i].Actual)
+			assert.NotContains(t, a.Detail, components[i].Expected)
+		}
+	}
+}
+
 // TestConvergeSecrets_RegionActionCarriesNewWithoutCurrent verifies that the
 // FULLSEND_GCP_REGION action planned or written next to the Vertex
 // credentials carries the region as New and no Current, in dry-run and in

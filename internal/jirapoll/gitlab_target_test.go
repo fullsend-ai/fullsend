@@ -71,30 +71,10 @@ func (m *repoCapturingMatcher) Match(_ context.Context, event *normevent.Event) 
 	}}, nil
 }
 
-// seedSlashCommandIssues adds one issue with a fresh /fs-triage comment from
-// a Developers member for each key.
-func seedSlashCommandIssues(mc *mockClient, keys ...string) {
-	now := time.Now().Truncate(time.Second)
-	mc.roleMembership = map[string]string{"dev-account": "Developers"}
-	for i, key := range keys {
-		mc.searchResult = append(mc.searchResult, jira.Issue{
-			ID:  "1000" + string(rune('1'+i)),
-			Key: key,
-			Fields: jira.IssueFields{
-				Labels:   []string{},
-				Reporter: jira.User{AccountID: "reporter-id"},
-				// Created before the first-poll backfill window, so only
-				// the comment (not an "opened" event) is detected.
-				Created: now.Add(-48 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
-			},
-		})
-		mc.comments[key] = []jira.Comment{{
-			ID:      "5000" + string(rune('1'+i)),
-			Body:    "/fs-triage",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
-		}}
-	}
+// seedTriageLabelIssues adds one issue with a fresh triage label add from a
+// Developers member for each key.
+func seedTriageLabelIssues(mc *mockClient, keys ...string) {
+	seedLabeledTriageLabelIssues(mc, keys, nil)
 }
 
 func gitlabTargetOptions(d RecordDispatcher) Options {
@@ -110,7 +90,7 @@ func gitlabTargetOptions(d RecordDispatcher) Options {
 
 func TestRunGitLabTarget_DispatchesAndCommitsCheckpoints(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	matcher := &repoCapturingMatcher{}
 	d := &recordingDispatcher{}
 	p := newTestPoller(mc, matcher, gitlabTargetOptions(d))
@@ -143,7 +123,7 @@ func TestRunGitLabTarget_DispatchesAndCommitsCheckpoints(t *testing.T) {
 // untouched, so the next cycle retries it, while other issues advance.
 func TestRunGitLabTarget_FailedDispatchKeepsCheckpoint(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	d := &recordingDispatcher{failFor: map[string]bool{"PROJ-2": true}}
 	p := newTestPoller(mc, &repoCapturingMatcher{}, gitlabTargetOptions(d))
 
@@ -172,15 +152,20 @@ func TestRunGitLabTarget_FailedDispatchKeepsCheckpoint(t *testing.T) {
 // (TestRunGitLabTarget_FailedDispatchKeepsCheckpoint).
 func TestRunGitLabTarget_TransportBudgetRefusalAdvancesCheckpoint(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	d := &recordingDispatcher{refuseFor: map[string]bool{"PROJ-2": true}}
-	p := newTestPoller(mc, &repoCapturingMatcher{}, gitlabTargetOptions(d))
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	d := &recordingDispatcher{errFor: func(record DispatchRecord) error {
+		if err := refuseCode(record); err != nil {
+			return fmt.Errorf("%w: %w", ErrDiscardRecord, err)
+		}
+		return nil
+	}}
+	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-2": true}}, gitlabTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v, want a clean cycle: the refusal is permanent, not retried", err)
 	}
-	if len(d.dispatched) != 2 {
-		t.Fatalf("dispatched %d records, want 2", len(d.dispatched))
+	if len(d.dispatched) != 3 || d.dispatched[2].StatusNumber != "PROJ-2" || d.dispatched[2].Agent != "triage" {
+		t.Fatalf("attempted %v, want PROJ-2's triage record sent after its code record was refused", sentKeys(d.dispatched))
 	}
 
 	ctx := context.Background()
@@ -216,9 +201,9 @@ func (m *labelTriggerMatcher) Match(_ context.Context, event *normevent.Event) (
 	return nil, nil
 }
 
-// seedLabeledSlashCommandIssues seeds one issue per key with a fresh
-// /fs-triage comment from a Developers member, carrying the given labels.
-func seedLabeledSlashCommandIssues(mc *mockClient, keys []string, labels map[string][]string) {
+// seedLabeledTriageLabelIssues seeds one issue per key with a fresh triage
+// label add from a Developers member, carrying the given labels.
+func seedLabeledTriageLabelIssues(mc *mockClient, keys []string, labels map[string][]string) {
 	now := time.Now().Truncate(time.Second)
 	mc.roleMembership = map[string]string{"dev-account": "Developers"}
 	for i, key := range keys {
@@ -229,16 +214,13 @@ func seedLabeledSlashCommandIssues(mc *mockClient, keys []string, labels map[str
 				Labels:   labels[key],
 				Reporter: jira.User{AccountID: "reporter-id"},
 				// Created before the first-poll backfill window, so only
-				// the comment (not an "opened" event) is detected.
+				// the label add (not an "opened" event) is detected.
 				Created: now.Add(-48 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 			},
 		})
-		mc.comments[key] = []jira.Comment{{
-			ID:      "5000" + string(rune('1'+i)),
-			Body:    "/fs-triage",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
-		}}
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("5000"+string(rune('1'+i)), jira.User{AccountID: "dev-account", AccountType: "atlassian"}, now, "ready-for-triage"),
+		}
 	}
 }
 
@@ -258,7 +240,7 @@ func TestRunGitLabTarget_LabelsBoundBeforeTriggerMatch(t *testing.T) {
 		overLabels = append(overLabels, pad)
 	}
 	overLabels = append(overLabels, "ready-to-code")
-	seedLabeledSlashCommandIssues(mc, []string{"PROJ-1", "PROJ-2"}, map[string][]string{
+	seedLabeledTriageLabelIssues(mc, []string{"PROJ-1", "PROJ-2"}, map[string][]string{
 		"PROJ-1": overLabels,
 		"PROJ-2": {"ready-to-code"},
 	})
@@ -352,7 +334,7 @@ func (d *validatingDispatcher) Dispatch(_ context.Context, record DispatchRecord
 // the cycle.
 func TestRunGitLabTarget_InvalidEventSkipped(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	mc.searchResult[0].ID = "not-a-number"
 	d := &validatingDispatcher{}
 	p := newTestPoller(mc, embeddingMatcher{}, gitlabTargetOptions(d))
@@ -364,7 +346,7 @@ func TestRunGitLabTarget_InvalidEventSkipped(t *testing.T) {
 	if len(d.events) != 1 || d.events[0].Entity.Key != "PROJ-2" {
 		t.Fatalf("dispatched %v, want only PROJ-2", d.events)
 	}
-	if !strings.Contains(logBuf.String(), "WARNING: skipping event comment-50001 for issue PROJ-1") {
+	if !strings.Contains(logBuf.String(), "WARNING: skipping event label-PROJ-1-ready-for-triage-added-") {
 		t.Errorf("log = %q, want the skip warning for PROJ-1", logBuf.String())
 	}
 	for _, key := range []string{"PROJ-1", "PROJ-2"} {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -87,6 +88,15 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.IssueTimeLimit <= 0 {
 		opts.IssueTimeLimit = 2 * time.Minute
 	}
+	if opts.RemoveLabelTimeout <= 0 {
+		opts.RemoveLabelTimeout = 15 * time.Second
+	}
+	if opts.RemoveLabelsTimeout <= 0 {
+		opts.RemoveLabelsTimeout = time.Minute
+	}
+	if opts.TargetForge == TargetForgeGitLab && opts.DispatchTimeLimit <= 0 {
+		opts.DispatchTimeLimit = 5 * time.Minute
+	}
 	return &Poller{
 		client:      client,
 		matcher:     matcher,
@@ -101,11 +111,12 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 func (p *Poller) Run(ctx context.Context) error {
 	// Reading (the preflight, the search, the activity filter and every
 	// issue) must finish within CycleTimeLimit of the cycle's start, and
-	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
-	// dispatch and checkpoint commit after it use ctx, so they get the rest
-	// of the job's time.
+	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). Handing
+	// the records to the GitLab output driver has its own DispatchTimeLimit
+	// (see Step 4). Direct GitHub dispatch and the checkpoint commit use ctx.
 	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
+	readEnd, _ := readCtx.Deadline()
 
 	p.dispatches = nil
 	p.eventsSeen, p.eventsInvalid, p.eventsMatchErrors = 0, 0, 0
@@ -198,7 +209,10 @@ func (p *Poller) Run(ctx context.Context) error {
 	var pending []pendingCheckpoint
 	var failed int
 	var withCredential []string // held issues, each with the credential its records hold
+	var recordErrors []error
+	budgetChecker, _ := p.opts.Dispatcher.(RecordBudgetChecker)
 	batchSize := matrixEnvelopeSize
+reading:
 	for i, issue := range active {
 		if readCtx.Err() != nil {
 			if ctx.Err() == nil {
@@ -257,6 +271,19 @@ func (p *Poller) Run(ctx context.Context) error {
 			continue
 		}
 
+		// Check the complete issue before admitting any of its records.
+		// A corrected label list can make the original request fit next cycle.
+		if budgetChecker != nil {
+			for _, record := range pc.records {
+				if err := budgetChecker.CheckRecordBudget(record); err != nil {
+					hold := fmt.Errorf("holding %s: %w (none of its records were sent and its lastCheck was not advanced)", issue.Key, err)
+					log.Printf("WARNING: %v", hold)
+					recordErrors = append(recordErrors, hold)
+					continue reading
+				}
+			}
+		}
+
 		// All of an issue's records go out in the same cycle. An issue
 		// that does not fit in the room left waits for the next cycle,
 		// and so do the issues behind it: the cycle does not skip ahead
@@ -291,7 +318,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// was finished is dispatched and committed below, and the rest waits
 	// (ADR 0085, Decision item 3). A held issue fails the cycle at the end
 	// instead, with an error that names it.
-	if failed > 0 && len(pending) == 0 && len(withCredential) == 0 {
+	if failed > 0 && len(pending) == 0 && len(withCredential) == 0 && len(recordErrors) == 0 {
 		if failed == len(active) {
 			return fmt.Errorf("all %d active issues failed to process", failed)
 		}
@@ -319,39 +346,79 @@ func (p *Poller) Run(ctx context.Context) error {
 	// dispatched again. A failure that wraps ErrStopDispatch also leaves
 	// untouched the checkpoint of every later issue with records, as none
 	// of them is sent this cycle.
-	var dispatchErrors, refused int
-	var firstDispatchErr, firstRefusal error
+	//
+	// GitLab retries general API throttling (429) with Retry-After. Bound
+	// those waits and preflight reads, but let an in-flight pipeline POST
+	// finish so a late success can still advance lastCheck. After the first
+	// success an issue gets twice the initial budget, measured from the
+	// same start. An unfinished issue can replay earlier successes on retry.
+	// GitLab's separate pipeline creation limit (400) stops this cycle.
+	var dispatchErrors, dispatchedIssues, waitingIssues int
+	var firstDispatchErr error
 	if p.opts.Dispatcher != nil {
+		dispatchCtx, hardCtx := ctx, ctx
+		if p.opts.TargetForge == TargetForgeGitLab {
+			var cancelDispatch, cancelHard context.CancelFunc
+			dispatchCtx, cancelDispatch = gitlab.WithPipelineDispatchTimeout(ctx, p.opts.DispatchTimeLimit)
+			defer cancelDispatch()
+			hardCtx, cancelHard = gitlab.WithPipelineDispatchTimeout(ctx, 2*p.opts.DispatchTimeLimit)
+			defer cancelHard()
+		}
+		// limitReached reports whether a time limit, not the caller,
+		// ended c.
+		limitReached := func(c context.Context) bool { return c.Err() != nil && ctx.Err() == nil }
+		// waitFrom leaves pending[i] and the issues after it with records
+		// not fully dispatched; their checkpoints are not committed.
+		waitFrom := func(i int) {
+			for j := i; j < len(pending); j++ {
+				if len(pending[j].records) > 0 {
+					pending[j].dispatchFailed = true
+					waitingIssues++
+				}
+			}
+		}
 	sending:
 		for i := range pending {
+			if len(pending[i].records) == 0 {
+				continue
+			}
+			sent := false // a record of this issue was dispatched
 			for _, record := range pending[i].records {
-				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
-					if errors.Is(err, dispatch.ErrTransportBudget) {
-						// The refusal is deterministic — the same
-						// record re-marshals to the same oversized
-						// payload — so a retry can never succeed: the
-						// refused record never holds the issue's
-						// checkpoint back. The checkpoint still waits
-						// for the issue's other records: a sibling
-						// record that fails ordinarily keeps the
-						// checkpoint (see dispatchFailed below), and
-						// the next cycle re-detects — and re-refuses —
-						// the refused record until that sibling
-						// succeeds.
-						log.Printf("WARNING: dispatching %s for %s: %v (the refused record never holds back lastCheck, which advances once the issue's other records dispatch; the transport-budget refusal is permanent)", record.Agent, pending[i].issueKey, err)
-						refused++
-						if firstRefusal == nil {
-							firstRefusal = err
-						}
+				// An issue in progress is bound by the hard limit.
+				recordCtx := dispatchCtx
+				if sent {
+					recordCtx = hardCtx
+				}
+				if limitReached(recordCtx) {
+					waitFrom(i)
+					break sending
+				}
+				if err := p.opts.Dispatcher.Dispatch(recordCtx, record); err != nil {
+					if p.opts.TargetForge == TargetForgeGitLab && gitlab.IsPipelineCreationLimit(err) {
+						err = fmt.Errorf("%w: %w", ErrStopDispatch, err)
+					} else if limitReached(recordCtx) && errors.Is(err, context.DeadlineExceeded) {
+						waitFrom(i)
+						break sending
+					}
+					stop := errors.Is(err, ErrStopDispatch)
+					budgetRefused := errors.Is(err, dispatch.ErrTransportBudget)
+					if !stop && errors.Is(err, ErrDiscardRecord) {
+						log.Printf("WARNING: dispatching %s for %s: %v (record permanently refused; lastCheck advances once the issue's other records dispatch)", record.Agent, pending[i].issueKey, err)
 						continue
 					}
-					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
 					pending[i].dispatchFailed = true
+					if budgetRefused && !stop {
+						hold := fmt.Errorf("dispatching %s for %s: %w (lastCheck not advanced; the rest of the issue's records were not sent)", record.Agent, pending[i].issueKey, err)
+						log.Printf("WARNING: %v", hold)
+						recordErrors = append(recordErrors, hold)
+						break
+					}
+					log.Printf("WARNING: dispatching %s for %s: %v (lastCheck not advanced; the issue is retried next cycle)", record.Agent, pending[i].issueKey, err)
 					dispatchErrors++
 					if firstDispatchErr == nil {
 						firstDispatchErr = err
 					}
-					if errors.Is(err, ErrStopDispatch) {
+					if stop {
 						// The issues not reached keep their lastCheck. An
 						// issue without records has nothing to send, so its
 						// checkpoint still commits.
@@ -365,7 +432,14 @@ func (p *Poller) Run(ctx context.Context) error {
 					}
 					break
 				}
+				sent = true
 			}
+			if !pending[i].dispatchFailed {
+				dispatchedIssues++
+			}
+		}
+		if waitingIssues > 0 {
+			log.Printf("WARNING: the %s dispatch time limit was reached with the records of %d issue(s) not dispatched; their lastCheck was not advanced, so they wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues)
 		}
 	} else if len(p.dispatches) > 0 {
 		log.Printf("WARNING: committing checkpoints for %d dispatch(es) not yet confirmed as scheduled downstream; see KNOWN LIMITATION note in Run", len(p.dispatches))
@@ -394,10 +468,10 @@ func (p *Poller) Run(ctx context.Context) error {
 	// validation failures because an event whose Match call errors is
 	// dropped just as silently.
 	// A held issue's events are not counted, so the error names it here too.
-	var holdErr error
 	if len(withCredential) > 0 {
-		holdErr = fmt.Errorf("held %d issue(s) whose dispatch records contain a Jira credential: %s; none of their records were sent and their lastCheck was not advanced", len(withCredential), strings.Join(withCredential, ", "))
+		recordErrors = append(recordErrors, fmt.Errorf("held %d issue(s) whose dispatch records contain a Jira credential: %s; none of their records were sent and their lastCheck was not advanced", len(withCredential), strings.Join(withCredential, ", ")))
 	}
+	holdErr := errors.Join(recordErrors...)
 	dropped := p.eventsInvalid + p.eventsMatchErrors
 	if dropped > 0 && dropped == p.eventsSeen {
 		if p.eventsMatchErrors == 0 {
@@ -413,6 +487,7 @@ func (p *Poller) Run(ctx context.Context) error {
 	// the next cycle re-detects the same activity and emits duplicates,
 	// which should not masquerade as a clean run.
 	var advanceErrors, advanceAttempts int
+	var committed []pendingCheckpoint
 	for _, pc := range pending {
 		if pc.t.IsZero() || pc.dispatchFailed {
 			continue
@@ -421,8 +496,15 @@ func (p *Poller) Run(ctx context.Context) error {
 		if err := p.advanceLastCheck(ctx, pc.issueKey, pc.t); err != nil {
 			log.Printf("WARNING: advancing lastCheck for %s: %v", pc.issueKey, err)
 			advanceErrors++
+			continue
 		}
+		committed = append(committed, pc)
 	}
+	// The removals stop RemoveLabelsTimeout after the reading budget at the
+	// latest, so they take at most that much of the time ADR 0085 leaves the
+	// poll job after reading, and none of it once sending the records and
+	// committing the checkpoints have used it.
+	p.removeRefusedLabels(ctx, committed, readEnd.Add(p.opts.RemoveLabelsTimeout))
 
 	log.Printf("poll complete: %d candidates, %d active, %d served, %d dispatches",
 		len(candidates), len(active), len(pending), len(p.dispatches))
@@ -434,10 +516,12 @@ func (p *Poller) Run(ctx context.Context) error {
 	if holdErr != nil {
 		errs = append(errs, holdErr)
 	}
-	// GitLab keeps a refused record's run green; on GitHub the refusal
-	// fails it, so the lost request is seen.
-	if refused > 0 && p.opts.TargetForge != TargetForgeGitLab {
-		errs = append(errs, fmt.Errorf("%d dispatch record(s) exceeded the transport budget and were not sent; a refused record never holds back its issue's lastCheck, so it is dropped once that lastCheck advances: %w", refused, firstRefusal))
+	// Reaching the dispatch time limit is not a failure by itself: what was
+	// dispatched is committed and the rest waits. A cycle that dispatched no
+	// issue's records before the limit made no progress, which shows as a
+	// failed run, as when every issue read fails.
+	if waitingIssues > 0 && dispatchedIssues == 0 {
+		errs = append(errs, fmt.Errorf("the %s dispatch time limit was reached before the records of any issue were dispatched; the %d issue(s) with records wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues))
 	}
 	if advanceErrors > 0 {
 		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))
@@ -505,7 +589,7 @@ type pendingCheckpoint struct {
 	issueKey       string
 	t              time.Time
 	records        []DispatchRecord
-	dispatchFailed bool // set when Options.Dispatcher failed one of records
+	dispatchFailed bool // set when Options.Dispatcher failed one of records, or the dispatch time limit left them undispatched
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not
@@ -515,6 +599,10 @@ type pendingCheckpoint struct {
 	eventsInvalid     int              // events skipped because they failed validation
 	eventsMatchErrors int              // events dropped because matcher.Match errored
 	unmatched         []unmatchedEvent // request-like events that matched no agent
+
+	// Label requests the matcher refused. Run removes their labels after
+	// it commits t, and not at all when it does not commit t.
+	refusedLabels []refusedLabel
 }
 
 // maxRolePriority is the highest value jira.RolePriority can return
@@ -870,18 +958,33 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 		return pc, nil
 	}
 
-	// Deduplicate.
+	// A later change by a bot or by fullsend itself supersedes a refused
+	// request, so record each label's last change before filtering events.
+	lastChange := lastLabelChangeIDs(result.events)
 	events := deduplicate(result.events)
 
 	// Filter bot events (app accounts, automation display names, and
 	// the authenticated poller account).
 	events = p.filterBotEvents(events)
 
+	// Drop comments. On Jira a person asks for an agent by adding a label
+	// (ADR 0096), so a comment starts nothing; dropping it here keeps it
+	// out of the per-issue cap below, where 100 comments could crowd out
+	// a label add of the same cycle, and out of the role lookups, where a
+	// failed lookup for a comment's actor would hold back the checkpoint.
+	// The checkpoint is result.maxSeen, which already covers the dropped
+	// comments' timestamps. They can be read again if the checkpoint is
+	// held, including when every remaining event fails validation or matching.
+	events = dropCommentEvents(events)
+	if len(events) == 0 {
+		return pc, nil
+	}
+
 	// Cap events dispatched per issue per cycle. A single issue should
 	// never legitimately produce this many routable events in one 5-minute
 	// cycle; a flood means either a rewound lastCheck replaying history
 	// (bounded to one backfill window by readLastCheck, but a busy issue
-	// can still hold many comments in that window) or a genuine bulk
+	// can still hold many changes in that window) or a genuine bulk
 	// import. Truncating with a loud WARNING bounds the blast radius —
 	// number of agent workflow runs, and thus Actions minutes / model
 	// spend / actions:write rate-limit pressure — an attacker or accident
@@ -962,11 +1065,13 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a label change)
-			// feeds the no-match warning; a comment matches no agent on
-			// Jira.
+			// Only an event that looks like a request (a label add)
+			// feeds the no-match warning.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
+				if lastChange[event.ChangedLabel] == event.ChangelogID {
+					p.noteRefusal(&pc, &ne, event.ChangelogID)
+				}
 			}
 			for _, record := range matched {
 				records = append(records, issueRecord{record: record, at: event.UpdatedAt, eventType: event.Type, labelAction: event.LabelAction})
@@ -1074,6 +1179,19 @@ func (p *Poller) filterBotEvents(events []JiraEvent) []JiraEvent {
 		filtered = append(filtered, event)
 	}
 	return filtered
+}
+
+// dropCommentEvents removes comment events, which start no agent on Jira
+// (ADR 0096). jiradispatch.Matcher keeps its own guard for direct callers.
+func dropCommentEvents(events []JiraEvent) []JiraEvent {
+	var kept []JiraEvent
+	for _, event := range events {
+		if event.Type == "comment_added" {
+			continue
+		}
+		kept = append(kept, event)
+	}
+	return kept
 }
 
 // WriteDispatchFile writes records to path as a dispatch file: a JSON array

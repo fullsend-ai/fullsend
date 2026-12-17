@@ -168,14 +168,14 @@ func (c slowClient) SetEntityProperty(ctx context.Context, issueKey, propKey str
 }
 
 // timeLimitPoller returns a poller over two issues, PROJ-1 then PROJ-2, each
-// with a fresh triage comment, and the fake clock its time limits run on.
+// with a fresh triage label, and the fake clock its time limits run on.
 // The poller reads the issues in that order.
 func timeLimitPoller(t *testing.T, mc *mockClient, slow map[string]bool, cycle, issue time.Duration) (*Poller, *fakeClock) {
 	now := time.Now().Truncate(time.Second)
 	if len(mc.searchResult) == 0 {
 		for n := 1; n <= 2; n++ {
 			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-			addTriageComment(mc, fmt.Sprintf("PROJ-%d", n), fmt.Sprintf("50%d", n), now.Add(-time.Minute))
+			addTriageLabel(mc, fmt.Sprintf("PROJ-%d", n), fmt.Sprintf("50%d", n), now.Add(-time.Minute))
 		}
 	}
 	clock := newFakeClock()
@@ -353,12 +353,11 @@ func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
 	annotations := captureAnnotations(t)
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	// Label additions, not comments: a label change counts as a request
-	// with or without ADR 0096, while a /fs- comment stops counting once
-	// Jira comments start nothing. PROJ-1's first label is matched and
-	// its second holds until the issue times out.
+	// Replace timeLimitPoller's labels with named ones the warning can be
+	// checked for. PROJ-1's first label is matched and its second holds
+	// until the issue times out.
 	now := time.Now().Truncate(time.Second)
-	mc.comments = map[string][]jira.Comment{}
+	mc.changelog = map[string][]jira.ChangelogEntry{}
 	addLabel := func(key, id, from, to string, at time.Time) {
 		mc.changelog[key] = append(mc.changelog[key], jira.ChangelogEntry{
 			ID:      id,
@@ -395,7 +394,7 @@ func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	addTriageLabel(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
 	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, clock: clock, slow: "10001"}
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -422,7 +421,7 @@ func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
 func TestRunTimedOutIssueDoesNotCountTowardAllDroppedGuard(t *testing.T) {
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	addTriageLabel(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
 	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, clock: clock, slow: "10001", failing: "10002"}
 	err := p.Run(context.Background())
 	if want := "all 1 events this cycle were dropped before dispatch (0 failed normalized-event validation, 1 failed matching)"; err == nil || !strings.Contains(err.Error(), want) {

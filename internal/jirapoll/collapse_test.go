@@ -208,31 +208,13 @@ func TestRun_CollapseIsPerIssue(t *testing.T) {
 	}
 }
 
-// Collapsed records take none of the issue's room under the per-issue
-// record cap: 82 comments with 3 records each (246) and 5 labels added at
-// once with 3 records each (15, collapsed to 3) fit in 250, so no record is
-// dropped.
+// Five of 254 records repeat an agent. Collapsing them first leaves
+// 249 records, so the per-issue record cap must not drop any.
 func TestProcessIssue_CollapsedRecordsDoNotCountAgainstCap(t *testing.T) {
 	logs := captureLog(t)
 	now := time.Now().Truncate(time.Second)
-	mc := newMockClient()
-	mc.roleMembership = map[string]string{"u1": "Developers"}
-	const comments = 82
-	for i := range comments {
-		mc.comments["PROJ-1"] = append(mc.comments["PROJ-1"], jira.Comment{
-			ID:      fmt.Sprintf("%d", i),
-			Body:    fmt.Sprintf("/fs-triage c%03d", i),
-			Created: now.Add(-time.Duration(i+1) * time.Minute).Format(jiraTimeLayout),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		})
-	}
-	mc.changelog["PROJ-1"] = []jira.ChangelogEntry{{
-		ID:      "100",
-		Created: now.Add(-time.Minute).Format(jiraTimeLayout),
-		Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		Items:   []jira.ChangeItem{{Field: "labels", ToString: "a b c d e"}},
-	}}
-	p := newTestPoller(mc, commentMatcher{agents: 3}, Options{
+	mc := cycleTestClient([]string{"records=249,pad=0", "records=5,pad=0"})
+	p := newTestPoller(mc, cycleMatcher{}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
@@ -241,16 +223,16 @@ func TestProcessIssue_CollapsedRecordsDoNotCountAgainstCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if want := comments*3 + 3; len(pc.records) != want {
+	if want := 249; len(pc.records) != want {
 		t.Fatalf("kept %d records, want %d", len(pc.records), want)
 	}
-	if want := comments*3 + 15; want <= maxRecordsPerIssue {
+	if want := 249 + 5; want <= maxRecordsPerIssue {
 		t.Fatalf("test setup: %d uncollapsed records would not reach the cap of %d", want, maxRecordsPerIssue)
 	}
 	if strings.Contains(logs.String(), "one issue contributes at most") {
 		t.Errorf("the per-issue cap dropped records:\n%s", logs.String())
 	}
-	if !strings.Contains(logs.String(), "agent-0 (4), agent-1 (4), agent-2 (4)") {
+	if !strings.Contains(logs.String(), "agent-0 (1), agent-1 (1), agent-2 (1), agent-3 (1), agent-4 (1)") {
 		t.Errorf("log does not name each collapsed agent:\n%s", logs.String())
 	}
 }

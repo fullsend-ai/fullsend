@@ -958,6 +958,9 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		},
 		"GetIssue":   func(fc *FakeClient) []any { return pack(fc.GetIssue(ctx, "o", "r", 1)) },
 		"CloseIssue": func(fc *FakeClient) []any { return pack(fc.CloseIssue(ctx, "o", "r", 1)) },
+		"CloseIssueWithReason": func(fc *FakeClient) []any {
+			return pack(fc.CloseIssueWithReason(ctx, "o", "r", 1, IssueCloseReasonNotPlanned))
+		},
 		"UpdateIssueBody": func(fc *FakeClient) []any {
 			return pack(fc.UpdateIssueBody(ctx, "o", "r", 1, "updated"))
 		},
@@ -1193,6 +1196,24 @@ func TestFakeClient_CoversAllMethods(t *testing.T) {
 	for name := range calls {
 		assert.True(t, want[name], "fakeClientCalls has an entry for %s, which is not a FakeClient method", name)
 	}
+}
+
+func TestFakeClient_CloseIssueWithReason(t *testing.T) {
+	ctx := context.Background()
+	fc := NewFakeClient()
+	for _, reason := range []string{IssueCloseReasonCompleted, IssueCloseReasonNotPlanned, IssueCloseReasonDuplicate} {
+		require.True(t, ValidIssueCloseReason(reason))
+		require.NoError(t, fc.CloseIssueWithReason(ctx, "o", "r", 1, reason))
+	}
+	for _, reason := range []string{"", "not-planned", "reopened"} {
+		assert.False(t, ValidIssueCloseReason(reason))
+		require.ErrorContains(t, fc.CloseIssueWithReason(ctx, "o", "r", 2, reason), "unsupported issue close reason")
+	}
+	assert.Equal(t, []ClosedIssueRecord{
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonCompleted},
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonNotPlanned},
+		{Owner: "o", Repo: "r", Number: 1, Reason: IssueCloseReasonDuplicate},
+	}, fc.ClosedIssues)
 }
 
 func TestFakeClient_UpdateFileIfMatch(t *testing.T) {
@@ -3079,16 +3100,18 @@ func TestFakeClient_GetRepoVariableInfo(t *testing.T) {
 	f := NewFakeClient()
 	ctx := context.Background()
 	f.VariableFileTypes["acme/api/IDENTIFIER"] = true
+	f.VariableMasked["acme/api/IDENTIFIER"] = true
 	v, exists, err := f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.NoError(t, err)
 	assert.False(t, exists)
 	assert.Equal(t, RepoVariable{}, v)
 	f.VariableValues["acme/api/IDENTIFIER"] = "contents"
 	f.VariableFileTypes["acme/api/IDENTIFIER"] = true
+	f.VariableMasked["acme/api/IDENTIFIER"] = true
 	v, exists, err = f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.NoError(t, err)
 	assert.True(t, exists)
-	assert.Equal(t, RepoVariable{Value: "contents", FileType: true}, v)
+	assert.Equal(t, RepoVariable{Value: "contents", FileType: true, Masked: true}, v)
 	f.Errors["GetRepoVariableInfo"] = errors.New("read failed")
 	v, exists, err = f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.ErrorContains(t, err, "read failed")
@@ -3104,9 +3127,11 @@ func TestFakeClient_VariableFileTypeLifecycle(t *testing.T) {
 			variablePath := "acme/api/IDENTIFIER"
 			f.VariableValues[variablePath] = "old contents"
 			f.VariableFileTypes[variablePath] = true
+			f.VariableMasked[variablePath] = true
 			if remove {
 				require.NoError(t, f.DeleteRepoVariable(ctx, "acme", "api", "IDENTIFIER"))
 				assert.NotContains(t, f.VariableFileTypes, variablePath)
+				assert.NotContains(t, f.VariableMasked, variablePath)
 				_, exists, err := f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 				require.NoError(t, err)
 				assert.False(t, exists)

@@ -222,7 +222,7 @@ func TestGitLabRootCIAdmitsTriggerWithoutWideningInputs(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesDispatcher(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, []string{"control-a", "control-b"}, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, []string{"control-a", "control-b"}, nil, "", "")
 	require.NoError(t, err)
 	var yml, script string
 	for _, f := range files {

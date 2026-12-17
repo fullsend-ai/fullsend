@@ -242,7 +242,7 @@ func TestRunAgentJobScript_DebugTraceAbortClearsArtifactDir(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SkipsGitignore(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	for _, f := range files {
 		assert.NotEqual(t, ".gitignore", f.Path,
@@ -251,7 +251,7 @@ func TestCollectGitLabPerRepoInstallFiles_SkipsGitignore(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SkipsRootPipeline(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	for _, f := range files {
 		assert.NotEqual(t, ".gitlab-ci.yml", f.Path,
@@ -1042,7 +1042,7 @@ func TestGitLabRunnerTagsPlaceholder(t *testing.T) {
 
 func TestCollectGitLabPerRepoInstallFiles_WithTags(t *testing.T) {
 	files, err := CollectGitLabPerRepoInstallFiles(
-		[]string{"docker", "linux"}, []string{"api"}, "", "",
+		[]string{"docker", "linux"}, []string{"api"}, nil, "", "",
 	)
 	require.NoError(t, err)
 
@@ -1067,7 +1067,7 @@ func TestCollectGitLabPerRepoInstallFiles_WithTags(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_NoTags(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1078,7 +1078,7 @@ func TestCollectGitLabPerRepoInstallFiles_NoTags(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_VersionMarker(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "v0.34.0", "v0.34.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v0.34.0", "v0.34.0")
 	require.NoError(t, err)
 
 	var pipelineContent string
@@ -1110,7 +1110,7 @@ func TestCollectGitLabPerRepoInstallFiles_VersionMarker(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_NoVersionMarkerWhenEmpty(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1121,7 +1121,7 @@ func TestCollectGitLabPerRepoInstallFiles_NoVersionMarkerWhenEmpty(t *testing.T)
 
 func TestCollectGitLabPerRepoInstallFiles_SHAWithTagAnnotation(t *testing.T) {
 	// When both ref (SHA) and tag differ, marker includes both
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "v0.35.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "v0.35.0")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1136,7 +1136,7 @@ func TestCollectGitLabPerRepoInstallFiles_SHAWithTagAnnotation(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_RefUsedWhenNoTag(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "v0.34.0", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v0.34.0", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1335,7 +1335,7 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			files, err := CollectGitLabPerRepoInstallFiles(tt.agentTags, tt.controlTags, tt.ref, tt.tag)
+			files, err := CollectGitLabPerRepoInstallFiles(tt.agentTags, tt.controlTags, nil, tt.ref, tt.tag)
 			require.NoError(t, err)
 			byPath := map[string]string{}
 			for _, f := range files {
@@ -1361,7 +1361,7 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_VersionPlaceholderReplaced(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "v0.42.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "v0.42.0")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1381,7 +1381,7 @@ func TestCollectGitLabPerRepoInstallFiles_VersionPlaceholderReplaced(t *testing.
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SHAFallbackWhenNoTag(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1394,7 +1394,7 @@ func TestCollectGitLabPerRepoInstallFiles_SHAFallbackWhenNoTag(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_LatestWhenNoVersion(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1473,7 +1473,7 @@ func TestGitLabTemplatesSourceRoleTokenHelper(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesRoleTokenScript(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	var found bool
 	for _, f := range files {
@@ -1596,7 +1596,7 @@ func TestGitLabJobsSourceExtractedScripts(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesExtractedJobScripts(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	found := map[string]bool{}
 	for _, f := range files {

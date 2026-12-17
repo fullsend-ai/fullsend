@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -198,8 +199,11 @@ echo "ok"
 
 func TestGitLabTemplatesSourceTrustCIServerCABeforeNetwork(t *testing.T) {
 	scriptMarker := "trust-ci-server-ca.sh"
+	// GIT_SSL_NO_VERIFY is matched as an assignment or export (shell or
+	// YAML), not any mention: the job scripts name it to unset it, which is the
+	// opposite of disabling verification.
+	unsafeAssign := regexp.MustCompile(`GIT_SSL_NO_VERIFY\s*[:=]|export\s+GIT_SSL_NO_VERIFY\b`)
 	unsafe := []string{
-		"GIT_SSL_NO_VERIFY",
 		"curl -k ",
 		"InsecureSkipVerify",
 		"sslVerify false",
@@ -238,6 +242,7 @@ func TestGitLabTemplatesSourceTrustCIServerCABeforeNetwork(t *testing.T) {
 			for _, needle := range unsafe {
 				assert.NotContains(t, s, needle, "%s must not disable TLS verification (%q)", path, needle)
 			}
+			assert.Empty(t, unsafeAssign.FindString(s), "%s must not set GIT_SSL_NO_VERIFY", path)
 		})
 	}
 }
@@ -255,7 +260,7 @@ func TestGitLabPerRepoFile_TrustCIServerCAScript(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesTrustScript(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	var found bool
 	for _, f := range files {

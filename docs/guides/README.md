@@ -43,6 +43,7 @@ Guides for developers working in repositories where fullsend is active.
 - [Using an inference gateway](user/inference-gateway.md) — Reach models through an OpenAI/Anthropic-compatible gateway with direct OIDC trust (no token exchange) or a gateway key
 - [Bugfix workflow](user/bugfix-workflow.md) — End-to-end guide to how fullsend handles a bug report from issue to merge
 - [Issue commands](user/issues-commands.md) — Read, create, move, comment on, and transition issues across GitHub, GitLab, and Jira (`fullsend issues get`, `find-duplicates`, `create`, `move`, `post-comment`, `transition`, `add-label`, `remove-label`, the Jira `list-components`, `add-component`, `remove-component`, and the typed-field `get-fields` and `set-fields`)
+- [Migrating default-agent labels](user/migrating-agent-labels.md) — Move custom triggers, dashboards, and allowlists from legacy default-agent labels to the `fs:<agent>:<purpose>` names
 - [OWNERS file authorization](user/owners-file-authorization.md) — Authorize agent dispatch via Prow-style OWNERS files
 - [Running agents locally](user/running-agents-locally.md) — Run fullsend agents on your machine using released binaries (macOS + Linux)
 - [Tightening command scanning](user/tightening-command-scanning.md) — Commit a `.tirith/policy.yaml` to make sandbox command scanning stricter for your repository

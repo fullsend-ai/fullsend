@@ -95,8 +95,9 @@ func TestReposCommand_HasSubcommands(t *testing.T) {
 	assert.True(t, names["uninstall"], "expected uninstall subcommand")
 	assert.True(t, names["status"], "expected status subcommand")
 	assert.True(t, names["set"], "expected set subcommand")
+	assert.True(t, names["migrate-tracker"], "expected migrate-tracker subcommand")
 	assert.False(t, names["set-default"], "set-default was replaced by set")
-	assert.Equal(t, 4, len(names), "expected exactly 4 subcommands")
+	assert.Equal(t, 5, len(names), "expected exactly 5 subcommands")
 }
 
 func TestReposCommand_RegisteredInRoot(t *testing.T) {
@@ -664,8 +665,21 @@ func writeTestManifest(t *testing.T, content string) string {
 	return p
 }
 
+// Serve the upstream templates that match the test manifest's pin.
+func serveInstallTemplates(fc *forge.FakeClient, ref string) {
+	paths := []string{"templates/shim-per-repo.yaml", scaffold.ForkPRStubTemplate}
+	for _, path := range append(paths, scaffold.PerRepoThinCallerPaths()...) {
+		raw, err := scaffold.FullsendRepoFile(path)
+		if err != nil {
+			panic(err)
+		}
+		fc.FileContentsRef["fullsend-ai/fullsend/internal/scaffold/fullsend-repo/"+path+"@"+ref] = raw
+	}
+}
+
 func newInstallFakeClient(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Set a bot identity and write permissions so commitScaffoldViaPR
 	// takes the direct-push path. Without this, an empty
@@ -879,6 +893,7 @@ func TestReposUninstallCmd_RequiresArgs(t *testing.T) {
 
 func newInstalledFakeClientCLI(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Simulate a GitHub App bot identity with write access to each repo.
 	// Without this, commitScaffoldViaPR falls into the fork path and

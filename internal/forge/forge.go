@@ -126,6 +126,9 @@ const (
 	// auto-provisions it as a masked, protected CI/CD variable so
 	// signing is on by default; see poll.EnsureDispatchSecret.
 	SecretDispatch = "FULLSEND_DISPATCH_SECRET"
+	// VarDispatchSecretCreatedAt records when Fullsend created the GitHub
+	// dispatch secret. Uninstall compares it with the live secret metadata.
+	VarDispatchSecretCreatedAt = "FULLSEND_DISPATCH_SECRET_CREATED_AT"
 
 	// SecretTriggerToken is the GitLab pipeline trigger token used by
 	// the webhook fast-path dispatcher. Provisioned as a masked,
@@ -587,6 +590,15 @@ type SecretProtection struct {
 	// environments, so jobs that declare no environment do not receive
 	// it. Forges without environment scopes always report false.
 	EnvironmentScoped bool
+	// CreatedAt and UpdatedAt are the forge's timestamps when available.
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// RepoSecretCreationReporter is implemented by forges that distinguish a
+// new secret from an update in the write response.
+type RepoSecretCreationReporter interface {
+	CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (created bool, err error)
 }
 
 // Repository represents a repository on a git forge.
@@ -1077,6 +1089,9 @@ type Installation struct {
 type RepoVariable struct {
 	Value    string
 	FileType bool
+	// Masked reports whether the forge hides the value from job logs
+	// (GitLab CI/CD masked flag). GitHub variables are never masked.
+	Masked bool
 }
 
 // OrgVariable is a GitHub organization variable or an inherited GitLab group variable.
@@ -1467,8 +1482,9 @@ type Client interface {
 	// GetRepoVariable reads the wildcard definition on GitLab; a variable
 	// present only in a named environment is reported absent.
 	GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error)
-	// GetRepoVariableInfo returns stored contents and file-type metadata.
-	// On GitLab it uses the same wildcard lookup as GetRepoVariable.
+	// GetRepoVariableInfo returns stored contents, file-type metadata, and
+	// whether the forge masks the value from job logs. On GitLab it uses
+	// the same wildcard lookup as GetRepoVariable.
 	GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (RepoVariable, bool, error)
 	// ListRepoVariables inventories all repository-variable scopes on GitLab.
 	// Wildcard values win duplicate names, but a listed name alone does not
@@ -1940,22 +1956,39 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // one); it lets a caller remove exactly this entry later.
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
+//
+// UnresolvedPrincipal is set when the forge reported a grant to a principal
+// (a group, deploy key, or user) it did not identify by ID, for example
+// because it withholds the ID from the caller. Such a grant carries no
+// UserID/GroupID/DeployKeyID, and its AccessLevel (often 0) says nothing
+// about who it admits, so callers must not read it as a role grant or as
+// "No one". GitLab reports a hidden principal with a generic label ("Group"
+// or "Deploy key") rather than its own name, so a role grant is told apart by
+// its exact role label.
 type ProtectedBranchAccess struct {
-	ID           int
-	AccessLevel  int
-	UserID       int
-	GroupID      int
-	DeployKeyID  int
-	MemberRoleID int
+	ID                  int
+	AccessLevel         int
+	UserID              int
+	GroupID             int
+	DeployKeyID         int
+	MemberRoleID        int
+	UnresolvedPrincipal bool
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
+//
+// PushAccessLevelsMissing and MergeAccessLevelsMissing are set when the forge
+// response omitted the list (or reported it as null) rather than reporting
+// it empty, so the rule was only partly read. An explicitly empty list is
+// readable and leaves the flag false.
 type ProtectedBranchRule struct {
-	Name                  string
-	PushAccessLevels      []ProtectedBranchAccess
-	MergeAccessLevels     []ProtectedBranchAccess
-	UnprotectAccessLevels []ProtectedBranchAccess
+	Name                     string
+	PushAccessLevels         []ProtectedBranchAccess
+	MergeAccessLevels        []ProtectedBranchAccess
+	UnprotectAccessLevels    []ProtectedBranchAccess
+	PushAccessLevelsMissing  bool
+	MergeAccessLevelsMissing bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.
@@ -2112,6 +2145,35 @@ type GitHubExtensions interface {
 	// Returns forge.ErrNotFound when the user is not a member and has
 	// no pending invitation.
 	GetOrgMembership(ctx context.Context, org, username string) (OrgMembership, error)
+}
+
+// GitHub issue close reasons: the REST API's state_reason values accepted by
+// IssueCloseReasoner.CloseIssueWithReason.
+const (
+	IssueCloseReasonCompleted  = "completed"
+	IssueCloseReasonNotPlanned = "not_planned"
+	IssueCloseReasonDuplicate  = "duplicate"
+)
+
+// IssueCloseReasoner closes an issue with a forge-native close reason.
+// Callers type-assert to it before any write; only the GitHub client
+// implements it, because GitLab and Forgejo have no close reason.
+type IssueCloseReasoner interface {
+	// CloseIssueWithReason closes issue number in owner/repo and records
+	// reason, one of IssueCloseReasonCompleted, IssueCloseReasonNotPlanned
+	// or IssueCloseReasonDuplicate. Any other reason is rejected without a
+	// request. A duplicate reason does not link the canonical issue.
+	CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error
+}
+
+// ValidIssueCloseReason reports whether reason is one of the
+// IssueCloseReason values.
+func ValidIssueCloseReason(reason string) bool {
+	switch reason {
+	case IssueCloseReasonCompleted, IssueCloseReasonNotPlanned, IssueCloseReasonDuplicate:
+		return true
+	}
+	return false
 }
 
 // GitLabRunnerInspector reports whether a GitLab project has a runner that

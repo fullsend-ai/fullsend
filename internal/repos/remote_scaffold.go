@@ -50,15 +50,39 @@ var scaffoldGitLabPaths = []struct {
 //
 // Template paths (scaffoldGitHubShimPath, scaffoldGitLabPaths) are pinned
 // to the current binary's layout. If the remote ref reorganises these
-// paths, the fetch returns an error. GitLab mutation paths must not fall back
-// to embedded templates: their pipeline-input contract may be incompatible
-// with the pinned version. Other callers may use best-effort fallback.
+// paths, the fetch returns an error. Embedded templates can require a
+// different dispatch contract from the pinned version.
 func FetchRemoteScaffold(ctx context.Context, ghClient forge.Client,
 	manifestRef, resolvedSHA, forgeName string,
 	agentRunnerTags, controlRunnerTags []string,
+	controlRunnerVariables map[string]string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
-	return fetchRemoteScaffoldFrom(ctx, ghClient, shimOwner, shimRepo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, vendored)
+	return fetchRemoteScaffoldFrom(ctx, ghClient, shimOwner, shimRepo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
+}
+
+// loadPinnedScaffold pairs a pinned dispatcher with its own templates.
+// In particular, an embedded GitHub shim can write fs:fix:no-fix to a
+// dispatcher that only recognizes fullsend-no-fix. Vendored installs and
+// the running release already have matching templates.
+func (cfg *InstallConfig) loadPinnedScaffold(ctx context.Context, resolver *RefResolver, manifestRef string) error {
+	if manifestRef == "" || cfg.VendorBinary {
+		return nil
+	}
+	name := "GitHub"
+	if cfg.Forge == ForgeGitLab {
+		name = "GitLab"
+	}
+	if resolver == nil {
+		return fmt.Errorf("pinned %s scaffold at %s requires an upstream client (configure upstream access and retry)", name, manifestRef)
+	}
+	files, err := resolver.fetchScaffold(ctx, manifestRef, cfg.UpstreamRef, cfg.Forge,
+		cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.ControlRunnerVariables, false)
+	if err != nil {
+		return fmt.Errorf("fetching pinned %s scaffold at %s: %w (verify access to the pinned ref and retry)", name, manifestRef, err)
+	}
+	cfg.PrebuiltScaffoldFiles = files
+	return nil
 }
 
 // fetchScaffold is FetchRemoteScaffold for the repository r is bound to:
@@ -67,21 +91,23 @@ func FetchRemoteScaffold(ctx context.Context, ghClient forge.Client,
 func (r *RefResolver) fetchScaffold(ctx context.Context,
 	manifestRef, resolvedSHA, forgeName string,
 	agentRunnerTags, controlRunnerTags []string,
+	controlRunnerVariables map[string]string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
-	return fetchRemoteScaffoldFrom(ctx, r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, vendored)
+	return fetchRemoteScaffoldFrom(ctx, r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
 }
 
 func fetchRemoteScaffoldFrom(ctx context.Context, ghClient forge.Client,
 	upOwner, upRepo, manifestRef, resolvedSHA, forgeName string,
 	agentRunnerTags, controlRunnerTags []string,
+	controlRunnerVariables map[string]string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
 	switch forgeName {
 	case ForgeGitHub:
 		return fetchRemoteGitHubScaffold(ctx, ghClient, upOwner, upRepo, manifestRef, resolvedSHA, vendored)
 	case ForgeGitLab:
-		return fetchRemoteGitLabScaffold(ctx, ghClient, manifestRef, resolvedSHA, agentRunnerTags, controlRunnerTags)
+		return fetchRemoteGitLabScaffold(ctx, ghClient, manifestRef, resolvedSHA, agentRunnerTags, controlRunnerTags, controlRunnerVariables)
 	default:
 		return nil, fmt.Errorf("unsupported forge %q for remote scaffold fetch", forgeName)
 	}
@@ -147,6 +173,7 @@ func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
 
 func fetchRemoteGitLabScaffold(ctx context.Context, client forge.Client,
 	manifestRef, resolvedSHA string, agentRunnerTags, controlRunnerTags []string,
+	controlRunnerVariables map[string]string,
 ) (scaffold.InstallFiles, error) {
 	agentTagYAML := scaffold.FormatRunnerTags(agentRunnerTags)
 	controlTagYAML := scaffold.FormatRunnerTags(controlRunnerTags)
@@ -187,6 +214,12 @@ func fetchRemoteGitLabScaffold(ctx context.Context, client forge.Client,
 		// moving ":dev" image; RenderRunnerImageTag rewrites that too so
 		// the pinned release runs its own image, not main's.
 		rendered = scaffold.RenderRunnerImageTag(rendered, runnerImageTag, controlOnAgentRunners)
+		// A ref that predates gitlab.control_runner_variables has no
+		// placeholder for them; fail rather than silently drop them.
+		rendered, err = scaffold.RenderControlRunnerVariables(sp.outPath, rendered, controlRunnerVariables)
+		if err != nil {
+			return nil, fmt.Errorf("rendering GitLab template %s at %s: %w", sp.repoPath, manifestRef, err)
+		}
 		if sp.outPath == fullsendPipelineInclude && versionMarker != "" {
 			rendered = scaffold.InsertAfterDocStart(rendered, versionMarker)
 		}

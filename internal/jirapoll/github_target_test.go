@@ -66,16 +66,28 @@ func (m skipMatcher) Match(ctx context.Context, event *normevent.Event) ([]Dispa
 	return records, err
 }
 
-// addComments gives each of keys n more copies of its seeded comment, each
-// its own event.
-func addComments(mc *mockClient, n int, keys ...string) {
+// addLabelAdds gives each of keys n more label adds, each its own event.
+func addLabelAdds(mc *mockClient, n int, keys ...string) {
 	for _, key := range keys {
-		first := mc.comments[key][0]
+		first := mc.changelog[key][0]
 		for i := range n {
 			c := first
 			c.ID = fmt.Sprintf("%s%d", first.ID, i)
-			mc.comments[key] = append(mc.comments[key], c)
+			c.Items = []jira.ChangeItem{{Field: "labels", ToString: fmt.Sprintf("%s-%d", first.Items[0].ToString, i)}}
+			mc.changelog[key] = append(mc.changelog[key], c)
 		}
+	}
+}
+
+// setLabelAdded changes the label of key's seeded label add.
+func setLabelAdded(mc *mockClient, key, label string) {
+	mc.changelog[key][0].Items[0].ToString = label
+}
+
+// ageLabelAdds makes the seeded label add of each of keys a minute old.
+func ageLabelAdds(mc *mockClient, keys ...string) {
+	for _, key := range keys {
+		mc.changelog[key][0].Created = time.Now().Add(-time.Minute).Format("2006-01-02T15:04:05.000-0700")
 	}
 }
 
@@ -103,7 +115,7 @@ func lastCheckSet(t *testing.T, p *Poller, keys ...string) map[string]bool {
 
 func TestRunGitHubTarget_DispatchesAndCommitsCheckpoints(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	d := &recordingDispatcher{}
 	p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(d))
 
@@ -118,14 +130,51 @@ func TestRunGitHubTarget_DispatchesAndCommitsCheckpoints(t *testing.T) {
 	}
 }
 
+type contextRecordingDispatcher struct {
+	recordingDispatcher
+	contexts []context.Context
+}
+
+func (d *contextRecordingDispatcher) Dispatch(ctx context.Context, record DispatchRecord) error {
+	d.contexts = append(d.contexts, ctx)
+	return d.recordingDispatcher.Dispatch(ctx, record)
+}
+
+func TestRunGitHubTarget_DispatchUsesCallerContext(t *testing.T) {
+	mc := newMockClient()
+	seedTriageLabelIssues(mc, "PROJ-1")
+	d := &contextRecordingDispatcher{}
+	opts := githubTargetOptions(d)
+	opts.TargetForge = TargetForgeGitHub
+	opts.DispatchTimeLimit = time.Second
+	p := New(mc, skipMatcher{twice: map[string]bool{"PROJ-1": true}}, opts)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.Run(ctx); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1", "PROJ-1"}) {
+		t.Fatalf("dispatched %v, want two records for PROJ-1", got)
+	}
+	for i, got := range d.contexts {
+		if got != ctx {
+			t.Errorf("dispatch %d received a context other than the caller's", i+1)
+		}
+	}
+	if !lastCheckSet(t, p, "PROJ-1")["PROJ-1"] {
+		t.Error("lastCheck was not committed after both records dispatched")
+	}
+}
+
 // TestRunGitHubTarget_CredentialHoldsIssue is the card's T1: an issue
 // whose record holds a Jira credential is held whole and fails the run,
 // naming the issue and the variable but not the value. It takes no room,
 // so the issue behind it is still sent in a cycle limited to one record.
 func TestRunGitHubTarget_CredentialHoldsIssue(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	mc.comments["PROJ-1"][0].Body = "/fs-triage the token is " + testJiraToken
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	setLabelAdded(mc, "PROJ-1", testJiraToken)
 	d := &recordingDispatcher{}
 	opts := githubTargetOptions(d)
 	opts.MaxDispatchesPerCycle = 1
@@ -159,8 +208,8 @@ func TestRunGitHubTarget_CredentialHoldBesideFailedIssue(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			mc := newMockClient()
-			seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-			mc.comments["PROJ-1"][0].Body = "/fs-triage " + testJiraToken
+			seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+			setLabelAdded(mc, "PROJ-1", testJiraToken)
 			var m skipMatcher
 			setup(mc, &m)
 			d := &recordingDispatcher{}
@@ -186,12 +235,10 @@ func TestRunGitHubTarget_CredentialHoldBesideFailedIssue(t *testing.T) {
 // all of the issue's records again.
 func TestRunGitHubTarget_FailedDispatchRetriedNextCycle(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
 	// Older than the checkpoint's 10-second safety margin, so a committed
 	// lastCheck passes them and the second cycle does not read them again.
-	for _, key := range []string{"PROJ-1", "PROJ-2"} {
-		mc.comments[key][0].Created = time.Now().Add(-time.Minute).Format("2006-01-02T15:04:05.000-0700")
-	}
+	ageLabelAdds(mc, "PROJ-1", "PROJ-2")
 	d := &recordingDispatcher{failFor: map[string]bool{"PROJ-2": true}}
 	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-2": true}}, githubTargetOptions(d))
 
@@ -224,7 +271,7 @@ func TestRunGitHubTarget_FailedDispatchRetriedNextCycle(t *testing.T) {
 // send still commits its checkpoint.
 func TestRunGitHubTarget_StopKeepsLaterCheckpoints(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4")
 	d := &recordingDispatcher{stopFor: map[string]bool{"PROJ-2": true}}
 	p := newTestPoller(mc, skipMatcher{skip: map[string]bool{"PROJ-4": true}}, githubTargetOptions(d))
 
@@ -241,22 +288,107 @@ func TestRunGitHubTarget_StopKeepsLaterCheckpoints(t *testing.T) {
 	}
 }
 
-// TestRunGitHubTarget_BudgetRefusalFailsRun is D2: on GitHub a record over
-// the transport budget advances its issue's lastCheck, as on GitLab
-// (TestRunGitLabTarget_TransportBudgetRefusalAdvancesCheckpoint), but
-// fails the run so the lost request is seen.
-func TestRunGitHubTarget_BudgetRefusalFailsRun(t *testing.T) {
+// budgetCheckingDispatcher keeps budget checks separate from dispatch
+// attempts, so a test can distinguish holding an issue from sending it.
+type budgetCheckingDispatcher struct {
+	*recordingDispatcher
+	check func(DispatchRecord) error
+}
+
+func (d budgetCheckingDispatcher) CheckRecordBudget(record DispatchRecord) error {
+	return d.check(record)
+}
+
+func TestRunGitHubTarget_BudgetCheckHoldsWholeIssue(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	d := &recordingDispatcher{refuseFor: map[string]bool{"PROJ-2": true}}
-	p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(d))
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	logs := captureLog(t)
+	d := budgetCheckingDispatcher{
+		recordingDispatcher: &recordingDispatcher{},
+		check: func(r DispatchRecord) error {
+			if r.StatusNumber == "PROJ-1" && r.Agent == "triage" {
+				return fmt.Errorf("its inputs take 65536 bytes: %w", dispatch.ErrTransportBudget)
+			}
+			return nil
+		},
+	}
+	opts := githubTargetOptions(d)
+	opts.MaxDispatchesPerCycle = 1
+	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-1": true}}, opts)
+	old := json.RawMessage(`"` + time.Now().Add(-time.Hour).Format(time.RFC3339Nano) + `"`)
+	mc.properties["PROJ-1"] = map[string]json.RawMessage{p.lastCheckKey(): old}
 
 	err := p.Run(context.Background())
-	if !errors.Is(err, dispatch.ErrTransportBudget) || !strings.Contains(err.Error(), "1 dispatch record(s) exceeded the transport budget") {
+	if !errors.Is(err, dispatch.ErrTransportBudget) ||
+		!strings.Contains(err.Error(), "PROJ-1") || !strings.Contains(err.Error(), "65536 bytes") {
+		t.Fatalf("Run() error = %v, want the issue and size of the refusal", err)
+	}
+	if !strings.Contains(logs.String(), "lastCheck was not advanced") {
+		t.Errorf("log = %q, want the held checkpoint reported", logs.String())
+	}
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-2"}) {
+		t.Errorf("dispatched %v, want PROJ-2 only even with a one-record cycle", got)
+	}
+	if got := mc.properties["PROJ-1"][p.lastCheckKey()]; string(got) != string(old) {
+		t.Errorf("held lastCheck = %s, want %s unchanged", got, old)
+	}
+	if got := lastCheckSet(t, p, "PROJ-2"); !got["PROJ-2"] {
+		t.Error("healthy issue's lastCheck was not committed")
+	}
+}
+
+// A budget refusal at send time still holds the GitHub issue and stops
+// sending its remaining records, even without a local checker.
+func TestRunGitHubTarget_AllIssuesHeldByBudget(t *testing.T) {
+	for _, failedRead := range []bool{false, true} {
+		name := "both issues held"
+		if failedRead {
+			name = "one issue held beside a read error"
+		}
+		t.Run(name, func(t *testing.T) {
+			mc := newMockClient()
+			seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+			if failedRead {
+				mc.commentErr["PROJ-2"] = errors.New("comments unavailable")
+			}
+			d := budgetCheckingDispatcher{
+				recordingDispatcher: &recordingDispatcher{},
+				check:               func(DispatchRecord) error { return dispatch.ErrTransportBudget },
+			}
+			p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(d))
+
+			err := p.Run(context.Background())
+			if !errors.Is(err, dispatch.ErrTransportBudget) || !strings.Contains(err.Error(), "holding PROJ-1") {
+				t.Fatalf("Run() error = %v, want a budget refusal naming PROJ-1", err)
+			}
+			if !failedRead && !strings.Contains(err.Error(), "holding PROJ-2") {
+				t.Errorf("Run() error = %v, want it to name PROJ-2 as well", err)
+			}
+			if len(d.dispatched) != 0 {
+				t.Fatalf("attempted dispatches = %v, want none", sentKeys(d.dispatched))
+			}
+			if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); got["PROJ-1"] || got["PROJ-2"] {
+				t.Errorf("lastCheck advanced for a held issue: %v", got)
+			}
+		})
+	}
+}
+
+func TestRunGitHubTarget_BudgetRefusalFailsRun(t *testing.T) {
+	mc := newMockClient()
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	d := &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}}
+	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-1": true}}, githubTargetOptions(d))
+
+	err := p.Run(context.Background())
+	if !errors.Is(err, dispatch.ErrTransportBudget) {
 		t.Fatalf("Run() error = %v, want the refusal reported", err)
 	}
-	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); !got["PROJ-1"] || !got["PROJ-2"] {
-		t.Errorf("lastCheck committed = %v, want both", got)
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1", "PROJ-2"}) {
+		t.Errorf("attempted %v, want first record of PROJ-1 and then PROJ-2", got)
+	}
+	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); got["PROJ-1"] || !got["PROJ-2"] {
+		t.Errorf("lastCheck committed = %v, want only PROJ-2", got)
 	}
 }
 
@@ -266,10 +398,10 @@ func TestRunGitHubTarget_BudgetRefusalFailsRun(t *testing.T) {
 // whole, in one cycle.
 func TestRunGitHubTarget_DispatchSkipsMatrixLimit(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2")
-	addComments(mc, 7, "PROJ-1", "PROJ-2")
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	addLabelAdds(mc, 7, "PROJ-1", "PROJ-2")
 	d := &recordingDispatcher{maxBytes: 65535}
-	p := newTestPoller(mc, skipMatcher{pad: 50 * 1024}, githubTargetOptions(d))
+	p := newTestPoller(mc, perLabelMatcher{skipMatcher{pad: 50 * 1024}}, githubTargetOptions(d))
 
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -291,7 +423,7 @@ func TestRunGitHubTarget_DispatchSkipsMatrixLimit(t *testing.T) {
 // and fails the run.
 func TestRunGitHubTarget_OversizedRecordFailsRun(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1")
+	seedTriageLabelIssues(mc, "PROJ-1")
 	d := &recordingDispatcher{maxBytes: 65535}
 	p := newTestPoller(mc, skipMatcher{pad: 400 * 1024}, githubTargetOptions(d))
 
@@ -302,8 +434,8 @@ func TestRunGitHubTarget_OversizedRecordFailsRun(t *testing.T) {
 	if len(d.dispatched) != 1 || recordOutputSize(d.dispatched[0]) <= maxMatrixOutputBytes {
 		t.Fatalf("dispatched %d records, want the one the matrix limit would drop", len(d.dispatched))
 	}
-	if got := lastCheckSet(t, p, "PROJ-1"); !got["PROJ-1"] {
-		t.Errorf("PROJ-1 lastCheck not committed, but the refusal is permanent")
+	if got := lastCheckSet(t, p, "PROJ-1"); got["PROJ-1"] {
+		t.Error("PROJ-1 lastCheck advanced even though no GitHub run was started")
 	}
 }
 
@@ -321,9 +453,8 @@ func refuseCode(r DispatchRecord) error {
 // through the join, and each issue's lastCheck follows its own fault.
 func TestRunGitHubTarget_JoinedFaults(t *testing.T) {
 	tests := map[string]struct {
-		matcher   skipMatcher
 		dispatch  *recordingDispatcher
-		token     bool // PROJ-1's comment holds the Jira token
+		token     bool // PROJ-1's label add holds the Jira token
 		writeErr  bool // every lastCheck write fails
 		want      []error
 		text      string
@@ -332,13 +463,19 @@ func TestRunGitHubTarget_JoinedFaults(t *testing.T) {
 		"refusal and a stop": {
 			dispatch:  &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}, stopFor: map[string]bool{"PROJ-2": true}},
 			want:      []error{dispatch.ErrTransportBudget, ErrStopDispatch},
-			committed: map[string]bool{"PROJ-1": true, "PROJ-2": false, "PROJ-3": false},
+			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": false},
 		},
-		"refusal beside a failed sibling": {
-			matcher:   skipMatcher{twice: map[string]bool{"PROJ-1": true}},
-			dispatch:  &recordingDispatcher{errFor: refuseCode, failFor: map[string]bool{"PROJ-1": true}},
+		"cycle stop takes precedence over discard": {
+			dispatch: &recordingDispatcher{errFor: func(DispatchRecord) error {
+				return errors.Join(ErrDiscardRecord, ErrStopDispatch, dispatch.ErrTransportBudget)
+			}},
+			want:      []error{dispatch.ErrTransportBudget, ErrStopDispatch},
+			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": false},
+		},
+		"refusal beside another failed issue": {
+			dispatch:  &recordingDispatcher{refuseFor: map[string]bool{"PROJ-1": true}, failFor: map[string]bool{"PROJ-2": true}},
 			want:      []error{dispatch.ErrTransportBudget, errDispatchRejected},
-			committed: map[string]bool{"PROJ-1": false, "PROJ-2": true, "PROJ-3": true},
+			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": true},
 		},
 		"hold and a stop": {
 			dispatch:  &recordingDispatcher{stopFor: map[string]bool{"PROJ-2": true}},
@@ -351,18 +488,18 @@ func TestRunGitHubTarget_JoinedFaults(t *testing.T) {
 			dispatch:  &recordingDispatcher{refuseFor: map[string]bool{"PROJ-2": true}},
 			writeErr:  true,
 			want:      []error{dispatch.ErrTransportBudget},
-			text:      "failed to commit lastCheck for 3 of 3 issues",
+			text:      "failed to commit lastCheck for 2 of 2 issues",
 			committed: map[string]bool{"PROJ-1": false, "PROJ-2": false, "PROJ-3": false},
 		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			mc := newMockClient()
-			seedSlashCommandIssues(mc, "PROJ-1", "PROJ-2", "PROJ-3")
+			seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2", "PROJ-3")
 			if tc.token {
-				mc.comments["PROJ-1"][0].Body = "/fs-triage " + testJiraToken
+				setLabelAdded(mc, "PROJ-1", testJiraToken)
 			}
-			p := newTestPoller(mc, tc.matcher, githubTargetOptions(tc.dispatch))
+			p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(tc.dispatch))
 			if tc.writeErr {
 				mc.propertySetErr[p.lastCheckKey()] = errors.New("property write refused")
 			}
@@ -383,42 +520,40 @@ func TestRunGitHubTarget_JoinedFaults(t *testing.T) {
 	}
 }
 
-// TestRunGitHubTarget_RefusalRepeatsWhileIssueHeld verifies what the
-// refusal error says: a refused record does not hold back its issue's
-// lastCheck, but a failed sibling does, and until that lastCheck advances
-// each cycle finds the refused record and refuses it again.
-func TestRunGitHubTarget_RefusalRepeatsWhileIssueHeld(t *testing.T) {
+// TestRunGitHubTarget_SendTimeRefusalRetried verifies that a send-time
+// refusal holds the checkpoint until the issue's records can be sent.
+func TestRunGitHubTarget_SendTimeRefusalRetried(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1")
+	seedTriageLabelIssues(mc, "PROJ-1")
 	// Older than the checkpoint's 10-second safety margin, so a committed
 	// lastCheck passes it and a later cycle does not read it again.
-	mc.comments["PROJ-1"][0].Created = time.Now().Add(-time.Minute).Format("2006-01-02T15:04:05.000-0700")
-	d := &recordingDispatcher{errFor: refuseCode, failFor: map[string]bool{"PROJ-1": true}}
+	ageLabelAdds(mc, "PROJ-1")
+	d := &recordingDispatcher{errFor: refuseCode}
 	p := newTestPoller(mc, skipMatcher{twice: map[string]bool{"PROJ-1": true}}, githubTargetOptions(d))
 
 	err := p.Run(context.Background())
-	if !errors.Is(err, dispatch.ErrTransportBudget) || !errors.Is(err, errDispatchRejected) {
-		t.Fatalf("first Run() error = %v, want the refusal and the failure", err)
+	if !errors.Is(err, dispatch.ErrTransportBudget) || len(d.dispatched) != 1 {
+		t.Fatalf("first Run(): %v with %d attempted records, want one refusal", err, len(d.dispatched))
 	}
 	if got := lastCheckSet(t, p, "PROJ-1"); got["PROJ-1"] {
-		t.Fatalf("PROJ-1 lastCheck committed behind a failed record")
+		t.Fatal("PROJ-1 lastCheck committed behind a refused record")
 	}
 
-	d.failFor, d.dispatched = nil, nil
+	d.errFor, d.dispatched = nil, nil
 	err = p.Run(context.Background())
-	if !errors.Is(err, dispatch.ErrTransportBudget) || errors.Is(err, errDispatchRejected) {
-		t.Fatalf("second Run() error = %v, want the refusal alone", err)
+	if err != nil {
+		t.Fatalf("second Run() error = %v, want success after the refusal is resolved", err)
 	}
 	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1", "PROJ-1"}) {
 		t.Fatalf("second cycle tried %v, want both PROJ-1 records again", got)
 	}
 	if got := lastCheckSet(t, p, "PROJ-1"); !got["PROJ-1"] {
-		t.Fatalf("PROJ-1 lastCheck not committed once its other record was sent")
+		t.Fatal("PROJ-1 lastCheck not committed once both records were sent")
 	}
 
 	d.dispatched = nil
 	if err := p.Run(context.Background()); err != nil || len(d.dispatched) != 0 {
-		t.Errorf("third Run() = %v with %d records, want nothing: the refused record was dropped", err, len(d.dispatched))
+		t.Errorf("third Run() = %v with %d records, want nothing: the request was sent", err, len(d.dispatched))
 	}
 }
 
@@ -427,7 +562,7 @@ func TestRunGitHubTarget_RefusalRepeatsWhileIssueHeld(t *testing.T) {
 // issue whose events matched no agent.
 func TestRunGitHubTarget_NothingToSendStaysGreen(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1")
+	seedTriageLabelIssues(mc, "PROJ-1")
 	d := &recordingDispatcher{}
 	p := newTestPoller(mc, skipMatcher{skip: map[string]bool{"PROJ-1": true}}, githubTargetOptions(d))
 
@@ -456,7 +591,7 @@ func TestRunGitHubTarget_NothingToSendStaysGreen(t *testing.T) {
 // next cycle sends them again rather than losing them.
 func TestRunGitHubTarget_CheckpointWriteFailure(t *testing.T) {
 	mc := newMockClient()
-	seedSlashCommandIssues(mc, "PROJ-1")
+	seedTriageLabelIssues(mc, "PROJ-1")
 	d := &recordingDispatcher{}
 	p := newTestPoller(mc, skipMatcher{}, githubTargetOptions(d))
 	mc.propertySetErr[p.lastCheckKey()] = errors.New("property write refused")
@@ -527,4 +662,33 @@ func TestCredentialIn(t *testing.T) {
 			t.Errorf("credentialIn of a deep record = %q, want A_TOKEN", got)
 		}
 	})
+}
+
+func TestRunGitHubTarget_CommentOnlyIssueCannotMaskFailedLabelMatch(t *testing.T) {
+	mc := newMockClient()
+	seedTriageLabelIssues(mc, "PROJ-1", "PROJ-2")
+	delete(mc.changelog, "PROJ-2")
+	mc.comments["PROJ-2"] = []jira.Comment{{
+		ID: "23", Author: jira.User{AccountID: "dev-account", AccountType: "atlassian"},
+		Body: "checking in", Created: time.Now().Add(-time.Minute).Format(jiraTimeLayout),
+	}}
+	d := &recordingDispatcher{}
+	p := newTestPoller(mc, skipMatcher{fail: map[string]bool{"PROJ-1": true}}, githubTargetOptions(d))
+	err := p.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "all 1 events this cycle were dropped before dispatch (0 failed normalized-event validation, 1 failed matching)") {
+		t.Fatalf("Run() error = %v, want failure for the only label add", err)
+	}
+	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); got["PROJ-1"] || got["PROJ-2"] || len(d.dispatched) != 0 {
+		t.Fatalf("checkpoints %v, dispatches %d, want none", got, len(d.dispatched))
+	}
+	p.matcher = skipMatcher{}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1"}) {
+		t.Fatalf("retry sent %v, want only PROJ-1", got)
+	}
+	if got := lastCheckSet(t, p, "PROJ-1", "PROJ-2"); !got["PROJ-1"] || !got["PROJ-2"] {
+		t.Fatalf("retry checkpoints %v, want both", got)
+	}
 }

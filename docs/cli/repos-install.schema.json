@@ -114,11 +114,11 @@
         },
         "current": {
           "type": "string",
-          "description": "Value before the action. Set only for repository variables that existed; never a secret value."
+          "description": "Value before the action. Set only for existing, non-sensitive repository variables. Excludes service account identities."
         },
         "new": {
           "type": "string",
-          "description": "Value after the action. Set only for repository variables; never a secret value."
+          "description": "Value after the action. Set only for non-sensitive repository variables. Excludes service account identities."
         }
       }
     },

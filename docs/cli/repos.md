@@ -67,6 +67,7 @@ fullsend repos install acme/api --verbose
 | `fullsend repos uninstall <repos...>` | Tear down fullsend from repos and remove from manifest |
 | `fullsend repos status` | Compare manifest against actual repo state |
 | `fullsend repos set <path> <value>` | Set or remove any field in repos.yaml (replaces `repos set-default`) |
+| `fullsend repos migrate-tracker` | Move legacy `tracker` settings in repos.yaml to `connections` and `entity_sources` |
 
 The former `repos migrate <org>` command (per-org to per-repo migration) has been removed along with per-org installation.
 
@@ -302,6 +303,21 @@ does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
 repository with the ref and the reason, and `repos status` reports
 compatibility as `unknown`.
 
+### Pinned workflow templates
+
+For a non-vendored GitHub installation with an explicit `fullsend_ref`,
+`repos install` and `repos status` need an upstream client that can read
+the scaffold templates at that ref. This check is independent of the
+configuration schema check. Substituting the CLI's embedded workflow could
+pair a new stop label with an older dispatcher that ignores it.
+
+If the fetch fails, status reports a rendering error. Installation or repair
+can fail for that repository. During a ref upgrade, install can still update
+the pin in the existing workflow and defer template repairs. Check the
+reported ref and upstream permissions, restore access, then rerun
+`repos install` to finish repairs and `repos status` to verify them.
+See [upgrading readers before writers](../guides/user/migrating-agent-labels.md#upgrade-readers-before-writers).
+
 ### Selecting repositories
 
 With no positional arguments, install converges every repository declared in the manifest. Positional arguments filter that set. Each one can be:
@@ -418,6 +434,11 @@ GitHub, a token that owns the repository or has write access pushes a
 Any other user token delivers from a fork: install reuses an existing fork, or
 creates one (interactive runs offer a choice; non-interactive runs fork by
 default; fine-grained PATs push to the repository instead).
+
+On GitLab, a token whose user has at least Developer access to the project,
+including access inherited from a group, pushes the branch to the project and
+opens the merge request there. Any other user token delivers from a fork as
+described above, as does a token whose project access level cannot be read.
 
 GitHub App installation tokens never fork. They push the branch and open the
 PR in the target repository, so the App needs the **Contents**, **Pull
@@ -540,6 +561,7 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
 - **Private mode.** `mint_mode: private` has no built-in mint URL. Declare it as `mint_url` (in the `github` section or on the entry), as `config.mint_url`, or in a `config_base` preset. A `config.mint_url` alone is enough; you do not have to repeat it as `github.mint_url`. Manifest validation does not load presets, so a repository whose URL comes only from a preset is checked when install, dry run, and status resolve its effective configuration, and a repository that still has no URL fails there.
 - **Mint URL conflicts.** When the manifest's explicit `mint_url` (in the `github` section or on the entry) and a `mint_url` declared in the managed configuration or preset differ, install, dry run, and status report a conflict for that repository before any write. Make the values match or unset one, for example `fullsend repos set --unset github.mint_url`. A `mint_url` that only a remote `config_base` preset supplies (none in the managed configuration) and that differs from the manifest-resolved value is accepted only when the preset is pinned with `config_base.sha256`; otherwise the preset's owner could redirect the mint endpoint without a `repos.yaml` change. Pin the preset or declare `mint_url` in `repos.yaml`.
 - **Region.** When the effective configuration declares `inference.region` (in `defaults.config`, a forge section's `config`, the entry's `config`, or the preset), the region is managed: `FULLSEND_GCP_REGION` is checked against the declared value whether or not it exists, so a changed value and a missing variable are both drift. Install repairs the drift, `--dry-run` previews the change, and `repos status` reports it. This holds on a repeat install that supplies no credential inputs, as well as on fresh installs and whenever Vertex credentials are written. When no region is declared, an existing `FULLSEND_GCP_REGION` is preserved as is, with no drift reported, the same way an undeclared `app_set` keeps an existing `FULLSEND_APP_SET`; `global` is written only where the variable is missing and Vertex credentials are being written (a fresh install or a credential write). Repositories whose `inference.auth` includes neither `vertex-wif` nor `openai-wif` (`openai-api-key` alone) never get it, and an existing one is removed once the OpenAI key is established. A mix such as `openai-wif,openai-api-key` includes `openai-wif`, so it keeps the region. Make the region managed with, for example, `fullsend repos set defaults.config.inference.region us-east5`.
+- **Dry run shows variable values.** On an installed repository, `--dry-run` prints each managed variable that would change with its current and new value, for example `Would update variable FULLSEND_APP_SET: <current> → <new>`, or `Would add variable FULLSEND_GCP_REGION: <new>` for a missing one. This applies on GitHub and GitLab. The managed variables hold configuration that is readable on the forge, not credentials. `FULLSEND_GCP_SERVICE_ACCOUNT` is the exception: it names a cloud identity, so the dry run lists it by name only, like secrets. When the forge reports the stored value as masked or file-delivered, both the current and the new value are shown as `(redacted)`. A live install likewise reports `FULLSEND_GCP_SERVICE_ACCOUNT` and masked variables by name only. Secrets are still listed by name only.
 - **Project and WIF provider.** A flag that disagrees with a declared `inference.project` or `inference.wif_provider` fails that repository before any write. Declared values count as supplied credentials: secret values cannot be read back to compare, so every install rewrites `FULLSEND_GCP_PROJECT_ID` and `FULLSEND_GCP_WIF_PROVIDER` from them. That lets a `github setup` installation whose project and provider lived only in layered configuration migrate without flags. A WIF provider (flag or declared) without a project is an error, and a declared `inference.wif_provider` requires a declared `inference.project` (`--vertex-project` alone does not satisfy it), so `repos status` and install agree. A project without a WIF provider derives the project number through the GCP Resource Manager API, which needs Application Default Credentials; declare `inference.wif_provider` or pass `--vertex-wif-provider` to skip the lookup. Existing secrets are reused only when neither a flag nor the effective configuration supplies a project.
 - **Existing WIF provider (GitLab).** `inference.wif_audience` and
   `inference.service_account` let a GitLab `vertex-wif` repository use a
@@ -548,8 +570,10 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
   provider (`--vertex-wif-provider` or `inference.wif_provider`); combining
   them with the derived per-project `gitlab-oidc` provider fails before any
   write. Declare `inference.wif_provider` so `repos status` can check them
-  without the flag. `inference.service_account` must be a full email ending
-  in `.iam.gserviceaccount.com`, and `inference.wif_audience` a single line
+  without the flag. `inference.service_account` must be a full
+  `<name>@<project>.iam.gserviceaccount.com` email whose `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen, and `inference.wif_audience` a single line
   without `$`, which GitLab would expand as a variable. Set them under
   `gitlab.config` or on `gitlab.repos` entries; either key in `github.config`
   or on a `github.repos` entry fails validation. Values a GitHub repository
@@ -733,7 +757,9 @@ Install does not provision credentials for that connection, and the
   every Jira entity source sets `discovery: false`).** Install removes the Fullsend-owned Jira poll resources. `FULLSEND_JIRA_TOKEN`
   and `FULLSEND_JIRA_EMAIL` (or the client credentials) are left in place
   because other Jira consumers may still need them. `repos uninstall` deletes
-  all four.
+  all four. On GitHub, disabling polling keeps `FULLSEND_DISPATCH_SECRET`.
+  Uninstall deletes the GitHub signing key when it can verify that install
+  created it and its timestamps still match.
 - **GitLab job exposure.** GitLab injects project-wide CI/CD variables into
   every protected-branch job. The scaffolded webhook dispatcher job, and the
   poll job in slash and event mode, clear the Jira variables (token, email,
@@ -759,12 +785,21 @@ Install does not provision credentials for that connection, and the
   `repos install` again to create the schedule.
 - **GitHub poll workflow.** On GitHub the managed resource is the scheduled
   caller `.github/workflows/fullsend-poll-jira.yml`. It runs every five
-  minutes and on manual dispatch. It calls Fullsend's `reusable-poll-jira.yml`
-  and hands the resulting dispatch matrix to `reusable-dispatch.yml`, both
-  pinned to the same ref as the rest of the scaffold. The poll job receives
-  selected token credentials or OAuth client credentials. Install adds,
-  updates, or removes the caller in the scaffold commit,
-  so `--direct` and pull-request delivery apply to it as they do to the shim.
+  minutes and on manual dispatch. It calls `reusable-poll-jira-direct.yml`,
+  which sends each record back to the caller as a signed `workflow_dispatch`
+  event. The run checks it with `reusable-poll-jira.yml` and hands it to
+  `reusable-dispatch.yml`. All three are pinned to the scaffold ref. If
+  that ref lacks the direct poll workflow or the record check, install
+  writes the matrix caller, which hands one dispatch matrix per cycle to
+  `reusable-dispatch.yml`. For the direct caller,
+  install writes the `FULLSEND_DISPATCH_SECRET` repository secret when the
+  repository has none (32 random bytes as hex) and keeps an existing one;
+  `--dry-run` reports it as `would add`. Uninstall keeps a pre-existing or
+  manually rotated key. The poll job receives the selected token or OAuth
+  credentials. For a direct caller you maintain, supply the signing secret
+  to the poll and record-check jobs yourself.
+  Install adds, updates, or removes the caller in the scaffold commit, so
+  `--direct` and pull-request delivery apply to it as they do to the shim.
   When install manages the caller, it checks that its upstream ref contains
   `reusable-poll-jira.yml`. An older pin fails with no credential or workflow
   changes; upgrade the pin to a ref that includes the workflow.
@@ -773,8 +808,8 @@ Install does not provision credentials for that connection, and the
   `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
   `FULLSEND_JIRA_TRIAGE_GROUPS`, or `FULLSEND_JIRA_TRIAGE_ACCOUNTS` secret it
   names. Install warns about any other name, which the caller cannot pass.
-  It also warns when a poll workflow you maintain calls
-  `reusable-poll-jira.yml` without passing a secret the entry names.
+  It also warns when a poll workflow you maintain calls a reusable Jira poll
+  workflow without passing a secret the entry names.
   You set these secrets
   yourself; install and uninstall never write or delete them. See
   [Keeping the lists out of the repository](../guides/user/jira-integration.md#keeping-the-lists-out-of-the-repository).
@@ -1098,7 +1133,7 @@ unchanged. Without `--json`, the output is unchanged.
 | `repos[].actions[]` | Per-component actions: `component`, `action`, `detail`, and `current` and `new` where the run knows them. Omitted when there are none |
 | `repos[].actions[].component` | For example `workflow`, `ref`, `var:<name>`, `secret:<name>`, `schedule:<name>`, or a file path. Not an enum |
 | `repos[].actions[].detail` | Human-readable text. Its wording may change; do not parse it |
-| `repos[].actions[].current`, `.new` | The value before and after the action. Set only for repository variables (`var:<name>`); `current` is omitted when the variable did not exist |
+| `repos[].actions[].current`, `.new` | The value before and after the action. Only visible repository variables (`var:<name>`) include values. Both fields are omitted for masked or file-delivered variables and `FULLSEND_GCP_SERVICE_ACCOUNT`. New variables omit `current` |
 
 `action` takes one of these stable values:
 
@@ -2324,6 +2359,19 @@ the instance's general-purpose shared runners, or of a separate lightweight
 control fleet such as `fullsend-api` above. See
 [Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
 
+Set CI/CD variables on the GitLab control jobs (the poll jobs and the webhook
+dispatcher), for example Kubernetes executor resource requests and limits.
+Values are written as quoted strings, and names the control job templates
+already set can't be overridden:
+
+```bash
+fullsend repos set gitlab.control_runner_variables '{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}'
+fullsend repos set 'gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]' 1
+```
+
+See
+[Control job variables and sizing](../guides/getting-started/configuring-gitlab.md#control-job-variables-and-sizing).
+
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab
 repository entry. Install and status then accept the weaker setting on every
@@ -2369,6 +2417,173 @@ Differences to watch for in scripts:
 - `gitlab.runner_tags` can no longer be set; set `gitlab.agent_runner_tags` instead.
 - Keys outside the old list, including `defaults.config.*`, `github.config.*`, `gitlab.config.*`, and repository entries, can now be set directly.
 - `repos set` edits the file in place and validates the whole result, so it rejects an edit that leaves the manifest invalid (for example adding a GitLab entry before `gitlab.url` is set).
+
+## `repos migrate-tracker`
+
+Move the legacy `tracker` settings in `repos.yaml` to
+[entity-source configuration v1](../normative/entity-source-configuration/v1/).
+The command reads the managed `config:` layers: `defaults.config`,
+`github.config`, `gitlab.config`, and the `config` of every concrete or glob
+repository entry.
+
+Until the manifest is migrated, every `fullsend repos` command that loads it
+warns on stderr about each layer that sets `tracker` and points to this
+command. A `config_base` preset that sets `tracker` is reported with its
+source. The command cannot rewrite a preset, so edit the preset source. See
+[Deprecation warnings](../reference/config-reference.md#legacy-tracker-translation).
+
+### Prerequisites
+
+Deploy compatible Fullsend and agent versions **before** you run
+`migrate-tracker --write`. The migrated configuration depends on consumers
+that read the canonical model, and the command does not check which versions a
+repository runs. No released version is named here, because
+v0.59.0 does not contain all of the changes below. Confirm that the Fullsend build and the
+agent pins your repositories use include each merged change, or use a release
+that does.
+
+- **Fullsend CLI.** The build must include
+  [#10133](https://github.com/fullsend-ai/fullsend/pull/10133) (the CLI
+  enforces effective issue-creation permissions, so `allowed_targets` on a
+  connection apply),
+  [#10134](https://github.com/fullsend-ai/fullsend/pull/10134) (Jira polling
+  does not require `agents[].entities.source` bindings), and
+  [#10135](https://github.com/fullsend-ai/fullsend/pull/10135) (tracker-agnostic
+  issue label commands).
+- **Agent definitions.** The pinned agents must include
+  [fullsend-ai/agents#2324](https://github.com/fullsend-ai/agents/pull/2324),
+  [#2426](https://github.com/fullsend-ai/agents/pull/2426), and
+  [#2459](https://github.com/fullsend-ai/agents/pull/2459). With them, the
+  prioritize and retro agents delegate their Jira operations to the Fullsend
+  CLI, and the triage and retro agents create issues and change labels through
+  the CLI instead of reading `tracker.allowed_targets` themselves, so no agent
+  needs its own reader of the migrated configuration. An installation pinned
+  to older agents is not upgraded because those changes merged, so update the
+  pin first.
+
+Enabled Jira polling and a nonempty `allowed_targets` do not block the
+migration; both move to the migrated configuration unchanged.
+
+```bash
+fullsend repos migrate-tracker [-f repos.yaml] [--write]
+```
+
+Each layer that declares a `tracker` block is converted in place, using the
+same translation that runtime loading applies to `tracker`
+([Legacy `tracker` translation](../reference/config-reference.md#legacy-tracker-translation)):
+
+| Before | After |
+|--------|-------|
+| `tracker.github` or `tracker.gitlab` | `connections.github` or `connections.gitlab` with the same `allowed_targets`. No entity source is created. |
+| `tracker.jira` | `connections.jira` (`kind: jira`) with the same `base_url` and `api_url`. Its `allowed_targets.projects` also lists the primary `project`. `run_label` becomes `jira_agent_start_label`. |
+| `tracker.jira.project` and `poll` | `entity_sources.jira` with `projects: [<project>]`, the poll query (or the default query, written out), and `discovery` set from `poll.enabled` |
+
+Layer precedence, unrelated values, comments, and ordering are kept. Jira
+credentials keep their existing `FULLSEND_JIRA_*` secret names, because they
+stay bound to the connection named `jira`. Secret values are never read or
+written. The command creates no agent `entities` bindings, does not enable
+entity-based dispatch, and does not change workflow files or poll checkpoints.
+
+By default the command only previews the migration. It prints each layer's
+`tracker` block and the entries that replace it, and leaves the file
+byte-identical. `--write` applies the migration by writing a temporary file
+and renaming it over the manifest, which keeps the file's permission bits and
+replaces a symlinked manifest at its target. A manifest without `tracker`
+settings is left unchanged, so running the command again does nothing. The
+manifest must be a local file; for a manifest served over HTTPS, run the
+command on a local copy of its source (a rejected URL is shown without its
+userinfo, query, or fragment). If another process changes the manifest while
+the migration runs, `--write` stops with an error and keeps that change.
+
+### What is preserved
+
+- **Creation permissions.** `allowed_targets` and Jira's implicit
+  primary-project grant move to the connection without dropping or widening
+  any grant.
+- **Jira polling.** Enabled polling stays enabled and creates no agent
+  bindings. Omitted or `false` `poll.enabled` stays disabled, written as
+  `discovery: false`.
+- **Endpoints and defaults.** Endpoint resolution, credential scope, the
+  existing Jira secret names, `fullsend issues` defaults, project and query
+  semantics, and the run-label mapping are unchanged.
+
+### Refusals
+
+The migration is all or nothing. If any check below fails, the command lists
+every problem with the change that resolves it, exits non-zero, and does not
+write the manifest:
+
+- **Harness overlays.** An overlay `when` condition in an agent `harness:`
+  block of an affected layer or `config_base` preset could change. That is the
+  case when it references `config.tracker` (only the raw legacy block, absent
+  once `tracker` is migrated; the command does not recreate it), reads the
+  `origin` of a connection or entity source (`translated` before the
+  migration, `explicit` after it), or reaches `config` in a way the command
+  cannot check statically, such as `config['tracker']`, a computed key, or the
+  whole map. The condition is parsed with the same CEL environment the
+  runtime uses, and only `overlays[].when` is examined, so other harness text,
+  a string literal such as `"config.tracker"`, or an unrelated event field
+  such as `event.origin` does not block the migration. (A condition that does
+  not compile is judged on its raw text.) Rewrite the
+  condition first. To identify a Jira event, use
+  `event.source.system == "jira"`; to condition on configuration, use
+  `config.connections` or `config.entity_sources` without their `origin`. The
+  command does not rewrite expressions.
+- **Forgejo repositories.** `repos install` configures a Forgejo repository
+  from `defaults.config` only; it does not use a `config_base` preset. Each
+  repository declared under `forgejo.instances` is checked like a GitHub or
+  GitLab entry, except that no preset is loaded for it: an unreadable preset or
+  one that declares `tracker` does not block the migration of a Forgejo
+  repository. Its overlays must pass the check above, and its effective
+  behavior must be unchanged.
+- **Multiple YAML documents.** The manifest file contains more than one YAML
+  document. Only the first is the manifest, and a rewrite could lose the
+  rest. Move the other documents out of the file.
+- **`config_base` presets.** An affected repository's `config_base` preset
+  declares `tracker`, or cannot be read. The repository would inherit the
+  preset's `tracker` next to the migrated connections. Migrate the preset at
+  its source first. The blocker prints the source without its credentials
+  and only a fixed reason (for example the HTTP status or a line number),
+  never the loader's or parser's error text, which can echo secrets.
+- **Changed effective configuration.** A repository's effective connections,
+  entity sources, `fullsend issues` default tracker or Jira project, or Jira
+  polling would differ after the migration. For example, `tracker` blocks
+  replace each other across layers, but `connections` entries merge by name.
+  So `tracker.github` in `defaults.config` and `tracker.gitlab` in
+  `gitlab.config` would leave GitLab repositories with both connections.
+- **Conflicts and unsupported values.** A layer already declares
+  `connections.<provider>` or `entity_sources.jira` next to `tracker`. Or a
+  `tracker` block has no explicit equivalent, for example a Jira block without
+  `base_url` and `project`. Or a layer uses YAML aliases or merge keys that
+  cannot be edited in place, or still uses the removed scalar `tracker` or
+  `create_issues` form. Or the migrated manifest would fail validation.
+
+The command does not read harness files outside `repos.yaml`, such as the
+harnesses of custom agent sources. Check those for `config.tracker` before
+you run `--write`. Repositories that inherit no migrated layer are not
+checked, because their configuration does not change.
+
+`entity_sources` and entity connection kinds need a Fullsend release that
+reads managed configuration schema 4. After the migration, `repos install`
+refuses to render the configuration of a repository whose `fullsend_ref` reads
+an older schema, so upgrade those repositories first.
+
+### Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-f`, `--manifest` | `repos.yaml` | Path to repos.yaml |
+| `--write` | `false` | Apply the migration instead of previewing it |
+
+### Examples
+
+```bash
+# Preview the migration
+fullsend repos migrate-tracker
+
+# Apply it
+fullsend repos migrate-tracker -f path/to/repos.yaml --write
+```
 
 ## Forgejo instances
 

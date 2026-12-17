@@ -508,7 +508,6 @@ func TestRunReposInstall_TextOutputUnchanged(t *testing.T) {
 			"  • Dry-run: previewing convergence",
 			"    [acme/api] Checking installation status",
 			"    [acme/api] Not installed, performing full install",
-			"    [acme/api] remote scaffold fetch failed, using embedded templates: fetching GitHub shim template at v1.0.0: not found: fullsend-ai/fullsend/internal/scaffold/fullsend-repo/templates/shim-per-repo.yaml@v1.0.0",
 			"    [acme/api] Would set secret FULLSEND_TRACE_SIGNING_KEY",
 			"    [acme/api] Would set variable FULLSEND_TRACE_SIGNING_KEY_ID",
 			"    [acme/api] Would add secret FULLSEND_GCP_PROJECT_ID",
