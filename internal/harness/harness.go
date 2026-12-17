@@ -414,7 +414,7 @@ type Harness struct {
 	RunnerEnv              map[string]string       `yaml:"runner_env,omitempty"`
 	Env                    *EnvConfig              `yaml:"env,omitempty"`
 	TimeoutMinutes         int                     `yaml:"timeout_minutes,omitempty"`
-	MaxCostUSD             *float64                `yaml:"max_cost_usd,omitempty"`  // cost cap in USD; nil = unset (inherits via base:), explicit 0 = unlimited
+	MaxCostUSD             *float64                `yaml:"max_cost_usd,omitempty"`  // MaxCostUSD is the cost cap in USD; nil = unset (inherits via base:), explicit 0 = unlimited
 	ReadonlyRepo           *bool                   `yaml:"readonly_repo,omitempty"` // nil = unset: inherited from base, else false
 	SandboxTimeoutSeconds  int                     `yaml:"sandbox_timeout_seconds,omitempty"`
 	Security               *SecurityConfig         `yaml:"security,omitempty"`
