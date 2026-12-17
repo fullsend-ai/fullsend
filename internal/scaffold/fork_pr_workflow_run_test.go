@@ -754,6 +754,7 @@ func TestBuildEventPayloadWorkflowRun(t *testing.T) {
 	raw, err := os.ReadFile(out)
 	require.NoError(t, err)
 	lines := strings.Split(string(raw), "\n")
+	require.Contains(t, lines, "review_head="+forkHeadSHA)
 	require.GreaterOrEqual(t, len(lines), 2)
 	var payload struct {
 		Issue       any            `json:"issue"`

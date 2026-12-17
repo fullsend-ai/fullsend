@@ -34,10 +34,10 @@ on:
     outputs:
       review_head:
         description: Head selected for review, including failed attempts
-        value: ${{ jobs.route.outputs.stage == 'review' && jobs.route.outputs.event_payload != '' && fromJSON(jobs.route.outputs.event_payload).pull_request.head.sha || '' }}
+        value: ${{ jobs.route.outputs.review_head }}
       reviewed_sha:
         description: Head passed to a successful review run
-        value: ${{ jobs.review.outputs.reviewed_sha }}
+        value: ${{ jobs.review.outputs.completed == 'true' && jobs.route.outputs.review_head || '' }}
       review_control:
         description: Authorized review control, if any
         value: ${{ jobs.route.outputs.review_control }}
@@ -160,6 +160,7 @@ jobs:
       stage: ${{ steps.review-skip-publish.outputs.skipped != 'true' && steps.agent-check.outputs.skipped != 'true' && steps.route.outputs.stage || '' }}
       trigger_source: ${{ steps.route.outputs.trigger_source }}
       event_payload: ${{ steps.payload.outputs.event_payload }}
+      review_head: ${{ steps.route.outputs.stage == 'review' && steps.payload.outputs.review_head || '' }}
       # The fork PR number for workflow_run events, whose payload has none;
       # the stage concurrency groups fall back to it.
       pr_number: ${{ steps.fork-pr.outputs.number }}
@@ -1797,6 +1798,9 @@ jobs:
             echo "event_payload<<${DELIM}"
             echo "${EVENT_PAYLOAD}"
             echo "${DELIM}"
+            # Extract while the payload is available. A job's final output
+            # evaluation cannot rely on the needs context being populated.
+            jq -r '.pull_request.head.sha // "" | select(test("^[0-9a-f]{40}$")) | "review_head=\(.)"' <<< "$EVENT_PAYLOAD"
           } >> "${GITHUB_OUTPUT}"
 
   triage:
@@ -2185,7 +2189,7 @@ jobs:
     needs: [route, review-control]
     if: needs.route.outputs.stage == 'review' && !cancelled() && needs.route.result == 'success' && (needs.route.outputs.review_control == '' || needs.review-control.result == 'success')
     outputs:
-      reviewed_sha: ${{ steps.run-agent.outcome == 'success' && fromJSON(needs.route.outputs.event_payload).pull_request.head.sha || '' }}
+      completed: ${{ steps.run-agent.outcome == 'success' }}
     runs-on: ${{ inputs.runner_image }}
     concurrency:
       group: fullsend-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
