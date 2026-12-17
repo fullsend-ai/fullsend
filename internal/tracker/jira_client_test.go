@@ -711,6 +711,74 @@ func TestJiraClient_UpdateStatusComment_TrimsOverLimitBodyInsideFence(t *testing
 	}
 }
 
+// TestFenceOpener pins the CommonMark subset the Jira size trim's fence
+// scanner promises (fenceOpener's doc comment): a run of three or more
+// backticks or tildes opens a fence, and a backtick fence's info string
+// cannot contain a backtick. The caller strips the up to three leading
+// spaces CommonMark allows before it calls in.
+func TestFenceOpener(t *testing.T) {
+	tests := []struct {
+		line string
+		ch   byte
+		run  int
+		ok   bool
+	}{
+		{"```", '`', 3, true},
+		{"```go", '`', 3, true},
+		{"````", '`', 4, true},
+		{"```bash -lc 'echo hi'", '`', 3, true},
+		{"~~~", '~', 3, true},
+		{"~~~~sh", '~', 4, true},
+		{"~~~info with a backtick `x", '~', 3, true}, // only the backtick fence forbids backticks in the info string
+		{"``", 0, 0, false},
+		{"~~", 0, 0, false},
+		{"```info`with`backticks", 0, 0, false},
+		{"text", 0, 0, false},
+		{"`", 0, 0, false},
+		{"", 0, 0, false},
+	}
+	for _, tt := range tests {
+		ch, run, ok := fenceOpener(tt.line)
+		if ch != tt.ch || run != tt.run || ok != tt.ok {
+			t.Errorf("fenceOpener(%q) = (%q, %d, %v), want (%q, %d, %v)", tt.line, ch, run, ok, tt.ch, tt.run, tt.ok)
+		}
+	}
+}
+
+// TestUnclosedFenceCloser pins the fence state machine behind the Jira
+// size trim: which body ends inside an unclosed fence, which closing
+// line closes it, and which indentation never opens or closes one
+// (unclosedFenceCloser's doc comment).
+func TestUnclosedFenceCloser(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		closer string
+		open   bool
+	}{
+		{"open backtick fence", "```go\ncode", "```", true},
+		{"open tilde fence", "~~~~\ncode", "~~~~", true},
+		{"closing run of the same length closes", "```\ncode\n```", "", false},
+		{"longer closing run closes", "```\ncode\n````", "", false},
+		{"shorter closing run never closes", "````\ncode\n```", "````", true},
+		{"closing run with trailing content never closes", "```\ncode\n```x", "```", true},
+		{"wrong character never closes", "```\ncode\n~~~", "```", true},
+		{"up to three leading spaces open", "   ```\ncode", "```", true},
+		{"up to three leading spaces close", "```\ncode\n   ```", "", false},
+		{"deeper indentation never opens", "    ```\ncode", "", false},
+		{"deeper indentation never closes", "```\ncode\n    ```", "```", true},
+		{"body outside any fence", "just text", "", false},
+		{"empty body", "", "", false},
+	}
+	for _, tt := range tests {
+		closer, open := unclosedFenceCloser(tt.body)
+		if closer != tt.closer || open != tt.open {
+			t.Errorf("unclosedFenceCloser(%q) = (%q, %v), want (%q, %v) (%s)",
+				tt.body, closer, open, tt.closer, tt.open, tt.name)
+		}
+	}
+}
+
 func TestJiraClient_FindCommentByMarkerProperty(t *testing.T) {
 	fc := &FakeJiraClient{}
 	c := newTestJiraClient(t, fc, "https://acme.atlassian.net")
@@ -956,6 +1024,33 @@ func TestJiraClient_AuthenticatedUser(t *testing.T) {
 	fj.MyselfError = errors.New("401")
 	if _, err := jc.AuthenticatedUser(context.Background()); err == nil {
 		t.Fatal("AuthenticatedUser() must return the GetMyself error")
+	}
+}
+
+// TestJiraClient_AuthenticatedAccountID pins the identity method the
+// authorization gate asserts (tracker.CommentAuthorIdentity): the
+// account ID is returned verbatim — never the display name — an empty
+// account ID is passed through for the caller to reject, and the
+// GetMyself error surfaces unchanged.
+func TestJiraClient_AuthenticatedAccountID(t *testing.T) {
+	jc, fj, err := NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := jc.AuthenticatedAccountID(context.Background())
+	if err != nil || got != FakeJiraBot.AccountID {
+		t.Fatalf("AuthenticatedAccountID() = %q, %v; want the account ID, not the display name", got, err)
+	}
+
+	fj.Myself = jira.User{DisplayName: "no account id"}
+	got, err = jc.AuthenticatedAccountID(context.Background())
+	if err != nil || got != "" {
+		t.Fatalf("AuthenticatedAccountID() = %q, %v; want an empty account ID passed through for the caller to reject", got, err)
+	}
+
+	fj.MyselfError = errors.New("401")
+	if _, err := jc.AuthenticatedAccountID(context.Background()); err == nil {
+		t.Fatal("AuthenticatedAccountID() must return the GetMyself error")
 	}
 }
 
