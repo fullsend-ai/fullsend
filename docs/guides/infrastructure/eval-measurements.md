@@ -230,10 +230,12 @@ list. When `--output-dir` sits inside `--target-repo` (GitLab layout),
 2. SHA-pinned `eval/measurements/${AGENT}.yaml` from public `fullsend-ai/agents`
    (same `v0` → commit SHA, allowlist, hash, and fetch audit as harness
    fallback — not a floating `raw.githubusercontent.com/.../v0/...` curl).
-   GitHub Actions injects `GH_TOKEN` for that `GetRef`. GitLab CI has no
-   GitHub token by default; because `agents` is public, `GetRef` still runs
-   unauthenticated (~60 req/hr per IP). On busy shared runners, export
-   `GH_TOKEN` / `GITHUB_TOKEN` to avoid rate-limit skips. When
+   GitHub Actions injects `GH_TOKEN` for that ref lookup. GitLab CI has no
+   GitHub token by default; because `agents` is public, the lookup still runs
+   unauthenticated. Without a token it tries git's smart-HTTP protocol first,
+   which is not subject to the REST API's unauthenticated limit (~60 req/hr
+   per IP); the REST `GetRef` is only the fallback. On busy shared runners,
+   export `GH_TOKEN` / `GITHUB_TOKEN` to avoid rate-limit skips. When
    `FULLSEND_FORGEJO_URL` is set, the manifest is instead read from the
    configured Forgejo repository at its pinned commit SHA and GitHub is never
    contacted (see [Agent definitions from a Forgejo instance](../../cli/run.md#agent-definitions-from-a-forgejo-instance)).

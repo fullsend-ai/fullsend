@@ -325,6 +325,54 @@ func TestBuildRunCommand_WithoutHooksSettings(t *testing.T) {
 	assert.Contains(t, cmd, "export "+claudeNonessentialTrafficEnv+"=1")
 }
 
+// TestClaudeNonessentialSettings: the no-hooks --settings document pins the
+// nonessential-traffic switch, and the shell startup variables and the debug
+// switches that print credentials to "", above the repository's settings
+// files.
+func TestClaudeNonessentialSettings(t *testing.T) {
+	var doc map[string]map[string]string
+	require.NoError(t, json.Unmarshal([]byte(claudeNonessentialSettings), &doc))
+	assert.Equal(t, map[string]map[string]string{"env": {
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"BASH_ENV":                 "",
+		"ENV":                      "",
+		"GOOGLE_SDK_NODE_LOGGING":  "",
+		"NODE_DEBUG":               "",
+		"BUN_CONFIG_VERBOSE_FETCH": "",
+	}}, doc)
+}
+
+// TestBuildRunCommand_DeniesSchedulingTools: every run denies the
+// session-scheduling tools on the command line (#9231), on each --settings
+// route, whatever agent definition it runs.
+func TestBuildRunCommand_DeniesSchedulingTools(t *testing.T) {
+	want := []string{"ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "Monitor", "RemoteTrigger", "PushNotification"}
+	assert.ElementsMatch(t, want, claudeHeadlessDeniedTools)
+	for _, tool := range claudeHeadlessDeniedTools {
+		assert.True(t, security.CanonicalClaudeTools[tool], "%s is a Claude Code tool name", tool)
+	}
+	flag := "--disallowedTools '" + strings.Join(claudeHeadlessDeniedTools, ",") + "'"
+
+	const gatewaySandbox = "fs-claude-denied-tools-gw"
+	registerClaudeGateway(t, gatewaySandbox, false)
+	for name, params := range map[string]RunParams{
+		"no hooks":   {AgentBaseName: "custom", RepoDir: "/sandbox/workspace/repo"},
+		"hooks":      {AgentBaseName: "review", RepoDir: "/sandbox/workspace/repo", HooksSettingsPath: security.SandboxHooksSettings},
+		"gateway":    {SandboxName: gatewaySandbox, AgentBaseName: "code", RepoDir: "/sandbox/workspace/repo", Model: "gateway/claude-opus-5-5"},
+		"with debug": {AgentBaseName: "triage", RepoDir: "/sandbox/workspace/repo", Debug: "api", Prompt: "do it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := buildRunCommand(params)
+			at := strings.Index(cmd, flag)
+			require.NotEqual(t, -1, at, "%s missing from %s", flag, cmd)
+			// The variadic option must be followed by another flag, so it
+			// cannot take the positional prompt as a tool name.
+			assert.True(t, strings.HasPrefix(cmd[at+len(flag):], " --"), "a flag follows %s", flag)
+			assert.Less(t, at, strings.Index(cmd, "--agent '"+params.AgentBaseName+"'"))
+		})
+	}
+}
+
 func TestBuildRunCommand_HooksSettingsEscapesQuotes(t *testing.T) {
 	cmd := buildRunCommand(RunParams{
 		AgentBaseName:     "agent",

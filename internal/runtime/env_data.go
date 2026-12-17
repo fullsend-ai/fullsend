@@ -96,12 +96,16 @@ const envDataUnprotectedMessage = "fullsend: the agent user owns /, so no PATH d
 // * drops the whole prefix), the shell startup variables (an exported BASH_ENV runs a
 // file in every non-interactive bash the CLI starts, ENV the same for an
 // interactive sh), IFS (it would change how the rest of the launch splits
-// words), and the loader's own variables.
+// words), the debug switches that print credentials (GOOGLE_SDK_NODE_LOGGING
+// makes google-auth-library write auth responses, NODE_DEBUG makes Node and
+// BUN_CONFIG_VERBOSE_FETCH makes Bun write request headers, to stderr, which
+// reaches the job log), and the loader's own variables.
 var envDataDropNames = []string{
 	"LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
 	"PYTHON*",
 	"BASH_ENV", "ENV",
 	"IFS",
+	"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH",
 	envDataPythonVar, envDataExportsVar, envDataTrustedPathVar, envDataReadlinkVar, envDataUnprotectedVar,
 }
 

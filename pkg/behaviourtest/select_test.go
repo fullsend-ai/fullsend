@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,19 +112,22 @@ func TestOrgDriversFor(t *testing.T) {
 	t.Parallel()
 
 	client := forge.NewFakeClient()
-	scmDriver, ciDriver, err := orgDriversFor("github", "githubactions")(client, "tok")
+	suiteDeadline := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+	scmDriver, ciDriver, err := orgDriversFor("github", "githubactions", suiteDeadline)(client, "tok")
 	require.NoError(t, err)
 	assert.IsType(t, &scmgh.Driver{}, scmDriver)
-	assert.IsType(t, &gaci.Driver{}, ciDriver)
+	require.IsType(t, &gaci.Driver{}, ciDriver)
+	// Every leased org's CI driver caps its waits by the suite deadline (#10485).
+	assert.Equal(t, suiteDeadline, ciDriver.(*gaci.Driver).SuiteDeadline)
 
-	scmDriver, ciDriver, err = orgDriversFor("forgejo", "forgejoactions")(client, "tok")
+	scmDriver, ciDriver, err = orgDriversFor("forgejo", "forgejoactions", suiteDeadline)(client, "tok")
 	require.NoError(t, err)
 	assert.IsType(t, &scmfj.Driver{}, scmDriver)
 	assert.IsType(t, &fjci.Driver{}, ciDriver)
 
-	_, _, err = orgDriversFor("svn", "githubactions")(client, "tok")
+	_, _, err = orgDriversFor("svn", "githubactions", suiteDeadline)(client, "tok")
 	require.Error(t, err)
-	_, _, err = orgDriversFor("github", "jenkins")(client, "tok")
+	_, _, err = orgDriversFor("github", "jenkins", suiteDeadline)(client, "tok")
 	require.Error(t, err)
 }
 
@@ -154,19 +158,20 @@ func TestNewCIDriver(t *testing.T) {
 
 	client := forge.NewFakeClient()
 
-	gha, err := newCIDriver("githubactions", client, "tok")
+	gha, err := newCIDriver("githubactions", client, "tok", time.Time{})
 	require.NoError(t, err)
-	assert.IsType(t, &gaci.Driver{}, gha)
+	require.IsType(t, &gaci.Driver{}, gha)
+	assert.True(t, gha.(*gaci.Driver).SuiteDeadline.IsZero(), "no go test deadline leaves the waits uncapped")
 
-	gl, err := newCIDriver("gitlabci", client, "tok")
+	gl, err := newCIDriver("gitlabci", client, "tok", time.Time{})
 	require.NoError(t, err)
 	assert.IsType(t, &glci.Driver{}, gl)
 
-	fj, err := newCIDriver("forgejoactions", client, "tok")
+	fj, err := newCIDriver("forgejoactions", client, "tok", time.Time{})
 	require.NoError(t, err)
 	assert.IsType(t, &fjci.Driver{}, fj)
 
-	_, err = newCIDriver("tekton", client, "tok")
+	_, err = newCIDriver("tekton", client, "tok", time.Time{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unsupported BEHAVIOUR_CI "tekton"`)
 }

@@ -231,17 +231,39 @@ func (j *JiraTrackingConfig) UnmarshalYAML(n *yaml.Node) error {
 				}
 			}
 		}
-		// yaml.v3 decodes 2.5 into an int field as 2, so a value that is not
-		// a whole number is rejected here instead of being rounded down.
 		if poll := mappingNode(r, "poll"); poll != nil && poll.Kind == yaml.MappingNode {
-			for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
-				if v := mappingNode(poll, key); v != nil && v.ShortTag() != "!!int" && v.ShortTag() != "!!null" {
-					return managedFieldError(v, "tracker.jira.poll."+key+" must be a whole number")
-				}
+			if err := checkJiraPollWholeNumbers(poll, "tracker.jira.poll"); err != nil {
+				return err
 			}
 		}
 	}
 	return n.Decode((*jiraTrackingPlain)(j))
+}
+
+// checkJiraPollWholeNumbers rejects a poller limit in poll mapping n that is
+// not a whole number. yaml.v3 decodes 2.5 into an int field as 2, so the
+// value is rejected here instead of being rounded down. context names the
+// mapping in the error.
+func checkJiraPollWholeNumbers(n *yaml.Node, context string) error {
+	for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+		if v := mappingNode(n, key); v != nil && v.ShortTag() != "!!int" && v.ShortTag() != "!!null" {
+			return managedFieldError(v, context+"."+key+" must be a whole number")
+		}
+	}
+	return nil
+}
+
+// validateJiraPollLimits checks the poller's per-cycle limit and backfill
+// window in hours against their bounds (ADR 0085, Decision items 2 to 4).
+// field names the poll mapping in the error.
+func validateJiraPollLimits(field string, limit, hours int) error {
+	if limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
+		return fmt.Errorf("%s.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", field, MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
+	}
+	if hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
+		return fmt.Errorf("%s.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", field, MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
+	}
+	return nil
 }
 
 // EffectiveAPIURL returns api_url, or DefaultJiraAPIURL when it is unset.
@@ -653,13 +675,7 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
-	if limit := j.PollMaxDispatchesPerCycle(); limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
-		return fmt.Errorf("tracker.jira: poll.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
-	}
-	if hours := j.PollBackfillWindowHours(); hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
-		return fmt.Errorf("tracker.jira: poll.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
-	}
-	return nil
+	return validateJiraPollLimits("tracker.jira: poll", j.PollMaxDispatchesPerCycle(), j.PollBackfillWindowHours())
 }
 
 // JQLParensBalanced reports whether the parentheses of query, ignoring

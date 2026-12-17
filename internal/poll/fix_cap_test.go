@@ -35,6 +35,17 @@ func TestFixBudgetFromLabels(t *testing.T) {
 		{name: "leading zero", labels: []string{"fullsend-fix-budget/02"}, want: 0},
 		{name: "not a number", labels: []string{"fullsend-fix-budget/x", "fullsend-fix-budget/-1", "fullsend-fix-budget/"}, want: 0},
 		{name: "oversized", labels: []string{"fullsend-fix-budget/1234567890"}, want: 0},
+		// ADR 0103 canonical spelling: same grammar, same gate.
+		{name: "canonical valid budget", labels: []string{"fs:fix:budget/2"}, want: 2},
+		{name: "canonical smallest wins", labels: []string{"fs:fix:budget/3", "fs:fix:budget/1"}, want: 1},
+		{name: "canonical not lower than cap", labels: []string{"fs:fix:budget/5", "fs:fix:budget/9"}, want: 0},
+		{name: "canonical zero", labels: []string{"fs:fix:budget/0"}, want: 0},
+		{name: "canonical leading zero", labels: []string{"fs:fix:budget/02"}, want: 0},
+		{name: "canonical not a number", labels: []string{"fs:fix:budget/x", "fs:fix:budget/-1", "fs:fix:budget/"}, want: 0},
+		{name: "canonical oversized", labels: []string{"fs:fix:budget/1234567890"}, want: 0},
+		{name: "smallest wins across spellings, canonical lower", labels: []string{"fullsend-fix-budget/4", "fs:fix:budget/1"}, want: 1},
+		{name: "smallest wins across spellings, legacy lower", labels: []string{"fs:fix:budget/4", "fullsend-fix-budget/1"}, want: 1},
+		{name: "unrelated fs namespace is not a budget", labels: []string{"fs:fix:no-fix", "fs:other:budget/1"}, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

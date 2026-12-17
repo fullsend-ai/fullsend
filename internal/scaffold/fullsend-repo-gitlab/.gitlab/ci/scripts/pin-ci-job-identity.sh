@@ -255,6 +255,44 @@ fullsend_pin_ci_job_identity() {
   unset FULLSEND_CI_SERVER_CA_TRUSTED
   unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
   unset SSL_CERT_DIR SSLKEYLOGFILE
+  # The same class for every git call later in this job (run-agent-job.sh's
+  # trusted-config fetch over the runner's job-token origin, and the git the
+  # fullsend CLI starts). Unlike GitHub Actions, GitLab exports every
+  # project, group, instance and trigger variable into the job, so these
+  # arrive without any job script naming them:
+  # - TLS: git reads GIT_SSL_NO_VERIFY by presence, so any value turns
+  #   verification off; GIT_SSL_CAPATH can admit an attacker's CA; the
+  #   env-config layer (GIT_CONFIG_COUNT with GIT_CONFIG_KEY_n/VALUE_n,
+  #   GIT_CONFIG_PARAMETERS) and GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM can set
+  #   http.sslVerify=false.
+  # - Programs that receive the token: GIT_EXEC_PATH picks the
+  #   git-remote-https helper; GIT_ASKPASS, or SSH_ASKPASS when it is unset,
+  #   names a program git runs with the job's environment. Every job git
+  #   call uses HTTPS, so the SSH transport settings are not cleared.
+  # - Traces that print the token or the pack: GIT_CURL_VERBOSE (read by
+  #   presence) and GIT_TRACE_CURL print headers, GIT_TRACE and
+  #   GIT_TRACE_PERFORMANCE print the remote URL, GIT_TRACE_PACKFILE writes
+  #   the pack, the trace2 targets print the variables GIT_TRACE2_ENV_VARS
+  #   names, and GIT_TRACE_REDACT/GIT_TRACE2_REDACT=false turn off redaction.
+  # Nothing in these jobs sets any of them. Name (never the values of) the
+  # ones the runner had set, so an operator whose runner relied on one
+  # learns why a later git call behaves differently.
+  _fs_git_cleared=""
+  for _fs_git_var in GIT_SSL_NO_VERIFY GIT_SSL_CAPATH \
+    GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+    GIT_EXEC_PATH GIT_ASKPASS SSH_ASKPASS \
+    GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE GIT_TRACE_PERFORMANCE \
+    GIT_TRACE_PACKFILE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+    GIT_TRACE2_ENV_VARS GIT_TRACE_REDACT GIT_TRACE2_REDACT; do
+    if [ -n "${!_fs_git_var+set}" ]; then
+      _fs_git_cleared="${_fs_git_cleared:+${_fs_git_cleared} }${_fs_git_var}"
+      unset "${_fs_git_var}"
+    fi
+  done
+  if [ -n "${_fs_git_cleared}" ]; then
+    echo "NOTICE: cleared runner git settings this job does not honour: ${_fs_git_cleared}" >&2
+  fi
+  unset _fs_git_cleared _fs_git_var
   _fs_trust="${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/trust-ci-server-ca.sh"
   if [ ! -f "${_fs_trust}" ]; then
     echo "ERROR: ${_fs_trust} is missing — cannot pin transport for the identity gate (fail-closed)" >&2

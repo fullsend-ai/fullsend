@@ -1,3 +1,4 @@
+@layer:tracker
 Feature: Emoji reaction status notifications
 
   Reaction notifications post emoji reactions on issues/PRs at start and

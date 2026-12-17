@@ -211,7 +211,7 @@ func TestGivenEnrolledTestRepository_LostLeaseStopsGatewaySecretWrite(t *testing
 	t.Setenv(envInferenceGatewayURL, "https://gw.example")
 	t.Setenv(envInferenceGatewayTestKey, "test-gateway-key-value")
 
-	err := givenTestInferenceGatewayAPIKey(w, "")
+	err := givenTestInferenceGatewayAPIKey(context.Background(), w, "")
 	require.ErrorIs(t, err, errLeaseLost)
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err),
 		"a lost lease is an environment condition, so the scenario keeps its single infrastructure retry")

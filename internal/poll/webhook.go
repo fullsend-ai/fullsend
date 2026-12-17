@@ -275,6 +275,10 @@ func (p *Poller) webhookNoteEvents(ctx context.Context, payload webhookPayload) 
 	}
 
 	if attrs.Action == "update" {
+		// KEEP IN SYNC with run-dispatcher-job.sh (see the MR update case in
+		// webhookMergeRequestEvents): it drops note edits and bot-authored note
+		// creates before the CLI install on the premise that this driver
+		// (with filterBotEvents) ignores them.
 		log.Printf("webhook: ignoring note edit on %s IID %d: not a routable transition, nothing dispatched", attrs.NoteableType, iid)
 		return nil, nil
 	}
@@ -364,6 +368,15 @@ func (p *Poller) webhookMergeRequestEvents(ctx context.Context, payload webhookP
 		// needs resource state events, which the client does not expose.
 		return nil, errors.New("merge request reopen has no event-time actor evidence")
 	case "update":
+		// KEEP IN SYNC with the early exit in
+		// internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/run-dispatcher-job.sh
+		// (#10174): that script drops an MR update with no changes.labels key
+		// before it installs the CLI, on the premise that this branch ignores
+		// it. A change that routes MR updates (for example MR pushes,
+		// #10146) must update that filter too, or the script would drop
+		// events this driver now acts on.
+		// TestDispatcherPrefilterDropsOnlyWhatTheDriverIgnores fails when the
+		// two disagree.
 		if len(payload.Changes.Labels) == 0 {
 			log.Printf("webhook: ignoring merge request !%d update without changes.labels: not a routable transition, nothing dispatched", attrs.IID)
 			return nil, nil

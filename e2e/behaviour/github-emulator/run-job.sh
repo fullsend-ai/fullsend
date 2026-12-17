@@ -85,12 +85,8 @@ phase() { # phase NAME: close the previous phase and record its wall time
   phase_start=$now
 }
 
-# The port uvicorn listens on, and the rule that sends loopback port 443 to
-# it; see step 1.
+# The port uvicorn listens on; see step 1.
 EMU_LISTEN_PORT=9443
-loopback_nat() { # loopback_nat -A|-C|-D
-  sudo iptables -w -t nat "$1" OUTPUT -d 127.0.0.1/32 -p tcp --dport 443 -j DNAT --to-destination "127.0.0.1:$EMU_LISTEN_PORT"
-}
 
 # shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 stop_all() {
@@ -109,7 +105,6 @@ stop_all() {
   if [ -f "$STATE/mint.pid" ]; then kill "$(cat "$STATE/mint.pid")" 2>/dev/null || true; fi
   if [ "$GATEWAY" = 1 ]; then GW_HOST=$GW_HOST GW_IP=$GW_IP "$ROOT/e2e/behaviour/github-emulator/gateway-stub.sh" stop "$STATE/gateway" || true; fi
   (cd "$EMULATOR_DIR" && CI_STACK_DIR="$STATE/stack" scripts/ci-stack.sh stop) >/dev/null 2>&1 || true
-  if loopback_nat -C 2>/dev/null; then loopback_nat -D || true; fi
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     { echo "| phase | seconds |"; echo "|---|---|"; awk -F'\t' '{print "| " $1 " | " $2 " |"}' "$PHASES"; } >>"$GITHUB_STEP_SUMMARY"
   fi
@@ -209,11 +204,9 @@ fi
 # uvicorn listens on 9443, and NAT rules forward port 443 there, so a process
 # that already holds a port-443 socket on the runner can't stop the emulator
 # from starting. Every URL stays on 443. ci-stack.sh adds the rules for this
-# VM's address and RAW_ADDR. curl and git resolve *.localhost to 127.0.0.1
-# without DNS, so the rule for 127.0.0.1 is added here. Not 8443:
-# gateway-stub.sh listens there.
+# VM's address, RAW_ADDR and 127.0.0.1, where curl and git send any
+# *.localhost name themselves. Not 8443: gateway-stub.sh listens there.
 sudo sysctl -qw net.ipv4.ip_unprivileged_port_start=80
-loopback_nat -C 2>/dev/null || loopback_nat -A
 (
   cd "$EMULATOR_DIR"
   CI_STACK_DIR="$STATE/stack" CI_STACK_PYTHON="$EMULATOR_PY" \

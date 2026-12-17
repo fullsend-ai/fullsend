@@ -105,7 +105,7 @@ repos:
           - -ignore
           - SC2016
           - -ignore
-          - '__REUSABLE_(WORKFLOW|DISPATCH)__'
+          - '__REUSABLE_(WORKFLOW|DISPATCH|DIRECT_POLL)__'
           - -ignore
           - '__GH_RUNNER__'
 

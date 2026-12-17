@@ -104,7 +104,7 @@ func givenKillSwitchActive(w *world.World) error {
 // DeactivateKillSwitch sets kill_switch: false in the enrolled repo's
 // config.yaml. Exported so CleanupScenario (in package steps) can call
 // it during scenario teardown.
-func DeactivateKillSwitch(w *world.World) error {
+func DeactivateKillSwitch(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
@@ -122,7 +122,7 @@ func DeactivateKillSwitch(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: deactivate kill switch", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: deactivate kill switch", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
@@ -170,7 +170,7 @@ func givenKillSwitchActiveViaConfigBase(w *world.World) error {
 // delete-file operation, so this resets the key to false rather than
 // removing the file — matching DeactivateKillSwitch's approach for
 // config.yaml.
-func DeactivateKillSwitchBase(w *world.World) error {
+func DeactivateKillSwitchBase(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
@@ -191,7 +191,7 @@ func DeactivateKillSwitchBase(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: deactivate kill switch in config.base.yaml", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: deactivate kill switch in config.base.yaml", merged); err != nil {
 		return fmt.Errorf("updating base config: %w", err)
 	}
 	return nil

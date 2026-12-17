@@ -1,0 +1,17 @@
+# gitleaks configuration: the default rules, plus one narrow allowlist.
+#
+# Containerfile ARGs that pin a download's SHA256 checksum are public values,
+# not secrets. generic-api-key flags them when the ARG name contains a word
+# such as "token" (for example PROTECTAI_TOKENIZER_SHA256 in
+# images/runner/Containerfile), whenever the line shows up as added in a
+# diff, including when a block of them is only moved (#10215).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA256 checksum pins in Containerfile ARGs"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''images/.*/Containerfile$''']
+regexTarget = "line"
+regexes = ['''(?m)^ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}[ \t\r]*$''']

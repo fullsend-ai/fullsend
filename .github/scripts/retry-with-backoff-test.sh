@@ -100,16 +100,19 @@ STUB_SEQ=0
 curl_calls() { wc -l < "${STUB_DIR}/curl.log" | tr -d ' '; }
 sleeps() { paste -sd' ' "${STUB_DIR}/sleep.log"; }
 
-# run_download <label> — runs download_with_retry in a subshell with the
-# stubs on PATH; sets RC and OUT (combined output).
+# run_download <label> [url] — runs download_with_retry in a subshell with
+# the stubs on PATH; sets RC and OUT (combined output).
 run_download() {
   RC=0
   OUT="$(PATH="${STUB_DIR}/bin:${PATH}" bash -c '
     set -euo pipefail
     source "$1"
-    download_with_retry "$2" "https://example.invalid/dep.tar.gz" "$3"
-  ' _ "${SCRIPT_DIR}/retry-with-backoff.sh" "$1" "${STUB_DIR}/out" 2>&1)" || RC=$?
+    download_with_retry "$2" "$4" "$3"
+  ' _ "${SCRIPT_DIR}/retry-with-backoff.sh" "$1" "${STUB_DIR}/out" \
+    "${2:-https://example.invalid/dep.tar.gz}" 2>&1)" || RC=$?
 }
+
+GH_ASSET_URL="https://github.com/example/dep/releases/download/v1/dep.tar.gz"
 
 # --- download_with_retry ---------------------------------------------------
 
@@ -155,6 +158,42 @@ if [[ "${RC}" -ne 0 && "$(curl_calls)" -eq 1 && -z "$(sleeps)" ]] \
   pass "HTTP 404 fails immediately without retrying"
 else
   fail "HTTP 404 permanent failure (rc=${RC}, calls=$(curl_calls)): ${OUT}"
+fi
+
+setup_stubs http:403 http:200
+run_download "Dep v1 download" "${GH_ASSET_URL}"
+if [[ "${RC}" -eq 0 && "$(curl_calls)" -eq 2 && "$(sleeps)" == "10" ]] \
+  && grep -q 'category: transient HTTP 403' <<< "${OUT}"; then
+  pass "HTTP 403 from a GitHub release asset is retried, then succeeds"
+else
+  fail "GitHub release 403 retry (rc=${RC}, calls=$(curl_calls), sleeps='$(sleeps)'): ${OUT}"
+fi
+
+setup_stubs http:403
+run_download "Dep v1 download" "${GH_ASSET_URL}"
+if [[ "${RC}" -ne 0 && "$(curl_calls)" -eq 6 && "$(sleeps)" == "10 20 40 80 120" ]] \
+  && grep -q '::error::Dep v1 download failed after 6 attempts (category: transient HTTP 403)' <<< "${OUT}"; then
+  pass "repeated GitHub release 403s fail after 6 attempts"
+else
+  fail "GitHub release 403 exhaustion (rc=${RC}, calls=$(curl_calls), sleeps='$(sleeps)'): ${OUT}"
+fi
+
+setup_stubs http:403
+run_download "Dep v1 download"
+if [[ "${RC}" -ne 0 && "$(curl_calls)" -eq 1 && -z "$(sleeps)" ]] \
+  && grep -q 'category: HTTP 403); permanent failure, not retried' <<< "${OUT}"; then
+  pass "HTTP 403 from a non-GitHub-release URL fails immediately"
+else
+  fail "non-GitHub 403 permanent failure (rc=${RC}, calls=$(curl_calls)): ${OUT}"
+fi
+
+setup_stubs http:404
+run_download "Dep v1 download" "${GH_ASSET_URL}"
+if [[ "${RC}" -ne 0 && "$(curl_calls)" -eq 1 && -z "$(sleeps)" ]] \
+  && grep -q 'category: HTTP 404); permanent failure, not retried' <<< "${OUT}"; then
+  pass "HTTP 404 from a GitHub release asset still fails immediately"
+else
+  fail "GitHub release 404 permanent failure (rc=${RC}, calls=$(curl_calls)): ${OUT}"
 fi
 
 # --- retry_with_backoff tunables -------------------------------------------

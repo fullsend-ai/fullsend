@@ -35,7 +35,7 @@ func TestTransitions(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tr, 1)
 	assert.True(t, tr[0].Fields["resolution"].Required)
-	require.NoError(t, c.ApplyTransition(context.Background(), "PROJ-1", "21", map[string]any{"resolution": map[string]string{"id": "1"}}, "**Ready**"))
+	require.NoError(t, c.ApplyTransition(context.Background(), "PROJ-1", Transition{ID: "21"}, map[string]any{"resolution": map[string]string{"id": "1"}}, "**Ready**"))
 	assert.Equal(t, 1, gets)
 	assert.Equal(t, 1, posts)
 }
@@ -50,7 +50,7 @@ func TestTransitionErrorsAndNoRetry(t *testing.T) {
 				w.WriteHeader(status)
 				_, _ = w.Write([]byte(`{"errorMessages":["denied"]}`))
 			})
-			err := c.ApplyTransition(context.Background(), "P-1", "1", nil, "")
+			err := c.ApplyTransition(context.Background(), "P-1", Transition{ID: "1"}, nil, "")
 			require.Error(t, err)
 			assert.Equal(t, 1, calls)
 			if status < 500 {
@@ -60,7 +60,7 @@ func TestTransitionErrorsAndNoRetry(t *testing.T) {
 		})
 	}
 	c, _ := setupTest(t)
-	require.ErrorContains(t, c.ApplyTransition(context.Background(), "P-1", "1", map[string]any{"bad": make(chan int)}, ""), "encode transition")
+	require.ErrorContains(t, c.ApplyTransition(context.Background(), "P-1", Transition{ID: "1"}, map[string]any{"bad": make(chan int)}, ""), "encode transition")
 }
 
 func TestDefaultResolution(t *testing.T) {

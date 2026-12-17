@@ -297,7 +297,9 @@ func (r ClaudeRuntime) claudeGatewayHelper() string {
 //     and sets every other cleared variable to "", which Claude Code treats
 //     as unset. A project env block would otherwise replace the launch
 //     environment, for example with CLAUDE_CODE_USE_VERTEX=1 or another
-//     ANTHROPIC_BASE_URL.
+//     ANTHROPIC_BASE_URL. env also sets claudeShellStartupEnv and
+//     claudeDebugPrintEnv to "", as claudeRunnerSettings does: a run without
+//     sandbox hooks passes this document alone (claudeGatewaySettingsArg).
 //   - apiKeyHelper is the runner's helper on an oidc run. On an api-key run
 //     it is "", which overrides a project helper (null would not), so no
 //     agent-chosen value is added as x-api-key.
@@ -313,6 +315,9 @@ func (r ClaudeRuntime) claudeGatewaySettings(sandboxName string) map[string]any 
 	}
 	env := map[string]any{}
 	for _, name := range claudeGatewayEnvUnset {
+		env[name] = ""
+	}
+	for _, name := range claudeEmptyPinnedEnv() {
 		env[name] = ""
 	}
 	env[claudeGatewayBaseURLEnv] = gw.baseURL

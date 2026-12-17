@@ -22,25 +22,25 @@
 // never outlives the process that claimed it. That process is the behaviour
 // or playback suite, which `go test -timeout 45m` (Makefile) panics, bounding
 // every claiming process — and so every claimed repository's life — at
-// slotJobTimeLimit past the claim. The CI jobs' `timeout-minutes: 90`
+// slotJobTimeLimit past the claim. The CI jobs' `timeout-minutes: 100`
 // (.github/workflows/e2e.yml) exceeds that bound because the infra-retry
 // wrapper (scripts/run-with-infra-retry.sh) re-runs an infrastructure-
 // classified failed suite once, as a second sequential `go test` process
 // after the first exits: each attempt keeps its own `-timeout`, and a job
 // kill can only shorten a process, never extend a slot repository past the
-// per-attempt bound. A Godog context deadline alone would not stop a step,
-// so it is not the bound. The margin covers requests still in flight when a
+// per-attempt bound. No godog context deadline is configured, and step
+// work outside the guarded mutation path does not observe one, so it is
+// not the bound. The margin covers requests still in flight when a
 // job is killed and clock skew between GitHub's creation time and the
 // runner clock. TestSlotReclaimAgeCoversJobLimits fails if the per-attempt
 // -timeout is raised past slotJobTimeLimit, or a job budget past the two
-// attempts it may run.
+// attempts it may run plus slotJobOverhead.
 //
 // Coordination: each org has one collector at a time across all suites.
 // The collector lease is the file slotGCLeasePath in the persistent
-// repository slotGCRepo, separate from the temporary e2e-lock bridge
-// (orglock.go). It changes only through forge.Client.UpdateFileIfMatch, so a
-// takeover, and a release, apply only against the state they read. A
-// collector:
+// repository slotGCRepo. It changes only through
+// forge.Client.UpdateFileIfMatch, so a takeover, and a release, apply only
+// against the state they read. A collector:
 //
 //  1. reads the lease and skips the org while another collector's lease is
 //     unexpired or the last collection ended less than gcCooldown ago;
@@ -97,6 +97,10 @@ const (
 	// the behaviour and playback targets' `go test -timeout` and their CI
 	// jobs' timeout-minutes.
 	slotJobTimeLimit = 45 * time.Minute
+	// slotJobOverhead is the part of a CI job's timeout-minutes outside the
+	// two sequential go test attempts: setup, redaction and upload. It
+	// holds no slot leases, so it does not extend slotReclaimAge.
+	slotJobOverhead = 10 * time.Minute
 	// slotReclaimMargin is added to slotJobTimeLimit for in-flight requests
 	// after a kill and for clock skew.
 	slotReclaimMargin = 15 * time.Minute
