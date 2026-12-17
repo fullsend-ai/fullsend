@@ -6391,12 +6391,13 @@ func TestOpenAIWIFFileVariablePresence(t *testing.T) {
 			client, mux := setupTest(t)
 			handleTracked(t, mux, "/api/v4/projects/myorg%2Fmyrepo/variables/FULLSEND_OPENAI_AUDIENCE", func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, "*", r.URL.Query().Get("filter[environment_scope]"))
-				writeJSON(t, w, http.StatusOK, map[string]string{"value": value, "variable_type": "file"})
+				writeJSON(t, w, http.StatusOK, map[string]any{"value": value, "variable_type": "file", "masked": true})
 			})
 			variable, exists, err := client.GetRepoVariableInfo(context.Background(), "myorg", "myrepo", forge.VarOpenAIAudience)
 			require.NoError(t, err)
 			assert.True(t, exists)
 			assert.True(t, variable.FileType)
+			assert.True(t, variable.Masked)
 			assert.Equal(t, value, variable.Value)
 			for _, scope := range []string{"group", "instance"} {
 				path := "/api/v4/groups/myorg/variables"

@@ -3100,16 +3100,18 @@ func TestFakeClient_GetRepoVariableInfo(t *testing.T) {
 	f := NewFakeClient()
 	ctx := context.Background()
 	f.VariableFileTypes["acme/api/IDENTIFIER"] = true
+	f.VariableMasked["acme/api/IDENTIFIER"] = true
 	v, exists, err := f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.NoError(t, err)
 	assert.False(t, exists)
 	assert.Equal(t, RepoVariable{}, v)
 	f.VariableValues["acme/api/IDENTIFIER"] = "contents"
 	f.VariableFileTypes["acme/api/IDENTIFIER"] = true
+	f.VariableMasked["acme/api/IDENTIFIER"] = true
 	v, exists, err = f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.NoError(t, err)
 	assert.True(t, exists)
-	assert.Equal(t, RepoVariable{Value: "contents", FileType: true}, v)
+	assert.Equal(t, RepoVariable{Value: "contents", FileType: true, Masked: true}, v)
 	f.Errors["GetRepoVariableInfo"] = errors.New("read failed")
 	v, exists, err = f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 	require.ErrorContains(t, err, "read failed")
@@ -3125,9 +3127,11 @@ func TestFakeClient_VariableFileTypeLifecycle(t *testing.T) {
 			variablePath := "acme/api/IDENTIFIER"
 			f.VariableValues[variablePath] = "old contents"
 			f.VariableFileTypes[variablePath] = true
+			f.VariableMasked[variablePath] = true
 			if remove {
 				require.NoError(t, f.DeleteRepoVariable(ctx, "acme", "api", "IDENTIFIER"))
 				assert.NotContains(t, f.VariableFileTypes, variablePath)
+				assert.NotContains(t, f.VariableMasked, variablePath)
 				_, exists, err := f.GetRepoVariableInfo(ctx, "acme", "api", "IDENTIFIER")
 				require.NoError(t, err)
 				assert.False(t, exists)

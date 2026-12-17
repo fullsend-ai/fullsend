@@ -40,6 +40,7 @@ func NewFakeClient() *FakeClient {
 		VariablesExist:           make(map[string]bool),
 		VariableValues:           make(map[string]string),
 		VariableFileTypes:        make(map[string]bool),
+		VariableMasked:           make(map[string]bool),
 		Errors:                   make(map[string]error),
 		DirContents:              make(map[string][]DirectoryEntry),
 		FileContentsRef:          make(map[string][]byte),
@@ -257,6 +258,7 @@ type FakeClient struct {
 	VariablesExist            map[string]bool             // key: "owner/repo/name"
 	VariableValues            map[string]string           // key: "owner/repo/name"
 	VariableFileTypes         map[string]bool             // key: "owner/repo/name"; file-type metadata for repository variables
+	VariableMasked            map[string]bool             // key: "owner/repo/name"; masked metadata for repository variables
 
 	// ForkOwner controls the return value of CreateFork. When non-empty,
 	// CreateFork returns this value as the fork owner login. When empty,
@@ -1533,6 +1535,7 @@ func (f *FakeClient) CreateOrUpdateRepoVariable(_ context.Context, owner, repo, 
 	}
 	f.VariableValues[key] = value
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariablesExist == nil {
 		f.VariablesExist = make(map[string]bool)
 	}
@@ -1587,7 +1590,7 @@ func (f *FakeClient) GetRepoVariableInfo(_ context.Context, owner, repo, name st
 	if !exists {
 		return RepoVariable{}, false, nil
 	}
-	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key]}, exists, nil
+	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key], Masked: f.VariableMasked[key]}, exists, nil
 }
 
 func (f *FakeClient) ListRepoVariables(_ context.Context, owner, repo string) (map[string]string, error) {
@@ -1619,6 +1622,7 @@ func (f *FakeClient) DeleteRepoVariable(_ context.Context, owner, repo, name str
 
 	key := owner + "/" + repo + "/" + name
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariableValues != nil {
 		delete(f.VariableValues, key)
 	}
