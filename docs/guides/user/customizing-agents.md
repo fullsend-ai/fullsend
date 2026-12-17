@@ -717,6 +717,12 @@ or an older shim, must provide a mint URL and grant the job `id-token: write`;
 without them the lookup fails and every bot actor is denied. See
 [ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md).
 
+On Jira, the thresholds above also apply to a label that the poller's own
+account adds, or that a bot the `jira` authorization entry lists by account
+ID adds, except under `labels: jira_editors`, the default for a `jira` entry,
+where no threshold applies to any label (see
+[Labels that bots add](jira-integration.md#labels-that-bots-add)).
+
 GitLab uses its own stage router, which applies the same triage and write
 split to slash commands. The GitLab agent job also requires the event actor
 to hold Developer access or higher for every stage except prioritize,

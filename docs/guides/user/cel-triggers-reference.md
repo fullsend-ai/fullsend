@@ -147,6 +147,11 @@ with a trigger that matches any added label, or any name that starts with a
 prefix, each label the trigger matches comes off. Name each label exactly, as
 this example does.
 
+On Jira, a label that fullsend's own account adds can start agents too, so a
+trigger must not match a label that its own agent adds. To accept only a
+person's label, add `&& event.actor.kind == "human"`. See
+[Labels that bots add](jira-integration.md#labels-that-bots-add).
+
 **Run on a slash command (issues and non-fork PRs):**
 ```yaml
 trigger: >

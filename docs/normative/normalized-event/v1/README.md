@@ -274,7 +274,10 @@ classification and the forge-authorized label mutation are sufficient; an
 absent `role_verified` field means that bot-role lookup was not applicable. At
 the time of this ADR, GitHub is the only production adapter implementing this
 exception; other source adapters must provide equivalent authoritative label
-and actor-transition evidence before enabling the target behavior.
+and actor-transition evidence before enabling the target behavior. The Jira
+poller is the second, for label additions from its own account and from
+accounts its `jira` entry lists by account ID
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
 Whether an event uses the legacy representation is determined by the adapter's
 implementation contract, not inferred from field omission alone.
 

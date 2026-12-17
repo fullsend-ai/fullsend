@@ -40,9 +40,11 @@ on issues (not PRs). The code agent is also triggered automatically when the
 
 On Jira, comments start no agent, so `/fs-code` starts nothing there. To ask
 for the code agent on a Jira issue, add `fs:code:ready`. The legacy
-`ready-to-code` label also works. To repeat a request, remove and re-add
-the label already on the issue, for example the one triage added. See
-[Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
+`ready-to-code` label also works. To repeat a request, add the label again,
+removing it first if the issue still has it. When triage promotes an issue,
+the label it adds can start the code agent too (see
+[Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
+See [Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
 
 ## Control labels
 
