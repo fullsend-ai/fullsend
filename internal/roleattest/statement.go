@@ -243,7 +243,7 @@ func (s Statement) Validate() error {
 	if norm, err := tracecontext.NormalizeInstance(p.Source.Instance); err != nil || norm != p.Source.Instance {
 		return errors.New("statement: source.instance must be a normalized instance base URL")
 	}
-	if !containsString(prof.kinds, p.Contribution.Kind) {
+	if !slices.Contains(prof.kinds, p.Contribution.Kind) {
 		return fmt.Errorf("statement: profile %q does not allow contribution kind %q", p.Contribution.Profile, p.Contribution.Kind)
 	}
 	if err := validateBinding(p.Contribution.Kind, p.Target); err != nil {
@@ -290,7 +290,7 @@ func validateBinding(kind string, t Target) error {
 		return fmt.Errorf("statement: %s must not carry target.entity", kind)
 	case wantEntity && t.Entity == nil:
 		return fmt.Errorf("statement: %s requires target.entity", kind)
-	case wantEntity && (!containsString(entityKinds, t.Entity.Kind) || !validDecimalID(t.Entity.ID)):
+	case wantEntity && (!slices.Contains(entityKinds, t.Entity.Kind) || !validDecimalID(t.Entity.ID)):
 		return fmt.Errorf("statement: %s target.entity must be a %v with a decimal database ID", kind, entityKinds)
 	}
 	switch {
@@ -312,10 +312,6 @@ func validDecimalID(s string) bool {
 	}
 	_, err := strconv.ParseInt(s, 10, 64)
 	return err == nil
-}
-
-func containsString(list []string, s string) bool {
-	return slices.Contains(list, s)
 }
 
 // CanonicalJSON returns the JCS (RFC 8785) serialization of the statement:

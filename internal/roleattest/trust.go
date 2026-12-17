@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/retry"
 )
 
@@ -59,8 +60,9 @@ type TrustLoader interface {
 // sigstore-go embeds, and an alternate instance from its SHA-pinned
 // ClientTrustConfig URL.
 type DefaultTrustLoader struct {
-	// Client fetches alternate ClientTrustConfig documents; nil uses a
-	// client with a 30-second timeout.
+	// Client fetches alternate ClientTrustConfig documents; nil uses an
+	// SSRF-hardened client (no proxy, internal addresses blocked, no
+	// redirects, 30-second timeout).
 	Client *http.Client
 	// TUFOptions returns the TUF client options for the public instance;
 	// nil uses tuf.DefaultOptions.
@@ -167,6 +169,27 @@ func (l DefaultTrustLoader) loadAlternate(ctx context.Context, inst *config.Sigs
 	}, nil
 }
 
+// newTrustHTTPClient returns the client for a config-derived
+// ClientTrustConfig URL (go-code.md "Secure HTTP clients"): no environment
+// proxy, every connection resolved and checked against internal and
+// reserved addresses (repos.SafeDialContext dials a validated IP while the
+// request keeps its host name, so SNI and certificate checks still apply),
+// a timeout, and no redirects, so a redirect can neither reach another
+// host nor downgrade to HTTP. loadAlternate refuses a non-HTTPS URL before
+// the request.
+func newTrustHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			Proxy:       nil,
+			DialContext: repos.SafeDialContext(&net.Dialer{Timeout: 10 * time.Second}, false),
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // fetch GETs an HTTPS document. Network errors, 429 and 5xx are retryable;
 // every failure wraps ErrTrust.
 func (l DefaultTrustLoader) fetch(ctx context.Context, fetchURL string) ([]byte, error) {
@@ -176,7 +199,7 @@ func (l DefaultTrustLoader) fetch(ctx context.Context, fetchURL string) ([]byte,
 	}
 	client := l.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = newTrustHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

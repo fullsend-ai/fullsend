@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,4 +232,44 @@ func TestTrustError(t *testing.T) {
 	err := trustError("x", errors.New("expired metadata"))
 	assert.False(t, retry.IsRetryable(err))
 	assert.ErrorIs(t, err, ErrTrust)
+}
+
+func TestNewTrustHTTPClient_Hardened(t *testing.T) {
+	var redirected, target atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			redirected.Add(1)
+			http.Redirect(w, r, "/target", http.StatusFound)
+		case "/target":
+			target.Add(1)
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer srv.Close()
+
+	client := newTrustHTTPClient()
+	tr, ok := client.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.Nil(t, tr.Proxy, "environment proxies must be ignored")
+
+	t.Run("loopback address is refused", func(t *testing.T) {
+		_, err := DefaultTrustLoader{}.fetch(context.Background(), srv.URL+"/target")
+		require.ErrorIs(t, err, ErrTrust)
+		assert.Contains(t, err.Error(), "blocked")
+		assert.Zero(t, target.Load(), "the request must not reach an internal address")
+	})
+
+	t.Run("redirects are not followed", func(t *testing.T) {
+		// Reuse the hardened client's policy but trust the test server's
+		// certificate and loopback address.
+		hardened := newTrustHTTPClient()
+		hardened.Transport = srv.Client().Transport
+		_, err := DefaultTrustLoader{Client: hardened}.fetch(context.Background(), srv.URL+"/redirect")
+		require.ErrorIs(t, err, ErrTrust)
+		assert.Contains(t, err.Error(), "HTTP 302")
+		assert.False(t, retry.IsRetryable(err))
+		assert.Equal(t, int32(1), redirected.Load())
+		assert.Zero(t, target.Load(), "the redirect target must not be fetched")
+	})
 }

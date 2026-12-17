@@ -429,3 +429,50 @@ func TestClassifySigningError(t *testing.T) {
 	_ = resp.Body.Close()
 	assert.True(t, retry.IsRetryable(classifySigningError(errors.New("Fulcio returned 502"), rec, "")))
 }
+
+// sequenceTokens returns tokens in order, repeating the last one.
+type sequenceTokens struct {
+	tokens []string
+	calls  int
+}
+
+func (s *sequenceTokens) Token(context.Context, string) (string, error) {
+	i := min(s.calls, len(s.tokens)-1)
+	s.calls++
+	return s.tokens[i], nil
+}
+
+func TestSign_RetryAuthorizesRefreshedToken(t *testing.T) {
+	transient := &url.Error{Op: "Post", URL: "https://fulcio.example.com", Err: errors.New("connection reset")}
+
+	t.Run("refreshed token that is no longer public never reaches Fulcio", func(t *testing.T) {
+		f := newSignerFixture(t, testClaims())
+		private := testClaims()
+		private["repository_visibility"] = "private"
+		f.signer.Tokens = &sequenceTokens{tokens: []string{testJWT(t, testClaims()), testJWT(t, private)}}
+		f.fulcio.errs = []error{transient}
+		_, err := f.signer.Sign(context.Background(), testContent())
+		require.ErrorIs(t, err, ErrRepositoryNotPublic)
+		assert.Equal(t, 1, f.fulcio.calls(), "only the first, public token reaches Fulcio")
+	})
+
+	t.Run("refreshed token from another run is rejected", func(t *testing.T) {
+		f := newSignerFixture(t, testClaims())
+		other := testClaims()
+		other["run_id"] = "99999999999"
+		f.signer.Tokens = &sequenceTokens{tokens: []string{testJWT(t, testClaims()), testJWT(t, other)}}
+		f.fulcio.errs = []error{transient}
+		_, err := f.signer.Sign(context.Background(), testContent())
+		require.ErrorIs(t, err, ErrUnauthorizedWorkflow)
+		assert.Equal(t, 1, f.fulcio.calls())
+	})
+
+	t.Run("refreshed token for the same run signs", func(t *testing.T) {
+		f := newSignerFixture(t, testClaims())
+		f.signer.Tokens = &sequenceTokens{tokens: []string{testJWT(t, testClaims()), testJWT(t, testClaims())}}
+		f.fulcio.errs = []error{transient}
+		_, err := f.signer.Sign(context.Background(), testContent())
+		require.NoError(t, err)
+		assert.Equal(t, 2, f.fulcio.calls())
+	})
+}

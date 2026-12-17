@@ -143,12 +143,21 @@ func (s *Signer) Sign(ctx context.Context, c Content) (*Result, error) {
 		if err != nil {
 			return err
 		}
+		// Every token is authorized, not just the first: a retry's
+		// refreshed token must still pass the issuer, workflow and
+		// visibility checks before it can reach Fulcio.
+		invocation, err := s.authorizedInvocation(trust, token)
+		if err != nil {
+			return err
+		}
 		if st == nil {
-			built, err := s.statement(c, trust, token)
+			built, err := NewStatement(c, invocation)
 			if err != nil {
 				return err
 			}
 			st = &built
+		} else if st.Predicate.Run.Invocation != invocation {
+			return fmt.Errorf("%w: the refreshed token's run invocation %q differs from the statement's %q", ErrUnauthorizedWorkflow, invocation, st.Predicate.Run.Invocation)
 		}
 		r, err := s.signOnce(ctx, trust, *st, token)
 		if err != nil {
@@ -163,20 +172,17 @@ func (s *Signer) Sign(ctx context.Context, c Content) (*Result, error) {
 	return result, nil
 }
 
-// statement authorizes the token's workflow and builds the statement.
-func (s *Signer) statement(c Content, t *Trust, token string) (Statement, error) {
+// authorizedInvocation authorizes the token's workflow and returns the run
+// invocation its claims form.
+func (s *Signer) authorizedInvocation(t *Trust, token string) (string, error) {
 	claims, err := parseTokenClaims(token)
 	if err != nil {
-		return Statement{}, err
+		return "", err
 	}
 	if err := s.authorize(claims, t); err != nil {
-		return Statement{}, err
+		return "", err
 	}
-	invocation, err := runInvocation(t.ServerURL, claims)
-	if err != nil {
-		return Statement{}, err
-	}
-	return NewStatement(c, invocation)
+	return runInvocation(t.ServerURL, claims)
 }
 
 // authorize applies the token mint's workflow rules to the token claims:
