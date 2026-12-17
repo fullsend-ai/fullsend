@@ -387,7 +387,9 @@ func TestPublicTranscriptWarning_SanitizesSource(t *testing.T) {
 func newSnapshotTestDir(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp(t.TempDir(), "snapshot-")
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -409,45 +411,54 @@ func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
 			otherRun := filepath.Join(out, "fs-cod-def456")
-			require.NoError(t, os.Mkdir(otherRun, 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(otherRun, "notes.txt"), []byte("another run"), 0o600))
+			writeTestFiles(t, out, map[string]string{"fs-cod-def456/notes.txt": "another run"})
 			snapshot := newSnapshotTestDir(t)
 			run := filepath.Join(out, prepareTestRunDir)
 			if tc.identified {
-				require.NoError(t, artifacts.RecordSnapshotRun(snapshot, run))
+				if err := artifacts.RecordSnapshotRun(snapshot, run); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.level == "all" {
-				require.NoError(t, os.WriteFile(filepath.Join(otherRun, "metrics.json"), []byte(`{"stale":true}`), 0o600))
+				writeTestFiles(t, otherRun, map[string]string{"metrics.json": `{"stale":true}`})
 			}
 			if tc.cleared {
-				require.NoError(t, artifacts.CaptureScanSnapshot(snapshot, run))
+				if err := artifacts.CaptureScanSnapshot(snapshot, run); err != nil {
+					t.Fatal(err)
+				}
 			}
-			require.NoError(t, os.Mkdir(dest, 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(dest, "stale.txt"), []byte("stale"), 0o600))
+			writeTestFiles(t, dest, map[string]string{"stale.txt": "stale"})
 			if tc.emptyFlag {
 				snapshot = ""
 			}
 			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", fullsendDir, "--scan-snapshot-dir="+snapshot)
 			if tc.want == "" {
-				require.ErrorIs(t, err, artifacts.ErrMissingRunIdentity)
-				assert.Empty(t, level)
-				assert.Empty(t, preparedFiles(t, dest))
-				return
+				if !errors.Is(err, artifacts.ErrMissingRunIdentity) {
+					t.Fatalf("prepare error = %v, want %v", err, artifacts.ErrMissingRunIdentity)
+				}
+			} else if err != nil {
+				t.Fatal(err)
 			}
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, level)
-			assert.Equal(t, tc.level != tc.want, strings.Contains(log, "No post-scan snapshot is available; staging metadata only"))
+			if level != tc.want {
+				t.Errorf("staging level = %q, want %q", level, tc.want)
+			}
+			if tc.want != "" {
+				if got, want := strings.Contains(log, "No post-scan snapshot is available; staging metadata only"), tc.level != tc.want; got != want {
+					t.Errorf("metadata fallback warning present = %t, want %t; log: %s", got, want, log)
+				}
+			}
+			var wantFiles []string
 			switch tc.want {
 			case "all":
-				want := preparedFiles(t, filepath.Join(out, prepareTestRunDir))
-				for i := range want {
-					want[i] = prepareTestRunDir + "/" + want[i]
+				wantFiles = preparedFiles(t, run)
+				for i := range wantFiles {
+					wantFiles[i] = prepareTestRunDir + "/" + wantFiles[i]
 				}
-				assert.ElementsMatch(t, want, preparedFiles(t, dest))
 			case "metadata":
-				assert.ElementsMatch(t, []string{prepareTestRunDir + "/metrics.json", prepareTestRunDir + "/run-telemetry.jsonl"}, preparedFiles(t, dest))
-			case "none":
-				assert.Empty(t, preparedFiles(t, dest))
+				wantFiles = []string{prepareTestRunDir + "/metrics.json", prepareTestRunDir + "/run-telemetry.jsonl"}
+			}
+			if got := preparedFiles(t, dest); !slices.Equal(got, wantFiles) {
+				t.Errorf("staged files = %v, want %v", got, wantFiles)
 			}
 		})
 	}
@@ -618,19 +629,25 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	assert.Contains(t, prepare, "if: always() && inputs.agent != '__install_only__'")
 	assert.Contains(t, prepare, "fullsend prepare-artifacts")
 	assert.Contains(t, prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
-	assert.Contains(t, prepare, `LEVEL="skipped"`)
+	for _, text := range []string{
+		`LEVEL="skipped"`,
+		"::warning::The installed fullsend CLI lacks --scan-snapshot-dir",
+		"::warning::Run artifact preparation failed; no run artifact is uploaded",
+	} {
+		if !strings.Contains(prepare, text) {
+			t.Errorf("preparation step is missing %q", text)
+		}
+	}
 	assert.Contains(t, prepare, `rm -rf -- "${ARTIFACT_DIR}"`)
 	// The wrapper checks compatibility before attempting to stage anything.
 	stageIdx := strings.Index(prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
 	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
 	probeIdx := strings.Index(prepare, `elif [[ "${PREPARE_HELP}" != *--scan-snapshot-dir* ]]; then`)
-	require.Greater(t, missingIdx, 0)
-	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
-	require.Greater(t, stageIdx, probeIdx)
+	if missingIdx < 0 || probeIdx <= missingIdx || stageIdx <= probeIdx {
+		t.Error("preparation must check for a missing binary, then probe snapshot support, then stage artifacts")
+	}
 	assert.Contains(t, prepare, "::warning::The fullsend CLI is not installed")
 	assert.Contains(t, prepare, "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input")
-	assert.Contains(t, prepare, "::warning::The installed fullsend CLI lacks --scan-snapshot-dir")
-	assert.Contains(t, prepare, "::warning::Run artifact preparation failed; no run artifact is uploaded")
 
 	upload := s[uploadIdx:]
 	if end := strings.Index(upload, "\n    - name:"); end > 0 {

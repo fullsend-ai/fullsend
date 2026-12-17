@@ -125,6 +125,11 @@ func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
 	assert.Contains(t, prepare, `--output-dir "${CI_PROJECT_DIR}/output"`)
 	assert.Contains(t, prepare, `--artifact-dir "${_FS_ARTIFACT_DIR}"`)
 	assert.Contains(t, prepare, `--scan-snapshot-dir "${_FS_SCAN_SNAPSHOT_DIR}"`)
+	tempFallback := strings.Index(s, `export RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"`)
+	snapshotCreate := strings.Index(s, `mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.XXXXXX"`)
+	if tempFallback < 0 || snapshotCreate <= tempFallback || snapshotCreate >= measureIdx {
+		t.Error("the GitLab wrapper must set the RUNNER_TEMP fallback before allocating the scan snapshot")
+	}
 	assert.Contains(t, s[:measureIdx], `FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR="${_FS_SCAN_SNAPSHOT_DIR}"`+" \\\n"+`fullsend run`)
 	assert.Contains(t, s, `rm -rf -- "${_FS_SCAN_SNAPSHOT_DIR}"`)
 	assert.Contains(t, prepare, "--fullsend-dir .fullsend")

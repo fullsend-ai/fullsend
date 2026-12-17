@@ -65,7 +65,7 @@ func TestArtifactSnapshotStaging(t *testing.T) {
 
 func TestArtifactSnapshotUnavailable(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"identity only", "wrong root", "wrong basename", "oversized identity", "symlink capture", "legacy file", "partial capture", "empty flag"} {
+	for _, mode := range []string{"identity only", "wrong root", "wrong basename", "oversized identity", "symlink capture", "legacy file", "partial capture", "empty flag", "world-readable handoff"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			out, dest, dir := t.TempDir(), t.TempDir(), newSnapshotTestDir(t)
@@ -92,10 +92,19 @@ func TestArtifactSnapshotUnavailable(t *testing.T) {
 			if err := RecordSnapshotRun(dir, identity); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "legacy file" {
+			switch mode {
+			case "legacy file":
 				dir = filepath.Join(dir, snapshotIdentity)
-			} else if mode == "empty flag" {
+			case "empty flag":
 				dir = ""
+			case "world-readable handoff":
+				// Make permissions the only reason to reject this snapshot.
+				if err := CaptureScanSnapshot(dir, runDir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := PrepareScanSnapshot(out, dest, dir); !errors.Is(err, ErrMissingScanSnapshot) {
 				t.Fatalf("PrepareScanSnapshot: %v, want %v", err, ErrMissingScanSnapshot)

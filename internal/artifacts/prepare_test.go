@@ -157,7 +157,9 @@ func TestPrepare_All(t *testing.T) {
 	before := listTree(t, out)
 
 	require.NoError(t, Prepare(out, artifactDir, "all"))
-	assert.Equal(t, listTreeWithoutLink(before), listTree(t, artifactDir), "all copies regular files only")
+	if got, want := listTree(t, artifactDir), listTreeWithoutLink(before); !slices.Equal(got, want) {
+		t.Errorf("staged files = %v, want only regular files %v", got, want)
+	}
 	got, err := os.ReadFile(filepath.Join(artifactDir, testRunDir, "run-telemetry.jsonl"))
 	require.NoError(t, err)
 	assert.Equal(t, contentTelemetry, string(got), "all leaves telemetry as written")

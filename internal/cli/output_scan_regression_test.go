@@ -461,6 +461,43 @@ func TestScanReadContainment(t *testing.T) {
 	}
 }
 
+func TestScanOutputJSONReviewBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"reported assignment", "Changed SCRIBE_SECRET_BACKEND=env", "Changed SCRIBE_SECRET_BACKEND=env"},
+		{"redacted assignment", `Changed API_KEY=fixturevalue123 and kept "quoted text" with ${ENV_VAR}`, `Changed API_KEY=fixt... and kept "quoted text" with ${ENV_VAR}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const name = "agent-result.json"
+			type review struct {
+				Body    string `json:"body"`
+				Verdict string `json:"verdict"`
+			}
+			input, err := json.Marshal(review{Body: tc.input, Verdict: "approve"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			writeTestFiles(t, dir, map[string]string{name: string(input)})
+			if err := scanOutputFiles(dir, "trace", "", ui.New(io.Discard)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got review
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("scanned agent result is not valid JSON: %v", err)
+			}
+			if want := (review{Body: tc.want, Verdict: "approve"}); got != want {
+				t.Errorf("scanned review = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 func TestScanFormatDispatch(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, want string
