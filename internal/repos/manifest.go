@@ -245,6 +245,12 @@ type PlatformConfig struct {
 	// AgentRunnerTags: there is no cross-fallback. Unset renders an
 	// empty tag list (untagged), not the agent tags.
 	ControlRunnerTags []string `yaml:"control_runner_tags,omitempty"`
+	// ControlRunnerVariables are CI/CD variables merged into the GitLab
+	// control-plane jobs' (poll and webhook dispatcher) variables: block,
+	// for example Kubernetes executor resource requests and limits.
+	// GitLab-only. Values are rendered as quoted strings; a name the
+	// control job templates already set is rejected (#9726).
+	ControlRunnerVariables map[string]string `yaml:"control_runner_variables,omitempty"`
 	// DeprecatedRunnerTags is the deprecated gitlab.runner_tags alias.
 	// Parse populates AgentRunnerTags from it when agent_runner_tags is
 	// unset; MarshalWithHeader / Manifest.Marshal drop it so rewrites
@@ -1016,6 +1022,9 @@ func (m *Manifest) validate(checkInferenceAuth func(key, value string) error) er
 			return err
 		}
 		if err := validateRunnerTagElements("gitlab.control_runner_tags", m.GitLab.ControlRunnerTags); err != nil {
+			return err
+		}
+		if err := scaffold.ValidateControlRunnerVariables(m.GitLab.ControlRunnerVariables); err != nil {
 			return err
 		}
 
@@ -2055,6 +2064,15 @@ func gitlabControlRunnerTags(m *Manifest) []string {
 	return m.GitLab.ControlRunnerTags
 }
 
+// gitlabControlRunnerVariables returns the CI/CD variables merged into the
+// GitLab control-plane jobs, or nil if no GitLab platform section exists.
+func gitlabControlRunnerVariables(m *Manifest) map[string]string {
+	if m == nil || m.GitLab == nil {
+		return nil
+	}
+	return m.GitLab.ControlRunnerVariables
+}
+
 // GitLabRunnerTagOverlapWarning warns when the control runner tags would also
 // let a job run on the agent (sandbox) runners.
 //
@@ -2169,6 +2187,8 @@ func rejectGitHubRunnerTags(p *PlatformConfig) error {
 		return fmt.Errorf("github.agent_runner_tags is not supported; agent_runner_tags is a GitLab-only field")
 	case len(p.ControlRunnerTags) > 0:
 		return fmt.Errorf("github.control_runner_tags is not supported; control_runner_tags is a GitLab-only field")
+	case len(p.ControlRunnerVariables) > 0:
+		return fmt.Errorf("github.control_runner_variables is not supported; control_runner_variables is a GitLab-only field")
 	case len(p.DeprecatedRunnerTags) > 0:
 		return fmt.Errorf("github.runner_tags is not supported; runner_tags is a GitLab-only field")
 	}

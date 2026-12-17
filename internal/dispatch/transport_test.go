@@ -96,7 +96,14 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 }
 
 func TestIsControlLabel_ExactFiniteSet(t *testing.T) {
-	for _, label := range []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip"} {
+	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip"}
+	got := ControlLabels()
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("ControlLabels() = %q, want %q", got, want)
+	}
+	for _, label := range want {
 		if !IsControlLabel(label) {
 			t.Errorf("IsControlLabel(%q) = false", label)
 		}

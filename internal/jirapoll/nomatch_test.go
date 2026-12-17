@@ -275,7 +275,8 @@ func TestLooksLikeRequest(t *testing.T) {
 	}{
 		{"typed command", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Command: "/fs-code"}}}, false},
 		{"ordinary comment", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Body: "thanks"}}}, false},
-		{"label change", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"}}}, true},
+		{"label added", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"}}}, true},
+		{"label removed", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "removed"}}}, false},
 		{"opened", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionOpened}}, false},
 	}
 	for _, tt := range tests {

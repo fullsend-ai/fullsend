@@ -625,6 +625,9 @@ type celMatcher struct {
 	killSwitch bool
 }
 
+// celMatcher reports refused label requests through the embedded matcher.
+var _ jirapoll.RefusalReporter = (*celMatcher)(nil)
+
 // Match applies the dispatch gate policy the configured jira
 // authorization provider implies and delegates to the shared
 // jiradispatch.Matcher. The jira poll cycle calls Match serially, so

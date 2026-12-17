@@ -169,6 +169,13 @@ func TestHarnessRouter_QueueAliasAuthorizationParity(t *testing.T) {
 	}
 }
 
+// The writer must use the canonical stop even though the router reads both.
+func TestNoFixLabel_WriterUsesCanonicalSpelling(t *testing.T) {
+	if NoFixLabel != "fs:fix:no-fix" || LegacyNoFixLabel != "fullsend-no-fix" {
+		t.Errorf("stop labels: canonical %q, legacy %q", NoFixLabel, LegacyNoFixLabel)
+	}
+}
+
 func TestHarnessRouter_FixControlAliasParity(t *testing.T) {
 	router := NewHarnessRouter([]string{"fix"})
 	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
