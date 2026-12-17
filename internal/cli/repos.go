@@ -2131,6 +2131,19 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	if err := requireDeclaredSelections(manifest, sel.Rest); err != nil {
 		return nil, err
 	}
+	// Replacing the positional filter with the changed names below would
+	// drop a glob selector no declared repository matches, which ordinary
+	// install rejects. Resolve glob selectors against the manifest first,
+	// before any narrowing or the empty-selection success. Explicit
+	// selectors were just checked locally, so they need no forge call.
+	for _, s := range sel.Rest {
+		if strings.ContainsAny(s, "*?[") {
+			if err := repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest); err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
 	selected, err := repos.ChangedRepoSelectors(ctx, before, manifest, clients, opts.repoFilter)
 	if err != nil {
 		return nil, fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)

@@ -65,6 +65,7 @@ fullsend
 │   ├── install      [repos...]              # Converge declared repos to repos.yaml (provision, repair drift, upgrade); positional args only filter declared entries
 │   │   ├── -f, --manifest <path>            #   Path or URL to repos.yaml (default: repos.yaml; must exist)
 │   │   ├── --dry-run                        #   Preview without making changes
+│   │   ├── --changed-from <path>            #   Select only repos whose resolved config differs from an older repos.yaml, or that it does not declare
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
 │   │   ├── --direct                         #   Push scaffold to default branch (skip PR)
 │   │   ├── --force                          #   Allow scaffold ref downgrades

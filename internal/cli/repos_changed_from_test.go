@@ -201,3 +201,37 @@ func TestRunReposInstall_ChangedFromGlobListingError(t *testing.T) {
 	assert.Contains(t, err.Error(), "selecting the repositories changed since")
 	assert.Contains(t, err.Error(), "listing unavailable")
 }
+
+// An unmatched glob selector is rejected as ordinary install rejects it,
+// whether or not the changed set is empty and whether or not another
+// selector matches a changed repository.
+func TestRunReposInstall_ChangedFromRejectsUnmatchedGlobSelector(t *testing.T) {
+	tests := []struct {
+		name   string
+		after  string
+		filter []string
+	}{
+		{name: "alongside a changed repository", after: changedFromAfterYAML, filter: []string{"acme/*", "typo/*"}},
+		{name: "unmatched glob first", after: changedFromAfterYAML, filter: []string{"typo/*", "acme/*"}},
+		{name: "empty changed set", after: changedFromManifestYAML, filter: []string{"typo/*"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			beforePath, afterPath := writeChangedFromManifests(t, changedFromManifestYAML, tt.after)
+			var err error
+			out := captureStdout(t, func() {
+				err = runReposInstall(context.Background(), &reposInstallConfig{
+					manifest:    afterPath,
+					changedFrom: beforePath,
+					repoFilter:  tt.filter,
+					dryRun:      true,
+					concurrency: 4,
+					testClient:  forge.NewFakeClient(),
+				})
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "typo/*")
+			assert.NotContains(t, out, "Selected")
+		})
+	}
+}
