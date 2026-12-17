@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,6 +201,56 @@ func TestRunReposInstall_ChangedFromGlobListingError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "selecting the repositories changed since")
 	assert.Contains(t, err.Error(), "listing unavailable")
+}
+
+// A glob listing failure during changed-repository selection must not skip
+// containment-only recovery of a changed GitLab repository that did
+// resolve: the selection error is returned only after containment ran, and
+// no installation stage runs.
+func TestRunReposInstall_ChangedFromListingErrorStillContainsResolvedGitLabRepos(t *testing.T) {
+	const manifestYAML = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  fullsend_ref: v1.0.0
+  repos:
+    - name: tools/*
+%s
+gitlab:
+  url: https://gitlab.example.com
+  fullsend_ref: v0.43.0
+  repos:
+    - name: group/project
+%s`
+	beforePath, afterPath := writeChangedFromManifests(t,
+		fmt.Sprintf(manifestYAML, "", ""),
+		fmt.Sprintf(manifestYAML, "      vendor: true", "      config:\n        kill_switch: true\n"))
+	fc := newTriggerInstallFake(t)
+	fc.Errors["ListOrgRepos"] = errors.New("listing unavailable")
+
+	opts := gitlabInstallOpts(afterPath, fc)
+	opts.changedFrom = beforePath
+	var contained []string
+	opts.testContainTriggerAccount = func(_ context.Context, _ forge.Client, owner, repo string) error {
+		contained = append(contained, owner+"/"+repo)
+		return nil
+	}
+	triggerCalls := 0
+	opts.testConvergeTriggerAccount = func(context.Context, forge.Client, string, string, bool) error {
+		triggerCalls++
+		return nil
+	}
+	var runErr error
+	captureStdout(t, func() { runErr = runReposInstall(context.Background(), opts) })
+
+	require.Error(t, runErr, "the selection error still fails the install")
+	assert.ErrorContains(t, runErr, "selecting the repositories changed since")
+	assert.ErrorContains(t, runErr, "listing unavailable")
+	assert.Equal(t, []string{"group/project"}, contained, "the changed GitLab repository is contained")
+	assert.Zero(t, triggerCalls, "no installation stage runs")
+	assert.Empty(t, fc.CommittedFilesToBranch, "no scaffold is committed")
+	assert.Empty(t, fc.CreatedFiles, "no file is written")
 }
 
 // An unmatched glob selector is rejected as ordinary install rejects it,

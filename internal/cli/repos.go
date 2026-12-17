@@ -787,8 +787,14 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// effective configuration changed (#10532) before anything else reads
 	// the forge, so live install and dry run converge the same repositories
 	// and an empty selection ends here with no forge call.
+	//
+	// A glob listing that fails after some changed repositories resolved
+	// leaves changedErr set: like selectionMatchErr below, it is returned
+	// only after containment-only recovery has run for the resolved
+	// repositories, and no installation stage runs.
+	var changedErr error
 	if opts.changedFrom != "" {
-		narrowed, err := selectChangedRepos(ctx, opts, manifest, clients, printer)
+		narrowed, held, err := selectChangedRepos(ctx, opts, manifest, clients, printer)
 		if err != nil {
 			return err
 		}
@@ -796,6 +802,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return nil
 		}
 		opts = narrowed
+		changedErr = held
 	}
 
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
@@ -845,6 +852,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return nil
 	}
 	if !sel.RunOthers {
+		// No github or gitlab repository is left to contain, so a held
+		// changed-selection failure stops the install before Forgejo writes.
+		if changedErr != nil {
+			return changedErr
+		}
 		return installForgejo()
 	}
 	if len(opts.repoFilter) > 0 {
@@ -881,7 +893,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// unrelated Forgejo failure (missing token, unreachable instance) must not
 	// leave an interrupted GitLab bootstrap's elevated access in place.
 	var forgejoErr error
-	if selectionMatchErr == nil {
+	if selectionMatchErr == nil && changedErr == nil {
 		forgejoErr = installForgejo()
 	}
 
@@ -934,6 +946,13 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	}
 	if selectionMatchErr != nil {
 		errs := []error{fmt.Errorf("matching repository selection: %w; repos install only selects repositories the manifest declares; nothing was changed. Declare a missing repository first, for example:\n  fullsend repos set 'github.repos[\"owner/repo\"]' '{}'", selectionMatchErr)}
+		for _, r := range containFailedRepos {
+			errs = append(errs, r.Error)
+		}
+		return errors.Join(errs...)
+	}
+	if changedErr != nil {
+		errs := []error{changedErr}
 		for _, r := range containFailedRepos {
 			errs = append(errs, r.Error)
 		}
@@ -2141,21 +2160,27 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 // intersected with the positional selection, which is checked against the
 // manifest first as install checks it. It returns nil, after saying so,
 // when nothing changed: install then ends with no forge call.
-func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest *repos.Manifest, clients repos.ForgeClientFactory, printer *ui.Printer) (*reposInstallConfig, error) {
+//
+// A glob listing that fails while some changed repositories did resolve
+// does not fail the selection: the narrowed opts come back with the failure
+// as heldErr, which the caller returns only after containment-only recovery
+// has run for the resolved repositories, as it does for selectionMatchErr.
+// Any other error comes back as err with no selection.
+func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest *repos.Manifest, clients repos.ForgeClientFactory, printer *ui.Printer) (narrowed *reposInstallConfig, heldErr, err error) {
 	printer.StepStart(fmt.Sprintf("Comparing with %s", opts.changedFrom))
 	before, err := repos.LoadManifest(ctx, opts.changedFrom)
 	if err != nil {
-		return nil, fmt.Errorf("loading --changed-from manifest: %w", err)
+		return nil, nil, fmt.Errorf("loading --changed-from manifest: %w", err)
 	}
 	if err := before.Validate(); err != nil {
-		return nil, fmt.Errorf("--changed-from manifest validation failed: %w", err)
+		return nil, nil, fmt.Errorf("--changed-from manifest validation failed: %w", err)
 	}
 	sel, err := manifest.SplitForgejoSelectors(opts.repoFilter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := requireDeclaredSelections(manifest, sel.Rest); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Replacing the positional filter with the changed names below would
 	// drop a glob selector no declared repository matches, which ordinary
@@ -2165,33 +2190,38 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	for _, s := range sel.Rest {
 		if strings.ContainsAny(s, "*?[") {
 			if err := repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			break
 		}
 	}
 	selected, err := repos.ChangedRepoSelectors(ctx, before, manifest, clients, opts.repoFilter)
+	var listErr *repos.ChangedListingError
 	if err != nil {
-		return nil, fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
+		err = fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
+		if !errors.As(err, &listErr) || len(selected) == 0 {
+			return nil, nil, err
+		}
+		heldErr = err
 	}
 	if len(selected) == 0 {
 		printer.StepDone(fmt.Sprintf("No repository configuration changed since %s; nothing to install", opts.changedFrom))
-		return nil, nil
+		return nil, nil, nil
 	}
 	printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
 		len(selected), opts.changedFrom, strings.Join(selected, ", ")))
-	narrowed := *opts
-	narrowed.repoFilter = nil
-	narrowed.changedForgejo = nil
-	narrowed.changedSelected = true
+	next := *opts
+	next.repoFilter = nil
+	next.changedForgejo = nil
+	next.changedSelected = true
 	for _, name := range selected {
 		if strings.HasPrefix(name, repos.ForgejoSelectorPrefix) {
-			narrowed.changedForgejo = append(narrowed.changedForgejo, name)
+			next.changedForgejo = append(next.changedForgejo, name)
 		} else {
-			narrowed.repoFilter = append(narrowed.repoFilter, name)
+			next.repoFilter = append(next.repoFilter, name)
 		}
 	}
-	return &narrowed, nil
+	return &next, heldErr, nil
 }
 
 // requireDeclaredSelections rejects positional repository selections that

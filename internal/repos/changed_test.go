@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -347,6 +348,38 @@ func TestChangedRepoSelectors_GlobListingErrorFails(t *testing.T) {
 	_, err := ChangedRepoSelectors(context.Background(), before, after, &changedCountingFactory{client: fc}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "listing unavailable")
+}
+
+// A failed glob listing returns a *ChangedListingError together with the
+// repositories that did resolve, here an explicit GitLab entry in another
+// forge section, so install can still contain them before it stops.
+func TestChangedRepoSelectors_GlobListingErrorKeepsResolved(t *testing.T) {
+	const manifestYAML = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  fullsend_ref: v1.0.0
+  repos:
+    - name: tools/*
+%s
+gitlab:
+  url: https://gitlab.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: group/project
+%s`
+	before := parseTestManifest(t, fmt.Sprintf(manifestYAML, "", ""))
+	after := parseTestManifest(t, fmt.Sprintf(manifestYAML, "      vendor: true", "      config:\n        kill_switch: true\n"))
+	fc := newChangedGlobClient()
+	fc.Errors["ListOrgRepos"] = errors.New("listing unavailable")
+
+	got, err := ChangedRepoSelectors(context.Background(), before, after, &changedCountingFactory{client: fc}, nil)
+
+	var listErr *ChangedListingError
+	require.ErrorAs(t, err, &listErr)
+	assert.Contains(t, err.Error(), "listing unavailable")
+	assert.Equal(t, []string{"group/project"}, got)
 }
 
 func TestChangedRepoSelectors_Forgejo(t *testing.T) {

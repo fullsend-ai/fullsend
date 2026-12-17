@@ -2,6 +2,7 @@ package repos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -31,13 +32,17 @@ import (
 // edited or reordered, or an explicit entry a glob now covers) is that
 // organization listed, with the same listing install uses, and only when
 // filter can select a repository in that forge section. A listing error is
-// returned: membership is never guessed.
+// returned: membership is never guessed. It is a *ChangedListingError and
+// the selectors returned with it are the repositories that did resolve, so
+// the caller can still run work that must not wait on the failed listing;
+// every other error returns no selectors.
 func ChangedRepoSelectors(ctx context.Context, before, after *Manifest, clients ForgeClientFactory, filter []string) ([]string, error) {
 	sel, err := after.SplitForgejoSelectors(filter)
 	if err != nil {
 		return nil, err
 	}
 	selected := make(map[string]string)
+	var listErr *ChangedListingError
 
 	for _, t := range sel.Targets {
 		if !forgejoInputsEqual(before, after, t) {
@@ -47,7 +52,7 @@ func ChangedRepoSelectors(ctx context.Context, before, after *Manifest, clients 
 
 	if len(filter) == 0 || len(sel.Rest) > 0 {
 		names, err := changedForgeRepos(ctx, before, after, clients, sel.Rest)
-		if err != nil {
+		if err != nil && !errors.As(err, &listErr) {
 			return nil, err
 		}
 		for _, n := range names {
@@ -60,12 +65,25 @@ func ChangedRepoSelectors(ctx context.Context, before, after *Manifest, clients 
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i]) < strings.ToLower(out[j]) })
+	if listErr != nil {
+		return out, listErr
+	}
 	return out, nil
 }
 
+// ChangedListingError reports that the repositories covered by a glob entry
+// could not be listed while selecting the changed repositories. The
+// selectors returned beside it exclude the repositories that listing would
+// have found.
+type ChangedListingError struct{ Err error }
+
+func (e *ChangedListingError) Error() string { return e.Err.Error() }
+func (e *ChangedListingError) Unwrap() error { return e.Err }
+
 // changedForgeRepos returns the owner/repo names of the github and gitlab
 // repositories in after, selected by filter (empty selects all), whose
-// install inputs differ from before.
+// install inputs differ from before. When a glob listing fails it still
+// returns the repositories it resolved, with a *ChangedListingError.
 func changedForgeRepos(ctx context.Context, before, after *Manifest, clients ForgeClientFactory, filter []string) ([]string, error) {
 	candidates := make(map[string]ResolvedRepo)
 	add := func(rr ResolvedRepo) {
@@ -89,6 +107,7 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 
 	// A concrete selector resolves through its explicit or covering glob
 	// entry, as install resolves it, so it needs no listing.
+	var listErrs []error
 	hasGlobSelector := len(filter) == 0
 	for _, name := range filter {
 		if isGlob(name) {
@@ -144,7 +163,10 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 			}
 			listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, orgs)
 			if err != nil {
-				return nil, err
+				// Hold the failure so the other forge section's
+				// repositories still resolve.
+				listErrs = append(listErrs, err)
+				continue
 			}
 			for _, rr := range listed {
 				ok, err := selects(rr.Owner + "/" + rr.Repo)
@@ -167,6 +189,9 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		if differs {
 			changed = append(changed, rr.Owner+"/"+rr.Repo)
 		}
+	}
+	if len(listErrs) > 0 {
+		return changed, &ChangedListingError{Err: errors.Join(listErrs...)}
 	}
 	return changed, nil
 }
