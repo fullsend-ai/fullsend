@@ -250,11 +250,19 @@ fullsend_pin_ci_job_identity() {
   unset _fs_ipv6_literal
 
   # Force a fresh CA-trust pass so a trigger-supplied CURL_CA_BUNDLE
-  # or FULLSEND_CI_SERVER_CA_TRUSTED=1 cannot stick from job init.
+  # or FULLSEND_CI_SERVER_CA_TRUSTED=1 cannot stick from job init. A trust
+  # pass that already ran in this shell (install-fullsend-cli.sh in
+  # before_script, a private-CA runner) left fullsend's own bundle in
+  # SSL_CERT_FILE, GIT_SSL_CAINFO and CURL_CA_BUNDLE: clear those quietly
+  # before the notice loop below, because they are fullsend's values, not
+  # runner settings, and this pin re-exports its own bundle right after
+  # the fresh pass — the notice must not blame the runner for them.
+  if [ "${_fullsend_trust_ci_server_ca_done:-}" = "1" ]; then
+    unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE
+  fi
   unset _fullsend_trust_ci_server_ca_done
   unset FULLSEND_CI_SERVER_CA_TRUSTED
-  unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
-  unset SSL_CERT_DIR SSLKEYLOGFILE
+  unset REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
   # The same class for every git call later in this job (run-agent-job.sh's
   # trusted-config fetch over the runner's job-token origin, and the git the
   # fullsend CLI starts). Unlike GitHub Actions, GitLab exports every
@@ -262,7 +270,11 @@ fullsend_pin_ci_job_identity() {
   # arrive without any job script naming them:
   # - TLS: git reads GIT_SSL_NO_VERIFY by presence, so any value turns
   #   verification off; GIT_SSL_CAPATH can admit an attacker's CA; the
-  #   env-config layer (GIT_CONFIG_COUNT with GIT_CONFIG_KEY_n/VALUE_n,
+  #   ambient CA bundle and key-log names (GIT_SSL_CAINFO, SSL_CERT_FILE,
+  #   SSL_CERT_DIR, CURL_CA_BUNDLE, SSLKEYLOGFILE) can steer git and curl
+  #   at another CA or record TLS keys, so they are cleared here before any
+  #   gate call and before trust-ci-server-ca.sh re-exports its own bundle;
+  #   the env-config layer (GIT_CONFIG_COUNT with GIT_CONFIG_KEY_n/VALUE_n,
   #   GIT_CONFIG_PARAMETERS) and GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM can set
   #   http.sslVerify=false.
   # - Programs that receive the token: GIT_EXEC_PATH picks the
@@ -274,15 +286,36 @@ fullsend_pin_ci_job_identity() {
   #   GIT_TRACE_PERFORMANCE print the remote URL, GIT_TRACE_PACKFILE writes
   #   the pack, the trace2 targets print the variables GIT_TRACE2_ENV_VARS
   #   names, and GIT_TRACE_REDACT/GIT_TRACE2_REDACT=false turn off redaction.
+  # - GIT_TRACE_PACKET and GIT_TRACE_SETUP (#10545): a packet trace and a
+  #   setup trace, neither of which prints the token, the headers or the
+  #   pack; cleared alongside the traces above so a runner-enabled trace
+  #   cannot write its noise into the job log.
   # Nothing in these jobs sets any of them. Name (never the values of) the
   # ones the runner had set, so an operator whose runner relied on one
   # learns why a later git call behaves differently.
+  # A runner-set GIT_CONFIG_GLOBAL can come from GitLab Runner 19.2+ with
+  # FF_GIT_URLS_WITHOUT_TOKENS=true (opt-in), which exports it pointing at a
+  # per-job seed file under the job's .tmp directory (gitlab-runner MR
+  # !6729) that carries the runner user's ~/.gitconfig and the Runner's
+  # credential-helper config. The pin clears the variable for any value it
+  # holds and leaves the file itself untouched on disk, so post-pin git
+  # calls do not read that seed config. Post-pin git calls outside
+  # checkout-mr-source.sh intentionally run against git's usual config
+  # files (see operations.md, "Git settings every job clears"), which is
+  # why the pin forces neither GIT_CONFIG_NOSYSTEM=1 nor
+  # GIT_CONFIG_GLOBAL=/dev/null job-wide: it clears a runner-set
+  # GIT_CONFIG_GLOBAL and leaves any runner-set GIT_CONFIG_NOSYSTEM value
+  # unchanged, while checkout-mr-source.sh's merge-request source fetch
+  # keeps its own per-invocation GIT_CONFIG_NOSYSTEM=1 and
+  # GIT_CONFIG_GLOBAL=/dev/null isolation.
   _fs_git_cleared=""
   for _fs_git_var in GIT_SSL_NO_VERIFY GIT_SSL_CAPATH \
+    SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE SSL_CERT_DIR SSLKEYLOGFILE \
     GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
     GIT_EXEC_PATH GIT_ASKPASS SSH_ASKPASS \
-    GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE GIT_TRACE_PERFORMANCE \
-    GIT_TRACE_PACKFILE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+    GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE GIT_TRACE_PACKET \
+    GIT_TRACE_PERFORMANCE GIT_TRACE_PACKFILE GIT_TRACE_SETUP \
+    GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
     GIT_TRACE2_ENV_VARS GIT_TRACE_REDACT GIT_TRACE2_REDACT; do
     if [ -n "${!_fs_git_var+set}" ]; then
       _fs_git_cleared="${_fs_git_cleared:+${_fs_git_cleared} }${_fs_git_var}"

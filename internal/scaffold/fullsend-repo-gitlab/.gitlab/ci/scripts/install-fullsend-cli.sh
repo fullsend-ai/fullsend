@@ -144,10 +144,15 @@ case "${FULLSEND_VERSION}" in
     # reason: with GIT_TRACE2_PERF and GIT_TRACE2_ENV_VARS=CI_JOB_TOKEN, any
     # git process prints it. go build gets the same environment: it fetches
     # modules (checked against go.sum) and runs git to stamp version
-    # control information.
+    # control information. The packet and setup traces GIT_TRACE_PACKET and
+    # GIT_TRACE_SETUP (#10545) are dropped per invocation the same way, as
+    # checkout-mr-source.sh already does with its explicit 0-forcing;
+    # neither prints the token, the headers or the pack, but a packet or
+    # setup trace in the build log is noise this build does not need.
     FS_ENV=(env -u GIT_SSL_CAINFO -u SSL_CERT_FILE -u SSL_CERT_DIR -u SSLKEYLOGFILE
       -u GIT_ASKPASS -u SSH_ASKPASS
-      -u GIT_TRACE -u GIT_TRACE_PERFORMANCE -u GIT_TRACE_PACKFILE
+      -u GIT_TRACE -u GIT_TRACE_PACKET -u GIT_TRACE_PERFORMANCE -u GIT_TRACE_PACKFILE
+      -u GIT_TRACE_SETUP
       -u GIT_TRACE2 -u GIT_TRACE2_EVENT -u GIT_TRACE2_PERF -u GIT_TRACE2_ENV_VARS
       -u GIT_TRACE_REDACT -u GIT_TRACE2_REDACT)
     FS_GIT=("${FS_ENV[@]}" git)
