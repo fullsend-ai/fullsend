@@ -380,6 +380,11 @@ measurements, or post-script additions or changes. Those later writes still
 go to the live run directory. The snapshot costs a temporary disk copy and
 does not isolate the runner from other host processes running as the same user.
 
+If a follow-up workflow needs filtered final telemetry or eval measurements,
+use `metadata` instead of `all`. Neither level includes the eval ledger or
+arbitrary post-script output. If you need a post-script file, arrange a
+separate handoff for that file rather than uploading the live run directory.
+
 If the scan is disabled, never finishes, cannot contain a failure, or cannot
 produce a complete snapshot, CI falls back to `metadata` for the current run
 only. Metadata comes from the live run and can include final telemetry and eval
