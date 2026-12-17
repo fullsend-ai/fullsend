@@ -303,6 +303,21 @@ does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
 repository with the ref and the reason, and `repos status` reports
 compatibility as `unknown`.
 
+### Pinned workflow templates
+
+For a non-vendored GitHub installation with an explicit `fullsend_ref`,
+`repos install` and `repos status` need an upstream client that can read
+the scaffold templates at that ref. This check is independent of the
+configuration schema check. Substituting the CLI's embedded workflow could
+pair a new stop label with an older dispatcher that ignores it.
+
+If the fetch fails, status reports a rendering error. Installation or repair
+can fail for that repository. During a ref upgrade, install can still update
+the pin in the existing workflow and defer template repairs. Check the
+reported ref and upstream permissions, restore access, then rerun
+`repos install` to finish repairs and `repos status` to verify them.
+See [upgrading readers before writers](../guides/user/migrating-agent-labels.md#upgrade-readers-before-writers).
+
 ### Selecting repositories
 
 With no positional arguments, install converges every repository declared in the manifest. Positional arguments filter that set. Each one can be:
@@ -419,6 +434,11 @@ GitHub, a token that owns the repository or has write access pushes a
 Any other user token delivers from a fork: install reuses an existing fork, or
 creates one (interactive runs offer a choice; non-interactive runs fork by
 default; fine-grained PATs push to the repository instead).
+
+On GitLab, a token whose user has at least Developer access to the project,
+including access inherited from a group, pushes the branch to the project and
+opens the merge request there. Any other user token delivers from a fork as
+described above, as does a token whose project access level cannot be read.
 
 GitHub App installation tokens never fork. They push the branch and open the
 PR in the target repository, so the App needs the **Contents**, **Pull

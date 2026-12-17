@@ -938,7 +938,7 @@ func TestRunWebhook_FixCommandCarriesRefetchedBodyAtCanonicalPath(t *testing.T) 
 
 // TestRunWebhook_FixStopAppliesNoFixLabel is the end-to-end case for the
 // GitLab /fs-fix-stop command: a webhook-delivered note applies
-// fullsend-no-fix to the MR, launches no pipeline, acknowledges the
+// fs:fix:no-fix to the MR, launches no pipeline, acknowledges the
 // command with an eyes reaction, and a replayed delivery applies nothing
 // further.
 func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
@@ -1010,7 +1010,7 @@ func TestRun_SlashPollFixStopAppliesNoFixLabel(t *testing.T) {
 }
 
 // TestFixStopSuppressesLaterBotFixRun is the end-to-end #9968 regression:
-// /fs-fix-stop applies fullsend-no-fix on one cycle, and a later cycle
+// /fs-fix-stop applies fs:fix:no-fix on one cycle, and a later cycle
 // must not dispatch fix for the Analyst's changes-requested marker. The
 // control case proves the marker path dispatches fix without the label.
 func TestFixStopSuppressesLaterBotFixRun(t *testing.T) {

@@ -1,0 +1,144 @@
+{
+  "description": "Role attestation v1 carrier-extraction vectors. The Markdown vectors apply to the github, gitlab, and forgejo body carriers. The jira vectors give the value of the fullsend.attestation entity property, or null when the property is missing. ZXhhbXBsZQ== is syntactically valid base64 but not a Sigstore bundle, so a present result from these vectors then rejects with reason malformed when the bundle is parsed. Rejection here happens before any trust configuration is loaded.",
+  "markdown": [
+    {
+      "name": "carrier-after-content",
+      "body": "## Review summary\n\nNo blocking findings.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->",
+      "expected": {
+        "outcome": "present",
+        "canonical_body": "## Review summary\n\nNo blocking findings.",
+        "bundle_base64": "ZXhhbXBsZQ=="
+      }
+    },
+    {
+      "name": "crlf-and-trailing-newline",
+      "body": "## Review summary\r\n\r\nNo blocking findings.\r\n\r\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->\r\n",
+      "expected": {
+        "outcome": "present",
+        "canonical_body": "## Review summary\n\nNo blocking findings.",
+        "bundle_base64": "ZXhhbXBsZQ=="
+      }
+    },
+    {
+      "name": "carrier-only-body",
+      "body": "<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->",
+      "expected": {
+        "outcome": "present",
+        "canonical_body": "",
+        "bundle_base64": "ZXhhbXBsZQ=="
+      }
+    },
+    {
+      "name": "no-carrier",
+      "body": "## Review summary\n\nNo blocking findings.",
+      "expected": {
+        "outcome": "absent",
+        "canonical_body": "## Review summary\n\nNo blocking findings."
+      }
+    },
+    {
+      "name": "text-after-carrier",
+      "body": "Looks good.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->\n\nEdited by a maintainer.",
+      "expected": {
+        "outcome": "absent",
+        "canonical_body": "Looks good.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->\n\nEdited by a maintainer."
+      }
+    },
+    {
+      "name": "quoted-carrier",
+      "body": "Replying to the bot:\n\n> <!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->",
+      "expected": {
+        "outcome": "absent",
+        "canonical_body": "Replying to the bot:\n\n> <!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->"
+      }
+    },
+    {
+      "name": "invalid-base64",
+      "body": "Looks good.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ -->",
+      "expected": {
+        "outcome": "reject",
+        "reason": "malformed"
+      }
+    },
+    {
+      "name": "missing-terminator",
+      "body": "Looks good.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ==",
+      "expected": {
+        "outcome": "reject",
+        "reason": "malformed"
+      }
+    },
+    {
+      "name": "unknown-version",
+      "body": "Looks good.\n\n<!-- fullsend:attestation:v2:ZXhhbXBsZQ== -->",
+      "expected": {
+        "outcome": "reject",
+        "reason": "unsupported-version"
+      }
+    },
+    {
+      "name": "two-trailing-carriers",
+      "body": "Looks good.\n\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->\n<!-- fullsend:attestation:v1:ZXhhbXBsZQ== -->",
+      "expected": {
+        "outcome": "reject",
+        "reason": "conflicting-carrier"
+      }
+    }
+  ],
+  "jira": [
+    {
+      "name": "property-present",
+      "property": {
+        "version": 1,
+        "bundle": "ZXhhbXBsZQ=="
+      },
+      "expected": {
+        "outcome": "present",
+        "bundle_base64": "ZXhhbXBsZQ=="
+      }
+    },
+    {
+      "name": "property-missing",
+      "property": null,
+      "expected": {
+        "outcome": "absent"
+      }
+    },
+    {
+      "name": "unknown-version",
+      "property": {
+        "version": 2,
+        "bundle": "ZXhhbXBsZQ=="
+      },
+      "expected": {
+        "outcome": "reject",
+        "reason": "unsupported-version"
+      }
+    },
+    {
+      "name": "unknown-member",
+      "property": {
+        "version": 1,
+        "bundle": "ZXhhbXBsZQ==",
+        "role": "code"
+      },
+      "expected": {
+        "outcome": "reject",
+        "reason": "malformed"
+      }
+    },
+    {
+      "name": "bundle-not-a-string",
+      "property": {
+        "version": 1,
+        "bundle": {
+          "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json"
+        }
+      },
+      "expected": {
+        "outcome": "reject",
+        "reason": "malformed"
+      }
+    }
+  ]
+}

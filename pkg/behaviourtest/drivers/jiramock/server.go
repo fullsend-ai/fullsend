@@ -46,7 +46,8 @@ var updatedOrderRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(?:\s+(asc|des
 // starts equal to created; the activity helpers move it forward as Jira
 // does, while entity property calls leave it alone. An issue without
 // labels is served with an empty list, as Jira Cloud was observed serving it
-// (checked 2026-11-01).
+// (checked 2026-11-01). The issue reports the project its key names, as
+// Jira reports an issue's project.
 func (s *State) AddIssue(key string, labels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,12 +59,14 @@ func (s *State) AddIssue(key string, labels []string) {
 	s.nextID++
 	id := strconv.Itoa(s.nextID + 10000)
 	created := time.Now().Add(-1 * time.Hour).Format(jiraTimeLayout)
+	project, _, _ := strings.Cut(key, "-")
 
 	s.issues[key] = &jira.Issue{
 		ID:  id,
 		Key: key,
 		Fields: jira.IssueFields{
 			Summary: "Test issue " + key,
+			Project: &jira.ProjectRef{Key: project},
 			Status: jira.Status{
 				Name:           "Open",
 				StatusCategory: jira.StatusCategory{Key: "new"},
@@ -221,6 +224,49 @@ func (s *State) AddLabelChangeAt(issueKey, label string, at time.Time) {
 			Active:      true,
 		},
 		Created: now,
+		Items: []jira.ChangeItem{
+			{
+				Field:      "labels",
+				FromString: fromLabels,
+				ToString:   toLabels,
+			},
+		},
+	})
+}
+
+// RemoveLabelChange appends a changelog entry representing a label removal
+// and updates the issue's label list.
+func (s *State) RemoveLabelChange(issueKey, label string) {
+	s.RemoveLabelChangeAt(issueKey, label, time.Now())
+}
+
+// RemoveLabelChangeAt is RemoveLabelChange with an explicit changelog time.
+// It records nothing when the issue does not carry label.
+func (s *State) RemoveLabelChangeAt(issueKey, label string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	issue, ok := s.issues[issueKey]
+	if !ok || !slices.Contains(issue.Fields.Labels, label) {
+		return
+	}
+
+	fromLabels := strings.Join(issue.Fields.Labels, " ")
+	issue.Fields.Labels = slices.DeleteFunc(slices.Clone(issue.Fields.Labels), func(l string) bool { return l == label })
+	toLabels := strings.Join(issue.Fields.Labels, " ")
+
+	id := strconv.Itoa(len(s.changelog[issueKey]) + 1)
+	touch(issue, at)
+
+	s.changelog[issueKey] = append(s.changelog[issueKey], jira.ChangelogEntry{
+		ID: id,
+		Author: jira.User{
+			AccountID:   "changer-001",
+			DisplayName: "Test Changer",
+			AccountType: "atlassian",
+			Active:      true,
+		},
+		Created: at.Format(jiraTimeLayout),
 		Items: []jira.ChangeItem{
 			{
 				Field:      "labels",

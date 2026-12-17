@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
@@ -34,16 +35,33 @@ var preferredStatuses = map[string][]string{
 	StateClosed:  {"Done", "Closed", "Resolved"},
 }
 
+// Close reasons accepted by TransitionOptions.CloseReason. They apply only
+// to State "closed" on GitHub.
+const (
+	CloseReasonCompleted  = "completed"
+	CloseReasonNotPlanned = "not-planned"
+	CloseReasonDuplicate  = "duplicate"
+)
+
+// closeReasons maps each accepted close reason to GitHub's state_reason.
+var closeReasons = map[string]string{
+	CloseReasonCompleted:  forge.IssueCloseReasonCompleted,
+	CloseReasonNotPlanned: forge.IssueCloseReasonNotPlanned,
+	CloseReasonDuplicate:  forge.IssueCloseReasonDuplicate,
+}
+
 // TransitionOptions selects exactly one semantic State ("started" or
 // "closed"), exact Jira transition Name, or exact Jira target Status.
 // Resolution is an optional Jira resolution ID/name; Comment explains the
 // action in Markdown. AllowedIssueTypes is a Jira-only allowlist
-// of issue type names or IDs.
+// of issue type names or IDs. CloseReason is an optional GitHub close
+// reason (completed, not-planned or duplicate) for State "closed".
 type TransitionOptions struct {
 	State             string
 	Name              string
 	Status            string
 	Resolution        string
+	CloseReason       string
 	AllowedIssueTypes []string
 	Comment           Body
 }
@@ -64,6 +82,14 @@ func (o TransitionOptions) Validate() error {
 	}
 	if o.State == StateStarted && o.Resolution != "" {
 		return fmt.Errorf("a resolution cannot be applied with lifecycle state %q", o.State)
+	}
+	if o.CloseReason != "" {
+		if o.State != StateClosed {
+			return fmt.Errorf("a close reason requires lifecycle state %q", StateClosed)
+		}
+		if closeReasons[o.CloseReason] == "" {
+			return fmt.Errorf("unsupported close reason %q: use %s, %s or %s", o.CloseReason, CloseReasonCompleted, CloseReasonNotPlanned, CloseReasonDuplicate)
+		}
 	}
 	return nil
 }
@@ -112,6 +138,9 @@ var _ Transitioner = (*JiraClient)(nil)
 
 // TransitionIssue delegates portable closure to the forge. The optional comment
 // is a second request; its failure explicitly reports the completed transition.
+// A CloseReason needs a forge with close reasons (GitHub); on any other forge
+// it fails before any request. An issue that is already closed is not
+// written, so its existing close reason is kept.
 func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, number int, opts TransitionOptions) (*TransitionResult, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
@@ -124,6 +153,13 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 	}
 	if opts.State != StateClosed || opts.Resolution != "" {
 		return nil, fmt.Errorf("named transitions, target statuses and resolutions: %w (Jira only)", ErrNotSupported)
+	}
+	var reasoner forge.IssueCloseReasoner
+	if opts.CloseReason != "" {
+		var ok bool
+		if reasoner, ok = c.forge.(forge.IssueCloseReasoner); !ok {
+			return nil, fmt.Errorf("close reasons: %w (GitHub only)", ErrNotSupported)
+		}
 	}
 	owner, repo, err := splitProject(project)
 	if err != nil {
@@ -138,7 +174,12 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 	}
 	changed := !strings.EqualFold(issue.State, "closed")
 	if changed {
-		if err := c.forge.CloseIssue(ctx, owner, repo, number); err != nil {
+		if reasoner != nil {
+			err = reasoner.CloseIssueWithReason(ctx, owner, repo, number, closeReasons[opts.CloseReason])
+		} else {
+			err = c.forge.CloseIssue(ctx, owner, repo, number)
+		}
+		if err != nil {
 			return nil, wrapNotFound(err)
 		}
 	}
@@ -170,6 +211,9 @@ var _ jiraResolutions = (*jira.LiveClient)(nil)
 func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number int, opts TransitionOptions) (*TransitionResult, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
+	}
+	if opts.CloseReason != "" {
+		return nil, fmt.Errorf("close reasons: %w (GitHub only; use --resolution on Jira)", ErrNotSupported)
 	}
 	api, ok := c.jira.(jiraTransitions)
 	if !ok {

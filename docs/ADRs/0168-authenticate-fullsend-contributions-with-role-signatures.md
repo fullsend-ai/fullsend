@@ -37,6 +37,11 @@ continue to follow those normative contracts until a versioned contract update
 defines how verified attestations populate normalized actor fields and how
 each source type moves from provider lookup to signed identity.
 
+The [role attestation v1 specification](../normative/role-attestation/v1/README.md)
+defines the versioned protocol. [ADR 0180][adr-0180] supersedes this ADR's
+rule for events that create an object whose identity the platform assigns only
+after creation.
+
 ## Context
 
 [ADR 0107](0107-bot-identity-resolution-for-dispatch-authorization.md) requires
@@ -219,5 +224,6 @@ trusted configuration and remains for a future ADR.
   platform account submitted it.
 
 [adr-0107]: 0107-bot-identity-resolution-for-dispatch-authorization.md
+[adr-0180]: 0180-bind-role-attestations-to-the-parent-identity-on-create.md
 [fulcio-oidc]: https://docs.sigstore.dev/certificate_authority/oidc-in-fulcio/
 [sigstore-go-docs]: https://github.com/sigstore/sigstore-go/tree/main/docs

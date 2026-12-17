@@ -17,6 +17,7 @@ var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
 var _ GitLabRunnerInspector = (*FakeClient)(nil)
+var _ IssueCloseReasoner = (*FakeClient)(nil)
 
 // fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
 // ref: the upstream fullsend-ai/fullsend repository declares the current
@@ -141,10 +142,12 @@ type CreatedIssueRecord struct {
 	Number      int
 }
 
-// ClosedIssueRecord records a CloseIssue call.
+// ClosedIssueRecord records a CloseIssue or CloseIssueWithReason call.
+// Reason is empty for CloseIssue.
 type ClosedIssueRecord struct {
 	Owner, Repo string
 	Number      int
+	Reason      string
 }
 
 // UpdatedIssueBodyRecord records an UpdateIssueBody call.
@@ -1858,6 +1861,27 @@ func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number in
 		Owner:  owner,
 		Repo:   repo,
 		Number: number,
+	})
+	return nil
+}
+
+// CloseIssueWithReason implements IssueCloseReasoner. It records the close
+// with its reason in ClosedIssues and, like the GitHub client, rejects an
+// unsupported reason without recording anything.
+func (f *FakeClient) CloseIssueWithReason(_ context.Context, owner, repo string, number int, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CloseIssueWithReason"); e != nil {
+		return e
+	}
+	if !ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+		Reason: reason,
 	})
 	return nil
 }
