@@ -54,7 +54,10 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 				return fmt.Errorf("--forge must be github or gitlab")
 			}
 			if !validFixRepo(platform, repo) {
-				return fmt.Errorf("--repo must be in owner/repo format")
+				if platform == repos.ForgeGitLab {
+					return fmt.Errorf("--repo must be a GitLab namespace/project path (nested namespaces are supported)")
+				}
+				return fmt.Errorf("--repo must be in GitHub owner/repository format")
 			}
 			origin := fixJiraOrigin{Status: "unavailable"}
 			printer := ui.New(cmd.ErrOrStderr())
@@ -73,7 +76,7 @@ func newResolveFixJiraOriginCmd(factories ...func(string, string, string) (forge
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(origin)
 		},
 	}
-	cmd.Flags().StringVar(&repo, "repo", "", "repository in owner/repo format (required)")
+	cmd.Flags().StringVar(&repo, "repo", "", "GitHub owner/repository or GitLab namespace/project path (nested namespaces supported; required)")
 	cmd.Flags().IntVar(&number, "pr", 0, "PR number or MR IID (required)")
 	cmd.Flags().StringVar(&platform, "forge", repos.ForgeGitHub, "forge backend (github or gitlab)")
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "trusted forge API base URL")

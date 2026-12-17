@@ -655,7 +655,8 @@ fullsend resolve-fix-jira-origin --repo acme/api --pr 42 \
 
 `--repo` must be `owner/repository` for GitHub; GitLab also accepts nested
 group paths such as `group/subgroup/project`. Other shapes are argument errors.
-This command needs the forge read credential, not a Jira credential.
+Invalid repository arguments report the required format for the selected
+forge. This command needs the forge read credential, not a Jira credential.
 `--base-url` selects a trusted forge instance. It returns JSON with a
 `status`, and only an `available` result includes `source`, `key`, and
 `url`. Lookup or configuration failures return `unavailable`; they never
@@ -674,7 +675,11 @@ resolver supports legacy `tracker.jira` and explicit `connections.jira`,
 including their base/overlay composition.
 
 Inside the fix sandbox, the reserved `FULLSEND_JIRA_ORIGIN` environment
-variable holds the lookup result as JSON. An `available` result identifies
+variable holds the lookup result as JSON. This release reserves the name,
+including case variants; rename any custom use before upgrading. See the
+[migration guidance](../reference/harness-reference.md#reserved-envsandbox-names)
+for ordinary harnesses, configuration overrides, and runner-secret bundles.
+An `available` result identifies
 the issue the shared Jira skill should read. Other statuses describe why
 Jira is not enabled. The variable contains identity metadata only; no Jira
 description, comments, or real credentials are staged into it. The companion
