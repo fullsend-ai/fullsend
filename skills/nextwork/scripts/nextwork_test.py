@@ -586,6 +586,36 @@ class TestParseInflightAgent(unittest.TestCase):
         self.assertTrue(latest["terminal"])
         self.assertEqual(latest["created_at"], "2024-01-09T13:10:00Z")
 
+    def test_dotted_scope_marker_is_not_a_run(self):
+        # The run-ID capture is the shared marker grammar's charset
+        # ([a-zA-Z0-9_-], what internal/marker's ValidRunID accepts), the
+        # only scope a fullsend posting door emits. A first-line marker
+        # whose scope falls outside that charset — a dotted one, say — is
+        # not a run, so it cannot form a phantom run group whose
+        # non-terminal comment outranks a newer terminal run.
+        comments = [
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n🤖 Fix · Started 1:00 PM UTC",
+                "2024-01-09T13:00:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:run-1 -->\n<!-- fullsend:status:terminal -->\n"
+                "🤖 Finished Fix · ✅ Success · Started 1:00 PM UTC · Completed 1:10 PM UTC\n\n"
+                "## Fix summary\n\nApplied.",
+                "2024-01-09T13:10:00Z",
+            ),
+            agent_comment(
+                "<!-- fullsend:agent-status:1.2.3 -->\n🤖 Working · Started 1:30 PM UTC",
+                "2024-01-09T13:30:00Z",
+            ),
+        ]
+        self.assertIsNone(parse_inflight_agent(comments))
+        latest = latest_agent_status(comments)
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertTrue(latest["terminal"])
+        self.assertEqual(latest["created_at"], "2024-01-09T13:10:00Z")
+
     def test_live_terminal_tag_beyond_opening_does_not_end_active_run(self):
         # Same bound on the terminal tag: a genuine run comment whose agent
         # text quotes the live tag is not a completion — the run stays
@@ -2217,6 +2247,16 @@ class TestAgentTerminalSucceeded(unittest.TestCase):
             "🤖 Finished Triage · ✅ Success · Started 1:00 PM UTC"
         )
         self.assertTrue(agent_terminal_succeeded(body))
+        # The misfiring half, pinned as intended: an aside that itself
+        # carries failure vocabulary decides the read, so the run reports
+        # as failed even though the structured status line below says
+        # success. The shape needs a legacy post, the exposure is narrow,
+        # and the first 🤖 line is the designed read.
+        failing = (
+            "Agent aside 🤖 the run failed to apply the patch\n\n"
+            "🤖 Finished Triage · ✅ Success · Started 1:00 PM UTC"
+        )
+        self.assertFalse(agent_terminal_succeeded(failing))
 
 
 class TestRoleWaitingStatus(unittest.TestCase):

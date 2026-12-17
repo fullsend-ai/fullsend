@@ -154,6 +154,19 @@ func UpdateComment(ctx context.Context, client forge.Client, owner, repo string,
 	return nil
 }
 
+// HeadPrefix is the runner-owned head every posted body carries: the
+// marker on the first line and, when the door sets one, the run marker
+// on the second, each closed with a newline. One construction serves
+// every assembly site (prepareBody, its trusted-line size guard and the
+// tracker sticky-comment door), so the head cannot drift between them.
+func (cfg Config) HeadPrefix() string {
+	head := cfg.Marker + "\n"
+	if cfg.RunIDMarker != "" {
+		head += cfg.RunIDMarker + "\n"
+	}
+	return head
+}
+
 // prepareBody assembles the comment body the same way for create and
 // update: the runner's marker on the first line, the run marker (when
 // the door sets one) on the second, the agent body with its marker
@@ -170,11 +183,7 @@ func prepareBody(body string, cfg Config) (string, error) {
 	// Escape marker syntax in the agent-written body before the runner's
 	// own markers are prepended, so the runner's markers are the only live
 	// ones (apart from a validated trusted leading line, see neutralizeBody).
-	markedBody := cfg.Marker + "\n"
-	if cfg.RunIDMarker != "" {
-		markedBody += cfg.RunIDMarker + "\n"
-	}
-	markedBody += neutralizeBody(body, cfg)
+	markedBody := cfg.HeadPrefix() + neutralizeBody(body, cfg)
 	// The create path has no history trimming (the update path that used
 	// to cap the assembled body is gone), so cap the body before
 	// creating: an oversized single result would otherwise fail the post.
@@ -190,11 +199,7 @@ func prepareBody(body string, cfg Config) (string, error) {
 	// reading the same split neutralizeBody kept, so what is kept
 	// unescaped is exactly what is refused cut. Refuse to post instead.
 	if prefix, _, trusted := splitTrusted(body, cfg); trusted > 0 {
-		head := cfg.Marker + "\n"
-		if cfg.RunIDMarker != "" {
-			head += cfg.RunIDMarker + "\n"
-		}
-		if !strings.HasPrefix(markedBody, head+prefix) {
+		if !strings.HasPrefix(markedBody, cfg.HeadPrefix()+prefix) {
 			return "", fmt.Errorf("comment body exceeds the %d-byte size cap without room for the trusted leading line(s) intact; refusing to post a partial marker line", cfg.EffectiveMaxSize())
 		}
 	}

@@ -449,6 +449,64 @@ func TestThenTargetEarlierCommentsMinimized(t *testing.T) {
 		"reading minimized comment states on pull request #8")
 }
 
+// The anchored matching variants pin the marker family exactly: the
+// plain and run-scoped forms satisfy the step, a stem-extending marker
+// never does, and an invalid pattern fails the step rather than every
+// comment (#9335).
+func TestThenTargetVisibleCommentCountMatches(t *testing.T) {
+	t.Parallel()
+
+	comments := []forge.IssueComment{
+		{ID: 1, NodeID: "IC_1", Body: "<!-- fullsend:review-agent:123456 -->\nFirst review (CI run-scoped)"},
+		{ID: 2, NodeID: "IC_2", Body: "<!-- fullsend:risk-assessment:123456 -->\nRisk"},
+		{ID: 3, NodeID: "IC_3", Body: "<!-- fullsend:review-agent -->\nSecond review"},
+		{ID: 4, NodeID: "IC_4", Body: "<!-- fullsend:review-agent-extras -->\nNot a review"},
+	}
+	const family = `<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->`
+
+	w, _ := minimizedWorld(comments, "IC_1", "IC_3")
+	require.NoError(t, thenTargetVisibleCommentCountMatches(w, targetPullRequest, 0, family),
+		"the minimized plain and scoped review comments count as no visible ones")
+	w, _ = minimizedWorld(comments, "IC_3")
+	require.NoError(t, thenTargetVisibleCommentCountMatches(w, targetPullRequest, 1, family))
+	w, _ = minimizedWorld(comments)
+	require.NoError(t, thenTargetVisibleCommentCountMatches(w, targetPullRequest, 2, family),
+		"the stem-extending marker never satisfies the anchored family match")
+	w, _ = minimizedWorld(comments)
+	require.ErrorContains(t, thenTargetVisibleCommentCountMatches(w, targetPullRequest, 1, family),
+		`pull request #8 has 2 visible comments matching "<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->", want 1 (2 matching comments checked)`)
+
+	require.ErrorContains(t, thenTargetVisibleCommentCountMatches(w, targetPullRequest, 1, "("),
+		`parsing comment match pattern "("`)
+}
+
+func TestThenTargetEarlierCommentsMatchMinimized(t *testing.T) {
+	t.Parallel()
+
+	comments := []forge.IssueComment{
+		{ID: 1, NodeID: "IC_1", Body: "<!-- fullsend:review-agent:123456 -->\nFirst review"},
+		{ID: 2, NodeID: "IC_2", Body: "<!-- fullsend:review-agent-extras -->\nNot a review"},
+		{ID: 3, NodeID: "IC_3", Body: "<!-- fullsend:review-agent -->\nSecond review"},
+	}
+	const family = `<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->`
+
+	w, _ := minimizedWorld(comments, "IC_1")
+	require.NoError(t, thenTargetEarlierCommentsMatchMinimized(w, targetPullRequest, family))
+
+	w, _ = minimizedWorld(comments)
+	require.ErrorContains(t, thenTargetEarlierCommentsMatchMinimized(w, targetPullRequest, family),
+		`comment 1 on pull request #8 matching "<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->" is not minimized`)
+
+	w, _ = minimizedWorld(comments, "IC_1", "IC_3")
+	require.ErrorContains(t, thenTargetEarlierCommentsMatchMinimized(w, targetPullRequest, family),
+		`the newest comment on pull request #8 matching "<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->" is minimized`)
+
+	comments = comments[:1]
+	w, _ = minimizedWorld(comments)
+	require.ErrorContains(t, thenTargetEarlierCommentsMatchMinimized(w, targetPullRequest, family),
+		`pull request #8 has 1 comments matching "<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->", need at least 2`)
+}
+
 func TestThenPullRequestBodyContains(t *testing.T) {
 	t.Parallel()
 

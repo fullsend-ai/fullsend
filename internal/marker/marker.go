@@ -13,6 +13,7 @@ package marker
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Opener is the literal text every fullsend namespaced marker opens with.
@@ -154,8 +155,20 @@ var ScopedMarkerRe = regexp.MustCompile(
 // plain review marker — so a fold or a lookup reaches the whole marker
 // family, exactly and only that family: a stem-extending marker such as
 // "<!-- fullsend:review-agent-extras -->" matches neither the colon the
-// scope requires nor base's own text.
+// scope requires nor base's own text. The compiled pattern is memoized
+// per base the way ScopedMarkerRe is compiled once at package level: a
+// fold may scan hundreds of comments per invocation, and each comment
+// would otherwise pay the compile. A sync.Map suits the read-heavy,
+// write-once-per-base shape and is safe under the -race suite.
 func ScopedFamilyRe(base string) *regexp.Regexp {
-	return regexp.MustCompile(
+	if cached, ok := scopedFamilyRes.Load(base); ok {
+		return cached.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile(
 		`(?m)^` + regexp.QuoteMeta(strings.TrimSuffix(base, Closer)) + ":" + RunIDPattern + regexp.QuoteMeta(Closer))
+	actual, _ := scopedFamilyRes.LoadOrStore(base, compiled)
+	return actual.(*regexp.Regexp)
 }
+
+// scopedFamilyRes caches the compiled family pattern per base marker.
+var scopedFamilyRes sync.Map

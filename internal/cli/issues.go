@@ -1011,12 +1011,10 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 	// Escape marker syntax in the agent-written body before the runner's
 	// own markers are prepended, so the runner's markers are the only live
 	// ones: the plain marker byte-for-byte on line 1, the separate run
-	// marker beside it when the door wrote one (see doorRunMarker).
-	markedBody := cfg.Marker + "\n"
-	if cfg.RunIDMarker != "" {
-		markedBody += cfg.RunIDMarker + "\n"
-	}
-	markedBody += statuscomment.NeutralizeMarkers(body)
+	// marker beside it when the door wrote one (see doorRunMarker). The
+	// head is sticky.Config.HeadPrefix, the one construction every
+	// assembly site shares.
+	markedBody := cfg.HeadPrefix() + statuscomment.NeutralizeMarkers(body)
 	// The create path has no history trimming, so cap the body at the
 	// configured size before creating: an oversized single result would
 	// otherwise fail the post.
