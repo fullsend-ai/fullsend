@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -70,7 +71,10 @@ var jiraCommentLimits = []int{800, 400, 200, 100, 0}
 // The dispatch carries no ACTOR_ID or STATUS_IID: a Jira actor has no
 // GitLab user ID, and a Jira issue has no GitLab IID. Authorization was
 // already decided by the Jira poller from the actor's Jira project role.
-func (p *Poller) DispatchJiraEvent(ctx context.Context, stage string, event *normevent.Event) error {
+//
+// A nonzero deadline bounds the wrapper lookup and the start of each
+// create attempt. An in-flight create stays under the caller's context.
+func (p *Poller) DispatchJiraEvent(ctx context.Context, deadline time.Time, stage string, event *normevent.Event) error {
 	if event == nil {
 		return fmt.Errorf("jira dispatch: event is required")
 	}
@@ -121,11 +125,17 @@ func (p *Poller) DispatchJiraEvent(ctx context.Context, stage string, event *nor
 	}
 	variables[forge.VarDispatchHMAC] = computeDispatchHMAC(p.opts.DispatchSecret, variables)
 
-	if err := p.checkJiraDispatchContract(ctx, rk); err != nil {
+	preflight := ctx
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		preflight, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	if err := p.checkJiraDispatchContract(preflight, rk); err != nil {
 		return fmt.Errorf("jira dispatch for %s/%s: %w", stage, rk, err)
 	}
 
-	_, webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, stage, rk, variables)
+	_, webURL, err := p.createAgentPipeline(ctx, deadline, p.owner, p.repo, stage, rk, variables)
 	if err != nil {
 		return err
 	}
