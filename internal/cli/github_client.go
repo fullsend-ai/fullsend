@@ -43,6 +43,12 @@ func envGitHubToken() string {
 	return ""
 }
 
+// githubEnvTokensForRedaction includes the lower-priority value even when
+// both variables are set. Do not run gh just to populate a scrubber.
+func githubEnvTokensForRedaction() []string {
+	return []string{envGHToken(), os.Getenv("GITHUB_TOKEN")}
+}
+
 // ghAuthTokenFn runs 'gh auth token'. Override in tests to avoid a
 // real GitHub CLI subprocess.
 var ghAuthTokenFn = func() ([]byte, error) {
