@@ -2,7 +2,6 @@ package gitlab
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -459,9 +458,8 @@ func (c *LiveClient) RemoveMergeRequestLabel(ctx context.Context, owner, repo st
 	if err != nil {
 		return fmt.Errorf("remove label from merge request !%d: %w", number, err)
 	}
-	defer resp.Body.Close()
 	var mr struct{ Labels []string }
-	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
+	if err := decodeJSON(resp, &mr); err != nil {
 		return fmt.Errorf("verify label removal on !%d: %w", number, err)
 	}
 	if mr.Labels == nil || slices.Contains(mr.Labels, label) {

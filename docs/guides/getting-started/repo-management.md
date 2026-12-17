@@ -1134,6 +1134,13 @@ What it does:
    | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
+With the [review gate](../../agents/review.md#requiring-a-current-review-on-github)
+enabled, applying `fs:review:pause` also wakes the fork workflow. The
+default-branch workflow verifies the current head and label through the
+API before blocking the check. This path never starts an agent. The fork
+can supply a run name that suppresses routing, but a run name cannot
+establish a pause or make the check pass.
+
 For any other fork PR, such as an outside contributor's, someone with
 triage access or higher comments `/fs-review`. The `fs:review:ready`
 label does not start a fork PR review: nothing GitHub records ties a

@@ -248,6 +248,7 @@ jobs:
           WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WR_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          WR_LABEL_ONLY: ${{ github.event.workflow_run.display_title == 'fullsend-fork-label' }}
         run: |
           set -euo pipefail
           echo "resolved=false" >> "${GITHUB_OUTPUT}"
@@ -305,6 +306,15 @@ jobs:
           if ! jq -e --arg sha "${WR_HEAD_SHA}" --argjson hid "${WR_HEAD_REPO_ID}" \
             '.head.sha == $sha and (.head.repo.id // -1) == $hid' "${PR_FILE}" >/dev/null; then
             skip "the run's head SHA is no longer the pull request head (a newer push has its own run)"
+          fi
+          # A fork controls its run name. It may opt out of routing, but
+          # cannot establish a pause or earn a successful check. Leave
+          # resolved=false so neither Bash nor CEL can launch an agent.
+          if [[ "${WR_LABEL_ONLY:-}" == true ]]; then
+            if jq -e '.state == "open" and any(.labels[]?; .name == "fs:review:pause")' "${PR_FILE}" >/dev/null; then
+              echo "number=${NUMBER}" >> "${GITHUB_OUTPUT}"
+            fi
+            exit 0
           fi
           EVENTS=$(api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/events?per_page=100" | jq -s 'add // [] | sort_by(.created_at)')
           # last_event <filter>: the newest issue event matching filter.
@@ -2151,7 +2161,13 @@ jobs:
               ;;
             resume)
               if jq -e 'any(.labels[]; .name == "fs:review:pause")' <<< "$pr" >/dev/null; then
-                gh api --method DELETE "$path/labels/fs%3Areview%3Apause" >/dev/null
+                # A concurrent removal is fine. Verify the live labels below.
+                if ! err=$(gh api --method DELETE "$path/labels/fs%3Areview%3Apause" 2>&1 >/dev/null); then
+                  if ! grep -qiE 'HTTP 404|Label does not exist' <<< "$err"; then
+                    echo "::error::Could not remove the review pause"
+                    exit 1
+                  fi
+                fi
               fi
               message="Automatic reviews resumed. Requesting review of the current head."
               if [[ "$STAGE" != review ]]; then
@@ -2405,6 +2421,7 @@ jobs:
           PRIOR_REVIEW_SHA: ${{ steps.prior-review.outputs.prior_sha }}
           PRIOR_REVIEW_FILE: ${{ steps.prior-review.outputs.prior_review_file }}
           PRIOR_REVIEW_PROVENANCE: ${{ steps.prior-review.outputs.prior_review_provenance }}
+          FULLSEND_REVIEW_GATE: ${{ vars.FULLSEND_REVIEW_GATE }}
           FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
           OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
           OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}

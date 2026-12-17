@@ -1072,7 +1072,9 @@ func TestRemoveMergeRequestLabel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, mux := setupTest(t)
+			handlerCalled := false
 			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
 				assert.Equal(t, http.MethodPut, r.Method)
 				var body map[string]string
 				readJSONBody(t, r, &body)
@@ -1081,6 +1083,7 @@ func TestRemoveMergeRequestLabel(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			})
 			err := client.RemoveMergeRequestLabel(context.Background(), "myorg", "myrepo", 5, "fs:review:pause")
+			require.True(t, handlerCalled, "expected the merge request endpoint to be called")
 			if tc.ok {
 				require.NoError(t, err)
 			} else {

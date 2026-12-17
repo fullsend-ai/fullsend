@@ -35,6 +35,7 @@ fullsend github set "$OWNER/$REPO" FULLSEND_GCP_REGION global
 | `FULLSEND_OPENAI_AUDIENCE` | Repo variable | OpenAI WIF audience; use with the two identifiers below | `openai` |
 | `FULLSEND_OPENAI_IDENTITY_PROVIDER_ID` | Repo variable | OpenAI WIF identity-provider ID | `idp-example` |
 | `FULLSEND_OPENAI_SERVICE_ACCOUNT_ID` | Repo variable | OpenAI WIF service-account ID | `sa-example` |
+| `FULLSEND_REVIEW_GATE` | Repo Actions variable | Set to `true` to publish the [current review check](../../agents/review.md#requiring-a-current-review-on-github) as `fullsend / review-gate`. Unset (off) by default. | `true` |
 | `FULLSEND_REVIEW_CLIENT_ID` | Repo variable | OAuth client ID of the review agent's GitHub App (best-effort, auto-set by installer) | `Iv23li1nIorNLIQy6NWK` |
 | `FULLSEND_TRACE_SIGNING_KEY_ID` | Repo variable | Key ID of the last seed `repos install` confirmed writing to `FULLSEND_TRACE_SIGNING_KEY`: 16 lowercase hex characters. `repos install` deletes it before it writes a new key and sets it once the write succeeds. Not secret; do not set it by hand. `repos uninstall` deletes it | `0123456789abcdef` |
 | `FULLSEND_GCP_PROJECT_ID` | Repo secret | GCP project ID where Agent Platform is enabled | `my-gcp-project` |
@@ -118,6 +119,18 @@ For repositories managed through `repos.yaml` (every GitLab install, and GitHub 
 To upgrade the fullsend CLI, download the latest release from
 [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases), or run
 [`fullsend self-update`](../../cli/self-update.md) on v0.55.0 or later.
+
+### Upgrading the GitHub review gate
+
+Leave `FULLSEND_REVIEW_GATE` unset while upgrading. Update the reusable
+dispatch workflow and the CLI used by the review agent first. Then refresh
+both managed workflows, `fullsend.yaml` and `fullsend-fork-pr.yaml`, using
+the setup or manifest procedure below. Older dispatch versions lack the
+outputs the publisher needs. An older fork workflow misses label events.
+
+Set `FULLSEND_REVIEW_GATE` in the repository's Actions variables in GitHub.
+Follow the [rollout steps](../../agents/review.md#requiring-a-current-review-on-github)
+to verify the commit status before requiring it in branch rules.
 
 ### Upgrading a single repository
 

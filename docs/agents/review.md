@@ -93,8 +93,9 @@ a fork MR is not reviewed automatically. To review a fork MR after a push, or
 an existing fork MR that predates the installation, someone with Developer
 access or higher comments `/fs-review` on it (the router accepts Reporter, but
 the agent job requires Developer). `/fs-review` is the only slash
-command that dispatches on a fork MR: write-capable commands such as `/fs-fix`
-and `/fs-code`, and the `fs:review:ready` label, do not dispatch on fork MRs.
+agent command that dispatches on a fork MR. The human controls below can
+also pause and resume those reviews. Commands such as `/fs-fix` and
+`/fs-code` and the `fs:review:ready` label do not dispatch on fork MRs.
 When the poller skips an event, its log names the reason.
 
 ## Control labels
@@ -141,20 +142,23 @@ Pausing by itself does not change branch protection. To require a completed
 review before merging in a per-repository GitHub installation, follow these
 steps.
 
-1. Update both the reusable dispatch workflow and the managed per-repo
-   workflow. Set the repository Actions variable `FULLSEND_REVIEW_GATE` to
-   `true`. This also disables the unchanged-diff shortcut for new commits.
+1. [Upgrade dispatch, the CLI and both managed workflows](../guides/getting-started/operations.md#upgrading-the-github-review-gate).
+   Then set the repository Actions variable `FULLSEND_REVIEW_GATE` to
+   `true`. This disables the unchanged-diff shortcut for new commits.
 2. Run `/fs-review` on an unpaused PR. Verify that the commit status
-   `fullsend / review-gate` appears on its head. The expected review bot
-   comes from `FULLSEND_APP_SET`, which defaults to `fullsend-ai`.
+   `fullsend / review-gate` appears on its head. The gate recognizes the
+   shared `fullsend-ai-review[bot]`, the repository owner's review bot
+   and the review bot named by `FULLSEND_APP_SET`.
 3. In the target branch ruleset require that **commit status** from GitHub
    Actions. The workflow job for a slash command runs on the default branch.
    Only the commit status is explicitly posted to the reviewed head.
    Remove the rule before turning off the variable.
 
 The check requires a successful run, a submitted review by the configured
-bot on that exact commit and no pause. A one-off review while paused cannot
-clear the check. A new head needs its own review. A review requesting changes
+bot on that exact commit and no pause. With the gate on, `fullsend post-review`
+submits a commit-bound COMMENT even without inline findings. A plain PR
+comment cannot satisfy the check. A one-off review during a pause cannot
+clear it. A new head needs its own review. A review requesting changes
 counts as a completed review. Keep existing approval and change-request
 rules to enforce the verdict. A PR ineligible for automatic review needs
 an authorized person to request it manually.
@@ -163,9 +167,11 @@ For a merge queue, the workflow looks up the synthetic commit in the first
 100 entries and checks each preceding PR and the matching PR against their
 live heads, pause labels, reviews and latest gate statuses. An unknown group
 cannot pass. This step runs no agent. The check evaluates state when it runs.
-Fork label edits alone do not emit a trusted workflow event, so use the
-commands to update the status on a fork. GitLab uses its existing merge
-rules.
+For a [fork PR](../guides/getting-started/repo-management.md#fork-pull-requests),
+applying the pause label signals the default-branch workflow to check
+the live pause without running an agent. Use `/fs-review-stop` if the
+fork workflow is missing or awaiting approval. GitLab uses its existing
+merge rules.
 
 ### Review labels
 

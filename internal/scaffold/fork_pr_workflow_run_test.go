@@ -55,15 +55,16 @@ func TestForkPRStubTemplate(t *testing.T) {
 			assert.Equal(t, ForkPRStubWorkflowName, wf.Name, "the shim's workflow_run trigger names the stub by its name")
 			require.Len(t, wf.On, 1, "the stub triggers on pull_request only")
 			require.Contains(t, wf.On, "pull_request")
-			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed"}, wf.On["pull_request"].Types)
-			assert.NotContains(t, wf.On["pull_request"].Types, "labeled", "a label never starts a fork PR review")
+			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed", "labeled"}, wf.On["pull_request"].Types)
+			assert.Contains(t, string(content), "github.event.action == 'labeled' && 'fullsend-fork-label'")
 			assert.NotNil(t, wf.Permissions)
 			assert.Empty(t, wf.Permissions, "the stub must have no permissions")
 			require.Len(t, wf.Jobs, 1)
 			for _, job := range wf.Jobs {
 				assert.Contains(t, job.If, "github.event.pull_request.head.repo.id != github.repository_id",
 					"the stub must skip same-repo PRs, which the shim handles directly")
-				assert.NotContains(t, job.If, "label")
+				assert.Contains(t, job.If, "github.event.label.name == 'fs:review:pause'")
+				assert.Contains(t, job.If, "vars.FULLSEND_REVIEW_GATE == 'true'")
 				for _, step := range job.Steps {
 					assert.Empty(t, step.Uses, "the stub runs no action: no checkout, no artifact upload")
 				}
@@ -244,6 +245,31 @@ case "$*" in
   *) exit 1 ;;
 esac
 `
+
+func TestForkLabelOnlyInvalidatesPausedHead(t *testing.T) {
+	for _, tc := range []struct {
+		name, label, head, number string
+	}{
+		{"pause", "fs:review:pause", forkHeadSHA, "7"},
+		{"unrelated label", "fs:review:ready", forkHeadSHA, ""},
+		{"moved head", "fs:review:pause", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := forkPRStepEnv(t.TempDir())
+			env["WR_LABEL_ONLY"] = "true"
+			pr := forkPR{number: 7, state: "open", sha: tc.head, labels: []string{tc.label}}
+			files := map[string]string{
+				"bin/gh":     forkPRGHStub,
+				"pulls.json": mustJSON(t, []map[string]any{pr.json()}),
+				"pr.json":    mustJSON(t, pr.json()),
+			}
+			got := runRouteStep(t, "Resolve fork pull request for workflow_run", env, files)
+			require.Equal(t, "false", got.outputs["resolved"])
+			require.Empty(t, got.outputs["action"])
+			require.Equal(t, tc.number, got.outputs["number"])
+		})
+	}
+}
 
 func TestResolveForkPullRequestStep(t *testing.T) {
 	requireBash4(t)

@@ -996,7 +996,31 @@ func TestReasonValidation(t *testing.T) {
 	}
 }
 
+func TestSubmitFormalReview_CommentGate(t *testing.T) {
+	t.Setenv("FULLSEND_REVIEW_GATE", "true")
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "fullsend-bot"
+	const url = "https://github.com/acme/repo/pull/1#issuecomment-42"
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	post := func(head string) {
+		t.Helper()
+		err := submitFormalReview(context.Background(), fc, "acme", "repo", 1, "comment", head, url, nil, false, ui.New(io.Discard))
+		require.NoError(t, err)
+	}
+	post("")
+	require.Empty(t, fc.CreatedReviews)
+	post(sha)
+	require.Len(t, fc.CreatedReviews, 1)
+	r := fc.CreatedReviews[0]
+	assert.Equal(t, "COMMENT", r.Event)
+	assert.Equal(t, sha, r.CommitSHA)
+	assert.Contains(t, r.Body, url)
+	assert.Empty(t, r.Comments)
+}
+
 func TestSubmitFormalReview_PassesCommitSHA(t *testing.T) {
+	t.Setenv("FULLSEND_REVIEW_GATE", "")
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "fullsend-bot"
 	printer := ui.New(io.Discard)

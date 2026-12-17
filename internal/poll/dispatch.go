@@ -237,7 +237,7 @@ func (p *Poller) applyReviewControl(ctx context.Context, owner, repo, stage stri
 		note = "Automatic reviews resumed. Ask a reviewer with triage access to run /fs-review on the current commit."
 	}
 	if err := p.client.CreateMergeRequestNote(ctx, owner, repo, event.IID, note); err != nil {
-		log.Printf("Review label updated on !%d but confirmation failed: %v", event.IID, err)
+		log.Printf("  ⚠ review label updated on !%d but confirmation note failed: %v", event.IID, err)
 	}
 	return false, nil
 }

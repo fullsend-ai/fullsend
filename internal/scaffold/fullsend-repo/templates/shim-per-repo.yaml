@@ -178,6 +178,10 @@ jobs:
   # land on the wrong commit. Never check out or execute PR code here.
   publish-review-gate:
     needs: dispatch
+    timeout-minutes: 10
+    concurrency:
+      group: ${{ github.workflow }}-review-gate-${{ github.event.merge_group.head_sha || github.event.pull_request.number || github.event.issue.number || needs.dispatch.outputs.fork_pr_number }}
+      cancel-in-progress: false
     if: >-
       always() && vars.FULLSEND_REVIEW_GATE == 'true' &&
       (github.event_name == 'merge_group' ||
@@ -202,7 +206,8 @@ jobs:
           EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || needs.dispatch.outputs.review_head }}
           REVIEWED_SHA: ${{ needs.dispatch.outputs.reviewed_sha }}
           DISPATCH_RESULT: ${{ needs.dispatch.result }}
-          REVIEW_BOT: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}-review[bot]
+          ORG_NAME: ${{ github.repository_owner }}
+          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
           GROUP_SHA: ${{ github.event.merge_group.head_sha }}
           BASE_REF: ${{ github.event.merge_group.base_ref }}
         shell: bash
@@ -213,13 +218,18 @@ jobs:
             gh api --method POST "repos/$REPO/statuses/$1" -f "context=$context" -f "state=$2" \
               -f "description=$3" -f "target_url=$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" >/dev/null
           }
-          # A review verdict and a completed review are separate policies.
-          # Never accept a label, a human approval, or a review of an old SHA.
           reviewed() {
             gh api --paginate --slurp "repos/$REPO/pulls/$1/reviews?per_page=100" |
-              jq -e --arg bot "$REVIEW_BOT" --arg sha "$2" '
-                any(.[][]; .user.type == "Bot" and .user.login == $bot and .commit_id == $sha and
+              jq -e --arg org "$ORG_NAME-review[bot]" --arg app "$FULLSEND_APP_SET-review[bot]" --arg sha "$2" '
+                any(.[][]; .user.type == "Bot" and (.user.login | IN($org,"fullsend-ai-review[bot]",$app)) and .commit_id == $sha and
                   (.state | IN("APPROVED","CHANGES_REQUESTED","COMMENTED")))' >/dev/null
+          }
+          completed() {
+            gh api --paginate --slurp "repos/$REPO/commits/$2/statuses?per_page=100" |
+              jq -e --arg context "$context" --arg desc "Review completed for #$1" '
+                first(.[][] | select(.context == $context)) |
+                .creator.login == "github-actions[bot]" and .state == "success" and .description == $desc' >/dev/null &&
+              reviewed "$1" "$2"
           }
           unpaused() {
             jq -e --arg sha "$1" '.state == "open" and .head.sha == $sha and
@@ -246,11 +256,7 @@ jobs:
             while read -r number sha; do
               [[ "$number" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]
               gh api "repos/$REPO/pulls/$number" | unpaused "$sha"
-              reviewed "$number" "$sha"
-              gh api --paginate --slurp "repos/$REPO/commits/$sha/statuses?per_page=100" |
-                jq -e --arg context "$context" --arg desc "Review completed for #$number" '
-                  first(.[][] | select(.context == $context)) |
-                  .creator.login == "github-actions[bot]" and .state == "success" and .description == $desc' >/dev/null
+              completed "$number" "$sha"
             done <<< "$members"
             trap - ERR
             publish "$GROUP_SHA" success "Queued pull requests reviewed"
@@ -266,6 +272,9 @@ jobs:
             publish "$sha" failure "Review paused on #$PR_NUMBER. Use /fs-review-resume."
           elif [[ "$DISPATCH_RESULT" == success && "$REVIEWED_SHA" == "$sha" ]] && reviewed "$PR_NUMBER" "$sha"; then
             publish "$sha" success "Review completed for #$PR_NUMBER"
+          elif completed "$PR_NUMBER" "$sha"; then
+            # A late label event or superseded run cannot undo a verified review.
+            exit 0
           else
             publish "$sha" failure "Review needed on #$PR_NUMBER. Use /fs-review."
           fi

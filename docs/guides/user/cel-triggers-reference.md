@@ -323,8 +323,10 @@ starts.
 To pause automatic reviews on one PR, apply
 [`fs:review:pause`](../../agents/review.md#control-labels). The GitHub
 dispatch workflow checks this label before evaluating a custom review
-trigger on open, push or draft promotion. Comment and label triggers keep
-their existing rules.
+trigger on open, push or draft promotion. Fullsend reserves `/fs-review-stop`
+and `/fs-review-resume` for human control of the pause. Rename any custom
+commands or CEL triggers using those names before upgrading. Other comment
+and label triggers keep their existing rules.
 
 #### Example: review only on `/fs-review`
 

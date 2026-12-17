@@ -47,7 +47,9 @@ env:
   # scripts/ci-seed-mint-apps.py run the stack, so a bump changes what
   # every scenario runs against. Bump on purpose, like an action pin.
   EMULATOR_REPO: fullsend-ai/github-emulator
-  # Remove the workflow dispatch patch when this pin includes the fix.
+  # Drop each local patch when the pin includes its upstream fix. The
+  # scheduler must revisit dependents of jobs skipped by a deferred if,
+  # including review after a skipped control and the optional gate.
   EMULATOR_REF: 6738ee1e56a1acfde1f3f955e79f226255662543 # 2026.12.15
 jobs:
   behaviour-github-emulator:
@@ -74,9 +76,12 @@ jobs:
           path: .emulator
           persist-credentials: false
 
-      - name: Apply emulator workflow dispatch patch
+      - name: Apply emulator workflow patches
         working-directory: .emulator
-        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
+        run: |
+          git apply --index \
+            ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch \
+            ../e2e/behaviour/github-emulator/workflow-skipped-needs.patch
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -161,9 +166,12 @@ jobs:
           path: .emulator
           persist-credentials: false
 
-      - name: Apply emulator workflow dispatch patch
+      - name: Apply emulator workflow patches
         working-directory: .emulator
-        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
+        run: |
+          git apply --index \
+            ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch \
+            ../e2e/behaviour/github-emulator/workflow-skipped-needs.patch
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -248,9 +256,12 @@ jobs:
           path: .emulator
           persist-credentials: false
 
-      - name: Apply emulator workflow dispatch patch
+      - name: Apply emulator workflow patches
         working-directory: .emulator
-        run: git apply --index ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch
+        run: |
+          git apply --index \
+            ../e2e/behaviour/github-emulator/workflow-dispatch-secrets.patch \
+            ../e2e/behaviour/github-emulator/workflow-skipped-needs.patch
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0

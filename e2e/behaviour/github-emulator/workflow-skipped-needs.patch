@@ -1,0 +1,85 @@
+diff --git a/src/app/services/workflow_scheduler.py b/src/app/services/workflow_scheduler.py
+index d7ad81e..723c6f8 100644
+--- a/src/app/services/workflow_scheduler.py
++++ b/src/app/services/workflow_scheduler.py
+@@ -229,3 +229,3 @@ async def dispatch_ready_jobs(db: AsyncSession, run_id: int) -> list[WorkflowJob
+
+-    expansion_failed = False
++    finished_without_runner = False
+     if ready:
+@@ -286,2 +286,3 @@ async def dispatch_ready_jobs(db: AsyncSession, run_id: int) -> list[WorkflowJob
+                     job.pending_render = None
++                    finished_without_runner = True
+                     continue
+@@ -291,3 +292,3 @@ async def dispatch_ready_jobs(db: AsyncSession, run_id: int) -> list[WorkflowJob
+                     fail_refused_job(job, pending["refused"])
+-                    expansion_failed = True
++                    finished_without_runner = True
+                     continue
+@@ -297,3 +298,3 @@ async def dispatch_ready_jobs(db: AsyncSession, run_id: int) -> list[WorkflowJob
+                     if not instances:
+-                        expansion_failed = True
++                        finished_without_runner = True
+                         continue
+@@ -329,6 +330,5 @@ async def dispatch_ready_jobs(db: AsyncSession, run_id: int) -> list[WorkflowJob
+
+-    if expansion_failed:
+-        # A job that failed to expand, or was refused, is a finished,
+-        # unsuccessful need: the jobs behind it (a cleanup with always(), or ones to skip) are
+-        # decided now, since no job will complete to trigger another pass.
++    if finished_without_runner:
++        # A false job condition, refused call or failed matrix expansion
++        # finishes a dependency with no runner to trigger the next pass.
+         promoted.extend(await dispatch_ready_jobs(db, run_id))
+diff --git a/tests/actions/test_scheduler_skipped_needs.py b/tests/actions/test_scheduler_skipped_needs.py
+new file mode 100755
+index 0000000..270e5a1
+--- /dev/null
++++ b/tests/actions/test_scheduler_skipped_needs.py
+@@ -0,0 +1,46 @@
++"""Exercise the skipped control, review and gate chain in fullsend.yaml."""
++
++import pytest
++from sqlalchemy import select
++
++from app.models.actions import WorkflowJob
++from app.services.workflow_scheduler import dispatch_ready_jobs
++from app.services.workflow_service import create_workflow_run
++from tests.actions.test_execution import executable_workflow  # noqa: F401
++
++
++@pytest.mark.asyncio
++async def test_skip_after_needs_wakes_dependents(
++    executable_workflow, db_session, test_user,  # noqa: F811
++):
++    _, workflow, _ = executable_workflow
++    job = {"runs-on": ["self-hosted"], "steps": [{"run": "echo ok"}]}
++    jobs = {
++        "route": job,
++        "control": {**job, "needs": "route", "if": "needs.route.outputs.control == 'stop'"},
++        "review": {
++            **job,
++            "needs": ["route", "control"],
++            "if": "!cancelled() && needs.route.outputs.stage == 'review'",
++        },
++        "gate": {**job, "needs": "review", "if": "always() && vars.FULLSEND_REVIEW_GATE == 'true'"},
++    }
++    run = await create_workflow_run(
++        db_session, workflow, {"name": "test", "jobs": jobs}, event="issues",
++        payload={"repository": {"full_name": "testuser/actions-exec-repo"}},
++        actor=test_user, head_sha="abc123", head_branch="main",
++    )
++    await db_session.commit()
++    query = select(WorkflowJob).where(WorkflowJob.run_id == run.id)
++    rows = {r.job_key: r for r in (await db_session.execute(query)).scalars()}
++    rows["route"].status = "completed"
++    rows["route"].conclusion = "success"
++    rows["route"].outputs = {"stage": "triage", "control": ""}
++    await db_session.commit()
++
++    # No runner will report a completion for a job skipped by its own if.
++    await dispatch_ready_jobs(db_session, run.id)
++    await db_session.commit()
++    for name in ("control", "review", "gate"):
++        assert rows[name].status == "completed", name
++        assert rows[name].conclusion == "skipped", name

@@ -47,12 +47,23 @@ func runReviewScript(t *testing.T, script string, env ...string) (string, error)
 set -eu
 echo "$*" >> requests
 case "$*" in
- "label create "*|*"--method POST "*"/statuses/"*|*"/comments "*) ;;
+ "label create "*|*"/comments "*) ;;
+ *"--method POST "*"/statuses/"*)
+   # The queue commit has a separate status history from its members.
+   [[ "$*" == *"/statuses/$HEAD "* ]] || exit 0
+   case "$*" in
+    *"state=success"*) echo success > result ;;
+    *) echo failure > result ;;
+   esac ;;
  *"--method POST "*"/labels "*) [[ "$DENY" != true ]] && touch paused ;;
- *"--method DELETE "*"/labels/"*) rm -f paused ;;
+ *"--method DELETE "*"/labels/"*)
+   if [[ "$DELETE_CODE" != 403 ]]; then rm -f paused; fi
+   if [[ "$DELETE_CODE" != 200 ]]; then echo "HTTP $DELETE_CODE" >&2; exit 1; fi ;;
  "api graphql "*) echo "$QUEUE" ;;
  *"/reviews?"*) jq -cn '[[{user:{type:"Bot",login:env.AUTHOR},state:env.VERDICT,commit_id:env.COMMIT}]]' ;;
- *"/statuses?"*) jq -cn '[[{context:"fullsend / review-gate",creator:{login:env.CREATOR},state:env.RESULT,description:"Review completed for #7"}]]' ;;
+ *"/statuses?"*)
+   if [[ -e result ]]; then RESULT=$(cat result); export RESULT; fi
+   jq -cn '[[{context:"fullsend / review-gate",creator:{login:env.CREATOR},state:env.RESULT,description:env.DESCRIPTION}]]' ;;
  "api repos/team/repo/pulls/"*)
    labels='[]'
    if [[ -e paused || "$2" == */"$PAUSED" ]]; then labels='[{"name":"fs:review:pause"}]'; fi
@@ -66,7 +77,8 @@ esac
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "REPO=team/repo", "PR_NUMBER=7",
 		"HEAD=" + gateHead, "EVENT_HEAD=" + gateHead, "REVIEWED_SHA=" + gateHead, "COMMIT=" + gateHead,
-		"DISPATCH_RESULT=success", "REVIEW_BOT=fullsend-ai-review[bot]", "AUTHOR=fullsend-ai-review[bot]",
+		"DISPATCH_RESULT=success", "ORG_NAME=team", "FULLSEND_APP_SET=custom", "AUTHOR=fullsend-ai-review[bot]",
+		"DELETE_CODE=200", "DESCRIPTION=Review completed for #7",
 		"VERDICT=COMMENTED", "CREATOR=github-actions[bot]", "RESULT=success", "GROUP_SHA=", "BASE_REF=refs/heads/main",
 		"GITHUB_SERVER_URL=https://github.com", "GITHUB_RUN_ID=53", "PAUSED=", "DENY=false", "STAGE=review",
 	}, env...)
@@ -87,6 +99,12 @@ func TestReviewControlUpdatesLabel(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, log, "DELETE repos/team/repo/issues/7/labels/fs%3Areview%3Apause")
 	require.Contains(t, log, "Ask a reviewer")
+	log, err = runReviewScript(t, "touch paused\n"+script, "CONTROL=resume", "DELETE_CODE=404")
+	require.NoError(t, err)
+	require.Contains(t, log, "Requesting review")
+	log, err = runReviewScript(t, "touch paused\n"+script, "CONTROL=resume", "DELETE_CODE=403")
+	require.Error(t, err)
+	require.NotContains(t, log, "/comments")
 	log, err = runReviewScript(t, script, "CONTROL=stop", "DENY=true")
 	require.Error(t, err)
 	require.NotContains(t, log, "/comments")
@@ -115,12 +133,19 @@ func TestReviewGate(t *testing.T) {
 		name, want string
 		env        []string
 	}{
-		{"completed", "success", nil},
+		{"shared bot", "success", nil},
+		{"org bot", "success", []string{"AUTHOR=team-review[bot]"}},
+		{"app set bot", "success", []string{"AUTHOR=custom-review[bot]"}},
+		{"fork pause after success", "failure", []string{"REVIEWED_SHA=", "PAUSED=7"}},
+		{"delayed removal", "", []string{"REVIEWED_SHA="}},
+		{"other PR", "failure", []string{"REVIEWED_SHA=", "DESCRIPTION=Review completed for #8"}},
+		{"untrusted publisher", "failure", []string{"REVIEWED_SHA=", "CREATOR=someone"}},
+		{"missing bot evidence", "failure", []string{"REVIEWED_SHA=", "AUTHOR=another[bot]"}},
 		{"separate verdict policy", "success", []string{"VERDICT=CHANGES_REQUESTED"}},
 		{"one-off while paused", "failure", []string{"PAUSED=7"}},
-		{"no review", "failure", []string{"REVIEWED_SHA="}},
-		{"failed run", "failure", []string{"DISPATCH_RESULT=failure"}},
-		{"cancelled run", "failure", []string{"DISPATCH_RESULT=cancelled"}},
+		{"no review", "failure", []string{"REVIEWED_SHA=", "RESULT="}},
+		{"failed run", "failure", []string{"DISPATCH_RESULT=failure", "RESULT=failure"}},
+		{"cancelled run", "failure", []string{"DISPATCH_RESULT=cancelled", "RESULT="}},
 		{"different bot", "failure", []string{"AUTHOR=another[bot]"}},
 		{"stale review", "failure", []string{"COMMIT=old"}},
 		{"dismissed", "failure", []string{"VERDICT=DISMISSED"}},
@@ -134,6 +159,17 @@ func TestReviewGate(t *testing.T) {
 				return
 			}
 			require.Contains(t, log, "statuses/"+gateHead+" -f context=fullsend / review-gate -f state="+tc.want)
+		})
+	}
+	for _, outcome := range []string{"cancelled", "failure"} {
+		t.Run("superseded "+outcome, func(t *testing.T) {
+			// Publish a successful review, then let the older run finish last.
+			twoRuns := "set -e\n(\n" + script + "\n)\nexport DISPATCH_RESULT=" + outcome + " REVIEWED_SHA=\n" + script
+			log, err := runReviewScript(t, twoRuns, "RESULT=failure")
+			require.NoError(t, err)
+			require.Contains(t, log, "state=success")
+			require.Contains(t, log, "/statuses?per_page")
+			require.NotContains(t, log, "state=failure")
 		})
 	}
 	const queue = `{"data":{"repository":{"mergeQueue":{"entries":{"nodes":[
