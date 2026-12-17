@@ -28,6 +28,7 @@ published: `skopeo` once turned up missing only at step 8.
 |---|---|
 | `git` | pre-flight, steps 1, 2, 5, 6, 7 and 9 |
 | `gh` | pre-flight, steps 7, 8, 11 and 12, post-flight |
+| `bash` | steps 8, 11 and 12 (release scripts) |
 | `skopeo` | step 8, post-flight B4 |
 | `jq` | step 8 (merge-queue script), post-flight B4 |
 | `curl` | step 13, post-flight D2 |
@@ -41,7 +42,7 @@ like) are assumed present on any machine that runs `git` and `gh`.
 Check them all with one command:
 
 ```
-command -v git gh skopeo jq curl tar sha256sum shasum cmp
+command -v git gh bash skopeo jq curl tar sha256sum shasum cmp
 ```
 
 `command -v` prints a path for each tool it finds and nothing for a
