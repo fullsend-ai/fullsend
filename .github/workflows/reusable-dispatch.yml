@@ -31,6 +31,19 @@ name: Dispatch
 
 on:
   workflow_call:
+    outputs:
+      review_head:
+        description: Head selected for review, including failed attempts
+        value: ${{ jobs.route.outputs.review_head }}
+      reviewed_sha:
+        description: Head passed to a successful review run
+        value: ${{ jobs.review.outputs.completed == 'true' && jobs.route.outputs.review_head || '' }}
+      review_control:
+        description: Authorized review control, if any
+        value: ${{ jobs.route.outputs.review_control }}
+      fork_pr_number:
+        description: PR resolved by the trusted fork route
+        value: ${{ jobs.route.outputs.pr_number }}
     inputs:
       event_action:
         description: "The event action (github.event.action) forwarded by the shim. Not required when matrix is provided."
@@ -143,9 +156,11 @@ jobs:
       issues: read
       pull-requests: read
     outputs:
+      review_control: ${{ steps.bash-route.outputs.review_control }}
       stage: ${{ steps.review-skip-publish.outputs.skipped != 'true' && steps.agent-check.outputs.skipped != 'true' && steps.route.outputs.stage || '' }}
       trigger_source: ${{ steps.route.outputs.trigger_source }}
       event_payload: ${{ steps.payload.outputs.event_payload }}
+      review_head: ${{ steps.route.outputs.stage == 'review' && steps.payload.outputs.review_head || '' }}
       # The fork PR number for workflow_run events, whose payload has none;
       # the stage concurrency groups fall back to it.
       pr_number: ${{ steps.fork-pr.outputs.number }}
@@ -234,6 +249,7 @@ jobs:
           WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WR_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          WR_LABEL_ONLY: ${{ github.event.workflow_run.display_title == 'fullsend-fork-label' }}
         run: |
           set -euo pipefail
           echo "resolved=false" >> "${GITHUB_OUTPUT}"
@@ -292,6 +308,15 @@ jobs:
             '.head.sha == $sha and (.head.repo.id // -1) == $hid' "${PR_FILE}" >/dev/null; then
             skip "the run's head SHA is no longer the pull request head (a newer push has its own run)"
           fi
+          # A fork controls its run name. It may opt out of routing, but
+          # cannot establish a pause or earn a successful check. Leave
+          # resolved=false so neither Bash nor CEL can launch an agent.
+          if [[ "${WR_LABEL_ONLY:-}" == true ]]; then
+            if jq -e '.state == "open" and any(.labels[]?; .name == "fs:review:pause")' "${PR_FILE}" >/dev/null; then
+              echo "number=${NUMBER}" >> "${GITHUB_OUTPUT}"
+            fi
+            exit 0
+          fi
           EVENTS=$(api --paginate "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/events?per_page=100" | jq -s 'add // [] | sort_by(.created_at)')
           # last_event <filter>: the newest issue event matching filter.
           last_event() {
@@ -345,6 +370,10 @@ jobs:
             [[ -z "${login}" || "${login}" =~ ^[A-Za-z0-9-]+(\[bot\])?$ ]] || skip "a login has an unexpected format"
           done
 
+          # Keep arbitrary label text out of the line-oriented step outputs.
+          REVIEW_PAUSED=$(jq -r 'any(.labels[]?; .name == "fs:review:pause")' "${PR_FILE}")
+          [[ "${REVIEW_PAUSED}" == "true" || "${REVIEW_PAUSED}" == "false" ]] || skip "invalid review pause flag"
+
           # The same fields the issue_comment path merges into the event
           # payload (see "Resolve PR head for issue_comment events").
           PR_JSON=$(jq -c '{number, html_url,
@@ -359,6 +388,7 @@ jobs:
             echo "action=${ACTION}"
             echo "author=${AUTHOR}"
             echo "closer=${CLOSER}"
+            echo "review_paused=${REVIEW_PAUSED}"
             echo "pr_file=${PR_FILE}"
             echo "pr_json<<${DELIM}"
             echo "${PR_JSON}"
@@ -395,11 +425,14 @@ jobs:
           FORK_PR_ACTION: ${{ steps.fork-pr.outputs.action }}
           FORK_PR_AUTHOR: ${{ steps.fork-pr.outputs.author }}
           FORK_PR_CLOSER: ${{ steps.fork-pr.outputs.closer }}
+          FORK_PR_PAUSED: ${{ steps.fork-pr.outputs.review_paused }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
           STAGE=""
           TRIGGER_SOURCE=""
+          REVIEW_PAUSED=false
 
           # Report whether the lowercased user is in an OWNERS list. An entry
           # that names an OWNERS_ALIASES key matches only that alias's members,
@@ -541,6 +574,20 @@ jobs:
                     fi
                   fi
                   ;;
+                /fs-review-stop|/fs-review-resume)
+                  # Reserve these commands, including denied requests, before
+                  # any custom trigger can reinterpret them as agent input.
+                  if [[ "$EVENT_ACTION" == created && "$ISSUE_IS_PR" == true && "$COMMENT_USER_TYPE" == User &&
+                        -n "$COMMENT_USER_LOGIN" && "$COMMENT_BODY" == "$COMMAND" ]] &&
+                     { [[ "$COMMENT_USER_LOGIN" == "$ISSUE_USER_LOGIN" ]] || is_authorized; }; then
+                    echo "review_control=${COMMAND#/fs-review-}" >> "$GITHUB_OUTPUT"
+                    # Authorship alone permits changing the label. It must
+                    # never grant an untrusted author a privileged agent run.
+                    if [[ "$COMMAND" == /fs-review-resume ]] && is_authorized triage; then
+                      STAGE="review"
+                    fi
+                  fi
+                  ;;
                 /fs-review)
                   if [[ "${ISSUE_IS_PR}" == "true" ]]; then
                     if [[ "${COMMENT_USER_TYPE}" != "Bot" ]] && is_authorized triage; then
@@ -630,7 +677,25 @@ jobs:
               fi
               case "${EVENT_ACTION}" in
                 opened|synchronize|ready_for_review)
-                  if [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
+                  # Match whole names in the event. A comma can be part of a label.
+                  if [[ -n "${GITHUB_EVENT_PATH:-}" ]]; then
+                    REVIEW_PAUSED=$(jq -r 'any(.pull_request.labels[]?; .name == "fs:review:pause")' "${GITHUB_EVENT_PATH}")
+                  fi
+                  # gh pr create --label applies labels in a separate request.
+                  # On open and draft promotion, also check the current PR.
+                  if [[ "${REVIEW_PAUSED}" == "false" && "${EVENT_ACTION}" != "synchronize" && -n "${PR_NUMBER:-}" ]]; then
+                    if current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" | jq -r 'any(.labels[]?; .name == "fs:review:pause")'); then
+                      if [[ "${current}" == "true" || "${current}" == "false" ]]; then
+                        REVIEW_PAUSED="${current}"
+                      else
+                        echo "::warning::Invalid review pause flag from the live PR, skipping automatic review"
+                        REVIEW_PAUSED=true
+                      fi
+                    else
+                      echo "::warning::Could not refresh review labels, using the pull request event"
+                    fi
+                  fi
+                  if [[ "${REVIEW_PAUSED}" != "true" ]] && { [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; }; then
                     STAGE="review"
                   fi
                   ;;
@@ -671,7 +736,8 @@ jobs:
                 else
                   ROUTED_ACTION="${FORK_PR_ACTION}"
                   ROUTED_SENDER="${FORK_PR_AUTHOR}"
-                  if is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
+                  REVIEW_PAUSED="${FORK_PR_PAUSED:-false}"
+                  if [[ "${REVIEW_PAUSED}" != "true" ]] && is_event_actor_authorized "${FORK_PR_AUTHOR}" triage; then
                     STAGE="review"
                   fi
                 fi
@@ -711,6 +777,10 @@ jobs:
               ;;
           esac
 
+          if [[ "${REVIEW_PAUSED}" == "true" ]]; then
+            echo "::notice::Automatic review paused by fs:review:pause. Use /fs-review for a single review."
+            echo "review_paused=true" >> "${GITHUB_OUTPUT}"
+          fi
           if [[ -z "${STAGE}" ]]; then
             echo "No stage matched — skipping dispatch"
             echo "stage=" >> "${GITHUB_OUTPUT}"
@@ -726,10 +796,17 @@ jobs:
       # still enforce the same policy for the final routed stage.
       - name: Check review deduplication guards
         id: review-dedup-guard
-        if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
+        if: steps.bash-route.outputs.review_paused != 'true' && ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
+        env:
+          REQUIRE_CURRENT_REVIEW: ${{ vars.FULLSEND_REVIEW_GATE }}
         shell: bash
         run: |
           set -euo pipefail
+          # A required per-commit review cannot reuse an older diff.
+          if [[ "${REQUIRE_CURRENT_REVIEW:-}" == true ]]; then
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           allowed=true
           prevalidated=false
           kill_switch="false"
@@ -949,8 +1026,20 @@ jobs:
           ISSUE_IS_PR: ${{ github.event.issue.pull_request && 'true' || 'false' }}
           BASH_STAGE: ${{ steps.bash-route.outputs.stage }}
           ROUTED_ACTION: ${{ steps.bash-route.outputs.event_action }}
+          REVIEW_PAUSED: ${{ steps.bash-route.outputs.review_paused }}
         run: |
           set -euo pipefail
+          # Controls are handled exclusively by the human-only command route.
+          if [[ "${EVENT_NAME}" == issue_comment && "${COMMENT_BODY:-}" =~ ^/fs-review-(stop|resume) ]]; then
+            echo "opt_in=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # An empty Bash stage normally lets a custom trigger select review.
+          # A pause on an automatic PR event must also stop that route.
+          if [[ "${REVIEW_PAUSED:-}" == "true" ]]; then
+            echo "opt_in=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           # A fork PR's workflow_run stands for the pull_request event
           # "Determine stage" rebuilt (see "Resolve fork pull request").
           if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
@@ -1709,6 +1798,9 @@ jobs:
             echo "event_payload<<${DELIM}"
             echo "${EVENT_PAYLOAD}"
             echo "${DELIM}"
+            # Extract while the payload is available. A job's final output
+            # evaluation cannot rely on the needs context being populated.
+            jq -r '.pull_request.head.sha // "" | select(test("^[0-9a-f]{40}$")) | "review_head=\(.)"' <<< "$EVENT_PAYLOAD"
           } >> "${GITHUB_OUTPUT}"
 
   triage:
@@ -2039,10 +2131,65 @@ jobs:
           export FULLSEND_FAILURE_CATEGORY
           bash "${script}"
 
+  review-control:
+    name: Control automatic reviews
+    needs: route
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && needs.route.outputs.review_control != ''
+    runs-on: ${{ inputs.runner_image }}
+    permissions:
+      issues: write
+      pull-requests: read
+    concurrency:
+      group: fullsend-review-control-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Update review pause
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          CONTROL: ${{ needs.route.outputs.review_control }}
+          STAGE: ${{ needs.route.outputs.stage }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          label=fs:review:pause
+          path="repos/$REPO/issues/$PR_NUMBER"
+          pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          jq -e '.state == "open"' <<< "$pr" >/dev/null
+          case "$CONTROL" in
+            stop)
+              gh label create "$label" --repo "$REPO" --color FBCA04 --description "Pause automatic PR reviews" 2>/dev/null || true
+              gh api --method POST "$path/labels" -f "labels[]=$label" >/dev/null
+              message="Automatic reviews paused. Use /fs-review for one review or /fs-review-resume to resume."
+              ;;
+            resume)
+              if jq -e 'any(.labels[]; .name == "fs:review:pause")' <<< "$pr" >/dev/null; then
+                # A concurrent removal is fine. Verify the live labels below.
+                if ! err=$(gh api --method DELETE "$path/labels/fs%3Areview%3Apause" 2>&1 >/dev/null); then
+                  if ! grep -qiE 'HTTP 404|Label does not exist' <<< "$err"; then
+                    echo "::error::Could not remove the review pause"
+                    exit 1
+                  fi
+                fi
+              fi
+              message="Automatic reviews resumed. Requesting review of the current head."
+              if [[ "$STAGE" != review ]]; then
+                message="Automatic reviews resumed. Ask a reviewer with triage access to run /fs-review on the current commit."
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/$REPO/pulls/$PR_NUMBER" | jq -e --arg action "$CONTROL" \
+            'any(.labels[]; .name == "fs:review:pause") == ($action == "stop")' >/dev/null
+          gh api --method POST "$path/comments" -f "body=$message" >/dev/null || echo "::warning::Could not confirm review control in a comment"
+
   review:
     name: Review
-    needs: route
-    if: needs.route.outputs.stage == 'review'
+    needs: [route, review-control]
+    if: needs.route.outputs.stage == 'review' && !cancelled() && needs.route.result == 'success' && (needs.route.outputs.review_control == '' || needs.review-control.result == 'success')
+    outputs:
+      completed: ${{ steps.run-agent.outcome == 'success' }}
     runs-on: ${{ inputs.runner_image }}
     concurrency:
       group: fullsend-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}
@@ -2278,6 +2425,7 @@ jobs:
           PRIOR_REVIEW_SHA: ${{ steps.prior-review.outputs.prior_sha }}
           PRIOR_REVIEW_FILE: ${{ steps.prior-review.outputs.prior_review_file }}
           PRIOR_REVIEW_PROVENANCE: ${{ steps.prior-review.outputs.prior_review_provenance }}
+          FULLSEND_REVIEW_GATE: ${{ vars.FULLSEND_REVIEW_GATE }}
           FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
           OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_ENDPOINT }}
           OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${{ vars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT }}

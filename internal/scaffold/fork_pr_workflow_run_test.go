@@ -55,15 +55,16 @@ func TestForkPRStubTemplate(t *testing.T) {
 			assert.Equal(t, ForkPRStubWorkflowName, wf.Name, "the shim's workflow_run trigger names the stub by its name")
 			require.Len(t, wf.On, 1, "the stub triggers on pull_request only")
 			require.Contains(t, wf.On, "pull_request")
-			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed"}, wf.On["pull_request"].Types)
-			assert.NotContains(t, wf.On["pull_request"].Types, "labeled", "a label never starts a fork PR review")
+			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed", "labeled"}, wf.On["pull_request"].Types)
+			assert.Contains(t, string(content), "github.event.action == 'labeled' && 'fullsend-fork-label'")
 			assert.NotNil(t, wf.Permissions)
 			assert.Empty(t, wf.Permissions, "the stub must have no permissions")
 			require.Len(t, wf.Jobs, 1)
 			for _, job := range wf.Jobs {
 				assert.Contains(t, job.If, "github.event.pull_request.head.repo.id != github.repository_id",
 					"the stub must skip same-repo PRs, which the shim handles directly")
-				assert.NotContains(t, job.If, "label")
+				assert.Contains(t, job.If, "github.event.label.name == 'fs:review:pause'")
+				assert.Contains(t, job.If, "vars.FULLSEND_REVIEW_GATE == 'true'")
 				for _, step := range job.Steps {
 					assert.Empty(t, step.Uses, "the stub runs no action: no checkout, no artifact upload")
 				}
@@ -245,6 +246,31 @@ case "$*" in
 esac
 `
 
+func TestForkLabelOnlyInvalidatesPausedHead(t *testing.T) {
+	for _, tc := range []struct {
+		name, label, head, number string
+	}{
+		{"pause", "fs:review:pause", forkHeadSHA, "7"},
+		{"unrelated label", "fs:review:ready", forkHeadSHA, ""},
+		{"moved head", "fs:review:pause", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := forkPRStepEnv(t.TempDir())
+			env["WR_LABEL_ONLY"] = "true"
+			pr := forkPR{number: 7, state: "open", sha: tc.head, labels: []string{tc.label}}
+			files := map[string]string{
+				"bin/gh":     forkPRGHStub,
+				"pulls.json": mustJSON(t, []map[string]any{pr.json()}),
+				"pr.json":    mustJSON(t, pr.json()),
+			}
+			got := runRouteStep(t, "Resolve fork pull request for workflow_run", env, files)
+			require.Equal(t, "false", got.outputs["resolved"])
+			require.Empty(t, got.outputs["action"])
+			require.Equal(t, tc.number, got.outputs["number"])
+		})
+	}
+}
+
 func TestResolveForkPullRequestStep(t *testing.T) {
 	requireBash4(t)
 	open := forkPR{number: 7, state: "open", sha: forkHeadSHA, created: oldTime}
@@ -260,6 +286,10 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 	moved.sha = "cccccccccccccccccccccccccccccccccccccccc"
 	labeledPR := open
 	labeledPR.labels = []string{"ready-for-review"}
+	pausedPR := open
+	pausedPR.labels = []string{"bug", "fs:review:pause", "enhancement"}
+	commaPR := open
+	commaPR.labels = []string{"topic,fs:review:pause"}
 	const labelTime = "2026-11-24T09:57:00Z" // 3 min before the run
 
 	labeled := func(at, by string) map[string]any {
@@ -279,6 +309,14 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 		wantSkip string
 		wantWarn string
 	}{
+		{
+			name: "exact pause among other labels", list: []forkPR{pausedPR}, pr: &pausedPR,
+			want: map[string]string{"resolved": "true", "review_paused": "true"},
+		},
+		{
+			name: "comma is part of the label", list: []forkPR{commaPR}, pr: &commaPR,
+			want: map[string]string{"resolved": "true", "review_paused": "false"},
+		},
 		{name: "stub run that failed", env: map[string]string{"WR_CONCLUSION": "failure"}, wantSkip: "did not succeed"},
 		{name: "stub run held for approval", env: map[string]string{"WR_CONCLUSION": "action_required"}, wantSkip: "did not succeed"},
 		{name: "another workflow with the stub's name", env: map[string]string{"WR_PATH": ".github/workflows/evil.yaml"}, wantSkip: "is not .github/workflows/fullsend-fork-pr.yaml"},
@@ -500,6 +538,11 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		wantAction string
 		wantSender string
 	}{
+		{"paused push", func() map[string]string {
+			env := forkRouteEnv("open", "synchronize", "triager", "", "")
+			env["FORK_PR_PAUSED"] = "true"
+			return env
+		}(), "", "synchronize", "triager"},
 		{"push by a triage author", forkRouteEnv("open", "synchronize", "triager", "", ""), "review", "synchronize", "triager"},
 		{"opened by a write author", forkRouteEnv("open", "opened", "writer", "", ""), "review", "opened", "writer"},
 		{"push by a read-only author", forkRouteEnv("open", "synchronize", "outsider", "", ""), "", "synchronize", "outsider"},
@@ -520,6 +563,10 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 			assert.Equal(t, tc.wantStage, got.outputs["stage"])
 			assert.Equal(t, tc.wantAction, got.outputs["event_action"])
 			assert.Equal(t, tc.wantSender, got.outputs["event_sender"])
+			if tc.env["FORK_PR_PAUSED"] == "true" {
+				assert.Equal(t, "true", got.outputs["review_paused"])
+				assert.Contains(t, got.stdout, "fs:review:pause")
+			}
 		})
 	}
 
@@ -707,6 +754,7 @@ func TestBuildEventPayloadWorkflowRun(t *testing.T) {
 	raw, err := os.ReadFile(out)
 	require.NoError(t, err)
 	lines := strings.Split(string(raw), "\n")
+	require.Contains(t, lines, "review_head="+forkHeadSHA)
 	require.GreaterOrEqual(t, len(lines), 2)
 	var payload struct {
 		Issue       any            `json:"issue"`

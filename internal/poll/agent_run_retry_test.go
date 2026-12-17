@@ -356,6 +356,45 @@ func TestAgentRuns_FixKillSwitchStopsBotRetry(t *testing.T) {
 	}
 }
 
+func TestAgentRuns_ReviewPauseDuringBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name, eventType, action, label string
+		legacy, wantRetry              bool
+	}{
+		{"open", "mr_event", "opened", "fs:review:pause", false, false},
+		{"push", "mr_event", "synchronized", "fs:review:pause", false, false},
+		{"before automatic_review marker", "mr_event", "opened", "fs:review:pause", true, true},
+		{"manual", "mr_note", "", "fs:review:pause", false, true},
+		{"near miss", "mr_event", "opened", "fs:review:pause-extra", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAgentRunHarness(t)
+			h.mc.events = nil
+			h.p.recordAgentRun("review", RoutableEvent{Type: tc.eventType, Action: tc.action, IID: 3, HeadSHA: "abc123"}, nil, 1, "", map[string]string{"STAGE": "review"})
+			if tc.legacy {
+				// Records persisted before the automatic_review marker decode
+				// with its zero value, even for an MR open.
+				for key, record := range h.p.newAgentRuns {
+					record.AutomaticReview = false
+					h.p.newAgentRuns[key] = record
+				}
+			}
+			h.mc.setSlashState(persistedPollState{AgentRunsFast: h.p.newAgentRuns, LastPollAtFast: h.start.Format(time.RFC3339)})
+			h.p.newAgentRuns = nil
+			h.failBeforeScript(1)
+			h.run(time.Minute)
+			if r := h.record(); r.RetryAt == 0 {
+				t.Fatalf("expected a pending retry, got %+v", r)
+			}
+			h.mc.mr[3].Labels = []string{"bug", tc.label}
+			h.run(12 * time.Minute)
+			if got := h.record(); (len(h.mc.pipelineCalls) == 1) != tc.wantRetry || got.Done == tc.wantRetry {
+				t.Fatalf("pipelines = %d, record = %+v, wantRetry = %v", len(h.mc.pipelineCalls), got, tc.wantRetry)
+			}
+		})
+	}
+}
+
 // A newer command from a commenter routing would reject does not cancel the
 // pending retry.
 func TestAgentRuns_UnauthorizedCommandKeepsRetry(t *testing.T) {

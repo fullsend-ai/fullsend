@@ -104,7 +104,25 @@ func TestShimPerRepoTemplateContent(t *testing.T) {
 	assert.Contains(t, s, "FULLSEND_INFERENCE_GATEWAY_API_KEY: ${{ secrets.FULLSEND_INFERENCE_GATEWAY_API_KEY }}")
 	// Per-role concurrency lives in reusable-dispatch.yml, not a monolithic shim group (#2452).
 	assert.NotContains(t, s, "fullsend-dispatch-${{")
-	assert.NotRegexp(t, `(?m)^\s+concurrency:`, s)
+	// Only the status publisher serializes read/verify/write per PR. Dispatch
+	// and stop-fix must remain independent of that group and each other.
+	var groups struct {
+		Concurrency any
+		Jobs        map[string]struct {
+			Concurrency *struct{ Group string }
+		}
+	}
+	require.NoError(t, yaml.Unmarshal(content, &groups))
+	assert.Nil(t, groups.Concurrency)
+	for name, job := range groups.Jobs {
+		if name != "publish-review-gate" {
+			assert.Nil(t, job.Concurrency, name)
+		}
+	}
+	gate := groups.Jobs["publish-review-gate"].Concurrency
+	require.NotNil(t, gate)
+	assert.Contains(t, gate.Group, "${{ github.workflow }}-review-gate-")
+	assert.Contains(t, gate.Group, "needs.dispatch.outputs.fork_pr_number")
 	assert.Contains(t, s, "per-role cancel-in-progress groups live in reusable-dispatch.yml")
 
 	// Permissions assertions (YAML-parsed, not string-contains) — #5785

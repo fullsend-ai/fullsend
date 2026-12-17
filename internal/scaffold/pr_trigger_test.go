@@ -267,6 +267,70 @@ func TestPullRequestTargetBranchesCoverPullRequest(t *testing.T) {
 	}
 }
 
+// Exercise the event snapshot and the live lookup separately. A CLI can
+// apply a label just after opening a PR, before the runner starts.
+func TestAutomaticReviewPause(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	const gh = `#!/usr/bin/env bash
+case "$*" in
+  "api repos/acme/widgets/pulls/7")
+    [[ "$LIVE" != error ]] || exit 1
+    printf '%s\n' "$LIVE" ;;
+  *collaborators/writer/*) echo write ;;
+  *) exit 1 ;;
+esac
+`
+	const paused = `{"labels":[{"name":"bug"},{"name":"fs:review:pause"}]}`
+	const other = `{"labels":[{"name":"topic,fs:review:pause"},{"name":"fs:review:pause-extra"}]}`
+	for _, tc := range []struct {
+		name, action, eventPR, live, trigger, want string
+	}{
+		{"opened", "opened", paused, other, "", ""},
+		{"synchronized", "synchronize", paused, other, "", ""},
+		{"marked ready", "ready_for_review", paused, other, "", ""},
+		{"late label on open", "opened", other, paused, "", ""},
+		{"late label on promotion", "ready_for_review", other, paused, "", ""},
+		{"unrelated labels", "opened", other, other, "", "review"},
+		{"push uses event", "synchronize", other, paused, "", "review"},
+		{"lookup failed", "opened", other, "error", "", "review"},
+		{"empty live response", "opened", other, "", "", ""},
+		{"multiple live responses", "opened", other, other + "\n" + paused, "", ""},
+		{"explicit queue", "labeled", paused, paused, "fs:review:ready", "review"},
+		{"legacy queue", "labeled", paused, paused, "ready-for-review", "review"},
+		{"removal", "unlabeled", other, other, "fs:review:pause", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "pull_request", "EVENT_ACTION": tc.action,
+				"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+				"GITHUB_REPOSITORY": "acme/widgets", "PR_NUMBER": "7",
+				"EVENT_ACTOR": "writer", "PR_USER_LOGIN": "writer",
+				"GITHUB_EVENT_PATH": "event.json", "LIVE": tc.live, "TRIGGERING_LABEL": tc.trigger,
+			}
+			files := map[string]string{
+				"bin/gh": gh, "event.json": `{"pull_request":` + tc.eventPR + `}`,
+				".fullsend/config.yaml": "agents:\n  - name: review\n    trigger: \"true\"\n",
+			}
+			got := runRouteStep(t, "Determine stage", env, files)
+			assert.Equal(t, tc.want, got.outputs["stage"])
+			assert.Equal(t, tc.live == "error", strings.Contains(got.stdout, "Could not refresh review labels"))
+			if tc.want == "" && tc.action != "unlabeled" {
+				assert.Contains(t, got.stdout, "::notice::Automatic review paused by fs:review:pause")
+				assert.Equal(t, "true", got.outputs["review_paused"])
+				// An otherwise matching CEL trigger must not restore review.
+				opt := optInEnv("pull_request", "false", got.outputs["stage"])
+				opt["EVENT_ACTION"] = tc.action
+				opt["REVIEW_PAUSED"] = got.outputs["review_paused"]
+				cel := runRouteStep(t, "Detect CEL route opt-in", opt, files)
+				assert.Equal(t, "false", cel.outputs["opt_in"])
+			} else {
+				assert.Empty(t, got.outputs["review_paused"])
+			}
+		})
+	}
+}
+
 // TestDetermineStagePullRequest runs "Determine stage" on pull_request events:
 // same-repo PRs route like pull_request_target, fork PRs never route, and
 // only pull_request_target prints the upgrade warning.

@@ -17,10 +17,13 @@
 # records about the run: event, conclusion, file path, head repository,
 # head SHA and creation time.
 name: fullsend-fork-pr
+# The label signal can only suppress dispatch. The trusted workflow verifies
+# the repository, commit and current pause through the API.
+run-name: ${{ github.event.action == 'labeled' && 'fullsend-fork-label' || 'fullsend-fork-pr' }}
 
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, closed]
+    types: [opened, synchronize, ready_for_review, closed, labeled]
 
 permissions: {}
 
@@ -28,7 +31,10 @@ jobs:
   fork-pr:
     # Fork pull requests only: same-repository pull requests go through the
     # shim directly.
-    if: github.event.pull_request.head.repo.id != github.repository_id
+    if: >-
+      github.event.pull_request.head.repo.id != github.repository_id &&
+      (github.event.action != 'labeled' ||
+       (vars.FULLSEND_REVIEW_GATE == 'true' && github.event.label.name == 'fs:review:pause'))
     # A GitHub-hosted runner, not the repository's configured runner: the
     # fork controls the copy of this file that runs, so a self-hosted
     # runner here would run fork-chosen steps on it. The job only echoes.

@@ -447,6 +447,27 @@ func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo stri
 	return nil
 }
 
+// RemoveMergeRequestLabel removes one MR label atomically. Never replace
+// the entire label list, which could discard concurrent changes.
+func (c *LiveClient) RemoveMergeRequestLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	if label == "" || strings.Contains(label, ",") {
+		return errors.New("expected one merge request label")
+	}
+	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"remove_labels": label})
+	if err != nil {
+		return fmt.Errorf("remove label from merge request !%d: %w", number, err)
+	}
+	var mr struct{ Labels []string }
+	if err := decodeJSON(resp, &mr); err != nil {
+		return fmt.Errorf("verify label removal on !%d: %w", number, err)
+	}
+	if mr.Labels == nil || slices.Contains(mr.Labels, label) {
+		return fmt.Errorf("cannot confirm removal of %q on !%d", label, number)
+	}
+	return nil
+}
+
 // MergeChangeProposal merges a merge request by its IID.
 func (c *LiveClient) MergeChangeProposal(ctx context.Context, owner, repo string, number int) error {
 	path := fmt.Sprintf("/projects/%s/merge_requests/%d/merge", projectPath(owner, repo), number)

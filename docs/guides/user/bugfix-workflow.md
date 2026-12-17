@@ -113,7 +113,15 @@ The review stage runs N independent review agents in parallel. One is randomly s
 - **Unanimous rework:** All reviewers agree changes are needed. The [fix agent](../../agents/fix.md) triggers automatically, reads the consolidated review body, and pushes fixes to the existing PR. After the fix, a new review round begins.
 - **Split or conflicting:** Reviewers disagree, or there are conflicting security assessments. Label `fs:review:manual-review` is applied. A human must decide.
 
-Every push that changes the effective diff of a GitHub PR in the review stage triggers a new review round. A GitHub synchronize event whose complete effective diff is unchanged from the previous approved review is skipped; use `/fs-review` to force a review. Reviews run normally when the prior hash or review cannot be verified, the file listing or tree metadata is incomplete/truncated, or a file has no representable patch. The `fs:review:ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
+With the default settings, unless `fs:review:pause` is set, a push that changes
+the effective diff of a GitHub PR in the review stage triggers a new review
+round. A GitHub synchronize event whose complete effective diff is unchanged
+from the previous approved review is skipped. Use `/fs-review` to force a
+review. Reviews run normally when the prior hash or review cannot be verified,
+the file listing or tree metadata is incomplete/truncated, or a file has no
+representable patch. The `fs:review:ready-for-merge` label is scoped to the PR
+head SHA at the time of review — it is cleared and re-evaluated on each new
+round.
 
 ## The stages in detail
 
@@ -154,7 +162,18 @@ The review swarm:
 2. **One coordinator** (randomly selected) collects verdicts and posts a consolidated comment.
 3. **Outcome** is applied as a label (`fs:review:ready-for-merge` or `fs:review:manual-review`) or triggers the [fix agent](../../agents/fix.md) (rework).
 
-Re-review happens automatically when a push changes the effective GitHub PR diff. Unchanged, complete synchronize diffs are skipped; `/fs-review` forces a fresh review. GitLab synchronized merge requests continue to use the poller’s existing review behavior. The `fs:review:ready-for-merge` label is scoped to the PR head SHA at the time of review — it is cleared and re-evaluated on each new round.
+Use `/fs-review-stop` to pause automatic reviews on this PR and
+`/fs-review-resume` to restart them. Use `/fs-review` for a one-off review
+during a pause. If your team enables `FULLSEND_REVIEW_GATE` and requires the
+[current review check](../../agents/review.md#requiring-a-current-review-on-github),
+resume and get a review of the latest commit before merging.
+
+Re-review happens automatically on an unpaused PR when a push changes the
+effective GitHub PR diff. With the default settings, unchanged, complete
+synchronize diffs are skipped. Use `/fs-review` to force a fresh review. GitLab
+synchronized merge requests continue to use the poller’s existing review
+behavior. The `fs:review:ready-for-merge` label is scoped to the PR head SHA at
+the time of review — it is cleared and re-evaluated on each new round.
 
 ### Stage 4: Fix
 
@@ -195,7 +214,8 @@ actor has Developer access.
 
 ### Stopping automation
 
-- Remove the triggering label (`fs:code:ready`) to prevent the next stage from starting. Note: review is triggered automatically by PR events (`pull_request`), so closing the PR is the way to stop review dispatch.
+- Remove the triggering label (`fs:code:ready`) to prevent the next stage from
+  starting. To pause automatic review on an open PR, apply `fs:review:pause`.
 - Close the issue. Agents don't act on closed issues (except `/fs-triage` which explicitly reopens).
 
 ### Restarting a stage

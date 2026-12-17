@@ -131,6 +131,9 @@ type agentRunRecord struct {
 	// bot's changes-requested marker) rather than a human's /fs-<stage>
 	// command. A retry of a bot-triggered fix honours the fix kill switch.
 	BotTriggered bool `json:"bot,omitempty"`
+	// AutomaticReview distinguishes MR opens and pushes from explicit
+	// requests. Older records have no origin, so keep their retry behavior.
+	AutomaticReview bool `json:"automatic_review,omitempty"`
 }
 
 // target is the record's resource key, as resourceKey builds it.
@@ -368,8 +371,8 @@ func isStageCommand(body, cmd string) bool {
 
 // agentRunSuperseded returns why r's attempt is no longer current, or "" if
 // it still is: the target is no longer open, the merge request has a new
-// head, a bot-triggered fix run's merge request carries the fix kill-switch
-// label, or someone other than the poller posted a newer /fs-<stage> command
+// head, a stop label suppresses this automatic run, or someone other
+// than the poller posted a newer /fs-<stage> command
 // (dispatched by the other poll mode or the webhook driver, which keep
 // their own records). A command counts only when authorized confirms its
 // author may run the stage, as routing would, so a commenter whose command
@@ -384,6 +387,11 @@ func agentRunSuperseded(r agentRunRecord, t agentRunTarget, botUserID int, autho
 	}
 	if r.MR && r.SHA != "" && t.SHA != "" && t.SHA != r.SHA {
 		return "the merge request has a new head commit", nil
+	}
+	// Retry dispatch bypasses the router. An MR can be paused while
+	// the original pipeline is waiting for a runner or during backoff.
+	if r.AutomaticReview && slices.Contains(t.Labels, dispatch.ReviewPauseLabel) {
+		return "the " + dispatch.ReviewPauseLabel + " label is set", nil
 	}
 	// The router checks both stop spellings before a bot-triggered fix
 	// dispatch. Retries skip the router, so check both spellings here.
@@ -473,6 +481,8 @@ func (p *Poller) recordAgentRun(stage string, event RoutableEvent, ne *dispatch.
 		DispatchedAt: p.clock().Unix(),
 		Variables:    maps.Clone(variables),
 		BotTriggered: p.isBotEvent(event),
+		AutomaticReview: stage == "review" && event.Type == "mr_event" &&
+			(event.Action == "opened" || event.Action == "synchronized"),
 	}
 	if r.MR {
 		r.SHA = event.HeadSHA

@@ -214,7 +214,7 @@ func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events [
 				log.Printf("  skipping %s (already dispatched per %s)", dispatchKey, branch)
 				continue
 			}
-			entityKey := stage + ":" + resourceKey(event)
+			entityKey := dispatchEntityKey(stage, eventKey, event)
 			if dispatchedEntities[entityKey] {
 				// Satisfied by a successful dispatch of the same stage and
 				// entity earlier in this payload. Record this event's own

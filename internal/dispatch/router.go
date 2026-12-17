@@ -13,6 +13,17 @@ import (
 // GitLab note posting, poller retention, and routing stay in lockstep.
 const changesRequestedMarker = forge.ChangesRequestedMarker
 
+// ReviewPauseLabel pauses automatic review on open and push. Explicit
+// review requests (a queue label or /fs-review) still route normally.
+const ReviewPauseLabel = "fs:review:pause"
+
+// ReviewStopStage and ReviewResumeStage change one MR's automatic review
+// policy. Neither is a pipeline stage.
+const (
+	ReviewStopStage   = "review-stop"
+	ReviewResumeStage = "review-resume"
+)
+
 // NoFixLabel suppresses bot-triggered fix dispatch, matching GitHub's
 // check-fix-eligibility.sh. Applied by /fs-fix-stop; see docs/agents/fix.md.
 const NoFixLabel = "fs:fix:no-fix"
@@ -50,6 +61,7 @@ func ControlLabels() []string {
 		LegacyNoFixLabel, NoFixLabel,
 		legacyFixOptInLabel, fixOptInLabel,
 		legacySkipTriageLabel, skipTriageLabel,
+		ReviewPauseLabel,
 	}
 }
 
@@ -179,6 +191,22 @@ func (r *HarnessRouter) routeSlashCommand(event *NormalizedEvent, cmd string) ([
 	stage := strings.ToLower(strings.TrimPrefix(cmd, "/fs-"))
 	if stage == "" {
 		return nil, "empty /fs- command"
+	}
+
+	// Reserve these names even on repositories with custom agents. The author
+	// exception authorizes changing the label only, never an agent run.
+	if stage == ReviewStopStage || stage == ReviewResumeStage {
+		if event.Entity.Kind != "change_proposal" || event.Actor.Kind != "human" ||
+			event.Transition.Comment.Body != "/fs-"+stage {
+			return nil, "review controls require an exact, human-authored MR command"
+		}
+		if !event.Actor.IsEntityAuthor && !HasRole(event.Actor.Role, "write") {
+			return nil, "review controls require MR authorship or write access"
+		}
+		if stage == ReviewResumeStage && !r.validAgents["review"] {
+			return nil, "review is not installed"
+		}
+		return []string{stage}, ""
 	}
 
 	// /fs-fix-stop is a control command, not an agent: the poller applies
@@ -331,10 +359,7 @@ func (r *HarnessRouter) routeOpened(event *NormalizedEvent) ([]string, string) {
 		}
 		return nil, "opened: agent \"triage\" is not installed"
 	case "change_proposal":
-		if r.validAgents["review"] {
-			return []string{"review"}, ""
-		}
-		return nil, "opened: agent \"review\" is not installed"
+		return r.routeAutomaticReview(event)
 	}
 	return nil, fmt.Sprintf("opened %s is not routed", event.Entity.Kind)
 }
@@ -354,10 +379,17 @@ func (r *HarnessRouter) routeSynchronized(event *NormalizedEvent) ([]string, str
 	if isForkOrUnknown(event.State) {
 		return nil, "push to fork or unknown-origin merge request is not reviewed automatically (use /fs-review)"
 	}
-	if r.validAgents["review"] {
-		return []string{"review"}, ""
+	return r.routeAutomaticReview(event)
+}
+
+func (r *HarnessRouter) routeAutomaticReview(event *NormalizedEvent) ([]string, string) {
+	if !r.validAgents["review"] {
+		return nil, event.Transition.Kind + ": agent \"review\" is not installed"
 	}
-	return nil, "synchronized: agent \"review\" is not installed"
+	if slices.Contains(event.State.Labels, ReviewPauseLabel) {
+		return nil, event.Transition.Kind + ": " + ReviewPauseLabel + " label is set"
+	}
+	return []string{"review"}, ""
 }
 
 // isForkOrUnknown reports whether the event's change proposal state

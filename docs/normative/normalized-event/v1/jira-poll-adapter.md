@@ -140,8 +140,8 @@ than depending on either.
   without the field is treated. The
   dispatch door bounds their JSON to 1024 bytes, like the
   [GitLab dispatch payload](README.md#gitlab-dispatch-payload). Fitting
-  lists stay unchanged. Overflow reserves the finite set of exact fix
-  stop/opt-in and triage-skip controls, including legacy aliases, plus the
+  lists stay unchanged. Overflow reserves `fs:review:pause`, the exact fix
+  stop/opt-in and triage-skip controls (including legacy aliases), and the
   smallest valid fix budget across both spellings. Other valid budgets,
   then an ordinary-label prefix, fill the remaining space; retained labels
   keep their input order. Arbitrary `fs:*` labels get no reservation,

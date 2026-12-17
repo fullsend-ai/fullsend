@@ -129,6 +129,10 @@ func (f *fakeGitLabAPI) GetMemberAccessLevel(ctx context.Context, owner, repo st
 	return 0, forge.ErrNotFound
 }
 
+func (f *fakeGitLabAPI) RemoveMergeRequestLabel(context.Context, string, string, int, string) error {
+	return forge.ErrNotSupported
+}
+
 // AddMergeRequestLabels and CreateMergeRequestNote are no-ops: the Jira
 // transport scenarios exercise dispatch, not the /fs-fix-stop control
 // action.

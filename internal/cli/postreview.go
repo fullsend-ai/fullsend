@@ -513,10 +513,8 @@ func pullRequestDiffHashFromDiffs(diffs []forge.PullRequestFileDiff, err error) 
 //   - REQUEST_CHANGES: includes a link to the review comment (API
 //     requires a non-empty body for this event); when inline comments
 //     are attached, the body references them instead
-//   - COMMENT: skipped when no inline-eligible findings exist (the
-//     review comment already covers it); when inline comments are present, a
-//     COMMENT review is submitted with a body linking to the review
-//     comment so findings appear on the relevant code lines
+//   - COMMENT: links to the review comment when there are inline findings
+//     or GitHub needs a commit-bound review for the opt-in gate.
 func submitFormalReview(ctx context.Context, client forge.Client, owner, repo string, pr int, action, commitSHA, commentURL string, findings []ReviewFinding, dryRun bool, printer *ui.Printer) error {
 	return submitFormalReviewWithDiffs(ctx, client, owner, repo, pr, action, commitSHA, commentURL, findings, dryRun, printer, nil)
 }
@@ -596,11 +594,11 @@ func submitFormalReviewWithDiffs(ctx context.Context, client forge.Client, owner
 		postFileLevelComments(ctx, client, owner, repo, pr, commitSHA, fileLevelComments, printer)
 	}
 
-	// COMMENT verdicts skip the formal review unless there are inline-
-	// eligible findings worth attaching. When inline comments exist,
-	// a COMMENT review is submitted so the findings appear on the
-	// relevant code lines.
-	if event == "COMMENT" && len(inlineComments) == 0 {
+	// A plain issue comment carries no commit ID. With the GitHub gate on,
+	// submit a COMMENT on the reviewed head even when every finding was
+	// filtered out. Never let an unpinned comment certify a newer head.
+	gatedComment := os.Getenv("FULLSEND_REVIEW_GATE") == "true" && commitSHA != ""
+	if event == "COMMENT" && len(inlineComments) == 0 && !gatedComment {
 		// There is no replacement formal review to succeed, so remove stale
 		// approvals after the review comment has been prepared.
 		dismissStaleApprovals(ctx, client, owner, repo, pr, user, priorReviews, printer)
@@ -609,7 +607,7 @@ func submitFormalReviewWithDiffs(ctx context.Context, client forge.Client, owner
 	}
 
 	var reviewBody string
-	if event == "REQUEST_CHANGES" || (event == "COMMENT" && len(inlineComments) > 0) {
+	if event == "REQUEST_CHANGES" || event == "COMMENT" {
 		reviewBody = "See the review comment above for full details."
 		if commentURL != "" {
 			reviewBody = fmt.Sprintf("See the [review comment](%s) for full details.", commentURL)
