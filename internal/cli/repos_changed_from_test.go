@@ -208,6 +208,29 @@ func TestRunReposInstall_ChangedFromGlobListingError(t *testing.T) {
 // resolve: the selection error is returned only after containment ran, and
 // no installation stage runs.
 func TestRunReposInstall_ChangedFromListingErrorStillContainsResolvedGitLabRepos(t *testing.T) {
+	tests := []struct {
+		name       string
+		repoFilter []string
+	}{
+		{name: "no positional selector"},
+		{name: "positional glob and explicit repository", repoFilter: []string{"tools/*", "group/project"}},
+		{name: "explicit repository and positional glob", repoFilter: []string{"group/project", "tools/*"}},
+	}
+	for _, tt := range tests {
+		for _, dryRun := range []bool{false, true} {
+			name := tt.name
+			if dryRun {
+				name += " dry run"
+			}
+			t.Run(name, func(t *testing.T) {
+				testChangedFromListingErrorContainsResolvedGitLabRepos(t, tt.repoFilter, dryRun)
+			})
+		}
+	}
+}
+
+func testChangedFromListingErrorContainsResolvedGitLabRepos(t *testing.T, repoFilter []string, dryRun bool) {
+	t.Helper()
 	const manifestYAML = `version: 1
 defaults:
   inference:
@@ -231,6 +254,8 @@ gitlab:
 
 	opts := gitlabInstallOpts(afterPath, fc)
 	opts.changedFrom = beforePath
+	opts.repoFilter = repoFilter
+	opts.dryRun = dryRun
 	var contained []string
 	opts.testContainTriggerAccount = func(_ context.Context, _ forge.Client, owner, repo string) error {
 		contained = append(contained, owner+"/"+repo)

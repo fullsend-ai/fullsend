@@ -772,18 +772,27 @@ func selectDeclaredRepos(m *Manifest, repos []ResolvedRepo, filter []string) ([]
 	return selected, nil
 }
 
+// GlobExpansionError reports that the glob entries of a manifest could not be
+// expanded against the forge while validating a selection. It says nothing
+// about whether any selector matches a declared repository.
+type GlobExpansionError struct{ Err error }
+
+func (e *GlobExpansionError) Error() string { return e.Err.Error() }
+func (e *GlobExpansionError) Unwrap() error { return e.Err }
+
 // RequireDeclaredSelections fails when any selector in filter matches no
 // repository declared by the manifest (an explicit entry, a repository a
 // glob entry covers, or a glob that matches at least one such repository).
 // It only reads from the forge (glob expansion), so repos install runs it
-// before any manifest or forge write.
+// before any manifest or forge write. A failure to expand the globs, as
+// opposed to a selector that matches nothing, is a *GlobExpansionError.
 func RequireDeclaredSelections(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter []string) error {
 	if len(filter) == 0 {
 		return nil
 	}
 	expanded, err := m.ExpandGlobsFor(ctx, clients, filter)
 	if err != nil {
-		return fmt.Errorf("expanding globs: %w", err)
+		return &GlobExpansionError{Err: fmt.Errorf("expanding globs: %w", err)}
 	}
 	_, err = selectDeclaredRepos(m, expanded, filter)
 	return err

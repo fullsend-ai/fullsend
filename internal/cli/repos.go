@@ -2161,8 +2161,9 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 // manifest first as install checks it. It returns nil, after saying so,
 // when nothing changed: install then ends with no forge call.
 //
-// A glob listing that fails while some changed repositories did resolve
-// does not fail the selection: the narrowed opts come back with the failure
+// A glob listing that fails while some changed repositories did resolve, in
+// the positional-selector validation or the changed selection itself, does
+// not fail the selection: the narrowed opts come back with the failure
 // as heldErr, which the caller returns only after containment-only recovery
 // has run for the resolved repositories, as it does for selectionMatchErr.
 // Any other error comes back as err with no selection.
@@ -2187,10 +2188,20 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	// install rejects. Resolve glob selectors against the manifest first,
 	// before any narrowing or the empty-selection success. Explicit
 	// selectors were just checked locally, so they need no forge call.
+	//
+	// A failure to expand the globs is not a validation result: it is held, like
+	// a changed-selection listing failure, so containment-only recovery can
+	// still run for the changed repositories that resolve without a listing. A
+	// selector that matches nothing still fails here.
+	var expansionErr error
 	for _, s := range sel.Rest {
 		if strings.ContainsAny(s, "*?[") {
 			if err := repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest); err != nil {
-				return nil, nil, err
+				var expErr *repos.GlobExpansionError
+				if !errors.As(err, &expErr) {
+					return nil, nil, err
+				}
+				expansionErr = err
 			}
 			break
 		}
@@ -2200,9 +2211,18 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	if err != nil {
 		err = fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
 		if !errors.As(err, &listErr) || len(selected) == 0 {
+			if expansionErr != nil && errors.As(err, &listErr) {
+				return nil, nil, errors.Join(expansionErr, err)
+			}
 			return nil, nil, err
 		}
 		heldErr = err
+	}
+	if expansionErr != nil {
+		if len(selected) == 0 {
+			return nil, nil, expansionErr
+		}
+		heldErr = errors.Join(expansionErr, heldErr)
 	}
 	if len(selected) == 0 {
 		printer.StepDone(fmt.Sprintf("No repository configuration changed since %s; nothing to install", opts.changedFrom))
