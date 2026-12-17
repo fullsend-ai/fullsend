@@ -444,7 +444,8 @@ func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerNam
 
 // forgeIssueURLProject extracts the repository or project path from an
 // issue's web URL: https://host/owner/repo/issues/7 for GitHub and
-// https://host/group/sub/project/-/issues/7 for GitLab. The path of the
+// https://host/group/sub/project/-/issues/7 or .../-/work_items/7 for GitLab,
+// which reports the second form for ordinary issues too. The path of the
 // instance's base URL (a GitLab relative URL root) is not part of the
 // project and is removed first. For GitLab the instance URL is resolved the
 // way the client resolves it: the connection's base URL, else
@@ -454,11 +455,10 @@ func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 	if err != nil || u.Host == "" {
 		return "", false
 	}
-	marker := "/issues/"
+	i := strings.LastIndex(u.Path, "/issues/")
 	if trackerName == trackerGitLab {
-		marker = "/-/issues/"
+		i = max(strings.LastIndex(u.Path, "/-/issues/"), strings.LastIndex(u.Path, "/-/work_items/"))
 	}
-	i := strings.LastIndex(u.Path, marker)
 	if i < 0 {
 		return "", false
 	}
