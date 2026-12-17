@@ -40,7 +40,10 @@ import (
 // would select.
 const reviewMarkerStem = marker.Opener + "review-agent"
 
-const reviewMarker = reviewMarkerStem + " -->"
+// reviewMarker is assembled from the shared grammar's closer
+// (marker.Closer) rather than a literal, so the review marker's
+// delimiters cannot drift from the family it belongs to.
+const reviewMarker = reviewMarkerStem + marker.Closer
 
 // reviewNoticeMarker marks stale-head and failure notices. It is
 // deliberately distinct from reviewMarker: the prior-review fetchers
