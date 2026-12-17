@@ -105,7 +105,7 @@ func TestBuildUpdateBody(t *testing.T) {
 			}},
 			contains: []string{
 				"- `.fullsend/config.yaml`: changed\n",
-				"- `.github/workflows/new.yml`: added\n",
+				"- `.github/workflows/new.yml`: added; triggers: added `push`\n",
 				"- `.github/workflows/old.yml`: removed\n",
 				"Keys that change in `.fullsend/config.yaml`:\n\n" +
 					"- `agents[review]` (added)\n- `model` (added)\n- `roles` (removed)\n- `runtime` (changed)\n",
@@ -188,6 +188,90 @@ func TestBuildUpdateBody(t *testing.T) {
 			assert.Equal(t, body, again)
 		})
 	}
+}
+
+func TestBuildUpdateBody_AddedAndRemovedWorkflowDetails(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.FileContents = map[string][]byte{
+		"acme/widget/.github/workflows/old.yml": []byte("name: old\non:\n  schedule:\n    - cron: '0 0 * * *'\n" +
+			"permissions:\n  contents: write\njobs:\n  j:\n    permissions:\n      id-token: write\n"),
+	}
+	body := buildUpdateBody(context.Background(), fc, "acme", "widget", "", "", ScaffoldChanges{
+		Files: []forge.TreeFile{
+			treeFile(".github/workflows/new.yml", "name: new\non: [push, issue_comment]\npermissions:\n  contents: read\n"),
+			{Path: ".github/workflows/old.yml", Delete: true},
+		},
+	})
+	assert.Contains(t, body, "- `.github/workflows/new.yml`: added; triggers: added `issue_comment`, `push`; "+
+		"permissions: added `contents: read`\n")
+	assert.Contains(t, body, "- `.github/workflows/old.yml`: removed; triggers: removed `schedule`; "+
+		"permissions: removed `contents: write`, `id-token: write (job j)`\n")
+}
+
+func TestOnlyPinMoves(t *testing.T) {
+	const sha1 = "0123456789abcdef0123456789abcdef01234567"
+	const sha2 = "89abcdef0123456789abcdef0123456789abcdef"
+	shim := func(sha, ver string) string {
+		return "uses: fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@" + sha + "  # " + ver + "\n"
+	}
+	wf := ".github/workflows/fullsend.yaml"
+
+	assert.True(t, onlyPinMoves(wf, []byte(shim(sha1, "v0.25.0")), []byte(shim(sha2, "v0.26.0"))))
+	assert.True(t, onlyPinMoves(wf, []byte("uses: fullsend-ai/fullsend/.github/workflows/a.yml@v0.25.0\n"),
+		[]byte("uses: fullsend-ai/fullsend/.github/workflows/a.yml@v0.26.0\n")))
+
+	// A version-valued trigger filter is not a pin.
+	assert.False(t, onlyPinMoves(wf, []byte("on:\n  push:\n    tags: [v1.0.0]\n"),
+		[]byte("on:\n  push:\n    tags: [v2.0.0]\n")))
+	// Neither is a third-party action pin, even beside a fullsend pin move.
+	assert.False(t, onlyPinMoves(wf,
+		[]byte(shim(sha1, "v0.25.0")+"uses: actions/checkout@"+sha1+"\n"),
+		[]byte(shim(sha2, "v0.26.0")+"uses: actions/checkout@"+sha2+"\n")))
+	// GitLab ref: lines count only in the pipeline wrapper.
+	gl := ".gitlab/ci/fullsend-pipeline.yml"
+	assert.True(t, onlyPinMoves(gl, []byte("# fullsend-ref: "+sha1+" (v0.25.0)\n"),
+		[]byte("# fullsend-ref: "+sha2+" (v0.26.0)\n")))
+	assert.False(t, onlyPinMoves(wf, []byte("ref: "+sha1+"\n"), []byte("ref: "+sha2+"\n")))
+}
+
+func TestBuildUpdateBody_TriggerVersionChangeIsListed(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.FileContents = map[string][]byte{
+		"acme/widget/.github/workflows/release.yml": []byte("on:\n  push:\n    tags: [v1.0.0]\n"),
+	}
+	body := buildUpdateBody(context.Background(), fc, "acme", "widget", "", "", ScaffoldChanges{
+		Files: []forge.TreeFile{treeFile(".github/workflows/release.yml", "on:\n  push:\n    tags: [v2.0.0]\n")},
+	})
+	assert.Contains(t, body, "- `.github/workflows/release.yml`: changed; triggers: changed `push`\n")
+	assert.NotContains(t, body, "only moves the fullsend pin")
+}
+
+func TestInlineCode(t *testing.T) {
+	assert.Equal(t, "`a.b`", inlineCode("a.b"))
+	assert.Equal(t, "``a`b``", inlineCode("a`b"))
+	assert.Equal(t, "`` `x` ``", inlineCode("`x`"))
+	assert.Equal(t, "`a # h b`", inlineCode("a\n# h\rb"))
+	assert.Equal(t, "`a b`", inlineCode("a\u2028b"))
+}
+
+func TestBuildUpdateBody_EscapesRepositoryContent(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.FileContents = map[string][]byte{
+		"acme/widget/.fullsend/config.yaml": []byte("version: 1\n"),
+	}
+	cfg := "version: 1\n\"evil`\\n# Heading\": true\n"
+	body := buildUpdateBody(context.Background(), fc, "acme", "widget", "", "", ScaffoldChanges{
+		Files: []forge.TreeFile{
+			treeFile(".fullsend/config.yaml", cfg),
+			treeFile(".github/workflows/we`ird.yml", "name: x\n"),
+		},
+		Actions: []ComponentAction{{Component: "var:A`B\n## Injected", Action: "add"}},
+	})
+	assert.Contains(t, body, "- ``evil` # Heading`` (added)\n")
+	assert.Contains(t, body, "- ``.github/workflows/we`ird.yml``: added\n")
+	assert.Contains(t, body, "- Variables: ``A`B ## Injected``\n")
+	assert.NotContains(t, body, "\n## Injected")
+	assert.NotContains(t, body, "\n# Heading")
 }
 
 func TestBuildUpdateBody_UnreadableInstalledFile(t *testing.T) {

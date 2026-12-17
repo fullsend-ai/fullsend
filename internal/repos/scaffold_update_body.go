@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -61,13 +61,9 @@ const fullsendConfigPath = ".fullsend/config.yaml"
 // permissions the update body compares.
 const githubWorkflowDir = ".github/workflows/"
 
-// pinSHAPattern and pinVersionPattern match the commit SHAs and release
-// tags that a fullsend pin writes into scaffold files. A file that differs
-// from the installed one only in these is a pin move.
-var (
-	pinSHAPattern     = regexp.MustCompile(`\b[0-9a-f]{40}\b`)
-	pinVersionPattern = regexp.MustCompile(`\bv\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`)
-)
+// pinPlaceholder replaces a fullsend pin when two versions of a file are
+// compared.
+const pinPlaceholder = "<pin>"
 
 // buildUpdateBody returns the PR body for a change to an existing
 // installation. It is built from what the run computed, without a model:
@@ -176,34 +172,48 @@ func summarizeScaffoldFiles(ctx context.Context, client forge.Client, owner, rep
 	var s scaffoldFileSummary
 	for _, f := range sorted {
 		if f.Delete {
-			s.lines = append(s.lines, fmt.Sprintf("`%s`: removed", f.Path))
+			line := inlineCode(f.Path) + ": removed"
+			if isGitHubWorkflow(f.Path) {
+				if prev, err := client.GetFileContent(ctx, owner, repo, f.Path); err == nil {
+					if detail := workflowChanges(prev, nil); detail != "" {
+						line += "; " + detail
+					}
+				}
+			}
+			s.lines = append(s.lines, line)
 			continue
 		}
 		next, err := f.Bytes()
 		if err != nil {
-			s.lines = append(s.lines, fmt.Sprintf("`%s`: added or changed", f.Path))
+			s.lines = append(s.lines, inlineCode(f.Path)+": added or changed")
 			continue
 		}
 		prev, err := client.GetFileContent(ctx, owner, repo, f.Path)
 		switch {
 		case errors.Is(err, forge.ErrNotFound):
-			s.lines = append(s.lines, fmt.Sprintf("`%s`: added", f.Path))
+			line := inlineCode(f.Path) + ": added"
+			if isGitHubWorkflow(f.Path) {
+				if detail := workflowChanges(nil, next); detail != "" {
+					line += "; " + detail
+				}
+			}
+			s.lines = append(s.lines, line)
 			if f.Path == fullsendConfigPath {
 				s.config = configKeyChanges(nil, next)
 			}
 			continue
 		case err != nil:
-			s.lines = append(s.lines, fmt.Sprintf("`%s`: added or changed", f.Path))
+			s.lines = append(s.lines, inlineCode(f.Path)+": added or changed")
 			continue
 		}
 		if string(prev) == string(next) {
 			continue
 		}
-		if f.Path != fullsendConfigPath && onlyPinMoves(prev, next) {
+		if f.Path != fullsendConfigPath && onlyPinMoves(f.Path, prev, next) {
 			s.pinOnly++
 			continue
 		}
-		line := fmt.Sprintf("`%s`: changed", f.Path)
+		line := inlineCode(f.Path) + ": changed"
 		if isGitHubWorkflow(f.Path) {
 			if detail := workflowChanges(prev, next); detail != "" {
 				line += "; " + detail
@@ -219,13 +229,22 @@ func summarizeScaffoldFiles(ctx context.Context, client forge.Client, owner, rep
 
 // onlyPinMoves reports whether prev and next differ only in the commit
 // SHAs and release tags of a fullsend pin.
-func onlyPinMoves(prev, next []byte) bool {
-	return normalizePins(prev) == normalizePins(next)
+func onlyPinMoves(path string, prev, next []byte) bool {
+	return normalizePins(path, prev) == normalizePins(path, next)
 }
 
-func normalizePins(content []byte) string {
-	out := pinSHAPattern.ReplaceAllString(string(content), "<sha>")
-	return pinVersionPattern.ReplaceAllString(out, "<version>")
+// normalizePins replaces the fullsend pins in content with a placeholder.
+// Only recognized pin locations are touched: the @ref of a fullsend
+// reusable-workflow uses: line, with its trailing version comment, and,
+// in the GitLab pipeline wrapper, the ref: lines. A SHA or version
+// anywhere else (an on.push.tags filter, a third-party action pin) is
+// left as written, so changing it is a real change.
+func normalizePins(path string, content []byte) string {
+	out := ghShimRefPattern.ReplaceAllString(string(content), "${1}"+pinPlaceholder)
+	if path == fullsendPipelineInclude {
+		out = glShimRefPattern.ReplaceAllString(out, "${1}"+pinPlaceholder)
+	}
+	return out
 }
 
 func isGitHubWorkflow(path string) bool {
@@ -234,8 +253,10 @@ func isGitHubWorkflow(path string) bool {
 }
 
 // workflowChanges describes the changes to a workflow's on: triggers and
-// its permissions: (top-level and per job). It returns "" when neither
-// changes or either version does not parse.
+// its permissions: (top-level and per job). A nil prev or next stands for
+// an empty workflow, so an added or removed file reports everything it
+// adds or removes. It returns "" when neither changes or either version
+// does not parse.
 func workflowChanges(prev, next []byte) string {
 	var oldDoc, newDoc map[string]any
 	if yaml.Unmarshal(prev, &oldDoc) != nil || yaml.Unmarshal(next, &newDoc) != nil {
@@ -346,9 +367,9 @@ func diffConfigValue(path string, prev, next any, out *[]string) {
 				nv, inNext := nextMap[k]
 				switch {
 				case !inPrev:
-					*out = append(*out, fmt.Sprintf("`%s` (added)", child))
+					*out = append(*out, inlineCode(child)+" (added)")
 				case !inNext:
-					*out = append(*out, fmt.Sprintf("`%s` (removed)", child))
+					*out = append(*out, inlineCode(child)+" (removed)")
 				default:
 					diffConfigValue(child, pv, nv, out)
 				}
@@ -364,9 +385,9 @@ func diffConfigValue(path string, prev, next any, out *[]string) {
 				nv, inNext := nextNamed[name]
 				switch {
 				case !inPrev:
-					*out = append(*out, fmt.Sprintf("`%s` (added)", child))
+					*out = append(*out, inlineCode(child)+" (added)")
 				case !inNext:
-					*out = append(*out, fmt.Sprintf("`%s` (removed)", child))
+					*out = append(*out, inlineCode(child)+" (removed)")
 				default:
 					diffConfigValue(child, pv, nv, out)
 				}
@@ -375,7 +396,7 @@ func diffConfigValue(path string, prev, next any, out *[]string) {
 		}
 	}
 	if !reflect.DeepEqual(prev, next) && path != "" {
-		*out = append(*out, fmt.Sprintf("`%s` (changed)", path))
+		*out = append(*out, inlineCode(path)+" (changed)")
 	}
 }
 
@@ -472,9 +493,36 @@ func setDiff(prev, next []string) (added, removed []string) {
 func codeList(items []string) string {
 	quoted := make([]string, len(items))
 	for i, it := range items {
-		quoted[i] = "`" + it + "`"
+		quoted[i] = inlineCode(it)
 	}
 	return strings.Join(quoted, ", ")
+}
+
+// inlineCode renders s as a Markdown inline code span that cannot be
+// closed early. Names in the body come from repository content, so line
+// breaks and other control characters become spaces and the delimiter is
+// longer than any run of backticks in s.
+func inlineCode(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+	longest, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", longest+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		s = " " + s + " "
+	}
+	return fence + s + fence
 }
 
 func countNoun(n int, singular, plural string) string {
