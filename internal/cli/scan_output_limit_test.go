@@ -15,9 +15,6 @@ import (
 )
 
 func TestScanOutputFiles_Oversized(t *testing.T) {
-	if testing.Short() {
-		t.Skip("exercises the production size cap")
-	}
 	dir := t.TempDir()
 	oversized := filepath.Join(dir, "a-large.json")
 	// A sparse fixture exercises the production limit without a large buffer.

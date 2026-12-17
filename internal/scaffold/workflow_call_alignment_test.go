@@ -1790,7 +1790,7 @@ func TestActionArtifactScanSnapshot(t *testing.T) {
 	for _, step := range action.Runs.Steps {
 		switch step.ID {
 		case "artifact-snapshot":
-			allocated = strings.Contains(step.Run, `mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.`) &&
+			allocated = strings.Contains(step.Run, `mktemp -d "${RUNNER_TEMP:-/tmp}/fullsend-snapshot.`) &&
 				strings.Contains(step.Run, `echo "dir=${dir}" >> "${GITHUB_OUTPUT}"`)
 		case "run":
 			runUses = allocated && step.Env["FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR"] == dir

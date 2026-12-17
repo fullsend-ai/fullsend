@@ -679,7 +679,7 @@ runs:
       if: inputs.agent != '__install_only__'
       shell: bash
       run: |
-        dir="$(mktemp -d "${RUNNER_TEMP}/fullsend-snapshot.XXXXXX")"
+        dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/fullsend-snapshot.XXXXXX")"
         echo "dir=${dir}" >> "${GITHUB_OUTPUT}"
 
     - name: Run fullsend

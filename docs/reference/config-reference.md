@@ -1646,9 +1646,13 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). CI stages the current run's post-scan snapshot, which excludes later writes. Without a snapshot, CI stages metadata for the current run, if identifiable. Staging rejects eligible full-output files over 256 MiB and leaves no partial artifact on error. This is the default. |
+| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). CI stages the current run's post-scan snapshot, which excludes later writes. Without a snapshot, CI stages metadata for the current run, if identifiable. This is the default. |
 | `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
 | `none` | No artifact is uploaded. The job still succeeds. |
+
+The 256 MiB per-file limit applies to both staged output and allowlisted metadata,
+including metadata staged as a CI fallback. If an eligible file exceeds the
+limit, preparation fails and clears the staging directory.
 
 Under `metadata`:
 

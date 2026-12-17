@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -72,9 +73,8 @@ func TestCollectPostScanSecurityArtifactsKeepsQuietStatusDetail(t *testing.T) {
 
 // TestCollectPostScanSecurityArtifactsAuditChainBranches pins the three branches
 // behind the findings.jsonl guard: a valid chain is reported as verified, a
-// tampered chain fails the run through chainErr, and a verification error is only
-// a warning. The earlier tests use an empty run directory, so os.Stat fails and
-// none of these branches runs — a regression that dropped chainErr would pass.
+// tampered chain and a verification error both fail the run through chainErr.
+// It also covers the guard that rejects a non-regular findings file.
 func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 	download := func(_, _, _ string) error { return errors.New("no sandbox findings") }
 
@@ -121,6 +121,28 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 		}
 		if !strings.Contains(buf.String(), "Audit log verification error") {
 			t.Errorf("%q does not contain %q", buf.String(), "Audit log verification error")
+		}
+	})
+
+	t.Run("verification read error fails the run", func(t *testing.T) {
+		runDir := t.TempDir()
+		// A regular log with a line over VerifyChain's scanner limit passes
+		// the file-type check but produces a verification read error.
+		securityDir := filepath.Join(runDir, "security")
+		if err := os.Mkdir(securityDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(securityDir, "findings.jsonl"), bytes.Repeat([]byte(" "), bufio.MaxScanTokenSize+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
+		var outcome *postScanArtifactsError
+		if !errors.As(err, &outcome) || outcome.chain == nil || outcome.scan != nil {
+			t.Fatalf("error = %v, want a verification error and no scan failure", err)
+		}
+		if !strings.Contains(buf.String(), "Audit log verification error") {
+			t.Errorf("missing verification diagnostic in %q", buf.String())
 		}
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -431,7 +432,9 @@ func TestRunAgent_OpenShellLogOrdering(t *testing.T) {
 	calls := filepath.Join(t.TempDir(), "log-calls")
 	useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
 	base, err := exec.LookPath("openshell")
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	wrapDir := t.TempDir()
 	const fixture = "ghp_FAKEtesttoken000000000000000000000000"
 	wrapper := fmt.Sprintf(`#!/bin/sh
@@ -446,7 +449,9 @@ if [ "$1" = logs ]; then
 fi
 exec %s "$@"
 `, shellQuoteForTest(calls), shellQuoteForTest(milestone), shellQuoteForTest("after validation: "+fixture), shellQuoteForTest(base))
-	require.NoError(t, os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755))
+	if err := os.WriteFile(filepath.Join(wrapDir, "openshell"), []byte(wrapper), 0o755); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	snapshot := newSnapshotTestDir(t)
 	t.Setenv(artifacts.ScanSnapshotEnv, snapshot)
@@ -464,33 +469,61 @@ printf 'new' > post-script.txt
 	// the child environments checked by the validation and post-scripts.
 	other := newSnapshotTestDir(t)
 	envFile := filepath.Join(t.TempDir(), "fixture.env")
-	require.NoError(t, os.WriteFile(envFile, []byte(artifacts.ScanSnapshotEnv+"="+other+"\n"), 0o600))
+	if err := os.WriteFile(envFile, []byte(artifacts.ScanSnapshotEnv+"="+other+"\n"), 0o600); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	err = runAgent(context.Background(), "code", dir, outputBase, repo, fakeSandboxBinary(t),
 		[]string{envFile}, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50},
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
-	assert.Equal(t, []string{"sandbox", "gateway"}, readLines(t, calls))
+	if got, want := readLines(t, calls), []string{"sandbox", "gateway"}; !slices.Equal(got, want) {
+		t.Errorf("got %v; want %v", got, want)
+	}
 	for _, name := range []string{"openshell-sandbox.log", "openshell-gateway.log"} {
 		log, err := os.ReadFile(filepath.Join(runDir, "logs", name))
-		require.NoError(t, err)
-		assert.Contains(t, string(log), "after validation")
-		assert.NotContains(t, string(log), fixture)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(string(log), "after validation") {
+			t.Errorf("got %q; missing substring %q", string(log), "after validation")
+		}
+		if strings.Contains(string(log), fixture) {
+			t.Errorf("got %q; unexpected substring %q", string(log), fixture)
+		}
 	}
 	dest := t.TempDir()
 	level, _, err := runPrepareCmdStderr(t, "--output-dir", outputBase, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-snapshot-dir", snapshot)
-	require.NoError(t, err)
-	assert.Equal(t, "all", level)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := level, "all"; got != want {
+		t.Errorf("got %v; want %v", got, want)
+	}
 	entries, err := os.ReadDir(other)
-	require.NoError(t, err)
-	assert.Empty(t, entries)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected no entries, got %v", entries)
+	}
 	staged := filepath.Join(dest, filepath.Base(runDir))
-	assert.NoFileExists(t, filepath.Join(staged, "post-script.txt"))
-	assert.FileExists(t, filepath.Join(runDir, "post-script.txt"))
+	if _, err := os.Stat(filepath.Join(staged, "post-script.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat %s: expected no file, got %v", filepath.Join(staged, "post-script.txt"), err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "post-script.txt")); err != nil {
+		t.Errorf("stat %s: expected a file, got %v", filepath.Join(runDir, "post-script.txt"), err)
+	}
 	for path, want := range map[string]string{runDir: "after", staged: "before"} {
 		got, err := os.ReadFile(filepath.Join(path, "iteration-1", "output", "note.txt"))
-		require.NoError(t, err)
-		assert.Equal(t, want, string(got))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := string(got), want; got != want {
+			t.Errorf("got %v; want %v", got, want)
+		}
 	}
 }
 
@@ -549,20 +582,38 @@ func TestRunAgent_OutputScanFailureLog(t *testing.T) {
 			if verbosity == "quiet" {
 				cfgPath := filepath.Join(dir, "config.yaml")
 				cfg, err := os.ReadFile(cfgPath)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(cfgPath, append(cfg, []byte("progress:\n  verbosity: quiet\n")...), 0o600))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := os.WriteFile(cfgPath, append(cfg, []byte("progress:\n  verbosity: quiet\n")...), 0o600); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
 			out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
-			require.ErrorIs(t, err, artifacts.ErrOutputFileTooLarge)
-			assert.Contains(t, out, "Output scan failed")
-			assert.NotContains(t, out, filename)
-			assert.NotContains(t, err.Error(), filename)
+			if !errors.Is(err, artifacts.ErrOutputFileTooLarge) {
+				t.Fatalf("error = %v; want cause %v", err, artifacts.ErrOutputFileTooLarge)
+			}
+			if !strings.Contains(out, "Output scan failed") {
+				t.Errorf("got %q; missing substring %q", out, "Output scan failed")
+			}
+			if strings.Contains(out, filename) {
+				t.Errorf("got %q; unexpected substring %q", out, filename)
+			}
+			if strings.Contains(err.Error(), filename) {
+				t.Errorf("got %q; unexpected substring %q", err.Error(), filename)
+			}
 			if verbosity == "full" {
-				assert.Contains(t, err.Error(), "1 file(s) could not be scanned")
+				if !strings.Contains(err.Error(), "1 file(s) could not be scanned") {
+					t.Errorf("got %q; missing substring %q", err.Error(), "1 file(s) could not be scanned")
+				}
 			}
 			var scanErr *outputScanError
-			require.ErrorAs(t, err, &scanErr)
-			assert.Contains(t, scanErr.Error(), filename)
+			if !errors.As(err, &scanErr) {
+				t.Fatalf("error = %v; want type matching %v", err, &scanErr)
+			}
+			if !strings.Contains(scanErr.Error(), filename) {
+				t.Errorf("got %q; missing substring %q", scanErr.Error(), filename)
+			}
 		})
 	}
 }
@@ -586,25 +637,45 @@ func TestRunAgent_MetadataWithoutScan(t *testing.T) {
 				enableValidationLoopSecurity(t, dir)
 				harnessPath := filepath.Join(dir, "harness", "code.yaml")
 				harness, err := os.ReadFile(harnessPath)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(harnessPath, append(harness, []byte("pre_script: scripts/pre.sh\n")...), 0o644))
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "scripts", "pre.sh"), []byte("#!/bin/sh\nexit 2\n"), 0o755))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := os.WriteFile(harnessPath, append(harness, []byte("pre_script: scripts/pre.sh\n")...), 0o644); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "scripts", "pre.sh"), []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
 			snapshot := newSnapshotTestDir(t)
 			t.Setenv(artifacts.ScanSnapshotEnv, snapshot)
 			out, dest := t.TempDir(), t.TempDir()
 			log, err := runValidationLoopAgent(t, dir, out, repo)
 			if tc.failPreScript {
-				require.ErrorContains(t, err, "pre-script")
+				if err == nil || !strings.Contains(err.Error(), "pre-script") {
+					t.Fatalf("error = %v; want substring %q", err, "pre-script")
+				}
 			} else {
-				require.NoError(t, err)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
-			assert.NotContains(t, log, "Running post-agent output scan")
+			if strings.Contains(log, "Running post-agent output scan") {
+				t.Errorf("got %q; unexpected substring %q", log, "Running post-agent output scan")
+			}
 			level, log, err := runPrepareCmdStderr(t, "--output-dir", out, "--artifact-dir", dest, "--fullsend-dir", dir, "--scan-snapshot-dir", snapshot)
-			require.NoError(t, err)
-			assert.Equal(t, "metadata", level)
-			assert.Contains(t, log, "staging metadata only")
-			assert.FileExists(t, filepath.Join(dest, mustRunDir(t, out), telemetry.TelemetryFile))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := level, "metadata"; got != want {
+				t.Errorf("got %v; want %v", got, want)
+			}
+			if !strings.Contains(log, "staging metadata only") {
+				t.Errorf("got %q; missing substring %q", log, "staging metadata only")
+			}
+			if _, err := os.Stat(filepath.Join(dest, mustRunDir(t, out), telemetry.TelemetryFile)); err != nil {
+				t.Errorf("stat staged telemetry: %v", err)
+			}
 		})
 	}
 }
@@ -613,10 +684,16 @@ func enableValidationLoopSecurity(t *testing.T, dir string) {
 	t.Helper()
 	harnessFile := filepath.Join(dir, "harness", "code.yaml")
 	data, err := os.ReadFile(harnessFile)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	const disabled = "security:\n  enabled: false"
-	require.Contains(t, string(data), disabled)
-	require.NoError(t, os.WriteFile(harnessFile, []byte(strings.Replace(string(data), disabled, "security:\n  enabled: true", 1)), 0o644))
+	if !strings.Contains(string(data), disabled) {
+		t.Fatalf("got %q; missing substring %q", string(data), disabled)
+	}
+	if err := os.WriteFile(harnessFile, []byte(strings.Replace(string(data), disabled, "security:\n  enabled: true", 1)), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 }
 
 func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
@@ -624,7 +701,9 @@ func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonUnwritable)
-	require.True(t, ok)
+	if !ok {
+		t.Fatal("missing unwritable output marker")
+	}
 	const result = `{"ok":true}`
 	for _, tc := range []struct {
 		name, selected, final string
@@ -663,36 +742,63 @@ fi
 			enableValidationLoopSecurity(t, dir)
 			out, err := runValidationLoopAgent(t, dir, outputBase, repo)
 			if tc.oversizedIteration != 0 {
-				require.ErrorIs(t, err, artifacts.ErrOutputFileTooLarge)
+				if !errors.Is(err, artifacts.ErrOutputFileTooLarge) {
+					t.Fatalf("error = %v; want cause %v", err, artifacts.ErrOutputFileTooLarge)
+				}
 			} else if !tc.wantPost {
-				require.ErrorIs(t, err, errOutputScanRemovedResult)
+				if !errors.Is(err, errOutputScanRemovedResult) {
+					t.Fatalf("error = %v; want cause %v", err, errOutputScanRemovedResult)
+				}
 			} else {
-				require.NoError(t, err)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
-			require.Equal(t, 2, downloads())
-			require.Contains(t, out, "Validation passed (iteration 1)")
+			if got, want := downloads(), 2; got != want {
+				t.Fatalf("got %v; want %v", got, want)
+			}
+			if !strings.Contains(out, "Validation passed (iteration 1)") {
+				t.Fatalf("got %q; missing substring %q", out, "Validation passed (iteration 1)")
+			}
 			runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
 			final, err := os.ReadFile(filepath.Join(runDir, "iteration-2", "output", "agent-result.json"))
-			require.NoError(t, err)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			if tc.oversizedIteration == 2 {
-				require.JSONEq(t, string(marker), string(final))
+				if !bytes.Equal(bytes.TrimSpace(final), marker) {
+					t.Fatalf("result = %s; want removal marker %s", final, marker)
+				}
 			} else {
-				require.Equal(t, tc.final, string(final))
+				if got, want := string(final), tc.final; got != want {
+					t.Fatalf("got %v; want %v", got, want)
+				}
 			}
 			if tc.wantPost {
-				assert.Equal(t, []string{filepath.Join(runDir, "iteration-1", "output")}, readLines(t, postRecords))
+				if got, want := readLines(t, postRecords), []string{filepath.Join(runDir, "iteration-1", "output")}; !slices.Equal(got, want) {
+					t.Errorf("got %v; want %v", got, want)
+				}
 			} else {
-				assert.NoFileExists(t, postRecords)
+				if _, err := os.Stat(postRecords); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stat %s: expected no file, got %v", postRecords, err)
+				}
 				if tc.oversizedIteration == 1 {
-					assert.Contains(t, out, "the output scan could not redact the result file")
+					if !strings.Contains(out, "the output scan could not redact the result file") {
+						t.Errorf("got %q; missing substring %q", out, "the output scan could not redact the result file")
+					}
 				} else {
-					assert.Contains(t, out, "the output scan removed the result file")
+					if !strings.Contains(out, "the output scan removed the result file") {
+						t.Errorf("got %q; missing substring %q", out, "the output scan removed the result file")
+					}
 				}
 			}
 			trace, err := os.ReadFile(onlyTelemetryFile(t, outputBase))
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantPost && tc.oversizedIteration != 0,
-				bytes.Contains(trace, []byte("fullsend.post_script.completed_after_scan_failure")))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := bytes.Contains(trace, []byte("fullsend.post_script.completed_after_scan_failure")), tc.wantPost && tc.oversizedIteration != 0; got != want {
+				t.Errorf("got %v; want %v", got, want)
+			}
 		})
 	}
 }
@@ -700,7 +806,9 @@ fi
 func TestRunAgent_RemovedResultWithoutValidation(t *testing.T) {
 	repo := newShallowTestRepo(t)
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonSplitPrivateKey)
-	require.True(t, ok)
+	if !ok {
+		t.Fatal("missing split private key marker")
+	}
 	useFakeOpenshellRepoDownloadWithOutput(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/",
 		"/sandbox/workspace/output/result.json", string(marker))
 	posted := filepath.Join(t.TempDir(), "posted")
@@ -708,15 +816,27 @@ func TestRunAgent_RemovedResultWithoutValidation(t *testing.T) {
 	enableValidationLoopSecurity(t, dir)
 	harnessPath := filepath.Join(dir, "harness", "code.yaml")
 	h, err := os.ReadFile(harnessPath)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	harness, _, found := strings.Cut(string(h), "validation_loop:\n")
-	require.True(t, found)
-	require.NoError(t, os.WriteFile(harnessPath, []byte(harness), 0o644))
+	if !found {
+		t.Fatal("validation loop fixture has no validation_loop section")
+	}
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
-	require.ErrorIs(t, err, errOutputScanRemovedResult)
-	assert.Contains(t, out, "Skipping post-script: the output scan removed the result file")
-	assert.NoFileExists(t, posted)
+	if !errors.Is(err, errOutputScanRemovedResult) {
+		t.Fatalf("error = %v; want cause %v", err, errOutputScanRemovedResult)
+	}
+	if !strings.Contains(out, "Skipping post-script: the output scan removed the result file") {
+		t.Errorf("got %q; missing substring %q", out, "Skipping post-script: the output scan removed the result file")
+	}
+	if _, err := os.Stat(posted); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat %s: expected no file, got %v", posted, err)
+	}
 }
 
 // TestRunAgent_RelativeTargetRepoExportsAbsoluteDir proves a relative

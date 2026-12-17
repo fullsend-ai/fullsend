@@ -461,12 +461,44 @@ func TestScanReadContainment(t *testing.T) {
 	}
 }
 
+func TestRemovalAnnotationContract(t *testing.T) {
+	var records [][]byte
+	var wantRecords strings.Builder
+	for _, tc := range []struct{ reason, want string }{
+		{security.RemovalReasonInvalidJSON, "redaction would invalidate JSON"},
+		{security.RemovalReasonCrossRecord, "a secret spanned multiple records"},
+		{security.RemovalReasonUnwritable, "it could not be redacted"},
+		{security.RemovalReasonSplitPrivateKey, "a private key spanned JSON fields"},
+	} {
+		marker, ok := security.OutputRemovalDocument(tc.reason)
+		if !ok {
+			t.Fatalf("no removal marker for %q", tc.reason)
+		}
+		var log bytes.Buffer
+		alertOnOutputRemoval(ui.New(&log), marker)
+		if want := "::error::Output file replaced with a fail-closed marker: " + tc.want + "\n"; log.String() != want {
+			t.Errorf("file annotation = %q; want %q", log.String(), want)
+		}
+		records = append(records, marker, marker)
+		fmt.Fprintf(&wantRecords, "::error::Output record replaced with a fail-closed marker: %s\n", tc.want)
+	}
+	var log bytes.Buffer
+	printer := ui.New(&log)
+	ordinary := []byte(`{"message":"ordinary synthetic content"}`)
+	alertOnOutputRemoval(printer, ordinary)
+	alertOnRecordRemoval(printer, bytes.Join(append(records, ordinary), []byte("\n")))
+	if want := wantRecords.String(); log.String() != want {
+		t.Errorf("record annotations = %q; want %q", log.String(), want)
+	}
+}
+
 func TestScanOutputJSONReviewBody(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, want string
 	}{
 		{"reported assignment", "Changed SCRIBE_SECRET_BACKEND=env", "Changed SCRIBE_SECRET_BACKEND=env"},
 		{"redacted assignment", `Changed API_KEY=fixturevalue123 and kept "quoted text" with ${ENV_VAR}`, `Changed API_KEY=fixt... and kept "quoted text" with ${ENV_VAR}`},
+		{"value inside escaped quotes", `Changed API_KEY="fixturevalue123" and kept ${ENV_VAR}`, `Changed API_KEY="fixt..." and kept ${ENV_VAR}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const name = "agent-result.json"
