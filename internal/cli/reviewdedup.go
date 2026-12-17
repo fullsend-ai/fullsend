@@ -225,7 +225,7 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 // (review-agent-extras) never counts as a prior review — the same
 // boundary the supersede fold tests pin for this marker family.
 var reviewMarkerFamilyRe = regexp.MustCompile(
-	regexp.QuoteMeta(reviewMarkerStem) + `(:` + marker.RunIDPattern + `)?` + regexp.QuoteMeta(" -->"))
+	regexp.QuoteMeta(reviewMarkerStem) + `(:` + marker.RunIDPattern + `)?` + regexp.QuoteMeta(marker.Closer))
 
 func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, appClientID string) *forge.IssueComment {
 	logins := reviewBotLogins(owner, appSet)
