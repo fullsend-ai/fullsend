@@ -2809,6 +2809,66 @@ gitlab:
 	assert.Equal(t, []string{"api-fleet"}, gitlabControlRunnerTags(&m))
 }
 
+func TestParseManifest_ControlRunnerVariables(t *testing.T) {
+	input := []byte(`version: 1
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_tags:
+    - api-fleet
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: 0.5
+    KUBERNETES_CPU_LIMIT: 1
+    KUBERNETES_MEMORY_REQUEST: "1Gi"
+  repos: []
+`)
+	var m Manifest
+	require.NoError(t, parseManifestBytes(input, &m))
+	require.NoError(t, m.Validate())
+	assert.Equal(t, map[string]string{
+		"KUBERNETES_CPU_REQUEST":    "0.5",
+		"KUBERNETES_CPU_LIMIT":      "1",
+		"KUBERNETES_MEMORY_REQUEST": "1Gi",
+	}, gitlabControlRunnerVariables(&m), "scalar values are read as strings")
+
+	assert.Nil(t, gitlabControlRunnerVariables(nil))
+	assert.Nil(t, gitlabControlRunnerVariables(&Manifest{}))
+}
+
+func TestParseManifest_ControlRunnerVariablesRejectsNonScalarValues(t *testing.T) {
+	input := []byte(`version: 1
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: [1, 2]
+  repos: []
+`)
+	var m Manifest
+	require.Error(t, parseManifestBytes(input, &m))
+}
+
+func TestValidate_ControlRunnerVariables(t *testing.T) {
+	tests := []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{"template variable", map[string]string{"FULLSEND_FORGE": "github"},
+			"gitlab.control_runner_variables.FULLSEND_FORGE would override the FULLSEND_FORGE variable that .gitlab/ci/fullsend-poll.yml already sets"},
+		{"invalid name", map[string]string{"NOT-VALID": "1"}, `"NOT-VALID" is not a valid GitLab CI/CD variable name`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Manifest{Version: 1, GitLab: &PlatformConfig{
+				URL:                    "https://gitlab.example.com",
+				ControlRunnerVariables: tt.vars,
+			}}
+			err := m.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
 func TestMarshal_DropsDeprecatedRunnerTags(t *testing.T) {
 	m := &Manifest{
 		Version: 1,
@@ -2894,6 +2954,11 @@ func TestValidate_GitHubRejectsRunnerTagFields(t *testing.T) {
 			name: "control_runner_tags",
 			cfg:  PlatformConfig{ControlRunnerTags: []string{"x"}, Repos: []RepoEntry{{Name: "acme/repo"}}},
 			want: "github.control_runner_tags is not supported",
+		},
+		{
+			name: "control_runner_variables",
+			cfg:  PlatformConfig{ControlRunnerVariables: map[string]string{"KUBERNETES_CPU_REQUEST": "1"}, Repos: []RepoEntry{{Name: "acme/repo"}}},
+			want: "github.control_runner_variables is not supported",
 		},
 		{
 			name: "runner_tags",
