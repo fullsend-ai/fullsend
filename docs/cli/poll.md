@@ -78,8 +78,19 @@ signed, typed-input dispatch route and Poller credential as the GitLab poller,
 and advances a Jira issue's checkpoint only once its pipelines are created
 ([GitLab runtime](../guides/user/jira-integration.md#gitlab-runtime)).
 
-On GitHub the managed caller uses signed workflow dispatches.
-See [Direct Jira polling](README.md#direct-jira-polling).
+### Direct Jira polling
+
+The managed GitHub poller uses `--dispatch-workflow` with the caller's
+`github.workflow_ref` to send one signed record per `workflow_dispatch`.
+It advances an issue's checkpoint after GitHub accepts its records.
+
+The record and signature, JSON-encoded together, may take at most 65,535 bytes.
+An oversized record fails the poll and holds its issue's checkpoint, while
+other issues can still dispatch. See
+[how to retry an oversized request](../guides/user/jira-integration.md#poll-coordination).
+
+`--input-driver jira-record` verifies the signature for the repository and
+writes a one-record dispatch file. It refuses a record signed more than 25 hours earlier.
 
 ## GitLab webhook fast path
 
