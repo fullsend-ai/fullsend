@@ -40,9 +40,9 @@ type installJSONReport struct {
 	Summary       installJSONSummary `json:"summary"`
 	Repos         []installJSONRepo  `json:"repos"`
 
-	// scrub removes known credential values from free-form strings.
-	// Forge, outcome and action are constrained to published constants.
-	scrub func(string) string
+	// Include credentials resolved lazily by the forge clients. Build the
+	// scrubber once, after installation has finished and before encoding.
+	knownSecrets []string
 
 	// manifest, pendingFailed and pendingSkipped hold what the run knows
 	// before convergence ends: the manifest once loaded, repositories whose
@@ -89,16 +89,24 @@ type installJSONAction struct {
 // of known flag and environment credentials. The shared pattern
 // redactor would also mask non-secret values such as key IDs.
 func newInstallJSONReport(dryRun bool, secrets ...string) *installJSONReport {
-	known := append([]string{
-		os.Getenv("GITLAB_TOKEN"), os.Getenv("OPENAI_API_KEY"),
+	known := append(githubEnvTokensForRedaction(),
+		os.Getenv("GITLAB_TOKEN"), os.Getenv("FORGEJO_TOKEN"), os.Getenv("OPENAI_API_KEY"),
 		os.Getenv("JIRA_TOKEN"), os.Getenv("FULLSEND_JIRA_TOKEN"),
 		os.Getenv("JIRA_CLIENT_SECRET"), os.Getenv("FULLSEND_JIRA_CLIENT_SECRET"),
-	}, secrets...)
+	)
 	return &installJSONReport{
 		SchemaVersion: reposInstallJSONSchemaVersion,
 		DryRun:        dryRun,
 		Repos:         []installJSONRepo{},
-		scrub:         newKnownValueScrubber(known),
+		knownSecrets:  append(known, secrets...),
+	}
+}
+
+// noteCredential runs only when a selected forge creates a client. Text
+// mode passes a nil report and has no credentials to collect.
+func (rep *installJSONReport) noteCredential(token string) {
+	if rep != nil {
+		rep.knownSecrets = append(rep.knownSecrets, token)
 	}
 }
 
@@ -215,19 +223,27 @@ func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 // scrubStrings masks all free-form fields at the encoding boundary, regardless
 // of which producer populated them. Forge, outcome and action are constants.
 func (rep *installJSONReport) scrubStrings() {
-	rep.Error = rep.scrub(rep.Error)
+	scrub := newKnownValueScrubber(rep.knownSecrets)
+	scrubPtr := func(v *string) *string {
+		if v == nil {
+			return nil
+		}
+		s := scrub(*v)
+		return &s
+	}
+	rep.Error = scrub(rep.Error)
 	for i := range rep.Repos {
 		r := &rep.Repos[i]
-		r.Instance = rep.scrub(r.Instance)
-		r.Owner = rep.scrub(r.Owner)
-		r.Name = rep.scrub(r.Name)
-		r.Error = rep.scrub(r.Error)
+		r.Instance = scrub(r.Instance)
+		r.Owner = scrub(r.Owner)
+		r.Name = scrub(r.Name)
+		r.Error = scrub(r.Error)
 		for j := range r.Actions {
 			a := &r.Actions[j]
-			a.Component = rep.scrub(a.Component)
-			a.Detail = rep.scrub(a.Detail)
-			a.Current = rep.scrubPtr(a.Current)
-			a.New = rep.scrubPtr(a.New)
+			a.Component = scrub(a.Component)
+			a.Detail = scrub(a.Detail)
+			a.Current = scrubPtr(a.Current)
+			a.New = scrubPtr(a.New)
 		}
 	}
 }
@@ -357,12 +373,4 @@ func (rep *installJSONReport) actions(in []repos.ComponentAction) []installJSONA
 		})
 	}
 	return out
-}
-
-func (rep *installJSONReport) scrubPtr(v *string) *string {
-	if v == nil {
-		return nil
-	}
-	s := rep.scrub(*v)
-	return &s
 }

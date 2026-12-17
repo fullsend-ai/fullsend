@@ -778,7 +778,17 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			return nil
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
-		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
+		lc := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo)
+		if report != nil {
+			// Capture the selected instance's token, whether from its
+			// configured environment variable or the OAuth fallback.
+			newClient := lc.NewClient
+			lc.NewClient = func(baseURL, token string) (repos.ForgejoFileClient, error) {
+				report.noteCredential(token)
+				return newClient(baseURL, token)
+			}
+		}
+		results, err := lc.Install(ctx, sel.Targets)
 		printForgejoResults(progress, results)
 		if report != nil {
 			report.addForgejo(results)
@@ -812,7 +822,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	case opts.testClient != nil:
 		clients = newSingleClientFactory(opts.testClient)
 	default:
-		clients = newForgeClientFactory(opts.gitlabToken, manifest)
+		clients = newForgeClientFactoryWithRedaction(opts.gitlabToken, manifest, report.noteCredential)
 	}
 
 	// Every selector must also match a declared repository once glob

@@ -632,7 +632,7 @@ func TestRunReposInstallJSON_ForgejoProgress(t *testing.T) {
 // Keep a complete wire-format check active under -short and without Python.
 // Populate the output types directly so no producer can hide a scrubber gap.
 func TestInstallJSONReport_WireFormatAndEnvironmentCredentials(t *testing.T) {
-	for _, key := range []string{"GITLAB_TOKEN", "OPENAI_API_KEY", "JIRA_TOKEN", "FULLSEND_JIRA_TOKEN", "JIRA_CLIENT_SECRET", "FULLSEND_JIRA_CLIENT_SECRET"} {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "FORGEJO_TOKEN", "GITLAB_TOKEN", "OPENAI_API_KEY", "JIRA_TOKEN", "FULLSEND_JIRA_TOKEN", "JIRA_CLIENT_SECRET", "FULLSEND_JIRA_CLIENT_SECRET"} {
 		t.Run(key, func(t *testing.T) {
 			const secret = "test-private-value"
 			t.Setenv(key, secret)
@@ -653,4 +653,72 @@ func TestInstallJSONReport_WireFormatAndEnvironmentCredentials(t *testing.T) {
 			}`, buf.String())
 		})
 	}
+}
+
+func TestInstallJSONReport_GitHubCredentials(t *testing.T) {
+	const primary = "synthetic-primary+/token"
+	const secondary = "synthetic-secondary+/token"
+	const fallback = "synthetic-fallback+/token"
+	for _, tc := range []struct {
+		name, gh, github string
+		want             []string
+		calls            int
+	}{
+		{"both environment tokens", primary, secondary, []string{primary, secondary}, 0},
+		{"gh auth fallback", "", "", []string{fallback}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GH_TOKEN", tc.gh)
+			t.Setenv("GITHUB_TOKEN", tc.github)
+			old := ghAuthTokenFn
+			t.Cleanup(func() { ghAuthTokenFn = old })
+			calls := 0
+			ghAuthTokenFn = func() ([]byte, error) {
+				calls++
+				return []byte(fallback + "\n"), nil
+			}
+			rep := newInstallJSONReport(false)
+			clients := newForgeClientFactoryWithRedaction("synthetic-lab", nil, rep.noteCredential)
+			_, err := clients.ConfigFor(repos.ForgeGitLab)
+			require.NoError(t, err)
+			require.Zero(t, calls, "a GitLab install must not query gh")
+			for range 2 {
+				_, err = clients.ConfigFor(repos.ForgeGitHub)
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.calls, calls, "redaction must reuse the client credential")
+			var parts []string
+			for _, secret := range tc.want {
+				parts = append(parts, secret, url.QueryEscape(secret), url.PathEscape(secret))
+			}
+			msg := "transport: " + strings.Join(parts, " ")
+			rep.Repos = []installJSONRepo{{Forge: "github", Owner: "acme", Name: "api", Outcome: installOutcomeFailed, Error: msg}}
+			var buf bytes.Buffer
+			require.NoError(t, rep.write(&buf, errors.New(msg)))
+			got := decodeInstallReport(t, buf.Bytes())
+			require.Len(t, got.Repos, 1)
+			want := "transport:" + strings.Repeat(" [REDACTED]", len(parts))
+			assert.Equal(t, want, got.Error)
+			assert.Equal(t, want, got.Repos[0].Error)
+		})
+	}
+}
+
+func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
+	home := newForgejoServer(t, "/forgejo")
+	other := newForgejoServer(t, "")
+	const secret = "synthetic-forgejo+/token"
+	hooks := forgejoEnv(map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": secret})
+	hooks.newClient = func(_, token string) (repos.ForgejoFileClient, error) {
+		return nil, fmt.Errorf("transport: %s %s", token, url.QueryEscape(token))
+	}
+	doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest: writeTestManifest(t, forgejoCLIManifest(home, other)), concurrency: 4,
+		repoFilter: []string{"forgejo:home/org/app"}, testForgejo: hooks,
+	})
+	require.Error(t, err)
+	got := decodeInstallReport(t, doc)
+	assert.Contains(t, got.Error, "transport: [REDACTED] [REDACTED]")
+	assert.NotContains(t, string(doc), secret)
+	assert.NotContains(t, string(doc), url.QueryEscape(secret))
 }

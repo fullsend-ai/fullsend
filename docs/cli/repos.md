@@ -1159,8 +1159,11 @@ For example, a change to a visible variable can include
 Install reports secrets by name and never prints the trace signing seed.
 It masks known credentials from `--openai-api-key`, `--jira-token`,
 `--jira-client-secret`, `--gitlab-role-token` and `--gitlab-token`. It also
-masks `GITLAB_TOKEN`, `OPENAI_API_KEY`, `JIRA_TOKEN`, `FULLSEND_JIRA_TOKEN`,
-`JIRA_CLIENT_SECRET` and `FULLSEND_JIRA_CLIENT_SECRET`. Free-form fields
+masks `GH_TOKEN`, `GITHUB_TOKEN`, `FORGEJO_TOKEN`, `GITLAB_TOKEN`,
+`OPENAI_API_KEY`, `JIRA_TOKEN`, `FULLSEND_JIRA_TOKEN`, `JIRA_CLIENT_SECRET`
+and `FULLSEND_JIRA_CLIENT_SECRET`. When install authenticates through
+`gh auth token` or a Forgejo instance's environment variable or OAuth
+login, it masks the token used by that client too. Free-form fields
 use `[REDACTED]` for these values, including literal,
 query-escaped and path-escaped forms. A remote error can contain sensitive
 data that install does not know about. Review errors before sharing a report.
