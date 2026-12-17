@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -37,15 +38,36 @@ func TestPipelineDispatchContext(t *testing.T) {
 					return nil, context.DeadlineExceeded
 				}
 			})
-			expired, cancelExpired := WithPipelineDispatchTimeout(caller, 0)
+			expired, cancelExpired := WithPipelineDispatchDeadline(caller, time.Now())
 			defer cancelExpired()
 			if err := create(expired); !errors.Is(err, context.DeadlineExceeded) || requests != 0 {
 				t.Fatalf("expired budget: error %v, %d requests, want timeout before first request", err, requests)
 			}
-			ctx, cancel := WithPipelineDispatchTimeout(caller, time.Minute)
+			ctx, cancel := WithPipelineDispatchDeadline(caller, time.Now().Add(time.Minute))
 			defer cancel()
 			if err := create(ctx); !errors.Is(err, context.Canceled) || requests != 1 {
 				t.Fatalf("caller cancellation: error %v, %d requests, want one canceled create", err, requests)
+			}
+		})
+	}
+}
+
+func TestIsPipelineCreationLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"GitLab sentence", &APIError{StatusCode: http.StatusBadRequest, Message: "base: Too many pipelines created in the last minute. Try again later."}, true},
+		{"reworded sentence", &APIError{StatusCode: http.StatusBadRequest, Message: "Too many pipelines created in the last 60 seconds"}, true},
+		{"wrapped", fmt.Errorf("create pipeline: %w", &APIError{StatusCode: http.StatusBadRequest, Message: "Too many pipelines created"}), true},
+		{"other validation error", &APIError{StatusCode: http.StatusBadRequest, Message: "Reference not found"}, false},
+		{"general rate limit", &APIError{StatusCode: http.StatusTooManyRequests, Message: "Too many pipelines created"}, false},
+		{"not an API error", errors.New("Too many pipelines created"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPipelineCreationLimit(tc.err); got != tc.want {
+				t.Errorf("IsPipelineCreationLimit(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
