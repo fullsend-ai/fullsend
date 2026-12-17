@@ -65,6 +65,17 @@ type RecordDispatcher interface {
 	Dispatch(ctx context.Context, record DispatchRecord) error
 }
 
+// DeadlineDispatcher is an optional dispatcher capability. On the GitLab
+// target Run hands such a dispatcher each record's dispatch deadline (see
+// Options.DispatchTimeLimit) as an explicit argument, with ctx carrying only
+// the caller's cancellation, so the dispatcher can stop starting work at the
+// deadline while still letting a request it has already sent finish. Run
+// gives any other dispatcher the deadline as ctx's deadline. A zero deadline
+// means none.
+type DeadlineDispatcher interface {
+	DispatchBy(ctx context.Context, deadline time.Time, record DispatchRecord) error
+}
+
 // RecordBudgetChecker is an optional dispatcher capability. An issue is held
 // before cycle accounting if any of its records fails this check.
 type RecordBudgetChecker interface {
@@ -98,7 +109,7 @@ type Options struct {
 	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
 	RemoveLabelTimeout      time.Duration    // Budget for reading an issue and its changelog again and removing one refused label (default: 15s); a history too long to read in that time leaves the label on
 	RemoveLabelsTimeout     time.Duration    // Budget for removing all of a cycle's refused labels, which also stop this long after CycleTimeLimit runs out (default: 1m)
-	DispatchTimeLimit       time.Duration    // GitLab budget for starting creates (default 5m, twice that for an issue in progress). In-flight POSTs can finish.
+	DispatchTimeLimit       time.Duration    // GitLab budget for starting creates (default 5m, twice that for an issue in progress), measured from the start of dispatching. In-flight POSTs can finish, so a cycle can run CycleTimeLimit + 2 × DispatchTimeLimit + one request's HTTP timeout (about 15.5m with the defaults) before committing; a shorter job timeout replays the cycle.
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event

@@ -217,9 +217,9 @@ allowed to ask for that agent. See
    same holds when it cannot resolve or load any other selected, enabled
    agent. The failure happens before any checkpoint advances, so the next
    run tries again. When a cycle serves issues but no agent matches a
-   label change on them, it logs a
-   `jira-poll: served N issue(s) but no agent matched` warning. Comments,
-   typed commands included, never trigger it. That
+   label added to them, it logs a
+   `jira-poll: served N issue(s) but no agent matched` warning. Label
+   removals and comments, typed commands included, never trigger it. That
    warning names each event and the agents considered. See
    [Troubleshooting](#troubleshooting).
 
@@ -1684,13 +1684,31 @@ checkpoint, so the next cycle can repeat pipelines that already started
 if only some succeeded or GitLab's response was lost. The log reports
 `WARNING: the 5m0s dispatch time limit was reached with the records of <N> issue(s) not dispatched; ...`.
 If no issue finished dispatching before the cutoff, the run fails with
-`the 5m0s dispatch time limit was reached before the records of any issue were dispatched`.
+`the 5m0s dispatch time limit was reached before any issue had all its records dispatched; ...`.
+A create in flight at the cutoff may still have started a pipeline for an
+issue that was only partly dispatched, so the next cycle can start it again.
 
-GitLab also enforces a [pipeline creation limit](https://docs.gitlab.com/administration/cicd/limits/#pipeline-creation-rate-limits).
-When GitLab returns HTTP 400 saying too many pipelines were created in
-the last minute, the poller stops sending and reports a dispatch failure.
-The affected issue and later issues with pending pipelines keep their
-checkpoints for the next cycle. Other validation errors do not stop the batch.
+In the worst case a cycle runs for the issue reading limit, plus twice the
+dispatch time limit, plus one create request in flight: about 15.5 minutes
+with the defaults (5 + 10 minutes, plus the 30-second HTTP timeout), before
+it commits checkpoints. Give the poll job a timeout above that. A job that
+GitLab stops earlier commits nothing, so the next cycle repeats its
+pipelines.
+
+GitLab also enforces a [pipeline creation limit](https://docs.gitlab.com/administration/cicd/limits/#pipeline-creation-rate-limits):
+on GitLab.com, 25 pipelines a minute per project, user and commit
+([GitLab.com settings](https://docs.gitlab.com/user/gitlab_com/)). A cycle
+can hold more records than that. When GitLab returns HTTP 400 saying too
+many pipelines were created (`Too many pipelines created ...`), the poller
+waits a minute for the limit to reset and creates the same pipeline again,
+so an issue with more records than the limit still finishes in one cycle.
+It does so only while the wait ends within the issue's dispatch time limit
+above. Otherwise it stops sending and reports a dispatch failure; the
+affected issue and later issues with pending pipelines keep their
+checkpoints for the next cycle. GitLab sends no error code for this limit,
+so the poller recognizes it by the start of the message. A 400 it does not
+recognize, like any other validation error, fails only that record and
+does not stop the batch.
 
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
@@ -2590,7 +2608,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | `jira: OAuth token request to "https://auth.atlassian.com/oauth/token" with FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET: unexpected status 401 (invalid_client)` | The service account's OAuth 2.0 client ID or secret is wrong, expired, or revoked | Create a new OAuth 2.0 credential for the service account and update `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` with `repos install --jira-client-id --jira-client-secret` |
 | `jira: set either FULLSEND_JIRA_TOKEN or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both` | Both credential types are set | Keep one. `repos install` removes the other set when you supply new credentials |
 | 200 on `/myself` but 403 on issue search | Org restricts personal API tokens for project data | Ask your Atlassian org admin to allow API token access for project data |
-| `::warning::jira-poll: served N issue(s) but no agent matched any of their events` | The poller evaluated a label change on the served issues, but none matched an agent. Only label changes count: comments, typed commands included, start no agent on Jira and are not counted. The warning lists each issue key and event, for example `PROJ-1 (label_changed fs:code:ready added)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
+| `::warning::jira-poll: served N issue(s) but no agent matched any of their events` | The poller evaluated a label added to the served issues, but none matched an agent. Only label additions count: label removals and comments, typed commands included, start no agent on Jira and are not counted. The warning lists each issue key and event, for example `PROJ-1 (label_changed fs:code:ready added)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
 | `list triggered harnesses: no agents could be loaded` or `list triggered harnesses: some agents could not be loaded` | The poller could not fetch or load the harness of every agent it considers (`no agents`) or of at least one of them (`some agents`). The poller fails in both cases, so an event only the unavailable agent could match is not dropped. One cause is a network failure reaching the `fullsend-ai/agents` repository. Another is an `allowed_remote_resources` list that leaves it out | Check the `::error::harness dispatch: skipping` lines for each agent. No checkpoint advances, so the next poll run retries the same events |
 | No dispatches produced | No changes since last poll | Check the `lastCheck` entity property on the issue — the poller only dispatches for changes newer than this timestamp |
 | Agent label changes or issue edits re-dispatch in a loop | A different Jira account made the agent's changes than the one the poller authenticates as | The poller classifies its own `/myself` account as `actor.kind: bot` and filters those events. The built-in agents write with the poller's own `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. Confirm that a custom agent which adds labels or edits issues uses the same credential, not another account's token. A person's follow-up, such as adding a label, still dispatches |
@@ -2612,6 +2630,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | Duplicate dispatches that keep happening | Two poll cycles for the same repository ran at the same time: a second workflow or job polls the repository, or a scheduler other than the managed one lets cycles overlap | The poller keeps no per-issue lock, so overlapping cycles dispatch the same requests twice. Run one poller per repository and keep its cycles from overlapping; on GitHub Actions the poll job needs a concurrency group with `cancel-in-progress: false`. See [Scheduled workflow](#scheduled-workflow) |
 | `WARNING: holding <KEY>: its inputs take <N> bytes, over GitHub's limit` | A dispatch record exceeds the input budget. The poller holds the issue's records and keeps its `lastCheck` | Remove unnecessary labels so the original request can be retried. After the backfill window, add the agent's trigger label again as a new request. See [Poll coordination](#poll-coordination) |
 | Duplicate dispatches every cycle for one issue, and the poll run fails (GitHub) | In every cycle, GitHub refuses one of the issue's records, or a rate limit or the 10-minute limit on sending stops the poll part way through the issue. The issue keeps its `lastCheck`, and the records sent before the refusal or the stop go out again each time; after a stop, the issues behind it are not sent either. The poll log shows `WARNING: dispatching <agent> for <KEY>: ... (lastCheck not advanced; the issue is retried next cycle)`, which says `dispatching stopped for this cycle` after a stop | Fix the cause the warning names; for a rate limit, see [Poll coordination](#poll-coordination). The repeats stop once GitHub accepts every record of the issue that the poller sends, or once its requests are older than the backfill window, when they are lost. Each repeat starts another run, so the agent can act on the same request more than once |
+| Duplicate dispatches every cycle for one issue, and the poll run fails (GitLab) | The issue has more records than GitLab's pipeline creation limit allows in a minute (25 on GitLab.com), and waiting for the limit to reset would run past the issue's dispatch time limit, or another dispatch failure stops the poll part way through the issue. The issue keeps its `lastCheck`, and the pipelines created before the stop are created again each cycle. The poll log shows `WARNING: dispatching <agent> for <KEY>: dispatching stopped for this cycle: GitLab's pipeline creation limit would not reset before the dispatch deadline: ...` | See [Failures](#failures). Fewer records per issue, or a higher pipeline creation limit on a self-managed instance, let the issue finish. The repeats stop once every record of the issue is created in one cycle, or once its requests are older than the backfill window, when they are lost |
 | `WARNING: processing <KEY>: check write access to <KEY>: ...` in the poll log, alone or above the error `all N active issues failed to process` or `all N issues read before the 5m0s cycle time limit failed or timed out; ...` | The Jira credential cannot write to the issue. Before it reads an issue the poller writes a property on it, which needs **Edit Issues** and, with an OAuth or scoped token, the `write:jira-work` scope (granular: `write:issue.property:jira`) | Grant the poller account Edit Issues on the project — see [Minimum Jira permissions](#minimum-jira-permissions) — or add the scope to the token. An issue that fails the check is skipped: nothing is dispatched for it and its `lastCheck` does not move, so it is read again on the next cycle. The run fails only when every issue the cycle read failed or took longer than its time limit. A cycle stopped by the five-minute limit fails with the second error when every issue read before the cut-off failed or took longer than two minutes; the issue the cut-off interrupted is not counted as failed (see **Time limits** in [Poll coordination](#poll-coordination)). The `WARNING` lines above the error give each issue's cause, which can be other than write access |
 | Old label change on a newly polled issue never dispatches | Activity predates the first-poll backfill window | On an issue's first poll, activity older than the backfill window (24 hours by default) is permanently skipped (the checkpoint advances past it). To pick up older activity, scope the initial `tracker.jira.poll.query` to recently updated issues and widen it gradually, or have someone ask again by removing the label and adding it back |
 | Activity during a long outage or disabled workflow is missing after resume | Poller gap exceeded the backfill window | The same window that bounds a first poll also bounds resumption — any `lastCheck` older than the window (24 hours by default) is clamped forward. Check the run log for `predates the backfill window` — if present, events in the gap may have been permanently lost. An issue with no change inside the window is not returned by the search and leaves no log line, so its lost events are not reported. Have affected users ask again by removing the label and adding it back. If stops that long can happen again, set a longer `tracker.jira.poll.backfill_window_hours` on a release after v0.59.0. A configuration that declares `connections.jira` directly sets `connections.jira.poll.backfill_window_hours` instead. See [Poll coordination](#poll-coordination) |

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,13 +128,24 @@ func (g *rateLimitedGitLab) after(d time.Duration) <-chan time.Time {
 
 // pipelineDispatcher creates a GitLab pipeline for each record with the
 // real GitLab client, as the GitLab output driver does after its checks.
+// It takes the dispatch deadline explicitly and applies it to the client
+// as the GitLab output driver does.
 type pipelineDispatcher struct {
 	client         *gitlab.LiveClient
 	jobToken       bool
 	deadlinePassed chan struct{}
 }
 
-func (d pipelineDispatcher) Dispatch(ctx context.Context, _ DispatchRecord) error {
+func (d pipelineDispatcher) Dispatch(ctx context.Context, record DispatchRecord) error {
+	return d.DispatchBy(ctx, time.Time{}, record)
+}
+
+func (d pipelineDispatcher) DispatchBy(ctx context.Context, deadline time.Time, _ DispatchRecord) error {
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = gitlab.WithPipelineDispatchDeadline(ctx, deadline)
+		defer cancel()
+	}
 	if d.deadlinePassed != nil {
 		context.AfterFunc(ctx, func() { close(d.deadlinePassed) })
 	}
@@ -229,7 +241,7 @@ func TestRunGitLabTarget_RateLimitedFromTheStartFails(t *testing.T) {
 	const limit = 200 * time.Millisecond
 	p, fake, err, _, took := runRateLimitedCycle(t, 0, limit)
 
-	if err == nil || !strings.Contains(err.Error(), "the 200ms dispatch time limit was reached before the records of any issue were dispatched; the 100 issue(s) with records wait for the next cycle") {
+	if err == nil || !strings.Contains(err.Error(), "the 200ms dispatch time limit was reached before any issue had all its records dispatched; the 100 issue(s) with records wait for the next cycle, which can repeat pipelines already created for them") {
 		t.Fatalf("Run() error = %v, want the dispatch time limit failure", err)
 	}
 	if took > limit+30*time.Second {
@@ -279,7 +291,7 @@ func TestRunGitLabTarget_NoProgressTimeLimitKeepsOtherFailures(t *testing.T) {
 	for _, want := range []string{
 		"failed to dispatch records for 1 issue(s)",
 		"pipeline refused",
-		"the 200ms dispatch time limit was reached before the records of any issue were dispatched; the 1 issue(s) with records wait for the next cycle",
+		"the 200ms dispatch time limit was reached before any issue had all its records dispatched; the 1 issue(s) with records wait for the next cycle, which can repeat pipelines already created for them",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Run() error lacks %q:\n%v", want, err)
@@ -351,8 +363,8 @@ func TestRunGitLabTarget_RateLimitedIssueInProgressStopsAtTheHardLimit(t *testin
 	const limit = 500 * time.Millisecond
 	p, fake, err, logs, took := runRateLimitedCycleWith(t, [][]string{{"records=5,pad=0"}, {oneRecord}}, 1, limit)
 
-	if err == nil {
-		t.Fatal("Run() error = nil, want a failed cycle: no issue was fully dispatched")
+	if want := "the 500ms dispatch time limit was reached before any issue had all its records dispatched; the 2 issue(s) with records wait for the next cycle, which can repeat pipelines already created for them"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Run() error = %v, want a failed cycle with %q: no issue was fully dispatched", err, want)
 	}
 	if took < 2*limit || took > 2*limit+30*time.Second {
 		t.Errorf("the cycle took %s, want just over the hard limit of %s", took, 2*limit)
@@ -421,48 +433,89 @@ func TestRunGitLabTarget_InFlightCreateCommitsOnce(t *testing.T) {
 	}
 }
 
-func TestRunGitLabTarget_PipelineCreationLimit(t *testing.T) {
-	for _, tc := range []struct {
-		name, message string
-		stop          bool
-	}{
-		{"creation limit", "Too many pipelines created in the last minute. Try again later.", true},
-		{"other validation error", "Reference not found", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var requests atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if requests.Add(1) == 2 {
-					w.WriteHeader(http.StatusBadRequest)
-					fmt.Fprintf(w, `{"message":{"base":[%q]}}`, tc.message)
-					return
-				}
-				w.WriteHeader(http.StatusCreated)
-				fmt.Fprint(w, `{"id":1}`)
-			}))
-			defer srv.Close()
-			client, err := gitlab.New("test-token", gitlab.WithBaseURL(srv.URL))
-			if err != nil {
-				t.Fatal(err)
-			}
-			mc := cycleTestClient([]string{oneRecord}, []string{oneRecord}, []string{oneRecord})
-			p := newTestPoller(mc, cycleMatcher{}, gitlabCycleOptions(pipelineDispatcher{client: client}))
-			err = p.Run(context.Background())
-			var apiErr *gitlab.APIError
-			if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || !strings.Contains(apiErr.Message, tc.message) || errors.Is(err, ErrStopDispatch) != tc.stop {
-				t.Fatalf("unexpected dispatch error: %v", err)
-			}
-			want := int32(3)
-			if tc.stop {
-				want = 2
-			}
-			if got := requests.Load(); got != want {
-				t.Errorf("requests=%d, want %d", got, want)
-			}
-			got := lastCheckSet(t, p, "PROJ-1", "PROJ-2", "PROJ-3")
-			if !got["PROJ-1"] || got["PROJ-2"] || got["PROJ-3"] == tc.stop {
-				t.Errorf("unexpected checkpoints: %v", got)
-			}
-		})
+// deadlineDispatcher records what Run hands a DeadlineDispatcher and fails
+// call failAt (counted from 1) with err.
+type deadlineDispatcher struct {
+	contexts   []context.Context
+	deadlines  []time.Time
+	dispatched []DispatchRecord
+	failAt     int
+	err        error
+}
+
+func (d *deadlineDispatcher) Dispatch(context.Context, DispatchRecord) error {
+	return errors.New("Dispatch called on a DeadlineDispatcher")
+}
+
+func (d *deadlineDispatcher) DispatchBy(ctx context.Context, deadline time.Time, record DispatchRecord) error {
+	d.contexts = append(d.contexts, ctx)
+	d.deadlines = append(d.deadlines, deadline)
+	if len(d.deadlines) == d.failAt {
+		return d.err
+	}
+	d.dispatched = append(d.dispatched, record)
+	return nil
+}
+
+// On the GitLab target Run hands a DeadlineDispatcher the caller's context
+// and each record's deadline explicitly: the dispatch time limit for an
+// issue's first record, and twice it, from the same start, for the records
+// of an issue in progress.
+func TestRunGitLabTarget_DeadlineDispatcherGetsExplicitDeadlines(t *testing.T) {
+	const limit = time.Minute
+	mc := cycleTestClient([]string{"records=3,pad=0"}, []string{oneRecord})
+	d := &deadlineDispatcher{}
+	opts := gitlabCycleOptions(d)
+	opts.DispatchTimeLimit = limit
+	p := newTestPoller(mc, cycleMatcher{}, opts)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	before := time.Now()
+	if err := p.Run(ctx); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(d.deadlines) != 4 {
+		t.Fatalf("DispatchBy called %d times, want 4", len(d.deadlines))
+	}
+	for i, got := range d.contexts {
+		if got != ctx {
+			t.Errorf("record %d received a context other than the caller's", i+1)
+		}
+	}
+	first, hard := d.deadlines[0], d.deadlines[0].Add(limit)
+	if first.Before(before.Add(limit)) || first.After(time.Now().Add(limit)) {
+		t.Errorf("first deadline %s, want the %s dispatch time limit from the start of dispatching", first, limit)
+	}
+	if want := []time.Time{first, hard, hard, first}; !slices.EqualFunc(d.deadlines, want, time.Time.Equal) {
+		t.Errorf("deadlines %v, want %v", d.deadlines, want)
+	}
+	for key, ok := range lastCheckSet(t, p, "PROJ-1", "PROJ-2") {
+		if !ok {
+			t.Errorf("%s lastCheck not set", key)
+		}
+	}
+}
+
+// A dispatcher that stops dispatching, as the GitLab output driver does when
+// GitLab's pipeline creation limit would not reset before the deadline, ends
+// the cycle's dispatching: the issue it stopped on and the issues behind it
+// keep their lastCheck.
+func TestRunGitLabTarget_DispatcherStopsTheCycle(t *testing.T) {
+	mc := cycleTestClient([]string{oneRecord}, []string{oneRecord}, []string{oneRecord})
+	limitErr := fmt.Errorf("%w: pipeline creation limit", ErrStopDispatch)
+	d := &deadlineDispatcher{failAt: 2, err: limitErr}
+	p := newTestPoller(mc, cycleMatcher{}, gitlabCycleOptions(d))
+
+	err := p.Run(context.Background())
+	if !errors.Is(err, ErrStopDispatch) {
+		t.Fatalf("Run() error = %v, want ErrStopDispatch", err)
+	}
+	if len(d.deadlines) != 2 {
+		t.Errorf("DispatchBy called %d times, want 2: nothing after the stop", len(d.deadlines))
+	}
+	got := lastCheckSet(t, p, "PROJ-1", "PROJ-2", "PROJ-3")
+	if !got["PROJ-1"] || got["PROJ-2"] || got["PROJ-3"] {
+		t.Errorf("lastCheck set = %v, want only PROJ-1 advanced", got)
 	}
 }
