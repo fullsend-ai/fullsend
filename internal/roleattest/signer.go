@@ -1,0 +1,366 @@
+package roleattest
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/sign"
+
+	"github.com/fullsend-ai/fullsend/internal/config"
+	"github.com/fullsend-ai/fullsend/internal/mintcore"
+	"github.com/fullsend-ai/fullsend/internal/retry"
+)
+
+// Signing failure categories. Every error Sign returns wraps one of them
+// or is a transient failure that exhausted its retries. None of them
+// carries token material.
+var (
+	// ErrSigningDisabled: role_attestation.signing is false.
+	ErrSigningDisabled = errors.New("role attestation signing is disabled")
+	// ErrNoOIDC: the run has no workflow OIDC token request credentials.
+	ErrNoOIDC = errors.New("no workflow OIDC credentials")
+	// ErrTrust: a trust failure (invalid pin, hash mismatch, unreachable or
+	// invalid trust document, invalid TUF metadata).
+	ErrTrust = errors.New("sigstore trust configuration unavailable")
+	// ErrUnauthorizedWorkflow: the workflow identity fails the token
+	// mint's authorization rules.
+	ErrUnauthorizedWorkflow = errors.New("workflow is not authorized to sign role attestations")
+	// ErrRepositoryNotPublic: the public Sigstore instance needs a public
+	// repository and the token does not confirm one.
+	ErrRepositoryNotPublic = errors.New("the public Sigstore instance requires a public repository")
+	// ErrOversized: the encoded bundle exceeds MaxEncodedBundle.
+	ErrOversized = errors.New("role attestation bundle exceeds the carrier size limit")
+)
+
+// DefaultRetryPolicy is the v1 retry schedule for transient signing
+// failures: at most three attempts, about 2 and 4 seconds apart, within 60
+// seconds.
+var DefaultRetryPolicy = retry.Policy{
+	MaxAttempts: 3,
+	BaseDelay:   2 * time.Second,
+	MaxDelay:    4 * time.Second,
+	Window:      60 * time.Second,
+}
+
+// serviceTimeout bounds each request to a Sigstore service.
+const serviceTimeout = 30 * time.Second
+
+// Signer produces role attestations in the trusted host process.
+type Signer struct {
+	// Policy is the effective role_attestation configuration, resolved
+	// from the target-branch configuration checkout.
+	Policy config.RoleAttestationPolicy
+	// Tokens fetches the workflow OIDC token.
+	Tokens TokenSource
+	// Trust loads the Sigstore instance.
+	Trust TrustLoader
+	// Retry is the transient-failure retry policy.
+	Retry retry.Policy
+
+	// services builds the Sigstore clients for one attempt; tests
+	// override it.
+	services func(t *Trust, rec *transientRecorder) (*services, error)
+	// now is the clock used for service selection.
+	now func() time.Time
+}
+
+// NewSigner returns a Signer for policy that uses the GitHub Actions OIDC
+// token endpoint, the default trust loader and the v1 retry policy.
+func NewSigner(policy config.RoleAttestationPolicy) *Signer {
+	return &Signer{
+		Policy: policy,
+		Tokens: GitHubActionsTokens{},
+		Trust:  DefaultTrustLoader{},
+		Retry:  DefaultRetryPolicy,
+	}
+}
+
+// NewSignerFromConfig resolves the role_attestation block of the
+// target-branch configuration r and returns a Signer for it. An invalid
+// block is a trust failure.
+func NewSignerFromConfig(r config.PerRepoConfigReader) (*Signer, error) {
+	policy, err := config.ResolveRoleAttestation(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTrust, err)
+	}
+	return NewSigner(policy), nil
+}
+
+// Result is a produced role attestation.
+type Result struct {
+	// Statement is the signed statement.
+	Statement Statement
+	// Bundle is the Sigstore bundle JSON.
+	Bundle []byte
+}
+
+// EncodedBundle returns the standard base64 (padded) encoding of the
+// bundle JSON, the form every carrier holds.
+func (r *Result) EncodedBundle() string {
+	return base64.StdEncoding.EncodeToString(r.Bundle)
+}
+
+// Sign attests content c: it loads the trust configuration, obtains a
+// workflow OIDC token for the configured Fulcio audience, authorizes the
+// workflow with the token mint's rules, builds the statement with the run
+// invocation from the token, and signs it with a new ephemeral key through
+// Fulcio, the transparency log and any timestamp authority. Transient
+// failures are retried under s.Retry; every other failure returns at once.
+func (s *Signer) Sign(ctx context.Context, c Content) (*Result, error) {
+	if !s.Policy.Signing {
+		return nil, ErrSigningDisabled
+	}
+	policy := s.Retry
+	if policy.Window > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, policy.Window)
+		defer cancel()
+	}
+	var (
+		trust  *Trust
+		st     *Statement
+		result *Result
+	)
+	_, err := retry.Do(ctx, policy, func() error {
+		if trust == nil {
+			t, err := s.Trust.Load(ctx, s.Policy.Sigstore)
+			if err != nil {
+				return err
+			}
+			trust = t
+		}
+		token, err := s.Tokens.Token(ctx, trust.Audience)
+		if err != nil {
+			return err
+		}
+		if st == nil {
+			built, err := s.statement(c, trust, token)
+			if err != nil {
+				return err
+			}
+			st = &built
+		}
+		r, err := s.signOnce(ctx, trust, *st, token)
+		if err != nil {
+			return err
+		}
+		result = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// statement authorizes the token's workflow and builds the statement.
+func (s *Signer) statement(c Content, t *Trust, token string) (Statement, error) {
+	claims, err := parseTokenClaims(token)
+	if err != nil {
+		return Statement{}, err
+	}
+	if err := s.authorize(claims, t); err != nil {
+		return Statement{}, err
+	}
+	invocation, err := runInvocation(t.ServerURL, claims)
+	if err != nil {
+		return Statement{}, err
+	}
+	return NewStatement(c, invocation)
+}
+
+// authorize applies the token mint's workflow rules to the token claims:
+// a non-empty repository owner (AuthorizeToken, with the signing
+// repository as its own enrollment), and a workflow hosted by
+// fullsend-ai/fullsend or a trusted workflow repository with an allowed
+// basename (ValidateWorkflowRef). The issuer must be the configured one,
+// and the public instance requires a public repository.
+func (s *Signer) authorize(c tokenClaims, t *Trust) error {
+	if c.Issuer != t.Issuer {
+		return fmt.Errorf("%w: token issuer %q is not the configured issuer %q", ErrUnauthorizedWorkflow, c.Issuer, t.Issuer)
+	}
+	if c.Repository == "" || c.RepositoryID == "" {
+		return fmt.Errorf("%w: token has no repository or repository_id claim", ErrUnauthorizedWorkflow)
+	}
+	mc := &mintcore.Claims{Repository: c.Repository, RepositoryOwner: c.RepositoryOwner, JobWorkflowRef: c.JobWorkflowRef}
+	if err := mintcore.AuthorizeToken(mc, map[string]bool{strings.ToLower(c.Repository): true}); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnauthorizedWorkflow, err)
+	}
+	hosts := make(map[string]bool, len(s.Policy.TrustedWorkflowRepositories))
+	for _, repo := range s.Policy.TrustedWorkflowRepositories {
+		hosts[strings.ToLower(repo)] = true
+	}
+	if err := mintcore.ValidateWorkflowRef(c.JobWorkflowRef, hosts, s.Policy.AllowedWorkflowFiles); err != nil {
+		return fmt.Errorf("%w: %w", ErrUnauthorizedWorkflow, err)
+	}
+	if t.Public && c.RepositoryVisibility != "public" {
+		return fmt.Errorf("%w: the token does not confirm a public repository; configure role_attestation.sigstore with an alternate instance", ErrRepositoryNotPublic)
+	}
+	return nil
+}
+
+// runInvocation forms the github-actions run invocation URI
+// <server>/<owner>/<repo>/actions/runs/<run_id>/attempts/<run_attempt>,
+// which Fulcio puts in the certificate from the same claims.
+func runInvocation(server string, c tokenClaims) (string, error) {
+	if !validDecimalID(c.RunID) || !validDecimalID(c.RunAttempt) {
+		return "", fmt.Errorf("%w: token has no valid run_id or run_attempt claim", ErrUnauthorizedWorkflow)
+	}
+	return strings.TrimRight(server, "/") + "/" + c.Repository + "/actions/runs/" + c.RunID + "/attempts/" + c.RunAttempt, nil
+}
+
+// services are the Sigstore clients for one signing attempt.
+type services struct {
+	certificates    sign.CertificateProvider
+	logs            []sign.Transparency
+	timestamps      []*sign.TimestampAuthority
+	trustedMaterial root.TrustedMaterial
+}
+
+// signOnce makes one signing attempt with a new ephemeral key.
+func (s *Signer) signOnce(ctx context.Context, t *Trust, st Statement, token string) (*Result, error) {
+	payload, err := st.CanonicalJSON()
+	if err != nil {
+		return nil, err
+	}
+	rec := &transientRecorder{}
+	build := s.services
+	if build == nil {
+		build = s.defaultServices
+	}
+	svc, err := build(t, rec)
+	if err != nil {
+		return nil, err
+	}
+	keypair, err := sign.NewEphemeralKeypair(nil)
+	if err != nil {
+		return nil, fmt.Errorf("generating ephemeral key: %w", err)
+	}
+	pb, err := sign.Bundle(&sign.DSSEData{Data: payload, PayloadType: DSSEPayloadType}, keypair, sign.BundleOptions{
+		CertificateProvider:        svc.certificates,
+		CertificateProviderOptions: &sign.CertificateProviderOptions{IDToken: token},
+		TransparencyLogs:           svc.logs,
+		TimestampAuthorities:       svc.timestamps,
+		Context:                    ctx,
+		TrustedRoot:                svc.trustedMaterial,
+	})
+	if err != nil {
+		return nil, classifySigningError(err, rec, token)
+	}
+	data, err := (&bundle.Bundle{Bundle: pb}).MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("encoding bundle: %w", err)
+	}
+	if base64.StdEncoding.EncodedLen(len(data)) > MaxEncodedBundle {
+		return nil, ErrOversized
+	}
+	return &Result{Statement: st, Bundle: data}, nil
+}
+
+// defaultServices selects the Fulcio, Rekor and timestamp-authority
+// services from the signing configuration. Every endpoint must use HTTPS,
+// and at least one transparency log is required.
+func (s *Signer) defaultServices(t *Trust, rec *transientRecorder) (*services, error) {
+	sc := t.SigningConfig
+	if sc == nil {
+		return nil, fmt.Errorf("%w: no signing configuration", ErrTrust)
+	}
+	now := time.Now()
+	if s.now != nil {
+		now = s.now()
+	}
+	fulcio, err := root.SelectService(sc.FulcioCertificateAuthorityURLs(), sign.FulcioAPIVersions, now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: selecting a Fulcio service: %w", ErrTrust, err)
+	}
+	logs, err := root.SelectServices(sc.RekorLogURLs(), sc.RekorLogURLsConfig(), sign.RekorAPIVersions, now)
+	if err != nil {
+		return nil, fmt.Errorf("%w: selecting a transparency log: %w", ErrTrust, err)
+	}
+	if len(logs) == 0 {
+		return nil, fmt.Errorf("%w: the signing configuration names no usable transparency log", ErrTrust)
+	}
+	var tsas []root.Service
+	if len(sc.TimestampAuthorityURLs()) > 0 {
+		if tsas, err = root.SelectServices(sc.TimestampAuthorityURLs(), sc.TimestampAuthorityURLsConfig(), sign.TimestampAuthorityAPIVersions, now); err != nil {
+			return nil, fmt.Errorf("%w: selecting a timestamp authority: %w", ErrTrust, err)
+		}
+	}
+	for _, svc := range append(append([]root.Service{fulcio}, logs...), tsas...) {
+		if u, err := url.Parse(svc.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return nil, fmt.Errorf("%w: Sigstore service endpoint %q must use HTTPS", ErrTrust, svc.URL)
+		}
+	}
+	out := &services{
+		certificates: sign.NewFulcio(&sign.FulcioOptions{
+			BaseURL: fulcio.URL, Timeout: serviceTimeout, Transport: rec.wrap(http.DefaultTransport),
+		}),
+		trustedMaterial: t.TrustedRoot,
+	}
+	for _, l := range logs {
+		out.logs = append(out.logs, sign.NewRekor(&sign.RekorOptions{BaseURL: l.URL, Timeout: serviceTimeout, Version: l.MajorAPIVersion}))
+	}
+	for _, ts := range tsas {
+		out.timestamps = append(out.timestamps, sign.NewTimestampAuthority(&sign.TimestampAuthorityOptions{
+			URL: ts.URL, Timeout: serviceTimeout, Transport: rec.wrap(http.DefaultTransport),
+		}))
+	}
+	return out, nil
+}
+
+// transientRecorder notes whether a Sigstore service answered with a
+// network error, HTTP 429 or a 5xx during one attempt. sigstore-go reports
+// those statuses only as text, so the transport records them.
+type transientRecorder struct{ hit atomic.Bool }
+
+func (r *transientRecorder) wrap(next http.RoundTripper) http.RoundTripper {
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(req)
+		if err != nil || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			r.hit.Store(true)
+		}
+		return resp, err
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// statusError is the shape of go-openapi client errors (the Rekor v1
+// client).
+type statusError interface {
+	IsServerError() bool
+	IsCode(code int) bool
+}
+
+// classifySigningError marks transient sigstore-go failures retryable and
+// removes the token from the error text should a service echo it.
+func classifySigningError(err error, rec *transientRecorder, token string) error {
+	msg := err.Error()
+	if token != "" && strings.Contains(msg, token) {
+		msg = strings.ReplaceAll(msg, token, "[REDACTED]")
+	}
+	wrapped := fmt.Errorf("signing role attestation: %s", msg)
+	var netErr net.Error
+	var se statusError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return wrapped
+	case rec.hit.Load(),
+		errors.As(err, &netErr),
+		errors.As(err, &se) && (se.IsServerError() || se.IsCode(http.StatusTooManyRequests)):
+		return retry.Retryable(wrapped)
+	}
+	return wrapped
+}

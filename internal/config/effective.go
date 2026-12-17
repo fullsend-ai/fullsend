@@ -108,6 +108,9 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 	if tc := r.TraceContext(); tc != nil {
 		out["trace_context"] = tc
 	}
+	if ra := r.ConfigRoleAttestation(); !ra.IsZero() {
+		out["role_attestation"] = ra
+	}
 	var authProviders []any
 	if r.IsOwnersFileAuthEnabled() {
 		authProviders = append(authProviders, AuthProviderOwnersFile)

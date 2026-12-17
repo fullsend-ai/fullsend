@@ -185,6 +185,20 @@ trace_context:                       # Trace-context keys of this repository (AD
   verification_keys:
     active: <public key>             # Standard base64 of the 32-byte Ed25519 public key
     retained: [<public key>]         # Earlier public keys that still verify
+
+# ── Role attestation (ADR 0168) ──────────────────────────────
+role_attestation:
+  signing: true                      # Writers sign host-side content writes (default)
+  trusted_workflow_repositories:     # Workflow hosts besides fullsend-ai/fullsend
+    - acme/fullsend-workflows
+  allowed_workflow_files:            # Workflow basenames that may sign, or the scalar "*"
+    - reusable-dispatch.yml
+    - reusable-prioritize.yml
+  sigstore:                          # Alternate Sigstore instance; omit for the public one
+    oidc_issuer: https://ghes.example.com/_services/token
+    oidc_audience: sigstore          # Default sigstore; never fullsend-mint
+    server_url: https://ghes.example.com
+    client_trust_config: https://config.example.com/client_trust_config.json#sha256=<64 lowercase hex>
 ```
 
 ## Field details
@@ -1882,6 +1896,54 @@ value's first characters, and `fullsend repos set` repeats the whole value
 when it is not the mapping or list the path needs. `fullsend lint` reports a
 malformed block in `.fullsend/config.yaml`, manifest validation refuses one in
 `repos.yaml`, and `fullsend run` fails on one before it creates the sandbox.
+
+### `role_attestation`
+
+Trust configuration for role attestations
+([ADR 0168](../ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md),
+[Role attestation v1](../normative/role-attestation/v1/README.md#trust-configuration)).
+Trusted host-side Fullsend code signs the content it writes with Sigstore
+keyless signing. It uses the workflow's OIDC identity and never passes the
+token to the agent sandbox. This block decides whether writers sign, which
+workflows may sign, and which Sigstore instance they use. Fullsend reads it
+from the target-branch configuration checkout, never from a pull-request head,
+an event, or agent output.
+
+- **`signing`** — Default `true`. When `false`, writers post without an
+  attestation.
+- **`trusted_workflow_repositories`** — Default empty. Repositories, as
+  `owner/repo`, that may host the signing workflow. `fullsend-ai/fullsend` is
+  always trusted, as in the token mint.
+- **`allowed_workflow_files`** — Default `reusable-dispatch.yml` and
+  `reusable-prioritize.yml`. Either a list of workflow file basenames, or the
+  scalar `"*"`, which allows any basename. A `"*"` inside a list, or any other
+  scalar, is invalid. `"*"` never relaxes the host or the
+  `.github/workflows/` location rule.
+- **`sigstore`** — Omit it to use the public Sigstore instance. Its trusted
+  root and signing configuration come through the TUF root that `sigstore-go`
+  embeds, and the Fulcio audience is `sigstore`. The public instance publishes
+  each signing certificate, so a writer signs with it only when the workflow
+  token confirms that the repository is public. Private and internal
+  repositories need an alternate instance, which this mapping selects:
+  - **`client_trust_config`** — Required. An HTTPS URL of a Sigstore
+    `ClientTrustConfig` document, with a `#sha256=<64 lowercase hex>` hash of
+    its exact bytes. The document must contain both a `trustedRoot` and a
+    `signingConfig`. Every Fulcio, Rekor, and timestamp-authority endpoint it
+    names must use HTTPS.
+  - **`oidc_issuer`** — Required. The HTTPS issuer that certificates carry.
+  - **`oidc_audience`** — Optional, default `sigstore`. It must not be
+    `fullsend-mint`, so a signing token can never be exchanged at the mint.
+  - **`server_url`** — The HTTPS web base URL of the run platform. Required
+    unless `oidc_issuer` is `https://token.actions.githubusercontent.com`, where
+    it defaults to `https://github.com`.
+
+Each field falls through to `config.base.yaml` and then to the default when
+the overlay omits it. The `sigstore` mapping is replaced as a whole. Unknown
+members are invalid, both in the block and in `sigstore`. Before it signs, the
+writer applies the token mint's workflow rules to the token's claims. The
+repository owner must be set, and the `job_workflow_ref` must name a trusted
+host and an allowed file under `.github/workflows/`. Writers retry transient
+signing failures at most three times within 60 seconds.
 
 ## Installation model
 
