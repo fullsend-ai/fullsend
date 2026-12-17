@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
@@ -28,11 +29,12 @@ func TestBuildScaffoldPRMetadata_FreshInstall(t *testing.T) {
 }
 
 func TestUninstallPRMetadata(t *testing.T) {
-	meta := UninstallPRMetadata()
+	meta := UninstallPRMetadata(ForgeGitHub)
 
 	assert.Equal(t, "chore: remove fullsend workflow", meta.CommitMsg)
 	assert.Equal(t, "chore: remove fullsend workflow", meta.PRTitle)
-	assert.Contains(t, meta.PRBody, "removes the fullsend scaffold files")
+	assert.Contains(t, meta.PRBody, "This PR removes the fullsend scaffold files")
+	assert.Contains(t, meta.PRBody, "workflow teardown")
 	assert.Contains(t, meta.PRBody, "variables")
 	// Reuses DefaultScaffoldBranch (not a distinct uninstall branch) so the
 	// already-deployed per-repo shim exclusion (head.ref ==
@@ -394,9 +396,9 @@ func catalogCommands(catalog string) map[string]bool {
 	return cmds
 }
 
-// TestPerRepoOnboardingCatalog guards the per-repo install PR body's
-// slash-command catalog against drift from reusable-dispatch.yml's routing, in
-// both directions.
+// TestPerRepoOnboardingCatalog guards the GitHub per-repo install PR body's
+// slash-command catalog, with every built-in agent enabled, against drift
+// from reusable-dispatch.yml's routing, in both directions.
 func TestPerRepoOnboardingCatalog(t *testing.T) {
 	dispatch, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
 	require.NoError(t, err)
@@ -404,7 +406,7 @@ func TestPerRepoOnboardingCatalog(t *testing.T) {
 	dispatchCmds := routedDispatchCommands(string(dispatch))
 	require.NotEmpty(t, dispatchCmds, "expected dispatch.yml to route on /fs-* commands")
 
-	catalogCmds := catalogCommands(gettingStartedCatalog)
+	catalogCmds := catalogCommands(gettingStartedSection(ForgeGitHub, nil))
 	require.NotEmpty(t, catalogCmds, "expected the per-repo catalog to document /fs-* commands")
 
 	// Forward: dispatch.yml commands must be documented (unless deliberately omitted).
@@ -433,6 +435,245 @@ func TestFreshInstallBodyIncludesCatalog(t *testing.T) {
 		ScaffoldMetadataOpts{GuardInstalled: &notInstalled})
 	assert.Contains(t, meta.PRBody, "## Getting started")
 	assert.Contains(t, meta.PRBody, "`/fs-triage`")
+}
+
+// TestGitLabOnboardingCatalogListsEveryBuiltinAgent pins the GitLab catalog,
+// with every built-in agent enabled, to the built-in agent set the GitLab
+// poller's router accepts (buildRouter: config.ValidAgentNames).
+func TestGitLabOnboardingCatalogListsEveryBuiltinAgent(t *testing.T) {
+	want := map[string]bool{}
+	for _, name := range config.ValidAgentNames() {
+		want["/fs-"+name] = true
+	}
+	assert.Equal(t, want, catalogCommands(gettingStartedSection(ForgeGitLab, nil)))
+}
+
+// reviewOnlyConfig is the issue #10117 manifest entry's delivered config:
+// only the review role, and every other built-in agent disabled.
+const reviewOnlyConfig = `version: "1"
+roles:
+  - review
+agents:
+  - name: triage
+    enabled: false
+  - name: code
+    enabled: false
+  - name: fix
+    enabled: false
+  - name: retro
+    enabled: false
+  - name: prioritize
+    enabled: false
+`
+
+func freshInstallBodyFor(t *testing.T, forgeName string, files []forge.TreeFile) string {
+	t.Helper()
+	notInstalled := false
+	meta := BuildScaffoldPRMetadata(context.Background(), forge.NewFakeClient(), "group", "project", "v0.58.0",
+		ScaffoldMetadataOpts{GuardInstalled: &notInstalled, Forge: forgeName, DeliveredFiles: files})
+	return meta.PRBody
+}
+
+func configFile(content string) []forge.TreeFile {
+	return []forge.TreeFile{{Path: ".fullsend/config.yaml", Content: []byte(content)}}
+}
+
+// prWordRE matches GitHub's change-request wording as whole words.
+var prWordRE = regexp.MustCompile(`\bPRs?\b|pull request|workflows?\b`)
+
+func TestFreshInstallBody_ForgeWordingAndEnabledAgents(t *testing.T) {
+	allCmds := []string{"/fs-triage", "/fs-code", "/fs-review", "/fs-fix", "/fs-retro", "/fs-prioritize"}
+
+	tests := []struct {
+		name       string
+		forge      string
+		files      []forge.TreeFile
+		wantCmds   []string
+		contains   []string
+		notMatchPR bool
+	}{
+		{
+			name:     "github all agents",
+			forge:    ForgeGitHub,
+			wantCmds: allCmds,
+			contains: []string{
+				"This PR adds the fullsend scaffold files",
+				"Merge this PR to activate fullsend workflows.",
+				"Once this PR is merged",
+				"(issue and/or pull request)",
+				"- `/fs-review` (PR only) — Invoke the [review](https://fullsend.sh/docs/agents/review) agent to review a pull request.",
+				"- `/fs-code` (issue only) — Invoke the [code](https://fullsend.sh/docs/agents/code) agent to implement a fix for an issue and open a PR.",
+			},
+		},
+		{
+			name:     "empty forge defaults to github",
+			forge:    "",
+			wantCmds: allCmds,
+			contains: []string{"This PR adds", "Merge this PR to activate fullsend workflows."},
+		},
+		{
+			name:     "forgejo uses pull request wording",
+			forge:    ForgeForgejo,
+			wantCmds: allCmds,
+			contains: []string{"This PR adds", "(PR only)"},
+		},
+		{
+			name:     "gitlab all agents",
+			forge:    ForgeGitLab,
+			wantCmds: allCmds,
+			contains: []string{
+				"This MR adds the fullsend scaffold files",
+				"Merge this MR to activate the fullsend CI pipeline.",
+				"Once this MR is merged",
+				"(issue and/or merge request)",
+				"- `/fs-triage` (issue or MR)",
+				"- `/fs-fix` (MR only) — Invoke the [fix](https://fullsend.sh/docs/agents/fix) agent to address review feedback on a merge request.",
+				"open an MR.",
+				"Triage also runs automatically when an issue is opened.",
+				"Review also runs automatically when a merge request is opened",
+			},
+			notMatchPR: true,
+		},
+		{
+			name:     "gitlab review only",
+			forge:    ForgeGitLab,
+			files:    configFile(reviewOnlyConfig),
+			wantCmds: []string{"/fs-review"},
+			contains: []string{
+				"- `/fs-review` (MR only) — Invoke the [review](https://fullsend.sh/docs/agents/review) agent to review a merge request. " +
+					"Review also runs automatically when a merge request is opened " +
+					"and when a merge request from the same project receives new commits.",
+			},
+			notMatchPR: true,
+		},
+		{
+			name:     "github review only has no gitlab auto-run note",
+			forge:    ForgeGitHub,
+			files:    configFile(reviewOnlyConfig),
+			wantCmds: []string{"/fs-review"},
+			contains: []string{"- `/fs-review` (PR only) — Invoke the [review](https://fullsend.sh/docs/agents/review) agent to review a pull request."},
+		},
+		{
+			name:     "agents omitted lists every agent",
+			forge:    ForgeGitLab,
+			files:    configFile("version: \"1\"\n"),
+			wantCmds: allCmds,
+		},
+		{
+			name:  "roles select agents",
+			forge: ForgeGitLab,
+			files: configFile("version: \"1\"\nroles:\n  - triage\n  - coder\n"),
+			// The coder role enables both code and fix.
+			wantCmds: []string{"/fs-triage", "/fs-code", "/fs-fix"},
+		},
+		{
+			name:  "custom agents entry does not add a command",
+			forge: ForgeGitLab,
+			files: configFile("version: \"1\"\nroles:\n  - review\nagents:\n" +
+				"  - source: https://raw.githubusercontent.com/fullsend-ai/agents/main/harness/custom.yaml\n"),
+			wantCmds: []string{"/fs-review"},
+		},
+		{
+			name:  "base layer disables an agent",
+			forge: ForgeGitLab,
+			files: []forge.TreeFile{
+				{Path: ".fullsend/config.yaml", Content: []byte("version: \"1\"\nroles:\n  - triage\n  - review\n")},
+				{Path: ".fullsend/config.base.yaml", Content: []byte("version: \"1\"\nagents:\n  - name: triage\n    enabled: false\n")},
+			},
+			wantCmds: []string{"/fs-review"},
+		},
+		{
+			name:  "deleted config is ignored",
+			forge: ForgeGitLab,
+			files: []forge.TreeFile{
+				{Path: ".fullsend/config.yaml", Content: []byte(reviewOnlyConfig), Delete: true},
+			},
+			wantCmds: allCmds,
+		},
+		{
+			name:     "unparseable config lists every agent",
+			forge:    ForgeGitLab,
+			files:    configFile("roles: [unterminated\n"),
+			wantCmds: allCmds,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := freshInstallBodyFor(t, tt.forge, tt.files)
+			want := map[string]bool{}
+			for _, c := range tt.wantCmds {
+				want[c] = true
+			}
+			assert.Equal(t, want, catalogCommands(body))
+			for _, s := range tt.contains {
+				assert.Contains(t, body, s)
+			}
+			if tt.notMatchPR {
+				assert.Empty(t, prWordRE.FindAllString(body, -1), "GitLab body must not use pull request wording:\n%s", body)
+			}
+		})
+	}
+}
+
+func TestFreshInstallBody_NoAgentsEnabledOmitsGettingStarted(t *testing.T) {
+	body := freshInstallBodyFor(t, ForgeGitLab, configFile("version: \"1\"\nroles: []\n"))
+	assert.NotContains(t, body, "## Getting started")
+	assert.Empty(t, catalogCommands(body))
+	assert.Equal(t, "This MR adds the fullsend scaffold files for per-repo installation.\n\n"+
+		"Merge this MR to activate the fullsend CI pipeline.", body)
+}
+
+// ConfigFiles, when set, takes precedence over DeliveredFiles for the
+// catalog, so callers can supply the config without changing how the new
+// version is detected.
+func TestFreshInstallBody_ConfigFilesOverrideDeliveredFiles(t *testing.T) {
+	notInstalled := false
+	meta := BuildScaffoldPRMetadata(context.Background(), forge.NewFakeClient(), "acme", "widget", "v0.58.0",
+		ScaffoldMetadataOpts{
+			GuardInstalled: &notInstalled,
+			Forge:          ForgeGitHub,
+			ConfigFiles:    configFile(reviewOnlyConfig),
+			DeliveredFiles: configFile("version: \"1\"\n"),
+		})
+	assert.Equal(t, map[string]bool{"/fs-review": true}, catalogCommands(meta.PRBody))
+}
+
+func TestUpgradeAndUninstallBodies_ForgeWording(t *testing.T) {
+	installed := true
+
+	t.Run("gitlab bump", func(t *testing.T) {
+		meta := BuildScaffoldPRMetadata(context.Background(), forge.NewFakeClient(), "group", "project", "v0.57.1",
+			ScaffoldMetadataOpts{GuardInstalled: &installed, OldVersion: "v0.56.0", Forge: ForgeGitLab})
+		assert.Equal(t, "This MR updates the fullsend CI pipeline pin from v0.56.0 to v0.57.1.", meta.PRBody)
+	})
+
+	t.Run("github bump", func(t *testing.T) {
+		meta := BuildScaffoldPRMetadata(context.Background(), forge.NewFakeClient(), "acme", "widget", "v0.57.1",
+			ScaffoldMetadataOpts{GuardInstalled: &installed, OldVersion: "v0.56.0", Forge: ForgeGitHub})
+		assert.Equal(t, "This PR updates the fullsend reusable workflow pin from v0.56.0 to v0.57.1.", meta.PRBody)
+	})
+
+	t.Run("gitlab update", func(t *testing.T) {
+		meta := BuildScaffoldPRMetadata(context.Background(), forge.NewFakeClient(), "group", "project", "v0.57.1",
+			ScaffoldMetadataOpts{GuardInstalled: &installed, OldVersion: "v0.57.1", Forge: ForgeGitLab})
+		assert.Equal(t, "This MR updates the fullsend scaffold files.", meta.PRBody)
+	})
+
+	t.Run("gitlab uninstall", func(t *testing.T) {
+		body := UninstallPRMetadata(ForgeGitLab).PRBody
+		assert.Equal(t, "This MR removes the fullsend scaffold files from this repository.\n\n"+
+			"Merge this MR to complete the CI pipeline teardown. CI/CD variables "+
+			"are removed separately by `repos uninstall` and do not require this MR to merge first.", body)
+		assert.Empty(t, prWordRE.FindAllString(body, -1))
+	})
+
+	t.Run("github uninstall", func(t *testing.T) {
+		assert.Equal(t, "This PR removes the fullsend scaffold files from this repository.\n\n"+
+			"Merge this PR to complete the workflow teardown. Repository variables and secrets "+
+			"are removed separately by `repos uninstall` and do not require this PR to merge first.",
+			UninstallPRMetadata(ForgeGitHub).PRBody)
+	})
 }
 
 func TestRuntimeSection(t *testing.T) {
