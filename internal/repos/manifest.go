@@ -1805,7 +1805,10 @@ func lookupManifestEntry(m *Manifest, owner, repo string) (ResolvedRepo, bool) {
 			continue
 		}
 		for _, e := range p.cfg.Repos {
-			if ok, _ := matchesPattern(e.Name, fullName); ok {
+			// Match the same repository names as ExpandGlobsFor. Only
+			// owner and explicit repository comparisons ignore case here.
+			org, pattern, _ := strings.Cut(e.Name, "/")
+			if ok, _ := filepath.Match(pattern, repo); ok && strings.EqualFold(org, owner) {
 				entry := e
 				entry.Name = fullName
 				return ResolvedRepo{Owner: owner, Repo: repo, Forge: p.name, Entry: entry}, true

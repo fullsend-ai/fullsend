@@ -253,6 +253,33 @@ func newChangedGlobClient() *forge.FakeClient {
 	return fc
 }
 
+func TestChangedRepoSelectors_GlobCase(t *testing.T) {
+	withUpper := strings.Replace(changedGlobManifest, "    - name: tools/*", "    - name: tools/A*\n      vendor: true\n    - name: tools/*", 1)
+	withLower := strings.Replace(withUpper, "tools/A*", "tools/a*", 1)
+	upper, lower := parseTestManifest(t, withUpper), parseTestManifest(t, withLower)
+	for _, tc := range []struct {
+		name          string
+		before, after *Manifest
+		filter        []string
+	}{
+		{"starts matching", upper, lower, nil},
+		{"stops matching", lower, upper, nil},
+		{"concrete selector", lower, upper, []string{"tools/a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clients := &changedCountingFactory{client: newChangedGlobClient()}
+			got, err := ChangedRepoSelectors(context.Background(), tc.before, tc.after, clients, tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"tools/a"}, got)
+			if tc.filter == nil {
+				assert.Equal(t, []string{"tools"}, clients.listings)
+			} else {
+				assert.Empty(t, clients.listings)
+			}
+		})
+	}
+}
+
 func TestChangedRepoSelectors_Globs(t *testing.T) {
 	tests := []struct {
 		name         string

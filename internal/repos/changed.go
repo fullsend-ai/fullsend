@@ -241,13 +241,14 @@ func globOrgsToList(before, after *Manifest, forgeName string, explicitAfter map
 			orgs[org] = true
 		}
 	}
-	for name := range explicitEntryNames(before) {
-		if explicitAfter[name] {
+	for _, e := range before.AllRepos() {
+		name := e.Name
+		if isGlob(name) || explicitAfter[strings.ToLower(name)] {
 			continue
 		}
 		owner, repo, _ := strings.Cut(name, "/")
 		if rr, ok := lookupManifestEntry(after, owner, repo); ok && rr.Forge == forgeName {
-			orgs[owner] = true
+			orgs[strings.ToLower(owner)] = true
 		}
 	}
 	return orgs, nil
@@ -262,7 +263,8 @@ func globSequencesEqual(before, after *Manifest, forgeName string, oldGlobs, new
 	}
 	for i, newGlob := range newGlobs {
 		oldGlob := oldGlobs[i]
-		if !strings.EqualFold(oldGlob.Name, newGlob.Name) {
+		// ExpandGlobsFor matches the repository pattern case-sensitively.
+		if oldGlob.Name != newGlob.Name {
 			return false, nil
 		}
 		owner, repo, _ := strings.Cut(newGlob.Name, "/")
