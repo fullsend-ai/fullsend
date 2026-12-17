@@ -62,9 +62,12 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		labels = append(labels, pad)
 	}
-	labels = append(labels, "fullsend-fix", "fullsend-no-fix")
+	labels = append(labels, "fullsend-fix", "fullsend-no-fix", SkipRetroLabel)
 
 	bounded := BoundTransportLabels(labels)
+	if !slices.Contains(bounded, SkipRetroLabel) {
+		t.Fatalf("bounded labels lost %q past the byte cap", SkipRetroLabel)
+	}
 	if !slices.Contains(bounded, "fullsend-no-fix") || !slices.Contains(bounded, "fullsend-fix") {
 		t.Fatalf("bounded labels = %v, want both control labels kept past the byte cap", bounded)
 	}
@@ -73,7 +76,7 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 	}
 	// The original slice is untouched: the keep builds a new slice rather
 	// than mutating the caller's backing array.
-	if !slices.Equal(labels[len(labels)-2:], []string{"fullsend-fix", "fullsend-no-fix"}) {
+	if !slices.Equal(labels[len(labels)-3:], []string{"fullsend-fix", "fullsend-no-fix", SkipRetroLabel}) {
 		t.Errorf("input labels mutated: %v", labels)
 	}
 
@@ -96,7 +99,7 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 }
 
 func TestIsControlLabel_ExactFiniteSet(t *testing.T) {
-	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip"}
+	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:retro:skip"}
 	got := ControlLabels()
 	slices.Sort(got)
 	slices.Sort(want)
@@ -251,7 +254,7 @@ func TestLogBoundTransportLabels_WarnsOnDrop(t *testing.T) {
 
 // TestControlReservationFitsTransportLimit derives BoundTransportLabels'
 // worst-case reservation from the actual control strings instead of trusting
-// the 129-byte figure in its doc comment. The reservation is unconditional:
+// the 145-byte figure in its doc comment. The reservation is unconditional:
 // the first selection loop adds every control label without a cap check, so
 // if the control set ever grew past TransportLabelsLimit the bound would
 // return a list over the cap, failing open exactly where it matters.
@@ -281,8 +284,8 @@ func TestControlReservationFitsTransportLimit(t *testing.T) {
 		t.Fatalf("control reservation is %d bytes, over TransportLabelsLimit %d: "+
 			"BoundTransportLabels would return a list past the cap", size, TransportLabelsLimit)
 	}
-	if size != 129 {
-		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 129. "+
+	if size != 145 {
+		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 145. "+
 			"Update the comment (and check the bound still holds) when the control set changes.", size)
 	}
 }

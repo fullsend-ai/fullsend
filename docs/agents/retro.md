@@ -64,6 +64,7 @@ threshold for a GitHub `/fs-retro` command.
 
 | Label | Meaning |
 |-------|---------|
+| `fs:retro:skip` | GitLab only. Add it to an MR before closing or merging to skip automatic Retro through the native GitLab webhook or event poller. Leave it in place until the event is processed. It does not cancel a queued run or prevent an authorized `/fs-retro` comment. |
 | `fs:triage:ready` | Applied by the post-script to proposal issues so they enter the [triage](triage.md) pipeline automatically. |
 
 ## Configuration and extension

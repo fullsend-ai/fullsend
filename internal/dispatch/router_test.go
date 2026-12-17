@@ -832,6 +832,47 @@ func TestHarnessRouter_MergedRetroNotInValidSet(t *testing.T) {
 	}
 }
 
+func TestHarnessRouter_RetroSkip(t *testing.T) {
+	for _, tc := range []struct {
+		name, forge, transition, label string
+		skip                           bool
+	}{
+		{"GitLab close", "gitlab", "closed", SkipRetroLabel, true},
+		{"GitLab merge", "gitlab", "merged", SkipRetroLabel, true},
+		{"GitLab unlabeled merge", "gitlab", "merged", "", false},
+		{"GitLab bare label", "gitlab", "merged", "skip-retro", false},
+		{"GitLab manual", "gitlab", "comment_added", SkipRetroLabel, false},
+		{"GitHub merge", "github", "merged", SkipRetroLabel, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := &NormalizedEvent{
+				Source:     Source{System: tc.forge},
+				Entity:     Entity{Kind: "change_proposal"},
+				Transition: Transition{Kind: tc.transition},
+				Actor:      Actor{Role: "write", Kind: "human"},
+				State:      State{ChangeProposal: &ChangeProposalState{}},
+			}
+			if tc.label != "" {
+				event.State.Labels = []string{tc.label}
+			}
+			if tc.transition == "comment_added" {
+				event.Transition.Comment = &TransitionComment{Command: "/fs-retro"}
+			}
+			stages, reason, err := NewHarnessRouter([]string{"retro"}).RouteWithReason(event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.skip {
+				if len(stages) != 0 || !strings.Contains(reason, SkipRetroLabel) {
+					t.Fatalf("got stages %v, reason %q; want skip due to %s", stages, reason, SkipRetroLabel)
+				}
+			} else if len(stages) != 1 || stages[0] != "retro" {
+				t.Fatalf("got stages %v, reason %q; want [retro]", stages, reason)
+			}
+		})
+	}
+}
+
 func TestHarnessRouter_UnknownTransitionKind(t *testing.T) {
 	r := NewHarnessRouter([]string{"triage", "code"})
 

@@ -36,6 +36,9 @@ const legacyFixOptInLabel = "fullsend-fix"
 const skipTriageLabel = "fs:triage:skip"
 const legacySkipTriageLabel = "skip-triage"
 
+// SkipRetroLabel suppresses automatic GitLab Retro without blocking /fs-retro.
+const SkipRetroLabel = "fs:retro:skip"
+
 // ControlLabels is the finite set of exact control labels reserved by the
 // transport bound, in no significant order. Both spellings remain readable
 // during the ADR 0103 migration. Budget labels are handled separately by
@@ -50,6 +53,7 @@ func ControlLabels() []string {
 		LegacyNoFixLabel, NoFixLabel,
 		legacyFixOptInLabel, fixOptInLabel,
 		legacySkipTriageLabel, skipTriageLabel,
+		SkipRetroLabel,
 	}
 }
 
@@ -310,6 +314,9 @@ func (r *HarnessRouter) routeMerge(event *NormalizedEvent) ([]string, string) {
 	}
 	if !r.validAgents["retro"] {
 		return nil, fmt.Sprintf("%s: agent \"retro\" is not installed", event.Transition.Kind)
+	}
+	if event.Source.System == "gitlab" && slices.Contains(event.State.Labels, SkipRetroLabel) {
+		return nil, fmt.Sprintf("%s: %s label is set", event.Transition.Kind, SkipRetroLabel)
 	}
 	return []string{"retro"}, ""
 }

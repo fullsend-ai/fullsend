@@ -547,6 +547,26 @@ func TestBuildWebhookEvents_MergeRequest(t *testing.T) {
 			t.Errorf("got %+v", got[0])
 		}
 	})
+	t.Run("skip retro uses API labels even past the transport cap", func(t *testing.T) {
+		mc := newMockClient()
+		mr := sameProjectMR(3, "merged")
+		mr.MergedAt = recent
+		mr.MergeUser = bob
+		for i := range 50 {
+			mr.Labels = append(mr.Labels, fmt.Sprintf("ordinary-label-number-%d", i))
+		}
+		mr.Labels = append(mr.Labels, dispatch.SkipRetroLabel)
+		mc.mr[3] = mr
+		mc.memberLevel[bob.ID] = 30
+		p := newWebhookPoller(mc)
+		got, err := p.BuildWebhookEvents(context.Background(), mrPayload(t, "merge", bob.ID, 3, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || len(got[0].Stages) != 0 {
+			t.Fatalf("got %+v, want one event with no Retro dispatch", got)
+		}
+	})
 	t.Run("bot close is filtered like the poller", func(t *testing.T) {
 		mc := newMockClient()
 		mr := sameProjectMR(3, "closed")

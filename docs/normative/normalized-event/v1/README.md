@@ -551,10 +551,10 @@ two forms:
   two bounds: `state.labels` stays unchanged when its JSON fits 1024 bytes.
   On overflow, the bound reserves one copy of each exact control label
   (`fullsend-no-fix`, `fs:fix:no-fix`, `fullsend-fix`, `fs:fix:opt-in`,
-  `skip-triage`, `fs:triage:skip`) and the smallest valid budget across
+  `skip-triage`, `fs:triage:skip`, `fs:retro:skip`) and the smallest valid budget across
   `fullsend-fix-budget/N` and `fs:fix:budget/N`. Valid budgets are positive
   one-to-nine-digit ASCII integers without leading zeroes. These controls
-  use at most 129 JSON bytes. Other valid budgets fill remaining space,
+  use at most 145 JSON bytes. Other valid budgets fill remaining space,
   followed by the longest fitting prefix of ordinary labels; retained
   labels keep their input order and never exceed 1024 bytes. No label
   is renamed or case-folded, and arbitrary `fs:*` labels get no reservation.
