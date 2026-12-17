@@ -256,10 +256,22 @@ fullsend_pin_ci_job_identity() {
   # SSL_CERT_FILE, GIT_SSL_CAINFO and CURL_CA_BUNDLE: clear those quietly
   # before the notice loop below, because they are fullsend's values, not
   # runner settings, and this pin re-exports its own bundle right after
-  # the fresh pass — the notice must not blame the runner for them.
-  if [ "${_fullsend_trust_ci_server_ca_done:-}" = "1" ]; then
-    unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE
-  fi
+  # the fresh pass — the notice must not blame the runner for them. The
+  # done flag alone does not decide that: GitLab also exports project,
+  # group, instance and trigger variables into the job, so
+  # _fullsend_trust_ci_server_ca_done can arrive supplied rather than set
+  # by a trust pass. Each of the three is quiet-cleared only when its
+  # value is the trust pass's own combined bundle — the path
+  # trust-ci-server-ca.sh exports — so any other value, one the trust
+  # pass never replaced, reaches the notice loop below and is named
+  # there.
+  _fs_trust_bundle="${RUNNER_TEMP:-/tmp}/fullsend-ca-bundle.pem"
+  for _fs_ca_var in SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE; do
+    if [ "${!_fs_ca_var:-}" = "${_fs_trust_bundle}" ]; then
+      unset "${_fs_ca_var}"
+    fi
+  done
+  unset _fs_ca_var _fs_trust_bundle
   unset _fullsend_trust_ci_server_ca_done
   unset FULLSEND_CI_SERVER_CA_TRUSTED
   unset REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
