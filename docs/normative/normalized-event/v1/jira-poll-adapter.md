@@ -80,6 +80,14 @@ resolution, normalization, and trigger matching. People request agents by
 adding a label
 ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)).
 
+The poller drops bot events at the same point, except a label addition from
+its own account or from an account that the `jira` entry's `write` or
+`triage` list names by account ID
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+It emits such an addition with `actor.kind: bot`, and drops one with a
+warning when the issue's changelog holds more than 10 of them in the 24 hours
+up to it. See the v1 versioning note in [README.md](README.md#versioning).
+
 ## Actor mapping
 
 > **ADR 0107 target contract — not yet implemented:** The bot-role and
@@ -91,7 +99,7 @@ adding a label
 |-------|--------|
 | `actor.id` | Jira `accountId` (preferred) or `name` when accountId unavailable |
 | `actor.kind` | For the target adapter contract, `bot` only when Jira's authoritative account metadata identifies an app or the adapter configuration identifies the authenticated poller as a verified service identity; otherwise `human`. A display-name automation pattern alone is insufficient. The current compatibility poller may retain its legacy heuristics until it adopts the ADR 0107 target implementation. |
-| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (label additions under a `jira` entry's `labels: jira_editors`; and every event other than a label addition when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every emitted event takes its role from the Jira project role. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
+| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (label additions under a `jira` entry's `labels: jira_editors`; and every event other than a label addition when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every emitted event takes its role from the Jira project role. A bot's label addition that the poller emits ([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)) takes its role from the same source as a human's, except that the lists match a bot by account entry only. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
 | `actor.bot_role` | Provider lookup of the verified bot identity; the canonical fullsend role when recognized, otherwise `null` |
 | `actor.role_verified` | `true` when bot-role or Jira project-role lookup completed, including a no-match result; `false` when resolution failed |
 | `actor.is_entity_author` | `true` when actor is the issue reporter |
@@ -248,6 +256,10 @@ trigger: >-
   && event.transition.label.name in ['ready-for-triage', 'fs:triage:ready']
   && event.transition.label.action == 'added'
 ```
+
+A label that the poller's own account adds matches such a trigger too
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+To accept only a person's label, add `&& event.actor.kind == 'human'`.
 
 Routing logic lives on harness files per
 [ADR 0061](../../../ADRs/0061-harness-cel-dispatch.md), not in poll config.

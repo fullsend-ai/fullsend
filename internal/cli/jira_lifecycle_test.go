@@ -51,12 +51,13 @@ import (
 // result, the PR/MR (with the Jira key and URL), and the code-stage update to
 // Jira live in fullsend-ai/agents (agents#1843) and are not executed here.
 // The scenario checks the inputs they read (FULLSEND_WORK_ITEM_KEY and
-// FULLSEND_WORK_ITEM_URL, an empty ISSUE_NUMBER) and that comments and
-// labels added by the Jira account they write as do not dispatch agents
-// again. On Jira a person asks for an agent only by adding a label
-// (ADR 0096), so triage and code are requested with ready-for-triage and
-// ready-to-code. The default triage, review, and retro triggers are the
-// pinned copies in testdata/; the code trigger is lifecycleCodeTrigger.
+// FULLSEND_WORK_ITEM_URL, an empty ISSUE_NUMBER), that comments by the Jira
+// account they write as dispatch no agent, and that the ready-to-code label
+// that account adds hands the issue to code (ADR 0172). On Jira a person
+// asks for an agent only by adding a label (ADR 0096), so triage and code
+// are requested with ready-for-triage and ready-to-code. The default
+// triage, review, and retro triggers are the pinned copies in testdata/;
+// the code trigger is lifecycleCodeTrigger.
 
 const (
 	lifecycleJiraBaseURL = "https://acme.atlassian.net"
@@ -69,9 +70,8 @@ const (
 	// jiramock account IDs: commenter-001 and changer-001 hold the Jira
 	// "Developers" role (actor.role write); bot-001 is the account /myself
 	// returns, i.e. the account fullsend writes to Jira as. newJiraLifecycle
-	// also puts bot-001 in a group-backed "Administrators" role so the
-	// labels it adds pass authorization and only bot classification can
-	// stop them.
+	// also puts bot-001 in a group-backed "Administrators" role, which
+	// lets the ready-to-code label it adds start code with no jira entry.
 	lifecycleDeveloper = "commenter-001"
 	lifecycleOutsider  = "outsider-001"
 	lifecycleJiraBot   = "bot-001"
@@ -266,8 +266,8 @@ func newJiraLifecycle(t *testing.T, host string) *jiraLifecycle {
 		l.repo = lifecycleGitLabRepo
 	}
 	// Give the bot account a write-or-higher project role. Without one the
-	// labels it adds would be rejected as external, masking a regression in
-	// the poller's self-authored-event (bot) classification.
+	// ready-to-code label it adds would be refused as external and stay on
+	// the issue.
 	state.SetRoleGroup("Administrators", "fullsend-bot-group")
 	state.SetUserGroups(lifecycleJiraBot, "fullsend-bot-group")
 	state.AddIssue(lifecycleIssueKey, []string{"bug"})
@@ -471,12 +471,21 @@ func TestJiraWorkItemVerticalLifecycle(t *testing.T) {
 			// 2. Triage writes back to Jira as the poller's account: run
 			// status, a result comment quoting /fs-code, and the
 			// ready-to-code label it adds when it promotes the issue.
-			// Nothing dispatches, and the label from step 1 is not
-			// replayed.
+			// The label hands the issue to code (ADR 0172) under the
+			// account's own role; the comment starts nothing, and the
+			// label from step 1 is not replayed.
 			l.postRunStatus(t, triageStatus, "1001")
 			l.comment(lifecycleJiraBot, lifecycleJiraBotName, "/fs-code\nTriage result: ready to implement")
 			l.label(lifecycleJiraBot, lifecycleJiraBotName, "ready-to-code")
-			assert.Empty(t, l.mustPoll(t), "the poller account's write-back must not dispatch")
+			handoff := l.mustPoll(t)
+			require.Len(t, handoff, 1, "dispatches: %+v", handoff)
+			assert.Equal(t, "code", handoff[0].agent)
+			assert.Equal(t, lifecycleJiraBot, handoff[0].event.Actor.ID)
+			assert.Equal(t, normevent.ActorBot, handoff[0].event.Actor.Kind)
+			assert.Equal(t, normevent.RoleAdmin, handoff[0].event.Actor.Role)
+			require.NotNil(t, handoff[0].event.Transition.Label)
+			assert.Equal(t, "ready-to-code", handoff[0].event.Transition.Label.Name)
+			assert.Equal(t, "added", handoff[0].event.Transition.Label.Action)
 
 			// 3. A comment starts no agent on Jira (ADR 0096): a
 			// developer's /fs-code and /fs-triage comments dispatch
