@@ -930,7 +930,9 @@ const labelSearchLimit = 50
 // prefix can be missing from them; when it is, a JQL search for at most
 // labelSearchLimit issues carrying the label decides. That search only
 // sees issues the caller can browse and may lag a label applied moments
-// ago.
+// ago. When the search is cut short without an exact match, the answer
+// is unknown, so an error wrapping forge.ErrPaginationLimit is returned
+// rather than reporting the label absent.
 func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error) {
 	query := url.Values{"fieldName": {"labels"}, "fieldValue": {label}}
 	var suggestions labelSuggestions
@@ -942,7 +944,7 @@ func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error
 			return true, nil
 		}
 	}
-	issues, _, err := c.SearchIssuesBounded(ctx, "labels = "+jqlQuote(label), []string{"labels"}, labelSearchLimit)
+	issues, complete, err := c.SearchIssuesBounded(ctx, "labels = "+jqlQuote(label), []string{"labels"}, labelSearchLimit)
 	if err != nil {
 		return false, fmt.Errorf("search issues labelled %q: %w", label, err)
 	}
@@ -950,6 +952,9 @@ func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error
 		if slices.Contains(issue.Fields.Labels, label) {
 			return true, nil
 		}
+	}
+	if !complete {
+		return false, fmt.Errorf("search issues labelled %q: no exact match in the first %d issues: %w", label, labelSearchLimit, forge.ErrPaginationLimit)
 	}
 	return false, nil
 }

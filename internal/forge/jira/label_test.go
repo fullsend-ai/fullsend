@@ -123,6 +123,8 @@ type labelLookupServer struct {
 	searched    [][]string
 	suggestCode int
 	searchCode  int
+	// searchMore makes the search report more results than it returned.
+	searchMore bool
 
 	suggestQueries []string
 	searches       []searchRequest
@@ -160,7 +162,11 @@ func (s *labelLookupServer) serve(t *testing.T) *httptest.Server {
 			for _, labels := range s.searched {
 				issues = append(issues, map[string]any{"fields": map[string]any{"labels": labels}})
 			}
-			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"issues": issues, "isLast": true}))
+			resp := map[string]any{"issues": issues, "isLast": !s.searchMore}
+			if s.searchMore {
+				resp["nextPageToken"] = "more"
+			}
+			assert.NoError(t, json.NewEncoder(w).Encode(resp))
 		default:
 			t.Errorf("unexpected request %s %s (the site label list must not be read)", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -229,6 +235,37 @@ func TestLabelExists_Errors(t *testing.T) {
 		require.Error(t, err)
 		assert.True(t, forge.IsForbidden(err))
 		assert.Empty(t, s.searches)
+	})
+	t.Run("search cut short without an exact match is inconclusive", func(t *testing.T) {
+		// JQL matches labels without regard to case, so a full page of
+		// other spellings says nothing about an exact match beyond it.
+		searched := make([][]string, labelSearchLimit)
+		for i := range searched {
+			searched[i] = []string{"Triaged"}
+		}
+		s := &labelLookupServer{searched: searched, searchMore: true}
+		server := s.serve(t)
+		defer server.Close()
+		client, err := New("token", WithBaseURL(server.URL))
+		require.NoError(t, err)
+		got, err := client.LabelExists(context.Background(), "triaged")
+		require.ErrorIs(t, err, forge.ErrPaginationLimit)
+		assert.False(t, got)
+	})
+	t.Run("search cut short with an exact match is found", func(t *testing.T) {
+		searched := make([][]string, labelSearchLimit)
+		for i := range searched {
+			searched[i] = []string{"Triaged"}
+		}
+		searched[labelSearchLimit-1] = []string{"triaged"}
+		s := &labelLookupServer{searched: searched, searchMore: true}
+		server := s.serve(t)
+		defer server.Close()
+		client, err := New("token", WithBaseURL(server.URL))
+		require.NoError(t, err)
+		got, err := client.LabelExists(context.Background(), "triaged")
+		require.NoError(t, err)
+		assert.True(t, got)
 	})
 	t.Run("search refused", func(t *testing.T) {
 		s := &labelLookupServer{searchCode: http.StatusForbidden}
