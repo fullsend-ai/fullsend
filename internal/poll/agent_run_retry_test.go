@@ -359,17 +359,26 @@ func TestAgentRuns_FixKillSwitchStopsBotRetry(t *testing.T) {
 func TestAgentRuns_ReviewPauseDuringBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		name, eventType, action, label string
-		wantRetry                      bool
+		legacy, wantRetry              bool
 	}{
-		{"open", "mr_event", "opened", "fs:review:pause", false},
-		{"push", "mr_event", "synchronized", "fs:review:pause", false},
-		{"manual", "mr_note", "", "fs:review:pause", true},
-		{"near miss", "mr_event", "opened", "fs:review:pause-extra", true},
+		{"open", "mr_event", "opened", "fs:review:pause", false, false},
+		{"push", "mr_event", "synchronized", "fs:review:pause", false, false},
+		{"before automatic_review marker", "mr_event", "opened", "fs:review:pause", true, true},
+		{"manual", "mr_note", "", "fs:review:pause", false, true},
+		{"near miss", "mr_event", "opened", "fs:review:pause-extra", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAgentRunHarness(t)
 			h.mc.events = nil
 			h.p.recordAgentRun("review", RoutableEvent{Type: tc.eventType, Action: tc.action, IID: 3, HeadSHA: "abc123"}, nil, 1, "", map[string]string{"STAGE": "review"})
+			if tc.legacy {
+				// Records persisted before the automatic_review marker decode
+				// with its zero value, even for an MR open.
+				for key, record := range h.p.newAgentRuns {
+					record.AutomaticReview = false
+					h.p.newAgentRuns[key] = record
+				}
+			}
 			h.mc.setSlashState(persistedPollState{AgentRunsFast: h.p.newAgentRuns, LastPollAtFast: h.start.Format(time.RFC3339)})
 			h.p.newAgentRuns = nil
 			h.failBeforeScript(1)

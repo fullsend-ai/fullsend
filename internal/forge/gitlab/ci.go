@@ -380,7 +380,8 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 	return v.Value, exists, err
 }
 
-// GetRepoVariableInfo returns stored contents and the GitLab delivery type.
+// GetRepoVariableInfo returns stored contents, the GitLab delivery type, and
+// whether GitLab masks the value from job logs.
 func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
 	path := wildcardVariablePath(owner, repo, name)
 	resp, err := c.do(ctx, http.MethodGet, path, nil)
@@ -399,11 +400,12 @@ func (c *LiveClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name 
 	var result struct {
 		Value        string `json:"value"`
 		VariableType string `json:"variable_type"`
+		Masked       bool   `json:"masked"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return forge.RepoVariable{}, false, fmt.Errorf("decode variable %s: %w", name, err)
 	}
-	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file"}, true, nil
+	return forge.RepoVariable{Value: result.Value, FileType: result.VariableType == "file", Masked: result.Masked}, true, nil
 }
 
 // ListRepoVariables returns all CI/CD variables for a project as a
@@ -1170,6 +1172,31 @@ func (c *LiveClient) CreatePipeline(ctx context.Context, owner, repo, ref string
 	return &forge.Pipeline{ID: result.ID, WebURL: result.WebURL}, nil
 }
 
+type pipelineCallerKey struct{}
+
+// WithPipelineDispatchTimeout bounds preflight reads, retry waits and the
+// start of each create attempt. Once GitLab has received a create, cancelling
+// the POST can lose the acknowledgement and cause a duplicate next cycle.
+// Let that attempt finish under the caller's cancellation and HTTP timeout.
+func WithPipelineDispatchTimeout(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithValue(parent, pipelineCallerKey{}, parent), limit)
+}
+
+func pipelineRequestContext(ctx context.Context) (context.Context, error) {
+	if parent, ok := ctx.Value(pipelineCallerKey{}).(context.Context); ok {
+		return parent, ctx.Err()
+	}
+	return ctx, nil
+}
+
+// IsPipelineCreationLimit distinguishes GitLab's per-minute pipeline
+// validation error from unrelated 400s and the general API's 429.
+func IsPipelineCreationLimit(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(apiErr.Message, "Too many pipelines created in the last minute. Try again later.")
+}
+
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
 // GitLab CI/CD Inputs (POST /projects/:id/pipeline with an "inputs" object)
 // instead of the user-defined "variables" array CreatePipeline sends. This
@@ -1235,7 +1262,11 @@ func (c *LiveClient) TriggerPipelineWithJobToken(ctx context.Context, owner, rep
 		return nil, fmt.Errorf("trigger pipeline with job token: marshal request body: %w", err)
 	}
 	path := fmt.Sprintf("/projects/%s/trigger/pipeline", projectPath(owner, repo))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
+	requestCtx, err := pipelineRequestContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("trigger pipeline with job token: %w", err)
+	}
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
 	if err != nil {
 		return nil, fmt.Errorf("trigger pipeline with job token: create request: %w", err)
 	}

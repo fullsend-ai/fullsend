@@ -294,6 +294,8 @@ esac
 		{"unrelated labels", "opened", other, other, "", "review"},
 		{"push uses event", "synchronize", other, paused, "", "review"},
 		{"lookup failed", "opened", other, "error", "", "review"},
+		{"empty live response", "opened", other, "", "", ""},
+		{"multiple live responses", "opened", other, other + "\n" + paused, "", ""},
 		{"explicit queue", "labeled", paused, paused, "fs:review:ready", "review"},
 		{"legacy queue", "labeled", paused, paused, "ready-for-review", "review"},
 		{"removal", "unlabeled", other, other, "fs:review:pause", ""},

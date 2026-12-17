@@ -266,10 +266,10 @@ A scheduled GitHub Actions workflow runs `fullsend poll --input-driver jira-poll
 
 1. Queries Jira for recently updated issues in your project.
 2. Detects new comments and label changes since the last poll.
-3. Converts each change to a [NormalizedEvent](../../normative/normalized-event/v1/) — the forge-neutral event struct that all input drivers (GitHub, GitLab, Jira) produce.
-4. Routes through the standard agent routing rules. On Jira, a comment
-   starts no agent. One poll cycle starts at most one run per agent for an
-   issue, even when several of the issue's changes match that agent.
+3. Drops the comments, since on Jira a comment starts no agent, and converts
+   each other change to a [NormalizedEvent](../../normative/normalized-event/v1/) — the forge-neutral event struct that all input drivers (GitHub, GitLab, Jira) produce.
+4. Routes through the standard agent routing rules. One poll cycle starts at most
+   one run per agent for an issue, even when several changes match that agent.
 5. On GitHub, sends each dispatch record as a `workflow_dispatch` event.
    The run it starts checks the record and starts the agent. On the
    [matrix path](#scheduled-workflow), the poll writes the records for the
@@ -1670,6 +1670,28 @@ back; the checkpoint advances past it once the issue's other records have
 dispatched. That event's activity is lost, not repeated, and leaves only the
 WARNING log line.
 
+**Dispatch time limit.** The poller starts GitLab pipelines one at a time.
+After five minutes of dispatching it starts no new issue. Once a pipeline
+has succeeded for an issue, the poller can start the rest of that issue's
+pipelines until ten minutes from the start of dispatching. These limits
+also bound preflight reads and retry waits for general API throttling
+(HTTP 429 with `Retry-After`). They are separate from the issue reading limit.
+
+A create request already sent can finish under the caller's cancellation
+and the HTTP client's 30-second timeout. A late success still counts.
+Completed issues advance their `lastCheck`. An unfinished issue keeps its
+checkpoint, so the next cycle can repeat pipelines that already started
+if only some succeeded or GitLab's response was lost. The log reports
+`WARNING: the 5m0s dispatch time limit was reached with the records of <N> issue(s) not dispatched; ...`.
+If no issue finished dispatching before the cutoff, the run fails with
+`the 5m0s dispatch time limit was reached before the records of any issue were dispatched`.
+
+GitLab also enforces a [pipeline creation limit](https://docs.gitlab.com/administration/cicd/limits/#pipeline-creation-rate-limits).
+When GitLab returns HTTP 400 saying too many pipelines were created in
+the last minute, the poller stops sending and reports a dispatch failure.
+The affected issue and later issues with pending pipelines keep their
+checkpoints for the next cycle. Other validation errors do not stop the batch.
+
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
 `{instance}` is the host and any path prefix of `--gitlab-url`. A GitLab
@@ -2596,7 +2618,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 | GitLab Jira dispatch fails with `does not accept Jira work items` | The project's scaffold predates Jira dispatch | Rerun `fullsend repos install` for the project and merge the scaffold update. See [GitLab runtime](#gitlab-runtime) |
 | `WARNING: skipping event … for issue …: normalized event: …` in the poll log | The poller could not map the Jira event to a valid normalized event (for example a non-numeric issue id, or an author with neither an `accountId` nor a `name`) | The event is never dispatched: the checkpoint advances past it (for a GitLab target, once the issue's other dispatches succeed; until then each retry logs the warning again, see [Failures](#failures)) — unless *every* event of the cycle was dropped (failed validation or failed matching), in which case the poll fails and no checkpoint advances (see the next two rows). For an author with neither `accountId` nor `name`, have another account remove the label and add it back: that change maps cleanly. A non-numeric issue id belongs to the issue, so no new activity on it maps; report it to fullsend with the log line, which names the raw id Jira sent (an id the Jira UI does not show). An issue served without a `labels` field is treated as unlabeled, not skipped |
 | The poll fails with `all N events this cycle failed normalized-event validation` | Every event of the cycle was dropped for failing normalized-event validation — either a systemic cause (a Jira response-shape change, or an adapter gap) or the cycle's one event being bad: the guard counts events, not issues, so a single bad event in a one-event cycle is "every event" | No checkpoint was advanced, so the events are retried next cycle — and, while the dropped events are the cycle's only activity, every cycle: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` lines above the error for the cause; if they name one cause for every issue, the Jira response shape may have changed — report it to fullsend with the log lines |
-| The poll fails with `all N events this cycle were dropped before dispatch (… failed matching)` | Every event of the cycle was dropped before dispatch and at least one failed trigger matching — either the matcher errored on each event, or a mixed cycle where the remaining events failed validation; the error's counts say how many of each | No checkpoint was advanced, so the events are retried next cycle — with the same bound as failed validation: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` and `WARNING: matching event …` lines above the error for the cause — when the error lists both counts, inspect both kinds of warning. A matcher that errors on every event is a harness trigger or execution-ref problem, not a Jira problem |
+| The poll fails with `all N events this cycle were dropped before dispatch (… failed matching)` | Comments do not count as events here. Every remaining event was dropped before dispatch and at least one failed trigger matching — either the matcher errored on each event, or a mixed cycle where the remaining events failed validation; the error's counts say how many of each | No checkpoint was advanced, even for an issue with only comments. The events are retried next cycle — with the same bound as failed validation: the red runs repeat until the events age past the first-poll backfill floor (24h by default) or another issue produces a valid event. Read the per-event `WARNING: skipping event …` and `WARNING: matching event …` lines above the error for the cause — when the error lists both counts, inspect both kinds of warning. A matcher that errors on every event is a harness trigger or execution-ref problem, not a Jira problem |
 | The poll fails with `all N events this cycle failed normalized-event validation` and the per-event warnings name `entity.key "P-1" is not a Jira work item key` (every cycle) | The Jira project's key is a single character, which exists only on legacy Server/Data Center deployments: the config gate accepts it (`jiraProjectKeyRe`), but a Jira work item key requires a two-or-more-character project part, so every event of the project fails validation | Such a project cannot be polled by this driver. No checkpoint advances, so the failure repeats every cycle; report it to fullsend with the log lines |
 | Triage or code results do not appear on the Jira issue | The built-in agents are pinned to a release that predates Jira result writes | Use built-in agents from the agents release that follows v0.52.0, or later. Re-pin a harness registered with `source:` or composed with `base:` with `fullsend agent update <name>`. See [Where built-in agent results appear](#where-built-in-agent-results-appear) |
 | Code run skipped; the Jira issue has a comment starting `An open pull request already addresses <KEY> — skipping automated implementation.` | An open pull request written by a person names the issue key in its title or description. Bot pull requests do not count | Close the pull request, or edit its title and description so they no longer name the issue key. Then add the `fs:code:ready` label to the Jira issue again, removing it first if the issue still has it. See [If the code agent skips the run](#if-the-code-agent-skips-the-run) |

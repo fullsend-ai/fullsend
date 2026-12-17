@@ -646,7 +646,12 @@ jobs:
                   # On open and draft promotion, also check the current PR.
                   if [[ "${REVIEW_PAUSED}" == "false" && "${EVENT_ACTION}" != "synchronize" && -n "${PR_NUMBER:-}" ]]; then
                     if current=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" | jq -r 'any(.labels[]?; .name == "fs:review:pause")'); then
-                      REVIEW_PAUSED="${current}"
+                      if [[ "${current}" == "true" || "${current}" == "false" ]]; then
+                        REVIEW_PAUSED="${current}"
+                      else
+                        echo "::warning::Invalid review pause flag from the live PR, skipping automatic review"
+                        REVIEW_PAUSED=true
+                      fi
                     else
                       echo "::warning::Could not refresh review labels, using the pull request event"
                     fi

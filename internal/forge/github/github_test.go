@@ -8525,6 +8525,7 @@ func TestGetRepoVariableInfo(t *testing.T) {
 			defer srv.Close()
 			v, exists, err := newTestClient(t, srv).GetRepoVariableInfo(context.Background(), "acme", "api", "IDENTIFIER")
 			assert.False(t, v.FileType)
+			assert.False(t, v.Masked)
 			if status == http.StatusForbidden {
 				require.Error(t, err)
 				assert.False(t, exists)

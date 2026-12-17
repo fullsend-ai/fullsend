@@ -110,11 +110,16 @@ requests are supported. Pausing neither cancels a running job nor blocks merging
   checks the event and, on open or draft promotion, also looks up current
   labels if the event has no pause. This catches labels added just after
   creation by `gh pr create --label` if they arrive before the lookup.
-  A failed lookup falls back to the event. Fork reviews use the current PR
+  A failed lookup falls back to the event. If a successful lookup produces
+  an invalid pause flag, the workflow skips automatic review.
+  Fork reviews use the current PR
   fetched by the fork workflow. A label added after routing can miss that run.
 - **GitLab** checks the label on MR open and push. Before retrying an
   automatic review that failed to start, the poller checks current labels
-  again. Retries of `/fs-review` still work.
+  again. Retries of `/fs-review` still work. Retries already in backoff
+  when upgrading from a version without the `automatic_review` marker
+  keep their previous behavior until the record completes or expires.
+  The pause cannot suppress those older retries.
 
 The pause belongs to the operator. The code agent requests reviews and the
 review post-script maintains outcome labels.
