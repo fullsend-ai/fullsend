@@ -3,6 +3,7 @@ package jirapoll
 import (
 	"log"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -61,8 +62,11 @@ func (p *Poller) admittedBotAdds(entry jira.ChangelogEntry, at time.Time) []time
 // entries after lastCheck, an issue property that anyone with Edit Issues can
 // rewrite. A dropped addition's label stays on the issue. Additions made at
 // the same moment, such as labels added in one change, count together, so a
-// change that crosses the limit is dropped whole.
+// change that crosses the limit is dropped whole. It sorts botAdds in place
+// first: countBotAdds needs the times oldest first, whatever order the
+// changelog came in.
 func (p *Poller) limitBotLabelAdds(events []JiraEvent, botAdds []time.Time) []JiraEvent {
+	slices.SortFunc(botAdds, time.Time.Compare)
 	var kept []JiraEvent
 	for _, event := range events {
 		if p.actorKind(event) == "bot" {
@@ -79,15 +83,12 @@ func (p *Poller) limitBotLabelAdds(events []JiraEvent, botAdds []time.Time) []Ji
 	return kept
 }
 
-// countBotAdds returns how many of times fall within the botLabelAddWindow
-// that ends at t: after t less the window, and not after t.
+// countBotAdds returns how many of times, sorted oldest first, fall within
+// the botLabelAddWindow that ends at t: after t less the window, and not
+// after t.
 func countBotAdds(times []time.Time, t time.Time) int {
 	start := t.Add(-botLabelAddWindow)
-	n := 0
-	for _, at := range times {
-		if at.After(start) && !at.After(t) {
-			n++
-		}
-	}
-	return n
+	from := sort.Search(len(times), func(i int) bool { return times[i].After(start) })
+	to := sort.Search(len(times), func(i int) bool { return times[i].After(t) })
+	return to - from
 }

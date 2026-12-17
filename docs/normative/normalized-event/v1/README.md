@@ -105,6 +105,17 @@ is intended: the matrix output could only ever lead to a `fullsend run` that
 refuses the key anyway. The general rule that pattern tightening requires v2
 still holds for shapes consumers accept.
 
+One Jira adapter extension stays within v1
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+The Jira poller emits a label addition with `actor.kind: bot` when its author
+is the poller's own account, or a bot account that the `jira` entry's `write`
+or `triage` list names by account ID. Such an event fits the v1 schema as it
+stands, and GitHub bot label additions already have its shape (see
+[`ready-to-code-labeled.json`](examples/ready-to-code-labeled.json)). A Jira
+trigger that tests only the label matches such an addition too. To accept only
+a person's label, add `event.actor.kind == "human"` to the trigger (see
+[CEL triggers](jira-poll-adapter.md#cel-triggers)).
+
 The new optional fields are additive, but consumers that vendor this
 schema with `additionalProperties: false` must refresh their copy before an
 adapter emits `actor.bot_role`, `actor.role_verified`,
@@ -275,9 +286,13 @@ absent `role_verified` field means that bot-role lookup was not applicable. At
 the time of this ADR, GitHub is the only production adapter implementing this
 exception; other source adapters must provide equivalent authoritative label
 and actor-transition evidence before enabling the target behavior. The Jira
-poller is the second, for label additions from its own account and from
-accounts its `jira` entry lists by account ID
+poller is the second under a `jira` entry's `labels: jira_editors` rule, for
+label additions from its own account and from accounts its `jira` entry lists
+by account ID
 ([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+Under another `labels:` rule, or with no `jira` entry, such an addition takes
+the role threshold instead (see
+[Authorization v1](../../authorization/v1/README.md#label-application)).
 Whether an event uses the legacy representation is determined by the adapter's
 implementation contract, not inferred from field omission alone.
 

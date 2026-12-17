@@ -434,13 +434,19 @@ trigger: >
   event.entity.kind == "work_item"
     && !has(event.entity.linked_change_proposal)
     && event.source.system in ["github", "gitlab", "jira"]
-    && event.transition.kind == "label_changed"
-    && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
-    && event.transition.label.action == "added"
-    && event.actor.kind == "human"
+    && ((event.transition.kind == "comment_added"
+        && has(event.transition.comment.command)
+        && event.transition.comment.command == "/fs-code"
+        && event.actor.kind == "human")
+      || (event.transition.kind == "label_changed"
+        && event.transition.label.name in ["ready-to-code", "fs:code:ready"]
+        && event.transition.label.action == "added"
+        && event.actor.kind == "human"))
 ```
 
-Register the override as
+An override's `trigger` replaces the whole built-in trigger, so the example
+repeats the built-in code trigger and adds `event.actor.kind == "human"` to
+its label clause. Register the override as
 [Letting the assignee start Code](#letting-the-assignee-start-code) shows.
 
 > **Upgrading:** labels that the poller's own account adds now start agents.
@@ -459,6 +465,15 @@ Register the override as
 >   agent again and again, and one that matches the run label starts its
 >   agent once more. To keep the code agent waiting for a person, use the
 >   override above.
+> - **Triage's comments:** when triage promotes an issue, its comment on Jira
+>   can still say to add `fs:code:ready`, and after a split, to add
+>   `fs:triage:ready` to each new issue, though triage has added that label
+>   itself. Where the poller's labels start agents, check the newest
+>   run-status comment on the issue that would get the label before you add
+>   it. On a new issue from a split, one that starts with
+>   `🤖 Triage · Started` or `🤖 Finished Triage` means triage has already
+>   started there. For `fs:code:ready`, see
+>   [Check whether a code run has ended](#check-whether-a-code-run-has-ended).
 > - **One Jira account for several repositories:** each repository that polls
 >   an issue now starts agents from the labels that any of them adds. See
 >   [Multi-repo polling](#multi-repo-polling).

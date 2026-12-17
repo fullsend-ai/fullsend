@@ -305,6 +305,11 @@ func TestRunBotLabelAddLimit(t *testing.T) {
 			}),
 			wantWarn: []string{warn("new-a", 11), warn("new-b", 11)},
 		},
+		{
+			name:     "a changelog out of time order counts the same",
+			log:      slices.Concat(adds(self, "new", 1, now.Add(-30*time.Minute)), adds(self, "older", 1, now.Add(-26*time.Hour)), adds(self, "old", 10, now.Add(-20*time.Hour))),
+			wantWarn: []string{warn("new-a", 11)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -356,6 +361,88 @@ func TestRunBotLabelAddLimit(t *testing.T) {
 			for _, want := range tt.wantWarn {
 				if !strings.Contains(logs.String(), want) {
 					t.Errorf("log lacks the warning %q; log:\n%s", want, logs.String())
+				}
+			}
+		})
+	}
+}
+
+// TestRunBotLabelAddsPastLimitDoNotCapOutLabelAdd: the poller drops bot
+// label additions past the per-issue limit (ADR 0172, Decision 5) before
+// the per-issue event cap. A poll that reads maxEventsPerIssue of the
+// poller's own label additions on one issue still passes a person's label
+// add from the same poll to the matcher.
+func TestRunBotLabelAddsPastLimitDoNotCapOutLabelAdd(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	self := jira.User{AccountID: selfAccount, AccountType: "atlassian"}
+	person := jira.User{AccountID: "person-id", AccountType: "atlassian"}
+	mc := newMockClient()
+	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
+	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-time.Hour))
+	// The bot's additions come before the person's, so without the limit
+	// they would fill the cap ahead of it.
+	for i := range maxEventsPerIssue {
+		at := now.Add(-50*time.Minute + time.Duration(i)*time.Second)
+		mc.changelog["PROJ-1"] = append(mc.changelog["PROJ-1"], labelAdd(fmt.Sprintf("%d", i), self, at, fmt.Sprintf("bot-%d", i)))
+	}
+	mc.changelog["PROJ-1"] = append(mc.changelog["PROJ-1"], labelAdd("200", person, now.Add(-time.Minute), "ready-to-code"))
+
+	logs := captureLog(t)
+	m := newGateMatcher(harnessdispatch.AuthOptions{JiraLabelsByEditPermission: true})
+	p := authTestPoller(mc, m, Authorization{Configured: true})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if m.roleOf(person.AccountID) == "" {
+		t.Error("the person's label add never reached the matcher")
+	}
+	if strings.Contains(logs.String(), "capping dispatch") {
+		t.Error("bot label additions past the limit counted toward the per-issue event cap")
+	}
+}
+
+// TestAdmittedBotAdds pins what one changelog entry adds to the per-issue
+// limit: the entry's time once for each label that an admitted bot adds,
+// from the entry's labels item alone.
+func TestAdmittedBotAdds(t *testing.T) {
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	self := jira.User{AccountID: selfAccount, AccountType: "atlassian"}
+	listedBot := jira.User{AccountID: "write-app", AccountType: "app"}
+	person := jira.User{AccountID: "person", AccountType: "atlassian"}
+	labels := func(from, to string) jira.ChangeItem {
+		return jira.ChangeItem{Field: "labels", FromString: from, ToString: to}
+	}
+	p := &Poller{selfAccountID: selfAccount, opts: Options{Authorization: Authorization{
+		Configured: true,
+		Write:      ActorList{Accounts: []string{listedBot.AccountID, person.AccountID}},
+	}}}
+	tests := []struct {
+		name   string
+		author jira.User
+		items  []jira.ChangeItem
+		want   int // additions counted, each at the entry's time
+	}{
+		{"own account adds two labels in one change", self, []jira.ChangeItem{labels("kept", "kept a b")}, 2},
+		{"listed bot adds a label", listedBot, []jira.ChangeItem{labels("", "a")}, 1},
+		{"only the labels item of a change counts", self, []jira.ChangeItem{
+			{Field: "summary", FromString: "old", ToString: "old new"},
+			labels("", "a"),
+			{Field: "status", FromString: "To Do", ToString: "In Progress"},
+		}, 1},
+		{"own account edits a field other than labels", self, []jira.ChangeItem{{Field: "description", ToString: "fs:code:ready"}}, 0},
+		{"own account removes a label", self, []jira.ChangeItem{labels("a b", "a")}, 0},
+		{"unlisted automation adds a label", automationActor, []jira.ChangeItem{labels("", "a")}, 0},
+		{"listed person adds a label", person, []jira.ChangeItem{labels("", "a")}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := p.admittedBotAdds(jira.ChangelogEntry{Author: tt.author, Items: tt.items}, at)
+			if len(got) != tt.want {
+				t.Errorf("admittedBotAdds counted %d additions, want %d", len(got), tt.want)
+			}
+			for _, g := range got {
+				if !g.Equal(at) {
+					t.Errorf("an addition counted at %v, want the entry's time %v", g, at)
 				}
 			}
 		})

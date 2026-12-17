@@ -86,7 +86,7 @@ its own account or from an account that the `jira` entry's `write` or
 ([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
 It emits such an addition with `actor.kind: bot`, and drops one with a
 warning when the issue's changelog holds more than 10 of them in the 24 hours
-up to it.
+up to it. See the v1 versioning note in [README.md](README.md#versioning).
 
 ## Actor mapping
 
