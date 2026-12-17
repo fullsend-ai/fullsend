@@ -335,6 +335,14 @@ artifacts:
 
 ## Upgrading
 
+> **Breaking release note: CI run artifacts.** The `all` level now uploads a
+> post-scan snapshot, not live output after the post-script. Staging rejects
+> files larger than 256 MiB each. Update your CI CLI pin to a release that
+> lists `--scan-snapshot-dir` in `fullsend prepare-artifacts --help`, and
+> re-sync the scaffold if you use GitLab. Older CLI pins skip uploads at
+> every level, including `metadata`. See [CLI compatibility](#upgrading-cli-compatibility)
+> and the [output size limit](#upgrading-output-size-limit).
+
 - **GitLab artifact path.** After you re-sync the `.fullsend` scaffold, the
   agent job uploads `fullsend-artifact/` instead of `output/`. Anything that
   downloads the job artifact by path must look under `fullsend-artifact/`.
