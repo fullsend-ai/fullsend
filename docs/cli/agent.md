@@ -465,6 +465,14 @@ A field without a value is left out. If a local harness file cannot be read,
 the agent is listed without `base` and a warning is printed on stderr.
 
 The document matches [`agent-list.schema.json`](agent-list.schema.json).
+Consumers can validate stdout against that file. The schema sets
+`additionalProperties` to `false` and enumerates `kind`, so unknown fields
+and unknown `kind` values are errors. Adding, removing, or renaming a field,
+adding a `kind` value, or changing a type, pattern, or enum is an
+incompatible change: bump `schema_version` and update the schema in the same
+change. Do not add fields or `kind` values under version `1`. Consumers should
+switch on `schema_version` and validate against the schema that ships with
+that CLI version.
 
 ## `agent update`
 

@@ -10,7 +10,7 @@
     "schema_version": {
       "type": "integer",
       "const": 1,
-      "description": "Document version. 1 is the current schema."
+      "description": "Document version. 1 is the current schema. Compatibility policy: this schema sets additionalProperties to false and enumerates kind, so adding, removing or renaming a field, adding a kind value, or changing a type, pattern or enum is an incompatible change that bumps schema_version and updates this schema in the same change. Do not add fields or kind values under version 1. Consumers should switch on schema_version and validate against the schema that ships with that CLI version."
     },
     "agents": {
       "type": "array",
