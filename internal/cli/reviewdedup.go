@@ -17,7 +17,16 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-const reviewSkipMarker = "<!-- fullsend:review-skip -->"
+// reviewSkipMarker marks the review run's unchanged-diff skip note,
+// taken from the marker package's registry of the built-in agents'
+// marked results so the door's skip note and the registry's row cannot
+// drift apart. It is deliberately distinct from reviewMarker: the
+// prior-review fetchers (pre-fetch-prior-review.sh and the GitLab
+// run-agent-job.sh) select the newest comment carrying reviewMarker as
+// the previous review, so a skip note posted with the review marker
+// would be read as the prior review and hide the real review content
+// the next re-review needs.
+const reviewSkipMarker = marker.ReviewSkip
 
 // supersededSkipPhrase appears in a skip note a full review already rewrote; a
 // later full review leaves such a note alone so it keeps the commit that

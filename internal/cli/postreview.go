@@ -30,15 +30,15 @@ import (
 )
 
 // reviewMarkerStem is the review result marker without its closing
-// " -->", opening with the shared marker grammar's opener
-// (marker.Opener) so the review marker cannot drift from the rest of the
-// family. A comment carries the review marker when its body matches the
-// family pattern anchored at the marker's own closer: the plain marker
-// the review door posts now, and any run's scoped form (#10277) —
-// neither of which contains the other. The anchored match rejects a
-// stem-extending marker (review-agent-extras), which the bare stem
-// would select.
-const reviewMarkerStem = marker.Opener + "review-agent"
+// " -->", taken from the marker package's registry of the built-in
+// agents' marked results, so the review door's stem and the registry's
+// review marker cannot drift apart. A comment carries the review marker
+// when its body matches the family pattern anchored at the marker's own
+// closer: the plain marker the review door posts now, and any run's
+// scoped form (#10277) — neither of which contains the other. The
+// anchored match rejects a stem-extending marker (review-agent-extras),
+// which the bare stem would select.
+const reviewMarkerStem = marker.ReviewAgentStem
 
 // reviewMarker is assembled from the shared grammar's closer
 // (marker.Closer) rather than a literal, so the review marker's
@@ -62,8 +62,10 @@ const reviewNoticeMarker = "<!-- fullsend:review-notice -->"
 // run-scoped marker — keeps working, and the run marker gives timeline
 // analysis the run affinity the scoped review-agent form used to carry.
 // Derived from reviewMarker so the door's base and the notifier's
-// (tracker.RunMarkerBase(preferred), run.go) cannot drift apart.
-var reviewRunIDMarkerBase = tracker.RunMarkerBase(reviewMarker)
+// (tracker.RunMarkerBase(preferred), run.go) cannot drift apart. Calls
+// marker.RunMarkerBase directly — the file already imports the marker
+// package — rather than the tracker's forwarding wrapper (AP-007).
+var reviewRunIDMarkerBase = marker.RunMarkerBase(reviewMarker)
 
 // reviewRunIDMarker returns the run marker this run's review body
 // carries: reviewRunIDMarkerBase scoped with this CI run's ID — the same

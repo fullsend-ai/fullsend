@@ -44,6 +44,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	vertexinference "github.com/fullsend-ai/fullsend/internal/inference/vertex"
 	"github.com/fullsend-ai/fullsend/internal/inference/vertexauth"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -1737,7 +1738,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			printer.StepWarn("Status notifications disabled: " + notifyErr.Error())
 		} else {
 			description := titleCase(strings.ReplaceAll(agentName, "-", " "))
-			if preferred := agentResultMarker(agentName); preferred != "" {
+			if preferred := marker.AgentResultMarker(agentName); preferred != "" {
 				// Every built-in agent whose post step posts a marked
 				// result sets its preferred result marker (#9335): of the
 				// comments the run posts, only the one carrying the

@@ -97,6 +97,7 @@ func TestUnscopeAndRunScopeIn(t *testing.T) {
 		{"scope of the base's own stem", "text\n<!-- fullsend:review-agent:42 -->\nmore", "42", true},
 		{"a plain occurrence carries no scope", base, "", false},
 		{"a plain occurrence before a scoped one is skipped", base + " x " + "<!-- fullsend:review-agent:42 -->", "42", true},
+		{"an invalid-scope occurrence before a valid one is skipped by the rescan", "<!-- fullsend:review-agent:weird id --> x <!-- fullsend:review-agent:42 -->", "42", true},
 		{"a stem-extending marker never matches", "<!-- fullsend:review-agent-extras -->", "", false},
 		{"a scope outside the run-ID charset never matches", "<!-- fullsend:review-agent:4 2 -->", "", false},
 	}

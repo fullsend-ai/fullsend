@@ -8,18 +8,19 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func newPostCommentCmd() *cobra.Command {
 	var (
-		repo   string
-		number int
-		marker string
-		result string
-		token  string
-		dryRun bool
+		repo        string
+		number      int
+		agentMarker string
+		result      string
+		token       string
+		dryRun      bool
 	)
 
 	cmd := &cobra.Command{
@@ -107,10 +108,10 @@ The --result flag accepts a file path or "-" for stdin.`,
 				// MinimizeSuperseded keys on the marker the caller
 				// passed: the fold matches the whole marker family
 				// either way.
-				Marker:             marker,
-				RunIDMarker:        doorRunMarker(marker, os.Getenv),
+				Marker:             agentMarker,
+				RunIDMarker:        doorRunMarker(agentMarker, os.Getenv),
 				DryRun:             dryRun,
-				MinimizeSuperseded: supersedingResultMarkers[marker],
+				MinimizeSuperseded: marker.Supersedes(agentMarker),
 			}
 			_, err = sticky.Post(cmd.Context(), client, owner, repoName, number, body, cfg, printer)
 			return err
@@ -119,7 +120,7 @@ The --result flag accepts a file path or "-" for stdin.`,
 
 	cmd.Flags().StringVar(&repo, "repo", "", "repository in owner/repo format (required)")
 	cmd.Flags().IntVar(&number, "number", 0, "issue or pull request number (required)")
-	cmd.Flags().StringVar(&marker, "marker", "", "hidden HTML marker to identify this agent's comments (required)")
+	cmd.Flags().StringVar(&agentMarker, "marker", "", "hidden HTML marker to identify this agent's comments (required)")
 	cmd.Flags().StringVar(&result, "result", "-", "path to comment body file, or '-' for stdin")
 	cmd.Flags().StringVar(&token, "token", "", "GitHub token (default: GH_TOKEN, GITHUB_TOKEN, or gh auth token)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print what would be posted without making API calls")
