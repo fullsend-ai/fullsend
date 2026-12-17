@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,6 +230,10 @@ func TestTrustError(t *testing.T) {
 	assert.True(t, retry.IsRetryable(trustError("x", &metadata.ErrDownloadHTTP{StatusCode: 429})))
 	assert.False(t, retry.IsRetryable(trustError("x", &metadata.ErrDownloadHTTP{StatusCode: 404})))
 	assert.True(t, retry.IsRetryable(trustError("x", timeoutErr{})))
+	// Context errors are the caller's choice to stop, never transient.
+	assert.False(t, retry.IsRetryable(trustError("x", context.Canceled)))
+	assert.False(t, retry.IsRetryable(trustError("x", context.DeadlineExceeded)))
+	assert.False(t, retry.IsRetryable(trustError("x", &url.Error{Op: "Get", URL: "https://x", Err: context.DeadlineExceeded})))
 	err := trustError("x", errors.New("expired metadata"))
 	assert.False(t, retry.IsRetryable(err))
 	assert.ErrorIs(t, err, ErrTrust)

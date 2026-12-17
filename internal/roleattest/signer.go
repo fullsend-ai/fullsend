@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -302,23 +301,38 @@ func (s *Signer) defaultServices(t *Trust, rec *transientRecorder) (*services, e
 			return nil, fmt.Errorf("%w: selecting a timestamp authority: %w", ErrTrust, err)
 		}
 	}
+	// Every endpoint must use HTTPS and gets its own hardened transport,
+	// because the endpoints come from the trust document, which pins its
+	// contents but not which hosts it names.
+	transports := make(map[string]http.RoundTripper)
 	for _, svc := range append(append([]root.Service{fulcio}, logs...), tsas...) {
-		if u, err := url.Parse(svc.URL); err != nil || u.Scheme != "https" || u.Host == "" {
-			return nil, fmt.Errorf("%w: Sigstore service endpoint %q must use HTTPS", ErrTrust, svc.URL)
+		rt, err := newServiceTransport(svc.URL)
+		if err != nil {
+			return nil, err
 		}
+		transports[svc.URL] = rec.wrap(rt)
 	}
 	out := &services{
 		certificates: sign.NewFulcio(&sign.FulcioOptions{
-			BaseURL: fulcio.URL, Timeout: serviceTimeout, Transport: rec.wrap(http.DefaultTransport),
+			BaseURL: fulcio.URL, Timeout: serviceTimeout, Transport: transports[fulcio.URL],
 		}),
 		trustedMaterial: t.TrustedRoot,
 	}
 	for _, l := range logs {
-		out.logs = append(out.logs, sign.NewRekor(&sign.RekorOptions{BaseURL: l.URL, Timeout: serviceTimeout, Version: l.MajorAPIVersion}))
+		opts := &sign.RekorOptions{BaseURL: l.URL, Timeout: serviceTimeout, Version: l.MajorAPIVersion}
+		if l.MajorAPIVersion == 2 {
+			opts.ClientV2, err = newRekorV2Client(l.URL, transports[l.URL])
+		} else {
+			opts.Client, err = newRekorV1Client(l.URL, transports[l.URL])
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: creating a transparency log client: %w", ErrTrust, err)
+		}
+		out.logs = append(out.logs, sign.NewRekor(opts))
 	}
 	for _, ts := range tsas {
 		out.timestamps = append(out.timestamps, sign.NewTimestampAuthority(&sign.TimestampAuthorityOptions{
-			URL: ts.URL, Timeout: serviceTimeout, Transport: rec.wrap(http.DefaultTransport),
+			URL: ts.URL, Timeout: serviceTimeout, Transport: transports[ts.URL],
 		}))
 	}
 	return out, nil
@@ -361,7 +375,9 @@ func classifySigningError(err error, rec *transientRecorder, token string) error
 	var netErr net.Error
 	var se statusError
 	switch {
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// A context error is the caller's choice to stop waiting, not a
+		// transient failure, even though DeadlineExceeded is a net.Error.
 		return wrapped
 	case rec.hit.Load(),
 		errors.As(err, &netErr),

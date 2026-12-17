@@ -3,6 +3,7 @@ package roleattest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -417,6 +418,13 @@ func TestClassifySigningError(t *testing.T) {
 	assert.True(t, retry.IsRetryable(classifySigningError(fakeStatusErr{429}, rec, "")))
 	assert.False(t, retry.IsRetryable(classifySigningError(fakeStatusErr{400}, rec, "")))
 	assert.False(t, retry.IsRetryable(classifySigningError(context.Canceled, rec, "")))
+	// A context deadline is a net.Error but never transient, even when a
+	// service had already failed during the attempt.
+	assert.False(t, retry.IsRetryable(classifySigningError(context.DeadlineExceeded, rec, "")))
+	assert.False(t, retry.IsRetryable(classifySigningError(fmt.Errorf("Fulcio: %w", context.DeadlineExceeded), &transientRecorder{}, "")))
+	hit := &transientRecorder{}
+	hit.hit.Store(true)
+	assert.False(t, retry.IsRetryable(classifySigningError(context.DeadlineExceeded, hit, "")))
 
 	// A 5xx seen by the recording transport makes a text-only error
 	// retryable.

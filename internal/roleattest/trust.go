@@ -258,6 +258,10 @@ func trustError(what string, err error) error {
 	var httpErr *metadata.ErrDownloadHTTP
 	var netErr net.Error
 	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// A context error is the caller's choice to stop waiting, not a
+		// transient failure, even though DeadlineExceeded is a net.Error.
+		return wrapped
 	case errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500):
 		return retry.Retryable(wrapped)
 	case errors.As(err, &netErr):
