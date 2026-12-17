@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -180,6 +181,37 @@ func TestResolveForge_MaxCostUSDNotSettableFromForgeConfig(t *testing.T) {
 	})
 
 	t.Run("top-level set: the forge block cannot replace the cap", func(t *testing.T) {
+		h := load(t, "max_cost_usd: 2.5\n")
+		require.NotNil(t, h.MaxCostUSD)
+		assert.InDelta(t, 2.5, *h.MaxCostUSD, 0.0001)
+	})
+}
+
+// The overlays half of the same rule. An overlays: entry has the fields of a
+// forge.<platform> block (OverlayEntry embeds ForgeConfig), so the load drops
+// a max_cost_usd key there too, and an entry that matches and merges can
+// neither set nor replace the cap. The harness is loaded with LoadWithBase,
+// as fullsend run loads it. If OverlayEntry or ForgeConfig gains the field,
+// this test should fail and force a decision about the contract.
+func TestResolveOverlays_MaxCostUSDNotSettableFromOverlayEntry(t *testing.T) {
+	load := func(t *testing.T, topLevel string) *Harness {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "test.yaml")
+		content := "agent: agents/test.md\nrole: test\n" + topLevel +
+			"overlays:\n  - when: 'runtime.forge == \"github\"'\n    policy: policies/gh.yaml\n    max_cost_usd: 5\n"
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		h, _, err := LoadWithBase(context.Background(), path, ComposeOpts{ForgePlatform: "github"})
+		require.NoError(t, err)
+		// The entry did match and merge; it has nothing to say about the cap.
+		require.Equal(t, "policies/gh.yaml", h.Policy)
+		return h
+	}
+
+	t.Run("top-level unset: the overlay entry cannot set the cap", func(t *testing.T) {
+		assert.Nil(t, load(t, "").MaxCostUSD)
+	})
+
+	t.Run("top-level set: the overlay entry cannot replace the cap", func(t *testing.T) {
 		h := load(t, "max_cost_usd: 2.5\n")
 		require.NotNil(t, h.MaxCostUSD)
 		assert.InDelta(t, 2.5, *h.MaxCostUSD, 0.0001)
