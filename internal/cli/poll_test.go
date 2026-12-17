@@ -601,8 +601,15 @@ func TestGitLabAnalystUserID(t *testing.T) {
 }
 
 // TestGitLabCoderUserID pins the Coder-ID reader (#7421): unset matches no
-// author, a valid ID parses, and a malformed value errors.
+// author, a valid ID parses, and a malformed value errors. The unset case
+// must log the one-time rollout warning — the signal operators watch for a
+// job script that predates the Coder ID export — and the set and malformed
+// cases must not.
 func TestGitLabCoderUserID(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
 	env := func(v string) func(string) string {
 		return func(key string) string {
 			if key == forge.VarGitLabCoderUserID {
@@ -615,15 +622,23 @@ func TestGitLabCoderUserID(t *testing.T) {
 	id, err := gitlabCoderUserID(env(""))
 	require.NoError(t, err)
 	assert.Zero(t, id, "unset must match no author")
+	assert.Contains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"an unset value must warn that no MR author classifies as the coder")
 
+	buf.Reset()
 	id, err = gitlabCoderUserID(env("66"))
 	require.NoError(t, err)
 	assert.Equal(t, 66, id)
+	assert.NotContains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"a set value must not warn")
 
+	buf.Reset()
 	for _, bad := range []string{"0", "-3", "abc", "6 "} {
 		_, err := gitlabCoderUserID(env(bad))
 		require.ErrorContains(t, err, forge.VarGitLabCoderUserID, "value %q", bad)
 	}
+	assert.NotContains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"a malformed value must not warn")
 }
 
 // TestPollCmd_GitLabMalformedCoderUserID covers both GitLab entry paths

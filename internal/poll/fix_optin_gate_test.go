@@ -64,7 +64,10 @@ func seedOptInMarker(mc *mockClient, author UserRef, labels []string, now time.T
 // carries enough MR-author identity for the router to classify the
 // author, and a human author requires the fullsend-fix opt-in label —
 // without the label the marker dispatches nothing; with it, it
-// dispatches fix.
+// dispatches fix. Both spellings the router accepts are pinned here —
+// the canonical fs:fix:opt-in and the legacy fullsend-fix — so a label
+// rename cannot regress silently at the poll layer while the router
+// unit tests still pass.
 func TestFixOptIn_HumanAuthoredMRRequiresLabel(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -73,6 +76,7 @@ func TestFixOptIn_HumanAuthoredMRRequiresLabel(t *testing.T) {
 	}{
 		{name: "no label suppresses fix", labels: nil, want: 0},
 		{name: "fullsend-fix label opts in", labels: []string{"fullsend-fix"}, want: 1},
+		{name: "fs:fix:opt-in label opts in", labels: []string{"fs:fix:opt-in"}, want: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

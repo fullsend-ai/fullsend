@@ -430,17 +430,24 @@ printf 'poll received expected tokens\n' > "$POLL_CALLED"
 // TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal covers the
 // Analyst ID export when the Analyst identity cannot be resolved (#8807):
 // an inherited FULLSEND_GITLAB_ANALYST_USER_ID is never passed through, and
-// the poll still runs so unrelated events keep dispatching.
+// the poll still runs so unrelated events keep dispatching. The table's
+// per-role token column drives the Coder resolver's failure modes too
+// (#7421): a lookup that returns no valid user ID warns and skips the
+// export instead of failing the job, mirroring the Analyst rows — so a
+// drifted resolver cannot export an unvalidated value and fail the whole
+// poll.
 func TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal(t *testing.T) {
 	const inheritedAnalystID = "inherited-analyst-id-sentinel"
 	for _, tc := range []struct {
 		name       string
 		analystPAT string
+		coderPAT   string
 		wantWarn   string
 	}{
 		{name: "analyst token missing", wantWarn: "could not resolve the Analyst identity"},
 		{name: "analyst lookup fails", analystPAT: "unknown-pat", wantWarn: "could not resolve the Analyst identity"},
 		{name: "analyst ID invalid", analystPAT: "zero-pat", wantWarn: "no valid user ID"},
+		{name: "coder ID invalid", coderPAT: "zero-pat", wantWarn: "no valid user ID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -483,6 +490,9 @@ func TestRunPollJobScript_AnalystUserIDLookupFailureIsNonFatal(t *testing.T) {
 			}
 			if tc.analystPAT != "" {
 				env = append(env, "FULLSEND_GITLAB_ANALYST_TOKEN="+tc.analystPAT)
+			}
+			if tc.coderPAT != "" {
+				env = append(env, "FULLSEND_GITLAB_CODER_TOKEN="+tc.coderPAT)
 			}
 			cmd := exec.Command("bash", "-c", "set -euo pipefail; . \"$SCRIPT\"")
 			cmd.Env = append(env, pinTLSEnv(t, srv)...)
