@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -65,12 +64,18 @@ func TestArtifactSnapshotDenial(t *testing.T) {
 			if tc.writeFails {
 				snapshot = filepath.Join(snapshot, "missing")
 			} else {
-				require.NoError(t, artifacts.RecordSnapshotRun(snapshot, runDir))
+				if err := artifacts.RecordSnapshotRun(snapshot, runDir); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
 			var log bytes.Buffer
 			captureArtifactScanSnapshot(snapshot, runDir, tc.outcome, ui.New(&log))
-			assert.Equal(t, tc.writeFails, strings.Contains(log.String(), "Could not capture the post-scan artifact snapshot"))
-			require.ErrorIs(t, artifacts.PrepareScanSnapshot(out, dest, snapshot), artifacts.ErrMissingScanSnapshot)
+			if got, want := strings.Contains(log.String(), "Could not capture the post-scan artifact snapshot"), tc.writeFails; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			if !errors.Is(artifacts.PrepareScanSnapshot(out, dest, snapshot), artifacts.ErrMissingScanSnapshot) {
+				t.Fatalf("error = %v; want Is %v", artifacts.PrepareScanSnapshot(out, dest, snapshot), artifacts.ErrMissingScanSnapshot)
+			}
 			staged, err := os.ReadDir(dest)
 			if err != nil || len(staged) != 0 {
 				t.Errorf("denied staging left %v, err = %v; want empty directory", staged, err)
@@ -160,12 +165,24 @@ func TestPostScriptGate_RemovedResultFailsRun(t *testing.T) {
 						h.ValidationLoop = &harness.ValidationLoop{}
 					}
 					gate := postScriptGate(h, validation, false, nil, dir)
-					if gate.run || gate.failure == nil || gate.failure.Error() != "the output scan removed the result file" {
+					if gate.run || gate.scanOnly || gate.agentExitCode != 0 || !errors.Is(gate.failure, errOutputScanRemovedResult) {
 						t.Errorf("gate = %+v, want posting blocked with a path-free failure", gate)
 					}
 				})
 			}
 		}
+	}
+}
+
+func TestScanOutputNonDirectoryRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{"output": "not a directory"})
+	root := filepath.Join(dir, "output")
+	if err := scanOutputFiles(root, "trace", "", ui.New(io.Discard)); !errors.Is(err, errUncontainedOutput) {
+		t.Fatalf("scan returned %v, want %v", err, errUncontainedOutput)
+	}
+	if got, err := os.ReadFile(root); err != nil || string(got) != "not a directory" {
+		t.Fatalf("scan changed the output root: %q, %v", got, err)
 	}
 }
 
@@ -226,6 +243,52 @@ func TestPostScriptGateTranscriptOverride(t *testing.T) {
 	}
 }
 
+func TestPostScanErrorClassification(t *testing.T) {
+	scan := &outputScanError{err: os.ErrPermission, files: 1}
+	agent := &agentFailedError{exitCode: 42}
+	audit := errors.New("audit failure")
+	timeout := errors.New("timeout")
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{"agent-result.json": `{}`})
+	for _, tc := range []struct {
+		name                   string
+		terminal, scan, audit  error
+		override, only, blocks bool
+		run, scanOnly          bool
+		exit                   int
+	}{
+		{name: "scan only", scan: scan, only: true, run: true, scanOnly: true},
+		{name: "scan and agent", terminal: agent, scan: scan, only: true, run: true, exit: 42},
+		{name: "transcript with scan", terminal: agent, scan: scan, override: true, only: true},
+		{name: "transcript without scan", terminal: agent, override: true, run: true, exit: 42},
+		{name: "audit with scan", terminal: agent, scan: scan, audit: audit, blocks: true},
+		{name: "audit without scan", terminal: agent, audit: audit, blocks: true},
+		{name: "timeout with scan", terminal: timeout, scan: scan, blocks: true},
+		{name: "uncontained output", scan: &outputScanError{err: errUncontainedOutput}, only: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome := postScanRunError(tc.terminal, postScanArtifactsOutcome(tc.scan, tc.audit))
+			for _, cause := range []error{tc.terminal, tc.scan, tc.audit} {
+				if cause != nil && !errors.Is(outcome, cause) {
+					t.Errorf("outcome %v lost cause %v", outcome, cause)
+				}
+			}
+			if tc.scan != nil {
+				if got := scanOnlyRunError(outcome); got != tc.only {
+					t.Errorf("scanOnlyRunError = %t, want %t", got, tc.only)
+				}
+			}
+			if got := postScanBlocksAgentFailure(outcome); got != tc.blocks {
+				t.Errorf("postScanBlocksAgentFailure = %t, want %t", got, tc.blocks)
+			}
+			got := postScriptGate(&harness.Harness{}, false, tc.override, outcome, dir)
+			if got.run != tc.run || got.scanOnly != tc.scanOnly || got.agentExitCode != tc.exit || got.failure != nil {
+				t.Errorf("gate = %+v, want run=%t scanOnly=%t exit=%d with no new failure", got, tc.run, tc.scanOnly, tc.exit)
+			}
+		})
+	}
+}
+
 func TestPostScanQuietCombinedStatus(t *testing.T) {
 	const name = "example-filename.txt"
 	scan := &outputScanError{err: errors.New(name), files: 2}
@@ -233,13 +296,27 @@ func TestPostScanQuietCombinedStatus(t *testing.T) {
 	timeout := errors.New("agent timed out after 1s")
 	combined := postScanRunError(timeout, postScanArtifactsOutcome(scan, audit))
 	quiet := failureStatusDetail(combined, config.ProgressVerbosityQuiet)
-	assert.Contains(t, quiet, "agent timed out")
-	assert.Contains(t, quiet, "2 file(s) could not be scanned")
-	assert.Contains(t, quiet, "audit log")
-	assert.NotContains(t, quiet, name)
-	assert.ErrorIs(t, combined, scan)
-	assert.ErrorIs(t, combined, audit)
-	assert.ErrorIs(t, combined, timeout)
+	if !strings.Contains(quiet, "agent timed out") {
+		t.Errorf("%q does not contain %q", quiet, "agent timed out")
+	}
+	if !strings.Contains(quiet, "2 file(s) could not be scanned") {
+		t.Errorf("%q does not contain %q", quiet, "2 file(s) could not be scanned")
+	}
+	if !strings.Contains(quiet, "audit log") {
+		t.Errorf("%q does not contain %q", quiet, "audit log")
+	}
+	if strings.Contains(quiet, name) {
+		t.Errorf("%q unexpectedly contains %q", quiet, name)
+	}
+	if !errors.Is(combined, scan) {
+		t.Errorf("error = %v; want Is %v", combined, scan)
+	}
+	if !errors.Is(combined, audit) {
+		t.Errorf("error = %v; want Is %v", combined, audit)
+	}
+	if !errors.Is(combined, timeout) {
+		t.Errorf("error = %v; want Is %v", combined, timeout)
+	}
 }
 
 func TestPostScanEmptyErrors(t *testing.T) {
@@ -256,9 +333,13 @@ func TestPostScanEmptyErrors(t *testing.T) {
 func TestScanOutputSkipsNonRegularEntries(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(t.TempDir(), "fixture.txt")
-	require.NoError(t, os.WriteFile(target, []byte("fixture"), 0o600))
+	if err := os.WriteFile(target, []byte("fixture"), 0o600); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	link := filepath.Join(dir, "notes.txt")
-	require.NoError(t, os.Symlink(target, link))
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	err := scanOutputFilesWithOptions(dir, "trace", "quiet", ui.New(&bytes.Buffer{}), outputScanOptions{
 		read: func(string, int64) ([]byte, error) {
 			t.Fatal("the scanner must not read non-regular entries")
@@ -266,13 +347,23 @@ func TestScanOutputSkipsNonRegularEntries(t *testing.T) {
 		},
 	})
 	var scan *outputScanError
-	require.ErrorAs(t, err, &scan)
-	assert.True(t, scan.failedOn(link))
+	if !errors.As(err, &scan) {
+		t.Fatalf("error = %v; want As %v", err, &scan)
+	}
+	if !(scan.failedOn(link)) {
+		t.Error("expected True: scan.failedOn(link)")
+	}
 	_, err = os.Lstat(link)
-	assert.ErrorIs(t, err, os.ErrNotExist)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error = %v; want Is %v", err, os.ErrNotExist)
+	}
 	contents, err := os.ReadFile(target)
-	require.NoError(t, err)
-	assert.Equal(t, "fixture", string(contents))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := string(contents), "fixture"; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }
 
 func TestScanReadContainment(t *testing.T) {
@@ -287,27 +378,49 @@ func TestScanReadContainment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "example.txt")
-			require.NoError(t, os.WriteFile(path, []byte("a harmless fixture"), 0o600))
+			if err := os.WriteFile(path, []byte("a harmless fixture"), 0o600); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			var log bytes.Buffer
 			err := scanOutputFilesWithOptions(dir, "trace", config.ProgressVerbosityQuiet, ui.New(&log), outputScanOptions{
 				write: os.WriteFile, document: security.SanitizeJSONDocument, lines: security.SanitizeJSONLines,
 				read: func(string, int64) ([]byte, error) { return nil, os.ErrPermission }, quarantine: tc.quarantine,
 			})
 			var scan *outputScanError
-			require.ErrorAs(t, err, &scan)
-			assert.True(t, scan.failedOn(path))
-			assert.Equal(t, tc.contained, scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)))
-			assert.Contains(t, log.String(), "Could not read 1 output file(s)")
-			assert.NotContains(t, log.String(), "Output files clean")
-			assert.NotContains(t, log.String(), "example.txt")
+			if !errors.As(err, &scan) {
+				t.Fatalf("error = %v; want As %v", err, &scan)
+			}
+			if !(scan.failedOn(path)) {
+				t.Error("expected True: scan.failedOn(path)")
+			}
+			if got, want := scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)), tc.contained; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			if !strings.Contains(log.String(), "Could not read 1 output file(s)") {
+				t.Errorf("%q does not contain %q", log.String(), "Could not read 1 output file(s)")
+			}
+			if strings.Contains(log.String(), "Output files clean") {
+				t.Errorf("%q unexpectedly contains %q", log.String(), "Output files clean")
+			}
+			if strings.Contains(log.String(), "example.txt") {
+				t.Errorf("%q unexpectedly contains %q", log.String(), "example.txt")
+			}
 			if tc.contained {
 				data, err := os.ReadFile(path)
-				require.NoError(t, err)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 				reason, removed := security.OutputRemoval(data)
-				assert.True(t, removed)
-				assert.Equal(t, security.RemovalReasonUnwritable, reason)
+				if !(removed) {
+					t.Error("expected True: removed")
+				}
+				if got, want := reason, security.RemovalReasonUnwritable; got != want {
+					t.Errorf("got %v, want %v", got, want)
+				}
 			} else {
-				assert.ErrorIs(t, err, errUncontainedOutput)
+				if !errors.Is(err, errUncontainedOutput) {
+					t.Errorf("error = %v; want Is %v", err, errUncontainedOutput)
+				}
 			}
 		})
 	}
@@ -323,19 +436,27 @@ func TestScanFormatDispatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(dir, tc.name), []byte(tc.content), 0o600))
+			if err := os.WriteFile(filepath.Join(dir, tc.name), []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			var calls []string
 			probe := func(name string) func([]byte, *security.Pipeline) ([]byte, []security.Finding, error) {
 				return func(data []byte, _ *security.Pipeline) ([]byte, []security.Finding, error) {
 					calls = append(calls, name)
-					assert.Equal(t, tc.content, string(data))
+					if got, want := string(data), tc.content; got != want {
+						t.Errorf("got %v, want %v", got, want)
+					}
 					return data, nil, nil
 				}
 			}
-			require.NoError(t, scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+			if err := scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 				write: os.WriteFile, document: probe("document"), lines: probe("lines"),
-			}))
-			assert.Equal(t, []string{tc.want}, calls)
+			}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !slices.Equal(calls, []string{tc.want}) {
+				t.Errorf("got %v, want %v", calls, []string{tc.want})
+			}
 		})
 	}
 }
@@ -349,10 +470,14 @@ func TestScanHostFindingAppend(t *testing.T) {
 			if state == "existing chain" {
 				writeAuditChain(t, dir, false)
 			} else if state == "blocked" {
-				require.NoError(t, os.WriteFile(findingsDir, nil, 0o600))
+				if err := os.WriteFile(findingsDir, nil, 0o600); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
 			}
 			path := filepath.Join(dir, "example.json")
-			require.NoError(t, os.WriteFile(path, []byte(`{"status":"before"}`), 0o600))
+			if err := os.WriteFile(path, []byte(`{"status":"before"}`), 0o600); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			const sanitized = `{"status":"after"}`
 			scan := scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 				write: os.WriteFile, lines: security.SanitizeJSONLines,
@@ -361,29 +486,53 @@ func TestScanHostFindingAppend(t *testing.T) {
 				},
 			})
 			data, err := os.ReadFile(path)
-			require.NoError(t, err)
-			assert.Equal(t, sanitized, string(data), "audit errors must not stop sanitization")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := string(data), sanitized; got != want {
+				t.Errorf("audit errors must not stop sanitization: got %v, want %v", got, want)
+			}
 			if state == "blocked" {
 				var audit *postScanArtifactsError
-				require.ErrorAs(t, scan, &audit)
-				assert.Error(t, audit.chain)
-				assert.False(t, scanPermitsFullArtifact(postScanArtifactsOutcome(scan, nil)))
+				if !errors.As(scan, &audit) {
+					t.Fatalf("error = %v; want As %v", scan, &audit)
+				}
+				if audit.chain == nil {
+					t.Error("expected an error")
+				}
+				if scanPermitsFullArtifact(postScanArtifactsOutcome(scan, nil)) {
+					t.Error("expected False: scanPermitsFullArtifact(postScanArtifactsOutcome(scan, nil))")
+				}
 				return
 			}
-			require.NoError(t, scan)
+			if err := scan; err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			chain, err := security.VerifyChain(findings)
-			require.NoError(t, err)
-			assert.True(t, chain.Valid)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !(chain.Valid) {
+				t.Error("expected True: chain.Valid")
+			}
 			want := 1
 			if state == "existing chain" {
 				want = 3
 			}
-			require.Equal(t, want, chain.Entries)
+			if got, want := chain.Entries, want; got != want {
+				t.Fatalf("got %v, want %v", got, want)
+			}
 			lines := readLines(t, findings)
 			var last security.TracedFinding
-			require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &last))
-			assert.Equal(t, "host_output", last.Phase)
-			assert.Equal(t, "test-finding", last.Name)
+			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got, want := last.Phase, "host_output"; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
+			if got, want := last.Name, "test-finding"; got != want {
+				t.Errorf("got %v, want %v", got, want)
+			}
 		})
 	}
 }

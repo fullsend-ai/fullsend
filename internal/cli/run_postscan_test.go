@@ -10,9 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -33,10 +30,18 @@ func TestCollectPostScanSecurityArtifactsRunsOnScanFailure(t *testing.T) {
 	scanErr := errors.New("could not write sanitized output file")
 	err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", scanErr, download)
 
-	require.Error(t, err)
-	assert.True(t, downloaded, "sandbox findings must be extracted even when the scan failed")
-	assert.Contains(t, err.Error(), "post-agent output scan failed")
-	assert.Contains(t, buf.String(), "Security findings extracted")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !(downloaded) {
+		t.Error("sandbox findings must be extracted even when the scan failed: expected True: downloaded")
+	}
+	if !strings.Contains(err.Error(), "post-agent output scan failed") {
+		t.Errorf("%q does not contain %q", err.Error(), "post-agent output scan failed")
+	}
+	if !strings.Contains(buf.String(), "Security findings extracted") {
+		t.Errorf("%q does not contain %q", buf.String(), "Security findings extracted")
+	}
 }
 
 // TestCollectPostScanSecurityArtifactsKeepsQuietStatusDetail pins that the wrap
@@ -52,11 +57,18 @@ func TestCollectPostScanSecurityArtifactsKeepsQuietStatusDetail(t *testing.T) {
 	var buf bytes.Buffer
 	err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), config.ProgressVerbosityQuiet, scanErr, download)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), name, "the run error keeps the path for telemetry")
-	assert.Equal(t, "post-agent output scan failed: 1 file(s) could not be scanned",
-		failureStatusDetail(err, config.ProgressVerbosityQuiet))
-	assert.Contains(t, failureStatusDetail(err, ""), name, "full posts the error as before")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("the run error keeps the path for telemetry: %q does not contain %q", err.Error(), name)
+	}
+	if got, want := failureStatusDetail(err, config.ProgressVerbosityQuiet), "post-agent output scan failed: 1 file(s) could not be scanned"; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if !strings.Contains(failureStatusDetail(err, ""), name) {
+		t.Errorf("full posts the error as before: %q does not contain %q", failureStatusDetail(err, ""), name)
+	}
 }
 
 // TestCollectPostScanSecurityArtifactsAuditChainBranches pins the three branches
@@ -73,8 +85,12 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 
 		var buf bytes.Buffer
 		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
-		require.NoError(t, err)
-		assert.Contains(t, buf.String(), "Audit log integrity verified (2 entries)")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(buf.String(), "Audit log integrity verified (2 entries)") {
+			t.Errorf("%q does not contain %q", buf.String(), "Audit log integrity verified (2 entries)")
+		}
 	})
 
 	t.Run("tampered chain fails the run", func(t *testing.T) {
@@ -83,20 +99,32 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 
 		var buf bytes.Buffer
 		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
-		require.Error(t, err, "a tampered chain must reach the run error")
-		assert.Contains(t, err.Error(), "audit log integrity check failed")
-		assert.Contains(t, buf.String(), "Audit log integrity check FAILED")
+		if err == nil {
+			t.Fatal("a tampered chain must reach the run error: expected an error")
+		}
+		if !strings.Contains(err.Error(), "audit log integrity check failed") {
+			t.Errorf("%q does not contain %q", err.Error(), "audit log integrity check failed")
+		}
+		if !strings.Contains(buf.String(), "Audit log integrity check FAILED") {
+			t.Errorf("%q does not contain %q", buf.String(), "Audit log integrity check FAILED")
+		}
 	})
 
 	t.Run("non-regular audit log fails closed", func(t *testing.T) {
 		runDir := t.TempDir()
 		// The collector refuses to open a non-regular findings file.
-		require.NoError(t, os.MkdirAll(filepath.Join(runDir, "security", "findings.jsonl"), 0o755))
+		if err := os.MkdirAll(filepath.Join(runDir, "security", "findings.jsonl"), 0o755); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 
 		var buf bytes.Buffer
 		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
-		require.Error(t, err)
-		assert.Contains(t, buf.String(), "Audit log verification error")
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !strings.Contains(buf.String(), "Audit log verification error") {
+			t.Errorf("%q does not contain %q", buf.String(), "Audit log verification error")
+		}
 	})
 }
 
@@ -105,27 +133,64 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 // reports a hash mismatch.
 func writeAuditChain(t *testing.T, runDir string, tamper bool) {
 	t.Helper()
-	require.NoError(t, os.MkdirAll(filepath.Join(runDir, "security"), 0o755))
+	if err := os.MkdirAll(filepath.Join(runDir, "security"), 0o755); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	path := filepath.Join(runDir, "security", "findings.jsonl")
 	for _, detail := range []string{"first", "second"} {
-		require.NoError(t, security.AppendFinding(path, security.TracedFinding{
+		if err := security.AppendFinding(path, security.TracedFinding{
 			TraceID: "trace-id",
 			Phase:   "host_output",
 			Finding: security.Finding{Scanner: "secret_redactor", Name: "test", Severity: "low", Detail: detail},
-		}))
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 	if !tamper {
 		return
 	}
 	raw, err := os.ReadFile(path)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
-	require.Len(t, lines, 2)
+	if got, want := len(lines), 2; got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
 	var entry security.TracedFinding
-	require.NoError(t, json.Unmarshal([]byte(lines[1]), &entry))
+	if err := json.Unmarshal([]byte(lines[1]), &entry); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	entry.Detail = "TAMPERED"
 	newLine, err := json.Marshal(entry)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	lines[1] = string(newLine)
-	require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCollectPostScanSecurityArtifactsFindingsDirFailure(t *testing.T) {
+	runDir := t.TempDir()
+	writeTestFiles(t, runDir, map[string]string{"security": "not a directory"})
+	var buf bytes.Buffer
+	scanErr := &outputScanError{err: os.ErrPermission, files: 1}
+	outcome := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), config.ProgressVerbosityQuiet,
+		scanErr, func(_, _, _ string) error {
+			t.Fatal("must not download when the findings directory could not be created")
+			return nil
+		})
+	var audit *postScanArtifactsError
+	var mkdir *os.PathError
+	if !errors.As(outcome, &audit) || !errors.As(audit.chain, &mkdir) || mkdir.Op != "mkdir" || !errors.Is(outcome, scanErr) {
+		t.Fatalf("outcome = %v; want both scan and mkdir failures", outcome)
+	}
+	if scanPermitsFullArtifact(outcome) {
+		t.Error("findings directory failure must prevent full snapshot staging")
+	}
+	if log := buf.String(); !strings.Contains(log, "Could not create the sandbox security findings directory") || strings.Contains(log, runDir) {
+		t.Errorf("want a path-free directory failure warning; got %q", log)
+	}
 }

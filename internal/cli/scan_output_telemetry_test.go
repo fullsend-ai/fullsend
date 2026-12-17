@@ -9,12 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/telemetry"
@@ -55,25 +53,43 @@ func TestScanOutputFiles_SkipsTelemetryArtifacts(t *testing.T) {
 	// under its iteration output; that must still be sanitized (it is not the
 	// recorder's own artifact).
 	nested := filepath.Join(dir, "iteration-1", "output", telemetry.TelemetryFile)
-	require.NoError(t, os.MkdirAll(filepath.Dir(nested), 0o755))
+	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	for _, p := range []string{telem, normal, nested} {
-		require.NoError(t, os.WriteFile(p, []byte(secret), 0o644))
+		if err := os.WriteFile(p, []byte(secret), 0o644); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 
 	err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{}))
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(telem)
-	require.NoError(t, err)
-	assert.Equal(t, secret, string(got), "the recorder's own run-telemetry.jsonl must be left untouched")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := string(got), secret; got != want {
+		t.Errorf("the recorder's own run-telemetry.jsonl must be left untouched: got %v, want %v", got, want)
+	}
 
 	got, err = os.ReadFile(normal)
-	require.NoError(t, err)
-	assert.NotContains(t, string(got), "ghp_FAKEtest", "non-telemetry output must still be sanitized")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "ghp_FAKEtest") {
+		t.Errorf("non-telemetry output must still be sanitized: %q unexpectedly contains %q", string(got), "ghp_FAKEtest")
+	}
 
 	got, err = os.ReadFile(nested)
-	require.NoError(t, err)
-	assert.NotContains(t, string(got), "ghp_FAKEtest", "an agent file sharing the telemetry name must still be sanitized")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "ghp_FAKEtest") {
+		t.Errorf("an agent file sharing the telemetry name must still be sanitized: %q unexpectedly contains %q", string(got), "ghp_FAKEtest")
+	}
 }
 
 // The staged skill trees and personas.json are runner input written before
@@ -88,21 +104,35 @@ func TestScanOutputFiles_SkipsStagedSkillsAndPersonaManifest(t *testing.T) {
 	nestedManifest := filepath.Join(dir, "iteration-1", "output", personasFileName)
 	nestedSkills := filepath.Join(dir, "iteration-1", "output", "skills", "x.md")
 	for _, p := range []string{staged, manifest, nestedManifest, nestedSkills} {
-		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		require.NoError(t, os.WriteFile(p, []byte(secret), 0o644))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := os.WriteFile(p, []byte(secret), 0o644); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	}
 
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	for _, p := range []string{staged, manifest} {
 		got, err := os.ReadFile(p)
-		require.NoError(t, err)
-		assert.Equal(t, secret, string(got), p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := string(got), secret; got != want {
+			t.Errorf("%v: got %v, want %v", p, got, want)
+		}
 	}
 	for _, p := range []string{nestedManifest, nestedSkills} {
 		got, err := os.ReadFile(p)
-		require.NoError(t, err)
-		assert.NotEqual(t, secret, string(got), p)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := string(got), secret; got == want {
+			t.Errorf("%v: got %v, must differ from %v", p, got, want)
+		}
 	}
 }
 
@@ -127,10 +157,18 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 				Password string `json:"password"`
 			} `json:"findings"`
 		}
-		require.NoError(t, json.Unmarshal(got, &escapedResult))
-		require.Len(t, escapedResult.Findings, 1)
-		assert.NotContains(t, escapedResult.Findings[0].Password, "secret_password_1234", "embedded secret must be redacted")
-		assert.Equal(t, "secr...", escapedResult.Findings[0].Password, "the value is wholly masked without changing surrounding JSON")
+		if err := json.Unmarshal(got, &escapedResult); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := len(escapedResult.Findings), 1; got != want {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		if strings.Contains(escapedResult.Findings[0].Password, "secret_password_1234") {
+			t.Errorf("embedded secret must be redacted: %q unexpectedly contains %q", escapedResult.Findings[0].Password, "secret_password_1234")
+		}
+		if got, want := escapedResult.Findings[0].Password, "secr..."; got != want {
+			t.Errorf("the value is wholly masked without changing surrounding JSON: got %v, want %v", got, want)
+		}
 	})
 	t.Run("split", func(t *testing.T) {
 		_, got := scanJSONFixture(t, `{"auth":"Authorization: Bearer abc\ndefghijkl1234"}`)
@@ -140,21 +178,35 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 		var split struct {
 			Auth string `json:"auth"`
 		}
-		require.NoError(t, json.Unmarshal(got, &split))
-		assert.NotContains(t, split.Auth, "abc\ndefghijkl1234", "decoded credential must be redacted")
+		if err := json.Unmarshal(got, &split); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(split.Auth, "abc\ndefghijkl1234") {
+			t.Errorf("decoded credential must be redacted: %q unexpectedly contains %q", split.Auth, "abc\ndefghijkl1234")
+		}
 	})
 	t.Run("key_and_numbers", func(t *testing.T) {
 		_, got := scanJSONFixture(t, `{"ghp_FAKEtesttoken000000000000000000000000": 1, "count": 12345678901234567891, "ratio": 1.0, "html": "<tag>&val</tag>"}`)
 		if bytes.Contains(got, []byte("ghp_FAKEtest")) {
 			t.Error("fixture value was not redacted")
 		}
-		assert.Contains(t, string(got), "12345678901234567891", "large integer precision must be preserved")
-		assert.Contains(t, string(got), "1.0", "float formatting must be preserved")
-		assert.Contains(t, string(got), "<tag>&val</tag>", "HTML characters must not be escaped")
+		if !strings.Contains(string(got), "12345678901234567891") {
+			t.Errorf("large integer precision must be preserved: %q does not contain %q", string(got), "12345678901234567891")
+		}
+		if !strings.Contains(string(got), "1.0") {
+			t.Errorf("float formatting must be preserved: %q does not contain %q", string(got), "1.0")
+		}
+		if !strings.Contains(string(got), "<tag>&val</tag>") {
+			t.Errorf("HTML characters must not be escaped: %q does not contain %q", string(got), "<tag>&val</tag>")
+		}
 		var keySanitized map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(got, &keySanitized))
+		if err := json.Unmarshal(got, &keySanitized); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
 		for key := range keySanitized {
-			assert.NotContains(t, key, "ghp_FAKEtest", "secret must be redacted from JSON object keys")
+			if strings.Contains(key, "ghp_FAKEtest") {
+				t.Errorf("secret must be redacted from JSON object keys: %q unexpectedly contains %q", key, "ghp_FAKEtest")
+			}
 		}
 	})
 	t.Run("slice_and_collision", func(t *testing.T) {
@@ -166,10 +218,18 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 			Tokens []string `json:"tokens"`
 		}
 		var collisionDocument map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(got, &collisionDocument))
-		require.NoError(t, json.Unmarshal(got, &collisionResult))
-		assert.Len(t, collisionResult.Tokens, 1)
-		assert.NotContains(t, collisionResult.Tokens[0], "ghp_FAKEtest", "array token must be redacted and retained")
+		if err := json.Unmarshal(got, &collisionDocument); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := json.Unmarshal(got, &collisionResult); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got, want := len(collisionResult.Tokens), 1; got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+		if strings.Contains(collisionResult.Tokens[0], "ghp_FAKEtest") {
+			t.Errorf("array token must be redacted and retained: %q unexpectedly contains %q", collisionResult.Tokens[0], "ghp_FAKEtest")
+		}
 
 		var preservedValues []int
 		var sanitizedKeys []string
@@ -179,20 +239,34 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 			}
 			sanitizedKeys = append(sanitizedKeys, key)
 			var value int
-			require.NoError(t, json.Unmarshal(rawValue, &value))
+			if err := json.Unmarshal(rawValue, &value); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 			preservedValues = append(preservedValues, value)
 		}
-		assert.ElementsMatch(t, []int{1, 2}, preservedValues, "both colliding-key values must survive under distinct sanitized keys")
-		assert.Len(t, sanitizedKeys, 2, "both colliding keys must be retained")
+		if slices.Sort(preservedValues); !slices.Equal(preservedValues, []int{1, 2}) {
+			t.Errorf("both colliding-key values must survive under distinct sanitized keys: got %v, want %v", preservedValues, []int{1, 2})
+		}
+		if got, want := len(sanitizedKeys), 2; got != want {
+			t.Errorf("both colliding keys must be retained: got %v, want %v", got, want)
+		}
 		sort.Strings(sanitizedKeys)
-		assert.NotEqual(t, sanitizedKeys[0], sanitizedKeys[1], "colliding keys must be made distinct")
+		if got, want := sanitizedKeys[1], sanitizedKeys[0]; got == want {
+			t.Errorf("colliding keys must be made distinct: got %v, must differ from %v", got, want)
+		}
 	})
 	t.Run("scribe_secret_backend", func(t *testing.T) {
 		path, got := scanJSONFixture(t, `{"body":"Changed SCRIBE_SECRET_BACKEND=environment_backend"}`)
 		var scribeResult map[string]string
-		require.NoError(t, json.Unmarshal(got, &scribeResult))
-		assert.NotContains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=environment_backend", "incident-shaped assignment should be redacted")
-		assert.Contains(t, scribeResult["body"], "SCRIBE_SECRET_BACKEND=", "assignment context should remain visible")
+		if err := json.Unmarshal(got, &scribeResult); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(scribeResult["body"], "SCRIBE_SECRET_BACKEND=environment_backend") {
+			t.Errorf("incident-shaped assignment should be redacted: %q unexpectedly contains %q", scribeResult["body"], "SCRIBE_SECRET_BACKEND=environment_backend")
+		}
+		if !strings.Contains(scribeResult["body"], "SCRIBE_SECRET_BACKEND=") {
+			t.Errorf("assignment context should remain visible: %q does not contain %q", scribeResult["body"], "SCRIBE_SECRET_BACKEND=")
+		}
 		t.Run("jq", func(t *testing.T) {
 			if testing.Short() {
 				t.Skip("optional incident parser check")
@@ -207,19 +281,26 @@ func TestScanOutputFiles_PreservesJSONStructuralValidity(t *testing.T) {
 	})
 	t.Run("private_key_markers", func(t *testing.T) {
 		_, got := scanJSONFixture(t, `["see -----BEGIN RSA`+` PRIVATE KEY----- marker", {"note": "and -----END RSA`+` PRIVATE KEY----- marker"}]`)
-		assert.NotContains(t, string(got), "PRIVATE KEY-----", "both marker members must be masked")
+		if strings.Contains(string(got), "PRIVATE KEY-----") {
+			t.Errorf("both marker members must be masked: %q unexpectedly contains %q", string(got), "PRIVATE KEY-----")
+		}
 		assertSplitPrivateKeyRemoval(t, got)
 	})
 	t.Run("private_key_and_password", func(t *testing.T) {
 		_, got := scanJSONFixture(t, `["see -----BEGIN RSA`+` PRIVATE KEY----- marker", {"note": "and -----END RSA`+` PRIVATE KEY----- marker", "password": "a-long-sensitive-value"}]`)
-		assert.NotContains(t, string(got), "PRIVATE KEY-----",
-			"masking a password member must not hide the private-key markers")
+		if strings.Contains(string(got), "PRIVATE KEY-----") {
+			t.Errorf("masking a password member must not hide the private-key markers: %q unexpectedly contains %q", string(got), "PRIVATE KEY-----")
+		}
 		assertSplitPrivateKeyRemoval(t, got)
 	})
 	t.Run("split_pem_lines", func(t *testing.T) {
 		_, got := scanJSONFixture(t, `["-----BEGIN RSA`+` PRIVATE KEY-----","MIIEpAIBAAKCAQEA0000000000000000","-----END RSA`+` PRIVATE KEY-----"]`)
-		assert.NotContains(t, string(got), "PRIVATE KEY-----", "split PEM-like material must be masked")
-		assert.NotContains(t, string(got), "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
+		if strings.Contains(string(got), "PRIVATE KEY-----") {
+			t.Errorf("split PEM-like material must be masked: %q unexpectedly contains %q", string(got), "PRIVATE KEY-----")
+		}
+		if strings.Contains(string(got), "MIIEpAIBAAKCAQEA") {
+			t.Errorf("base64 key material between the markers must be masked: %q unexpectedly contains %q", string(got), "MIIEpAIBAAKCAQEA")
+		}
 		assertSplitPrivateKeyRemoval(t, got)
 	})
 }
@@ -252,25 +333,43 @@ func TestScanOutputFiles_DuplicateJSONKeys(t *testing.T) {
 	dupFile := filepath.Join(dir, "duplicate_keys.json")
 	secret := "ghp_FAKEtesttoken000000000000000000000000"
 	content := fmt.Sprintf(`{"a":"x %s","a":"second"}`, secret)
-	require.NoError(t, os.WriteFile(dupFile, []byte(content), 0o644))
+	if err := os.WriteFile(dupFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	dupWithLargeNumFile := filepath.Join(dir, "duplicate_with_large_num.json")
 	contentWithLargeNum := fmt.Sprintf(`{"large":1e1000,"a":"x %s","a":"second"}`, secret)
-	require.NoError(t, os.WriteFile(dupWithLargeNumFile, []byte(contentWithLargeNum), 0o644))
+	if err := os.WriteFile(dupWithLargeNumFile, []byte(contentWithLargeNum), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var buf bytes.Buffer
 	printer := ui.New(&buf)
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", printer))
+	if err := scanOutputFiles(dir, "trace-id", "", printer); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(dupFile)
-	require.NoError(t, err)
-	assert.NotContains(t, string(got), secret)
-	assert.Contains(t, string(got), "second")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("%q unexpectedly contains %q", string(got), secret)
+	}
+	if !strings.Contains(string(got), "second") {
+		t.Errorf("%q does not contain %q", string(got), "second")
+	}
 
 	gotLarge, err := os.ReadFile(dupWithLargeNumFile)
-	require.NoError(t, err)
-	assert.NotContains(t, string(gotLarge), secret)
-	assert.Contains(t, string(gotLarge), "second")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(gotLarge), secret) {
+		t.Errorf("%q unexpectedly contains %q", string(gotLarge), secret)
+	}
+	if !strings.Contains(string(gotLarge), "second") {
+		t.Errorf("%q does not contain %q", string(gotLarge), "second")
+	}
 }
 
 // TestScanOutputFiles_SingleRecordJSONL_PreservesLineCount verifies that
@@ -281,40 +380,70 @@ func TestScanOutputFiles_SingleRecordJSONL_PreservesLineCount(t *testing.T) {
 	jsonlFile := filepath.Join(dir, "events.jsonl")
 	secret := "ghp_FAKEtesttoken000000000000000000000000"
 	content := fmt.Sprintf(`{"action":"comment","body":"%s"}`+"\n", secret)
-	require.NoError(t, os.WriteFile(jsonlFile, []byte(content), 0o644))
+	if err := os.WriteFile(jsonlFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var buf bytes.Buffer
 	printer := ui.New(&buf)
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", printer))
+	if err := scanOutputFiles(dir, "trace-id", "", printer); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(jsonlFile)
-	require.NoError(t, err)
-	assert.NotContains(t, string(got), secret)
-	assert.Equal(t, 1, strings.Count(string(got), "\n"), "single-record jsonl must remain exactly 1 line")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("%q unexpectedly contains %q", string(got), secret)
+	}
+	if got, want := strings.Count(string(got), "\n"), 1; got != want {
+		t.Errorf("single-record jsonl must remain exactly 1 line: got %v, want %v", got, want)
+	}
 	lines := strings.Split(strings.TrimSpace(string(got)), "\n")
-	assert.Len(t, lines, 1)
+	if got, want := len(lines), 1; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }
 
 func assertSplitPrivateKeyRemoval(t *testing.T, doc []byte) {
 	t.Helper()
 	reason, removed := security.OutputRemoval(doc)
-	require.True(t, removed)
-	assert.Equal(t, security.RemovalReasonSplitPrivateKey, reason)
+	if !(removed) {
+		t.Fatal("expected True: removed")
+	}
+	if got, want := reason, security.RemovalReasonSplitPrivateKey; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }
 
 func TestScanOutputFiles_JSONLCrossValuePrivateKeyRemainsValid(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
 	content := ` ["-----BEGIN RSA` + ` PRIVATE KEY-----","MIIEpAIBAAKCAQEA0000000000000000","-----END RSA` + ` PRIVATE KEY-----"]` + "\n"
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(string(got), "\n"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := strings.Count(string(got), "\n"), 1; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 	line := strings.TrimSpace(string(got))
-	assert.True(t, json.Valid([]byte(line)), "each JSONL record must remain valid JSON: %s", line)
-	assert.NotContains(t, line, "PRIVATE KEY-----", "the members carrying the markers must be masked")
-	assert.NotContains(t, line, "MIIEpAIBAAKCAQEA", "base64 key material between the markers must be masked")
+	if !(json.Valid([]byte(line))) {
+		t.Errorf("each JSONL record must remain valid JSON: %s: expected True: json.Valid([]byte(line))", line)
+	}
+	if strings.Contains(line, "PRIVATE KEY-----") {
+		t.Errorf("the members carrying the markers must be masked: %q unexpectedly contains %q", line, "PRIVATE KEY-----")
+	}
+	if strings.Contains(line, "MIIEpAIBAAKCAQEA") {
+		t.Errorf("base64 key material between the markers must be masked: %q unexpectedly contains %q", line, "MIIEpAIBAAKCAQEA")
+	}
 	assertSplitPrivateKeyRemoval(t, []byte(line))
 }
 
@@ -324,16 +453,30 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 	begin := pemBegin
 	end := pemEnd
 	content := fmt.Sprintf("%s\nMIIEpAIBAAKCAQEA0123456789abcdefghijklmnop\n%s\n", begin, end)
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	got, err := os.ReadFile(path)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	lines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
-	require.Len(t, lines, 3)
+	if got, want := len(lines), 3; got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
 	for _, line := range lines {
-		assert.True(t, json.Valid([]byte(line)), "each line must be valid JSON: %s", line)
-		assert.Contains(t, line, "output removed")
-		assert.NotContains(t, line, "MIIEpAIBAAKCAQEA")
+		if !(json.Valid([]byte(line))) {
+			t.Errorf("each line must be valid JSON: %s: expected True: json.Valid([]byte(line))", line)
+		}
+		if !strings.Contains(line, "output removed") {
+			t.Errorf("%q does not contain %q", line, "output removed")
+		}
+		if strings.Contains(line, "MIIEpAIBAAKCAQEA") {
+			t.Errorf("%q unexpectedly contains %q", line, "MIIEpAIBAAKCAQEA")
+		}
 	}
 }
 
@@ -363,20 +506,34 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 			path := filepath.Join(dir, "agent-result.json")
 			// The secret spans the closing quote, comma and next key, so it
 			// cannot be redacted in place without breaking the document.
-			require.NoError(t, os.WriteFile(path, []byte(`{"k1":"v1","k2":"v2"}`), 0o644))
+			if err := os.WriteFile(path, []byte(`{"k1":"v1","k2":"v2"}`), 0o644); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			var output bytes.Buffer
-			require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation, pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}))
+			if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation, pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			got, err := os.ReadFile(path)
-			require.NoError(t, err)
-			assert.True(t, json.Valid(got), "a replaced file must still be valid JSON: %s", got)
-			assert.NotContains(t, string(got), secret)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !(json.Valid(got)) {
+				t.Errorf("a replaced file must still be valid JSON: %s: expected True: json.Valid(got)", got)
+			}
+			if strings.Contains(string(got), secret) {
+				t.Errorf("%q unexpectedly contains %q", string(got), secret)
+			}
 			if tc.want == "" {
-				assert.NotContains(t, output.String(), "::error::")
+				if strings.Contains(output.String(), "::error::") {
+					t.Errorf("%q unexpectedly contains %q", output.String(), "::error::")
+				}
 				return
 			}
-			assert.Contains(t, output.String(), tc.want)
+			if !strings.Contains(output.String(), tc.want) {
+				t.Errorf("%q does not contain %q", output.String(), tc.want)
+			}
 		})
 	}
 }
@@ -392,39 +549,65 @@ func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-result.json")
 	content := append([]byte("\ufeff"), []byte(`{"k1":"v1","k2":"v2"}`)...)
-	require.NoError(t, os.WriteFile(path, content, 0o644))
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true), pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}))
+	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true), pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.True(t, bytes.HasPrefix(got, []byte("\ufeff")), "the encoding mark must survive: %q", got)
-	assert.True(t, json.Valid(bytes.TrimPrefix(got, []byte("\ufeff"))), "a replaced file must still be valid JSON: %s", got)
-	assert.NotContains(t, string(got), secret)
-	assert.Contains(t, output.String(), "::error::Output file replaced with a fail-closed marker")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !(bytes.HasPrefix(got, []byte("\ufeff"))) {
+		t.Errorf("the encoding mark must survive: %q: expected True: bytes.HasPrefix(got, []byte(\"\\ufeff\"))", got)
+	}
+	if !(json.Valid(bytes.TrimPrefix(got, []byte("\ufeff")))) {
+		t.Errorf("a replaced file must still be valid JSON: %s: expected True: json.Valid(bytes.TrimPrefix(got, []byte(\"\\ufeff\")))", got)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("%q unexpectedly contains %q", string(got), secret)
+	}
+	if !strings.Contains(output.String(), "::error::Output file replaced with a fail-closed marker") {
+		t.Errorf("%q does not contain %q", output.String(), "::error::Output file replaced with a fail-closed marker")
+	}
 }
 
 func TestScanOutputFiles_QuietJSONFallbackDoesNotPrintPath(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-chosen-secret-name.json")
 	content := `{"token":"ghp_FAKEtesttoken000000000000000000000000","token":"second"}`
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "quiet", ui.New(&output)))
-	assert.NotContains(t, output.String(), "agent-chosen-secret-name.json")
+	if err := scanOutputFiles(dir, "trace-id", "quiet", ui.New(&output)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(output.String(), "agent-chosen-secret-name.json") {
+		t.Errorf("%q unexpectedly contains %q", output.String(), "agent-chosen-secret-name.json")
+	}
 }
 
 func TestScanOutputFiles_ReturnsErrorWhenSanitizedWriteFails(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret.txt")
-	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
+	if err := os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return os.ErrPermission
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not write sanitized secret.txt")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not write sanitized secret.txt") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not write sanitized secret.txt")
+	}
 }
 
 // TestScanOutputFiles_ReportsFailedQuarantine pins that a quarantine that cannot
@@ -434,22 +617,34 @@ func TestScanOutputFiles_ReturnsErrorWhenSanitizedWriteFails(t *testing.T) {
 func TestScanOutputFiles_ReportsFailedQuarantine(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret.txt")
-	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o444))
+	if err := os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o444); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 		write:      func(string, []byte, os.FileMode) error { return os.ErrPermission },
 		quarantine: func(string) error { return errors.New("unredacted output file could not be replaced or removed") },
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not write sanitized secret.txt")
-	assert.Contains(t, err.Error(), "unredacted output file could not be replaced or removed",
-		"a failed quarantine must reach the joined error")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not write sanitized secret.txt") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not write sanitized secret.txt")
+	}
+	if !strings.Contains(err.Error(), "unredacted output file could not be replaced or removed") {
+		t.Errorf("a failed quarantine must reach the joined error: %q does not contain %q", err.Error(), "unredacted output file could not be replaced or removed")
+	}
 
 	var scanErr *outputScanError
-	require.ErrorAs(t, err, &scanErr)
-	assert.True(t, scanErr.failedOn(path),
-		"the file whose write and quarantine both failed must be recorded, so the gate cannot post its unredacted bytes")
-	assert.False(t, scanErr.failedOn(filepath.Join(dir, "other.json")), "a file the scan handled is not recorded")
+	if !errors.As(err, &scanErr) {
+		t.Fatalf("error = %v; want As %v", err, &scanErr)
+	}
+	if !(scanErr.failedOn(path)) {
+		t.Error("the file whose write and quarantine both failed must be recorded, so the gate cannot post its unredacted bytes: expected True: scanErr.failedOn(path)")
+	}
+	if scanErr.failedOn(filepath.Join(dir, "other.json")) {
+		t.Error("a file the scan handled is not recorded: expected False: scanErr.failedOn(filepath.Join(dir, \"other.json\"))")
+	}
 }
 
 // TestScanOutputFiles_SanitizerErrorContainsFileAndContinues pins that a
@@ -464,27 +659,46 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 
 	dir := t.TempDir()
 	failing := filepath.Join(dir, "a-result.json")
-	require.NoError(t, os.WriteFile(failing, []byte(`{"body":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644))
+	if err := os.WriteFile(failing, []byte(`{"body":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	later := filepath.Join(dir, "b-notes.txt")
-	require.NoError(t, os.WriteFile(later, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
+	if err := os.WriteFile(later, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 		write: os.WriteFile, document: failingSanitizer, lines: security.SanitizeJSONLines,
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not sanitize a-result.json")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not sanitize a-result.json") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not sanitize a-result.json")
+	}
 
 	got, readErr := os.ReadFile(failing)
-	require.NoError(t, readErr)
+	if err := readErr; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	reason, removed := security.OutputRemoval(got)
-	assert.True(t, removed, "an unsanitizable file must be contained")
-	assert.Equal(t, security.RemovalReasonUnwritable, reason)
-	assert.NotContains(t, string(got), "ghp_FAKEtesttoken")
+	if !(removed) {
+		t.Error("an unsanitizable file must be contained: expected True: removed")
+	}
+	if got, want := reason, security.RemovalReasonUnwritable; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if strings.Contains(string(got), "ghp_FAKEtesttoken") {
+		t.Errorf("%q unexpectedly contains %q", string(got), "ghp_FAKEtesttoken")
+	}
 
 	got, readErr = os.ReadFile(later)
-	require.NoError(t, readErr)
-	assert.NotContains(t, string(got), "ghp_FAKEtesttoken",
-		"the walk must continue past a sanitizer error and redact the remaining files")
+	if err := readErr; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), "ghp_FAKEtesttoken") {
+		t.Errorf("the walk must continue past a sanitizer error and redact the remaining files: %q unexpectedly contains %q", string(got), "ghp_FAKEtesttoken")
+	}
 }
 
 // TestScanOutputFiles_EmitsAnnotationForJSONLRecordRemoval pins that a replaced
@@ -511,19 +725,31 @@ func TestScanOutputFiles_EmitsAnnotationForJSONLRecordRemoval(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "transcript.jsonl")
-			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			var output bytes.Buffer
-			require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation}))
+			if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			got, err := os.ReadFile(path)
-			require.NoError(t, err)
-			assert.NotContains(t, string(got), "MIIEpAIBAAKCAQEA")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Contains(string(got), "MIIEpAIBAAKCAQEA") {
+				t.Errorf("%q unexpectedly contains %q", string(got), "MIIEpAIBAAKCAQEA")
+			}
 			if tc.want == "" {
-				assert.NotContains(t, output.String(), "::error::")
+				if strings.Contains(output.String(), "::error::") {
+					t.Errorf("%q unexpectedly contains %q", output.String(), "::error::")
+				}
 				return
 			}
-			assert.Contains(t, output.String(), tc.want)
+			if !strings.Contains(output.String(), tc.want) {
+				t.Errorf("%q does not contain %q", output.String(), tc.want)
+			}
 		})
 	}
 }
@@ -542,17 +768,29 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 		t.Run(ext, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "transcript"+ext)
-			require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
-			require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+			if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
 
 			got, err := os.ReadFile(path)
-			require.NoError(t, err)
-			assert.NotContains(t, string(got), "MIIEpAIBAAKCAQEA", "the body must not survive in %s", ext)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if strings.Contains(string(got), "MIIEpAIBAAKCAQEA") {
+				t.Errorf("the body must not survive in %s: %q unexpectedly contains %q", ext, string(got), "MIIEpAIBAAKCAQEA")
+			}
 			lines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
-			require.Len(t, lines, 3, "record count must not change in %s", ext)
+			if got, want := len(lines), 3; got != want {
+				t.Fatalf("record count must not change in %s: got %v, want %v", ext, got, want)
+			}
 			for _, line := range lines {
-				assert.True(t, json.Valid([]byte(line)), "each record must stay valid JSON in %s: %s", ext, line)
+				if !(json.Valid([]byte(line))) {
+					t.Errorf("each record must stay valid JSON in %s: %s: expected True: json.Valid([]byte(line))", ext, line)
+				}
 			}
 		})
 	}
@@ -564,17 +802,25 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.T) {
 	dir := t.TempDir()
 	docPath := filepath.Join(dir, "doc.json")
-	require.NoError(t, os.WriteFile(docPath, []byte(`{"a": 1}`), 0o644))
+	if err := os.WriteFile(docPath, []byte(`{"a": 1}`), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	stubDoc := func(in []byte, p *security.Pipeline) ([]byte, []security.Finding, error) {
 		return []byte(`{"a": 2}`), nil, nil
 	}
-	require.NoError(t, scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
+	if err := scanOutputFilesWithOptions(dir, "trace", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 		write: os.WriteFile, document: stubDoc, lines: security.SanitizeJSONLines,
-	}))
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	got, err := os.ReadFile(docPath)
-	require.NoError(t, err)
-	assert.Equal(t, `{"a": 2}`, string(got))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := string(got), `{"a": 2}`; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }
 
 // TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine pins that a clean
@@ -584,20 +830,32 @@ func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.
 // purpose (#5705).
 func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonCrossRecord)
-	require.True(t, ok)
+	if !(ok) {
+		t.Fatal("expected True: ok")
+	}
 	content := string(marker) + "\n" +
 		`{"event":"done"}` + "\n"
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transcript.jsonl")
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true)}))
+	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true)}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	assert.NotContains(t, output.String(), "::error::", "a clean stream must not raise an annotation")
+	if strings.Contains(output.String(), "::error::") {
+		t.Errorf("a clean stream must not raise an annotation: %q unexpectedly contains %q", output.String(), "::error::")
+	}
 	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, content, string(got), "a clean stream must be written back unchanged")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := string(got), content; got != want {
+		t.Errorf("a clean stream must be written back unchanged: got %v, want %v", got, want)
+	}
 }
 
 // TestScanOutputFiles_QuietWriteFailureKeepsPathAndCause pins that a quiet run
@@ -607,15 +865,22 @@ func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
 func TestScanOutputFiles_QuietWriteFailureKeepsPathAndCause(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644))
+	if err := os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	writeErr := errors.New("no space left on device")
 	err := scanOutputFilesWithDefaults(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return writeErr
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not write sanitized secret.json",
-		"the run error keeps the path at quiet, so telemetry can name it")
-	assert.ErrorIs(t, err, writeErr, "the run error keeps the wrapped cause at quiet")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not write sanitized secret.json") {
+		t.Errorf("the run error keeps the path at quiet, so telemetry can name it: %q does not contain %q", err.Error(), "could not write sanitized secret.json")
+	}
+	if !errors.Is(err, writeErr) {
+		t.Errorf("the run error keeps the wrapped cause at quiet: error = %v; want Is %v", err, writeErr)
+	}
 }
 
 // TestScanOutputFiles_ContinuesRedactingAfterWriteFailure pins that one
@@ -626,8 +891,12 @@ func TestScanOutputFiles_ContinuesRedactingAfterWriteFailure(t *testing.T) {
 	first := filepath.Join(dir, "a-secret.txt")
 	second := filepath.Join(dir, "b-secret.txt")
 	const secret = "ghp_FAKEtesttoken000000000000000000000000"
-	require.NoError(t, os.WriteFile(first, []byte("Token: "+secret), 0o644))
-	require.NoError(t, os.WriteFile(second, []byte("Token: "+secret), 0o644))
+	if err := os.WriteFile(first, []byte("Token: "+secret), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := os.WriteFile(second, []byte("Token: "+secret), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(path string, data []byte, mode os.FileMode) error {
 		if path == first {
@@ -635,35 +904,61 @@ func TestScanOutputFiles_ContinuesRedactingAfterWriteFailure(t *testing.T) {
 		}
 		return os.WriteFile(path, data, mode)
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not write sanitized a-secret.txt")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not write sanitized a-secret.txt") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not write sanitized a-secret.txt")
+	}
 
 	got, readErr := os.ReadFile(second)
-	require.NoError(t, readErr)
-	assert.NotContains(t, string(got), secret, "files after a write failure must still be redacted")
+	if err := readErr; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("files after a write failure must still be redacted: %q unexpectedly contains %q", string(got), secret)
+	}
 }
 
 func TestScanOutputFiles_BackstopDoesNotRemaskExistingMask(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-result.json")
 	content := "{\n  \"body\": \"Guard against null values with token_usage = metrics.get(\\\"token_usage\\\") or {}\"\n}"
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&output)))
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&output)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	first, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Contains(t, string(first), "metr...", "the first redaction should retain its informative prefix")
-	assert.NotContains(t, output.String(), "(backstop)", "the structural mask should not be redacted again")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(string(first), "metr...") {
+		t.Errorf("the first redaction should retain its informative prefix: %q does not contain %q", string(first), "metr...")
+	}
+	if strings.Contains(output.String(), "(backstop)") {
+		t.Errorf("the structural mask should not be redacted again: %q unexpectedly contains %q", output.String(), "(backstop)")
+	}
 
-	assert.Equal(t, 1, strings.Count(output.String(), "Sanitized [env_assignment]"), "one secret should create one finding")
+	if got, want := strings.Count(output.String(), "Sanitized [env_assignment]"), 1; got != want {
+		t.Errorf("one secret should create one finding: got %v, want %v", got, want)
+	}
 
 	// Rescanning the already-sanitized document must be idempotent.
 	var secondOutput bytes.Buffer
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&secondOutput)))
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&secondOutput)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	second, err := os.ReadFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, first, second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !slices.Equal(second, first) {
+		t.Errorf("got %v, want %v", second, first)
+	}
 }
 
 // TestScanOutputFiles_CleanJSON verifies that clean JSON files with no findings
@@ -672,15 +967,23 @@ func TestScanOutputFiles_CleanJSON(t *testing.T) {
 	dir := t.TempDir()
 	cleanFile := filepath.Join(dir, "clean.json")
 	content := `{"count": 42, "status": "ok"}`
-	require.NoError(t, os.WriteFile(cleanFile, []byte(content), 0o644))
+	if err := os.WriteFile(cleanFile, []byte(content), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var buf bytes.Buffer
 	printer := ui.New(&buf)
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", printer))
+	if err := scanOutputFiles(dir, "trace-id", "", printer); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(cleanFile)
-	require.NoError(t, err)
-	assert.Equal(t, content, string(got), "clean JSON should remain byte-for-byte identical")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := string(got), content; got != want {
+		t.Errorf("clean JSON should remain byte-for-byte identical: got %v, want %v", got, want)
+	}
 }
 
 func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
@@ -688,25 +991,45 @@ func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 
 	dir := t.TempDir()
 	jsonPath := filepath.Join(dir, "numeric.json")
-	require.NoError(t, os.WriteFile(jsonPath, []byte(fmt.Sprintf(`{"id":%s}`, secretNum)), 0o644))
+	if err := os.WriteFile(jsonPath, []byte(fmt.Sprintf(`{"id":%s}`, secretNum)), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	jsonlPath := filepath.Join(dir, "numeric.jsonl")
-	require.NoError(t, os.WriteFile(jsonlPath, []byte(fmt.Sprintf(`{"id":%s}`+"\n", secretNum)), 0o644))
+	if err := os.WriteFile(jsonlPath, []byte(fmt.Sprintf(`{"id":%s}`+"\n", secretNum)), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var output bytes.Buffer
-	require.NoError(t, scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secretNum))}))
+	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secretNum))}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	gotJSON, err := os.ReadFile(jsonPath)
-	require.NoError(t, err)
-	assert.NotContains(t, string(gotJSON), secretNum)
-	assert.True(t, json.Valid(gotJSON))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(gotJSON), secretNum) {
+		t.Errorf("%q unexpectedly contains %q", string(gotJSON), secretNum)
+	}
+	if !(json.Valid(gotJSON)) {
+		t.Error("expected True: json.Valid(gotJSON)")
+	}
 
 	gotJSONL, err := os.ReadFile(jsonlPath)
-	require.NoError(t, err)
-	assert.NotContains(t, string(gotJSONL), secretNum)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(gotJSONL), secretNum) {
+		t.Errorf("%q unexpectedly contains %q", string(gotJSONL), secretNum)
+	}
 	lines := strings.Split(strings.TrimSpace(string(gotJSONL)), "\n")
-	require.Len(t, lines, 1)
-	assert.True(t, json.Valid([]byte(lines[0])))
+	if got, want := len(lines), 1; got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if !(json.Valid([]byte(lines[0]))) {
+		t.Error("expected True: json.Valid([]byte(lines[0]))")
+	}
 }
 
 // TestScanOutputFiles_WriteFailureRemovesUnredactedBytes pins that a file whose
@@ -716,17 +1039,27 @@ func TestScanOutputFiles_WriteFailureRemovesUnredactedBytes(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secret.txt")
 	const secret = "ghp_FAKEtesttoken000000000000000000000000"
-	require.NoError(t, os.WriteFile(path, []byte("Token: "+secret), 0o644))
+	if err := os.WriteFile(path, []byte("Token: "+secret), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithDefaults(dir, "trace-id", "", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return os.ErrPermission
 	})
-	require.Error(t, err)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
 
 	got, readErr := os.ReadFile(path)
-	require.NoError(t, readErr)
-	assert.NotContains(t, string(got), secret, "the unredacted bytes must not survive a write failure")
-	assert.JSONEq(t, `{"error":"output removed because it could not be redacted"}`, string(got))
+	if err := readErr; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("the unredacted bytes must not survive a write failure: %q unexpectedly contains %q", string(got), secret)
+	}
+	if reason, ok := security.OutputRemoval(got); !ok || reason != security.RemovalReasonUnwritable {
+		t.Errorf("want an unwritable removal marker; got %q", got)
+	}
 }
 
 // TestScanOutputFiles_UnreadableFileFailsClosed pins that a file the scan cannot
@@ -738,9 +1071,13 @@ func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	unreadable := filepath.Join(dir, "a-unreadable.txt")
 	const secret = "ghp_FAKEtesttoken000000000000000000000000"
-	require.NoError(t, os.WriteFile(unreadable, []byte("Token: "+secret), 0o644))
+	if err := os.WriteFile(unreadable, []byte("Token: "+secret), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	later := filepath.Join(dir, "b-notes.txt")
-	require.NoError(t, os.WriteFile(later, []byte("Token: "+secret), 0o644))
+	if err := os.WriteFile(later, []byte("Token: "+secret), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{read: func(candidate string, limit int64) ([]byte, error) {
 		if candidate == unreadable {
@@ -748,22 +1085,36 @@ func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
 		}
 		return readOutputFile(candidate, limit)
 	}})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not read a-unreadable.txt")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not read a-unreadable.txt") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not read a-unreadable.txt")
+	}
 
 	// The walk continued to the file after the unreadable one.
 	got, readErr := os.ReadFile(later)
-	require.NoError(t, readErr)
-	assert.NotContains(t, string(got), secret, "a later file must still be redacted")
+	if err := readErr; err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(string(got), secret) {
+		t.Errorf("a later file must still be redacted: %q unexpectedly contains %q", string(got), secret)
+	}
 
 	// The unreadable file is contained: its unredacted bytes are gone, either
 	// replaced by the marker or removed when it cannot be written.
 	contained, readErr := os.ReadFile(unreadable)
 	if readErr == nil {
-		assert.NotContains(t, string(contained), secret, "the unredacted bytes must not survive")
-		assert.JSONEq(t, `{"error":"output removed because it could not be redacted"}`, string(contained))
+		if strings.Contains(string(contained), secret) {
+			t.Errorf("the unredacted bytes must not survive: %q unexpectedly contains %q", string(contained), secret)
+		}
+		if reason, ok := security.OutputRemoval(contained); !ok || reason != security.RemovalReasonUnwritable {
+			t.Errorf("want an unwritable removal marker; got %q", contained)
+		}
 	} else {
-		assert.True(t, os.IsNotExist(readErr), "an unreadable file that cannot be replaced must be removed: %v", readErr)
+		if !(os.IsNotExist(readErr)) {
+			t.Errorf("an unreadable file that cannot be replaced must be removed: %v: expected True: os.IsNotExist(readErr)", readErr)
+		}
 	}
 }
 
@@ -773,8 +1124,12 @@ func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
 func TestScanOutputFiles_UnreadableDirectoryFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	blocked := filepath.Join(dir, "agent-dir")
-	require.NoError(t, os.MkdirAll(blocked, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(blocked, "notes.txt"), []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
+	if err := os.MkdirAll(blocked, 0o755); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "notes.txt"), []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&bytes.Buffer{}), outputScanOptions{
 		walk: func(root string, visit fs.WalkDirFunc) error {
@@ -789,10 +1144,18 @@ func TestScanOutputFiles_UnreadableDirectoryFailsClosed(t *testing.T) {
 			})
 		},
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not read agent-dir")
-	assert.ErrorIs(t, err, errUncontainedOutput)
-	assert.False(t, scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)))
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "could not read agent-dir") {
+		t.Errorf("%q does not contain %q", err.Error(), "could not read agent-dir")
+	}
+	if !errors.Is(err, errUncontainedOutput) {
+		t.Errorf("error = %v; want Is %v", err, errUncontainedOutput)
+	}
+	if scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)) {
+		t.Error("expected False: scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil))")
+	}
 }
 
 // TestScanOutputFiles_QuietReadFailureKeepsPathInErrorOnly pins the quiet
@@ -802,7 +1165,9 @@ func TestScanOutputFiles_UnreadableDirectoryFailsClosed(t *testing.T) {
 func TestScanOutputFiles_QuietReadFailureKeepsPathInErrorOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-chosen-secret-name.txt")
-	require.NoError(t, os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644))
+	if err := os.WriteFile(path, []byte("Token: ghp_FAKEtesttoken000000000000000000000000"), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	var output bytes.Buffer
 	err := scanOutputFilesWithOptions(dir, "trace-id", "quiet", ui.New(&output), outputScanOptions{read: func(candidate string, limit int64) ([]byte, error) {
@@ -811,11 +1176,15 @@ func TestScanOutputFiles_QuietReadFailureKeepsPathInErrorOnly(t *testing.T) {
 		}
 		return readOutputFile(candidate, limit)
 	}})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "agent-chosen-secret-name.txt",
-		"the run error keeps the path at quiet, so telemetry can name it")
-	assert.NotContains(t, output.String(), "agent-chosen-secret-name.txt",
-		"the printed log must not name an agent-chosen file at quiet")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "agent-chosen-secret-name.txt") {
+		t.Errorf("the run error keeps the path at quiet, so telemetry can name it: %q does not contain %q", err.Error(), "agent-chosen-secret-name.txt")
+	}
+	if strings.Contains(output.String(), "agent-chosen-secret-name.txt") {
+		t.Errorf("the printed log must not name an agent-chosen file at quiet: %q unexpectedly contains %q", output.String(), "agent-chosen-secret-name.txt")
+	}
 }
 
 // TestScanOutputFiles_QuietScanFailureStatusDetailOmitsAgentName pins the
@@ -827,23 +1196,41 @@ func TestScanOutputFiles_QuietScanFailureStatusDetailOmitsAgentName(t *testing.T
 	dir := t.TempDir()
 	const name = "@org/team-secret.json"
 	path := filepath.Join(dir, name)
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
-	require.NoError(t, os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"token":"ghp_FAKEtesttoken000000000000000000000000"}`), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	writeErr := errors.New("no space left on device")
 
 	err := scanOutputFilesWithDefaults(dir, "trace-id", "quiet", ui.New(&bytes.Buffer{}), func(string, []byte, os.FileMode) error {
 		return writeErr
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), name, "the run error keeps the path for telemetry")
-	assert.ErrorIs(t, err, writeErr, "the run error keeps the wrapped cause for telemetry")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("the run error keeps the path for telemetry: %q does not contain %q", err.Error(), name)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Errorf("the run error keeps the wrapped cause for telemetry: error = %v; want Is %v", err, writeErr)
+	}
 
 	detail := failureStatusDetail(err, "quiet")
-	assert.NotContains(t, detail, name, "the completion comment must not post an agent-chosen name")
-	assert.NotContains(t, detail, "no space left on device")
-	assert.Equal(t, "post-agent output scan failed: 1 file(s) could not be scanned", detail)
+	if strings.Contains(detail, name) {
+		t.Errorf("the completion comment must not post an agent-chosen name: %q unexpectedly contains %q", detail, name)
+	}
+	if strings.Contains(detail, "no space left on device") {
+		t.Errorf("%q unexpectedly contains %q", detail, "no space left on device")
+	}
+	if got, want := detail, "post-agent output scan failed: 1 file(s) could not be scanned"; got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
 
-	assert.Contains(t, failureStatusDetail(err, ""), name, "full posts the error as before")
+	if !strings.Contains(failureStatusDetail(err, ""), name) {
+		t.Errorf("full posts the error as before: %q does not contain %q", failureStatusDetail(err, ""), name)
+	}
 }
 
 // TestScanOutputFiles_SanitizesBOMPrefixedJSONStructurally pins that a JSON
@@ -857,17 +1244,31 @@ func TestScanOutputFiles_SanitizesBOMPrefixedJSONStructurally(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-result.json")
-	require.NoError(t, os.WriteFile(path, append([]byte("\ufeff"), doc...), 0o644))
+	if err := os.WriteFile(path, append([]byte("\ufeff"), doc...), 0o644); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
-	require.NoError(t, scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})))
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&bytes.Buffer{})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	got, err := os.ReadFile(path)
-	require.NoError(t, err)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	bom := []byte("\ufeff")
-	require.True(t, bytes.HasPrefix(got, bom), "a BOM-prefixed file keeps its encoding mark: %q", got)
+	if !(bytes.HasPrefix(got, bom)) {
+		t.Fatalf("a BOM-prefixed file keeps its encoding mark: %q: expected True: bytes.HasPrefix(got, bom)", got)
+	}
 	body := bytes.TrimPrefix(got, bom)
-	assert.True(t, json.Valid(body), "the sanitized document must stay valid JSON: %s", body)
-	assert.NotContains(t, string(body), "BEGIN RSA")
-	assert.NotContains(t, string(body), "MIIEpAIBAAKCAQEA")
+	if !(json.Valid(body)) {
+		t.Errorf("the sanitized document must stay valid JSON: %s: expected True: json.Valid(body)", body)
+	}
+	if strings.Contains(string(body), "BEGIN RSA") {
+		t.Errorf("%q unexpectedly contains %q", string(body), "BEGIN RSA")
+	}
+	if strings.Contains(string(body), "MIIEpAIBAAKCAQEA") {
+		t.Errorf("%q unexpectedly contains %q", string(body), "MIIEpAIBAAKCAQEA")
+	}
 	assertSplitPrivateKeyRemoval(t, body)
 }

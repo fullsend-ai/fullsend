@@ -287,7 +287,7 @@ annotations on the run.
 | `Output scan did not clear this run; staging metadata only` | The policy allowed `all`, but the scan was disabled, not reached, or did not clear the output. | Use the metadata to diagnose the run. Check the scan and audit messages if you expected a full artifact. |
 | `output scan did not clear this run and no current run directory could be identified` | Fullsend could not identify this run's output directory for the metadata fallback. Nothing is uploaded. | Check for an earlier startup failure or a warning about recording the current run. |
 | `Run artifact preparation failed; no run artifact is uploaded` | The wrapper skipped the upload. The Fullsend error above distinguishes an invalid policy from a staging failure such as an oversized file. | Fix the cause named in the Fullsend error. |
-| `The installed fullsend CLI lacks --scan-snapshot-dir` | The CLI predates post-scan snapshots. CI skips uploads at every level. | Upgrade the CLI pin or re-sync the GitLab scaffold. See [Upgrading](#upgrading). |
+| `The installed fullsend CLI lacks --scan-snapshot-dir` | The CLI predates post-scan snapshots. CI skips uploads at every level. | Upgrade the CLI pin. If you use GitLab, also re-sync the scaffold. See [Upgrading](#upgrading). |
 | `The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action.` | The workflow pins an older fullsend CLI through the action's `version` input. | Raise `version`. See [Upgrading](#upgrading). |
 | `The fullsend CLI is not installed (check the install step), so no run artifact is uploaded.` | The install step failed earlier in the job. | Fix the install step. |
 | No artifact, no warning | The level is `none`, or on GitLab the job was cancelled or timed out before the end of the job script. | Check the `Run artifact level` line in the log. |
@@ -368,8 +368,8 @@ end of the job, `fullsend prepare-artifacts` builds a separate copy at the
 level you set, and CI uploads only that copy. The scan rejects files larger than
 256 MiB without reading a truncated copy. If uncleared output cannot be replaced
 or removed, the run skips its post-script and CI does not stage a full artifact.
-Staging omits symlinks and temporary download entries. It refuses an `all`
-copy if a regular file it would stage exceeds 256 MiB, leaving no partial
+Staging omits symlinks and temporary download entries. At `all` or `metadata`,
+if a file to be staged exceeds 256 MiB, preparation fails and leaves no partial
 artifact to upload.
 
 After the output scan, `fullsend run` captures a separate copy before the
@@ -397,10 +397,9 @@ The field reference is
 ### Upgrading: Output size limit
 
 `fullsend run` now rejects individual output files larger than 256 MiB.
-`fullsend prepare-artifacts` also refuses to stage an `all` artifact with an
-oversized file. Before upgrading, adjust harnesses that write large reports or
-logs to cap or split their output below the limit. The `metadata` and `none`
-artifact levels do not bypass the run's scan limit.
+`fullsend prepare-artifacts` applies the same per-file limit to both `all` and
+`metadata`, including manual staging. Before upgrading, cap or split large
+reports and logs. The `none` level skips staging but not the runner's scan.
 
 ### Upgrading: CLI compatibility
 
@@ -410,5 +409,13 @@ Run `fullsend prepare-artifacts --help` with the CLI that CI uses and check
 that the help lists `--scan-snapshot-dir`.
 
 If the CLI lacks `--scan-snapshot-dir`, CI warns that the flag is unsupported
-and skips the upload, even at `metadata`. Upgrade the CLI rather than removing
-the flag; CI needs it to prevent `all` uploads from the live run directory.
+and skips run-artifact uploads at every level, including `metadata`. The
+warning does not change the run's exit status.
+
+If you use GitLab, re-sync the scaffold as well as upgrading the CLI. If you
+maintain a custom wrapper, follow the shipped wrappers: allocate a fresh
+private directory for each invocation, pass it to `fullsend run` as
+`FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR`, and pass the same path to
+`fullsend prepare-artifacts --scan-snapshot-dir`. Do not omit the flag to
+support older CLIs: an `all` request without it stages live output without
+requiring a scan.

@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -554,6 +556,24 @@ func TestPrepareArtifactsCmd_RejectsOverlappingDirs(t *testing.T) {
 		"--fullsend-dir", fullsendDir)
 	require.Error(t, err)
 	assert.Equal(t, before, preparedFiles(t, outputDir))
+}
+
+func TestPrepareArtifactsCmd_FailsClosedWithoutClearingSource(t *testing.T) {
+	fullsendDir, outputDir, _ := prepareFixture(t, "artifacts: [\n")
+	before := preparedFiles(t, outputDir)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(outputDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	_, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", filepath.Join(alias, "artifact"),
+		"--fullsend-dir", fullsendDir)
+	var stagingErr *artifactStagingError
+	if !errors.As(err, &stagingErr) {
+		t.Fatalf("want staging error when cleanup is refused; got %v", err)
+	}
+	if after := preparedFiles(t, outputDir); !slices.Equal(after, before) {
+		t.Errorf("output changed: before %v, after %v", before, after)
+	}
 }
 
 // action.yml builds the copy CI uploads after eval-measure and uploads only

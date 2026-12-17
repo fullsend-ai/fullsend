@@ -38,7 +38,7 @@ import (
 const MetricsFile = "metrics.json"
 
 // MaxOutputFileBytes is the per-file limit for host output scanning and
-// staging regular files at the all level. It preserves the 256 MiB Codex
+// staging regular files. It preserves the 256 MiB Codex
 // rollout allowance. It is not a total run-directory or memory limit.
 const MaxOutputFileBytes = 256 << 20
 
@@ -84,7 +84,7 @@ func prepare(outputDir, artifactDir, level string, maxFileBytes int64) error {
 		case config.ArtifactContentAll:
 			return prepareAll(outputDir, artifactDir, maxFileBytes)
 		case config.ArtifactContentMetadata:
-			return prepareMetadata(outputDir, artifactDir)
+			return prepareMetadata(outputDir, artifactDir, maxFileBytes)
 		case config.ArtifactContentNone:
 			return nil
 		default:
@@ -232,7 +232,7 @@ var unfilteredMetadataFiles = map[string]string{
 // content capture and pre-script free text stripped, and the measurements
 // copy has skip explanations replaced; a file that cannot be filtered is
 // left out.
-func prepareMetadata(outputDir, artifactDir string) error {
+func prepareMetadata(outputDir, artifactDir string, maxFileBytes int64) error {
 	entries, err := os.ReadDir(outputDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -247,7 +247,7 @@ func prepareMetadata(outputDir, artifactDir string) error {
 		}
 		srcDir := filepath.Join(outputDir, e.Name())
 		dstDir := filepath.Join(artifactDir, e.Name())
-		if err := copyRunMetadata(srcDir, dstDir, 0); err != nil {
+		if err := copyRunMetadata(srcDir, dstDir, maxFileBytes); err != nil {
 			return err
 		}
 	}
@@ -301,10 +301,6 @@ func readArtifactFile(path string, dst io.Writer, maxBytes int64) error {
 		return err
 	}
 	defer in.Close()
-	if maxBytes == 0 {
-		_, err := io.Copy(dst, in)
-		return err
-	}
 	info, err := in.Stat()
 	if err != nil {
 		return err
@@ -312,7 +308,7 @@ func readArtifactFile(path string, dst io.Writer, maxBytes int64) error {
 	return CopyOutputBounded(dst, in, info.Size(), maxBytes)
 }
 
-// copyFile streams a file; a zero limit keeps the metadata copy unchanged.
+// copyFile streams a file up to the supplied limit.
 // Prepare clears staging on any error, including a file growing past the cap.
 func copyFile(src, dst string, maxBytes int64) error {
 	in, err := os.Open(src)
@@ -328,11 +324,7 @@ func copyFile(src, dst string, maxBytes int64) error {
 	if err != nil {
 		return err
 	}
-	if maxBytes == 0 {
-		_, err = io.Copy(out, in)
-	} else {
-		err = CopyOutputBounded(out, in, info.Size(), maxBytes)
-	}
+	err = CopyOutputBounded(out, in, info.Size(), maxBytes)
 	return errors.Join(err, out.Close())
 }
 

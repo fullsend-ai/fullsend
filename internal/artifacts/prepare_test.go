@@ -36,6 +36,43 @@ func TestPrepare_AllOversized(t *testing.T) {
 	}
 }
 
+func TestPrepare_MetadataOversized(t *testing.T) {
+	for _, name := range []string{MetricsFile, "eval-measurements.jsonl"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+			path := filepath.Join(testRunDir, name)
+			const content = `{"label":"test","value":1}` + "\n"
+			writeTree(t, src, map[string]string{path: content})
+			if err := prepare(src, dst, "metadata", int64(len(content))); err != nil {
+				t.Fatalf("prepare at limit: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dst, path)); err != nil {
+				t.Fatalf("file at limit was not staged: %v", err)
+			}
+			writeTree(t, src, map[string]string{path: content + " "})
+			if err := prepare(src, dst, "metadata", int64(len(content))); !errors.Is(err, ErrOutputFileTooLarge) {
+				t.Fatalf("oversized metadata: got %v, want %v", err, ErrOutputFileTooLarge)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+				t.Fatalf("failed staging must be empty: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPrepare_AllNonDirectoryRoot(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+	writeTree(t, root, map[string]string{"output": "not a directory", "staging/stale": "old"})
+	if err := Prepare(src, dst, "all"); err == nil || err.Error() != "output root is not a directory" {
+		t.Fatalf("prepare with non-directory output root: %v", err)
+	}
+	if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+		t.Fatalf("failed staging must be empty: %v, %v", entries, err)
+	}
+}
+
 func TestBoundedCopy(t *testing.T) {
 	var dst strings.Builder
 	if err := CopyOutputBounded(&dst, strings.NewReader("data"), 4, 4); err != nil || dst.String() != "data" {

@@ -37,12 +37,13 @@ artifact directory; --output-dir is never modified.
 
   all       regular files (the default); omits symlinks and temporary
             download entries (names matching .fullsend-download-*,
-            .*.fullsend-staging or .*.redact-*, at any depth). Fails if a
-            file being staged is larger than 256 MiB.
+            .*.fullsend-staging or .*.redact-*, at any depth).
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
             each run directory
   none      nothing; CI skips the upload
+
+Both all and metadata refuse files larger than 256 MiB.
 
 For level all, CI passes --scan-snapshot-dir to stage only the snapshot taken
 after the current run's output scan, before post-scripts and later CI steps.
@@ -103,12 +104,13 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 			return "", &artifactStagingError{cause: err}
 		}
 	}
-	if err := artifacts.ResetArtifactDir(outputDir, artifactDir); err != nil {
-		return "", &artifactStagingError{cause: err}
-	}
 	printer := ui.New(stderr)
 	res, err := resolveArtifactLevel(fullsendDir, eventFile)
 	if err != nil {
+		// No staging entry point will run, so clear stale staging here.
+		if clearErr := artifacts.ResetArtifactDir(outputDir, artifactDir); clearErr != nil {
+			return "", &artifactStagingError{cause: errors.Join(err, clearErr)}
+		}
 		fmt.Fprintf(stderr, "fullsend: artifact level could not be resolved; nothing is prepared: %v\n", err)
 		return "", fmt.Errorf("resolving artifact level: %w", err)
 	}
