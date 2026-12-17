@@ -1,0 +1,366 @@
+{
+  "description": "Role attestation v1 content-digest vectors. input_fields are the platform-native content fields after adapter conversion and before canonicalization, with the carrier already removed. canonical_bytes is the exact UTF-8 string that is hashed; sha256 is the lowercase hex digest that appears in the statement subject. A vector with same_digest_as is a different platform representation of the same content and must produce the digest of the named vector. A vector with different_from must produce a different digest than the named vector. The digest does not depend on contribution_kind; the kind is recorded to show which profile and kind pairs the vector exercises. The canonicalization rules are in the Canonical field values section of the specification. A vector whose input is already canonical shows the rules leave it unchanged.",
+  "vectors": [
+    {
+      "name": "github-issue-comment",
+      "profile": "github.issue_comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "## Review summary\r\n\r\nNo blocking findings.\n\n"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"## Review summary\\n\\nNo blocking findings.\"},\"profile\":\"github.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "abef3974f72f056f65236f836ec646103e144bbe326bf17a4e0d4e9e9f4426aa"
+    },
+    {
+      "name": "github-pull-request-review",
+      "profile": "github.pull_request_review.v1",
+      "contribution_kind": "review.create",
+      "input_fields": {
+        "body": "Please add a test for the empty input case.",
+        "state": "CHANGES_REQUESTED",
+        "commit_id": "3012b4b4b0c1d2e3f405162738495a6b7c8d9e0f"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"Please add a test for the empty input case.\",\"commit_id\":\"3012b4b4b0c1d2e3f405162738495a6b7c8d9e0f\",\"state\":\"CHANGES_REQUESTED\"},\"profile\":\"github.pull_request_review.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "095e297b69eb413dd4dccb09fdb3f645925f89de1a695148817bdc4bd54744bb"
+    },
+    {
+      "name": "github-issue-create",
+      "profile": "github.issue.v1",
+      "contribution_kind": "entity.create",
+      "input_fields": {
+        "title": "Follow-up: document retry limits",
+        "body": "Split from the review of #42.\n"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"Split from the review of #42.\",\"title\":\"Follow-up: document retry limits\"},\"profile\":\"github.issue.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "ea295941c82710a7c6308a131c9de61d38635580ef52ea2c84c18d70e106da0d"
+    },
+    {
+      "name": "gitlab-merge-request-note",
+      "profile": "gitlab.note.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "<!-- fullsend:changes-requested -->\nThe migration drops a column that is still read."
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"<!-- fullsend:changes-requested -->\\nThe migration drops a column that is still read.\"},\"profile\":\"gitlab.note.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "62d9ea2f2a303ca70b2a3a6a312d6a13e5eed37421f47fc462ad73a4bc8121e4"
+    },
+    {
+      "name": "gitlab-issue-create",
+      "profile": "gitlab.issue.v1",
+      "contribution_kind": "entity.create",
+      "input_fields": {
+        "title": "Follow-up: pin the base image",
+        "description": "Raised during review."
+      },
+      "canonical_bytes": "{\"fields\":{\"description\":\"Raised during review.\",\"title\":\"Follow-up: pin the base image\"},\"profile\":\"gitlab.issue.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "3b87db73f6660734e98ea02fb41820a2a424865d66ce27e521269579460a0914"
+    },
+    {
+      "name": "forgejo-issue-comment",
+      "profile": "forgejo.issue_comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "Triage complete."
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"Triage complete.\"},\"profile\":\"forgejo.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "be110100a3540f9421342c2e19de33d63ccb5d9f10851be63aced55d39a8496e"
+    },
+    {
+      "name": "jira-comment",
+      "profile": "jira.comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": {
+          "type": "doc",
+          "version": 1,
+          "content": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Triage complete. Ready to code."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":{\"content\":[{\"content\":[{\"text\":\"Triage complete. Ready to code.\",\"type\":\"text\"}],\"type\":\"paragraph\"}],\"type\":\"doc\",\"version\":1}},\"profile\":\"jira.comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "0155767e2340dc16714ae0244e2ea28a9479feb0baf10fb7049b7984531b06ce"
+    },
+    {
+      "name": "jira-issue-create",
+      "profile": "jira.issue.v1",
+      "contribution_kind": "entity.create",
+      "input_fields": {
+        "summary": "Follow-up: rotate the webhook secret",
+        "description": {
+          "type": "doc",
+          "version": 1,
+          "content": [
+            {
+              "type": "heading",
+              "attrs": {
+                "level": 2
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Summary"
+                }
+              ]
+            },
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Sub-task split from PROJ-42."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "canonical_bytes": "{\"fields\":{\"description\":{\"content\":[{\"attrs\":{\"level\":2},\"content\":[{\"text\":\"Summary\",\"type\":\"text\"}],\"type\":\"heading\"},{\"content\":[{\"text\":\"Sub-task split from PROJ-42.\",\"type\":\"text\"}],\"type\":\"paragraph\"}],\"type\":\"doc\",\"version\":1},\"summary\":\"Follow-up: rotate the webhook secret\"},\"profile\":\"jira.issue.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "46d868647a1a49e1e6555a9c4de9be33d1c2b07ad543f1d359cf32facb56c259"
+    },
+    {
+      "name": "github-issue-comment-update",
+      "profile": "github.issue_comment.v1",
+      "contribution_kind": "comment.update",
+      "input_fields": {
+        "body": "## Review summary\r\n\r\nNo blocking findings. Re-reviewed after the force-push.\n"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"## Review summary\\n\\nNo blocking findings. Re-reviewed after the force-push.\"},\"profile\":\"github.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "8e4ae9f10ea3aaa074591e295e0f2e908119673770c548ae9c5008a3d0521bda"
+    },
+    {
+      "name": "github-pull-request-review-update",
+      "profile": "github.pull_request_review.v1",
+      "contribution_kind": "review.update",
+      "input_fields": {
+        "body": "Please add a test for the empty input case and the nil case.",
+        "state": "CHANGES_REQUESTED",
+        "commit_id": "3012b4b4b0c1d2e3f405162738495a6b7c8d9e0f"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"Please add a test for the empty input case and the nil case.\",\"commit_id\":\"3012b4b4b0c1d2e3f405162738495a6b7c8d9e0f\",\"state\":\"CHANGES_REQUESTED\"},\"profile\":\"github.pull_request_review.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "6b757db704125bed9a5fcd46b36843dd365c426e95700b6930b4588f4abe30f8"
+    },
+    {
+      "name": "gitlab-note-update",
+      "profile": "gitlab.note.v1",
+      "contribution_kind": "comment.update",
+      "input_fields": {
+        "body": "<!-- fullsend:changes-requested -->\nThe migration drops a column that is still read.\nAlso document the rollback."
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"<!-- fullsend:changes-requested -->\\nThe migration drops a column that is still read.\\nAlso document the rollback.\"},\"profile\":\"gitlab.note.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "90f23f45150f20933688c01b9cf3af893834dc36a3ee4410c9864e7592447726"
+    },
+    {
+      "name": "gitlab-note-cr-and-trailing-whitespace",
+      "profile": "gitlab.note.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "<!-- fullsend:changes-requested -->\rThe migration drops a column that is still read. \t\r\r"
+      },
+      "same_digest_as": "gitlab-merge-request-note",
+      "canonical_bytes": "{\"fields\":{\"body\":\"<!-- fullsend:changes-requested -->\\nThe migration drops a column that is still read.\"},\"profile\":\"gitlab.note.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "62d9ea2f2a303ca70b2a3a6a312d6a13e5eed37421f47fc462ad73a4bc8121e4"
+    },
+    {
+      "name": "github-issue-title-whitespace",
+      "profile": "github.issue.v1",
+      "contribution_kind": "entity.create",
+      "input_fields": {
+        "title": "  Follow-up: document retry limits\t\n",
+        "body": "Split from the review of #42.\r\n"
+      },
+      "same_digest_as": "github-issue-create",
+      "canonical_bytes": "{\"fields\":{\"body\":\"Split from the review of #42.\",\"title\":\"Follow-up: document retry limits\"},\"profile\":\"github.issue.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "ea295941c82710a7c6308a131c9de61d38635580ef52ea2c84c18d70e106da0d"
+    },
+    {
+      "name": "forgejo-issue-comment-update",
+      "profile": "forgejo.issue_comment.v1",
+      "contribution_kind": "comment.update",
+      "input_fields": {
+        "body": "Triage complete. Labels updated."
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"Triage complete. Labels updated.\"},\"profile\":\"forgejo.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "137566275a1d1996003d14146741c46ab494835bbf05e6ddc4011a23a5c2a15d"
+    },
+    {
+      "name": "jira-comment-adf-normalization",
+      "profile": "jira.comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": {
+          "type": "doc",
+          "version": 1,
+          "content": [
+            {
+              "type": "paragraph",
+              "attrs": {
+                "localId": "a1b2c3d4-0000-4000-8000-000000000001"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Triage complete. "
+                },
+                {
+                  "type": "text",
+                  "text": ""
+                },
+                {
+                  "type": "text",
+                  "text": "Ready to code."
+                }
+              ]
+            },
+            {
+              "type": "paragraph",
+              "attrs": {
+                "localId": "a1b2c3d4-0000-4000-8000-000000000002"
+              }
+            },
+            {
+              "type": "paragraph",
+              "content": []
+            }
+          ]
+        }
+      },
+      "same_digest_as": "jira-comment",
+      "canonical_bytes": "{\"fields\":{\"body\":{\"content\":[{\"content\":[{\"text\":\"Triage complete. Ready to code.\",\"type\":\"text\"}],\"type\":\"paragraph\"}],\"type\":\"doc\",\"version\":1}},\"profile\":\"jira.comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "0155767e2340dc16714ae0244e2ea28a9479feb0baf10fb7049b7984531b06ce"
+    },
+    {
+      "name": "jira-comment-adf-marks-and-merge",
+      "profile": "jira.comment.v1",
+      "contribution_kind": "comment.update",
+      "input_fields": {
+        "body": {
+          "type": "doc",
+          "version": 1,
+          "content": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Use ",
+                  "marks": []
+                },
+                {
+                  "type": "text",
+                  "text": "the ",
+                  "marks": [
+                    {
+                      "type": "strong"
+                    },
+                    {
+                      "type": "em"
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "text": "retry limit",
+                  "marks": [
+                    {
+                      "type": "em"
+                    },
+                    {
+                      "type": "strong"
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "text": " setting."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":{\"content\":[{\"content\":[{\"text\":\"Use \",\"type\":\"text\"},{\"marks\":[{\"type\":\"em\"},{\"type\":\"strong\"}],\"text\":\"the retry limit\",\"type\":\"text\"},{\"text\":\" setting.\",\"type\":\"text\"}],\"type\":\"paragraph\"}],\"type\":\"doc\",\"version\":1}},\"profile\":\"jira.comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "b8913556569be09ef006b4aa166a5ccabc35f06162557368a0419f7c80974cf1"
+    },
+    {
+      "name": "jira-comment-adf-marks-and-merge-canonical",
+      "profile": "jira.comment.v1",
+      "contribution_kind": "comment.update",
+      "input_fields": {
+        "body": {
+          "type": "doc",
+          "version": 1,
+          "content": [
+            {
+              "type": "paragraph",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Use "
+                },
+                {
+                  "type": "text",
+                  "text": "the retry limit",
+                  "marks": [
+                    {
+                      "type": "em"
+                    },
+                    {
+                      "type": "strong"
+                    }
+                  ]
+                },
+                {
+                  "type": "text",
+                  "text": " setting."
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "same_digest_as": "jira-comment-adf-marks-and-merge",
+      "canonical_bytes": "{\"fields\":{\"body\":{\"content\":[{\"content\":[{\"text\":\"Use \",\"type\":\"text\"},{\"marks\":[{\"type\":\"em\"},{\"type\":\"strong\"}],\"text\":\"the retry limit\",\"type\":\"text\"},{\"text\":\" setting.\",\"type\":\"text\"}],\"type\":\"paragraph\"}],\"type\":\"doc\",\"version\":1}},\"profile\":\"jira.comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "b8913556569be09ef006b4aa166a5ccabc35f06162557368a0419f7c80974cf1"
+    },
+    {
+      "name": "jira-issue-update-no-description",
+      "profile": "jira.issue.v1",
+      "contribution_kind": "entity.update",
+      "input_fields": {
+        "summary": "Follow-up: rotate the webhook secret"
+      },
+      "canonical_bytes": "{\"fields\":{\"summary\":\"Follow-up: rotate the webhook secret\"},\"profile\":\"jira.issue.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "db7a816837dadd79ce77a1cd21a23ce98c0149f1f228263be974d26a3e182cd1"
+    },
+    {
+      "name": "github-issue-comment-unicode-composed",
+      "profile": "github.issue_comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "caf\u00e9"
+      },
+      "canonical_bytes": "{\"fields\":{\"body\":\"caf\u00e9\"},\"profile\":\"github.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "b46102a4ae9b2844d169b6c4287987901979aa56ccc8e94e8994b6cb71db7dbe"
+    },
+    {
+      "name": "github-issue-comment-unicode-decomposed",
+      "profile": "github.issue_comment.v1",
+      "contribution_kind": "comment.create",
+      "input_fields": {
+        "body": "cafe\u0301"
+      },
+      "different_from": "github-issue-comment-unicode-composed",
+      "canonical_bytes": "{\"fields\":{\"body\":\"cafe\u0301\"},\"profile\":\"github.issue_comment.v1\",\"protocol\":\"fullsend.role-attestation.content.v1\"}",
+      "sha256": "5c9c762108b9236f9310d9fbe5809554800828fd09c73d3580a7c8adbb953a81"
+    }
+  ]
+}
