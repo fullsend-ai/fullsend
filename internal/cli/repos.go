@@ -1093,6 +1093,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fcErr
 		}
 
+		// The update PR body lists the scaffold files and only counts the
+		// vendored assets appended below.
+		scaffoldFiles := files
+
 		// When the manifest enables vendor for this repo, append vendored
 		// binary and content files to the scaffold commit so they are
 		// delivered atomically.
@@ -1113,7 +1117,15 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
+			repos.ScaffoldMetadataOpts{
+				GuardInstalled: &installed,
+				DeliveredFiles: files,
+				Changes: &repos.ScaffoldChanges{
+					Files:         scaffoldFiles,
+					VendoredFiles: len(files) - len(scaffoldFiles),
+					Actions:       repos.ScaffoldActionsFromContext(ctx),
+				},
+			})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"

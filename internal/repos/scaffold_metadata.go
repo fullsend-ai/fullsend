@@ -96,6 +96,12 @@ type ScaffoldMetadataOpts struct {
 	// leaves the new version unknown, so the change is not described as a
 	// version bump.
 	DeliveredFiles []forge.TreeFile
+
+	// Changes, when non-nil, is what the run computed for an installed
+	// repository. On the upgrade path the PR body is then built from it
+	// (see buildUpdateBody) instead of the one-sentence default. It is
+	// ignored for fresh installs.
+	Changes *ScaffoldChanges
 }
 
 // BuildScaffoldPRMetadata returns PR metadata appropriate for the operation
@@ -125,7 +131,11 @@ func BuildScaffoldPRMetadata(ctx context.Context, client forge.Client,
 	if o.DeliveredFiles != nil {
 		newVersion = detectDeliveredVersion(o.DeliveredFiles)
 	}
-	return upgradeMetadata(oldVersion, newVersion)
+	meta := upgradeMetadata(oldVersion, newVersion)
+	if o.Changes != nil {
+		meta.PRBody = buildUpdateBody(ctx, client, owner, repo, oldVersion, newVersion, *o.Changes)
+	}
+	return meta
 }
 
 // UninstallPRMetadata returns commit/PR metadata for scaffold file removal.

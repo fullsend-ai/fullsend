@@ -450,6 +450,28 @@ permissions to grant as one possible cause. A policy restriction, such as SAML
 enforcement or the repository setting that blocks Actions from creating pull
 requests, can produce the same denial.
 
+When install changes a repository that is already installed, the PR/MR body
+is built from what the run computed. It does not use a model. Each file is
+compared with the copy on the default branch. The body has these sections:
+
+- **Version:** the old and new fullsend release, with a link to the release
+  notes. This section is left out when the version does not change.
+- **Files:** one line for each file the PR/MR adds, changes or removes. For a
+  file under `.github/workflows/`, the line names the `on:` triggers and the
+  `permissions:` (top-level and per job) that it adds, removes or changes.
+  Files whose only change is the fullsend pin (a commit SHA or release tag) are
+  counted, not listed. Vendored fullsend files are counted too.
+- **Configuration:** the keys that are added, removed or changed in
+  `.fullsend/config.yaml`. Entries of the `agents:` list are named by agent
+  name. Values are not shown.
+- **Already applied:** the names of the repository variables and secrets that
+  the run wrote before it opened the PR/MR. Those settings are already in
+  effect, so merging does not apply them. Values are never shown.
+- **What the merge does:** the release that the workflows run after the merge.
+
+The body is written only when the PR/MR is opened. If a later run updates the
+same branch while the PR/MR is still open, the body is not rewritten.
+
 ### DCO sign-off
 
 Repositories that enforce the [Developer Certificate of Origin](https://developercertificate.org/) reject commits without a `Signed-off-by` trailer. `repos install` can add one to every scaffold commit it creates or updates — fresh installs, re-runs of an open initialization PR/MR, drift repair, and upgrades — on GitHub and GitLab, for both direct (`--direct`) and PR/MR delivery. The trailer names the user who owns the installing token, resolved from the forge's authenticated-user API (`Signed-off-by: Name <email>`). When the profile has no name, the login is used. When it has no public email, the forge's noreply address is used.

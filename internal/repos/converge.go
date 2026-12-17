@@ -2053,7 +2053,10 @@ func convergeRepo(ctx context.Context,
 	// actions for the same path in one commit (#7645, #7651).
 	if len(allScaffoldFiles) > 0 && !cfg.DryRun {
 		allScaffoldFiles = uniqueScaffoldFiles(allScaffoldFiles)
-		if err := commitScaffold(ctx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
+		// The actions so far (variables and secrets already written, among
+		// others) let the commit callback describe the change (#10528).
+		commitCtx := withScaffoldActions(ctx, slices.Clone(cr.Actions))
+		if err := commitScaffold(commitCtx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
 			cr.Actions = append(cr.Actions, ComponentAction{
 				Component: "scaffold",
 				Action:    "error",
