@@ -667,8 +667,8 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.SetFlagErrorFunc(removedReposInstallFlagError)
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
-	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
 	cmd.Flags().StringVar(&opts.changedFrom, "changed-from", "", "path to an older version of repos.yaml; select only the repositories whose resolved configuration differs from it, or that it does not declare (intersected with any positional repositories)")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -788,7 +788,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// the forge, so live install and dry run converge the same repositories
 	// and an empty selection ends here with no forge call.
 	//
-	// A glob listing that fails after some changed repositories resolved
+	// A glob validation or listing error with some resolved targets
 	// leaves changedErr set: like selectionMatchErr below, it is returned
 	// only after containment-only recovery has run for the resolved
 	// repositories, and no installation stage runs.
@@ -945,7 +945,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		}
 	}
 	if selectionMatchErr != nil {
-		errs := []error{fmt.Errorf("matching repository selection: %w; repos install only selects repositories the manifest declares; nothing was changed. Declare a missing repository first, for example:\n  fullsend repos set 'github.repos[\"owner/repo\"]' '{}'", selectionMatchErr)}
+		errs := []error{fmt.Errorf("matching repository selection: %w; repos install only selects repositories the manifest declares; nothing was changed. Declare a missing repository first, for example:\n  fullsend repos set 'github.repos[\"owner/repo\"]' '{}'", selectionMatchErr), changedErr}
 		for _, r := range containFailedRepos {
 			errs = append(errs, r.Error)
 		}
@@ -2161,12 +2161,10 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 // manifest first as install checks it. It returns nil, after saying so,
 // when nothing changed: install then ends with no forge call.
 //
-// A glob listing that fails while some changed repositories did resolve, in
-// the positional-selector validation or the changed selection itself, does
-// not fail the selection: the narrowed opts come back with the failure
-// as heldErr, which the caller returns only after containment-only recovery
-// has run for the resolved repositories, as it does for selectionMatchErr.
-// Any other error comes back as err with no selection.
+// When some targets resolve but another positional glob is unmatched or a
+// listing fails, return the narrowed options with heldErr. The caller can
+// still contain the resolved GitLab repositories before returning the error.
+// Every other error returns no selection.
 func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest *repos.Manifest, clients repos.ForgeClientFactory, printer *ui.Printer) (narrowed *reposInstallConfig, heldErr, err error) {
 	printer.StepStart(fmt.Sprintf("Comparing with %s", opts.changedFrom))
 	before, err := repos.LoadManifest(ctx, opts.changedFrom)
@@ -2189,47 +2187,35 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	// before any narrowing or the empty-selection success. Explicit
 	// selectors were just checked locally, so they need no forge call.
 	//
-	// A failure to expand the globs is not a validation result: it is held, like
-	// a changed-selection listing failure, so containment-only recovery can
-	// still run for the changed repositories that resolve without a listing. A
-	// selector that matches nothing still fails here.
-	var expansionErr error
+	// Preserve a selection error until containment has run for the changed
+	// GitLab targets that did resolve. It still blocks ordinary installation.
+	var selectionErr error
 	for _, s := range sel.Rest {
 		if strings.ContainsAny(s, "*?[") {
-			if err := repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest); err != nil {
-				var expErr *repos.GlobExpansionError
-				if !errors.As(err, &expErr) {
-					return nil, nil, err
-				}
-				expansionErr = err
-			}
+			selectionErr = repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest)
 			break
 		}
 	}
 	selected, err := repos.ChangedRepoSelectors(ctx, before, manifest, clients, opts.repoFilter)
-	var listErr *repos.ChangedListingError
 	if err != nil {
 		err = fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
-		if !errors.As(err, &listErr) || len(selected) == 0 {
-			if expansionErr != nil && errors.As(err, &listErr) {
-				return nil, nil, errors.Join(expansionErr, err)
-			}
+		var listErr *repos.ChangedListingError
+		if !errors.As(err, &listErr) {
 			return nil, nil, err
 		}
-		heldErr = err
 	}
-	if expansionErr != nil {
-		if len(selected) == 0 {
-			return nil, nil, expansionErr
-		}
-		heldErr = errors.Join(expansionErr, heldErr)
-	}
+	heldErr = errors.Join(selectionErr, err)
 	if len(selected) == 0 {
+		if heldErr != nil {
+			return nil, nil, heldErr
+		}
 		printer.StepDone(fmt.Sprintf("No repository configuration changed since %s; nothing to install", opts.changedFrom))
 		return nil, nil, nil
 	}
-	printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
-		len(selected), opts.changedFrom, strings.Join(selected, ", ")))
+	if heldErr == nil {
+		printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
+			len(selected), opts.changedFrom, strings.Join(selected, ", ")))
+	}
 	next := *opts
 	next.repoFilter = nil
 	next.changedForgejo = nil

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -161,20 +163,22 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 			if len(orgs) == 0 {
 				continue
 			}
-			listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, orgs)
-			if err != nil {
-				// Hold the failure so the other forge section's
-				// repositories still resolve.
-				listErrs = append(listErrs, err)
-				continue
-			}
-			for _, rr := range listed {
-				ok, err := selects(rr.Owner + "/" + rr.Repo)
+			// A failed organization must not discard another organization's
+			// resolved GitLab targets from the containment pass.
+			for _, org := range slices.Sorted(maps.Keys(orgs)) {
+				listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, org)
 				if err != nil {
-					return nil, err
+					listErrs = append(listErrs, err)
+					continue
 				}
-				if ok {
-					add(rr)
+				for _, rr := range listed {
+					ok, err := selects(rr.Owner + "/" + rr.Repo)
+					if err != nil {
+						return nil, err
+					}
+					if ok {
+						add(rr)
+					}
 				}
 			}
 		}
@@ -277,17 +281,14 @@ func globSequencesEqual(before, after *Manifest, forgeName string, oldGlobs, new
 	return true, nil
 }
 
-// listGlobRepos expands, with install's glob listing (ExpandGlobsFor), the
-// glob entries of platform whose organization is in orgs, and returns the
-// repositories a glob selected. Explicit entries stay in the expansion so
-// they keep their precedence, and globs of other organizations, which
-// cannot match these repositories, are left out so they are not listed.
-func listGlobRepos(ctx context.Context, clients ForgeClientFactory, forgeName string, platform *PlatformConfig, orgs map[string]bool) ([]ResolvedRepo, error) {
+// listGlobRepos expands one organization in manifest order. Keep explicit
+// entries in that organization so they still take precedence over globs.
+func listGlobRepos(ctx context.Context, clients ForgeClientFactory, forgeName string, platform *PlatformConfig, org string) ([]ResolvedRepo, error) {
 	scopedPlatform := *platform
 	scopedPlatform.Repos = nil
 	for _, e := range platform.Repos {
 		owner, _, _ := strings.Cut(e.Name, "/")
-		if !isGlob(e.Name) || orgs[strings.ToLower(owner)] {
+		if strings.EqualFold(owner, org) {
 			scopedPlatform.Repos = append(scopedPlatform.Repos, e)
 		}
 	}

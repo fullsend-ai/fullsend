@@ -374,3 +374,64 @@ github:
 	assert.Zero(t, home.writes, "the unchanged Forgejo repository is not installed")
 	assert.Empty(t, home.auth, "the unchanged Forgejo instance is not contacted")
 }
+
+type partialChangedClient struct{ forge.Client }
+
+func (c partialChangedClient) ListOrgRepos(ctx context.Context, org string, private bool) ([]forge.Repository, error) {
+	if org == "broken" {
+		return nil, errors.New("listing unavailable")
+	}
+	return c.Client.ListOrgRepos(ctx, org, private)
+}
+
+func TestRunReposInstall_ChangedFromContainsPartialGitLabSelection(t *testing.T) {
+	const manifestYAML = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+gitlab:
+  url: https://gitlab.example.com
+  fullsend_ref: v0.43.0
+  repos:
+    - name: `
+	for _, tt := range []struct {
+		name, entries, wantErr string
+		filter                 []string
+	}{
+		{"one organization fails", "broken/*\n    - name: group/*", "listing unavailable", nil},
+		{"unmatched positional glob", "group/project", "typo/*", []string{"group/project", "typo/*"}},
+	} {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dry=%t", tt.name, dryRun), func(t *testing.T) {
+				after := manifestYAML + tt.entries + "\n"
+				beforePath, afterPath := writeChangedFromManifests(t, strings.Replace(after, "v0.43.0", "v0.42.0", 1), after)
+				fc := newTriggerInstallFake(t)
+				opts := gitlabInstallOpts(afterPath, fc)
+				opts.testClient = partialChangedClient{fc}
+				opts.changedFrom = beforePath
+				opts.repoFilter = tt.filter
+				opts.dryRun = dryRun
+				var contained []string
+				opts.testContainTriggerAccount = func(_ context.Context, _ forge.Client, owner, repo string) error {
+					contained = append(contained, owner+"/"+repo)
+					return nil
+				}
+				triggerCalls := 0
+				opts.testConvergeTriggerAccount = func(context.Context, forge.Client, string, string, bool) error {
+					triggerCalls++
+					return nil
+				}
+				var runErr error
+				captureStdout(t, func() { runErr = runReposInstall(context.Background(), opts) })
+
+				require.Error(t, runErr, "the selection error still fails the install")
+				assert.ErrorContains(t, runErr, tt.wantErr)
+				assert.Equal(t, []string{"group/project"}, contained, "the changed GitLab repository is contained")
+				assert.Zero(t, triggerCalls, "no installation stage runs")
+				assert.Empty(t, fc.CommittedFilesToBranch, "no scaffold is committed")
+				assert.Empty(t, fc.CreatedFiles, "no file is written")
+
+			})
+		}
+	}
+}

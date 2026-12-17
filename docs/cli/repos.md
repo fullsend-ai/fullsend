@@ -1101,8 +1101,8 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-f`, `--manifest` | `repos.yaml` | Path or URL to repos.yaml manifest. The file must exist |
-| `--dry-run` | `false` | Preview what would change without making modifications |
 | `--changed-from` | | Path to an older version of `repos.yaml`. Selects only the repositories whose resolved configuration differs from that file, or that it does not declare; with positional arguments, only those in both. See [Selecting changed repositories](#selecting-changed-repositories) |
+| `--dry-run` | `false` | Preview what would change without making modifications |
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |
 | `--force` | `false` | Allow scaffold ref downgrades |
