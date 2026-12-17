@@ -8,6 +8,43 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
+func TestHarnessRouter_ReviewPause(t *testing.T) {
+	router := NewHarnessRouter([]string{"review"})
+	for _, kind := range []string{"opened", "synchronized"} {
+		for _, tc := range []struct {
+			name   string
+			labels []string
+			paused bool
+		}{
+			{"absent", nil, false},
+			{"exact", []string{"fs:review:pause"}, true},
+			{"mixed", []string{"bug", "fs:review:pause", "enhancement"}, true},
+			{"suffix", []string{"fs:review:pause-extra"}, false},
+			{"comma", []string{"topic,fs:review:pause"}, false},
+			{"unreserved spelling", []string{"fullsend-no-review"}, false},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				event := &NormalizedEvent{
+					Entity:     Entity{Kind: "change_proposal"},
+					Transition: Transition{Kind: kind},
+					State:      State{ChangeProposal: &ChangeProposalState{}, Labels: tc.labels},
+				}
+				stages, reason, err := router.RouteWithReason(event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.paused {
+					if stages != nil || !strings.Contains(reason, "fs:review:pause") {
+						t.Fatalf("got %v, %q, want no stage and the pause label", stages, reason)
+					}
+				} else if !slices.Equal(stages, []string{"review"}) || reason != "" {
+					t.Fatalf("got %v, %q, want review", stages, reason)
+				}
+			})
+		}
+	}
+}
+
 func TestHarnessRouter_SlashCommand(t *testing.T) {
 	r := NewHarnessRouter([]string{"triage", "code", "review", "fix", "retro", "custom-agent"})
 
@@ -1286,6 +1323,13 @@ func TestHarnessRouter_RouteWithReason(t *testing.T) {
 		{name: "fork code", agents: []string{"code"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-code"), Actor: Actor{Role: "write"}, State: forkState}, wantReason: "only /fs-review is allowed on forks"},
 		{name: "unknown origin", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "write"}}, wantReason: "unknown origin"},
 		{name: "agent missing", agents: []string{"code"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/fs-review"), Actor: Actor{Role: "write"}}, wantReason: `agent "review" is not installed`},
+		{name: "author pauses", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review-stop"), Actor: Actor{Kind: "human", Role: "none", IsEntityAuthor: true}}, wantStages: []string{ReviewStopStage}},
+		{name: "writer resumes", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review-resume"), Actor: Actor{Kind: "human", Role: "write"}, State: forkState}, wantStages: []string{ReviewResumeStage}},
+		{name: "bot author denied", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review-stop"), Actor: Actor{Kind: "bot", Role: "write", IsEntityAuthor: true}}, wantReason: "human-authored"},
+		{name: "control on issue denied", agents: []string{"review"}, event: &NormalizedEvent{Entity: issue, Transition: comment("/fs-review-resume"), Actor: Actor{Kind: "human", Role: "write"}}, wantReason: "human-authored"},
+		{name: "resume without review", agents: []string{"code"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review-resume"), Actor: Actor{Kind: "human", Role: "write"}}, wantReason: "not installed"},
+		{name: "unrelated reviewer denied", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review-stop"), Actor: Actor{Kind: "human", Role: "triage"}}, wantReason: "authorship"},
+		{name: "question is not a command", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-review-stop", Body: "/fs-review-stop?"}}, Actor: Actor{Kind: "human", Role: "write"}}, wantReason: "exact"},
 		{name: "fix-stop writes label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}, State: sameState}, wantStages: []string{FixStopStage}},
 		{name: "fix-stop without fix agent installed", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write"}, State: sameState}, wantStages: []string{FixStopStage}},
 		{name: "fix-stop MR author without write", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "none", IsEntityAuthor: true}, State: sameState}, wantStages: []string{FixStopStage}},
@@ -1299,6 +1343,8 @@ func TestHarnessRouter_RouteWithReason(t *testing.T) {
 		{name: "fix-stop from bot", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "write", Kind: "bot"}, State: sameState}, wantReason: "bot-authored comments cannot stop fix"},
 		{name: "fix-stop from bot author", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix-stop"), Actor: Actor{Role: "none", Kind: "bot", IsEntityAuthor: true}, State: sameState}, wantReason: "bot-authored comments cannot stop fix"},
 		{name: "fix slash command ignores no-fix label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-fix"), Actor: Actor{Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{NoFixLabel}}}, wantStages: []string{"fix"}},
+		{name: "explicit review while paused", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "triage"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{ReviewPauseLabel}}}, wantStages: []string{"review"}},
+		{name: "queue review while paused", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "fs:review:ready", Action: "added"}}, Actor: Actor{Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{ReviewPauseLabel}}}, wantStages: []string{"review"}},
 		{name: "role too low", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "read"}, State: forkState}, wantReason: `actor role "read" is below the required "triage" role`},
 		{name: "fork review dispatched", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: comment("/fs-review"), Actor: Actor{Role: "triage"}, State: forkState}, wantStages: []string{"review"}},
 		{name: "changes requested on fork", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: forkState}, wantReason: "fix is not allowed"},

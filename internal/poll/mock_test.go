@@ -626,6 +626,27 @@ func (m *mockClient) CreateNoteAwardEmoji(_ context.Context, _, _, _ string, not
 	return nil
 }
 
+func (m *mockClient) RemoveMergeRequestLabel(_ context.Context, _, _ string, iid int, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mrLabelErr != nil {
+		return m.mrLabelErr
+	}
+	remove := func(list []string) []string {
+		return slices.DeleteFunc(slices.Clone(list), func(s string) bool { return s == name })
+	}
+	m.mrLabels[iid] = remove(m.mrLabels[iid])
+	if mr := m.mr[iid]; mr != nil {
+		mr.Labels = remove(mr.Labels)
+	}
+	for i := range m.mrs {
+		if m.mrs[i].IID == iid {
+			m.mrs[i].Labels = remove(m.mrs[i].Labels)
+		}
+	}
+	return nil
+}
+
 func (m *mockClient) AddMergeRequestLabels(_ context.Context, _, _ string, mrIID int, labels ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

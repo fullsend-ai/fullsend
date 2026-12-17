@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -443,6 +444,28 @@ func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo stri
 		if !slices.Contains(applied, want) {
 			return fmt.Errorf("label %q was not applied to %s: GitLab drops labels the credential cannot create", want, object)
 		}
+	}
+	return nil
+}
+
+// RemoveMergeRequestLabel removes one MR label atomically. Never replace
+// the entire label list, which could discard concurrent changes.
+func (c *LiveClient) RemoveMergeRequestLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	if label == "" || strings.Contains(label, ",") {
+		return errors.New("expected one merge request label")
+	}
+	path := fmt.Sprintf("/projects/%s/merge_requests/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"remove_labels": label})
+	if err != nil {
+		return fmt.Errorf("remove label from merge request !%d: %w", number, err)
+	}
+	defer resp.Body.Close()
+	var mr struct{ Labels []string }
+	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
+		return fmt.Errorf("verify label removal on !%d: %w", number, err)
+	}
+	if mr.Labels == nil || slices.Contains(mr.Labels, label) {
+		return fmt.Errorf("cannot confirm removal of %q on !%d", label, number)
 	}
 	return nil
 }

@@ -103,6 +103,9 @@ type GitLabClient interface {
 	// carries is a no-op; a missing label is created when the credential
 	// may create labels, and is reported as an error otherwise.
 	AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error
+	// RemoveMergeRequestLabel removes only the named label, failing if the
+	// returned MR does not confirm its absence.
+	RemoveMergeRequestLabel(ctx context.Context, owner, repo string, mrIID int, label string) error
 	GetProjectPath(ctx context.Context, projectID int) (string, error)
 	// CreatePipelineWithInputs creates a new pipeline on the given ref
 	// using typed GitLab CI/CD pipeline inputs (spec:inputs) instead of

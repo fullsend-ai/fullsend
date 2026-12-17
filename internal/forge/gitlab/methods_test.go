@@ -1057,6 +1057,41 @@ func TestCloseChangeProposal(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestRemoveMergeRequestLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		ok         bool
+	}{
+		{"removed", "{\"labels\":[\"other\"]}", 200, true},
+		{"empty", "{\"labels\":[]}", 200, true},
+		{"still present", "{\"labels\":[\"fs:review:pause\"]}", 200, false},
+		{"missing", "{}", 200, false},
+		{"invalid", "no", 200, false},
+		{"forbidden", "{}", 403, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPut, r.Method)
+				var body map[string]string
+				readJSONBody(t, r, &body)
+				assert.Equal(t, map[string]string{"remove_labels": "fs:review:pause"}, body)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			})
+			err := client.RemoveMergeRequestLabel(context.Background(), "myorg", "myrepo", 5, "fs:review:pause")
+			if tc.ok {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+	client, _ := setupTest(t)
+	require.Error(t, client.RemoveMergeRequestLabel(context.Background(), "myorg", "myrepo", 5, "a,b"))
+}
+
 func TestAddMergeRequestLabels(t *testing.T) {
 	client, mux := setupTest(t)
 	ctx := context.Background()

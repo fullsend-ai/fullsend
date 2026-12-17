@@ -1,4 +1,7 @@
 ---
+# Keep the status publisher self-contained. A job with statuses: write must
+# never run a checked-out PR script, and callers need no extra installation.
+# lint-workflow-size: max-lines=280
 # fullsend shim workflow (per-repo installation mode)
 # Routes events to agent workflows via reusable-dispatch.yml.
 # All agent execution happens in this repository's context.
@@ -36,6 +39,8 @@
 name: fullsend
 
 on:
+  merge_group:
+    types: [checks_requested]
   issues:
     types: [opened, edited, labeled]
   issue_comment:
@@ -53,7 +58,8 @@ permissions: {}
 jobs:
   dispatch:
     if: >-
-      (github.event_name != 'pull_request' && github.event_name != 'pull_request_review'
+      github.event_name != 'merge_group'
+      && (github.event_name != 'pull_request' && github.event_name != 'pull_request_review'
        || github.event.pull_request.head.ref != 'fullsend/scaffold-install')
       && (github.event_name != 'pull_request'
        || github.event.pull_request.head.repo.id == github.repository_id)
@@ -166,3 +172,100 @@ jobs:
             --add-label "fs:fix:no-fix"
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
             --body "Fix agent disabled for this PR. Remove both \`fs:fix:no-fix\` and any legacy \`fullsend-no-fix\` label to resume automatic fixes, or use \`/fs-fix\` for a manual run."
+
+  # The required context is the commit status below, not this Actions job.
+  # Manual commands run on the default branch, so a job check alone would
+  # land on the wrong commit. Never check out or execute PR code here.
+  publish-review-gate:
+    needs: dispatch
+    if: >-
+      always() && vars.FULLSEND_REVIEW_GATE == 'true' &&
+      (github.event_name == 'merge_group' ||
+       (github.event_name == 'pull_request' && github.event.action != 'closed' &&
+        github.event.pull_request.head.repo.id == github.repository_id &&
+        (github.event.label.name == 'fs:review:pause' || github.event.action == 'opened' ||
+         github.event.action == 'synchronize' || github.event.action == 'ready_for_review')) ||
+       needs.dispatch.outputs.review_control != '' ||
+       needs.dispatch.outputs.review_head != '' ||
+       needs.dispatch.outputs.fork_pr_number != '')
+    runs-on: __GH_RUNNER__
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Publish current-head review gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || needs.dispatch.outputs.fork_pr_number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || needs.dispatch.outputs.review_head }}
+          REVIEWED_SHA: ${{ needs.dispatch.outputs.reviewed_sha }}
+          DISPATCH_RESULT: ${{ needs.dispatch.result }}
+          REVIEW_BOT: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}-review[bot]
+          GROUP_SHA: ${{ github.event.merge_group.head_sha }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          context='fullsend / review-gate'
+          publish() {
+            gh api --method POST "repos/$REPO/statuses/$1" -f "context=$context" -f "state=$2" \
+              -f "description=$3" -f "target_url=$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" >/dev/null
+          }
+          # A review verdict and a completed review are separate policies.
+          # Never accept a label, a human approval, or a review of an old SHA.
+          reviewed() {
+            gh api --paginate --slurp "repos/$REPO/pulls/$1/reviews?per_page=100" |
+              jq -e --arg bot "$REVIEW_BOT" --arg sha "$2" '
+                any(.[][]; .user.type == "Bot" and .user.login == $bot and .commit_id == $sha and
+                  (.state | IN("APPROVED","CHANGES_REQUESTED","COMMENTED")))' >/dev/null
+          }
+          unpaused() {
+            jq -e --arg sha "$1" '.state == "open" and .head.sha == $sha and
+              (.labels | type == "array") and all(.labels[]; .name != "fs:review:pause")' >/dev/null
+          }
+          if [[ -n "$GROUP_SHA" ]]; then
+            # A synthetic queue commit has no agent verdict. Verify every
+            # constituent PR up to this entry, without rerunning the agent.
+            publish "$GROUP_SHA" pending "Checking queued pull requests"
+            trap 'publish "$GROUP_SHA" failure "Could not verify all queued reviews"' ERR
+            # shellcheck disable=SC2016
+            queue=$(gh api graphql -f owner="${REPO%/*}" -f repo="${REPO#*/}" -f branch="${BASE_REF#refs/heads/}" \
+              -f query='query($owner:String!,$repo:String!,$branch:String!){
+                repository(owner:$owner,name:$repo){mergeQueue(branch:$branch){entries(first:100){
+                  nodes{position headCommit{oid} pullRequest{number headRefOid}}
+                }}}
+              }')
+            members=$(jq -er --arg sha "$GROUP_SHA" '
+              .data.repository.mergeQueue.entries.nodes as $entries |
+              [$entries[] | select(.headCommit.oid == $sha)] as $match |
+              if ($match|length) != 1 then error("unknown merge group") else
+                $entries[] | select(.position <= $match[0].position) |
+                [.pullRequest.number,.pullRequest.headRefOid] | @tsv end' <<< "$queue")
+            while read -r number sha; do
+              [[ "$number" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]
+              gh api "repos/$REPO/pulls/$number" | unpaused "$sha"
+              reviewed "$number" "$sha"
+              gh api --paginate --slurp "repos/$REPO/commits/$sha/statuses?per_page=100" |
+                jq -e --arg context "$context" --arg desc "Review completed for #$number" '
+                  first(.[][] | select(.context == $context)) |
+                  .creator.login == "github-actions[bot]" and .state == "success" and .description == $desc' >/dev/null
+            done <<< "$members"
+            trap - ERR
+            publish "$GROUP_SHA" success "Queued pull requests reviewed"
+            exit 0
+          fi
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]
+          pr=$(gh api "repos/$REPO/pulls/$PR_NUMBER")
+          if [[ "$(jq -r '.state' <<< "$pr")" == closed ]]; then exit 0; fi
+          sha=$(jq -er '.head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+          # A late completion can never bless a subsequent push.
+          if [[ -n "$EVENT_HEAD" && "$EVENT_HEAD" != "$sha" ]]; then exit 0; fi
+          if ! unpaused "$sha" <<< "$pr"; then
+            publish "$sha" failure "Review paused on #$PR_NUMBER. Use /fs-review-resume."
+          elif [[ "$DISPATCH_RESULT" == success && "$REVIEWED_SHA" == "$sha" ]] && reviewed "$PR_NUMBER" "$sha"; then
+            publish "$sha" success "Review completed for #$PR_NUMBER"
+          else
+            publish "$sha" failure "Review needed on #$PR_NUMBER. Use /fs-review."
+          fi

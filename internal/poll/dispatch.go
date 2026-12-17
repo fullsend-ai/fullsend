@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -45,6 +46,16 @@ func resourceKey(event RoutableEvent) string {
 	return fmt.Sprintf("%s-%d", prefix, event.IID)
 }
 
+// dispatchEntityKey groups duplicate stage requests in one batch. A
+// stop, resume and another stop can all arrive together. Each distinct
+// control must take effect even when it repeats an earlier stage.
+func dispatchEntityKey(stage, eventKey string, event RoutableEvent) string {
+	if stage == dispatch.ReviewStopStage || stage == dispatch.ReviewResumeStage {
+		return stage + ":" + eventKey
+	}
+	return stage + ":" + resourceKey(event)
+}
+
 // dispatch executes one routed stage. Agent stages build an event
 // payload, base64-encode it, and create a pipeline via the GitLab API
 // using typed CI/CD pipeline inputs rather than user-defined pipeline
@@ -67,6 +78,14 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 	// the command's effect; the router has already authorized the actor.
 	if stage == dispatch.FixStopStage {
 		return p.applyFixStop(ctx, owner, repo, event)
+	}
+
+	if stage == dispatch.ReviewStopStage || stage == dispatch.ReviewResumeStage {
+		runReview, err := p.applyReviewControl(ctx, owner, repo, stage, event, ne)
+		if err != nil || !runReview {
+			return err
+		}
+		stage = "review"
 	}
 
 	// A bot-triggered fix run past the bot iteration cap would only start a
@@ -185,6 +204,42 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		IID:             event.IID,
 	})
 	return nil
+}
+
+// applyReviewControl returns true only when resume should start a review.
+// An author can control the label without gaining the right to launch an
+// agent on a fork or another untrusted head.
+func (p *Poller) applyReviewControl(ctx context.Context, owner, repo, stage string, event RoutableEvent, ne *dispatch.NormalizedEvent) (bool, error) {
+	if event.Type != "mr_note" || event.NoteAuthorID <= 0 || ne == nil || ne.Actor.Kind != "human" || event.NoteBody != "/fs-"+stage || (!ne.Actor.IsEntityAuthor && !dispatch.HasRole(ne.Actor.Role, "write")) {
+		return false, errors.New("invalid merge request review control")
+	}
+	// GitLab may omit the bot flag on a note's nested author.
+	bot, err := p.client.GetUserBot(ctx, event.NoteAuthorID)
+	if err != nil {
+		return false, fmt.Errorf("verify review control author: %w", err)
+	}
+	if bot {
+		return false, nil
+	}
+	var note string
+	if stage == dispatch.ReviewStopStage {
+		if err := p.client.AddMergeRequestLabels(ctx, owner, repo, event.IID, dispatch.ReviewPauseLabel); err != nil {
+			return false, fmt.Errorf("pause reviews: %w", err)
+		}
+		note = "Automatic reviews paused. Use /fs-review for one review or /fs-review-resume to resume."
+	} else {
+		if err := p.client.RemoveMergeRequestLabel(ctx, owner, repo, event.IID, dispatch.ReviewPauseLabel); err != nil {
+			return false, fmt.Errorf("resume reviews: %w", err)
+		}
+		if dispatch.HasRole(ne.Actor.Role, "triage") && ne.State.ChangeProposal != nil {
+			return true, nil
+		}
+		note = "Automatic reviews resumed. Ask a reviewer with triage access to run /fs-review on the current commit."
+	}
+	if err := p.client.CreateMergeRequestNote(ctx, owner, repo, event.IID, note); err != nil {
+		log.Printf("Review label updated on !%d but confirmation failed: %v", event.IID, err)
+	}
+	return false, nil
 }
 
 // fixStopConfirmation tells the user the kill switch took effect and how

@@ -592,6 +592,12 @@ yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 runs in the same `Review` job; the trigger only decides whether that job
 starts.
 
+To pause automatic reviews on one PR, use `/fs-review-stop` or apply
+[`fs:review:pause`](../../agents/review.md#control-labels). The GitHub
+dispatch workflow checks this label before evaluating a custom review
+trigger on open, push or draft promotion. Comment and label triggers keep
+their existing rules.
+
 To stop the automatic review on every pull request but keep `/fs-review`, add
 this entry to `.fullsend/config.yaml` on your default branch:
 

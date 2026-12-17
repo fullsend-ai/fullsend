@@ -746,6 +746,36 @@ func TestRunEntityDedup_MultipleNotesOnSameIssue(t *testing.T) {
 	}
 }
 
+func TestRunEntityDedup_ReviewControls(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	mc.setSlashState(persistedPollState{LastPollAtFast: now.Add(-time.Hour).Format(time.RFC3339)})
+	alice := UserRef{ID: 42, Username: "alice"}
+	mc.projectPaths[7] = "group/project"
+	mc.memberLevel[42] = 30
+	mc.mr[3] = &MergeRequest{
+		IID: 3, State: "opened", Author: alice, SourceProjectID: 7, TargetProjectID: 7,
+		SourceBranch: "feat", TargetBranch: "main", UpdatedAt: now, CreatedAt: now.Add(-time.Hour),
+	}
+	for i, body := range []string{"/fs-review-stop", "/fs-review-resume", "/fs-review-stop"} {
+		mc.events = append(mc.events, ProjectEvent{
+			ID: i + 1, Author: alice, CreatedAt: now.Add(time.Duration(i-3) * time.Minute),
+			Note: EventNote{ID: i + 31, NoteableType: "MergeRequest", NoteableIID: 3, Body: body},
+		})
+	}
+	p := New(mc, dispatch.NewHarnessRouter([]string{"review"}), "group/project", withTestSecret(Options{
+		Mode: "slash", PipelineRef: "main", GitLabURL: "https://gitlab.example.com",
+	}))
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(mc.mrLabels[3]) != 1 || mc.mrLabels[3][0] != dispatch.ReviewPauseLabel ||
+		len(mc.pipelineCalls) != 1 || len(mc.postedMRNotes[3]) != 2 {
+		t.Fatalf("want two stops around one review, got labels %v, %d pipelines, notes %v",
+			mc.mrLabels[3], len(mc.pipelineCalls), mc.postedMRNotes[3])
+	}
+}
+
 func TestRunEntityDedup_TwoFixStopNotesKeepLabelApplied(t *testing.T) {
 	// Two /fs-fix-stop notes on one MR in a single cycle: the second note
 	// is skipped by entity dedup and recorded as handled, but the first

@@ -334,8 +334,8 @@ complete event does not fit the budget fails the dispatch closed instead of
 falling back.
 In the complete form the
 event's `state.labels` is bounded to 1024 JSON bytes. Fitting lists stay
-unchanged. Overflow reserves the exact fix stop/opt-in and triage-skip
-controls, including legacy aliases, plus the smallest valid fix budget;
+unchanged. Overflow reserves `fs:review:pause`, the exact fix stop/opt-in
+and triage-skip controls (including legacy aliases), and the smallest valid fix budget;
 other valid budgets and then an ordinary-label prefix fill remaining space,
 keeping retained labels in input order. Arbitrary `fs:*` labels
 get no reservation. The [dispatch payload contract](../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)

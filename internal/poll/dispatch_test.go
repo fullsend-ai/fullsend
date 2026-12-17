@@ -120,6 +120,68 @@ func TestDispatch_CreatesAPIpipelineAndAppendsRecord(t *testing.T) {
 	}
 }
 
+func TestDispatch_ReviewControls(t *testing.T) {
+	ctx := context.Background()
+	mc := newMockClient()
+	p := newTestPoller(mc, Options{})
+	mc.mrLabels[7] = []string{"other"}
+	ne := &dispatch.NormalizedEvent{Actor: dispatch.Actor{Kind: "human", Role: "write"}, State: dispatch.State{ChangeProposal: &dispatch.ChangeProposalState{}}}
+	run := func(stage string) error {
+		event := RoutableEvent{Type: "mr_note", IID: 7, NoteID: 10, NoteAuthorID: 88, NoteBody: "/fs-" + stage}
+		return p.dispatch(ctx, "owner", "repo", stage, event, ne)
+	}
+	ne.Actor.Kind = "bot"
+	if err := run(dispatch.ReviewStopStage); err == nil {
+		t.Fatal("accepted a non-human control")
+	}
+	ne.Actor.Kind = "human"
+	mc.userBotErr[88] = errors.New("lookup failed")
+	if err := run(dispatch.ReviewStopStage); err == nil || len(mc.mrLabels[7]) != 1 {
+		t.Fatal("changed label without verifying the user")
+	}
+	delete(mc.userBotErr, 88)
+	mc.postedMRNoteErr = errors.New("confirmation failed")
+	if err := run(dispatch.ReviewStopStage); err != nil {
+		t.Fatal("a missing confirmation should not replay a control")
+	}
+	mc.postedMRNoteErr = nil
+	for range 2 {
+		if err := run(dispatch.ReviewStopStage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(mc.mrLabels[7], []string{"other", dispatch.ReviewPauseLabel}) || mc.pipelineCounter != 0 {
+		t.Fatal("stop must only set one pause label")
+	}
+	mc.mrLabelErr = errors.New("not allowed")
+	if err := run(dispatch.ReviewResumeStage); err == nil || mc.pipelineCounter != 0 {
+		t.Fatal("failed resume launched a review")
+	}
+	if err := run(dispatch.ReviewStopStage); err == nil {
+		t.Fatal("failed stop ignored")
+	}
+	mc.mrLabelErr = nil
+	mc.userBot[88] = true
+	if err := run(dispatch.ReviewResumeStage); err != nil || mc.pipelineCounter != 0 || !slices.Contains(mc.mrLabels[7], dispatch.ReviewPauseLabel) {
+		t.Fatal("bot resumed review")
+	}
+	mc.userBot[88] = false
+	ne.Actor = dispatch.Actor{Kind: "human", Role: "read", IsEntityAuthor: true}
+	if err := run(dispatch.ReviewResumeStage); err != nil || mc.pipelineCounter != 0 {
+		t.Fatal("author bypassed review authorization")
+	}
+	if err := run(dispatch.ReviewStopStage); err != nil {
+		t.Fatal(err)
+	}
+	ne.Actor.Role = "write"
+	if err := run(dispatch.ReviewResumeStage); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(mc.mrLabels[7], []string{"other"}) || len(p.dispatches) != 1 || p.dispatches[0].Stage != "review" {
+		t.Fatal("resume must remove just the pause and request one review")
+	}
+}
+
 // TestDispatch_FixStopAppliesNoFixLabel covers the /fs-fix-stop control
 // stage: it applies fs:fix:no-fix to the merge request (GitLab creates
 // the label when it does not exist) and launches no pipeline.
@@ -2027,6 +2089,21 @@ func TestBoundTransportLabels_KeepsControlLabels(t *testing.T) {
 	}
 }
 
+func TestBoundTransportLabels_PreservesReviewPause(t *testing.T) {
+	// An ordinary label alone exhausts the cap before the pause label.
+	padded := []string{strings.Repeat("x", dispatch.TransportLabelsLimit), "fs:review:pause"}
+	event := dispatch.NormalizedEvent{
+		Entity:     dispatch.Entity{Kind: "change_proposal"},
+		Transition: dispatch.Transition{Kind: "opened"},
+		State:      dispatch.State{Labels: dispatch.BoundTransportLabels(padded)},
+	}
+	router := dispatch.NewHarnessRouter([]string{"review"})
+	stages, reason, err := router.RouteWithReason(&event)
+	if err != nil || len(stages) != 0 || !strings.Contains(reason, "fs:review:pause") {
+		t.Fatalf("RouteWithReason = %v, %q, %v, want a paused review", stages, reason, err)
+	}
+}
+
 func TestBuildEventPayload_CanonicalControlsFitWorstCaseBudget(t *testing.T) {
 	for _, minimum := range []string{"fullsend-fix-budget/1", "fs:fix:budget/1"} {
 		t.Run(minimum, func(t *testing.T) {
@@ -2035,7 +2112,7 @@ func TestBuildEventPayload_CanonicalControlsFitWorstCaseBudget(t *testing.T) {
 			for i := range labels {
 				labels[i] = "fs:custom:padding/" + strings.Repeat("<&", 20)
 			}
-			controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", minimum}
+			controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause", minimum}
 			labels = append(labels, "fs:fix:budget/0", "fs:fix:budget/01", "fs:fix:budget/999999999")
 			labels = append(labels, controls...)
 			worst.State.Labels, event.Labels = labels, labels

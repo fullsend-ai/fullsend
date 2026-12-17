@@ -254,8 +254,8 @@ trigger: >
 
 > **Dispatch-transport bound caveat.** On the GitLab and Jira dispatch
 > transports, `event.state.labels` is bounded to 1024 JSON bytes. Fitting
-> lists stay unchanged. Overflow reserves exact fix stop/opt-in and
-> triage-skip controls (both legacy and canonical spellings), plus the
+> lists stay unchanged. Overflow reserves `fs:review:pause`, the exact fix
+> stop/opt-in and triage-skip controls (including legacy aliases), and the
 > smallest valid fix budget across both spellings. Other valid budgets and
 > then an ordinary-label prefix fill remaining space, retaining input order;
 > arbitrary `fs:*` labels get no reservation.
@@ -319,6 +319,12 @@ yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The review still
 runs in the same `Review` job; the trigger only decides whether that job
 starts.
+
+To pause automatic reviews on one PR, apply
+[`fs:review:pause`](../../agents/review.md#control-labels). The GitHub
+dispatch workflow checks this label before evaluating a custom review
+trigger on open, push or draft promotion. Comment and label triggers keep
+their existing rules.
 
 #### Example: review only on `/fs-review`
 

@@ -170,8 +170,8 @@ bridges disable expansion, and creator/HMAC authentication precedes caller
 link logging and credential selection. Non-command note bodies, such as bot
 review notes, are bounded to 270 Unicode characters with a truncation marker,
 the event's `state.labels` to 1024 JSON bytes (fitting lists stay unchanged;
-overflow reserves exact fix stop/opt-in and triage-skip labels, both legacy
-and canonical spellings, plus the smallest valid fix budget; other valid
+overflow reserves `fs:review:pause`, both spellings of the exact fix stop/opt-in
+and triage-skip labels, and the smallest valid fix budget; other valid
 budgets and then an ordinary-label prefix fill remaining space, as specified by the
 [dispatch payload contract](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)),
 and each other

@@ -96,7 +96,7 @@ func TestBoundTransportLabels_KeepsControlLabelsPastBound(t *testing.T) {
 }
 
 func TestIsControlLabel_ExactFiniteSet(t *testing.T) {
-	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip"}
+	want := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause"}
 	got := ControlLabels()
 	slices.Sort(got)
 	slices.Sort(want)
@@ -108,7 +108,7 @@ func TestIsControlLabel_ExactFiniteSet(t *testing.T) {
 			t.Errorf("IsControlLabel(%q) = false", label)
 		}
 	}
-	for _, label := range []string{"", "FS:FIX:NO-FIX", "fs:fix:no-fix ", "fs:fix:no-fix/extra", "fs:other:stop", "fs:fix:budget/1", "fs:code:ready"} {
+	for _, label := range []string{"", "FS:FIX:NO-FIX", "fs:fix:no-fix ", "fs:fix:no-fix/extra", "fs:other:stop", "fs:review:pause-extra", "fullsend-no-review", "fs:fix:budget/1", "fs:code:ready"} {
 		if IsControlLabel(label) {
 			t.Errorf("IsControlLabel(%q) = true, want exact closed-set membership", label)
 		}
@@ -153,7 +153,7 @@ func TestBoundTransportLabels_PreservesFittingListExactly(t *testing.T) {
 }
 
 func TestBoundTransportLabels_ReservesControlsAndMinimumBudget(t *testing.T) {
-	controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip"}
+	controls := []string{"fullsend-no-fix", "fs:fix:no-fix", "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fs:review:pause"}
 	for _, minimum := range []string{"fullsend-fix-budget/1", "fs:fix:budget/1"} {
 		t.Run(minimum, func(t *testing.T) {
 			labels := []string{"fs:fix:budget/999999999", "fullsend-fix-budget/7", "fs:fix:budget/0", "fs:fix:budget/01"}
@@ -251,7 +251,7 @@ func TestLogBoundTransportLabels_WarnsOnDrop(t *testing.T) {
 
 // TestControlReservationFitsTransportLimit derives BoundTransportLabels'
 // worst-case reservation from the actual control strings instead of trusting
-// the 129-byte figure in its doc comment. The reservation is unconditional:
+// the 147-byte figure in its doc comment. The reservation is unconditional:
 // the first selection loop adds every control label without a cap check, so
 // if the control set ever grew past TransportLabelsLimit the bound would
 // return a list over the cap, failing open exactly where it matters.
@@ -281,8 +281,8 @@ func TestControlReservationFitsTransportLimit(t *testing.T) {
 		t.Fatalf("control reservation is %d bytes, over TransportLabelsLimit %d: "+
 			"BoundTransportLabels would return a list past the cap", size, TransportLabelsLimit)
 	}
-	if size != 129 {
-		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 129. "+
+	if size != 147 {
+		t.Errorf("control reservation is %d bytes; BoundTransportLabels' doc comment says 147. "+
 			"Update the comment (and check the bound still holds) when the control set changes.", size)
 	}
 }

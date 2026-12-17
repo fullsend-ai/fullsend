@@ -10,7 +10,7 @@ Code review specialist that evaluates pull requests for correctness, security, i
 
 ## How the agent works
 
-The review agent is triggered when a PR is opened or updated, subject to the synchronize diff guard described below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
+The review agent runs when a PR is opened or updated, subject to the [review pause](#control-labels) and the synchronize diff guard below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
 
 1. **Pre-script** validates inputs and fetches PR metadata.
 2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator triages the change, then dispatches specialized sub-agents in parallel — each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, and optionally cross-repo contracts). Sub-agents run concurrently and return structured findings. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
@@ -99,10 +99,82 @@ When the poller skips an event, its log names the reason.
 
 ## Control labels
 
-These labels are applied by the review post-script based on the review outcome.
+The human PR or MR author and people with write access can post either
+control command as the entire text of a new comment. Bot comments are
+ignored. Review requests still require the usual review permissions.
+
+| Comment | Effect |
+|---------|--------|
+| `/fs-review-stop` | Apply `fs:review:pause` to this PR or MR. Future automatic reviews pause. An in-flight run can finish. |
+| `/fs-review` | Request one review. The pause stays in place. |
+| `/fs-review-resume` | Remove the pause and request a review of the current head. If the author lacks triage access, ask a reviewer with that access to run `/fs-review`. |
+
+For example, pause each draft in a stack before pushing several updates.
+When a draft is ready, use `/fs-review-resume` on that PR. This works for a
+GitHub fork too. If the review fails or the head changes, request a new
+review on the latest commit.
+
+People who can manage labels can also apply the pause directly. Removing
+the label by hand restores automatic review on the next eligible event.
+Use the resume command for an immediate review. Explicit queue requests
+(`fs:review:ready` and `ready-for-review`) still work where supported.
+
+- **GitHub** checks the exact label on open, push and draft promotion before
+  the reusable workflow selects a Bash or CEL review route. The workflow
+  checks the event and, on open or draft promotion, also looks up current
+  labels if the event has no pause. This catches labels added just after
+  creation by `gh pr create --label` if they arrive before the lookup.
+  A failed lookup falls back to the event. If a successful lookup produces
+  an invalid pause flag, the workflow skips automatic review.
+  Fork reviews use the current PR
+  fetched by the fork workflow. A label added after routing can miss that run.
+- **GitLab** checks the label on MR open and push. Before retrying an
+  automatic review that failed to start, the poller checks current labels
+  again. Retries of `/fs-review` still work. Retries already in backoff
+  when upgrading from a version without the `automatic_review` marker
+  keep their previous behavior until the record completes or expires.
+  The pause cannot suppress those older retries.
+
+### Requiring a current review on GitHub
+
+Pausing by itself does not change branch protection. To require a completed
+review before merging in a per-repository GitHub installation, follow these
+steps.
+
+1. Update both the reusable dispatch workflow and the managed per-repo
+   workflow. Set the repository Actions variable `FULLSEND_REVIEW_GATE` to
+   `true`. This also disables the unchanged-diff shortcut for new commits.
+2. Run `/fs-review` on an unpaused PR. Verify that the commit status
+   `fullsend / review-gate` appears on its head. The expected review bot
+   comes from `FULLSEND_APP_SET`, which defaults to `fullsend-ai`.
+3. In the target branch ruleset require that **commit status** from GitHub
+   Actions. The workflow job for a slash command runs on the default branch.
+   Only the commit status is explicitly posted to the reviewed head.
+   Remove the rule before turning off the variable.
+
+The check requires a successful run, a submitted review by the configured
+bot on that exact commit and no pause. A one-off review while paused cannot
+clear the check. A new head needs its own review. A review requesting changes
+counts as a completed review. Keep existing approval and change-request
+rules to enforce the verdict. A PR ineligible for automatic review needs
+an authorized person to request it manually.
+
+For a merge queue, the workflow looks up the synthetic commit in the first
+100 entries and checks each preceding PR and the matching PR against their
+live heads, pause labels, reviews and latest gate statuses. An unknown group
+cannot pass. This step runs no agent. The check evaluates state when it runs.
+Fork label edits alone do not emit a trusted workflow event, so use the
+commands to update the status on a fork. GitLab uses its existing merge
+rules.
+
+### Review labels
+
+The pause belongs to the operator. The code agent requests reviews and the
+review post-script maintains outcome labels.
 
 | Label | Meaning |
 |-------|---------|
+| `fs:review:pause` | Pauses automatic review on this PR or MR until removed. |
 | `fs:review:ready` | Workflow state marker on the PR. Applied by the [code agent](code.md) post-script after pushing. In per-repo installs, triggers review when applied to a PR. |
 | `fs:review:ready-for-merge` | The review agent approved the PR. No blocking findings. |
 | `fs:review:manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. |

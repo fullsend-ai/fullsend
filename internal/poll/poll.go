@@ -421,7 +421,7 @@ func (p *Poller) Run(ctx context.Context) error {
 			}
 			// Entity-level dedup: skip if this stage+entity was
 			// already dispatched in the current poll cycle.
-			entityKey := stage + ":" + resourceKey(event)
+			entityKey := dispatchEntityKey(stage, eventKey, event)
 			if dispatchedEntities[entityKey] {
 				log.Printf("  skipping %s for %s (already dispatched for entity %s)", stage, eventKey, entityKey)
 				// Satisfied by this cycle's successful dispatch of the same
