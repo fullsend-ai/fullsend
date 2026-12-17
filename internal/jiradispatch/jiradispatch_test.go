@@ -22,6 +22,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -241,6 +242,112 @@ func TestGitLabDispatcher_MarksBudgetRefusalDiscardable(t *testing.T) {
 	err := dispatcher.Dispatch(context.Background(), dispatchRecord(t, "triage"))
 	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
 	assert.ErrorIs(t, err, jirapoll.ErrDiscardRecord)
+}
+
+// creationLimitErr is the error the GitLab client returns for GitLab's
+// pipeline creation limit.
+var creationLimitErr = fmt.Errorf("create pipeline with inputs: %w", &gitlab.APIError{
+	StatusCode: http.StatusBadRequest,
+	Message:    "base: Too many pipelines created in the last minute. Try again later.",
+})
+
+// limitedPipelines is a GitLab that creates at most perWindow pipelines in
+// each window and refuses the rest with the pipeline creation limit. A
+// window of zero never resets.
+type limitedPipelines struct {
+	perWindow int
+	window    time.Duration
+
+	windowStart time.Time
+	inWindow    int
+	created     int
+	refused     int
+	deadlines   []time.Time
+}
+
+func (l *limitedPipelines) DispatchJiraEvent(ctx context.Context, _ string, _ *normevent.Event) error {
+	deadline, _ := ctx.Deadline()
+	l.deadlines = append(l.deadlines, deadline)
+	if l.window > 0 && time.Since(l.windowStart) >= l.window {
+		l.windowStart, l.inWindow = time.Now(), 0
+	}
+	if l.inWindow >= l.perWindow {
+		l.refused++
+		return creationLimitErr
+	}
+	l.inWindow++
+	l.created++
+	return nil
+}
+
+// An issue with more records than GitLab's pipeline creation limit allows
+// in one window finishes in one cycle: the record refused by the limit is
+// tried again after the window resets, and every record's pipeline is
+// created exactly once.
+func TestGitLabDispatcher_WaitsOutPipelineCreationLimit(t *testing.T) {
+	const window = 100 * time.Millisecond
+	pipelines := &limitedPipelines{perWindow: 25, window: window, windowStart: time.Now()}
+	d := GitLabDispatcher{Poller: pipelines, CreationLimitWait: window}
+	record := dispatchRecord(t, "triage")
+	deadline := time.Now().Add(30 * time.Second)
+
+	for i := range 30 {
+		require.NoError(t, d.DispatchBy(context.Background(), deadline, record), "record %d", i+1)
+	}
+	assert.Equal(t, 30, pipelines.created, "pipelines created")
+	assert.Equal(t, 1, pipelines.refused, "creates refused by the limit: record 26, once")
+	for i, got := range pipelines.deadlines {
+		assert.True(t, got.Equal(deadline), "create %d had deadline %s, want %s", i+1, got, deadline)
+	}
+}
+
+// When GitLab's pipeline creation limit would not reset before the
+// deadline, or there is no deadline, the dispatcher stops the cycle's
+// dispatching at once instead of waiting.
+func TestGitLabDispatcher_CreationLimitStopsWithoutTimeToWait(t *testing.T) {
+	record := dispatchRecord(t, "triage")
+	for name, call := range map[string]func(GitLabDispatcher) error{
+		"deadline before the wait ends": func(d GitLabDispatcher) error {
+			return d.DispatchBy(context.Background(), time.Now().Add(time.Second), record)
+		},
+		"no deadline": func(d GitLabDispatcher) error {
+			return d.Dispatch(context.Background(), record)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pipelines := &limitedPipelines{perWindow: 0}
+			start := time.Now()
+			err := call(GitLabDispatcher{Poller: pipelines})
+			assert.ErrorIs(t, err, jirapoll.ErrStopDispatch)
+			assert.True(t, gitlab.IsPipelineCreationLimit(err), "the GitLab error stays in the chain: %v", err)
+			assert.Contains(t, err.Error(), "would not reset before the dispatch deadline")
+			assert.Equal(t, 1, pipelines.refused, "creates sent")
+			assert.Less(t, time.Since(start), 5*time.Second, "the dispatcher waited")
+		})
+	}
+}
+
+// A caller that cancels while the dispatcher waits out the creation limit
+// ends the wait, and dispatching stops.
+func TestGitLabDispatcher_CreationLimitWaitEndsWithTheCaller(t *testing.T) {
+	pipelines := &limitedPipelines{perWindow: 0}
+	d := GitLabDispatcher{Poller: pipelines, CreationLimitWait: time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := d.DispatchBy(ctx, time.Now().Add(time.Hour), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, jirapoll.ErrStopDispatch)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 1, pipelines.refused, "creates sent")
+}
+
+// A 400 that is not the pipeline creation limit fails only its record:
+// the dispatcher neither waits nor stops the cycle.
+func TestGitLabDispatcher_OtherValidationErrorFailsTheRecord(t *testing.T) {
+	rejected := &gitlab.APIError{StatusCode: http.StatusBadRequest, Message: "Reference not found"}
+	pipelines := &fakeEventPipelineDispatcher{err: rejected}
+	err := GitLabDispatcher{Poller: pipelines}.DispatchBy(context.Background(), time.Now().Add(time.Hour), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, rejected)
+	assert.NotErrorIs(t, err, jirapoll.ErrStopDispatch)
 }
 
 func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
