@@ -1170,6 +1170,31 @@ func (c *LiveClient) CreatePipeline(ctx context.Context, owner, repo, ref string
 	return &forge.Pipeline{ID: result.ID, WebURL: result.WebURL}, nil
 }
 
+type pipelineCallerKey struct{}
+
+// WithPipelineDispatchTimeout bounds preflight reads, retry waits and the
+// start of each create attempt. Once GitLab has received a create, cancelling
+// the POST can lose the acknowledgement and cause a duplicate next cycle.
+// Let that attempt finish under the caller's cancellation and HTTP timeout.
+func WithPipelineDispatchTimeout(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithValue(parent, pipelineCallerKey{}, parent), limit)
+}
+
+func pipelineRequestContext(ctx context.Context) (context.Context, error) {
+	if parent, ok := ctx.Value(pipelineCallerKey{}).(context.Context); ok {
+		return parent, ctx.Err()
+	}
+	return ctx, nil
+}
+
+// IsPipelineCreationLimit distinguishes GitLab's per-minute pipeline
+// validation error from unrelated 400s and the general API's 429.
+func IsPipelineCreationLimit(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(apiErr.Message, "Too many pipelines created in the last minute. Try again later.")
+}
+
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
 // GitLab CI/CD Inputs (POST /projects/:id/pipeline with an "inputs" object)
 // instead of the user-defined "variables" array CreatePipeline sends. This
@@ -1235,7 +1260,11 @@ func (c *LiveClient) TriggerPipelineWithJobToken(ctx context.Context, owner, rep
 		return nil, fmt.Errorf("trigger pipeline with job token: marshal request body: %w", err)
 	}
 	path := fmt.Sprintf("/projects/%s/trigger/pipeline", projectPath(owner, repo))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
+	requestCtx, err := pipelineRequestContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("trigger pipeline with job token: %w", err)
+	}
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
 	if err != nil {
 		return nil, fmt.Errorf("trigger pipeline with job token: create request: %w", err)
 	}

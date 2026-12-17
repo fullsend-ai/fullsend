@@ -130,6 +130,43 @@ func TestRunGitHubTarget_DispatchesAndCommitsCheckpoints(t *testing.T) {
 	}
 }
 
+type contextRecordingDispatcher struct {
+	recordingDispatcher
+	contexts []context.Context
+}
+
+func (d *contextRecordingDispatcher) Dispatch(ctx context.Context, record DispatchRecord) error {
+	d.contexts = append(d.contexts, ctx)
+	return d.recordingDispatcher.Dispatch(ctx, record)
+}
+
+func TestRunGitHubTarget_DispatchUsesCallerContext(t *testing.T) {
+	mc := newMockClient()
+	seedTriageLabelIssues(mc, "PROJ-1")
+	d := &contextRecordingDispatcher{}
+	opts := githubTargetOptions(d)
+	opts.TargetForge = TargetForgeGitHub
+	opts.DispatchTimeLimit = time.Second
+	p := New(mc, skipMatcher{twice: map[string]bool{"PROJ-1": true}}, opts)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := p.Run(ctx); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if got := sentKeys(d.dispatched); !slices.Equal(got, []string{"PROJ-1", "PROJ-1"}) {
+		t.Fatalf("dispatched %v, want two records for PROJ-1", got)
+	}
+	for i, got := range d.contexts {
+		if got != ctx {
+			t.Errorf("dispatch %d received a context other than the caller's", i+1)
+		}
+	}
+	if !lastCheckSet(t, p, "PROJ-1")["PROJ-1"] {
+		t.Error("lastCheck was not committed after both records dispatched")
+	}
+}
+
 // TestRunGitHubTarget_CredentialHoldsIssue is the card's T1: an issue
 // whose record holds a Jira credential is held whole and fails the run,
 // naming the issue and the variable but not the value. It takes no room,

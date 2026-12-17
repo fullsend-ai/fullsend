@@ -1670,6 +1670,28 @@ back; the checkpoint advances past it once the issue's other records have
 dispatched. That event's activity is lost, not repeated, and leaves only the
 WARNING log line.
 
+**Dispatch time limit.** The poller starts GitLab pipelines one at a time.
+After five minutes of dispatching it starts no new issue. Once a pipeline
+has succeeded for an issue, the poller can start the rest of that issue's
+pipelines until ten minutes from the start of dispatching. These limits
+also bound preflight reads and retry waits for general API throttling
+(HTTP 429 with `Retry-After`). They are separate from the issue reading limit.
+
+A create request already sent can finish under the caller's cancellation
+and the HTTP client's 30-second timeout. A late success still counts.
+Completed issues advance their `lastCheck`. An unfinished issue keeps its
+checkpoint, so the next cycle can repeat pipelines that already started
+if only some succeeded or GitLab's response was lost. The log reports
+`WARNING: the 5m0s dispatch time limit was reached with the records of <N> issue(s) not dispatched; ...`.
+If no issue finished dispatching before the cutoff, the run fails with
+`the 5m0s dispatch time limit was reached before the records of any issue were dispatched`.
+
+GitLab also enforces a [pipeline creation limit](https://docs.gitlab.com/administration/cicd/limits/#pipeline-creation-rate-limits).
+When GitLab returns HTTP 400 saying too many pipelines were created in
+the last minute, the poller stops sending and reports a dispatch failure.
+The affected issue and later issues with pending pipelines keep their
+checkpoints for the next cycle. Other validation errors do not stop the batch.
+
 GitLab targets keep their checkpoint and write-check properties in their own
 namespace, `fullsend.poll.gitlab.{instance}.{group path}.{project}.*`, where
 `{instance}` is the host and any path prefix of `--gitlab-url`. A GitLab

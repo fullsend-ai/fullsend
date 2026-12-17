@@ -22,6 +22,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
@@ -93,6 +94,9 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 	if opts.RemoveLabelsTimeout <= 0 {
 		opts.RemoveLabelsTimeout = time.Minute
 	}
+	if opts.TargetForge == TargetForgeGitLab && opts.DispatchTimeLimit <= 0 {
+		opts.DispatchTimeLimit = 5 * time.Minute
+	}
 	return &Poller{
 		client:      client,
 		matcher:     matcher,
@@ -107,9 +111,9 @@ func New(client JiraClient, matcher EventMatcher, opts Options) *Poller {
 func (p *Poller) Run(ctx context.Context) error {
 	// Reading (the preflight, the search, the activity filter and every
 	// issue) must finish within CycleTimeLimit of the cycle's start, and
-	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). The
-	// dispatch and checkpoint commit after it use ctx, so they get the rest
-	// of the job's time.
+	// one issue within IssueTimeLimit (ADR 0085, Decision item 3). Handing
+	// the records to the GitLab output driver has its own DispatchTimeLimit
+	// (see Step 4). Direct GitHub dispatch and the checkpoint commit use ctx.
 	readCtx, cancelRead := p.withTimeout(ctx, p.opts.CycleTimeLimit)
 	defer cancelRead()
 	readEnd, _ := readCtx.Deadline()
@@ -342,13 +346,60 @@ reading:
 	// dispatched again. A failure that wraps ErrStopDispatch also leaves
 	// untouched the checkpoint of every later issue with records, as none
 	// of them is sent this cycle.
-	var dispatchErrors int
+	//
+	// GitLab retries general API throttling (429) with Retry-After. Bound
+	// those waits and preflight reads, but let an in-flight pipeline POST
+	// finish so a late success can still advance lastCheck. After the first
+	// success an issue gets twice the initial budget, measured from the
+	// same start. An unfinished issue can replay earlier successes on retry.
+	// GitLab's separate pipeline creation limit (400) stops this cycle.
+	var dispatchErrors, dispatchedIssues, waitingIssues int
 	var firstDispatchErr error
 	if p.opts.Dispatcher != nil {
+		dispatchCtx, hardCtx := ctx, ctx
+		if p.opts.TargetForge == TargetForgeGitLab {
+			var cancelDispatch, cancelHard context.CancelFunc
+			dispatchCtx, cancelDispatch = gitlab.WithPipelineDispatchTimeout(ctx, p.opts.DispatchTimeLimit)
+			defer cancelDispatch()
+			hardCtx, cancelHard = gitlab.WithPipelineDispatchTimeout(ctx, 2*p.opts.DispatchTimeLimit)
+			defer cancelHard()
+		}
+		// limitReached reports whether a time limit, not the caller,
+		// ended c.
+		limitReached := func(c context.Context) bool { return c.Err() != nil && ctx.Err() == nil }
+		// waitFrom leaves pending[i] and the issues after it with records
+		// not fully dispatched; their checkpoints are not committed.
+		waitFrom := func(i int) {
+			for j := i; j < len(pending); j++ {
+				if len(pending[j].records) > 0 {
+					pending[j].dispatchFailed = true
+					waitingIssues++
+				}
+			}
+		}
 	sending:
 		for i := range pending {
+			if len(pending[i].records) == 0 {
+				continue
+			}
+			sent := false // a record of this issue was dispatched
 			for _, record := range pending[i].records {
-				if err := p.opts.Dispatcher.Dispatch(ctx, record); err != nil {
+				// An issue in progress is bound by the hard limit.
+				recordCtx := dispatchCtx
+				if sent {
+					recordCtx = hardCtx
+				}
+				if limitReached(recordCtx) {
+					waitFrom(i)
+					break sending
+				}
+				if err := p.opts.Dispatcher.Dispatch(recordCtx, record); err != nil {
+					if p.opts.TargetForge == TargetForgeGitLab && gitlab.IsPipelineCreationLimit(err) {
+						err = fmt.Errorf("%w: %w", ErrStopDispatch, err)
+					} else if limitReached(recordCtx) && errors.Is(err, context.DeadlineExceeded) {
+						waitFrom(i)
+						break sending
+					}
 					stop := errors.Is(err, ErrStopDispatch)
 					budgetRefused := errors.Is(err, dispatch.ErrTransportBudget)
 					if !stop && errors.Is(err, ErrDiscardRecord) {
@@ -381,7 +432,14 @@ reading:
 					}
 					break
 				}
+				sent = true
 			}
+			if !pending[i].dispatchFailed {
+				dispatchedIssues++
+			}
+		}
+		if waitingIssues > 0 {
+			log.Printf("WARNING: the %s dispatch time limit was reached with the records of %d issue(s) not dispatched; their lastCheck was not advanced, so they wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues)
 		}
 	} else if len(p.dispatches) > 0 {
 		log.Printf("WARNING: committing checkpoints for %d dispatch(es) not yet confirmed as scheduled downstream; see KNOWN LIMITATION note in Run", len(p.dispatches))
@@ -458,6 +516,13 @@ reading:
 	if holdErr != nil {
 		errs = append(errs, holdErr)
 	}
+	// Reaching the dispatch time limit is not a failure by itself: what was
+	// dispatched is committed and the rest waits. A cycle that dispatched no
+	// issue's records before the limit made no progress, which shows as a
+	// failed run, as when every issue read fails.
+	if waitingIssues > 0 && dispatchedIssues == 0 {
+		errs = append(errs, fmt.Errorf("the %s dispatch time limit was reached before the records of any issue were dispatched; the %d issue(s) with records wait for the next cycle", p.opts.DispatchTimeLimit, waitingIssues))
+	}
 	if advanceErrors > 0 {
 		errs = append(errs, fmt.Errorf("failed to commit lastCheck for %d of %d issues; their activity will be re-detected (and re-dispatched) next cycle", advanceErrors, advanceAttempts))
 	}
@@ -524,7 +589,7 @@ type pendingCheckpoint struct {
 	issueKey       string
 	t              time.Time
 	records        []DispatchRecord
-	dispatchFailed bool // set when Options.Dispatcher failed one of records
+	dispatchFailed bool // set when Options.Dispatcher failed one of records, or the dispatch time limit left them undispatched
 
 	// Event counts of this look. Run adds them to the cycle's counts only
 	// when it takes the issue, so an issue left for the next cycle does not
