@@ -39,15 +39,16 @@ type installJSONReport struct {
 	Summary       installJSONSummary `json:"summary"`
 	Repos         []installJSONRepo  `json:"repos"`
 
-	// scrub removes credential values from every string the report
-	// carries. Never nil once newInstallJSONReport returns.
+	// scrub removes known credential values from free-form strings.
+	// Forge, outcome and action are constrained to published constants.
 	scrub func(string) string
 
 	// manifest, pendingFailed and pendingSkipped hold what the run knows
 	// before convergence ends: the manifest once loaded, repositories whose
 	// trigger-account containment failed, and repositories left out by a
 	// preflight. A run that returns before convergence still reports them
-	// (see flushPending). installAdded is set once addInstallResults ran.
+	// (see flushPending). Call setManifest before recording any outcome,
+	// since flushPending needs it to resolve the forge on early returns.
 	manifest       *repos.Manifest
 	pendingFailed  []repos.ConvergeResult
 	pendingSkipped []repos.ConvergeResult
@@ -99,20 +100,19 @@ func newInstallJSONReport(dryRun bool, secrets ...string) *installJSONReport {
 
 // progressWriter is where repos install writes progress lines: stdout for
 // text output, stderr with --json so stdout holds only the JSON document.
-func (o *reposInstallConfig) progressWriter() io.Writer {
-	if o.report != nil {
+func (rep *installJSONReport) progressWriter() io.Writer {
+	if rep != nil {
 		return os.Stderr
 	}
 	return os.Stdout
 }
 
 // runReposInstallJSON runs repos install and writes one JSON document to
-// stdout, also when the run fails; the returned error is the run's, joined
-// with the report write error when that fails too.
+// stdout, also when the run fails. Preserve both errors if writing fails too.
 func runReposInstallJSON(ctx context.Context, opts *reposInstallConfig, stdout io.Writer, secrets ...string) error {
-	opts.report = newInstallJSONReport(opts.dryRun, secrets...)
-	runErr := runReposInstall(ctx, opts)
-	if err := opts.report.write(stdout, runErr); err != nil {
+	report := newInstallJSONReport(opts.dryRun, secrets...)
+	runErr := runReposInstallWithReport(ctx, opts, report)
+	if err := report.write(stdout, runErr); err != nil {
 		return errors.Join(runErr, err)
 	}
 	return runErr
@@ -145,14 +145,42 @@ func (rep *installJSONReport) flushPending() {
 	rep.addInstallResults(rep.manifest, nil, nil, nil)
 }
 
+// validInstallAction also guards values copied from other result types
+// at runtime, which a source scan of ComponentAction literals cannot see.
+func validInstallAction(action string) bool {
+	switch action {
+	case "none", "add", "update", "upgrade", "delete", "remove", "orphan", "pending", "error", "adoption-required", "safety-rejected":
+		return true
+	}
+	return false
+}
+
 // write finishes the report with the run's error and writes it to w.
 func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 	rep.flushPending()
+	rep.scrubStrings()
+	// Fail closed without emitting an unknown (possibly sensitive) value
+	// or losing the rest of the report.
+	var contractErr error
+	for i := range rep.Repos {
+		r := &rep.Repos[i]
+		for j, a := range r.Actions {
+			if validInstallAction(a.Action) {
+				continue
+			}
+			contractErr = errors.New("install action outside the published JSON schema")
+			r.Actions[j] = installJSONAction{Component: a.Component, Action: "error", Detail: contractErr.Error()}
+			r.Outcome = installOutcomeFailed
+			if r.Error == "" {
+				r.Error = contractErr.Error()
+			}
+		}
+	}
+	runErr = errors.Join(runErr, contractErr)
 	rep.Success = runErr == nil
 	if runErr != nil {
 		rep.Error = rep.scrub(runErr.Error())
 	}
-	rep.scrubStrings()
 	sort.SliceStable(rep.Repos, func(i, j int) bool {
 		a, b := rep.Repos[i], rep.Repos[j]
 		if a.Owner != b.Owner {
@@ -186,13 +214,12 @@ func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 		return fmt.Errorf("encoding install report: %w", err)
 	}
 	_, err = fmt.Fprintln(w, string(b))
-	return err
+	return errors.Join(contractErr, err)
 }
 
 // scrubStrings scrubs the identifier strings of every entry (repository
-// owner, name and instance, action component and action), so that no report
-// string escapes known-value redaction. Free-form text is scrubbed where it
-// is recorded.
+// owner, name, instance and component). Action values must be schema
+// constants. An unknown value is rejected before encoding.
 func (rep *installJSONReport) scrubStrings() {
 	for i := range rep.Repos {
 		r := &rep.Repos[i]
@@ -202,7 +229,6 @@ func (rep *installJSONReport) scrubStrings() {
 		for j := range r.Actions {
 			a := &r.Actions[j]
 			a.Component = rep.scrub(a.Component)
-			a.Action = rep.scrub(a.Action)
 		}
 	}
 }

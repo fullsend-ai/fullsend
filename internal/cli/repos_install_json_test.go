@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,7 +79,7 @@ func decodeInstallReport(t *testing.T, doc []byte) installJSONReport {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.DisallowUnknownFields()
 	require.NoError(t, dec.Decode(&rep))
-	require.False(t, dec.More(), "stdout must hold exactly one JSON document")
+	require.ErrorIs(t, dec.Decode(new(any)), io.EOF, "stdout must hold exactly one JSON document")
 	return rep
 }
 
@@ -116,8 +118,8 @@ func TestReposInstallJSONSchema_OutcomeEnumMatchesCode(t *testing.T) {
 	}, schema.Defs.Repo.Properties.Outcome.Enum)
 }
 
-func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
-	requireReposInstallSchemaValidator(t)
+func installJSONDocsExample(t *testing.T) []byte {
+	t.Helper()
 	md, err := os.ReadFile(filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos.md"))
 	require.NoError(t, err)
 	_, section, ok := bytes.Cut(md, []byte("\n### JSON output\n"))
@@ -128,7 +130,12 @@ func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
 	rest := section[i+len(start):]
 	j := bytes.Index(rest, []byte("\n```"))
 	require.GreaterOrEqual(t, j, 0)
-	require.NoError(t, validateReposInstallJSONInstance(t, rest[:j]))
+	return rest[:j]
+}
+
+func TestReposInstallJSONSchema_DocsExample(t *testing.T) {
+	requireReposInstallSchemaValidator(t)
+	require.NoError(t, validateReposInstallJSONInstance(t, installJSONDocsExample(t)))
 }
 
 func TestReposInstallJSONSchema_RejectsUnknownAction(t *testing.T) {
@@ -145,6 +152,52 @@ func TestReposInstallCmd_JSONFlag(t *testing.T) {
 	f := cmd.Flags().Lookup("json")
 	require.NotNil(t, f)
 	assert.Equal(t, "false", f.DefValue)
+
+	root := newRootCmd()
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"repos", "install", "--json", "--manifest", filepath.Join(t.TempDir(), "missing.yaml")})
+	require.Error(t, root.Execute())
+	got := decodeInstallReport(t, stdout.Bytes())
+	assert.False(t, got.Success)
+	assert.Contains(t, got.Error, "loading manifest")
+	assert.Empty(t, got.Repos)
+}
+
+func TestInstallJSONReport_RejectsUnpublishedAction(t *testing.T) {
+	rep := newInstallJSONReport(false)
+	rep.addInstallResults(&repos.Manifest{}, []repos.ConvergeResult{{
+		Owner: "acme", Repo: "api", Actions: []repos.ComponentAction{{Component: "hook", Action: "would-grant"}},
+	}}, nil, nil)
+	var buf bytes.Buffer
+	require.ErrorContains(t, rep.write(&buf, nil), "outside the published JSON schema")
+	got := decodeInstallReport(t, buf.Bytes())
+	assert.False(t, got.Success)
+	assert.Equal(t, 1, got.Summary.Failed)
+	assert.NotContains(t, buf.String(), "would-grant")
+	assert.Equal(t, "error", got.Repos[0].Actions[0].Action)
+}
+
+func TestInstallJSONReport_MasksGitLabEnvAndEscapedCredentials(t *testing.T) {
+	const token = "test+token /with:escapes"
+	t.Setenv("GITLAB_TOKEN", token)
+	q, p := url.QueryEscape(token), url.PathEscape(token)
+	rep := newInstallJSONReport(false)
+	rep.addInstallResults(&repos.Manifest{}, []repos.ConvergeResult{{
+		Owner: token, Repo: p, Actions: []repos.ComponentAction{{
+			Component: "file/" + q, Action: "update", Detail: p, Current: &q, New: &p,
+		}},
+	}}, nil, []repos.ConvergeResult{{Owner: token, Repo: "skip", Error: errors.New(p)}})
+	rep.addForgejo([]repos.ForgejoRepoResult{{Alias: q, Repo: "owner/" + q, State: repos.ForgejoStateError, Detail: p}})
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, errors.New(q)))
+	got := decodeInstallReport(t, buf.Bytes())
+	assert.Equal(t, "[REDACTED]", got.Error)
+	for _, value := range []string{token, q, p} {
+		assert.NotContains(t, buf.String(), value)
+	}
+	assert.Contains(t, buf.String(), "file/[REDACTED]")
 }
 
 func TestRunReposInstallJSON_DryRun(t *testing.T) {
@@ -177,6 +230,19 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	assert.Equal(t, installOutcomeInstalled, r.Outcome)
 	assert.NotEmpty(t, r.Actions)
 	assert.Equal(t, installJSONSummary{Installed: 1}, rep.Summary)
+	assert.NotContains(t, string(doc), `"manifest_edits"`)
+	assert.NotContains(t, string(doc), `"pull_request_url"`)
+
+	// The documented example abbreviates this run's action list.
+	example := decodeInstallReport(t, installJSONDocsExample(t))
+	require.Len(t, example.Repos, 1)
+	assert.Equal(t, rep.Summary, example.Summary)
+	assert.Equal(t, rep.DryRun, example.DryRun)
+	assert.Equal(t, r.Forge, example.Repos[0].Forge)
+	assert.Equal(t, r.Owner, example.Repos[0].Owner)
+	assert.Equal(t, r.Name, example.Repos[0].Name)
+	assert.Equal(t, r.Outcome, example.Repos[0].Outcome)
+	assert.Subset(t, r.Actions, example.Repos[0].Actions)
 
 	if reposInstallSchemaValidatorAvailable() {
 		require.NoError(t, validateReposInstallJSONInstance(t, doc))
@@ -432,8 +498,8 @@ func TestInstallJSONReport_RedactsKnownSecretsButNotKeyIDs(t *testing.T) {
 	assert.Equal(t, keyID+"00", *keyAction.New)
 }
 
-// A known secret in a repository owner, name, instance, action component or
-// action value is redacted too, not only in free-form text.
+// A known secret in a repository owner, name, instance or action
+// component is redacted too, not only in free-form text.
 func TestInstallJSONReport_RedactsKnownSecretsInIdentifiers(t *testing.T) {
 	const secret = "tok-secret-123"
 	m := &repos.Manifest{
@@ -441,7 +507,7 @@ func TestInstallJSONReport_RedactsKnownSecretsInIdentifiers(t *testing.T) {
 		GitHub:  &repos.PlatformConfig{Repos: []repos.RepoEntry{{Name: "acme/api"}}},
 	}
 	results := []repos.ConvergeResult{{Owner: "own-" + secret, Repo: "repo-" + secret, Converged: true, Actions: []repos.ComponentAction{
-		{Component: "file:" + secret, Action: "act-" + secret},
+		{Component: "file:" + secret, Action: "update"},
 	}}}
 	rep := newInstallJSONReport(false, secret)
 	rep.addInstallResults(m, results, nil, nil)

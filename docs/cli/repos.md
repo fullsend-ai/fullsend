@@ -1081,14 +1081,16 @@ document is written also when the run fails; `success` is then `false` and
 `error` holds the command's error. Exit codes and what install does are
 unchanged. Without `--json`, the output is unchanged.
 
+Here is a dry-run preview of a new installation with a shortened action list.
+
 ```json
 {
   "schema_version": 1,
   "dry_run": true,
   "success": true,
   "summary": {
-    "installed": 0,
-    "updated": 1,
+    "installed": 1,
+    "updated": 0,
     "already_current": 0,
     "skipped": 0,
     "failed": 0
@@ -1098,19 +1100,17 @@ unchanged. Without `--json`, the output is unchanged.
       "forge": "github",
       "owner": "acme",
       "name": "api",
-      "outcome": "updated",
+      "outcome": "installed",
       "actions": [
         {
-          "component": "var:FULLSEND_APP_SET",
-          "action": "update",
-          "detail": "would update FULLSEND_APP_SET: fullsend → custom-set",
-          "current": "fullsend",
-          "new": "custom-set"
+          "component": "all",
+          "action": "add",
+          "detail": "Would install (new)"
         },
         {
-          "component": "ref",
-          "action": "none",
-          "detail": "already at v1.2.0"
+          "component": ".fullsend/config.yaml",
+          "action": "add",
+          "detail": "would write managed configuration as .fullsend/config.yaml"
         }
       ]
     }
@@ -1126,7 +1126,7 @@ unchanged. Without `--json`, the output is unchanged.
 | `error` | The command's error. Present only when `success` is `false` |
 | `summary` | Count of `repos` entries per outcome |
 | `repos` | One entry per repository the run reached. `[]` when the run stops before reaching any, for example on a manifest or selection error |
-| `repos[].forge` | `github`, `gitlab`, or `forgejo` |
+| `repos[].forge` | `github`, `gitlab`, or `forgejo`. Omitted if the manifest no longer resolves the repository |
 | `repos[].instance` | The Forgejo instance alias. Present only for Forgejo. The same owner and name can exist on two instances, and this tells the entries apart |
 | `repos[].owner`, `repos[].name` | The repository |
 | `repos[].outcome` | `installed`, `updated` (drift repaired or refs upgraded), `already-current`, `skipped` (left out before convergence, for example when `.fullsend/config.yaml` needs adoption or install refused its trace signing keys), or `failed`. A repository that a later stage fails, such as GitLab post-install setup or role provisioning, is `failed` |
@@ -1135,6 +1135,10 @@ unchanged. Without `--json`, the output is unchanged.
 | `repos[].actions[].component` | For example `workflow`, `ref`, `var:<name>`, `secret:<name>`, `schedule:<name>`, or a file path. Not an enum |
 | `repos[].actions[].detail` | Human-readable text. Its wording may change; do not parse it |
 | `repos[].actions[].current`, `.new` | The value before and after the action. Only visible repository variables (`var:<name>`) include values. Both fields are omitted for masked or file-delivered variables and `FULLSEND_GCP_SERVICE_ACCOUNT`. New variables omit `current` |
+
+For example, a change to a visible variable can include
+`"component": "var:FULLSEND_APP_SET"`, `"action": "update"`,
+`"current": "fullsend"` and `"new": "custom-set"`.
 
 `action` takes one of these stable values:
 
@@ -1152,11 +1156,12 @@ unchanged. Without `--json`, the output is unchanged.
 | `adoption-required` | `.fullsend/config.yaml` lacks the ownership marker and was left untouched (ADR-0122) |
 | `safety-rejected` | The managed configuration would relax a safety setting and was not written |
 
-No secret value appears in the document. Secrets are reported by name only,
-and the values given with `--openai-api-key`, `--jira-token`,
-`--jira-client-secret`, `--gitlab-role-token` and `GITLAB_TOKEN` are replaced
-with `[REDACTED]` wherever forge error text repeats them. The trace signing
-seed is never printed.
+Install reports secrets by name and never prints the trace signing seed.
+It masks known credentials from `--openai-api-key`, `--jira-token`,
+`--jira-client-secret`, `--gitlab-role-token`, `--gitlab-token` and
+`GITLAB_TOKEN` as `[REDACTED]` in free-form fields, including literal,
+query-escaped and path-escaped forms. A remote error can contain sensitive
+data that install does not know about. Review errors before sharing a report.
 
 GitHub, GitLab and Forgejo entries have the same shape. Some fields are not
 filled yet:

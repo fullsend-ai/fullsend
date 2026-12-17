@@ -156,8 +156,10 @@ func TestRunReposInstallJSON_EarlyReturnsKeepKnownOutcomes(t *testing.T) {
 			}
 			tc.setup(t, path, fc, opts)
 
-			doc, _, _, err := runInstallJSONCaptured(t, opts)
+			doc, stdout, stderr, err := runInstallJSONCaptured(t, opts)
 			require.ErrorContains(t, err, tc.wantErr)
+			assert.Empty(t, stdout, "only the JSON document may reach stdout")
+			assert.Contains(t, stderr, "Loading manifest")
 
 			rep := decodeInstallReport(t, doc)
 			assert.False(t, rep.Success)

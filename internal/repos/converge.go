@@ -2448,19 +2448,19 @@ func convergeVariables(ctx context.Context,
 
 		// Apply the same disclosure rules to structured output as to the
 		// progress message. Omit both fields when values must stay private.
-		var before, after *string
+		action := "update"
+		if !c.Present {
+			action = "add"
+		}
+		change := ComponentAction{Component: c.Name, Action: action}
 		if varName != forge.VarGCPServiceAccount && !c.ActualSensitive {
 			if c.Present {
-				before = &c.Actual
+				change.Current = &c.Actual
 			}
-			after = &expected
+			change.New = &expected
 		}
 
 		if dryRun {
-			action := "update"
-			if !c.Present {
-				action = "add"
-			}
 			current, next := c.Actual, expected
 			if c.ActualSensitive {
 				current, next = redactedVariableValue, redactedVariableValue
@@ -2469,13 +2469,8 @@ func convergeVariables(ctx context.Context,
 			if varName == forge.VarGCPServiceAccount {
 				detail = fmt.Sprintf("would %s %s", action, varName)
 			}
-			actions = append(actions, ComponentAction{
-				Component: c.Name,
-				Action:    action,
-				Detail:    detail,
-				Current:   before,
-				New:       after,
-			})
+			change.Detail = detail
+			actions = append(actions, change)
 			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.ActualSensitive, c.Actual, expected))
 			continue
 		}
@@ -2489,21 +2484,12 @@ func convergeVariables(ctx context.Context,
 			})
 			continue
 		}
-		action := "update"
-		if !c.Present {
-			action = "add"
-		}
 		detail := fmt.Sprintf("set %s = %s", varName, expected)
 		if varName == forge.VarGCPServiceAccount || c.ActualSensitive {
 			detail = fmt.Sprintf("set %s", varName)
 		}
-		actions = append(actions, ComponentAction{
-			Component: c.Name,
-			Action:    action,
-			Detail:    detail,
-			Current:   before,
-			New:       after,
-		})
+		change.Detail = detail
+		actions = append(actions, change)
 		progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", varName))
 	}
 
@@ -2585,13 +2571,9 @@ func convergeSecrets(ctx context.Context,
 	// using the effective configuration's region.
 	region := inferenceRegionForAuth(auth, resolved.InferenceRegion)
 	if region != "" && !d.gcpRegionExists && d.vertexSupplied {
+		change := ComponentAction{Component: "var:" + forge.VarGCPRegion, Action: "add", New: &region}
 		if cfg.DryRun {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
-				New:       &region,
-			})
+			change.Detail = fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region)
 			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, false, "", region))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
 			actions = append(actions, ComponentAction{
@@ -2601,14 +2583,10 @@ func convergeSecrets(ctx context.Context,
 			})
 			return actions
 		} else {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region),
-				New:       &region,
-			})
+			change.Detail = fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region)
 			progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", forge.VarGCPRegion))
 		}
+		actions = append(actions, change)
 	}
 
 	if cfg.DryRun {

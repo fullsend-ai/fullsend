@@ -423,10 +423,6 @@ type reposInstallConfig struct {
 	gitlabToken         string
 	jsonOutput          bool
 
-	// report collects the run's outcome for --json; nil for text output.
-	// Set by runReposInstallJSON.
-	report *installJSONReport
-
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
 	inferenceProject       string
@@ -702,6 +698,12 @@ func removedReposInstallFlagError(_ *cobra.Command, err error) error {
 }
 
 func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
+	return runReposInstallWithReport(ctx, opts, nil)
+}
+
+// runReposInstallWithReport keeps the optional JSON recorder local to this
+// run. Text-mode callers pass nil and keep the usual progress stream.
+func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -717,7 +719,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return err
 	}
 
-	printer := ui.New(opts.progressWriter())
+	printer := ui.New(report.progressWriter())
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -751,8 +753,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// other noteFailed/noteSkipped recorder below): until the manifest is
 	// set, flushPending is a no-op, so an early return would drop the
 	// outcomes already recorded. Do not move this call later.
-	if opts.report != nil {
-		opts.report.setManifest(manifest)
+	if report != nil {
+		report.setManifest(manifest)
 	}
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
@@ -778,9 +780,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
 		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(opts.progressWriter(), results)
-		if opts.report != nil {
-			opts.report.addForgejo(results)
+		printForgejoResults(report.progressWriter(), results)
+		if report != nil {
+			report.addForgejo(results)
 		}
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)
@@ -883,8 +885,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 				Owner: gr.Owner, Repo: gr.Repo,
 				Error: fmt.Errorf("GitLab trigger account recovery: %w", cErr),
 			})
-			if opts.report != nil {
-				opts.report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
+			if report != nil {
+				report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
 			}
 			continue
 		}
@@ -936,8 +938,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			Owner: a.Owner, Repo: a.Repo,
 			Error: fmt.Errorf("adoption required: %s exists without the managed-configuration ownership marker (ADR-0122); see the guidance above; nothing was written", preset.OverlayPath),
 		})
-		if opts.report != nil {
-			opts.report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
 		}
 	}
 
@@ -996,8 +998,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Err))
 		skipped = append(skipped, name)
 		skippedRepos = append(skippedRepos, repos.ConvergeResult{Owner: r.Owner, Repo: r.Repo, Error: r.Err})
-		if opts.report != nil {
-			opts.report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
 		}
 	}
 	if len(traceKeyPlans) > 0 {
@@ -1623,8 +1625,8 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	reconcileFailedGitLabWebhookSafety(ctx, opts, clients, manifest, printer, webhookSafetyDone,
 		failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos)
 
-	if opts.report != nil {
-		opts.report.addInstallResults(manifest, result.Results,
+	if report != nil {
+		report.addInstallResults(manifest, result.Results,
 			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos},
 			nil)
 	}

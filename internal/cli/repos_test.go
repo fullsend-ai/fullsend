@@ -2336,10 +2336,17 @@ func assertGitLabInitMRComplete(t *testing.T, fc *forge.FakeClient) {
 // os.Stdout rather than an injectable writer.
 func captureStdout(t *testing.T, f func()) string {
 	t.Helper()
-	old := os.Stdout
+	return captureTestStream(t, &os.Stdout, f)
+}
+
+// captureTestStream restores the stream even on a panic or t.Fatal.
+// The descriptor is process-wide, so callers must not run in parallel.
+func captureTestStream(t *testing.T, stream **os.File, f func()) (output string) {
+	t.Helper()
+	old := *stream
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
-	os.Stdout = w
+	*stream = w
 
 	done := make(chan struct{})
 	var buf bytes.Buffer
@@ -2348,12 +2355,16 @@ func captureStdout(t *testing.T, f func()) string {
 		_, _ = buf.ReadFrom(r)
 	}()
 
+	defer func() {
+		*stream = old
+		closeErr := w.Close()
+		<-done
+		_ = r.Close()
+		output = buf.String()
+		assert.NoError(t, closeErr)
+	}()
 	f()
-
-	require.NoError(t, w.Close())
-	os.Stdout = old
-	<-done
-	return buf.String()
+	return
 }
 
 // TestRunReposInstall_GitLabRerunBeforeInitMergeReusesInitMR reproduces

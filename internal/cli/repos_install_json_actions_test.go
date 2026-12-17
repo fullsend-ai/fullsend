@@ -36,6 +36,7 @@ func reposInstallSchemaActionEnum(t *testing.T) map[string]bool {
 	enum := make(map[string]bool)
 	for _, v := range schema.Defs.Action.Properties.Action.Enum {
 		enum[v] = true
+		require.True(t, validInstallAction(v), "report rejects published action %q", v)
 	}
 	require.NotEmpty(t, enum)
 	return enum
@@ -164,10 +165,6 @@ func TestReposInstallJSONSchema_ActionValuesCoverProducers(t *testing.T) {
 				}
 				if v, ok := locals[name]; ok && len(v) > 0 {
 					return v, true
-				}
-				if sel, ok := e.(*ast.SelectorExpr); ok && sel.Sel.Name == "Action" {
-					// A copy of another action's value.
-					return nil, true
 				}
 				return nil, false
 			}
