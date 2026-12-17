@@ -630,6 +630,9 @@ Install runs in two phases:
    never add entries; a selector that matches no declared entry fails
    before any write. See
    [Selecting repositories](../../cli/repos.md#selecting-repositories).
+   `--changed-from <older repos.yaml>` narrows the selection to the
+   repositories whose resolved configuration changed since that file; see
+   [Selecting changed repositories](../../cli/repos.md#selecting-changed-repositories).
 2. **Convergence** — every repo flows through a single probe → diff →
    apply pipeline. Repos whose shim workflow is not yet on the default
    branch are treated as new and fully provisioned (scaffold files,
