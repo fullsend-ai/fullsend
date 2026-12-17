@@ -948,13 +948,21 @@ func lockForgePlatforms(harnessPath, forgePlatform string) (platforms []string, 
 	return platforms, false, nil
 }
 
+// lockCleanURLPin splits a URL into its clean form — the form lock and
+// resolve key dependency URLs by, a #sha256= fragment stripped — and that
+// fragment's pin, empty when the URL carries none.
+func lockCleanURLPin(u string) (clean, pin string) {
+	clean, pin, _ = harness.ParseIntegrityHash(u)
+	if clean == "" {
+		clean = u
+	}
+	return clean, pin
+}
+
 // lockCleanURL strips a #sha256= fragment, the form lock and resolve key
 // dependency URLs by.
 func lockCleanURL(u string) string {
-	clean, _, _ := harness.ParseIntegrityHash(u)
-	if clean == "" {
-		return u
-	}
+	clean, _ := lockCleanURLPin(u)
 	return clean
 }
 
@@ -1300,6 +1308,91 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 		}
 	}
 
+	// A URL entry in a list field (skills, providers, openshell.profiles)
+	// that the lock has no entry for, or that is pinned to another revision
+	// than the lock entry for the same URL, is an overlay that matched only
+	// at run time: the lock is composed without an event, so it recorded the
+	// no-event composition. Replaying would silently run the locked revision
+	// or drop the entry, so fail naming the field and URL — before any
+	// mutation, leaving the harness unchanged for the caller's fallback to
+	// normal resolution. The pin-mismatch arm is worded like the guards the
+	// base already has (the policy guard and the skills replay guard), so
+	// every replay refusal reads the same. The entry's role is checked too:
+	// replay rebuilds providers, profiles and skills from each lock entry's
+	// own field, so a URL the lock records only under a different list role
+	// (an overlay-added provider URL the lock holds only as a profile, a
+	// skills URL it holds only as a plugin) would pass a URL-and-pin check
+	// and still be stripped by the cleanup below without being rebuilt.
+	lockedPins := make(map[string]string, len(deps))
+	lockedFields := make(map[string][]string, len(deps))
+	for _, d := range deps {
+		lockedPins[d.URL] = d.SHA256
+		if !slices.Contains(lockedFields[d.URL], d.Field) {
+			lockedFields[d.URL] = append(lockedFields[d.URL], d.Field)
+		}
+	}
+	// A direct skill URL the lock names only as the parent of a
+	// skills[<parentURL>:dep<N>] transitive field and holds no entry of
+	// its own is not overlay-added: replay covers it through the transitive
+	// dep selected by parent. A parent that does hold an entry keeps that
+	// entry's pin checked like any other URL: the later guards cover only
+	// directory dependencies and the slot the lock recorded, so a re-pinned
+	// file-type parent whose slot an overlay shifted would otherwise be
+	// dropped silently.
+	lockedParents := make(map[string]bool, len(deps))
+	for _, d := range deps {
+		if parent, ok := transitiveSkillParentURL(d.Field); ok {
+			lockedParents[parent] = true
+		}
+	}
+	checkListEntry := func(field, role, value string) error {
+		cleanURL, pin := lockCleanURLPin(value)
+		locked, ok := lockedPins[cleanURL]
+		if !ok {
+			return fmt.Errorf("%s (%s) has no entry in the lock file (it may come from an overlay that did not match at lock time); resolving without the lock", field, value)
+		}
+		if pin != "" && pin != locked {
+			return fmt.Errorf("%s (%s) is pinned to another revision than the lock file records (the lock records sha256=%s; it may come from an overlay that matched only at run time); resolving without the lock", field, value, locked)
+		}
+		for _, recorded := range lockedFields[cleanURL] {
+			if lockFieldRole(recorded) == role {
+				return nil
+			}
+		}
+		return fmt.Errorf("%s (%s) is recorded in the lock file only as %s, which replay cannot rebuild in this list (it may come from an overlay that did not match at lock time); resolving without the lock",
+			field, value, strings.Join(lockedFields[cleanURL], ", "))
+	}
+	for i, s := range h.Skills {
+		if !harness.IsURL(s.Source) {
+			continue
+		}
+		if clean, _ := lockCleanURLPin(s.Source); lockedParents[clean] {
+			// Exempted only while it has no entry of its own.
+			if _, ok := lockedPins[clean]; !ok {
+				continue
+			}
+		}
+		if err := checkListEntry(fmt.Sprintf("skills[%d]", i), "skill", s.Source); err != nil {
+			return resolve.ResolveResult{}, err
+		}
+	}
+	for i, p := range h.Providers {
+		if harness.IsURL(p) {
+			if err := checkListEntry(fmt.Sprintf("providers[%d]", i), "provider", p); err != nil {
+				return resolve.ResolveResult{}, err
+			}
+		}
+	}
+	if h.OpenShell != nil {
+		for i, p := range h.OpenShell.Profiles {
+			if harness.IsURL(p) {
+				if err := checkListEntry(fmt.Sprintf("openshell.profiles[%d]", i), "profile", p); err != nil {
+					return resolve.ResolveResult{}, err
+				}
+			}
+		}
+	}
+
 	replayTransitive, declaredSkillURLs, err := selectedTransitiveSkillFields(h.Skills, deps, transitive)
 	if err != nil {
 		return resolve.ResolveResult{}, err
@@ -1514,6 +1607,26 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 	skillPaths := make(map[string]string, len(deps))
 	for _, d := range deps {
 		if d.Type == "directory" && isTreeLockField(d.Field) && !strings.HasPrefix(d.Field, "plugins[") {
+			skillPaths[d.URL] = d.LocalPath
+		}
+	}
+	// A file-type skills[N] entry is consumed by slot alone, and an overlay
+	// that matched only at run time can insert another locked skill ahead of
+	// it and shift that slot: the recorded slot then holds another skill, so
+	// slot-indexed application misses it and the trailing URL filter would
+	// drop a kept-pin entry the list guard passed. Place those by URL too,
+	// like directory entries, so the shifted skill is rebuilt from the
+	// locked content instead of vanishing while replay reports success.
+	for _, d := range deps {
+		var idx int
+		if d.Type == "directory" || d.URL == "" {
+			continue
+		}
+		if n, err := fmt.Sscanf(d.Field, "skills[%d]", &idx); err != nil || n != 1 ||
+			d.Field != fmt.Sprintf("skills[%d]", idx) {
+			continue
+		}
+		if _, taken := skillPaths[d.URL]; !taken {
 			skillPaths[d.URL] = d.LocalPath
 		}
 	}
@@ -1872,6 +1985,30 @@ func selectedTransitiveSkillFields(skills []harness.SkillEntry, deps []resolve.D
 		}
 	}
 	return replay, declared, nil
+}
+
+// lockFieldRole classifies a lock dependency field by the list role replay
+// can consume its entry in: replay rebuilds providers, profiles and skills
+// from each entry's own field, and a plugins entry places no skill, so the
+// recorded role decides which list requests the entry can satisfy. Fields
+// with no list role (agent, policy, scripts, bases, api_servers, and skill
+// file overrides — an overrides entry pins a file inside a skill, not a
+// list slot replay can rebuild) are "other".
+func lockFieldRole(field string) string {
+	switch {
+	case strings.Contains(field, ".overrides["):
+		return "other"
+	case strings.HasPrefix(field, "openshell.profiles[") || strings.Contains(field, ".openshell.profiles["):
+		return "profile"
+	case strings.HasPrefix(field, "providers[") || strings.Contains(field, ".providers["):
+		return "provider"
+	case strings.HasPrefix(field, "plugins["):
+		return "plugin"
+	case isTreeLockField(field):
+		return "skill"
+	default:
+		return "other"
+	}
 }
 
 // isTreeLockField reports whether a lock dependency field names a cached

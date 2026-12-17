@@ -1,5 +1,5 @@
 # GitHub only: fork pull request dispatch follows the GitHub shim (#9221).
-@skip:gitlab
+@skip:gitlab @layer:forge
 Feature: Fork PR dispatch
 
   Owns fork pull request CEL matching (is_fork, linked change proposal, disabled

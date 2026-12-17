@@ -27,6 +27,7 @@ func requestLoggerFrom(ctx context.Context) RequestLogger {
 }
 
 // logRequest reports a request attempt to the context's RequestLogger.
+// path is relative to the instance URL (e.g. "/api/v4/user").
 func logRequest(ctx context.Context, method, path string, status int) {
 	l := requestLoggerFrom(ctx)
 	if l == nil {
@@ -35,5 +36,5 @@ func logRequest(ctx context.Context, method, path string, status int) {
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
 	}
-	l(method, "/api/v4"+path, status)
+	l(method, path, status)
 }

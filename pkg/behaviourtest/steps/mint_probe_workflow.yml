@@ -10,7 +10,9 @@
 # token and uploads a compact result. It never writes either token
 # anywhere: a minted token is masked and revoked straight away, and only
 # its reported scope is kept. It also records the Strict-Transport-Security
-# value of the mint's /v1/token and /health responses. The job exits 0
+# value of the mint's /v1/token and /health responses, the /health HTTP
+# status, and the Cloudflare error code and Ray ID of a response that is an
+# HTML page rather than the mint's own. The job exits 0
 # whatever the mint answers;
 # the suite classifies the uploaded result, so a missing result (for
 # example a failed upload) fails the run instead of passing silently.
@@ -64,6 +66,12 @@ jobs:
           # /health responses; empty when the header or response is missing.
           hsts_token=''
           hsts_health=''
+          # HTTP status of the /health response, empty without a response.
+          health_status=''
+          # Summaries of a /v1/token or /health response that was an HTML
+          # page (see html_error); empty for any other response.
+          token_html=''
+          health_html=''
           # oidc_verified becomes true only once the OIDC token's signature,
           # issuer, audience and time claims were verified here. The mint
           # answers a workflow-host denial and an OIDC failure with the same
@@ -84,6 +92,8 @@ jobs:
               --arg role "${ROLE}" --arg level "${LEVEL}" --argjson repos "${repos}" \
               --argjson verified "${oidc_verified}" \
               --arg hsts_token "${hsts_token}" --arg hsts_health "${hsts_health}" \
+              --arg health_status "${health_status}" \
+              --arg token_html "${token_html}" --arg health_html "${health_html}" \
               --argjson claims "${claims}" --argjson scope "${scope}" \
               '{outcome: $outcome, role: $role, level: $level, repos: $repos, oidc_verified: $verified}
                + (if $error == "" then {} else {error: $error} end)
@@ -91,6 +101,9 @@ jobs:
                + (if $message == "" then {} else {message: $message} end)
                + (if $hsts_token == "" then {} else {hsts_token: $hsts_token} end)
                + (if $hsts_health == "" then {} else {hsts_health: $hsts_health} end)
+               + (if $health_status == "" then {} else {health_status: ($health_status | tonumber)} end)
+               + (if $token_html == "" then {} else {token_html: $token_html} end)
+               + (if $health_html == "" then {} else {health_html: $health_html} end)
                + $claims + $scope' >"${out}"
             echo "mint probe result: outcome=$1 error=${2:--} http_status=${3:--} oidc_verified=${oidc_verified}"
           }
@@ -111,6 +124,57 @@ jobs:
               tolower($0) ~ /^strict-transport-security:/ { sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); v = $0; n++ }
               END { if (n != 1 || v !~ /^[A-Za-z0-9=;,. _-]*$/ || length(v) > 200) v = ""; print v }')" || v=''
             printf '%s' "${v}"
+          }
+
+          # html_error HEADERS BODY prints a summary of a response that is
+          # an HTML page rather than the mint's own JSON, such as the error
+          # page Cloudflare serves in front of a preview mint: the
+          # Cloudflare error code and the Ray ID (from the last cf-ray
+          # header in the curl --dump-header file HEADERS, else from the
+          # page). It prints nothing for a response that is not HTML. Only
+          # digits, letters and "-" from the response reach the summary.
+          html_error() {
+            local ctype page code='' ray='' re
+            [[ -f "$2" ]] || return 0
+            ctype="$(tr -d '\r' <"$1" 2>/dev/null | LC_ALL=C awk '
+              /^HTTP\// { v = "" }
+              tolower($0) ~ /^content-type:/ { sub(/^[^:]*:[ \t]*/, ""); v = tolower($0) }
+              END { print v }')" || ctype=''
+            page="$(head -c 65536 "$2" | LC_ALL=C tr -c '[:print:]' ' ')"
+            page="${page,,}"
+            re='^[[:space:]]*<(!doctype[[:space:]]+html|html)'
+            if [[ "${ctype}" != text/html* && ! "${page}" =~ ${re} ]]; then
+              return 0
+            fi
+            re='cf-error-code[^>]*>[[:space:]]*([0-9]{3,4})[[:space:]]*<'
+            if [[ "${page}" =~ ${re} ]]; then
+              code="${BASH_REMATCH[1]}"
+            else
+              re='error code:?[[:space:]]*([0-9]{3,4})([^0-9]|$)'
+              if [[ "${page}" =~ ${re} ]]; then
+                code="${BASH_REMATCH[1]}"
+              else
+                re='error[[:space:]]+([0-9]{3,4})[[:space:]]+ray id'
+                if [[ "${page}" =~ ${re} ]]; then code="${BASH_REMATCH[1]}"; fi
+              fi
+            fi
+            ray="$(tr -d '\r' <"$1" 2>/dev/null | LC_ALL=C awk '
+              /^HTTP\// { v = "" }
+              tolower($0) ~ /^cf-ray:/ { sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); v = $0 }
+              END { if (v !~ /^[A-Za-z0-9-]+$/ || length(v) > 64) v = ""; print v }')" || ray=''
+            if [[ -z "${ray}" ]]; then
+              re='ray id:?[[:space:]]*(<[^>]*>[[:space:]]*)*([0-9a-f]{16})([^0-9a-f]|$)'
+              if [[ "${page}" =~ ${re} ]]; then ray="${BASH_REMATCH[2]}"; fi
+            fi
+            if [[ -n "${code}" && -n "${ray}" ]]; then
+              printf 'Cloudflare Error %s, Ray ID %s' "${code}" "${ray}"
+            elif [[ -n "${code}" ]]; then
+              printf 'Cloudflare Error %s' "${code}"
+            elif [[ -n "${ray}" ]]; then
+              printf 'no Cloudflare error code, Ray ID %s' "${ray}"
+            else
+              printf 'no Cloudflare error code or Ray ID'
+            fi
           }
 
           # b64url_decode VALUE decodes unpadded base64url to stdout.
@@ -221,13 +285,20 @@ jobs:
             exit 0
           fi
 
-          # Record the HSTS value of the mint's health response. A failed
-          # request leaves it empty, which the suite's HSTS step reports.
-          if curl -sS --max-time 20 --retry 2 --retry-delay 2 -o /dev/null -D health-headers.txt \
-            "${MINT_URL%/}/health"; then
+          # Record the HTTP status and HSTS value of the mint's health
+          # response, and summarize it when it is an HTML page. A failed
+          # request leaves them empty, which the suite's HSTS step reports.
+          if health_status="$(curl -sS --max-time 20 --retry 2 --retry-delay 2 -o health-body.txt -D health-headers.txt \
+            -w '%{http_code}' "${MINT_URL%/}/health")"; then
             hsts_health="$(hsts_value health-headers.txt)"
+            health_html="$(html_error health-headers.txt health-body.txt)"
+          else
+            # curl prints a status even when the transfer then fails; a
+            # response that never completed has no status to report.
+            health_status=''
           fi
-          rm -f health-headers.txt
+          [[ "${health_status}" =~ ^[1-5][0-9][0-9]$ ]] || health_status=''
+          rm -f health-headers.txt health-body.txt
 
           if ! oidc_response="$(curl -sS --fail --retry 3 --retry-delay 2 --retry-all-errors \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
@@ -269,8 +340,12 @@ jobs:
             exit 0
           fi
           hsts_token="$(hsts_value mint-headers.txt)"
+          token_html="$(html_error mint-headers.txt mint-response.json)"
           rm -f mint-headers.txt
           message="$(jq -r '.error // empty' mint-response.json 2>/dev/null || true)"
+          if [[ -z "${message}" && -n "${token_html}" ]]; then
+            message="HTML error page (${token_html})"
+          fi
 
           case "${status}" in
             200)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -260,9 +261,10 @@ func TestNewJiraTrackerClient_EscapesMaskedToken(t *testing.T) {
 // (cloud ID discovery) and the API gateway. It records the Authorization
 // header of each gateway request.
 type jiraGatewayServer struct {
-	srv  *httptest.Server
-	mu   sync.Mutex
-	auth []string
+	srv        *httptest.Server
+	mu         sync.Mutex
+	auth       []string
+	tenantHits atomic.Int32
 }
 
 const testCloudID = "11111111-2222-3333-4444-555555555555"
@@ -272,6 +274,7 @@ func newJiraGatewayServer(t *testing.T) *jiraGatewayServer {
 	g := &jiraGatewayServer{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/site/_edge/tenant_info", func(w http.ResponseWriter, r *http.Request) {
+		g.tenantHits.Add(1)
 		_, _ = w.Write([]byte(`{"cloudId":"` + testCloudID + `"}`))
 	})
 	mux.HandleFunc("/gw/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-7", func(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +318,73 @@ func TestNewConfiguredTrackerClient_JiraUsesGatewayAuth(t *testing.T) {
 
 			require.Len(t, g.auth, 1)
 			assert.True(t, strings.HasPrefix(g.auth[0], tt.wantPrefix), "Authorization %q, want prefix %q", g.auth[0], tt.wantPrefix)
+		})
+	}
+}
+
+// TestNewConfiguredTrackerClient_JiraReusesExportedAPIURL checks that a
+// client started under fullsend run (a post-script) takes the cloud ID from
+// the JIRA_API_URL the run exported for the same site and gateway, and
+// makes no tenant_info request; any other value is ignored and the cloud
+// ID is discovered.
+func TestNewConfiguredTrackerClient_JiraReusesExportedAPIURL(t *testing.T) {
+	tests := []struct {
+		name           string
+		baseURL        func(g *jiraGatewayServer) string
+		apiURL         func(g *jiraGatewayServer) string
+		wantTenantHits int32
+	}{
+		{
+			name:           "exported for this site",
+			baseURL:        func(g *jiraGatewayServer) string { return g.srv.URL + "/site" },
+			apiURL:         func(g *jiraGatewayServer) string { return g.srv.URL + "/gw/ex/jira/" + testCloudID },
+			wantTenantHits: 0,
+		},
+		{
+			name:           "exported base URL with trailing slash",
+			baseURL:        func(g *jiraGatewayServer) string { return g.srv.URL + "/site/" },
+			apiURL:         func(g *jiraGatewayServer) string { return g.srv.URL + "/gw/ex/jira/" + testCloudID },
+			wantTenantHits: 0,
+		},
+		{
+			name:           "not exported",
+			baseURL:        func(*jiraGatewayServer) string { return "" },
+			apiURL:         func(*jiraGatewayServer) string { return "" },
+			wantTenantHits: 1,
+		},
+		{
+			name:           "exported for another site",
+			baseURL:        func(*jiraGatewayServer) string { return "https://other.atlassian.net" },
+			apiURL:         func(g *jiraGatewayServer) string { return g.srv.URL + "/gw/ex/jira/" + testCloudID },
+			wantTenantHits: 1,
+		},
+		{
+			name:           "exported under another gateway",
+			baseURL:        func(g *jiraGatewayServer) string { return g.srv.URL + "/site" },
+			apiURL:         func(*jiraGatewayServer) string { return "https://api.example.com/ex/jira/" + testCloudID },
+			wantTenantHits: 1,
+		},
+		{
+			name:           "invalid cloud ID",
+			baseURL:        func(g *jiraGatewayServer) string { return g.srv.URL + "/site" },
+			apiURL:         func(g *jiraGatewayServer) string { return g.srv.URL + "/gw/ex/jira/../../admin" },
+			wantTenantHits: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newJiraGatewayServer(t)
+			t.Setenv(jira.TokenEnvVar, "jira-token")
+			t.Setenv(jira.EmailEnvVar, "")
+			t.Setenv(envJiraBaseURL, tt.baseURL(g))
+			t.Setenv(envJiraAPIURL, tt.apiURL(g))
+
+			tc, err := newConfiguredTrackerClient(trackerJira, "", "", parseTestConfig(t, g.config()))
+			require.NoError(t, err)
+			_, err = tc.GetIssue(context.Background(), "PROJ", 7)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantTenantHits, g.tenantHits.Load())
+			require.Len(t, g.auth, 1, "the request reaches the configured gateway")
 		})
 	}
 }
@@ -367,4 +437,34 @@ func TestNewConfiguredTrackerClient_JiraOAuthClientCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, g.auth, 1)
 	assert.Equal(t, "Bearer oauth-access", g.auth[0])
+}
+
+// TestNewJiraLiveClient_IgnoresExportedCloudID checks that the raw client
+// the jira grant commands build looks the cloud ID up for its own site,
+// even when JIRA_BASE_URL and JIRA_API_URL in the environment name that
+// site with another cloud ID. Only the tracker path reuses the exported
+// value; a stale JIRA_API_URL must not send a grant to another site.
+func TestNewJiraLiveClient_IgnoresExportedCloudID(t *testing.T) {
+	g := newJiraGatewayServer(t)
+	t.Setenv(jira.TokenEnvVar, "jira-token")
+	t.Setenv(jira.EmailEnvVar, "admin@example.com")
+	t.Setenv(envJiraBaseURL, g.srv.URL+"/site")
+	t.Setenv(envJiraAPIURL, g.srv.URL+"/gw/ex/jira/99999999-8888-7777-6666-555555555555")
+
+	conn := config.ResolvedConnection{
+		Name:    config.ConnectionKindJira,
+		Kind:    config.ConnectionKindJira,
+		BaseURL: g.srv.URL + "/site",
+		APIURL:  g.srv.URL + "/gw",
+		Origin:  config.EntryExplicit,
+	}
+	require.NotEmpty(t, exportedJiraCloudID(conn), "the environment offers a cloud ID for this site")
+
+	jc, err := newJiraLiveClient(conn)
+	require.NoError(t, err)
+	// The fake gateway serves no project property, so the call fails;
+	// what matters is that the cloud ID was discovered, not taken from
+	// the environment.
+	_, _ = jc.GetProjectProperty(context.Background(), "PROJ", "fullsend.grants")
+	assert.Equal(t, int32(1), g.tenantHits.Load(), "the cloud ID is looked up for the --jira-url site")
 }

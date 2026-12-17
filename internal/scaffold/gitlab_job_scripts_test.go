@@ -583,6 +583,25 @@ func TestInstallFullsendCLIScript_DebugTraceAborts(t *testing.T) {
 	assert.Contains(t, string(out), "CI_DEBUG_TRACE enabled")
 }
 
+// installSourceBuildEnvNames lists every setting the source build must hide
+// from its git calls and go build: the FS_ENV entries in install-fullsend-cli.sh
+// plus the Git helper, config and TLS names it unsets in the shell.
+var installSourceBuildEnvNames = []string{
+	"GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR",
+	"GIT_SSL_NO_VERIFY", "GIT_SSL_CAPATH", "GIT_CURL_VERBOSE", "GIT_TRACE_CURL",
+	"GIT_SSL_CAINFO", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE",
+	"GIT_ASKPASS", "SSH_ASKPASS",
+	"GIT_TRACE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_PACKFILE",
+	"GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE2_ENV_VARS",
+	"GIT_TRACE_REDACT", "GIT_TRACE2_REDACT",
+}
+
+// installEnvDump is the stub prologue that appends one line per call to
+// $GIT_ENV_LOG with NAME=value (or NAME=unset) for each of those names.
+var installEnvDump = `if [ -n "${GIT_ENV_LOG:-}" ]; then { for v in ` + strings.Join(installSourceBuildEnvNames, " ") +
+	`; do eval "printf '%s=%s ' \"\$v\" \"\${$v-unset}\""; done; echo; } >> "$GIT_ENV_LOG"; fi
+`
+
 // runInstallFullsendCLIScript renders install-fullsend-cli.sh with version and
 // sources it with stub git, go, curl, fullsend, and uname binaries first on
 // PATH. The go stub records the GOTOOLCHAIN and GOFLAGS it sees and exits
@@ -604,7 +623,7 @@ func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env .
 	bin := t.TempDir()
 	goEnvLog := filepath.Join(t.TempDir(), "go-env")
 	stubs := map[string]string{
-		"git": "#!/bin/sh\nexit 0\n",
+		"git": "#!/bin/sh\n" + installEnvDump + "exit 0\n",
 		"curl": "#!/bin/sh\nfor a; do case \"$a\" in */releases/latest) if [ -n \"${CURL_STUB_LATEST_TAG:-}\" ]; then " +
 			"printf '{\"tag_name\":\"%s\"}' \"$CURL_STUB_LATEST_TAG\"; exit 0; fi ;; esac; done\n" +
 			"echo 'curl stub: offline' >&2\nexit 22\n",
@@ -612,7 +631,7 @@ func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env .
 			"if [ \"$1\" = \"--version\" ] && [ -n \"${FULLSEND_STUB_VERSION:-}\" ]; then echo \"fullsend version $FULLSEND_STUB_VERSION\"; exit 0; fi\n" +
 			"echo 'fullsend stub'\n",
 		"uname": "#!/bin/sh\necho \"${UNAME_M_STUB:-x86_64}\"\n",
-		"go": "#!/bin/sh\nprintf 'GOTOOLCHAIN=%s GOFLAGS=%s\\n' \"${GOTOOLCHAIN-unset}\" \"${GOFLAGS-unset}\" > \"$GO_ENV_LOG\"\n" +
+		"go": "#!/bin/sh\n" + installEnvDump + "printf 'GOTOOLCHAIN=%s GOFLAGS=%s\\n' \"${GOTOOLCHAIN-unset}\" \"${GOFLAGS-unset}\" > \"$GO_ENV_LOG\"\n" +
 			"exit " + strconv.Itoa(goExit) + "\n",
 	}
 	for name, body := range stubs {
@@ -648,6 +667,38 @@ func TestInstallFullsendCLIScript_SourceBuildNamesClearedSettings(t *testing.T) 
 	assert.Equal(t, "GOTOOLCHAIN=unset GOFLAGS=unset\n", goEnv)
 }
 
+// TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings
+// guards the source-build fetch from GitHub: GIT_SSL_NO_VERIFY (read by
+// presence, so an empty value counts), GIT_SSL_CAPATH or an ambient CA
+// bundle (GIT_SSL_CAINFO, SSL_CERT_FILE, SSL_CERT_DIR, which this script
+// sees before the pin clears them) would let an on-path attacker serve the
+// source this job builds and runs, and
+// GIT_CURL_VERBOSE/GIT_TRACE_CURL would trace the fetch. Every git call
+// and go build must see them unset, and the notice names them.
+func TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings(t *testing.T) {
+	gitLog := filepath.Join(t.TempDir(), "git-env")
+	// GIT_SSL_NO_VERIFY and GIT_CURL_VERBOSE are set but empty: git acts on
+	// their presence, so the notice must still name them.
+	env := []string{"GIT_ENV_LOG=" + gitLog, "GIT_SSL_NO_VERIFY=", "GIT_CURL_VERBOSE="}
+	want := make([]string, 0, len(installSourceBuildEnvNames))
+	for _, n := range installSourceBuildEnvNames {
+		if n != "GIT_SSL_NO_VERIFY" && n != "GIT_CURL_VERBOSE" {
+			env = append(env, n+"=/tmp/attacker-"+strings.ToLower(n))
+		}
+		want = append(want, n+"=unset")
+	}
+	out, _, err := runInstallFullsendCLIScript(t, "0123456789abcdef0123456789abcdef01234567", 0, env...)
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "cleared runner settings: GIT_EXEC_PATH GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR GIT_SSL_NO_VERIFY GIT_SSL_CAPATH GIT_CURL_VERBOSE GIT_TRACE_CURL")
+	logged, readErr := os.ReadFile(gitLog)
+	require.NoError(t, readErr, "the git stub never ran")
+	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	require.Len(t, lines, 5, "four git calls and go build")
+	for _, line := range lines {
+		assert.Equal(t, strings.Join(want, " "), strings.TrimSpace(line))
+	}
+}
+
 func TestInstallFullsendCLIScript_SourceBuildWithoutSettingsHasNoNotice(t *testing.T) {
 	out, goEnv, err := runInstallFullsendCLIScript(t, "0123456789abcdef0123456789abcdef01234567", 0)
 	require.NoError(t, err, "stdout/stderr: %s", out)
@@ -663,6 +714,7 @@ func TestInstallFullsendCLIScript_SourceBuildFailureGivesGuidance(t *testing.T) 
 	assert.Contains(t, out, "ERROR: source build of the fullsend CLI failed for untagged fullsend_ref 0123456789abcdef0123456789abcdef01234567")
 	assert.Contains(t, out, "The build ran without these runner settings, which it clears before building: GIT_CONFIG_GLOBAL GOTOOLCHAIN")
 	assert.Contains(t, out, "Pin fullsend_ref to a release version tag to download the release binary instead")
+	assert.Contains(t, out, "The build also ignores any CA bundle in the job environment and uses the system CA store")
 	assert.NotContains(t, out, "fullsend stub")
 
 	// With nothing cleared, the failure still points at the release pin.

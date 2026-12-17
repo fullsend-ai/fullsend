@@ -639,6 +639,13 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 		"__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabAgentRunnerTags(manifest)),
 		"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabControlRunnerTags(manifest)),
 	).Replace(string(shipped)))
+	// The installer merges gitlab.control_runner_variables into the control
+	// jobs' variables: block, so compare against the same rendering.
+	renderedVars, err := scaffold.RenderControlRunnerVariables(job.templatePath, string(shipped), gitlabControlRunnerVariables(manifest))
+	if err != nil {
+		return "could not verify the shipped " + job.templatePath + " " + job.label + " contract: " + err.Error()
+	}
+	shipped = []byte(renderedVars)
 	// The installer also renders the runner image tag from fullsend_ref
 	// (#8865). The tag only selects which Fullsend-published runner image
 	// runs the job, and the gate does not know the effective ref, so it
@@ -648,12 +655,17 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 	// Fullsend, and a tag that no longer matches fullsend_ref is reported
 	// as content drift by `repos status` and repaired by `repos install`.
 	// A committed image whose tag is not one of those forms, including the
-	// unrendered placeholder, cannot run and so defers activation.
+	// unrendered placeholder, cannot run and so defers activation. Control
+	// jobs run the image scaffold.ControlImageRef selects for that tag and
+	// the manifest's runner tags, as the installer renders it. The runner
+	// image is also accepted for control jobs as a legacy form (see below).
 	tag, ok := gitlabCommittedRunnerImageTag(committed, job.jobName)
 	if !ok {
 		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 	}
-	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag))
+	controlOnAgentRunners := scaffold.ControlJobsOnAgentRunners(gitlabAgentRunnerTags(manifest), gitlabControlRunnerTags(manifest))
+	shippedUnrenderedImage := shipped
+	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag, controlOnAgentRunners))
 	if job.templatePath == fullsendAgentTemplatePath {
 		// The installer also renders config.inference.wif_audience into the
 		// agent job's id_tokens audience. The audience only selects which
@@ -666,10 +678,21 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 			}
 		}
 	}
-	if !gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
-		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
+	if gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
+		return ""
 	}
-	return ""
+	// A control job committed before the control image existed, or fetched
+	// for a pin that predates it, runs the runner image. That is a
+	// compatible legacy form (`repos status` still reports it as drift until
+	// `repos install` re-renders it), so accept it when the rest of the job
+	// matches the shipped scaffold.
+	if job.templatePath != fullsendAgentTemplatePath && !controlOnAgentRunners {
+		legacy := []byte(scaffold.RenderRunnerImageTag(string(shippedUnrenderedImage), tag, true))
+		if gitlabJobRunsShippedScript(committed, legacy, job.jobName) {
+			return ""
+		}
+	}
+	return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 }
 
 // gitlabCommittedAgentAudience returns the literal FULLSEND_ID_TOKEN audience
@@ -700,9 +723,12 @@ func gitlabCommittedAgentAudience(committed []byte, jobName string) (string, boo
 }
 
 // gitlabCommittedRunnerImageTag returns the tag of the committed job's
-// image when it is a literal scaffold.RunnerImageRepository reference with
-// a tag the installer renders (scaffold.IsRunnerImageTag). ok is false for
-// any other image or one that cannot be read as a literal scalar.
+// image when it is a literal scaffold.RunnerImageRepository or
+// scaffold.ControlImageRepository reference with a tag the installer renders
+// (scaffold.IsRunnerImageTag). ok is false for any other image or one that
+// cannot be read as a literal scalar. Which of the two repositories a job
+// may run is not decided here: the caller renders the tag into the shipped
+// job and compares the whole job, image included.
 func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bool) {
 	job, ok := gitlabJobNode(committed, jobName)
 	if !ok {
@@ -722,6 +748,9 @@ func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bo
 		return "", false
 	}
 	tag, found := strings.CutPrefix(name, scaffold.RunnerImageRepository+":")
+	if !found {
+		tag, found = strings.CutPrefix(name, scaffold.ControlImageRepository+":")
+	}
 	if !found || !scaffold.IsRunnerImageTag(tag) {
 		return "", false
 	}

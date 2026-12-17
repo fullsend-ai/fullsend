@@ -558,7 +558,7 @@ func resolveManifestPath(raw string, segs []pathSeg, unset bool) (*resolvedPath,
 // only apply to GitLab.
 var (
 	githubOnlyFields          = []string{"mint_url", "mint_mode", "app_set", "fullsend_repo"}
-	gitlabOnlyFields          = []string{"agent_runner_tags", "control_runner_tags", "runner_tags"}
+	gitlabOnlyFields          = []string{"agent_runner_tags", "control_runner_tags", "control_runner_variables", "runner_tags"}
 	gitlabOnlyRepoEntryFields = []string{"allow_insecure_pipeline_variables"}
 )
 

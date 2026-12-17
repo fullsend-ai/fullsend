@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"debug/elf"
@@ -16,7 +17,9 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +38,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/resolve"
+	"github.com/fullsend-ai/fullsend/internal/retry"
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/security"
@@ -231,8 +235,8 @@ func useFakeOpenshellProviders(t *testing.T) {
 // fakeSandboxBinary writes a minimal ELF header for the sandbox arch and
 // returns its path, to pass as runAgent's fullsendBinary in tests whose
 // run reaches bootstrapCommon. With no binary given, bootstrapCommon
-// copies, tars and gzips the running executable — the whole test binary,
-// tens of megabytes — which costs seconds per run.
+// archives and uploads the running executable — the whole test binary,
+// tens of megabytes.
 func fakeSandboxBinary(t *testing.T) string {
 	t.Helper()
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[sandboxArch()]
@@ -3198,7 +3202,7 @@ func TestRefreshOIDCToken_CancelledContext(t *testing.T) {
 
 	err := refreshOIDCToken(ctx, "nonexistent-sandbox", srv.URL, "bearer test-auth")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fetching OIDC token")
+	assert.Contains(t, err.Error(), "requesting OIDC token")
 }
 
 func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
@@ -3234,6 +3238,287 @@ func TestRunOIDCRefresh_TicksAndStops(t *testing.T) {
 	}
 
 	assert.GreaterOrEqual(t, calls.Load(), int32(2))
+}
+
+// setOIDCRefreshRetryForTest swaps in a fast retry policy for the duration
+// of the test. The policies tests pass have no Jitter, so the schedule is
+// the unjittered (maximum) one and stays deterministic.
+func setOIDCRefreshRetryForTest(t *testing.T, p retry.Policy) {
+	t.Helper()
+	origPolicy := oidcRefreshRetry
+	oidcRefreshRetry = p
+	t.Cleanup(func() { oidcRefreshRetry = origPolicy })
+}
+
+// statusThenOK serves the given statuses in order, then a valid token.
+func statusThenOK(t *testing.T, calls *atomic.Int32, statuses ...int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := int(calls.Add(1))
+		if n <= len(statuses) {
+			w.WriteHeader(statuses[n-1])
+			return
+		}
+		fmt.Fprint(w, `{"value":"fresh-oidc-token-content"}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A transient 5xx or 429 is retried within the same refresh, and the
+// token is uploaded once the endpoint recovers (#9274).
+func TestRefreshOIDCTokenWithRetry_RecoversFromTransientStatus(t *testing.T) {
+	for _, status := range []int{http.StatusGatewayTimeout, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+			stubOpenshell(t, "exit 0")
+			var calls atomic.Int32
+			srv := statusThenOK(t, &calls, status)
+
+			var out bytes.Buffer
+			attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(&out))
+			require.NoError(t, err)
+			assert.Equal(t, 2, attempts)
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Contains(t, out.String(), "OIDC token refresh attempt 1 failed, retrying in")
+			assert.Contains(t, out.String(), fmt.Sprintf("HTTP %d", status))
+		})
+	}
+}
+
+// A non-retryable 4xx fails fast: exactly one request.
+func TestRefreshOIDCTokenWithRetry_DoesNotRetry4xx(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls, http.StatusUnauthorized, http.StatusUnauthorized)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "HTTP 401")
+	assert.NotContains(t, err.Error(), "giving up")
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A sandbox upload failure is not an endpoint problem and is not retried.
+func TestRefreshOIDCTokenWithRetry_DoesNotRetryUploadFailure(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "nonexistent-sandbox", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copying token to sandbox")
+	assert.Equal(t, 1, attempts)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// A persistent 503 stops at the attempt cap.
+func TestRefreshOIDCTokenWithRetry_StopsAtAttemptCap(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	var calls atomic.Int32
+	srv := statusThenOK(t, &calls, 503, 503, 503, 503, 503)
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "giving up after 3 attempts")
+	assert.Contains(t, err.Error(), "HTTP 503")
+	assert.Equal(t, 3, attempts)
+	assert.Equal(t, int32(3), calls.Load())
+}
+
+// A persistent 503 stops once the retry window has run out, even below
+// the attempt cap.
+func TestRefreshOIDCTokenWithRetry_StopsAtWindow(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 1000, BaseDelay: 10 * time.Millisecond, MaxDelay: 10 * time.Millisecond, Window: 50 * time.Millisecond})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	attempts, err := refreshOIDCTokenWithRetry(context.Background(), "sb", srv.URL, "bearer test-auth", ui.New(io.Discard))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "giving up after")
+	assert.Greater(t, attempts, 1)
+	assert.Less(t, attempts, 1000)
+}
+
+// A transport error (endpoint unreachable) is retryable.
+func TestRefreshOIDCToken_TransportErrorIsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	addr := srv.URL
+	srv.Close()
+
+	err := refreshOIDCToken(context.Background(), "sb", addr, "bearer test-auth")
+	require.Error(t, err)
+	assert.True(t, retry.IsRetryable(err), "transport error should be retryable: %v", err)
+}
+
+// Cancelling the context during a backoff returns promptly.
+func TestRefreshOIDCTokenWithRetry_CancelDuringBackoff(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Minute, MaxDelay: time.Minute, Window: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := refreshOIDCTokenWithRetry(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
+		done <- err
+	}()
+	// Cancel only once the retry warning shows the call is in its backoff;
+	// cancelling from the handler could land mid-request and return the 502.
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "retrying in")
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("refreshOIDCTokenWithRetry did not return after the context was cancelled")
+	}
+}
+
+// The background refresher retries a 504 within the same tick rather than
+// waiting a full interval, and logs the recovery (#9274).
+func TestRunOIDCRefresh_RetriesWithinTick(t *testing.T) {
+	setOIDCRefreshRetryForTest(t, retry.Policy{MaxAttempts: 6, BaseDelay: time.Millisecond, MaxDelay: 4 * time.Millisecond, Window: 5 * time.Second})
+	stubOpenshell(t, "exit 0")
+	origInterval, origJitter := oidcRefreshInterval, oidcRefreshJitter
+	oidcRefreshInterval, oidcRefreshJitter = time.Second, 0
+	t.Cleanup(func() { oidcRefreshInterval, oidcRefreshJitter = origInterval, origJitter })
+
+	var mu sync.Mutex
+	var times []time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		n := len(times)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		fmt.Fprint(w, `{"value":"fresh-oidc-token-content"}`)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out syncBuffer
+	finished := make(chan struct{})
+	go func() {
+		runOIDCRefresh(ctx, "sb", srv.URL, "bearer test-auth", ui.New(&out))
+		close(finished)
+	}()
+
+	// Cancel only after the recovery message is written, so the cancel cannot
+	// race the successful response being read.
+	require.Eventually(t, func() bool {
+		return strings.Contains(out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
+	}, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	<-finished
+
+	mu.Lock()
+	gap := times[1].Sub(times[0])
+	mu.Unlock()
+	assert.Less(t, gap, oidcRefreshInterval/2, "retry should land within the same tick")
+	assert.Contains(t, out.String(), "OIDC token refreshed (refresh recovered after 2 attempts)")
+}
+
+func TestOIDCRefreshRetry_NextDelay(t *testing.T) {
+	p := retry.Policy{MaxAttempts: 6, BaseDelay: 2 * time.Second, MaxDelay: 32 * time.Second, Window: 60 * time.Second}
+
+	// Maximum jitter: the full exponential schedule.
+	p.Jitter = func(d time.Duration) time.Duration { return d }
+	for attempts, want := range map[int]time.Duration{1: 2 * time.Second, 2: 4 * time.Second, 3: 8 * time.Second, 4: 16 * time.Second, 5: 32 * time.Second, 9: 32 * time.Second} {
+		got, ok := p.NextDelay(attempts, 0)
+		require.True(t, ok)
+		assert.Equal(t, want, got, "attempts=%d", attempts)
+	}
+
+	// Minimum jitter: half the delay.
+	p.Jitter = func(d time.Duration) time.Duration { return d / 2 }
+	got, ok := p.NextDelay(3, 0)
+	require.True(t, ok)
+	assert.Equal(t, 4*time.Second, got)
+
+	// Shortened to end at the window, then exhausted.
+	p.Jitter = func(d time.Duration) time.Duration { return d }
+	got, ok = p.NextDelay(5, 50*time.Second)
+	require.True(t, ok)
+	assert.Equal(t, 10*time.Second, got)
+	_, ok = p.NextDelay(2, 60*time.Second)
+	assert.False(t, ok)
+}
+
+// The window, not the attempt cap, must end retries at every jitter, so an
+// endpoint that recovers just before the window closes is still caught
+// (#9274). This steps the production policy through its backoffs on a
+// virtual clock with instant failures, at minimum, mid and maximum jitter.
+func TestOIDCRefreshRetry_WindowEndsRetriesAtAnyJitter(t *testing.T) {
+	p := oidcRefreshRetry
+	require.NotNil(t, p.Jitter, "the production refresh policy must jitter its retries (#10189)")
+	// Recovery just before the window closes.
+	const recoversAt = 55 * time.Second
+
+	for name, jitter := range map[string]func(time.Duration) time.Duration{
+		"min": func(d time.Duration) time.Duration { return d / 2 },
+		"mid": func(d time.Duration) time.Duration { return d * 3 / 4 },
+		"max": func(d time.Duration) time.Duration { return d },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.Jitter = jitter
+			var elapsed time.Duration
+			attempts := 1 // the first attempt, at 0s
+			for attempts < max(p.MaxAttempts, 1) {
+				delay, ok := p.NextDelay(attempts, elapsed)
+				if !ok {
+					break
+				}
+				elapsed += delay
+				attempts++
+			}
+			assert.Equal(t, p.Window, elapsed,
+				"the last attempt should start at the window boundary, not be cut off by the attempt cap (attempts=%d)", attempts)
+			assert.Less(t, attempts, p.MaxAttempts+1)
+			assert.GreaterOrEqual(t, elapsed, recoversAt,
+				"an endpoint recovering at %s must be retried afterwards", recoversAt)
+		})
+	}
+}
+
+func TestNextOIDCRefreshWait(t *testing.T) {
+	origInterval, origJitterMax, origJitter := oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn
+	t.Cleanup(func() {
+		oidcRefreshInterval, oidcRefreshJitter, oidcRefreshJitterFn = origInterval, origJitterMax, origJitter
+	})
+	oidcRefreshInterval, oidcRefreshJitter = 4*time.Minute, 30*time.Second
+
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
+	assert.Equal(t, 3*time.Minute+30*time.Second, nextOIDCRefreshWait())
+	oidcRefreshJitterFn = func(time.Duration) time.Duration { return 0 }
+	assert.Equal(t, 4*time.Minute, nextOIDCRefreshWait())
+
+	// Jitter larger than half the interval is capped so the wait stays positive.
+	oidcRefreshInterval = 40 * time.Second
+	oidcRefreshJitterFn = func(max time.Duration) time.Duration { return max }
+	assert.Equal(t, 20*time.Second, nextOIDCRefreshWait())
+
+	// The real jitter stays within [0, max].
+	oidcRefreshJitterFn = origJitter
+	assert.Equal(t, time.Duration(0), oidcRefreshJitterFn(0))
+	for range 20 {
+		j := oidcRefreshJitterFn(time.Second)
+		assert.GreaterOrEqual(t, j, time.Duration(0))
+		assert.LessOrEqual(t, j, time.Second)
+	}
 }
 
 func TestRunHeartbeat_SingleNoticeOnCompletion(t *testing.T) {
@@ -4746,10 +5031,10 @@ func TestBootstrapEnv_IncludesFetchServiceVars(t *testing.T) {
 
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil, fEnv)
 
-	// Expected to fail at sandbox.UploadFile — we just verify the fetch
+	// Expected to fail at sandbox.UploadFiles — we just verify the fetch
 	// env var code path was reached (coverage) and the error is from upload.
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
@@ -4758,7 +5043,7 @@ func TestBootstrapEnv_SkipsFetchVarsWhenEmpty(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaPrecedence(t *testing.T) {
@@ -4804,7 +5089,7 @@ func TestBootstrapEnv_SchemaUploadFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "uploading output schema "+schemaFile)
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 	assert.Contains(t, err.Error(), "Git filtering selected no files")
 }
 
@@ -4840,12 +5125,16 @@ func TestBootstrapEnv_SchemaUploadExportsEnv(t *testing.T) {
 	assert.True(t, exported, "FULLSEND_OUTPUT_SCHEMA should be exported in the uploaded .env")
 }
 
-// Failing to create the schema directory in the sandbox is also an error.
-func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
+// Failing to extract the archive in the sandbox is also an error.
+func TestBootstrapEnv_ExtractFailureIsError(t *testing.T) {
 	schemaFile := filepath.Join(t.TempDir(), "schema.json")
 	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o644))
-	// No openshell on PATH: the mkdir exec cannot start.
-	t.Setenv("PATH", t.TempDir())
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$2\" = \"exec\" ]; then echo 'tar: boom' >&2; exit 2; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
 
 	h := &harness.Harness{
 		Agent:          "agents/test.md",
@@ -4854,7 +5143,65 @@ func TestBootstrapEnv_SchemaMkdirFailureIsError(t *testing.T) {
 	err := bootstrapEnv("test-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "creating .fullsend dir for output schema")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
+	assert.Contains(t, err.Error(), "tar: boom")
+}
+
+// The .env and the output schema go up in one archive with one extraction
+// and land at their usual paths: the .env with the mode of the temp file it
+// used to be staged in, the schema with its source file's mode.
+func TestBootstrapEnv_EnvAndSchemaInOneUpload(t *testing.T) {
+	schemaFile := filepath.Join(t.TempDir(), "schema.json")
+	require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o640))
+
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	captured := filepath.Join(t.TempDir(), "upload.tar")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> " + shellQuoteForTest(logPath) + "\n" +
+		"if [ \"$2\" = upload ]; then cp -- \"$5\" " + shellQuoteForTest(captured) + "; fi\n" +
+		"exit 0\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+
+	h := &harness.Harness{
+		Agent:          "agents/test.md",
+		ValidationLoop: &harness.ValidationLoop{Script: "scripts/validate.sh", Schema: schemaFile},
+	}
+	require.NoError(t, bootstrapEnv("test-sandbox", "/workspace/repo", h, nil))
+
+	logBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	log := string(logBytes)
+	assert.Equal(t, 1, strings.Count(log, "sandbox upload "), "one upload for the schema and the .env")
+	assert.Equal(t, 1, strings.Count(log, "sandbox exec "), "one extraction and no mkdir")
+	assert.Contains(t, log, "'/sandbox/workspace/.env'")
+	assert.Contains(t, log, "'/sandbox/workspace/.fullsend/output-schema.json'")
+
+	f, err := os.Open(captured)
+	require.NoError(t, err)
+	defer f.Close()
+	tr := tar.NewReader(f)
+	type member struct {
+		mode int64
+		data string
+	}
+	members := map[string]member{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		data, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		members[hdr.Name] = member{mode: hdr.Mode, data: string(data)}
+	}
+	require.Len(t, members, 2)
+	assert.Equal(t, `{"type":"object"}`, members["f0"].data, "the schema comes first")
+	assert.Equal(t, int64(0o640), members["f0"].mode)
+	assert.Contains(t, members["f1"].data, "export FULLSEND_OUTPUT_SCHEMA=/sandbox/workspace/.fullsend/output-schema.json")
+	assert.Equal(t, int64(sandbox.StagedFileMode), members["f1"].mode)
 }
 
 func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
@@ -4868,7 +5215,7 @@ func TestBootstrapEnv_ValidationLoopSchemaFallback(t *testing.T) {
 	err := bootstrapEnv("nonexistent-sandbox", "/workspace/repo", h, nil)
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copying .env file to sandbox")
+	assert.Contains(t, err.Error(), "copying .env, output schema and host files to sandbox")
 }
 
 func TestExpandValidationLoopSchema(t *testing.T) {
