@@ -187,9 +187,10 @@ func TestInfraClassSetup404Exhaustion(t *testing.T) {
 	})
 }
 
-// TestInfraClassSetupGitHubTransient pins #9497: a `github setup`
-// subprocess that fails on a GitHub 5xx the client gave up on, or on an
-// HTTP/2 CANCEL stream reset, is infrastructure, in a single attempt.
+// TestInfraClassSetupGitHubTransient pins #9497 and #10324: a `github
+// setup` subprocess that fails on a GitHub 5xx the client gave up on, on
+// an HTTP/2 CANCEL stream reset, or on a 404 from git data or the
+// secrets public key, is infrastructure, in a single attempt.
 // Any other setup failure stays scenario, and the same texts outside
 // setup — or beside a scenario cause in a join — stay scenario too.
 func TestInfraClassSetupGitHubTransient(t *testing.T) {
@@ -212,8 +213,18 @@ func TestInfraClassSetupGitHubTransient(t *testing.T) {
 			wantClass:  behaviourfail.Infrastructure,
 			wantReason: "setup: github server error",
 		},
-		"404": {
-			cliOutput: "Error: committing scaffold files: create tree: github api: 404 Not Found",
+		"404 on create commit of a fresh repo": {
+			cliOutput:  "Error: committing scaffold files: create commit: github api: 404 Not Found",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on get public key of a fresh repo": {
+			cliOutput:  "Error: setting repo secret FULLSEND_GCP_WIF_PROVIDER: get public key: github api: 404 Not Found",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on another step": {
+			cliOutput: "Error: looking up app installation: github api: 404 Not Found",
 			wantClass: behaviourfail.Scenario,
 		},
 		"422 validation": {

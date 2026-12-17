@@ -21,12 +21,51 @@ var GCPServiceAccountEmailPattern = regexp.MustCompile(
 	`^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z0-9][a-z0-9.-]*[a-z0-9]\.iam\.gserviceaccount\.com$`,
 )
 
-// validateGCPServiceAccountEmail checks inference.service_account.
+// gcpServiceAccountDomainSuffix is the domain suffix of a project-scoped
+// Google service account email.
+const gcpServiceAccountDomainSuffix = ".iam.gserviceaccount.com"
+
+// validateGCPServiceAccountEmail checks inference.service_account against
+// GCPServiceAccountEmailPattern. A rejected value is reported as either not
+// shaped like <name>@<project>.iam.gserviceaccount.com or, when it has
+// that shape, as naming the rule its <name> or <project> part breaks.
 func validateGCPServiceAccountEmail(email string) error {
-	if !GCPServiceAccountEmailPattern.MatchString(email) {
+	if GCPServiceAccountEmailPattern.MatchString(email) {
+		return nil
+	}
+	name, domain, found := strings.Cut(email, "@")
+	project, hasSuffix := strings.CutSuffix(domain, gcpServiceAccountDomainSuffix)
+	if !found || name == "" || strings.Contains(domain, "@") || !hasSuffix || project == "" {
 		return fmt.Errorf("inference.service_account %q is not a full service account email (expected <name>@<project>.iam.gserviceaccount.com)", email)
 	}
-	return nil
+	reason := gcpServiceAccountNameProblem(name)
+	if reason == "" {
+		// The shape and <name> are valid, so the pattern rejected <project>.
+		reason = fmt.Sprintf("<project> %q must contain only lowercase letters, digits, dots, and hyphens, and start and end with a letter or digit", project)
+	}
+	return fmt.Errorf("inference.service_account %q is not a valid service account email: %s", email, reason)
+}
+
+// gcpServiceAccountNameProblem returns which Google service account ID
+// rule name breaks, or "" when it follows them all: 6-30 characters of
+// lowercase letters, digits, and hyphens, starting with a letter and not
+// ending with a hyphen.
+func gcpServiceAccountNameProblem(name string) string {
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return fmt.Sprintf("<name> %q must contain only lowercase letters, digits, and hyphens", name)
+		}
+	}
+	if name[0] < 'a' || name[0] > 'z' {
+		return fmt.Sprintf("<name> %q must start with a lowercase letter", name)
+	}
+	if strings.HasSuffix(name, "-") {
+		return fmt.Sprintf("<name> %q must not end with a hyphen", name)
+	}
+	if len(name) < 6 || len(name) > 30 {
+		return fmt.Sprintf("<name> %q must be 6-30 characters long (got %d)", name, len(name))
+	}
+	return ""
 }
 
 // validateWIFAudience checks inference.wif_audience: a non-empty single

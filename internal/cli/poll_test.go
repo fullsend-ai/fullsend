@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,6 +45,7 @@ func clearPollEnv(t *testing.T) {
 		"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL",
 		"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET",
 		"TRIGGER_PAYLOAD", "FULLSEND_DISPATCH_SECRET",
+		"GITHUB_SERVER_URL", "GITHUB_API_URL",
 	} {
 		t.Setenv(v, "")
 	}
@@ -133,7 +135,7 @@ model: opus
 image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
 trigger: |
   event.source.system == "jira"
-  && event.transition.kind == "comment_added"
+  && event.transition.kind == "label_changed"
 `), 0o644))
 	cfg := config.NewPerRepoConfig(nil, "acme/platform")
 	cfg.SetAgents([]config.AgentEntry{{Name: "code", Source: "harness/code.yaml"}})
@@ -141,17 +143,11 @@ trigger: |
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))
-	require.NoError(t, err)
-	ev, err := normevent.ParseJSON(raw)
-	require.NoError(t, err)
-	require.Equal(t, normevent.SystemJira, ev.Source.System)
-
 	// The other built-ins resolve with no trigger, so only code matches.
 	stubJiraBuiltins(t, map[string]string{})
 	m, err := newCELMatcher(context.Background(), dir)
 	require.NoError(t, err)
-	records, err := m.Match(context.Background(), ev)
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite))
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, "code", records[0].Agent)
@@ -236,7 +232,7 @@ func TestValidateJiraPollArgs(t *testing.T) {
 			if outputPath == "" && tc.wantOK {
 				outputPath = "dispatches.json"
 			}
-			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir)
+			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir, "")
 
 			if tc.wantOK {
 				require.NoError(t, err)
@@ -673,16 +669,29 @@ func TestCELMatcher_PerHarnessRoleThreshold(t *testing.T) {
 	}
 }
 
-func jiraLabelAddedEvent(role normevent.ActorRole) *normevent.Event {
-	return &normevent.Event{
-		Repo:   "acme/platform",
-		Source: normevent.Source{System: normevent.SystemJira, RawType: "changelog", RawAction: "updated"},
-		Entity: normevent.Entity{Kind: normevent.EntityWorkItem, ID: 10042, Key: "PROJ-123"},
-		Transition: normevent.Transition{
-			Kind:  normevent.TransitionLabelChanged,
-			Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"},
-		},
-		Actor: normevent.Actor{ID: "557058:abc", Kind: normevent.ActorHuman, Role: role},
+// jiraLabelAddedEvent returns the Jira poll adapter's label-added example
+// (jira-label-added.json) with label as the added label, both in the
+// transition and in the work item's labels, and role as the actor's role.
+func jiraLabelAddedEvent(t *testing.T, label string, role normevent.ActorRole) *normevent.Event {
+	t.Helper()
+	ev := loadExampleEvent(t, "jira-label-added.json")
+	i := slices.Index(ev.State.Labels, ev.Transition.Label.Name)
+	require.GreaterOrEqual(t, i, 0, "the example's labels include the added label")
+	ev.State.Labels[i] = label
+	ev.Transition.Label.Name = label
+	ev.Actor.Role = role
+	return ev
+}
+
+func TestJiraLabelAddedEvent_IsValid(t *testing.T) {
+	// The poller skips an event that fails validation before the matcher
+	// sees it, so the label-added events these tests match must be valid.
+	for _, role := range []normevent.ActorRole{normevent.RoleNone, normevent.RoleTriage, normevent.RoleWrite} {
+		ev := jiraLabelAddedEvent(t, "ready-to-code", role)
+		require.NoError(t, ev.Validate(), role)
+		assert.Equal(t, role, ev.Actor.Role)
+		assert.Equal(t, "ready-to-code", ev.Transition.Label.Name)
+		assert.Contains(t, ev.State.Labels, "ready-to-code")
 	}
 }
 
@@ -703,19 +712,19 @@ func TestCELMatcher_JiraLabelRule(t *testing.T) {
 	}
 
 	noEntry := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}}
-	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"no jira entry: the role threshold applies")
-	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleTriage)))
-	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleWrite)))
+	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)))
+	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite)))
 
 	editors := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira}}
-	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"jira entry with labels: jira_editors (default): any label author dispatches")
 
 	for _, labels := range []string{config.JiraLabelsAllowlist, config.JiraLabelsProjectRoles} {
 		m := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira, Labels: labels}}
-		assert.Empty(t, agents(m, jiraLabelAddedEvent(normevent.RoleNone)), labels)
-		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(normevent.RoleTriage)), labels)
+		assert.Empty(t, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)), labels)
+		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)), labels)
 	}
 }
 
@@ -841,7 +850,7 @@ authorization:
 	assert.Contains(t, logs.String(), "triage.accounts_from: TRIAGE_ACCOUNTS is unset or empty")
 
 	// With no jira entry both forges get the zero value: project roles for
-	// every event, as before the provider existed.
+	// every event but a comment.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
 `), 0o644))
 	m, err = newCELMatcher(context.Background(), dir)
@@ -926,4 +935,57 @@ func TestNewCELMatcher_RejectsAliasedMisspelledJiraKey(t *testing.T) {
 func TestJiraPollAuthorization_NilProvider(t *testing.T) {
 	assert.Equal(t, jirapoll.Authorization{}, jiraPollAuthorization(nil, noJiraEnv))
 	assert.False(t, jiraAuthOptions(nil).JiraLabelsByEditPermission)
+}
+
+func TestGitLabFixBotIterationCap(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  string
+		harness string // local harness file name under harness/, if any
+		want    int
+		wantWhy string
+	}{
+		{name: "no config uses the default cap", want: 0},
+		{name: "model override keeps the default cap", config: "agents:\n  - name: fix\n    model: opus\n", want: 0},
+		{name: "unrelated agent source keeps the default cap", config: "agents:\n  - source: harness/lint.yaml\n", want: 0},
+		{name: "local fix.yaml disables", harness: "fix.yaml", want: -1, wantWhy: "harness/fix.yaml"},
+		{name: "local fix.yml disables", harness: "fix.yml", want: -1, wantWhy: "harness/fix.yml"},
+		{name: "fix source disables", config: "agents:\n  - name: fix\n    source: harness/my-fix.yaml\n", want: -1, wantWhy: "config.yaml"},
+		{name: "fix harness block disables", config: "agents:\n  - name: fix\n    harness:\n      timeout_minutes: 30\n", want: -1, wantWhy: "config.yaml"},
+		{name: "unreadable config disables", config: "agents: [\n", want: -1, wantWhy: "config could not be loaded"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.config != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tt.config), 0o644))
+			}
+			if tt.harness != "" {
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", tt.harness), []byte("agent: agents/fix.md\n"), 0o644))
+			}
+			got, why := gitlabFixBotIterationCap(dir)
+			assert.Equal(t, tt.want, got)
+			if tt.wantWhy == "" {
+				assert.Empty(t, why)
+			} else {
+				assert.Contains(t, why, tt.wantWhy)
+			}
+		})
+	}
+}
+
+func TestLogGitLabFixBotIterationCap(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	assert.Equal(t, 0, logGitLabFixBotIterationCap(t.TempDir()))
+	assert.Empty(t, buf.String())
+
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "fix.yaml"), []byte("agent: agents/fix.md\n"), 0o644))
+	assert.Equal(t, -1, logGitLabFixBotIterationCap(dir))
+	assert.Contains(t, buf.String(), "not checked before dispatch")
 }

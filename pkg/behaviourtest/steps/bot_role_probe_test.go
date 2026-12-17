@@ -822,7 +822,7 @@ func TestCleanupScenario_DeletesBotRoleProbeHosts(t *testing.T) {
 			CreatedRepos: []string{"test-repo-07-mint-host", "test-repo-07", ""},
 		},
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scmDriver.deletedRepos, 1, "the leased repo and empty names are never deleted")
 	assert.Equal(t, deletedRepoRecord{owner: "org", repo: "test-repo-07-mint-host"}, scmDriver.deletedRepos[0])

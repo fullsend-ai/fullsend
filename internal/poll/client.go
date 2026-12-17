@@ -37,6 +37,11 @@ type GitLabClient interface {
 	// branch is pushed, so the versions reveal pushes to an open MR.
 	// Order is not significant: callers order versions by ID.
 	ListMergeRequestDiffVersions(ctx context.Context, owner, repo string, mrIID int) ([]MergeRequestDiffVersion, error)
+	// ListMergeRequestCommits returns the merge request's commits in the
+	// order the merge request commits API returns them. The fix stage's
+	// pre-dispatch iteration cap counts fix-agent commits in it, the same
+	// list run-agent-job.sh counts in the job.
+	ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]Commit, error)
 	// ListResourceLabelEvents MUST return events in ascending ID order
 	// (the poller iterates in reverse to find the most recent "add").
 	ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]ResourceLabelEvent, error)
@@ -74,6 +79,18 @@ type GitLabClient interface {
 	// CreateNoteAwardEmoji adds an emoji reaction. noteableType must be
 	// "Issue" or "MergeRequest" to select the correct API endpoint.
 	CreateNoteAwardEmoji(ctx context.Context, owner, repo string, noteableType string, noteableIID, noteID int, emoji string) error
+	// CreateMergeRequestNote posts a note on a merge request. The
+	// /fs-fix-stop control action uses it to confirm the label was applied.
+	CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error
+	// CreateIssueNote posts a note on an issue. The poller uses it to
+	// report an issue-targeted agent pipeline that failed before its job
+	// script ran (see reconcileAgentRuns).
+	CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error
+	// ListPipelineJobs returns every job of the given pipeline (the latest
+	// attempt of each, as the pipeline jobs API reports by default),
+	// exhausting pagination. The poller reads it to tell an agent pipeline
+	// that failed before its job script ran from one whose script ran.
+	ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]PipelineJob, error)
 	GetIssue(ctx context.Context, owner, repo string, issueIID int) (*Issue, error)
 	GetMergeRequest(ctx context.Context, owner, repo string, mrIID int) (*MergeRequest, error)
 	// GetMemberAccessLevel returns the access level for a project member.
@@ -81,6 +98,11 @@ type GitLabClient interface {
 	// include inherited (group-level) membership, not /members/:user_id
 	// which only returns direct members.
 	GetMemberAccessLevel(ctx context.Context, owner, repo string, userID int) (int, error)
+	// AddMergeRequestLabels atomically appends labels to a merge request,
+	// using GitLab's add_labels parameter. Applying a label the MR already
+	// carries is a no-op; a missing label is created when the credential
+	// may create labels, and is reported as an error otherwise.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, mrIID int, labels ...string) error
 	GetProjectPath(ctx context.Context, projectID int) (string, error)
 	// CreatePipelineWithInputs creates a new pipeline on the given ref
 	// using typed GitLab CI/CD pipeline inputs (spec:inputs) instead of
@@ -158,6 +180,24 @@ type MergeRequestDiffVersion struct {
 	ID            int       `json:"id"`
 	HeadCommitSHA string    `json:"head_commit_sha"`
 	CreatedAt     time.Time `json:"created_at"`
+}
+
+// Commit is a merge request commit as returned by the merge request
+// commits API. Only the fields the fix iteration count reads are kept.
+type Commit struct {
+	ID         string `json:"id"`
+	AuthorName string `json:"author_name"`
+}
+
+// PipelineJob is a pipeline job as returned by the pipeline jobs API.
+// Only the fields the agent-run retry check reads are kept. StartedAt is
+// nil for a job no runner ever started.
+type PipelineJob struct {
+	ID            int64      `json:"id"`
+	Name          string     `json:"name"`
+	Status        string     `json:"status"`
+	FailureReason string     `json:"failure_reason"`
+	StartedAt     *time.Time `json:"started_at"`
 }
 
 // UserRef is a minimal user reference from the GitLab API.

@@ -8,12 +8,25 @@ import (
 
 // JiraPollCallerPath is the repository path of the Fullsend-managed GitHub
 // Jira poll caller (#9109). `repos install` writes it while the effective
-// tracker.jira.poll.enabled is true and removes it otherwise.
+// Jira discovery is enabled (a Jira entity source with discovery enabled,
+// including tracker.jira.poll.enabled: true normalized in memory) and
+// removes it otherwise.
 const JiraPollCallerPath = ".github/workflows/fullsend-poll-jira.yml"
 
 // jiraPollCallerTemplate is the embedded template rendered to
-// JiraPollCallerPath.
+// JiraPollCallerPath for pins without the direct path: the poll returns the
+// cycle's records as one dispatch matrix.
 const jiraPollCallerTemplate = "templates/jira-poll-per-repo.yaml"
+
+// jiraPollDirectCallerTemplate is the template rendered instead when the
+// pin has the direct poll workflow and its record checker: the
+// poll sends each record back to the caller as a workflow_dispatch event,
+// and the run it starts checks the record and dispatches it (#9746).
+const jiraPollDirectCallerTemplate = "templates/jira-poll-direct-per-repo.yaml"
+
+// JiraPollDirectWorkflow is the reusable workflow that polls and sends
+// signed records directly to the GitHub caller.
+const JiraPollDirectWorkflow = "reusable-poll-jira-direct.yml"
 
 // JiraPollCallerMarker is the line that marks a workflow at
 // JiraPollCallerPath as Fullsend-managed. A file there without it is
@@ -52,6 +65,14 @@ func jiraPollSecretLine(name string) string {
 	return "      " + name + ": ${{ secrets." + name + " }}\n"
 }
 
+// JiraPollCallerMode selects the managed caller template.
+type JiraPollCallerMode string
+
+const (
+	JiraPollMatrix JiraPollCallerMode = "matrix"
+	JiraPollDirect JiraPollCallerMode = "direct"
+)
+
 // RenderJiraPollCaller renders the managed GitHub Jira poll caller. Its
 // reusable workflows are pinned to the upstream ref in opts; the caller
 // always references the upstream repository, so it does not depend on a
@@ -64,8 +85,17 @@ func jiraPollSecretLine(name string) string {
 // JiraAuthorizationSecrets the poll job receives; the others are omitted for
 // the same reason, so a caller whose config reads none of them is unchanged.
 // Any other name is ignored: the caller cannot forward it.
-func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string) ([]byte, error) {
-	raw, err := FullsendRepoFile(jiraPollCallerTemplate)
+func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured bool, authorizationSecrets []string, mode JiraPollCallerMode) ([]byte, error) {
+	var template string
+	switch mode {
+	case JiraPollMatrix:
+		template = jiraPollCallerTemplate
+	case JiraPollDirect:
+		template = jiraPollDirectCallerTemplate
+	default:
+		return nil, fmt.Errorf("unknown Jira poll caller mode %q", mode)
+	}
+	raw, err := FullsendRepoFile(template)
 	if err != nil {
 		return nil, fmt.Errorf("loading Jira poll caller template: %w", err)
 	}
@@ -96,9 +126,10 @@ func RenderJiraPollCaller(opts RenderOptions, emailConfigured, oauthConfigured b
 	upstream := opts
 	upstream.Vendored = false
 	out = strings.ReplaceAll(out, "__REUSABLE_WORKFLOW__", upstreamReusableWorkflowUses("reusable-poll-jira.yml", upstream))
+	out = strings.ReplaceAll(out, "__REUSABLE_DIRECT_POLL__", upstreamReusableWorkflowUses(JiraPollDirectWorkflow, upstream))
 	out = strings.ReplaceAll(out, "__REUSABLE_DISPATCH__", reusableDispatchUses(upstream))
 	out = strings.ReplaceAll(out, "__GH_RUNNER__", resolvedRunner(upstream))
-	return PrependManagedHeader(jiraPollCallerTemplate, []byte(out)), nil
+	return PrependManagedHeader(template, []byte(out)), nil
 }
 
 // IsManagedJiraPollCaller reports whether content is a Fullsend-managed Jira

@@ -1013,6 +1013,111 @@ func TestCheckoutMRSource_HTTPSForkSourceFetchesWithToken(t *testing.T) {
 	assertCheckedOutReviewedSource(t, env, out)
 }
 
+// TestCheckoutMRSource_IgnoresGitTraceCurlOnCredentialedFetch checks that
+// fullsend_git_fetch_mr_source clears GIT_CURL_VERBOSE, GIT_TRACE2_ENV_VARS
+// and SSLKEYLOGFILE and forces the trace targets off.
+// Ordinary project/group CI/CD variables of these names would otherwise
+// trace the credentialed fetch: GIT_CURL_VERBOSE (read by presence) or
+// GIT_TRACE_CURL with GIT_TRACE_REDACT=false print the Authorization
+// header, GIT_TRACE2_PERF with GIT_TRACE2_ENV_VARS prints the token
+// itself, and GIT_TRACE_PACKFILE writes the pack to the job log. No curl
+// trace, header, token, environment variable or pack may reach the job
+// output, and no TLS key log may be written. (The script's local git
+// calls may still emit trace2 timing lines; those carry no secret.)
+func TestCheckoutMRSource_IgnoresGitTraceCurlOnCredentialedFetch(t *testing.T) {
+	env := seedSameProjectOrigin(t)
+	reposRoot := env.serverRoot
+	const token = "***"
+	srv := startAuthedGitHTTPSServer(t, reposRoot, "oauth2", token)
+	env.serverRoot = srv.URL
+
+	keyLog := filepath.Join(t.TempDir(), "tls-keys.log")
+	resolveExtra, pathPrefix := stubResolveMRSource(t, env.sourceBranch, env.sourceSHA, env.sourceProjectPath)
+	out, err := runCheckoutScript(t, env, append([]string{
+		"FULLSEND_JOB_TOKEN=" + token,
+		"GIT_SSL_CAINFO=" + writeServerCAFile(t, srv),
+		"GIT_TRACE_CURL=1",
+		"GIT_CURL_VERBOSE=1",
+		"GIT_TRACE_REDACT=false",
+		"GIT_TRACE2_PERF=1",
+		"GIT_TRACE2_ENV_VARS=_FS_GIT_PASSWORD,FULLSEND_JOB_TOKEN",
+		"GIT_TRACE_PACKFILE=1",
+		"GIT_TRACE_PERFORMANCE=1",
+		"GIT_TRACE=1",
+		"GIT_TRACE_PACKET=1",
+		"GIT_TRACE2=1",
+		"GIT_TRACE2_EVENT=1",
+		"GIT_TRACE_SETUP=1",
+		"SSLKEYLOGFILE=" + keyLog,
+	}, resolveExtra...), pathPrefix)
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	assertCheckedOutReviewedSource(t, env, out)
+	// Only the script's own output counts: the harness's git calls after
+	// "Checked out MR source" inherit the hostile environment on purpose.
+	scriptOut, _, found := strings.Cut(out, "Checked out MR source")
+	require.True(t, found, "stdout/stderr: %s", out)
+	for _, marker := range []string{"== Info:", "<= Recv header", "=> Send header", "<= Recv data", "Authorization:", "def_param", "_FS_GIT_PASSWORD:", "PACK\x00", "git remote-http"} {
+		assert.NotContains(t, scriptOut, marker, "trace output reached the job log")
+	}
+	_, statErr := os.Stat(keyLog)
+	assert.True(t, os.IsNotExist(statErr), "SSLKEYLOGFILE must not reach curl: the TLS session keys were written to %s", keyLog)
+}
+
+// TestCheckoutMRSource_CredentialedFetchVerifiesTLS checks that
+// fullsend_git_fetch_mr_source keeps TLS verification on whatever the job
+// environment sets. git disables certificate verification whenever
+// GIT_SSL_NO_VERIFY is set, even to an empty string, and the environment
+// overrides -c http.sslVerify=true, so the credentialed fetch must reject a
+// server whose certificate is not trusted: the fixture's self-signed
+// httptest certificate without GIT_SSL_CAINFO. Each case sets the variable
+// differently in the ambient environment; none may turn verification off.
+func TestCheckoutMRSource_CredentialedFetchVerifiesTLS(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"unset", nil},
+		{"empty", []string{"GIT_SSL_NO_VERIFY="}},
+		{"true", []string{"GIT_SSL_NO_VERIFY=true"}},
+		{"capath", nil}, // GIT_SSL_CAPATH set below to a directory holding the server's CA
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := seedSameProjectOrigin(t)
+			reposRoot := env.serverRoot
+			const token = "***"
+			srv := startAuthedGitHTTPSServer(t, reposRoot, "oauth2", token)
+			env.serverRoot = srv.URL
+
+			resolveExtra, pathPrefix := stubResolveMRSource(t, env.sourceBranch, env.sourceSHA, env.sourceProjectPath)
+			extra := append([]string{"FULLSEND_JOB_TOKEN=" + token}, tc.env...)
+			if tc.name == "capath" {
+				extra = append(extra, "GIT_SSL_CAPATH="+hashedCADir(t, writeServerCAFile(t, srv)))
+			}
+			out, err := runCheckoutScript(t, env, append(extra, resolveExtra...), pathPrefix)
+			require.Error(t, err, "the credentialed fetch must reject an untrusted certificate; stdout/stderr: %s", out)
+			assert.Contains(t, strings.ToLower(out), "certificate", "the fetch must fail on certificate verification")
+			assert.NotContains(t, out, "Checked out MR source", "no checkout may follow a fetch from an unverified server")
+		})
+	}
+}
+
+// hashedCADir returns a directory that holds caPEM under its OpenSSL
+// subject-hash name, the layout GIT_SSL_CAPATH (CURLOPT_CAPATH) reads.
+func hashedCADir(t *testing.T, caPEM string) string {
+	t.Helper()
+	openssl, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skip("openssl not found; cannot build a GIT_SSL_CAPATH directory")
+	}
+	dir := t.TempDir()
+	hash, err := exec.Command(openssl, "x509", "-noout", "-subject_hash", "-in", caPEM).Output()
+	require.NoError(t, err)
+	data, err := os.ReadFile(caPEM)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, strings.TrimSpace(string(hash))+".0"), data, 0o644))
+	return dir
+}
+
 // TestCheckoutMRSource_HTTPSMissingJobTokenFailsClosed asserts that a
 // missing FULLSEND_JOB_TOKEN never fetches the MR source — it fails
 // closed before resolution or fetch, instead of falling back to an

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,11 @@ type mockClient struct {
 	mrVersions    map[int][]MergeRequestDiffVersion // keyed by MR IID
 	mrVersionsErr map[int]error
 
+	mrCommits    map[int][]Commit // keyed by MR IID
+	mrCommitsErr map[int]error
+	// mrCommitCalls counts ListMergeRequestCommits invocations.
+	mrCommitCalls int
+
 	events    []ProjectEvent
 	eventsErr error
 
@@ -139,9 +145,27 @@ type mockClient struct {
 	userBot     map[int]bool
 	userBotErr  map[int]error
 
-	projectPaths map[int]string // keyed by project ID
+	projectPaths   map[int]string // keyed by project ID
+	projectPathErr map[int]error  // keyed by project ID; overrides projectPaths
 
 	emojis []emojiCall
+
+	// mrLabels holds labels applied by AddMergeRequestLabels, keyed by MR IID.
+	mrLabels     map[int][]string
+	mrLabelCalls int
+	mrLabelErr   error
+	// postedMRNotes holds note bodies posted by CreateMergeRequestNote,
+	// keyed by MR IID.
+	postedMRNotes   map[int][]string
+	postedMRNoteErr error
+	// postedIssueNotes holds note bodies posted by CreateIssueNote, keyed by
+	// issue IID.
+	postedIssueNotes map[int][]string
+
+	// pipelineJobs is ListPipelineJobs' response per pipeline ID (none
+	// configured reads as no jobs); pipelineJobsErr fails it per ID.
+	pipelineJobs    map[int64][]PipelineJob
+	pipelineJobsErr map[int64]error
 
 	authenticatedUser string
 	authErr           error
@@ -150,6 +174,10 @@ type mockClient struct {
 	pipelineErr      error
 	pipelineCalls    []pipelineCall
 	pipelineErrAfter int // fail after N successful calls (0 = always fail if pipelineErr set)
+	// pipelineCreatedDespiteErr makes a failing pipeline creation still
+	// consume a pipeline ID, as when the forge created the pipeline and the
+	// response was lost.
+	pipelineCreatedDespiteErr bool
 	// onPipeline, when set, runs at the start of every pipeline creation
 	// (before the mock lock is taken) so a test can inject a concurrent
 	// writer's change between a validation/load and the later persist.
@@ -175,27 +203,33 @@ type mockClient struct {
 
 func newMockClient() *mockClient {
 	return &mockClient{
-		notes:          make(map[int][]Note),
-		noteErr:        make(map[int]error),
-		mrNotes:        make(map[int][]Note),
-		mrNoteErr:      make(map[int]error),
-		labelEvents:    make(map[int][]ResourceLabelEvent),
-		labelEventsErr: make(map[int]error),
-		files:          make(map[string]map[string][]byte),
-		pendingSign:    make(map[string]persistedPollState),
-		issue:          make(map[int]*Issue),
-		issueErr:       make(map[int]error),
-		mr:             make(map[int]*MergeRequest),
-		mrErr:          make(map[int]error),
-		mrVersions:     make(map[int][]MergeRequestDiffVersion),
-		mrVersionsErr:  make(map[int]error),
-		wrapperContent: typedWrapperFixture(),
-		memberLevel:    make(map[int]int),
-		memberErr:      make(map[int]error),
-		userBot:        make(map[int]bool),
-		userBotErr:     make(map[int]error),
-		projectPaths:   make(map[int]string),
-		branchGen:      make(map[string]int),
+		notes:            make(map[int][]Note),
+		noteErr:          make(map[int]error),
+		mrNotes:          make(map[int][]Note),
+		mrNoteErr:        make(map[int]error),
+		labelEvents:      make(map[int][]ResourceLabelEvent),
+		labelEventsErr:   make(map[int]error),
+		files:            make(map[string]map[string][]byte),
+		pendingSign:      make(map[string]persistedPollState),
+		issue:            make(map[int]*Issue),
+		issueErr:         make(map[int]error),
+		mr:               make(map[int]*MergeRequest),
+		mrErr:            make(map[int]error),
+		mrVersions:       make(map[int][]MergeRequestDiffVersion),
+		mrVersionsErr:    make(map[int]error),
+		wrapperContent:   typedWrapperFixture(),
+		memberLevel:      make(map[int]int),
+		memberErr:        make(map[int]error),
+		userBot:          make(map[int]bool),
+		userBotErr:       make(map[int]error),
+		projectPaths:     make(map[int]string),
+		projectPathErr:   make(map[int]error),
+		branchGen:        make(map[string]int),
+		mrLabels:         make(map[int][]string),
+		postedMRNotes:    make(map[int][]string),
+		postedIssueNotes: make(map[int][]string),
+		pipelineJobs:     make(map[int64][]PipelineJob),
+		pipelineJobsErr:  make(map[int64]error),
 	}
 }
 
@@ -258,6 +292,14 @@ func (m *mockClient) ListMergeRequestNotes(_ context.Context, _, _ string, mrIID
 	return m.mrNotes[mrIID], nil
 }
 
+func (m *mockClient) ListMergeRequestCommits(_ context.Context, _, _ string, mrIID int) ([]Commit, error) {
+	m.mrCommitCalls++
+	if err := m.mrCommitsErr[mrIID]; err != nil {
+		return nil, err
+	}
+	return m.mrCommits[mrIID], nil
+}
+
 func (m *mockClient) ListMergeRequestDiffVersions(_ context.Context, _, _ string, mrIID int) ([]MergeRequestDiffVersion, error) {
 	if err := m.mrVersionsErr[mrIID]; err != nil {
 		return nil, err
@@ -298,6 +340,7 @@ func (m *mockClient) setBranchState(branch string, s persistedPollState) {
 			LastPollAtFast:     s.LastPollAtFast,
 			DispatchedKeysFast: s.DispatchedKeysFast,
 			FailedKeysFast:     s.FailedKeysFast,
+			AgentRunsFast:      s.AgentRunsFast,
 		}
 	} else {
 		s = persistedPollState{
@@ -308,6 +351,7 @@ func (m *mockClient) setBranchState(branch string, s persistedPollState) {
 			PendingLabels:      s.PendingLabels,
 			LegacyMirrors:      s.LegacyMirrors,
 			IssueOpenCutoff:    s.IssueOpenCutoff,
+			AgentRunsFull:      s.AgentRunsFull,
 		}
 	}
 	m.mu.Lock()
@@ -353,7 +397,7 @@ func (m *mockClient) getBranchState(branch string) (persistedPollState, bool) {
 			if err := json.Unmarshal(data, &s); err != nil {
 				return persistedPollState{}, true
 			}
-			return decodeIssueOpenCutoff(decodeLegacyMirrors(decodePendingLabels(decodeReplayKeys(s)))), true
+			return decodePollStateWire(s), true
 		}
 	}
 	// Fall back to a seeded-but-not-yet-force-committed document (see
@@ -582,6 +626,65 @@ func (m *mockClient) CreateNoteAwardEmoji(_ context.Context, _, _, _ string, not
 	return nil
 }
 
+func (m *mockClient) AddMergeRequestLabels(_ context.Context, _, _ string, mrIID int, labels ...string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mrLabelErr != nil {
+		return m.mrLabelErr
+	}
+	m.mrLabelCalls++
+	for _, label := range labels {
+		if !slices.Contains(m.mrLabels[mrIID], label) {
+			m.mrLabels[mrIID] = append(m.mrLabels[mrIID], label)
+		}
+	}
+	// Mirror the label onto the stored merge request so a later poll cycle
+	// sees it in the MR state, as GitLab would.
+	addUnique := func(current []string) []string {
+		for _, label := range labels {
+			if !slices.Contains(current, label) {
+				current = append(current, label)
+			}
+		}
+		return current
+	}
+	if mr := m.mr[mrIID]; mr != nil {
+		mr.Labels = addUnique(mr.Labels)
+	}
+	for i := range m.mrs {
+		if m.mrs[i].IID == mrIID {
+			m.mrs[i].Labels = addUnique(m.mrs[i].Labels)
+		}
+	}
+	return nil
+}
+
+func (m *mockClient) CreateMergeRequestNote(_ context.Context, _, _ string, mrIID int, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.postedMRNoteErr != nil {
+		return m.postedMRNoteErr
+	}
+	m.postedMRNotes[mrIID] = append(m.postedMRNotes[mrIID], body)
+	return nil
+}
+
+func (m *mockClient) CreateIssueNote(_ context.Context, _, _ string, issueIID int, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.postedIssueNotes[issueIID] = append(m.postedIssueNotes[issueIID], body)
+	return nil
+}
+
+func (m *mockClient) ListPipelineJobs(_ context.Context, _, _ string, pipelineID int64) ([]PipelineJob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.pipelineJobsErr[pipelineID]; err != nil {
+		return nil, err
+	}
+	return m.pipelineJobs[pipelineID], nil
+}
+
 func (m *mockClient) GetIssue(_ context.Context, _, _ string, issueIID int) (*Issue, error) {
 	if err, ok := m.issueErr[issueIID]; ok && err != nil {
 		return nil, err
@@ -616,6 +719,9 @@ func (m *mockClient) GetMemberAccessLevel(_ context.Context, _, _ string, userID
 }
 
 func (m *mockClient) GetProjectPath(_ context.Context, projectID int) (string, error) {
+	if err := m.projectPathErr[projectID]; err != nil {
+		return "", err
+	}
 	path, ok := m.projectPaths[projectID]
 	if !ok {
 		return "", forge.ErrNotFound
@@ -702,6 +808,10 @@ func (m *mockClient) createPipelineWithInputs(owner, repo, ref, jobToken string,
 		JobToken:  jobToken,
 	})
 	if m.pipelineErr != nil && (m.pipelineErrAfter == 0 || len(m.pipelineCalls) > m.pipelineErrAfter) {
+		if m.pipelineCreatedDespiteErr {
+			// The forge created the pipeline, but the caller never got the answer.
+			m.pipelineCounter++
+		}
 		return 0, "", m.pipelineErr
 	}
 	m.pipelineCounter++

@@ -280,7 +280,7 @@ func setAgentTrigger(agents []config.AgentEntry, name, trigger string) {
 
 // RestoreRuntime puts the install-time runtime back. Exported so
 // CleanupScenario can call it during scenario teardown.
-func RestoreRuntime(w *world.World) error {
+func RestoreRuntime(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before runtime operations")
 	}
@@ -298,7 +298,7 @@ func RestoreRuntime(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: restore runtime", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: restore runtime", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil

@@ -13,7 +13,7 @@ import (
 )
 
 // Tests for ADR 0160: the poller skips candidates with nothing new since
-// their lastCheck before the random pick, and a look advances lastCheck to
+// their lastCheck before processing, and a look advances lastCheck to
 // at least the issue's updated value.
 
 // idleTestIssue is a search row for key with the given created and updated
@@ -34,15 +34,12 @@ func idleTestIssue(n int, created, updated time.Time) jira.Issue {
 	return issue
 }
 
-// addTriageComment adds a /fs-triage comment at t from a Developers member.
-func addTriageComment(mc *mockClient, key, id string, t time.Time) {
+// addTriageLabel adds changelog entry id at t in which a Developers member
+// adds a triage label. The label carries id, so entries at the same time
+// stay distinct events.
+func addTriageLabel(mc *mockClient, key, id string, t time.Time) {
 	mc.roleMembership = map[string]string{"dev-account": "Developers"}
-	mc.comments[key] = append(mc.comments[key], jira.Comment{
-		ID:      id,
-		Body:    "/fs-triage",
-		Created: t.Format(jiraTimeLayout),
-		Author:  jira.User{AccountID: "dev-account", AccountType: "atlassian"},
-	})
+	mc.changelog[key] = append(mc.changelog[key], labelAdd(id, jira.User{AccountID: "dev-account", AccountType: "atlassian"}, t, "triage-"+id))
 }
 
 func idleTestPoller(mc *mockClient, t *testing.T) *Poller {
@@ -80,7 +77,7 @@ func dispatchedKeys(p *Poller) []string {
 	return keys
 }
 
-// An idle candidate is dropped before the pick and costs no property write,
+// An idle candidate is dropped before processing and costs no property write,
 // no listing and no lastCheck write; the cycle line carries the active count.
 func TestRunSkipsIdleCandidates(t *testing.T) {
 	logs := captureLog(t)
@@ -91,13 +88,13 @@ func TestRunSkipsIdleCandidates(t *testing.T) {
 		setLastCheck(mc, key, "acme", "platform", now.Add(-30*time.Minute))
 		if n <= 3 {
 			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-			addTriageComment(mc, key, fmt.Sprintf("%d", 500+n), now.Add(-5*time.Minute))
+			addTriageLabel(mc, key, fmt.Sprintf("%d", 500+n), now.Add(-5*time.Minute))
 			continue
 		}
-		// Idle: updated at or before lastCheck. An old comment is listed
+		// Idle: updated at or before lastCheck. An old label add is listed
 		// if the issue is looked at.
 		mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-30*time.Minute-time.Duration(n)*time.Second)))
-		addTriageComment(mc, key, fmt.Sprintf("%d", 500+n), now.Add(-40*time.Minute))
+		addTriageLabel(mc, key, fmt.Sprintf("%d", 500+n), now.Add(-40*time.Minute))
 	}
 	// One idle issue's updated equals its lastCheck exactly.
 	mc.searchResult[3].Fields.Updated = now.Add(-30 * time.Minute).Format(jiraTimeLayout)
@@ -117,7 +114,7 @@ func TestRunSkipsIdleCandidates(t *testing.T) {
 				key, mc.listCommentsCalls[key], mc.listChangelogCalls[key], mc.propertySetCalls[key])
 		}
 	}
-	if want := "poll complete: 10 candidates, 3 active, 3 selected, 3 dispatches"; !strings.Contains(logs.String(), want) {
+	if want := "poll complete: 10 candidates, 3 active, 3 served, 3 dispatches"; !strings.Contains(logs.String(), want) {
 		t.Errorf("log lacks %q:\n%s", want, logs.String())
 	}
 }
@@ -207,7 +204,7 @@ func TestRunLogsOneClampLinePerCycle(t *testing.T) {
 			}
 		}
 		if c := strings.Count(logs.String(), "lastCheck for PROJ-3 is in the future"); c != 1 {
-			t.Errorf("per-issue future WARNING for the picked PROJ-3 logged %d times, want 1", c)
+			t.Errorf("per-issue future WARNING for the processed PROJ-3 logged %d times, want 1", c)
 		}
 	})
 
@@ -254,8 +251,8 @@ func TestRunInMarginChangeStaysActive(t *testing.T) {
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-2*time.Second))}
 	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-20*time.Minute))
-	addTriageComment(mc, "PROJ-1", "501", now.Add(-2*time.Second))
-	// The comment is 2 s before now, inside detectChanges' 10 s safety
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-2*time.Second))
+	// The label add is 2 s before now, inside detectChanges' 10 s safety
 	// margin, so cycle 1 must start within about 8 s of now for the
 	// checkpoint to land below it. The in-memory mock needs milliseconds.
 
@@ -267,7 +264,7 @@ func TestRunInMarginChangeStaysActive(t *testing.T) {
 		t.Fatalf("cycle 1 dispatched %d, want 1", len(p.dispatches))
 	}
 	if lc := storedLastCheckAt(t, mc, "PROJ-1"); !lc.Before(now.Add(-2 * time.Second)) {
-		t.Errorf("lastCheck %v not below the in-margin comment", lc)
+		t.Errorf("lastCheck %v not below the in-margin label add", lc)
 	}
 
 	p = idleTestPoller(mc, t)
@@ -275,7 +272,7 @@ func TestRunInMarginChangeStaysActive(t *testing.T) {
 		t.Fatalf("cycle 2: %v", err)
 	}
 	if len(p.dispatches) != 1 {
-		t.Errorf("cycle 2 dispatched %d, want the same comment again", len(p.dispatches))
+		t.Errorf("cycle 2 dispatched %d, want the same label add again", len(p.dispatches))
 	}
 }
 
@@ -285,7 +282,7 @@ func TestRunFirstLookOldActivityThenIdle(t *testing.T) {
 	old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, old, old)}
-	addTriageComment(mc, "PROJ-1", "501", old)
+	addTriageLabel(mc, "PROJ-1", "501", old)
 
 	p := idleTestPoller(mc, t)
 	if err := p.Run(context.Background()); err != nil {
@@ -363,9 +360,9 @@ func TestRunGarbageLastCheckTreatedAsUnset(t *testing.T) {
 	}
 }
 
-// A cycle whose every selected issue fails ends in an error. Here the one
+// A cycle whose every active issue fails ends in an error. Here the one
 // active issue's lastCheck cannot be read.
-func TestRunAllSelectedIssuesFailedFailsCycle(t *testing.T) {
+func TestRunAllActiveIssuesFailedFailsCycle(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Hour))}
@@ -373,7 +370,7 @@ func TestRunAllSelectedIssuesFailedFailsCycle(t *testing.T) {
 
 	p := idleTestPoller(mc, t)
 	err := p.Run(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "all 1 selected issues failed to process") {
+	if err == nil || !strings.Contains(err.Error(), "all 1 active issues failed to process") {
 		t.Fatalf("Run() error = %v, want the all-failed guard", err)
 	}
 	if len(p.dispatches) != 0 {
@@ -382,8 +379,10 @@ func TestRunAllSelectedIssuesFailedFailsCycle(t *testing.T) {
 }
 
 // Every row of the activity filter's decision table (ADR 0160, Decision
-// item 1): only an issue whose usable lastCheck is at or after its updated
-// value is dropped; every error and unset case keeps the issue.
+// item 1), with lastCheck taken from the search row (ADR 0085, Decision
+// item 2): only an issue whose usable lastCheck is at or after its updated
+// value is dropped; every error and unset case keeps the issue. The filter
+// reads no property itself.
 func TestFilterActiveDecision(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	key := lastCheckPropertyKey("acme", "platform")
@@ -394,13 +393,12 @@ func TestFilterActiveDecision(t *testing.T) {
 	elsewhere := time.FixedZone("UTC-5", -5*3600)
 	cases := []struct {
 		name    string
-		stored  json.RawMessage // nil: no property
-		readErr bool
+		stored  json.RawMessage // nil: the search returned no property
 		updated string
 		active  bool
 	}{
-		{name: "read fails", readErr: true, updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "not JSON", stored: json.RawMessage(`not json`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
+		{name: "not JSON, updated 3 days ago", stored: json.RawMessage(`not json`), updated: now.Add(-72 * time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "JSON but not a time", stored: json.RawMessage(`"yesterday"`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "JSON but not a time, updated 3 days ago", stored: json.RawMessage(`"yesterday"`), updated: now.Add(-72 * time.Hour).Format(jiraTimeLayout), active: true},
 		{name: "JSON number", stored: json.RawMessage(`42`), updated: now.Add(-time.Hour).Format(jiraTimeLayout), active: true},
@@ -420,14 +418,12 @@ func TestFilterActiveDecision(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mc := newMockClient()
-			if tc.readErr {
-				mc.propertyGetErr[key] = fmt.Errorf("503 service unavailable")
-			}
-			if tc.stored != nil {
-				mc.properties["PROJ-1"] = map[string]json.RawMessage{key: tc.stored}
-			}
+			mc.getPropertyHook = func(issueKey, propKey string) { t.Errorf("filter read %s of %s", propKey, issueKey) }
 			issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Updated: tc.updated}}
-			active := idleTestPoller(mc, t).filterActive(context.Background(), []jira.Issue{issue})
+			if tc.stored != nil {
+				issue.Properties = map[string]json.RawMessage{key: tc.stored}
+			}
+			active := idleTestPoller(mc, t).filterActive([]jira.Issue{issue})
 			if got := len(active) == 1; got != tc.active {
 				t.Errorf("active = %v, want %v", got, tc.active)
 			}
@@ -448,18 +444,15 @@ func TestFilterActiveGitLabTargetReadsItsOwnKey(t *testing.T) {
 	}
 	issue := idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Hour))
 
-	mc := newMockClient()
-	p := newTestPoller(mc, nil, opts)
-	if err := p.advanceLastCheck(context.Background(), issue.Key, now.Add(-time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if active := p.filterActive(context.Background(), []jira.Issue{issue}); len(active) != 0 {
+	stamp, _ := json.Marshal(now.Add(-time.Hour).UTC().Format(time.RFC3339Nano))
+	p := newTestPoller(newMockClient(), nil, opts)
+	issue.Properties = map[string]json.RawMessage{p.lastCheckKey(): stamp}
+	if active := p.filterActive([]jira.Issue{issue}); len(active) != 0 {
 		t.Errorf("lastCheck equal to updated under the GitLab key: active %v; want idle", active)
 	}
 
-	mc = newMockClient()
-	setLastCheck(mc, issue.Key, "group", "project", now.Add(-time.Hour))
-	if active := newTestPoller(mc, nil, opts).filterActive(context.Background(), []jira.Issue{issue}); len(active) != 1 {
+	issue.Properties = map[string]json.RawMessage{lastCheckPropertyKey("group", "project"): stamp}
+	if active := p.filterActive([]jira.Issue{issue}); len(active) != 1 {
 		t.Errorf("lastCheck only under the GitHub-style key: active %v; want active", active)
 	}
 }
@@ -475,14 +468,14 @@ func runCycle(t *testing.T, mc *mockClient, name string) *Poller {
 }
 
 // After a look, lastCheck reaches the issue's updated value even when that
-// is after the newest comment, so the next cycle skips the issue.
+// is after the newest label add, so the next cycle skips the issue.
 func TestRunLastCheckReachesUpdated(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	updated := now.Add(-time.Minute)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), updated)}
 	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-20*time.Minute))
-	addTriageComment(mc, "PROJ-1", "501", now.Add(-10*time.Minute))
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-10*time.Minute))
 
 	if p := runCycle(t, mc, "cycle 1"); len(p.dispatches) != 1 {
 		t.Fatalf("cycle 1 dispatched %d, want 1", len(p.dispatches))
@@ -507,7 +500,7 @@ func TestRunUpdatedWithoutEntryLooksOnce(t *testing.T) {
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), updated)}
 	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-20*time.Minute))
-	addTriageComment(mc, "PROJ-1", "501", now.Add(-30*time.Minute))
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-30*time.Minute))
 
 	if p := runCycle(t, mc, "cycle 1"); len(p.dispatches) != 0 {
 		t.Errorf("cycle 1 dispatched %d, want 0", len(p.dispatches))
@@ -530,20 +523,20 @@ func TestRunUpdatedWithoutEntryLooksOnce(t *testing.T) {
 // issue is idle.
 func TestRunSearchRowOlderThanListing(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	commentAt := now.Add(-5 * time.Minute)
+	labelAt := now.Add(-5 * time.Minute)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-15*time.Minute))}
 	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-20*time.Minute))
-	addTriageComment(mc, "PROJ-1", "501", commentAt)
+	addTriageLabel(mc, "PROJ-1", "501", labelAt)
 
 	if p := runCycle(t, mc, "cycle 1"); len(p.dispatches) != 1 {
 		t.Fatalf("cycle 1 dispatched %d, want 1", len(p.dispatches))
 	}
-	if lc := storedLastCheckAt(t, mc, "PROJ-1"); !lc.Equal(commentAt) {
-		t.Errorf("lastCheck after cycle 1 = %v, want the comment's time %v", lc, commentAt)
+	if lc := storedLastCheckAt(t, mc, "PROJ-1"); !lc.Equal(labelAt) {
+		t.Errorf("lastCheck after cycle 1 = %v, want the label add's time %v", lc, labelAt)
 	}
 
-	mc.searchResult[0].Fields.Updated = commentAt.Add(3 * time.Millisecond).Format(jiraTimeLayout)
+	mc.searchResult[0].Fields.Updated = labelAt.Add(3 * time.Millisecond).Format(jiraTimeLayout)
 	if p := runCycle(t, mc, "cycle 2"); len(p.dispatches) != 0 {
 		t.Errorf("cycle 2 dispatched %d, want 0", len(p.dispatches))
 	}
@@ -556,25 +549,25 @@ func TestRunSearchRowOlderThanListing(t *testing.T) {
 	}
 }
 
-// A search row can lag a new comment (the search is eventually
-// consistent). The filter then skips the issue, but the comment is not
+// A search row can lag a new label add (the search is eventually
+// consistent). The filter then skips the issue, but the label add is not
 // lost: it is handed off once the row catches up.
 func TestRunStaleSearchRowDelaysButDoesNotLose(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-20 * time.Minute)
-	commentAt := now.Add(-5 * time.Minute)
+	labelAt := now.Add(-5 * time.Minute)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), lastCheck)}
 	setLastCheck(mc, "PROJ-1", "acme", "platform", lastCheck)
-	addTriageComment(mc, "PROJ-1", "501", commentAt)
+	addTriageLabel(mc, "PROJ-1", "501", labelAt)
 
 	if p := runCycle(t, mc, "cycle 1"); len(p.dispatches) != 0 || mc.listCommentsCalls["PROJ-1"] != 0 {
 		t.Fatalf("cycle 1 on a stale row: dispatched %d, listed %d; want the issue skipped", len(p.dispatches), mc.listCommentsCalls["PROJ-1"])
 	}
 
-	mc.searchResult[0].Fields.Updated = commentAt.Add(3 * time.Millisecond).Format(jiraTimeLayout)
+	mc.searchResult[0].Fields.Updated = labelAt.Add(3 * time.Millisecond).Format(jiraTimeLayout)
 	if p := runCycle(t, mc, "cycle 2"); len(p.dispatches) != 1 {
-		t.Errorf("cycle 2 after the row caught up dispatched %d, want the comment once", len(p.dispatches))
+		t.Errorf("cycle 2 after the row caught up dispatched %d, want the label add once", len(p.dispatches))
 	}
 }
 
@@ -584,23 +577,23 @@ func TestRunStaleSearchRowDelaysButDoesNotLose(t *testing.T) {
 func TestDetectChangesMaxSeenReachesUpdated(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-time.Hour)
-	commentAt := now.Add(-10 * time.Minute)
+	labelAt := now.Add(-10 * time.Minute)
 	cases := []struct {
 		name    string
 		updated string
 		want    time.Time // zero: capped below fetch start
 	}{
 		{name: "after", updated: now.Add(-time.Minute).Format(jiraTimeLayout), want: now.Add(-time.Minute)},
-		{name: "before", updated: now.Add(-20 * time.Minute).Format(jiraTimeLayout), want: commentAt},
-		{name: "equal", updated: commentAt.Format(jiraTimeLayout), want: commentAt},
-		{name: "unparseable", updated: "soon", want: commentAt},
-		{name: "empty", updated: "", want: commentAt},
+		{name: "before", updated: now.Add(-20 * time.Minute).Format(jiraTimeLayout), want: labelAt},
+		{name: "equal", updated: labelAt.Format(jiraTimeLayout), want: labelAt},
+		{name: "unparseable", updated: "soon", want: labelAt},
+		{name: "empty", updated: "", want: labelAt},
 		{name: "inside the margin", updated: now.Add(time.Second).Format(jiraTimeLayout)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mc := newMockClient()
-			addTriageComment(mc, "PROJ-1", "501", commentAt)
+			addTriageLabel(mc, "PROJ-1", "501", labelAt)
 			p := idleTestPoller(mc, t)
 			issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Created: now.Add(-48 * time.Hour).Format(jiraTimeLayout), Updated: tc.updated}}
 			res, err := p.detectChanges(context.Background(), issue, lastCheck)
@@ -608,7 +601,7 @@ func TestDetectChangesMaxSeenReachesUpdated(t *testing.T) {
 				t.Fatalf("detectChanges() error: %v", err)
 			}
 			if tc.want.IsZero() {
-				// Raised past the comment to updated, then capped at
+				// Raised past the label add to updated, then capped at
 				// fetch start minus the 10 s margin. This holds while the
 				// fetch starts within about 5 s of now.
 				if res.maxSeen.Before(now.Add(-10*time.Second)) || !res.maxSeen.Before(now.Add(-5*time.Second)) {
@@ -620,5 +613,39 @@ func TestDetectChangesMaxSeenReachesUpdated(t *testing.T) {
 				t.Errorf("maxSeen = %v, want %v", res.maxSeen, tc.want)
 			}
 		})
+	}
+}
+
+// The search returns each candidate's lastCheck, so an idle candidate costs
+// no property read (ADR 0085, Decision item 2); a processed issue's lastCheck
+// is still read from the issue before processing.
+func TestRunTakesLastCheckFromSearch(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	mc.searchResult = []jira.Issue{
+		idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Hour)),
+		idleTestIssue(2, now.Add(-48*time.Hour), now.Add(-time.Minute)),
+	}
+	setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-time.Hour))
+	setLastCheck(mc, "PROJ-2", "acme", "platform", now.Add(-time.Hour))
+	addTriageLabel(mc, "PROJ-2", "502", now.Add(-time.Minute))
+	reads := map[string]int{}
+	mc.getPropertyHook = func(issueKey, _ string) { reads[issueKey]++ }
+
+	p := idleTestPoller(mc, t)
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if got := mc.lastSearchProperties; len(got) != 1 || got[0] != lastCheckPropertyKey("acme", "platform") {
+		t.Errorf("search asked for properties %v, want only the lastCheck key", got)
+	}
+	if reads["PROJ-1"] != 0 {
+		t.Errorf("read %d properties of the idle PROJ-1, want 0", reads["PROJ-1"])
+	}
+	if reads["PROJ-2"] == 0 {
+		t.Error("processing did not read PROJ-2's lastCheck from the issue")
+	}
+	if got := dispatchedKeys(p); len(got) != 1 || got[0] != "10002" {
+		t.Errorf("dispatched for %v, want PROJ-2 only", got)
 	}
 }

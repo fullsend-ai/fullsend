@@ -99,6 +99,12 @@ func EffectiveYAML(r PerRepoConfigReader) ([]byte, error) {
 	if sources := r.ConfigEntitySources(); len(sources) > 0 {
 		out["entity_sources"] = sources
 	}
+	// The layer that sets each explicit connections and entity_sources
+	// entry (0 is the most specific layer), so an inherited entry shows
+	// where it comes from, as normalized_tracker does for translated ones.
+	if layers := explicitEntryLayers(r); layers != nil {
+		out["provenance"] = layers
+	}
 	if tc := r.TraceContext(); tc != nil {
 		out["trace_context"] = tc
 	}
