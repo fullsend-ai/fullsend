@@ -328,6 +328,11 @@ func permissionEntries(v any, job string) []string {
 	case string:
 		return []string{p + suffix}
 	case map[string]any:
+		// Omitting permissions inherits defaults. An explicit empty map
+		// instead disables every permission at this level.
+		if len(p) == 0 {
+			return []string{"none" + suffix}
+		}
 		var out []string
 		for _, scope := range sortedMapKeys(p) {
 			out = append(out, fmt.Sprintf("%s: %v%s", scope, p[scope], suffix))

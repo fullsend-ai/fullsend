@@ -290,6 +290,21 @@ func TestBuildUpdateBody_UnreadableInstalledFile(t *testing.T) {
 	assert.Contains(t, body, "run the files in this PR.")
 }
 
+func TestWorkflowChanges_EmptyPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name, inherited, disabled, label string
+	}{
+		{"workflow", "on: push\n", "on: push\npermissions: {}\n", "none"},
+		{"job", "jobs:\n  build: {}\n", "jobs:\n  build:\n    permissions: {}\n", "none (job build)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, "permissions: added `"+tc.label+"`", workflowChanges([]byte(tc.inherited), []byte(tc.disabled)))
+			assert.Equal(t, "permissions: removed `"+tc.label+"`", workflowChanges([]byte(tc.disabled), []byte(tc.inherited)))
+			assert.Empty(t, workflowChanges([]byte(tc.disabled), []byte(tc.disabled)))
+		})
+	}
+}
+
 func TestWorkflowChanges(t *testing.T) {
 	assert.Equal(t, "", workflowChanges([]byte("on: [\n"), []byte("on: push\n")))
 	assert.Equal(t, "triggers: added `pull_request`",
