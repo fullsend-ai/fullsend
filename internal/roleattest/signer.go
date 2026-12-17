@@ -260,7 +260,7 @@ func (s *Signer) signOnce(ctx context.Context, t *Trust, st Statement, token str
 		TrustedRoot:                svc.trustedMaterial,
 	})
 	if err != nil {
-		return nil, classifySigningError(err, rec, token)
+		return nil, classifySigningError(ctx, err, rec, token)
 	}
 	data, err := (&bundle.Bundle{Bundle: pb}).MarshalJSON()
 	if err != nil {
@@ -365,8 +365,11 @@ type statusError interface {
 }
 
 // classifySigningError marks transient sigstore-go failures retryable and
-// removes the token from the error text should a service echo it.
-func classifySigningError(err error, rec *transientRecorder, token string) error {
+// removes the token from the error text should a service echo it. ctx is
+// the attempt's operation context: once it is done the caller has chosen to
+// stop waiting, so nothing is retried. A service client's own timeout
+// matches context.DeadlineExceeded too, but with a live ctx it is transient.
+func classifySigningError(ctx context.Context, err error, rec *transientRecorder, token string) error {
 	msg := err.Error()
 	if token != "" && strings.Contains(msg, token) {
 		msg = strings.ReplaceAll(msg, token, "[REDACTED]")
@@ -375,9 +378,9 @@ func classifySigningError(err error, rec *transientRecorder, token string) error
 	var netErr net.Error
 	var se statusError
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// A context error is the caller's choice to stop waiting, not a
-		// transient failure, even though DeadlineExceeded is a net.Error.
+	case ctx.Err() != nil, errors.Is(err, context.Canceled):
+		// The caller's context ended (or was canceled): its choice to stop
+		// waiting, not a transient failure.
 		return wrapped
 	case rec.hit.Load(),
 		errors.As(err, &netErr),

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore-go/pkg/sign"
@@ -412,19 +413,31 @@ func (e fakeStatusErr) IsServerError() bool  { return e.code >= 500 }
 func (e fakeStatusErr) IsCode(code int) bool { return e.code == code }
 
 func TestClassifySigningError(t *testing.T) {
+	ctx := context.Background()
 	rec := &transientRecorder{}
-	assert.False(t, retry.IsRetryable(classifySigningError(errors.New("plain"), rec, "")))
-	assert.True(t, retry.IsRetryable(classifySigningError(fakeStatusErr{503}, rec, "")))
-	assert.True(t, retry.IsRetryable(classifySigningError(fakeStatusErr{429}, rec, "")))
-	assert.False(t, retry.IsRetryable(classifySigningError(fakeStatusErr{400}, rec, "")))
-	assert.False(t, retry.IsRetryable(classifySigningError(context.Canceled, rec, "")))
-	// A context deadline is a net.Error but never transient, even when a
-	// service had already failed during the attempt.
-	assert.False(t, retry.IsRetryable(classifySigningError(context.DeadlineExceeded, rec, "")))
-	assert.False(t, retry.IsRetryable(classifySigningError(fmt.Errorf("Fulcio: %w", context.DeadlineExceeded), &transientRecorder{}, "")))
+	assert.False(t, retry.IsRetryable(classifySigningError(ctx, errors.New("plain"), rec, "")))
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, fakeStatusErr{503}, rec, "")))
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, fakeStatusErr{429}, rec, "")))
+	assert.False(t, retry.IsRetryable(classifySigningError(ctx, fakeStatusErr{400}, rec, "")))
+	assert.False(t, retry.IsRetryable(classifySigningError(ctx, context.Canceled, rec, "")))
+
+	// A service client's own timeout matches context.DeadlineExceeded; with a
+	// live caller context it is transient.
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, context.DeadlineExceeded, rec, "")))
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, fmt.Errorf("Fulcio: %w", context.DeadlineExceeded), &transientRecorder{}, "")))
 	hit := &transientRecorder{}
 	hit.hit.Store(true)
-	assert.False(t, retry.IsRetryable(classifySigningError(context.DeadlineExceeded, hit, "")))
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, context.DeadlineExceeded, hit, "")))
+
+	// Once the caller's context is done, nothing is retried, even when a
+	// service had already failed during the attempt.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.False(t, retry.IsRetryable(classifySigningError(canceled, context.Canceled, hit, "")))
+	expired, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	assert.False(t, retry.IsRetryable(classifySigningError(expired, context.DeadlineExceeded, rec, "")))
+	assert.False(t, retry.IsRetryable(classifySigningError(expired, fmt.Errorf("Fulcio: %w", context.DeadlineExceeded), hit, "")))
 
 	// A 5xx seen by the recording transport makes a text-only error
 	// retryable.
@@ -435,7 +448,7 @@ func TestClassifySigningError(t *testing.T) {
 	resp, err := (&http.Client{Transport: rec.wrap(http.DefaultTransport)}).Get(srv.URL)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
-	assert.True(t, retry.IsRetryable(classifySigningError(errors.New("Fulcio returned 502"), rec, "")))
+	assert.True(t, retry.IsRetryable(classifySigningError(ctx, errors.New("Fulcio returned 502"), rec, "")))
 }
 
 // sequenceTokens returns tokens in order, repeating the last one.

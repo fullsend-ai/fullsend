@@ -226,15 +226,30 @@ func (timeoutErr) Temporary() bool { return true }
 var _ net.Error = timeoutErr{}
 
 func TestTrustError(t *testing.T) {
-	assert.True(t, retry.IsRetryable(trustError("x", &metadata.ErrDownloadHTTP{StatusCode: 503})))
-	assert.True(t, retry.IsRetryable(trustError("x", &metadata.ErrDownloadHTTP{StatusCode: 429})))
-	assert.False(t, retry.IsRetryable(trustError("x", &metadata.ErrDownloadHTTP{StatusCode: 404})))
-	assert.True(t, retry.IsRetryable(trustError("x", timeoutErr{})))
-	// Context errors are the caller's choice to stop, never transient.
-	assert.False(t, retry.IsRetryable(trustError("x", context.Canceled)))
-	assert.False(t, retry.IsRetryable(trustError("x", context.DeadlineExceeded)))
-	assert.False(t, retry.IsRetryable(trustError("x", &url.Error{Op: "Get", URL: "https://x", Err: context.DeadlineExceeded})))
-	err := trustError("x", errors.New("expired metadata"))
+	ctx := context.Background()
+	assert.True(t, retry.IsRetryable(trustError(ctx, "x", &metadata.ErrDownloadHTTP{StatusCode: 503})))
+	assert.True(t, retry.IsRetryable(trustError(ctx, "x", &metadata.ErrDownloadHTTP{StatusCode: 429})))
+	assert.False(t, retry.IsRetryable(trustError(ctx, "x", &metadata.ErrDownloadHTTP{StatusCode: 404})))
+	assert.True(t, retry.IsRetryable(trustError(ctx, "x", timeoutErr{})))
+
+	// A client-level timeout matches context.DeadlineExceeded, but while the
+	// caller's context is live it is transient.
+	assert.True(t, retry.IsRetryable(trustError(ctx, "x", context.DeadlineExceeded)))
+	assert.True(t, retry.IsRetryable(trustError(ctx, "x", &url.Error{Op: "Get", URL: "https://x", Err: context.DeadlineExceeded})))
+
+	// Once the caller's context is done, nothing is retried.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.False(t, retry.IsRetryable(trustError(canceled, "x", context.Canceled)))
+	assert.False(t, retry.IsRetryable(trustError(canceled, "x", timeoutErr{})))
+	expired, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancelExpired()
+	assert.False(t, retry.IsRetryable(trustError(expired, "x", context.DeadlineExceeded)))
+	assert.False(t, retry.IsRetryable(trustError(expired, "x", &url.Error{Op: "Get", URL: "https://x", Err: context.DeadlineExceeded})))
+	// A bare cancellation is never transient, even with a live context.
+	assert.False(t, retry.IsRetryable(trustError(ctx, "x", context.Canceled)))
+
+	err := trustError(ctx, "x", errors.New("expired metadata"))
 	assert.False(t, retry.IsRetryable(err))
 	assert.ErrorIs(t, err, ErrTrust)
 }

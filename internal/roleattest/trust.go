@@ -85,19 +85,19 @@ func (l DefaultTrustLoader) loadPublic(ctx context.Context) (*Trust, error) {
 	if err != nil {
 		var pathErr *fs.PathError
 		if !errors.As(err, &pathErr) || ctx.Err() != nil {
-			return nil, trustError("loading the public Sigstore TUF repository", err)
+			return nil, trustError(ctx, "loading the public Sigstore TUF repository", err)
 		}
 		if client, err = tuf.New(l.tufOptions(ctx, true)); err != nil {
-			return nil, trustError("loading the public Sigstore TUF repository", err)
+			return nil, trustError(ctx, "loading the public Sigstore TUF repository", err)
 		}
 	}
 	tr, err := root.GetTrustedRoot(client)
 	if err != nil {
-		return nil, trustError("loading the public Sigstore trusted root", err)
+		return nil, trustError(ctx, "loading the public Sigstore trusted root", err)
 	}
 	sc, err := root.GetSigningConfig(client)
 	if err != nil {
-		return nil, trustError("loading the public Sigstore signing configuration", err)
+		return nil, trustError(ctx, "loading the public Sigstore signing configuration", err)
 	}
 	return &Trust{
 		Public:        true,
@@ -252,15 +252,17 @@ func ParseClientTrustConfig(data []byte) (*root.TrustedRoot, *root.SigningConfig
 }
 
 // trustError wraps a TUF failure in ErrTrust, marking network errors and
-// HTTP 429 or 5xx responses retryable.
-func trustError(what string, err error) error {
+// HTTP 429 or 5xx responses retryable. Once ctx is done the caller has
+// chosen to stop waiting, so nothing is retried; a client's own timeout
+// matches context.DeadlineExceeded too, but with a live ctx it is transient.
+func trustError(ctx context.Context, what string, err error) error {
 	wrapped := fmt.Errorf("%w: %s: %w", ErrTrust, what, err)
 	var httpErr *metadata.ErrDownloadHTTP
 	var netErr net.Error
 	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		// A context error is the caller's choice to stop waiting, not a
-		// transient failure, even though DeadlineExceeded is a net.Error.
+	case ctx.Err() != nil, errors.Is(err, context.Canceled):
+		// The caller's context ended (or was canceled): its choice to stop
+		// waiting, not a transient failure.
 		return wrapped
 	case errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500):
 		return retry.Retryable(wrapped)

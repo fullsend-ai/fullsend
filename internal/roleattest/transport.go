@@ -119,7 +119,7 @@ type rekorV2Client struct {
 func newRekorV2Client(rawURL string, rt http.RoundTripper) (sign.RekorV2Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parsing url %s: %w", rawURL, err)
+		return nil, err
 	}
 	return &rekorV2Client{baseURL: u, client: newServiceHTTPClient(userAgentTransport{rt})}, nil
 }
