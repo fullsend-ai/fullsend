@@ -815,6 +815,24 @@ HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
 
+In CI, a body posted on GitHub or GitLab keeps the plain marker
+byte-for-byte on its first line and carries a second hidden marker line
+beside it naming the CI run — `<!-- fullsend:triage-run:42 -->` beside
+`<!-- fullsend:triage-agent -->` for the triage agent in CI run 42.
+Outside CI, and for results posted by older CLIs, the plain marker alone
+is what the body carries, so a consumer matching the plain literal keeps
+finding every comment. On Jira the property instead holds the
+run-scoped form of the marker in CI (see
+[Jira marker storage](#jira-marker-storage)); a consumer matching
+markers by exact equality should match the marker's base form there —
+or parse the scope off any run-scoped value — rather than the exact CI
+value:
+
+```bash
+# finds the plain form and every run-scoped form of the marker
+grep -E '<!-- fullsend:triage-agent( -->|:[a-zA-Z0-9_-]+ -->)'
+```
+
 On GitHub, when you post with one of these agent result markers, your
 identity's earlier comments with the same marker are minimized as
 outdated. They collapse, and a reader can still expand them.
