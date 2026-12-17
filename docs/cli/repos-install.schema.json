@@ -55,6 +55,11 @@
           "enum": ["github", "gitlab", "forgejo"],
           "description": "Forge of the repository. Omitted only when the repository no longer resolves in the manifest."
         },
+        "instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Forgejo instance alias, as declared in the manifest. Tells apart repositories with the same owner and name on different instances. Present only when forge is forgejo."
+        },
         "owner": {
           "type": "string",
           "minLength": 1,

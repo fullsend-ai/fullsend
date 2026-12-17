@@ -227,6 +227,23 @@ func TestRunReposInstallJSON_EarlyErrorStillWritesDocument(t *testing.T) {
 	assert.Contains(t, string(doc), `"repos": []`)
 }
 
+type installJSONFailingWriter struct{ err error }
+
+func (w installJSONFailingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// When the report write fails as well as the run, both errors are returned.
+func TestRunReposInstallJSON_ReportWriteFailureKeepsRunError(t *testing.T) {
+	writeErr := errors.New("stdout closed")
+	err := runReposInstallJSON(context.Background(), &reposInstallConfig{
+		manifest:    "/nonexistent/repos.yaml",
+		concurrency: 4,
+		testClient:  newInstallFakeClient(),
+	}, installJSONFailingWriter{err: writeErr})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, writeErr)
+	assert.Contains(t, err.Error(), "loading manifest")
+}
+
 // A repository whose trigger-account containment failed is reported even
 // when a later preflight ends the run before convergence.
 func TestRunReposInstallJSON_ContainmentFailureSurvivesLaterPreflightFailure(t *testing.T) {
@@ -413,6 +430,51 @@ func TestInstallJSONReport_RedactsKnownSecretsButNotKeyIDs(t *testing.T) {
 	require.NotNil(t, keyAction.New)
 	assert.Equal(t, keyID, *keyAction.Current)
 	assert.Equal(t, keyID+"00", *keyAction.New)
+}
+
+// A known secret in a repository owner, name, instance, action component or
+// action value is redacted too, not only in free-form text.
+func TestInstallJSONReport_RedactsKnownSecretsInIdentifiers(t *testing.T) {
+	const secret = "tok-secret-123"
+	m := &repos.Manifest{
+		Version: 1,
+		GitHub:  &repos.PlatformConfig{Repos: []repos.RepoEntry{{Name: "acme/api"}}},
+	}
+	results := []repos.ConvergeResult{{Owner: "own-" + secret, Repo: "repo-" + secret, Converged: true, Actions: []repos.ComponentAction{
+		{Component: "file:" + secret, Action: "act-" + secret},
+	}}}
+	rep := newInstallJSONReport(false, secret)
+	rep.addInstallResults(m, results, nil, nil)
+	rep.addForgejo([]repos.ForgejoRepoResult{
+		{Alias: "inst-" + secret, Repo: "o-" + secret + "/n-" + secret, State: repos.ForgejoStateUpToDate},
+	})
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, nil))
+	assert.NotContains(t, buf.String(), secret)
+	assert.Contains(t, buf.String(), "own-[REDACTED]")
+	assert.Contains(t, buf.String(), "inst-[REDACTED]")
+	assert.Contains(t, buf.String(), "file:[REDACTED]")
+}
+
+// The same owner and name on two Forgejo instances stay distinguishable by
+// instance, each with its own outcome.
+func TestInstallJSONReport_ForgejoInstancesWithSameRepo(t *testing.T) {
+	rep := newInstallJSONReport(false)
+	rep.addForgejo([]repos.ForgejoRepoResult{
+		{Selector: "forgejo:home/org/app", Alias: "home", Repo: "org/app", State: repos.ForgejoStateInstalled},
+		{Selector: "forgejo:code-berg/org/app", Alias: "code-berg", Repo: "org/app", State: repos.ForgejoStateError, Err: errors.New("boom")},
+	})
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, nil))
+	got := decodeInstallReport(t, buf.Bytes())
+	require.Len(t, got.Repos, 2)
+	assert.Equal(t, "code-berg", got.Repos[0].Instance)
+	assert.Equal(t, installOutcomeFailed, got.Repos[0].Outcome)
+	assert.Equal(t, "home", got.Repos[1].Instance)
+	assert.Equal(t, installOutcomeInstalled, got.Repos[1].Outcome)
+	if reposInstallSchemaValidatorAvailable() {
+		require.NoError(t, validateReposInstallJSONInstance(t, buf.Bytes()))
+	}
 }
 
 // Entries with the same owner and name on two forges stay separate and sort

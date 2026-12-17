@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -62,12 +63,16 @@ type installJSONSummary struct {
 }
 
 type installJSONRepo struct {
-	Forge   string              `json:"forge,omitempty"`
-	Owner   string              `json:"owner"`
-	Name    string              `json:"name"`
-	Outcome string              `json:"outcome"`
-	Error   string              `json:"error,omitempty"`
-	Actions []installJSONAction `json:"actions,omitempty"`
+	Forge string `json:"forge,omitempty"`
+	// Instance is the Forgejo instance alias. It tells apart repositories
+	// with the same owner and name on different instances. Empty for
+	// GitHub and GitLab.
+	Instance string              `json:"instance,omitempty"`
+	Owner    string              `json:"owner"`
+	Name     string              `json:"name"`
+	Outcome  string              `json:"outcome"`
+	Error    string              `json:"error,omitempty"`
+	Actions  []installJSONAction `json:"actions,omitempty"`
 }
 
 type installJSONAction struct {
@@ -102,12 +107,13 @@ func (o *reposInstallConfig) progressWriter() io.Writer {
 }
 
 // runReposInstallJSON runs repos install and writes one JSON document to
-// stdout, also when the run fails; the returned error is the run's.
+// stdout, also when the run fails; the returned error is the run's, joined
+// with the report write error when that fails too.
 func runReposInstallJSON(ctx context.Context, opts *reposInstallConfig, stdout io.Writer, secrets ...string) error {
 	opts.report = newInstallJSONReport(opts.dryRun, secrets...)
 	runErr := runReposInstall(ctx, opts)
 	if err := opts.report.write(stdout, runErr); err != nil {
-		return err
+		return errors.Join(runErr, err)
 	}
 	return runErr
 }
@@ -146,6 +152,7 @@ func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 	if runErr != nil {
 		rep.Error = rep.scrub(runErr.Error())
 	}
+	rep.scrubStrings()
 	sort.SliceStable(rep.Repos, func(i, j int) bool {
 		a, b := rep.Repos[i], rep.Repos[j]
 		if a.Owner != b.Owner {
@@ -154,7 +161,10 @@ func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 		if a.Name != b.Name {
 			return a.Name < b.Name
 		}
-		return a.Forge < b.Forge
+		if a.Forge != b.Forge {
+			return a.Forge < b.Forge
+		}
+		return a.Instance < b.Instance
 	})
 	rep.Summary = installJSONSummary{}
 	for _, r := range rep.Repos {
@@ -179,6 +189,24 @@ func (rep *installJSONReport) write(w io.Writer, runErr error) error {
 	return err
 }
 
+// scrubStrings scrubs the identifier strings of every entry (repository
+// owner, name and instance, action component and action), so that no report
+// string escapes known-value redaction. Free-form text is scrubbed where it
+// is recorded.
+func (rep *installJSONReport) scrubStrings() {
+	for i := range rep.Repos {
+		r := &rep.Repos[i]
+		r.Instance = rep.scrub(r.Instance)
+		r.Owner = rep.scrub(r.Owner)
+		r.Name = rep.scrub(r.Name)
+		for j := range r.Actions {
+			a := &r.Actions[j]
+			a.Component = rep.scrub(a.Component)
+			a.Action = rep.scrub(a.Action)
+		}
+	}
+}
+
 // errorText returns the scrubbed text of err, or "" for nil.
 func (rep *installJSONReport) errorText(err error) string {
 	if err == nil {
@@ -192,7 +220,7 @@ func (rep *installJSONReport) errorText(err error) string {
 func (rep *installJSONReport) addForgejo(results []repos.ForgejoRepoResult) {
 	for _, r := range results {
 		owner, name, _ := strings.Cut(r.Repo, "/")
-		entry := installJSONRepo{Forge: repos.ForgeForgejo, Owner: owner, Name: name}
+		entry := installJSONRepo{Forge: repos.ForgeForgejo, Instance: r.Alias, Owner: owner, Name: name}
 		switch {
 		case r.Err != nil || r.State == repos.ForgejoStateError:
 			entry.Outcome = installOutcomeFailed

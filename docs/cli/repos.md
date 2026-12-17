@@ -1127,6 +1127,7 @@ unchanged. Without `--json`, the output is unchanged.
 | `summary` | Count of `repos` entries per outcome |
 | `repos` | One entry per repository the run reached. `[]` when the run stops before reaching any, for example on a manifest or selection error |
 | `repos[].forge` | `github`, `gitlab`, or `forgejo` |
+| `repos[].instance` | The Forgejo instance alias. Present only for Forgejo. The same owner and name can exist on two instances, and this tells the entries apart |
 | `repos[].owner`, `repos[].name` | The repository |
 | `repos[].outcome` | `installed`, `updated` (drift repaired or refs upgraded), `already-current`, `skipped` (left out before convergence, for example when `.fullsend/config.yaml` needs adoption or install refused its trace signing keys), or `failed`. A repository that a later stage fails, such as GitLab post-install setup or role provisioning, is `failed` |
 | `repos[].error` | Why the repository was skipped or failed |
