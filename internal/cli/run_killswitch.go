@@ -86,7 +86,7 @@ func (r pinnedConfigReader) check(ctx context.Context, dirs killSwitchDirs, hasL
 	return false, nil
 }
 
-// A run checks the requested directory's own switch even when runtime
+// readConfig checks the requested directory's switch even when runtime
 // selection uses a sibling overlay. A workflow-created alias and a link
 // committed on the default branch may point to different siblings.
 func (r pinnedConfigReader) readConfig(ctx context.Context, dir, fallback string) (config.PerRepoConfigReader, error) {
@@ -143,8 +143,8 @@ func (r pinnedConfigReader) load(ctx context.Context, dir string) (config.PerRep
 	return cfg, overlay.present, nil
 }
 
-// Cache missing files separately from empty overlays. Probing and loading
-// the selected directory must read each file only once per pinned commit.
+// pinnedFile distinguishes a missing file from an empty overlay so probes
+// and loads can share a single read per file at the pinned commit.
 type pinnedFile struct {
 	data    []byte
 	present bool

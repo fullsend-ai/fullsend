@@ -28,8 +28,8 @@ type killSwitchReadOptions struct {
 
 type killSwitchCheckFunc func(ctx context.Context, forgePlatform, absFullsendDir, token string, getenv func(string) string, opts killSwitchReadOptions) (bool, error)
 
-// Each run owns its client factory and retry delay. Tests can supply a
-// fake client without changing the check used by other runs.
+// killSwitchReader holds one run's client factory and retry delay. Tests
+// can supply a fake client without changing the check used by other runs.
 type killSwitchReader struct {
 	newClient  func(string) forge.Client
 	retryDelay time.Duration

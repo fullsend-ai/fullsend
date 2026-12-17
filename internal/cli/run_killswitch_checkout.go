@@ -102,9 +102,9 @@ func killSwitchCheckout(absFullsendDir, localSource string, getenv func(string) 
 	return root, dirs, err
 }
 
-// A fallback selected by loadRunConfig may be a workflow-created symlink.
-// Its physical target must belong to this checkout, even when a nested
-// checkout happens to have the same origin.
+// killSwitchFallback resolves a workflow-created .fullsend symlink.
+// Its target must belong to this checkout, even when a nested checkout
+// has the same origin.
 func killSwitchFallback(root, configDir, fallback string) (string, error) {
 	target, err := filepath.EvalSymlinks(fallback)
 	if err != nil {

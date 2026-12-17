@@ -3,8 +3,10 @@ package forge
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type symlinkClient struct {
@@ -50,14 +52,11 @@ func TestResolveRemoteSymlinks(t *testing.T) {
 			client := symlinkClient{FakeClient: NewFakeClient(), links: tt.links}
 			got, err := ResolveRemoteSymlinks(t.Context(), client, "acme", "widgets", "deadbeef", tt.base, tt.dir)
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("got %q, %v, want an error containing %q", got, err, tt.wantErr)
-				}
+				require.ErrorContains(t, err, tt.wantErr, "resolved path: %q", got)
 				return
 			}
-			if err != nil || got != tt.want {
-				t.Errorf("got %q, %v, want %q", got, err, tt.want)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -70,18 +69,15 @@ func TestResolveRemoteSymlinksHopLimit(t *testing.T) {
 		"cfg/h": "sub", "cfg/sub/i": "..",
 	}}
 	got, err := ResolveRemoteSymlinks(t.Context(), client, "acme", "widgets", "deadbeef", ".", "a/h")
-	if err != nil || got != "cfg/sub" {
-		t.Errorf("eight links: got %q, %v, want cfg/sub", got, err)
-	}
+	require.NoError(t, err, "eight links")
+	assert.Equal(t, "cfg/sub", got, "eight links")
+
 	_, err = ResolveRemoteSymlinks(t.Context(), client, "acme", "widgets", "deadbeef", ".", "a/h/i")
-	if err == nil || !strings.Contains(err.Error(), "cannot be resolved") {
-		t.Errorf("nine links: got %v, want a resolution error", err)
-	}
+	require.ErrorContains(t, err, "cannot be resolved", "nine links")
 }
 
 func TestResolveRemoteSymlinksWithoutReader(t *testing.T) {
 	got, err := ResolveRemoteSymlinks(t.Context(), NewFakeClient(), "acme", "widgets", "deadbeef", "team", ".fullsend")
-	if err != nil || got != "team/.fullsend" {
-		t.Errorf("got %q, %v, want team/.fullsend", got, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "team/.fullsend", got)
 }
