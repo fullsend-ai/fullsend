@@ -201,7 +201,7 @@ type recordingPipelineDispatcher struct {
 
 var errPipelineRejected = errors.New("pipeline creation rejected")
 
-func (r *recordingPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage string, event *normevent.Event) error {
+func (r *recordingPipelineDispatcher) DispatchJiraEvent(_ context.Context, _ time.Time, stage string, event *normevent.Event) error {
 	if stage == r.failStage && r.failNext > 0 {
 		r.failNext--
 		r.rejected++

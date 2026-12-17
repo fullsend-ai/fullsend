@@ -141,19 +141,16 @@ func (d pipelineDispatcher) Dispatch(ctx context.Context, record DispatchRecord)
 }
 
 func (d pipelineDispatcher) DispatchBy(ctx context.Context, deadline time.Time, _ DispatchRecord) error {
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = gitlab.WithPipelineDispatchDeadline(ctx, deadline)
-		defer cancel()
-	}
 	if d.deadlinePassed != nil {
-		context.AfterFunc(ctx, func() { close(d.deadlinePassed) })
+		timer := time.AfterFunc(time.Until(deadline), func() { close(d.deadlinePassed) })
+		defer timer.Stop()
 	}
+	client := gitlab.NewPollClient(d.client)
 	if d.jobToken {
-		_, err := d.client.TriggerPipelineWithJobToken(ctx, "acme", "platform", "main", "test-job-token", nil)
+		_, _, err := client.CreateChildPipelineWithInputs(ctx, deadline, "acme", "platform", "main", "test-job-token", nil)
 		return err
 	}
-	_, err := d.client.CreatePipelineWithInputs(ctx, "acme", "platform", "main", nil)
+	_, _, err := client.CreatePipelineWithInputs(ctx, deadline, "acme", "platform", "main", nil)
 	return err
 }
 

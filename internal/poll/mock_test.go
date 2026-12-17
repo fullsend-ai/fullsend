@@ -737,14 +737,14 @@ func (m *mockClient) GetProjectPath(_ context.Context, projectID int) (string, e
 // This lets most dispatch_test.go assertions keep reading
 // pipelineCall.Variables unchanged while still exercising the real
 // input-encoding/chunking logic end to end.
-func (m *mockClient) CreatePipelineWithInputs(_ context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+func (m *mockClient) CreatePipelineWithInputs(_ context.Context, _ time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
 	return m.createPipelineWithInputs(owner, repo, ref, "", inputs)
 }
 
 // CreateChildPipelineWithInputs records a CI_JOB_TOKEN child-pipeline
 // dispatch exactly like CreatePipelineWithInputs, plus the job token it
 // was authenticated with, so tests can tell the two routes apart.
-func (m *mockClient) CreateChildPipelineWithInputs(_ context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+func (m *mockClient) CreateChildPipelineWithInputs(_ context.Context, _ time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
 	return m.createPipelineWithInputs(owner, repo, ref, jobToken, inputs)
 }
 
