@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,29 @@ const (
 	prepareJiraEvent   = `{"repo":"org/repo","entity":{"kind":"work_item","id":10042,"key":"PROJ-1","url":"https://example.atlassian.net/browse/PROJ-1"},"transition":{"kind":"comment_added","comment":{"body":"/fs-code","command":"/fs-code"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":[]},"source":{"system":"jira","raw_type":"comment"}}`
 	prepareGitHubEvent = `{"repo":"org/repo","entity":{"kind":"work_item","id":10,"url":"https://github.com/org/repo/issues/10"},"transition":{"kind":"label_changed","label":{"name":"ready-to-code","action":"added"}},"actor":{"id":"u1","kind":"human","role":"write","is_entity_author":false},"state":{"labels":["ready-to-code"]},"source":{"system":"github","raw_type":"issues"}}`
 )
+
+func TestArtifactStagingError(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"missing run identity", artifacts.ErrMissingRunIdentity, "no scan snapshot is available and no current run directory could be identified; nothing is prepared"},
+		{"oversized file", artifacts.ErrOutputFileTooLarge, "preparing artifacts: an output file exceeds the 256 MiB limit"},
+		{"generic failure", os.ErrPermission, "preparing artifacts failed; nothing is prepared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := fmt.Errorf("output/private-report.json: %w", tc.cause)
+			err := &artifactStagingError{cause: cause}
+			if got := err.Error(); got != tc.want {
+				t.Errorf("public error = %q, want %q", got, tc.want)
+			}
+			if !errors.Is(err, cause) || !errors.Is(err, tc.cause) {
+				t.Error("staging error must retain its underlying cause")
+			}
+		})
+	}
+}
 
 // prepareFixture lays out a fullsend dir with config, and a run output dir
 // holding run-level metadata plus transcript files.

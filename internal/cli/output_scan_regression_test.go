@@ -225,6 +225,41 @@ func TestAgentResultFileContract(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name, result, contents, link string
+	}{
+		{name: "nested path", result: filepath.Join("nested", "report.json"), contents: `{}`},
+		{name: "over size cap", result: "report.json", contents: `{}` + strings.Repeat(" ", agentResultMaxBytes-1)},
+		{name: "symlink", result: "report.json", link: "target.json", contents: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.link == "" {
+				writeTestFiles(t, dir, map[string]string{tc.result: tc.contents})
+			} else {
+				writeTestFiles(t, dir, map[string]string{tc.link: tc.contents})
+				if err := os.Symlink(tc.link, filepath.Join(dir, tc.result)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h := &harness.Harness{RunnerEnv: map[string]string{"FULLSEND_OUTPUT_FILE": tc.result}}
+			if got, ok := agentResultFile(h, dir); got != "" || ok {
+				t.Errorf("agentResultFile = (%q, %t), want an ineligible result", got, ok)
+			}
+		})
+	}
+}
+
+func TestPostScriptGateUncontainedOutput(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{"agent-result.json": `{}`})
+	for _, cause := range []error{errUncontainedOutput, errors.Join(errUncontainedOutput, errUncontainedOversizedOutput)} {
+		scan := &outputScanError{err: cause, files: 1}
+		runErr := postScanRunError(nil, postScanArtifactsOutcome(scan, nil))
+		if got := postScriptGate(&harness.Harness{}, false, false, runErr, dir); got.run || got.scanOnly || got.failure != nil {
+			t.Errorf("gate for %v = %+v, want no posting despite an intact result", cause, got)
+		}
+	}
 }
 
 func TestPostScriptGateTranscriptOverride(t *testing.T) {

@@ -149,11 +149,8 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 	if h.ValidationLoop != nil && !validationPassed {
 		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
 	}
-	if errors.Is(runErr, errUncontainedOversizedOutput) {
-		return postScriptDecision{message: "Skipping post-script: the output scan could not contain an oversized file"}
-	}
-	if errors.Is(runErr, errUncontainedOutput) {
-		return postScriptDecision{message: "Skipping post-script: some unscanned output could not be contained"}
+	if veto := postScriptContainmentVeto(runErr); veto.message != "" {
+		return veto
 	}
 	var scanErr *outputScanError
 	scanFailed := errors.As(runErr, &scanErr)
@@ -213,6 +210,17 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 		return postScriptDecision{message: "Skipping post-script: agent reported error via transcript"}
 	}
 	return postScriptDecision{run: true}
+}
+
+func postScriptContainmentVeto(runErr error) postScriptDecision {
+	switch {
+	case errors.Is(runErr, errUncontainedOversizedOutput):
+		return postScriptDecision{message: "Skipping post-script: the output scan could not contain an oversized file"}
+	case errors.Is(runErr, errUncontainedOutput):
+		return postScriptDecision{message: "Skipping post-script: some unscanned output could not be contained"}
+	default:
+		return postScriptDecision{}
+	}
 }
 
 func postScriptResultVeto(h *harness.Harness, outputDir string, scanErr *outputScanError) postScriptDecision {

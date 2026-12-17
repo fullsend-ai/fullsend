@@ -30,14 +30,12 @@ func TestCollectPostScanSecurityArtifactsRunsOnScanFailure(t *testing.T) {
 	scanErr := errors.New("could not write sanitized output file")
 	err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", scanErr, download)
 
-	if err == nil {
-		t.Fatal("expected an error")
+	if !downloaded {
+		t.Error("sandbox findings must be extracted even when the scan failed")
 	}
-	if !(downloaded) {
-		t.Error("sandbox findings must be extracted even when the scan failed: expected True: downloaded")
-	}
-	if !strings.Contains(err.Error(), "post-agent output scan failed") {
-		t.Errorf("%q does not contain %q", err.Error(), "post-agent output scan failed")
+	var outcome *postScanArtifactsError
+	if !errors.As(err, &outcome) || !errors.Is(outcome.scan, scanErr) || outcome.chain != nil {
+		t.Errorf("error = %v, want original scan failure and no chain failure", err)
 	}
 	if !strings.Contains(buf.String(), "Security findings extracted") {
 		t.Errorf("%q does not contain %q", buf.String(), "Security findings extracted")
@@ -57,8 +55,9 @@ func TestCollectPostScanSecurityArtifactsKeepsQuietStatusDetail(t *testing.T) {
 	var buf bytes.Buffer
 	err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), config.ProgressVerbosityQuiet, scanErr, download)
 
-	if err == nil {
-		t.Fatal("expected an error")
+	var gotScan *outputScanError
+	if !errors.As(err, &gotScan) || gotScan != scanErr {
+		t.Fatalf("error = %v, want original output scan failure", err)
 	}
 	if !strings.Contains(err.Error(), name) {
 		t.Errorf("the run error keeps the path for telemetry: %q does not contain %q", err.Error(), name)
@@ -99,11 +98,9 @@ func TestCollectPostScanSecurityArtifactsAuditChainBranches(t *testing.T) {
 
 		var buf bytes.Buffer
 		err := collectPostScanSecurityArtifacts(runDir, "sandbox", ui.New(&buf), "", nil, download)
-		if err == nil {
-			t.Fatal("a tampered chain must reach the run error: expected an error")
-		}
-		if !strings.Contains(err.Error(), "audit log integrity check failed") {
-			t.Errorf("%q does not contain %q", err.Error(), "audit log integrity check failed")
+		var outcome *postScanArtifactsError
+		if !errors.As(err, &outcome) || outcome.chain == nil || outcome.scan != nil {
+			t.Errorf("error = %v, want a chain failure and no scan failure", err)
 		}
 		if !strings.Contains(buf.String(), "Audit log integrity check FAILED") {
 			t.Errorf("%q does not contain %q", buf.String(), "Audit log integrity check FAILED")
