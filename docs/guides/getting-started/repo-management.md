@@ -1087,9 +1087,6 @@ the same `pull_request` shim, with the effects below. After the upgrade:
 - **Same-repo PRs** are reviewed automatically, as before, except while the
   PR has a merge conflict: GitHub does not run `pull_request` workflows until
   the conflict is resolved. Comment `/fs-review` or `/fs-retro` meanwhile.
-  Opening or pushing to a draft PR does not start a review either: mark the
-  PR ready for review, add the `fs:review:ready` label or comment
-  `/fs-review` to review it.
 - **Fork PRs** (GitHub) are reviewed and retro'd automatically again from
   the release that adds `.github/workflows/fullsend-fork-pr.yaml`; see
   [Fork pull requests](#fork-pull-requests). On an older release, someone
@@ -1111,6 +1108,13 @@ the same `pull_request` shim, with the effects below. After the upgrade:
 Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
+
+The reusable dispatch workflow controls draft review for both `pull_request`
+and legacy `pull_request_target` events. Once the workflow pin includes the
+draft gate, opening or pushing to a same-repo draft does not start a review
+by default, even if the shim still uses `pull_request_target`. To start a
+review, mark the PR ready, add `fs:review:ready`, or comment `/fs-review`.
+The fix agent's pushes can still trigger re-review on a draft.
 
 ### Fork pull requests
 

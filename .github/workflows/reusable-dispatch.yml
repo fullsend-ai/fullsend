@@ -765,206 +765,6 @@ jobs:
           echo "stage=${STAGE}" >> "${GITHUB_OUTPUT}"
           echo "trigger_source=${TRIGGER_SOURCE}" >> "${GITHUB_OUTPUT}"
 
-      # Do not mint a write-capable token or mutate skip notes when review is
-      # disabled by repository configuration. The full validation steps below
-      # still enforce the same policy for the final routed stage.
-      - name: Check review deduplication guards
-        id: review-dedup-guard
-        if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
-        shell: bash
-        run: |
-          set -euo pipefail
-          allowed=true
-          prevalidated=false
-          kill_switch="false"
-          overlay_ks="null"
-          if [[ -f .fullsend/config.yaml ]]; then
-            if ! overlay_ks=$(yq -o=json '.kill_switch' .fullsend/config.yaml 2>/dev/null); then
-              echo "::warning::Could not read the review kill switch; skipping deduplication"
-              allowed=false
-              overlay_ks="null"
-            fi
-          fi
-          if [[ "${overlay_ks}" != "null" ]]; then
-            kill_switch="${overlay_ks}"
-          elif [[ -f .fullsend/config.base.yaml ]]; then
-            if ! kill_switch=$(yq -o=json '.kill_switch' .fullsend/config.base.yaml 2>/dev/null); then
-              echo "::warning::Could not read the base review kill switch; skipping deduplication"
-              allowed=false
-              kill_switch="false"
-            fi
-          fi
-          kill_switch="${kill_switch,,}"
-          kill_switch="${kill_switch#\"}"
-          kill_switch="${kill_switch%\"}"
-          if [[ "${kill_switch}" == "true" || "${kill_switch}" == "yes" ]]; then
-            echo "::notice::Review kill switch is active; skipping deduplication"
-            allowed=false
-          fi
-
-          if [[ -f .fullsend/config.yaml ]]; then
-            if ! agent_enabled=$(yq -r '.agents[] | select((.name | downcase) == "review") | .enabled' .fullsend/config.yaml 2>/dev/null | tail -1); then
-              echo "::warning::Could not check review agent enablement; skipping deduplication"
-              allowed=false
-            elif [[ "${agent_enabled}" == "false" ]]; then
-              echo "::notice::Review agent is disabled; skipping deduplication"
-              allowed=false
-            fi
-          fi
-          if [[ "${allowed}" == "true" ]]; then
-            prevalidated=true
-          fi
-          echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
-          echo "prevalidated=${prevalidated}" >> "${GITHUB_OUTPUT}"
-
-      # The CLI is the single implementation of review-diff hashing, prior
-      # review validation, and skip-note publication. Vendored callers provide
-      # the binary; default callers install the trusted workflow build.
-      - name: Detect review dedup CLI
-        id: review-cli-mode
-        if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize')) && steps.review-dedup-guard.outputs.allowed == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
-            echo "mode=vendored" >> "${GITHUB_OUTPUT}"
-          else
-            echo "mode=upstream" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Restore fullsend CLI cache for review dedup
-        id: review-cli-cache
-        if: steps.review-cli-mode.outcome == 'success' && steps.review-cli-mode.outputs.mode == 'upstream'
-        continue-on-error: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-
-      - name: Validate cached fullsend CLI for review dedup
-        id: review-cli-cache-validation
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-cli-cache.outputs.cache-hit == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1; then
-            echo "valid=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "valid=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Install review dedup CLI (vendored)
-        if: steps.review-cli-mode.outputs.mode == 'vendored'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
-          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-
-      - name: Checkout review dedup CLI installer
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          path: .review-dedup-actions
-          fetch-depth: 1
-          sparse-checkout: |
-            .github/actions/install-fullsend-cli/
-          sparse-checkout-cone-mode: false
-
-      - name: Install review dedup CLI (upstream)
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: ./.review-dedup-actions/.github/actions/install-fullsend-cli
-        with:
-          mode: upstream
-          install_dir: ${{ runner.temp }}/fullsend-review-dedup
-          add_to_path: 'false'
-          source_dir: ${{ runner.temp }}/fullsend-review-dedup-src
-          workflow_repository: ${{ job.workflow_repository }}
-          workflow_sha: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-          github_token: ${{ github.token }}
-
-      - name: Expose cached fullsend CLI for review dedup
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-cli-cache-validation.outputs.valid == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
-          mkdir -p "${install_dir}"
-          cp "${RUNNER_TEMP}/fullsend-cache/fullsend" "${install_dir}/fullsend"
-          chmod +x "${install_dir}/fullsend"
-
-      - name: Prepare fullsend CLI cache artifact for review dedup
-        id: review-cli-cache-prepare
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
-            echo "ready=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          mkdir -p "${RUNNER_TEMP}/fullsend-cache"
-          cp "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
-          "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1
-          echo "ready=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Save fullsend CLI cache for review dedup
-        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true') && steps.review-cli-cache-prepare.outcome == 'success' && steps.review-cli-cache-prepare.outputs.ready == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/fullsend-cache
-          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
-
-      # A synchronize event can be caused by merging the base branch into a
-      # PR without changing its effective diff. A fork PR push comes in as
-      # the shim's workflow_run with event_action synchronize (see "Resolve
-      # fork pull request for workflow_run") and gets the same check. Missing or incomplete
-      # metadata deliberately fails open in the CLI.
-      - name: Check unchanged review diff
-        id: review-diff
-        if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize')) && steps.review-dedup-guard.outputs.allowed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}
-          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
-          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "skip=false" >> "${GITHUB_OUTPUT}"
-          dedup_cli="${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
-          if [[ ! -x "${dedup_cli}" ]]; then
-            echo "::warning::Review deduplication CLI unavailable; running review"
-            exit 0
-          fi
-          if ! decision="$("${dedup_cli}" review-dedup \
-            --repo "${SOURCE_REPO}" \
-            --pr "${PR_NUMBER}" \
-            --app-set "${FULLSEND_APP_SET}" \
-            --app-client-id "${REVIEW_APP_CLIENT_ID}")"; then
-            echo "::warning::Review deduplication CLI failed; running review"
-            exit 0
-          fi
-          printf '%s\n' "${decision}"
-          while IFS='=' read -r key value; do
-            case "${key}" in
-              skip|prior_url) echo "${key}=${value}" >> "${GITHUB_OUTPUT}" ;;
-            esac
-          done <<< "${decision}"
       # CEL routing (#8726). A repository moves a built-in stage's routing
       # from the bash rules above to a CEL trigger by setting agents[].trigger
       # on the agent's entry in config.yaml; a harness trigger: never does.
@@ -1401,8 +1201,215 @@ jobs:
           echo "stage=${STAGE}" >> "${GITHUB_OUTPUT}"
           echo "trigger_source=${TRIGGER_SOURCE}" >> "${GITHUB_OUTPUT}"
 
-      # Only obtain a write-capable review token after final routing has
-      # authorized the review stage. The diff check above remains read-only.
+      # CEL can select review even when Bash skips a draft. Wait for the
+      # final stage so only pushes selected for review do the diff check.
+      # Honor the kill switch and review enablement before minting a review
+      # token or mutating skip notes.
+      - name: Check review deduplication guards
+        id: review-dedup-guard
+        if: >-
+          steps.route.outputs.stage == 'review' &&
+          (((github.event_name == 'pull_request_target' || github.event_name == 'pull_request')
+          && inputs.event_action == 'synchronize'
+          && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')))
+          || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          allowed=true
+          prevalidated=false
+          kill_switch="false"
+          overlay_ks="null"
+          if [[ -f .fullsend/config.yaml ]]; then
+            if ! overlay_ks=$(yq -o=json '.kill_switch' .fullsend/config.yaml 2>/dev/null); then
+              echo "::warning::Could not read the review kill switch; skipping deduplication"
+              allowed=false
+              overlay_ks="null"
+            fi
+          fi
+          if [[ "${overlay_ks}" != "null" ]]; then
+            kill_switch="${overlay_ks}"
+          elif [[ -f .fullsend/config.base.yaml ]]; then
+            if ! kill_switch=$(yq -o=json '.kill_switch' .fullsend/config.base.yaml 2>/dev/null); then
+              echo "::warning::Could not read the base review kill switch; skipping deduplication"
+              allowed=false
+              kill_switch="false"
+            fi
+          fi
+          kill_switch="${kill_switch,,}"
+          kill_switch="${kill_switch#\"}"
+          kill_switch="${kill_switch%\"}"
+          if [[ "${kill_switch}" == "true" || "${kill_switch}" == "yes" ]]; then
+            echo "::notice::Review kill switch is active; skipping deduplication"
+            allowed=false
+          fi
+
+          if [[ -f .fullsend/config.yaml ]]; then
+            if ! agent_enabled=$(yq -r '.agents[] | select((.name | downcase) == "review") | .enabled' .fullsend/config.yaml 2>/dev/null | tail -1); then
+              echo "::warning::Could not check review agent enablement; skipping deduplication"
+              allowed=false
+            elif [[ "${agent_enabled}" == "false" ]]; then
+              echo "::notice::Review agent is disabled; skipping deduplication"
+              allowed=false
+            fi
+          fi
+          if [[ "${allowed}" == "true" ]]; then
+            prevalidated=true
+          fi
+          echo "allowed=${allowed}" >> "${GITHUB_OUTPUT}"
+          echo "prevalidated=${prevalidated}" >> "${GITHUB_OUTPUT}"
+
+      # The CLI is the single implementation of review-diff hashing, prior
+      # review validation, and skip-note publication. Vendored callers provide
+      # the binary; default callers install the trusted workflow build.
+      - name: Detect review dedup CLI
+        id: review-cli-mode
+        if: steps.review-dedup-guard.outputs.allowed == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f .fullsend/bin/fullsend ]] && .fullsend/bin/fullsend review-dedup --help >/dev/null 2>&1; then
+            echo "mode=vendored" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mode=upstream" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Restore fullsend CLI cache for review dedup
+        id: review-cli-cache
+        if: steps.review-cli-mode.outcome == 'success' && steps.review-cli-mode.outputs.mode == 'upstream'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fullsend-cache
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+
+      - name: Validate cached fullsend CLI for review dedup
+        id: review-cli-cache-validation
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-cli-cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -x "${RUNNER_TEMP}/fullsend-cache/fullsend" ]] && "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1; then
+            echo "valid=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "valid=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Install review dedup CLI (vendored)
+        if: steps.review-cli-mode.outputs.mode == 'vendored'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/fullsend-review-dedup"
+          cp .fullsend/bin/fullsend "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+          chmod +x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+
+      - name: Checkout review dedup CLI installer
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          path: .review-dedup-actions
+          fetch-depth: 1
+          sparse-checkout: |
+            .github/actions/install-fullsend-cli/
+          sparse-checkout-cone-mode: false
+
+      - name: Install review dedup CLI (upstream)
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.review-dedup-actions/.github/actions/install-fullsend-cli
+        with:
+          mode: upstream
+          install_dir: ${{ runner.temp }}/fullsend-review-dedup
+          add_to_path: 'false'
+          source_dir: ${{ runner.temp }}/fullsend-review-dedup-src
+          workflow_repository: ${{ job.workflow_repository }}
+          workflow_sha: ${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+          github_token: ${{ github.token }}
+
+      - name: Expose cached fullsend CLI for review dedup
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && steps.review-cli-cache-validation.outputs.valid == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_dir="${RUNNER_TEMP}/fullsend-review-dedup"
+          mkdir -p "${install_dir}"
+          cp "${RUNNER_TEMP}/fullsend-cache/fullsend" "${install_dir}/fullsend"
+          chmod +x "${install_dir}/fullsend"
+
+      - name: Prepare fullsend CLI cache artifact for review dedup
+        id: review-cli-cache-prepare
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" ]]; then
+            echo "ready=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          mkdir -p "${RUNNER_TEMP}/fullsend-cache"
+          cp "${RUNNER_TEMP}/fullsend-review-dedup/fullsend" "${RUNNER_TEMP}/fullsend-cache/fullsend"
+          "${RUNNER_TEMP}/fullsend-cache/fullsend" review-dedup --help >/dev/null 2>&1
+          echo "ready=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Save fullsend CLI cache for review dedup
+        if: steps.review-cli-mode.outputs.mode == 'upstream' && (steps.review-cli-cache.outputs.cache-hit != 'true' || steps.review-cli-cache-validation.outputs.valid != 'true') && steps.review-cli-cache-prepare.outcome == 'success' && steps.review-cli-cache-prepare.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fullsend-cache
+          key: fullsend-review-dedup-cli-${{ steps.review-cli-mode.outputs.mode }}-${{ runner.arch }}-${{ hashFiles('.fullsend/bin/fullsend') }}-${{ (github.event_name == 'pull_request' && job.workflow_sha == github.sha && github.event.pull_request.base.sha || job.workflow_sha) }}
+
+      # A synchronize event can be caused by merging the base branch into a
+      # PR without changing its effective diff. A fork PR push comes in as
+      # the shim's workflow_run with event_action synchronize (see "Resolve
+      # fork pull request for workflow_run") and gets the same check. Missing
+      # or incomplete metadata deliberately fails open in the CLI.
+      - name: Check unchanged review diff
+        id: review-diff
+        if: steps.review-dedup-guard.outputs.allowed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}
+          FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}
+          REVIEW_APP_CLIENT_ID: ${{ vars.FULLSEND_REVIEW_CLIENT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+          dedup_cli="${RUNNER_TEMP}/fullsend-review-dedup/fullsend"
+          if [[ ! -x "${dedup_cli}" ]]; then
+            echo "::warning::Review deduplication CLI unavailable; running review"
+            exit 0
+          fi
+          if ! decision="$("${dedup_cli}" review-dedup \
+            --repo "${SOURCE_REPO}" \
+            --pr "${PR_NUMBER}" \
+            --app-set "${FULLSEND_APP_SET}" \
+            --app-client-id "${REVIEW_APP_CLIENT_ID}")"; then
+            echo "::warning::Review deduplication CLI failed; running review"
+            exit 0
+          fi
+          printf '%s\n' "${decision}"
+          while IFS='=' read -r key value; do
+            case "${key}" in
+              skip|prior_url) echo "${key}=${value}" >> "${GITHUB_OUTPUT}" ;;
+            esac
+          done <<< "${decision}"
+
+      # The diff check is read-only. Mint a write-capable token only when
+      # the check finds a previous review and a skip note needs publishing.
       - name: Checkout upstream defaults for review skip note
         if: ((github.event_name == 'pull_request_target' || github.event_name == 'pull_request') && inputs.event_action == 'synchronize' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize')) && steps.route.outputs.stage == 'review' && steps.review-diff.outputs.skip == 'true' && hashFiles('.defaults/action.yml', '.fullsend/.defaults/action.yml') == ''
         continue-on-error: true

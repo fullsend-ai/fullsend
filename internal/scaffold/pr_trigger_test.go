@@ -205,31 +205,11 @@ func TestHarnessJobsSkipForkPullRequest(t *testing.T) {
 	}
 }
 
-// TestReviewDedupStepsSkipForkPullRequest checks that the route job's
-// synchronize review-dedup steps, which run before "Determine stage", do no
-// work for a fork or Dependabot PR on pull_request.
+// TestReviewDedupStepsSkipForkPullRequest checks that the shared dedup guard
+// does no work for a fork or Dependabot PR on pull_request.
 func TestReviewDedupStepsSkipForkPullRequest(t *testing.T) {
-	content := loadRepoFile(".github/workflows/reusable-dispatch.yml")(t)
-	var wf struct {
-		Jobs map[string]struct {
-			Steps []struct {
-				Name string `yaml:"name"`
-				If   string `yaml:"if"`
-			} `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal(content, &wf))
-	var checked int
-	for _, step := range wf.Jobs["route"].Steps {
-		// Steps gated on the routed stage already exclude these PRs.
-		if !strings.Contains(step.If, "inputs.event_action == 'synchronize'") ||
-			strings.Contains(step.If, "steps.route.outputs.stage") {
-			continue
-		}
-		checked++
-		assert.Contains(t, step.If, prDispatchGuard, "route step %q must skip fork and Dependabot PRs on pull_request", step.Name)
-	}
-	assert.NotZero(t, checked, "route job synchronize steps")
+	guard := extractWorkflowStep(t, "reusable-dispatch.yml", "route", "Check review deduplication guards")
+	assert.Contains(t, guard.If, prDispatchGuard, "the review dedup guard must skip fork and Dependabot PRs on pull_request")
 }
 
 // TestPullRequestTargetBranchesCoverPullRequest fails on any line in the

@@ -302,10 +302,8 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 	requireYQ(t)
 	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    trigger: \"true\"\n"}
 	for _, tc := range []struct {
-		name        string
-		bashEnv     map[string]string
-		eventName   string
-		optInExtras map[string]string
+		name    string
+		bashEnv map[string]string
 	}{
 		{
 			name: "same-repo pull_request",
@@ -317,7 +315,6 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 				"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
 				"ORG_NAME": "acme", "PR_DRAFT": "true",
 			},
-			eventName: "pull_request",
 		},
 		{
 			name: "fork workflow_run",
@@ -326,10 +323,6 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 				env["FORK_PR_DRAFT"] = "true"
 				return env
 			}(),
-			eventName: "workflow_run",
-			optInExtras: map[string]string{
-				"EVENT_ACTION": "completed",
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -337,7 +330,8 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 			bash := runRouteStep(t, "Determine stage", tc.bashEnv, map[string]string{"bin/gh": permissionGHStub})
 			assert.Empty(t, bash.outputs["stage"])
 			assert.Contains(t, bash.stdout, "::notice::Draft pull request: default routing does not start a review")
-			if tc.eventName == "workflow_run" {
+			eventName := tc.bashEnv["EVENT_NAME"]
+			if eventName == "workflow_run" {
 				// The real workflow only runs the opt-in step for a
 				// workflow_run event whose action the bash router mapped
 				// back to a pull_request action, so a draft branch that
@@ -352,11 +346,9 @@ func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
 			// that also sets opt_in=true. "Evaluate CEL route" is covered by
 			// TestEvaluateCELRouteWorkflowRun; it is draft-blind, like
 			// Finalize stage.
-			env := optInEnv(tc.eventName, "false", bash.outputs["stage"])
+			env := optInEnv(eventName, "false", bash.outputs["stage"])
+			env["EVENT_ACTION"] = tc.bashEnv["EVENT_ACTION"]
 			env["ROUTED_ACTION"] = bash.outputs["event_action"]
-			for k, v := range tc.optInExtras {
-				env[k] = v
-			}
 			optIn := runRouteStep(t, "Detect CEL route opt-in", env, files)
 			assert.Equal(t, "review", optIn.outputs["agent"])
 			assert.Equal(t, "true", optIn.outputs["opt_in"])

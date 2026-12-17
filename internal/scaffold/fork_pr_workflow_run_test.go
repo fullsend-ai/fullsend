@@ -818,6 +818,15 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 				"the direct draft flag reads the webhook pull request's draft state")
 			assert.Equal(t, "${{ steps.fork-pr.outputs.draft }}", s.Env["FORK_PR_DRAFT"],
 				"the fork draft flag reads the resolver's draft output")
+			assert.Equal(t, "${{ github.actor }}", s.Env["EVENT_ACTOR"])
+			assert.Equal(t, "${{ github.repository_owner }}", s.Env["ORG_NAME"])
+			assert.Equal(t, "${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}", s.Env["FULLSEND_APP_SET"])
+		case "review-cli-mode", "review-diff":
+			assert.Equal(t, "steps.review-dedup-guard.outputs.allowed == 'true'", s.If, "step %q", s.Name)
+			assert.Less(t, order["review-dedup-guard"], i, "step %q needs the dedup guard", s.Name)
+			if s.ID == "review-diff" {
+				assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", s.Env["PR_NUMBER"])
+			}
 		case "payload":
 			assert.Equal(t, "${{ steps.pr-head.outputs.pr_json || steps.fork-pr.outputs.pr_json }}", s.Env["PR_HEAD_JSON"])
 		}
@@ -825,8 +834,8 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 	assert.Less(t, order["fork-pr"], order["bash-route"])
 	assert.NotContains(t, route.Permissions, "actions", "the route job reads no Actions run history")
 
-	// A fork push gets the same review dedup and skip note as a same-repo
-	// synchronize, after "Determine stage" rebuilt its action.
+	// Direct and fork pushes deduplicate only after final routing.
+	// An empty Bash route alone can still lead to a CEL review.
 	forkSync := "(github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize')"
 	var dedupSteps int
 	for i, st := range route.Steps {
@@ -835,12 +844,13 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		}
 		dedupSteps++
 		assert.Contains(t, st.If, forkSync, "step %q", st.Name)
-		assert.Less(t, order["bash-route"], i, "step %q needs the routed action", st.Name)
+		assert.Contains(t, st.If, "steps.route.outputs.stage == 'review'", "step %q", st.Name)
+		assert.Less(t, order["route"], i, "step %q needs the final stage", st.Name)
 		if pr, ok := st.Env["PR_NUMBER"]; ok {
 			assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", pr, "step %q", st.Name)
 		}
 	}
-	assert.Equal(t, 10, dedupSteps)
+	assert.Equal(t, 8, dedupSteps)
 	for _, s := range route.Steps {
 		if strings.Contains(s.Name, "mint") || strings.Contains(s.Name, "Mint") {
 			assert.Less(t, order["fork-pr"], order[s.ID], "the PR is resolved before any token mint")

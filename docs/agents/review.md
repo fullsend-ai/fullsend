@@ -68,7 +68,9 @@ the `fs:review:ready` label does not start a fork PR review. Dependabot
 PRs are not reviewed automatically. On either, someone with triage access
 or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
 For GitHub `pull_request` synchronize events (and `pull_request_target` from shims that have not been upgraded), the review is skipped when the complete effective diff matches the previous app-verified approved review. For each skip, the guard posts a new PR-visible `fullsend:review-skip` status comment that links the previous approved review, and minimizes the bot's earlier skip notes as outdated. A later full review edits each skip note once, in place, to name the commit that superseded it. GitLab diff metadata uses the same normalized model, but the GitLab poller does not consume this marker yet and continues to review synchronized merge requests.
-The deduplication check runs before final Bash/CEL stage selection, so CEL-selected review routes participate as well. File modes are part of the compared effective diff identity, so executable-bit changes cannot be hidden by an otherwise identical textual patch.
+The deduplication check runs only after the default rules or a CEL trigger
+select review. File modes are part of the compared effective diff, so an
+otherwise identical textual patch cannot hide executable-bit changes.
 The guard fails open and runs the review when there is no prior diff hash, the prior review cannot be verified, a required hash/head or base/head tree-mode API call fails,
 the file listing is incomplete or truncated, or any file has no representable patch (for example, a binary or rename-only change).
 If a built-in GitHub review run is cancelled while its commit is still the
