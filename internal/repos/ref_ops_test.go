@@ -369,7 +369,7 @@ func TestReplaceShimRef_DollarSignInRef(t *testing.T) {
 }
 
 func TestCollectGitLabUpgradeTemplates_IncludesPipelineWrapper(t *testing.T) {
-	files, err := collectGitLabUpgradeTemplates(nil, nil, "v0.1.0", "")
+	files, err := collectGitLabUpgradeTemplates(nil, nil, nil, "v0.1.0", "")
 	if err != nil {
 		t.Fatalf("collectGitLabUpgradeTemplates: %v", err)
 	}
@@ -416,7 +416,7 @@ func TestCollectGitLabUpgradeTemplates_RendersRunnerImageForTarget(t *testing.T)
 		// control jobs keep the runner image.
 		{"v0.51.0", "0.51.0", scaffold.RunnerImageRepository},
 	} {
-		files, err := collectGitLabUpgradeTemplates(nil, nil, "deadbeef1234567890abcdef1234567890abcdef", tc.ref)
+		files, err := collectGitLabUpgradeTemplates(nil, nil, nil, "deadbeef1234567890abcdef1234567890abcdef", tc.ref)
 		if err != nil {
 			t.Fatalf("collectGitLabUpgradeTemplates: %v", err)
 		}

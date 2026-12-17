@@ -346,7 +346,7 @@ func probeGitLabWebhookState(ctx context.Context, client forge.Client, baseURL, 
 	}
 
 	if st.triggerToken != "" {
-		st.unboundPrivilegedTrigger = unmanagedTriggerExceedsCeiling(ctx, client, owner, repo, unmanaged)
+		st.unboundPrivilegedTrigger = unmanagedTriggerExceedsCeiling(ctx, client, owner, repo, project.DefaultBranch, unmanaged)
 	}
 
 	hooks, err := client.ListProjectHooks(ctx, owner, repo)
@@ -364,13 +364,20 @@ func probeGitLabWebhookState(ctx context.Context, client forge.Client, baseURL, 
 }
 
 // unmanagedTriggerExceedsCeiling reports whether any trigger token Fullsend
-// does not manage is owned at or above Maintainer, or has an owner that
-// cannot be identified or looked up. Such a token could be the one stored in
-// FULLSEND_TRIGGER_TOKEN, because the stored value cannot be tied to a
-// specific trigger, so its owner must satisfy the same runtime privilege
-// ceiling as a managed trigger before the stored value is reused. An owner
-// without project membership holds no project privilege.
-func unmanagedTriggerExceedsCeiling(ctx context.Context, client forge.Client, owner, repo string, unmanaged []forge.PipelineTriggerToken) bool {
+// does not manage is owned at or above Maintainer, has an owner that cannot be
+// identified or looked up, or has a project member owner that a protected
+// branch rule other than defaultBranch's may admit (or whose rules cannot be
+// read). Such a token could be the one stored in FULLSEND_TRIGGER_TOKEN,
+// because the stored value cannot be tied to a specific trigger, so its owner
+// must satisfy the same runtime privilege ceiling and other-protected-branch
+// check as a managed trigger before the stored value is reused. An owner
+// without project membership holds no project privilege. An empty
+// defaultBranch, for callers that could not read the project, excludes no rule
+// from the protected-branch check, so every rule is evaluated and the owner's
+// admission cannot be assumed bounded.
+func unmanagedTriggerExceedsCeiling(ctx context.Context, client forge.Client, owner, repo, defaultBranch string, unmanaged []forge.PipelineTriggerToken) bool {
+	var rules []forge.ProtectedBranchRule
+	rulesLoaded := false
 	for _, t := range unmanaged {
 		if t.OwnerID == 0 {
 			return true
@@ -379,6 +386,17 @@ func unmanagedTriggerExceedsCeiling(ctx context.Context, client forge.Client, ow
 		switch {
 		case err == nil:
 			if level >= forge.GitLabAccessLevelMaintainer {
+				return true
+			}
+			if !rulesLoaded {
+				var listErr error
+				rules, listErr = client.ListProtectedBranches(ctx, owner, repo)
+				if listErr != nil {
+					return true
+				}
+				rulesLoaded = true
+			}
+			if len(otherProtectedBranchAdmissions(rules, defaultBranch, t.OwnerID, level)) > 0 {
 				return true
 			}
 		case forge.IsNotFound(err):
@@ -724,13 +742,17 @@ func definesDispatcherJob(content []byte) bool {
 //   - ci_pipeline_variables_minimum_override_role must be no_one_allowed
 //     (ADR 0131): a trigger-token holder must not be able to override
 //     FULLSEND_DISPATCH_SECRET or other variables with trigger variables.
-//   - The default branch must be the only protected branch rule. The trigger
-//     token is project-wide: pinning the webhook URL to the default branch
-//     does not stop a bearer-token holder from requesting a pipeline on any
-//     other ref, and a protected ref whose CI configuration lacks the same
-//     isolation could run privileged jobs with protected credentials. That
-//     isolation cannot be established for refs this check never evaluates,
-//     so any other protected-branch rule defers the fast path.
+//   - No protected-branch rule other than the default branch's may admit a
+//     trigger owner. The trigger token is project-wide: pinning the webhook
+//     URL to the default branch does not stop a bearer-token holder from
+//     requesting a pipeline on any other ref, and a protected ref whose CI
+//     configuration lacks the same isolation could run privileged jobs with
+//     protected credentials. GitLab runs a trigger pipeline as the token's
+//     owner and refuses it on a protected branch whose rule does not let
+//     that owner push or merge, so another protected branch is safe only
+//     when its rule provably does not admit the owner. That is checked per
+//     owner (see gitlabTriggerOwnerProblem and otherProtectedBranchAdmissions)
+//     and fails closed on grants it cannot resolve.
 //   - Protected tags: trigger tokens can name a tag as the ref, and a tag's
 //     CI configuration is never evaluated here, so any protected-tag rule
 //     defers the fast path as well.
@@ -802,13 +824,10 @@ func gitlabTriggerProjectSafetyProblem(ctx context.Context, client forge.Client,
 	if err != nil {
 		return "", safeAPIError("listing protected branches", err)
 	}
-	var others []string
 	defaultProtected := false
 	for _, r := range rules {
 		if r.Name == defaultBranch {
 			defaultProtected = true
-		} else {
-			others = append(others, r.Name)
 		}
 	}
 	// The dispatcher only receives protected variables on a protected default
@@ -818,10 +837,8 @@ func gitlabTriggerProjectSafetyProblem(ctx context.Context, client forge.Client,
 	if defaultBranch != "" && !defaultProtected {
 		return fmt.Sprintf("webhook fast-path deferred: default branch %q has no protected-branch rule, so trigger pipelines would not receive protected variables and the managed credentials are revoked", defaultBranch), nil
 	}
-	if len(others) > 0 {
-		sort.Strings(others)
-		return fmt.Sprintf("webhook fast-path deferred: the project has protected-branch rules other than the default branch (%s), and the project-wide trigger token could start privileged pipelines on those refs", strings.Join(others, ", ")), nil
-	}
+	// Other protected-branch rules are judged per trigger owner, which this
+	// project-level check does not know (see gitlabTriggerOwnerProblem).
 	// Trigger tokens can name a tag as the ref, and protected tags receive
 	// protected CI/CD variables just as protected branches do. A tag points
 	// at an arbitrary commit whose CI configuration this check never
@@ -989,9 +1006,12 @@ func gitlabHookNamedTriggers(ctx context.Context, client forge.Client, owner, re
 // access, which is an install-time capability only: a token owned by a
 // Maintainer or Owner (including through group membership) is rejected, as
 // is one whose owner cannot be identified or looked up, and one whose owner
-// lacks the Developer access a trigger pipeline needs. A non-empty problem
-// completes "webhook fast-path blocked: …"; an error means the owner could
-// not be verified and the caller must fail closed.
+// lacks the Developer access a trigger pipeline needs. A Developer-level
+// owner is also rejected when a protected-branch rule other than the default
+// branch's may admit it (see otherProtectedBranchAdmissions), since its token
+// could then start privileged pipelines on that branch. A non-empty problem
+// is a complete deferral reason; an error means the owner could not be
+// verified and the caller must fail closed.
 //
 // accountKeys maps the trigger-only account (#8437) to its recorded deploy
 // key. GitLab lets the user who added a deploy key in the default branch's
@@ -1003,15 +1023,17 @@ func gitlabTriggerOwnerProblem(ctx context.Context, client forge.Client, owner, 
 }
 
 // gitlabTriggerOwnerProblemSkipping is gitlabTriggerOwnerProblem that skips the
-// protected-branch admission check for the owners in skipAdmission and enforces
-// only the Developer ceiling for them. It is used for a trigger account whose
-// dispatch activation is not recorded: its push grant is not expected then,
-// but its bearer must still not act above Developer.
+// default-branch admission check for the owners in skipAdmission and enforces
+// only the Developer ceiling and the other-protected-branch check for them. It
+// is used for a trigger account whose dispatch activation is not recorded: its
+// push grant is not expected then, but its bearer must still not act above
+// Developer or reach another protected branch.
 func gitlabTriggerOwnerProblemSkipping(ctx context.Context, client forge.Client, owner, repo, defaultBranch string, triggers []forge.PipelineTriggerToken, accountKeys map[int64]int, skipAdmission map[int64]bool) (string, error) {
 	levels := map[int64]int{}
+	var rules []forge.ProtectedBranchRule
 	var defaultRule *forge.ProtectedBranchRule
 	rulesLoaded := false
-	var problems []string
+	var problems, branchProblems []string
 	for _, t := range triggers {
 		if t.OwnerID == 0 {
 			return "", fmt.Errorf("verifying owner of pipeline trigger token ID %d: GitLab reported no owner, so its runtime privilege cannot be verified", t.ID)
@@ -1036,7 +1058,8 @@ func gitlabTriggerOwnerProblemSkipping(ctx context.Context, client forge.Client,
 			// default branch rule, which can differ from the poller identities
 			// granted access earlier.
 			if !rulesLoaded {
-				rules, err := client.ListProtectedBranches(ctx, owner, repo)
+				var err error
+				rules, err = client.ListProtectedBranches(ctx, owner, repo)
 				if err != nil {
 					return "", safeAPIError("listing protected branches", err)
 				}
@@ -1050,12 +1073,117 @@ func gitlabTriggerOwnerProblemSkipping(ctx context.Context, client forge.Client,
 			if defaultRule != nil && !skipAdmission[t.OwnerID] && !protectedRuleAdmitsUser(*defaultRule, t.OwnerID, level) && !protectedRuleAdmitsDeployKey(*defaultRule, accountKeys[t.OwnerID]) {
 				problems = append(problems, fmt.Sprintf("pipeline trigger token ID %d is owned by a user without verifiable push or merge access to protected branch %q, so GitLab may reject its pipeline requests; grant that identity merge access to the default branch", t.ID, defaultBranch))
 			}
+			// The token is project-wide, so its owner must not be admitted to
+			// any other protected branch either, whatever skipAdmission says.
+			if admitted := otherProtectedBranchAdmissions(rules, defaultBranch, t.OwnerID, level); len(admitted) > 0 {
+				branchProblems = append(branchProblems, fmt.Sprintf("pipeline trigger token ID %d could start pipelines on %s", t.ID, strings.Join(admitted, ", ")))
+			}
 		}
 	}
-	if len(problems) == 0 {
+	var out []string
+	if len(problems) > 0 {
+		out = append(out, fmt.Sprintf("webhook fast-path blocked: %s. Trigger pipelines run with the token owner's permissions, so no runtime credential may be owned above Developer; the install-time Maintainer credential is used only transiently to provision and revoke. The fast path stays disabled and the polling schedules remain in effect until a trigger token owned by a Developer-level identity can be provisioned", strings.Join(problems, "; ")))
+	}
+	if len(branchProblems) > 0 {
+		out = append(out, otherProtectedBranchReason(strings.Join(branchProblems, "; ")))
+	}
+	return strings.Join(out, "; "), nil
+}
+
+// otherProtectedBranchReason completes a deferral reason for trigger owners a
+// protected-branch rule other than the default branch's may admit; what
+// names the owners and branches.
+func otherProtectedBranchReason(what string) string {
+	return fmt.Sprintf("webhook fast-path deferred: %s. GitLab runs a trigger pipeline as the token's owner and allows it on a protected branch only when that branch's rule lets the owner push or merge, so the project-wide trigger token could start privileged pipelines on those refs. To enable the fast path, restrict each such rule so it provably does not admit the owner (for example push: No one and merge: Maintainers, with no user, group, custom-role or deploy-key grants), or remove it", what)
+}
+
+// gitlabOtherProtectedBranchProblem returns a deferral reason when a
+// protected-branch rule other than defaultBranch's may admit the identity
+// who, with the given user ID, at Developer access: the access a trigger
+// owner is held to once its trigger exists. It lets a handoff defer before
+// any trigger is created; the trigger owner check repeats it on every
+// converge. userID 0 stands for an account that does not exist yet, which no
+// per-user grant can name. An error means the rules could not be read.
+func gitlabOtherProtectedBranchProblem(ctx context.Context, client forge.Client, owner, repo, defaultBranch string, userID int64, who string) (string, error) {
+	rules, err := client.ListProtectedBranches(ctx, owner, repo)
+	if err != nil {
+		return "", safeAPIError("listing protected branches", err)
+	}
+	admitted := otherProtectedBranchAdmissions(rules, defaultBranch, userID, forge.GitLabAccessLevelDeveloper)
+	if len(admitted) == 0 {
 		return "", nil
 	}
-	return fmt.Sprintf("webhook fast-path blocked: %s. Trigger pipelines run with the token owner's permissions, so no runtime credential may be owned above Developer; the install-time Maintainer credential is used only transiently to provision and revoke. The fast path stays disabled and the polling schedules remain in effect until a trigger token owned by a Developer-level identity can be provisioned", strings.Join(problems, "; ")), nil
+	return otherProtectedBranchReason(fmt.Sprintf("a pipeline trigger owned by %s at Developer access could start pipelines on %s", who, strings.Join(admitted, ", "))), nil
+}
+
+// otherProtectedBranchAdmissions returns, sorted, a description of every
+// protected-branch rule other than defaultBranch's that may admit the user
+// with the given ID and project access level to push or merge, and so to
+// start pipelines on the refs it protects. Unlike protectedRuleAdmitsUser it
+// fails closed: a grant it cannot resolve to "does not admit this user" (a
+// group, custom-role or deploy-key grant, an unknown access level, or a rule
+// with no readable push or merge access) counts as admitting. Wildcard rules
+// are judged by their grants like any other rule.
+func otherProtectedBranchAdmissions(rules []forge.ProtectedBranchRule, defaultBranch string, userID int64, level int) []string {
+	var out []string
+	for _, r := range rules {
+		if r.Name == defaultBranch {
+			continue
+		}
+		if why := protectedRuleMayAdmit(r, userID, level); why != "" {
+			out = append(out, fmt.Sprintf("protected branch %q (%s)", r.Name, why))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// protectedRuleMayAdmit returns why rule may grant push or merge access to the
+// user with the given ID and project access level, or "" when it provably
+// does not. See otherProtectedBranchAdmissions.
+func protectedRuleMayAdmit(rule forge.ProtectedBranchRule, userID int64, level int) string {
+	if rule.PushAccessLevelsMissing || rule.MergeAccessLevelsMissing {
+		return "its push or merge access list was missing from the response, so the rule was only partly read"
+	}
+	if len(rule.PushAccessLevels) == 0 && len(rule.MergeAccessLevels) == 0 {
+		return "its push and merge access could not be read"
+	}
+	grants := append(append([]forge.ProtectedBranchAccess(nil), rule.PushAccessLevels...), rule.MergeAccessLevels...)
+	for _, g := range grants {
+		switch {
+		case g.UnresolvedPrincipal:
+			// Whatever its access level (often 0, which reads as "No one"),
+			// the grant was made to a principal the forge did not identify.
+			return "it has a grant to a principal GitLab did not identify, so who it admits is not resolved"
+		case g.GroupID != 0:
+			return "it has a group grant, whose membership is not resolved"
+		case g.MemberRoleID != 0:
+			return "it has a custom-role grant, which cannot be evaluated"
+		case g.DeployKeyID != 0:
+			return "it has a deploy-key grant, whose key owner cannot be verified"
+		case g.UserID != 0:
+			if int64(g.UserID) == userID {
+				return "it grants the trigger owner push or merge access directly"
+			}
+		case !documentedGitLabAccessLevel(g.AccessLevel):
+			return fmt.Sprintf("it has a grant with unknown access level %d", g.AccessLevel)
+		case g.AccessLevel > 0 && g.AccessLevel <= level:
+			return fmt.Sprintf("it grants push or merge access to role level %d, which the owner holds", g.AccessLevel)
+		}
+	}
+	return ""
+}
+
+// documentedGitLabAccessLevel reports whether level is one of the role access
+// levels GitLab documents: 0 (No one), 5 (Minimal access), 10 (Guest),
+// 15 (Planner), 20 (Reporter), 30 (Developer), 40 (Maintainer), 50 (Owner)
+// and 60 (Admin). Only these can be compared against a trigger owner's level.
+func documentedGitLabAccessLevel(level int) bool {
+	switch level {
+	case 0, 5, 10, 15, 20, 30, 40, 50, 60:
+		return true
+	}
+	return false
 }
 
 // protectedRuleAdmitsUser reports whether rule grants push or merge access
@@ -1103,7 +1231,7 @@ func protectedRuleAdmitsDeployKey(rule forge.ProtectedBranchRule, deployKeyID in
 // protection, together with the managed webhooks (see
 // removeUnboundTriggerCredential). details is
 // non-empty only when something was (or, for dryRun, would be) revoked.
-func revokeUnsafeTriggerCredential(ctx context.Context, client forge.Client, owner, repo string, dryRun bool) (details []string, err error) {
+func revokeUnsafeTriggerCredential(ctx context.Context, client forge.Client, owner, repo, defaultBranch string, dryRun bool) (details []string, err error) {
 	red := &credentialRedactor{}
 	var errs []error
 	why := ""
@@ -1133,7 +1261,7 @@ func revokeUnsafeTriggerCredential(ctx context.Context, client forge.Client, own
 		// the variable's protection: an unprotected, unmasked, or unverifiable
 		// variable holding such a bearer is the worst case, and revoking only
 		// the managed triggers would leave it exposed.
-		unbound, unboundErr := storedBearerUnbound(ctx, client, owner, repo)
+		unbound, unboundErr := storedBearerUnbound(ctx, client, owner, repo, defaultBranch)
 		if unboundErr != nil {
 			errs = append(errs, safeAPIError("listing pipeline trigger tokens", unboundErr))
 			if why == "" {
@@ -1142,7 +1270,7 @@ func revokeUnsafeTriggerCredential(ctx context.Context, client forge.Client, own
 			removeStored = true
 		} else if unbound {
 			if why == "" {
-				why = "its stored " + forge.SecretTriggerToken + " could belong to an unmanaged pipeline trigger owned at or above Maintainer"
+				why = "its stored " + forge.SecretTriggerToken + " could belong to an unmanaged pipeline trigger owned at or above Maintainer or admitted to another protected branch"
 			}
 			removeStored = true
 		}
@@ -1180,7 +1308,7 @@ func revokeUnsafeTriggerCredential(ctx context.Context, client forge.Client, own
 // returns trigger token values on list, so while an unmanaged trigger is owned
 // at or above Maintainer (or has an unidentifiable owner) the stored value
 // could be that trigger's bearer.
-func storedBearerUnbound(ctx context.Context, client forge.Client, owner, repo string) (bool, error) {
+func storedBearerUnbound(ctx context.Context, client forge.Client, owner, repo, defaultBranch string) (bool, error) {
 	triggers, err := client.ListPipelineTriggerTokens(ctx, owner, repo)
 	if err != nil {
 		return false, err
@@ -1191,7 +1319,7 @@ func storedBearerUnbound(ctx context.Context, client forge.Client, owner, repo s
 			unmanaged = append(unmanaged, t)
 		}
 	}
-	return unmanagedTriggerExceedsCeiling(ctx, client, owner, repo, unmanaged), nil
+	return unmanagedTriggerExceedsCeiling(ctx, client, owner, repo, defaultBranch, unmanaged), nil
 }
 
 // removeUnboundTriggerCredential disables the Fullsend-managed fast path when
@@ -1226,7 +1354,7 @@ func removeUnboundTriggerCredential(ctx context.Context, client forge.Client, ow
 // continue (res.Details then lists any credential revocation already done);
 // otherwise the returned result and error are final.
 func reconcileGitLabTriggerSafety(ctx context.Context, client forge.Client, owner, repo, defaultBranch string, dryRun bool) (res GitLabWebhookResult, handled bool, err error) {
-	credDetails, credErr := revokeUnsafeTriggerCredential(ctx, client, owner, repo, dryRun)
+	credDetails, credErr := revokeUnsafeTriggerCredential(ctx, client, owner, repo, defaultBranch, dryRun)
 	problem, accountUnsafe, safetyErr := gitlabTriggerSafetyCheck(ctx, client, owner, repo, defaultBranch)
 	if problem == "" && safetyErr == nil {
 		if credErr != nil {
@@ -1326,7 +1454,7 @@ func failClosedOnProjectLookup(ctx context.Context, client forge.Client, owner, 
 	// The stored-bearer cleanup does not depend on the project, so it runs
 	// first: a drifted FULLSEND_TRIGGER_TOKEN must not stay injected into jobs
 	// just because the project could not be read.
-	credDetails, credErr := revokeUnsafeTriggerCredential(ctx, client, owner, repo, dryRun)
+	credDetails, credErr := revokeUnsafeTriggerCredential(ctx, client, owner, repo, "", dryRun)
 	details, revokeErr := revokeGitLabWebhookFastPath(ctx, client, owner, repo, dryRun)
 	// The credential cleanup may already have run the managed teardown; keep
 	// each detail once.

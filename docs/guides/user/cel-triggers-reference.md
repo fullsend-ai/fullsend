@@ -140,8 +140,8 @@ trigger: >
     && event.transition.label.action == "added"
 ```
 
-On Jira, fullsend removes the label that started a run as the run starts. See
-[The label that asks for a run comes
+On Jira, fullsend removes the label that started a run as the run starts, and
+the label of a request it refuses. See [The label that asks for a run comes
 off](jira-integration.md#the-label-that-asks-for-a-run-comes-off). So on Jira,
 with a trigger that matches any added label, or any name that starts with a
 prefix, each label the trigger matches comes off. Name each label exactly, as
@@ -222,8 +222,9 @@ built-in agent such as `code` does not change GitHub stage routing (see
 sets the field on its events, but its built-in router does not evaluate
 `trigger` expressions. The Jira poller evaluates harness triggers for
 built-in agents too, so a `code.yaml` override there can start the code agent
-only when the author or the assignee adds the `ready-to-code` label. A comment
-starts no agent on Jira, so the override tests the label, not a command
+only when the author or the assignee adds `fs:code:ready` or the legacy
+`ready-to-code` label. Jira starts agents on label additions, so the
+override tests the label
 ([ADR 0096](../../ADRs/0096-request-agents-on-jira-by-label-only.md)). See
 [Jira integration](jira-integration.md#letting-the-assignee-start-code).
 
@@ -311,19 +312,17 @@ agent, see
 
 ### Choosing when review runs
 
-By default, the dispatch workflow decides when the review agent runs: when a
-same-repository pull request is opened, pushed to, marked ready or labeled
-`ready-for-review` — but not when a draft PR is opened or pushed to — and on a
-`/fs-review` comment. To decide it
-yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
+By default, the dispatch workflow starts review when a same-repository pull
+request is opened or pushed to outside draft state, marked ready, or labeled
+`fs:review:ready`, and on a `/fs-review` comment. The fix agent's pushes can
+also trigger review on a draft. To decide when review runs, give the
+`review` entry in `.fullsend/config.yaml` a `trigger`: a
 [CEL expression](#writing-cel-triggers) over the event. The trigger runs in
 place of the default rules, so it does not inherit the draft gate: it
 reviews only the events its expression matches, but the event a trigger
 evaluates has no draft field, so a trigger matching `opened` or
-`synchronize` cannot exclude draft pushes. The
-review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+`synchronize` cannot exclude drafts. Review still runs in the same `Review`
+job; the trigger only decides whether that job starts.
 
 #### Example: review only on `/fs-review`
 
@@ -516,7 +515,7 @@ trigger.
 
 By default the dispatch workflow starts:
 
-- **Triage** when an issue is opened or edited, when the `ready-for-triage`
+- **Triage** when an issue is opened or edited, when the `fs:triage:ready`
   label is added to an issue, and on a `/fs-triage` comment on an issue or a
   pull request.
 - **Prioritize** on a `/fs-prioritize` comment on an issue or a pull request.
@@ -544,15 +543,15 @@ After the change merges, open an issue: no triage starts. Comment
 `/fs-triage` on it: one triage starts. The `Route` job summary shows
 `triage_route=cel`.
 
-Leave out the `ready-for-triage` label at your own cost: when the triage
-agent splits an issue, it labels each new sub-issue `ready-for-triage` so that
+Leave out the `fs:triage:ready` label at your own cost: when the triage
+agent splits an issue, it labels each new sub-issue `fs:triage:ready` so that
 the sub-issue is triaged. Keep a label arm like this one if you rely on
 splits:
 
 ```text
 (event.entity.kind == "work_item"
   && event.transition.kind == "label_changed"
-  && event.transition.label.name == "ready-for-triage"
+  && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
   && event.transition.label.action == "added")
 ```
 
@@ -571,7 +570,7 @@ The `Route` job asks one agent's trigger per event:
 | Any other `/fs-` comment on an issue | `triage` |
 
 An event the built-in rules route to another stage, such as `/fs-code` or the
-`ready-to-code` label, is never handed to a trigger.
+`fs:code:ready` label, is never handed to a trigger.
 
 #### Copying the built-in triage rules into a trigger
 
@@ -590,7 +589,7 @@ agents:
         && event.actor.kind == "human")
       || (event.entity.kind == "work_item"
         && event.transition.kind == "label_changed"
-        && event.transition.label.name == "ready-for-triage"
+        && event.transition.label.name in ["ready-for-triage", "fs:triage:ready"]
         && event.transition.label.action == "added")
       || (event.entity.kind in ["work_item", "change_proposal"]
         && event.transition.kind == "comment_added"
@@ -603,7 +602,7 @@ It differs from the built-in rules in one case:
 
 | Case | Built-in rules | This trigger |
 |---|---|---|
-| An issue opened or edited by a bot, for example a sub-issue the triage agent creates | Triaged when the bot holds a collaborator role | Not triaged; the sub-issue is triaged through its `ready-for-triage` label |
+| An issue opened or edited by a bot, for example a sub-issue the triage agent creates | Triaged when the bot holds a collaborator role | Not triaged; the sub-issue is triaged through its `fs:triage:ready` label |
 
 ### Checking a trigger before you merge
 

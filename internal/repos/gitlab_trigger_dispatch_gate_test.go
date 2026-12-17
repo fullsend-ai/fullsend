@@ -137,6 +137,34 @@ func TestCheckGitLabTriggerDispatchGate_RunnerTagsMatchManifest(t *testing.T) {
 	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
 }
 
+// The installer merges gitlab.control_runner_variables into the control jobs,
+// so the gate renders them too: a committed job with the configured variables
+// passes and one without them defers (#9726).
+func TestCheckGitLabTriggerDispatchGate_ControlRunnerVariablesMatchManifest(t *testing.T) {
+	vars := map[string]string{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}
+	manifest := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: vars}}
+	prefix := trigOwner + "/" + trigRepo + "/"
+
+	e := readyTriggerDispatchEnv(t)
+	gate := CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.False(t, gate.Ready, "committed control jobs without the configured variables must defer")
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
+
+	for _, path := range []string{fullsendPollTemplatePath, fullsendDispatcherTemplatePath} {
+		key := prefix + path
+		rendered, err := scaffold.RenderControlRunnerVariables(path, string(e.state.FileContents[key]), vars)
+		require.NoError(t, err)
+		e.state.FileContents[key] = []byte(rendered)
+	}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.True(t, gate.Ready, gate.Deferred)
+
+	conflicting := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: map[string]string{"FULLSEND_FORGE": "x"}}}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, conflicting)
+	require.False(t, gate.Ready)
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "would override the FULLSEND_FORGE variable")
+}
+
 // When every control tag is also an agent tag, control jobs can land on the
 // sandbox runners, whose executor accepts only runner images, so the
 // installer renders the runner image for them (#9527). The gate expects the

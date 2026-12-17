@@ -636,7 +636,7 @@ jobs:
                 opened|synchronize|ready_for_review)
                   # A draft PR's author is not asking for review yet, so
                   # opening or pushing to a draft does not start one (#1715).
-                  # ready_for_review, the ready-for-review label and
+                  # ready_for_review, the fs:review:ready label and
                   # /fs-review still do. The fix agent's own synchronize is
                   # exempt, so a fix loop that a forced review started on a
                   # draft runs to completion instead of dying after one
@@ -664,7 +664,7 @@ jobs:
                     fix_push=true
                   fi
                   if [[ "${EVENT_ACTION}" != "ready_for_review" && "${PR_DRAFT:-}" == "true" ]] && [[ "${fix_push}" != "true" ]]; then
-                    echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it."
+                    echo "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the fs:review:ready label or comment /fs-review to review it."
                   elif [[ "${PR_USER_LOGIN}" =~ \[bot\]$ ]] || is_event_actor_authorized "${PR_USER_LOGIN}" triage; then
                     STAGE="review"
                   fi

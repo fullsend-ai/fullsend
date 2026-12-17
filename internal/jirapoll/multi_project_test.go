@@ -379,11 +379,11 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 		multiProjectIssue("2", "ALPHA-2", now),
 		multiProjectIssue("2", "BETA-9", now), // ALPHA-2 moved to BETA
 	}
-	mc.comments["ALPHA-1"] = []jira.Comment{authTestComment("10", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["ALPHA-2"] = []jira.Comment{authTestComment("20", "dev", "/fs-code go", now.Add(-10*time.Minute))}
-	mc.comments["BETA-9"] = mc.comments["ALPHA-2"]
+	mc.changelog["ALPHA-1"] = []jira.ChangelogEntry{authTestLabelAdded("10", "dev", "ready-to-code", now.Add(-10*time.Minute))}
+	mc.changelog["ALPHA-2"] = []jira.ChangelogEntry{authTestLabelAdded("20", "dev", "ready-to-code", now.Add(-10*time.Minute))}
+	mc.changelog["BETA-9"] = mc.changelog["ALPHA-2"]
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"ALPHA", "BETA"},
@@ -391,13 +391,13 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
 	}
-	// Each canonical issue dispatches its opened event and its comment
+	// Each canonical issue dispatches its opened event and its label add
 	// once: no row is processed a second time.
 	perIssue := map[string]int{}
 	for _, d := range p.dispatches {
 		perIssue[d.StatusNumber+"/"+d.EventType]++
 	}
-	want := map[string]int{"1/issue": 1, "1/comment": 1, "2/issue": 1, "2/comment": 1}
+	want := map[string]int{"1/issue": 1, "1/changelog": 1, "2/issue": 1, "2/changelog": 1}
 	if len(perIssue) != len(want) {
 		t.Errorf("dispatches = %v, want %v", perIssue, want)
 	}

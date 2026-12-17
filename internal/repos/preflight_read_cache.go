@@ -61,8 +61,8 @@ type fileReadResult struct {
 }
 
 type variableReadResult struct {
-	value  string
-	exists bool
+	variable forge.RepoVariable
+	exists   bool
 }
 
 type orgReposKey struct {
@@ -112,23 +112,31 @@ func (c *cachingReadClient) GetFileContent(ctx context.Context, owner, repo, pat
 	return data, err
 }
 
-// GetRepoVariable caches the value and existence per owner, repo and name.
-func (c *cachingReadClient) GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error) {
+// GetRepoVariableInfo caches the stored variable metadata and existence
+// per owner, repo and name. GetRepoVariable delegates here, so both
+// accessors share one cache entry per key.
+func (c *cachingReadClient) GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (forge.RepoVariable, bool, error) {
 	key := [3]string{owner, repo, name}
 	c.mu.Lock()
 	r, ok := c.variables[key]
 	c.mu.Unlock()
 	if ok {
-		return r.value, r.exists, nil
+		return r.variable, r.exists, nil
 	}
-	value, exists, err := c.Client.GetRepoVariable(ctx, owner, repo, name)
+	variable, exists, err := c.Client.GetRepoVariableInfo(ctx, owner, repo, name)
 	if err != nil {
-		return value, exists, err
+		return variable, exists, err
 	}
 	c.mu.Lock()
-	c.variables[key] = variableReadResult{value: value, exists: exists}
+	c.variables[key] = variableReadResult{variable: variable, exists: exists}
 	c.mu.Unlock()
-	return value, exists, nil
+	return variable, exists, nil
+}
+
+// GetRepoVariable caches the value and existence per owner, repo and name.
+func (c *cachingReadClient) GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error) {
+	variable, exists, err := c.GetRepoVariableInfo(ctx, owner, repo, name)
+	return variable.Value, exists, err
 }
 
 // RepoSecretExists caches existence per owner, repo and name.

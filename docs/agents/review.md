@@ -50,7 +50,7 @@ same-repository PR when it is opened, when its effective diff changes on a
 synchronize event, or when it is moved out of draft by a user with
 triage-level repository permission or higher — but not when a draft PR is
 opened or pushed to, because its author has not asked for a review yet. On
-a draft, the `ready-for-review` label (on a same-repo PR) or a
+a draft, the `fs:review:ready` label (on a same-repo PR) or a
 `/fs-review` comment still starts one, and the fix agent's own pushes are
 exempt (the fix role reuses the coder app, so they arrive as
 `*-coder[bot]`), so a fix loop that a forced review started on a draft
@@ -64,7 +64,7 @@ rules — except that its draft state is read when the dispatch run resolves,
 not when the push happened (a bot author is checked like any other author),
 through the managed `fullsend-fork-pr.yaml` workflow (see
 [Fork pull requests](../guides/getting-started/repo-management.md#fork-pull-requests));
-the `ready-for-review` label does not start a fork PR review. Dependabot
+the `fs:review:ready` label does not start a fork PR review. Dependabot
 PRs are not reviewed automatically. On either, someone with triage access
 or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
 For GitHub `pull_request` synchronize events (and `pull_request_target` from shims that have not been upgraded), the review is skipped when the complete effective diff matches the previous app-verified approved review. For each skip, the guard posts a new PR-visible `fullsend:review-skip` status comment that links the previous approved review, and minimizes the bot's earlier skip notes as outdated. A later full review edits each skip note once, in place, to name the commit that superseded it. GitLab diff metadata uses the same normalized model, but the GitLab poller does not consume this marker yet and continues to review synchronized merge requests.
@@ -122,7 +122,7 @@ an existing fork MR that predates the installation, someone with Developer
 access or higher comments `/fs-review` on it (the router accepts Reporter, but
 the agent job requires Developer). `/fs-review` is the only slash
 command that dispatches on a fork MR: write-capable commands such as `/fs-fix`
-and `/fs-code`, and the `ready-for-review` label, do not dispatch on fork MRs.
+and `/fs-code`, and the `fs:review:ready` label, do not dispatch on fork MRs.
 When the poller skips an event, its log names the reason.
 
 ## Control labels
@@ -131,10 +131,10 @@ These labels are applied by the review post-script based on the review outcome.
 
 | Label | Meaning |
 |-------|---------|
-| `ready-for-review` | Workflow state marker on the PR. Applied by the [code agent](code.md) post-script after pushing. In per-repo installs, triggers review when applied to a PR. |
-| `ready-for-merge` | The review agent approved the PR. No blocking findings. |
-| `requires-manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. |
-| `rejected` | The review agent rejected the PR and the post-script closed it. |
+| `fs:review:ready` | Workflow state marker on the PR. Applied by the [code agent](code.md) post-script after pushing. In per-repo installs, triggers review when applied to a PR. |
+| `fs:review:ready-for-merge` | The review agent approved the PR. No blocking findings. |
+| `fs:review:manual-review` | The review agent found issues that require human judgment — it could not confidently approve or reject. |
+| `fs:review:rejected` | The review agent rejected the PR and the post-script closed it. |
 
 When the review agent requests changes (without rejecting), no outcome label is
 applied. On GitHub, the native `pull_request_review` event triggers the
@@ -209,7 +209,7 @@ The review agent omits findings below the threshold from its output. The
 post-script also filters the structured `findings` array as
 defense-in-depth. When filtering removes all findings from a
 `request-changes` or `reject` verdict, the post-script downgrades the
-verdict to `comment` (applying the `requires-manual-review` label).
+verdict to `comment` (applying the `fs:review:manual-review` label).
 
 ## Source
 

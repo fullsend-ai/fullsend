@@ -115,7 +115,7 @@ For exploratory contributions ("I think this might fix the issue but I'm not sur
   agent), however most automated testing is disabled on these types of
   contributions. Should agent review be disabled as well? Fullsend's
   default GitHub dispatch does not start a review when a draft is opened
-  or pushed to; marking the PR ready for review, the `ready-for-review`
+  or pushed to; marking the PR ready for review, the `fs:review:ready`
   label (same-repo PRs) or a `/fs-review` comment does. A repository that
   replaces the default rules with a CEL `trigger` loses the draft gate: the
   trigger cannot see the PR's draft state, so a trigger matching opened or

@@ -131,8 +131,8 @@ func formatRefAnnotation(ref, tag, forgeName string) string {
 // branch). The root .gitlab-ci.yml is user-owned and is not synced here;
 // entries it newly requires need an explicit converge-time backfill — see
 // convergeGitLabRootCIFiles.
-func collectGitLabUpgradeTemplates(agentRunnerTags, controlRunnerTags []string, targetRef, targetTag string) ([]forge.TreeFile, error) {
-	installFiles, err := scaffold.CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags, targetRef, targetTag)
+func collectGitLabUpgradeTemplates(agentRunnerTags, controlRunnerTags []string, controlRunnerVariables map[string]string, targetRef, targetTag string) ([]forge.TreeFile, error) {
+	installFiles, err := scaffold.CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags, controlRunnerVariables, targetRef, targetTag)
 	if err != nil {
 		return nil, err
 	}

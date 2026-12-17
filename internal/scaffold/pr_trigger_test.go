@@ -391,12 +391,12 @@ func TestDetermineStagePullRequest(t *testing.T) {
 				assert.Contains(t, got.stdout, "::notice::Dependabot pull request on pull_request: not routed")
 			}
 			// The draft notice comes from the opened/synchronize arm: the
-			// labeled arm has no draft check of its own (the
-			// ready-for-review label routes even a draft, other labels
+			// labeled arm has no draft check of its own (the review-ready
+			// label and its legacy alias route even a draft; other labels
 			// route nothing). The full tail, offering the label, is the
 			// same-repo wording.
 			if tc.env["PR_DRAFT"] == "true" && tc.wantStage == "" && tc.env["EVENT_ACTION"] != "labeled" {
-				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the ready-for-review label or comment /fs-review to review it.")
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the fs:review:ready label or comment /fs-review to review it.")
 			} else {
 				assert.NotContains(t, got.stdout, "Draft pull request")
 			}
