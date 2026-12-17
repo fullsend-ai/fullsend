@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,6 +209,17 @@ Usage in a workflow step:
 	}
 }
 
+// readErrorReason returns the cause of a file read error without the path
+// that os embeds unescaped in *fs.PathError. Callers quote the path
+// themselves so control characters in it cannot reach the terminal.
+func readErrorReason(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Sprintf("%s: %v", pathErr.Op, pathErr.Err)
+	}
+	return err.Error()
+}
+
 // newScanContextCmd scans repository context files for injection.
 func newScanContextCmd() *cobra.Command {
 	return &cobra.Command{
@@ -237,14 +249,14 @@ as incomplete rather than clean.`,
 			for _, path := range args {
 				basename := baseName(path)
 				if !security.ShouldScan(basename) {
-					printer.StepInfo(fmt.Sprintf("Skipping %s (not a known context file)", basename))
+					printer.StepInfo(fmt.Sprintf("Skipping %q (not a known context file)", basename))
 					continue
 				}
 
 				content, err := os.ReadFile(path)
 				if err != nil {
-					printer.StepFail(fmt.Sprintf("Could not read %s: %v", path, err))
-					unreadable = append(unreadable, path)
+					printer.StepFail(fmt.Sprintf("Could not read %q: %s", path, readErrorReason(err)))
+					unreadable = append(unreadable, fmt.Sprintf("%q", path))
 					continue
 				}
 
@@ -262,12 +274,12 @@ as incomplete rather than clean.`,
 				allFindings = append(allFindings, injResult.Findings...)
 
 				if len(normResult.Findings)+len(injResult.Findings) > 0 {
-					printer.StepWarn(fmt.Sprintf("%s: %d finding(s)", path, len(normResult.Findings)+len(injResult.Findings)))
+					printer.StepWarn(fmt.Sprintf("%q: %d finding(s)", path, len(normResult.Findings)+len(injResult.Findings)))
 					for _, f := range append(normResult.Findings, injResult.Findings...) {
 						printer.StepWarn(fmt.Sprintf("  [%s] %s: %s", f.Severity, f.Name, f.Detail))
 					}
 				} else {
-					printer.StepDone(fmt.Sprintf("%s: clean", path))
+					printer.StepDone(fmt.Sprintf("%q: clean", path))
 				}
 			}
 

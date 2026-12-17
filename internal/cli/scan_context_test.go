@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,8 +39,8 @@ func TestScanContext_MissingKnownFileFails(t *testing.T) {
 
 	out, err := runScanContext(t, missing)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), missing)
-	assert.Contains(t, out, missing)
+	assert.Contains(t, err.Error(), strconv.Quote(missing))
+	assert.Contains(t, out, strconv.Quote(missing))
 	assert.NotContains(t, out, scanContextAllClean)
 }
 
@@ -49,7 +50,7 @@ func TestScanContext_DirectoryNamedAsKnownFileFails(t *testing.T) {
 
 	out, err := runScanContext(t, dir)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), dir)
+	assert.Contains(t, err.Error(), strconv.Quote(dir))
 	assert.NotContains(t, out, scanContextAllClean)
 }
 
@@ -60,9 +61,9 @@ func TestScanContext_ValidAndMissingFileScansValidAndFails(t *testing.T) {
 
 	out, err := runScanContext(t, valid, missing)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), missing)
+	assert.Contains(t, err.Error(), strconv.Quote(missing))
 	assert.NotContains(t, err.Error(), valid)
-	assert.Contains(t, out, valid+": clean", "readable file must still be scanned")
+	assert.Contains(t, out, strconv.Quote(valid)+": clean", "readable file must still be scanned")
 	assert.NotContains(t, out, scanContextAllClean)
 }
 
@@ -76,14 +77,14 @@ func TestScanContext_UnreadableFileFails(t *testing.T) {
 
 	out, err := runScanContext(t, path)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), path)
+	assert.Contains(t, err.Error(), strconv.Quote(path))
 	assert.NotContains(t, out, scanContextAllClean)
 }
 
 func TestScanContext_MissingUnknownFileStillSkipped(t *testing.T) {
 	out, err := runScanContext(t, "/no/such/README.md")
 	require.NoError(t, err)
-	assert.Contains(t, out, "Skipping README.md (not a known context file)")
+	assert.Contains(t, out, "Skipping \"README.md\" (not a known context file)")
 	assert.Contains(t, out, scanContextAllClean)
 }
 
@@ -105,8 +106,66 @@ func TestScanContext_CriticalFindingAndMissingFileReportsBoth(t *testing.T) {
 	out, err := runScanContext(t, bad, missing)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "context scan blocked")
-	assert.Contains(t, err.Error(), missing)
+	assert.Contains(t, err.Error(), strconv.Quote(missing))
 	assert.Contains(t, out, "BLOCKED")
 	assert.Contains(t, out, "INCOMPLETE")
 	assert.NotContains(t, out, scanContextAllClean)
+}
+
+// controlCharDirName holds an ANSI escape and a newline, which must never
+// reach diagnostics unescaped.
+const controlCharDirName = "bad\x1b[31m\ndir"
+
+// assertNoRawControlChars checks that text contains the quoted form of path
+// and none of the raw control characters from controlCharDirName.
+func assertNoRawControlChars(t *testing.T, text, path string) {
+	t.Helper()
+	assert.Contains(t, text, strconv.Quote(path))
+	assert.NotContains(t, text, "\x1b")
+	assert.NotContains(t, text, controlCharDirName)
+}
+
+func TestScanContext_ControlCharsInMissingFilePathAreQuoted(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), controlCharDirName, "AGENTS.md")
+
+	out, err := runScanContext(t, missing)
+	require.Error(t, err)
+	assertNoRawControlChars(t, err.Error(), missing)
+	assertNoRawControlChars(t, out, missing)
+	assert.NotContains(t, out, scanContextAllClean)
+}
+
+func TestScanContext_ControlCharsInDirectoryPathAreQuoted(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), controlCharDirName, "AGENTS.md")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+
+	out, err := runScanContext(t, dir)
+	require.Error(t, err)
+	assertNoRawControlChars(t, err.Error(), dir)
+	assertNoRawControlChars(t, out, dir)
+	assert.NotContains(t, out, scanContextAllClean)
+}
+
+func TestScanContext_ControlCharsInUnreadableFilePathAreQuoted(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode-000 files")
+	}
+	path := writeContextFile(t, filepath.Join(t.TempDir(), controlCharDirName), "AGENTS.md", "# Project\n")
+	require.NoError(t, os.Chmod(path, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+
+	out, err := runScanContext(t, path)
+	require.Error(t, err)
+	assertNoRawControlChars(t, err.Error(), path)
+	assertNoRawControlChars(t, out, path)
+	assert.NotContains(t, out, scanContextAllClean)
+}
+
+func TestScanContext_ControlCharsInReadablePathAreQuoted(t *testing.T) {
+	valid := writeContextFile(t, filepath.Join(t.TempDir(), controlCharDirName), "AGENTS.md", "# Project\n")
+
+	out, err := runScanContext(t, valid)
+	require.NoError(t, err)
+	assertNoRawControlChars(t, out, valid)
+	assert.Contains(t, out, scanContextAllClean)
 }
