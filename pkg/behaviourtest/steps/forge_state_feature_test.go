@@ -71,15 +71,19 @@ func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 // TestReviewReRunMinimizeFeature_StepsMatchPatterns checks that every
 // minimized-comment assertion of the review re-run scenario (#9957)
 // matches a pattern registerForgeStateSteps registers, for the same
-// reason as the triage re-run check above.
+// reason as the triage re-run check above. The marker assertions anchor
+// to the marker family through the matching variants (#9335), so they
+// must never fall back to the loose containing ones.
 func TestReviewReRunMinimizeFeature_StepsMatchPatterns(t *testing.T) {
 	t.Parallel()
 
 	data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "review", "review-re-run-minimize.feature"))
 	require.NoError(t, err)
 
-	visible := regexp.MustCompile(stepTargetVisibleCommentCountContains)
-	minimized := regexp.MustCompile(stepTargetEarlierCommentsMinimized)
+	visibleContains := regexp.MustCompile(stepTargetVisibleCommentCountContains)
+	minimizedContains := regexp.MustCompile(stepTargetEarlierCommentsMinimized)
+	visibleMatches := regexp.MustCompile(stepTargetVisibleCommentCountMatches)
+	minimizedMatches := regexp.MustCompile(stepTargetEarlierCommentsMatchMinimized)
 	var visibleSteps, minimizedSteps int
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -87,10 +91,12 @@ func TestReviewReRunMinimizeFeature_StepsMatchPatterns(t *testing.T) {
 			continue
 		}
 		step := line[strings.Index(line, " ")+1:]
-		if visible.MatchString(step) {
+		assert.False(t, visibleContains.MatchString(step) || minimizedContains.MatchString(step),
+			"the scenario's marker assertions are anchored family matches, not loose containment: %s", step)
+		if visibleMatches.MatchString(step) {
 			visibleSteps++
 		}
-		if minimized.MatchString(step) {
+		if minimizedMatches.MatchString(step) {
 			minimizedSteps++
 		}
 	}

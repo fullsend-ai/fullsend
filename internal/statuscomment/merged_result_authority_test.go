@@ -93,6 +93,8 @@ func TestPostCompletion_JiraDoesNotRewriteSameDisplayNameForeignComment(t *testi
 		"2026-08-06T00:00:00.000+0000", "2026-08-06T00:00:00.000+0000")
 
 	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	startID := n.startCommentID
+	require.NotEmpty(t, startID, "start comment should have been posted")
 	require.NoError(t, n.PostCompletion(ctx, "Triaging issue", "success"))
 
 	comments, err := fake.ListComments(ctx, "PROJ-42")
@@ -112,10 +114,14 @@ func TestPostCompletion_JiraDoesNotRewriteSameDisplayNameForeignComment(t *testi
 	}
 
 	// The run still reaches a terminal state — on a comment the
-	// authenticated account authored, never on a foreign one. (The start
-	// comment keeps its non-terminal marker property under the
-	// separate-completion rule; the two-marker reconcile window it leaves
-	// is the deferred follow-up thread, outside this round.)
+	// authenticated account authored, never on a foreign one — and the
+	// separate-completion rule deletes its start comment, matching the
+	// GitHub leg's delete pin: no comment of this run keeps a
+	// non-terminal marker.
+	for _, c := range comments {
+		assert.NotEqual(t, startID, c.ID,
+			"the start comment must be deleted after the separate completion")
+	}
 	var terminalIDs []string
 	for _, c := range comments {
 		if c.Author.AccountID != "fake-bot-account-id" {

@@ -423,7 +423,11 @@ def _role_waiting_status(body: str) -> str:
 # outranks newer genuine terminal comments. The residual — a live
 # marker as the whole first line of a raw gh-posted comment — is
 # inherent to that door and tracked as the cross-repo ordering item.
-_AGENT_RUN_RE = re.compile(r"<!-- fullsend:agent-status:([A-Za-z0-9_.-]+) -->")
+# The run-ID capture is the shared marker grammar's charset
+# ([a-zA-Z0-9_-], internal/marker's ValidRunID), the only scope a
+# fullsend posting door emits, so a marker carrying anything else — a
+# dotted scope, say — is not a run and forms no group.
+_AGENT_RUN_RE = re.compile(r"<!-- fullsend:agent-status:([A-Za-z0-9_-]+) -->")
 
 
 def _runner_opening(body: str) -> str:

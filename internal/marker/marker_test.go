@@ -177,3 +177,27 @@ func TestScopedFamilyRe(t *testing.T) {
 		}
 	}
 }
+
+// TestScopedFamilyRe_Memoized pins the per-base cache: repeated calls
+// for one base return the same compiled matcher, so a fold scanning
+// hundreds of comments pays the compile once per base marker, and the
+// family rows stay green through the same entry point.
+func TestScopedFamilyRe_Memoized(t *testing.T) {
+	base := "<!-- fullsend:review-agent -->"
+	first := ScopedFamilyRe(base)
+	for i := 0; i < 3; i++ {
+		if got := ScopedFamilyRe(base); got != first {
+			t.Fatalf("ScopedFamilyRe(%q) returned a new matcher on call %d; want the memoized one", base, i+1)
+		}
+	}
+	other := ScopedFamilyRe("<!-- fullsend:triage-agent -->")
+	if other == first {
+		t.Fatalf("ScopedFamilyRe returned the same matcher for two different bases")
+	}
+	if !first.MatchString("<!-- fullsend:review-agent:42 -->\n") {
+		t.Fatalf("the memoized matcher lost the family match")
+	}
+	if first.MatchString("<!-- fullsend:review-agent-extras -->\n") {
+		t.Fatalf("the memoized matcher matched a stem-extending marker")
+	}
+}
