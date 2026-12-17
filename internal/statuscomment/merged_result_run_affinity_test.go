@@ -521,8 +521,8 @@ func TestPostCompletion_InterleavedRuns_PlainResultBeyondForeignStartNotClaimed(
 // agent result marker byte-for-byte in the body and carry the posting
 // run's CI run ID in a separate hidden run marker beside it
 // (tracker.RunMarkerBase), and the runner sets the preferred result
-// marker for every built-in agent (see cli.agentResultMarker), so of two
-// interleaved non-review runs — and of
+// marker for every built-in agent (see marker.AgentResultMarker), so of
+// two interleaved non-review runs — and of
 // two different agents sharing one Jira account — neither rewrites the
 // other's result, and each merges into its own. The plain marker keeps
 // the legacy positional rule everywhere (see

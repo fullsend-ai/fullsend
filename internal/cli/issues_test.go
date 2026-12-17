@@ -21,6 +21,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -880,7 +881,7 @@ func TestRunIssuesPostComment_KeepsPlainMarkerBesideRunMarker(t *testing.T) {
 
 	t.Run("in CI the plain marker and the run marker both post", func(t *testing.T) {
 		t.Setenv("GITHUB_RUN_ID", "49670208658")
-		body := post(t, triageResultMarker)
+		body := post(t, marker.AgentResultMarker("triage"))
 		assert.Equal(t,
 			"<!-- fullsend:triage-agent -->\n<!-- fullsend:triage-run:49670208658 -->\nautomated comment body",
 			body, "line 1 keeps the plain marker byte-for-byte, line 2 carries the run ID")
@@ -889,7 +890,7 @@ func TestRunIssuesPostComment_KeepsPlainMarkerBesideRunMarker(t *testing.T) {
 	t.Run("outside CI the plain marker alone posts", func(t *testing.T) {
 		t.Setenv("GITHUB_RUN_ID", "")
 		t.Setenv("CI_PIPELINE_ID", "")
-		body := post(t, triageResultMarker)
+		body := post(t, marker.AgentResultMarker("triage"))
 		assert.Equal(t, "<!-- fullsend:triage-agent -->\nautomated comment body", body)
 	})
 

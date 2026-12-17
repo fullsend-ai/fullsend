@@ -17,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -887,7 +888,7 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		Marker:             cfg.marker,
 		RunIDMarker:        doorRunMarker(cfg.marker, os.Getenv),
 		DryRun:             cfg.dryRun,
-		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
+		MinimizeSuperseded: marker.Supersedes(cfg.marker),
 	}
 
 	// Jira stores markers as comment entity properties instead

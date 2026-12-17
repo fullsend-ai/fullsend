@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -49,10 +50,10 @@ func postTwiceOnGitHub(t *testing.T, fc *forge.FakeClient, marker string) []forg
 }
 
 func TestRunIssuesPostComment_GitHubMinimizesSupersededResult(t *testing.T) {
-	for marker := range supersedingResultMarkers {
-		t.Run(marker, func(t *testing.T) {
+	for _, r := range marker.ResultMarkers {
+		t.Run(r.Marker, func(t *testing.T) {
 			fc := forge.NewFakeClient()
-			comments := postTwiceOnGitHub(t, fc, marker)
+			comments := postTwiceOnGitHub(t, fc, r.Marker)
 
 			require.Len(t, comments, 2)
 			assert.Equal(t, []string{comments[0].NodeID}, minimizedCommentIDs(fc),
@@ -170,7 +171,7 @@ func TestRunIssuesPostComment_JiraSupersedingMarkerUnchanged(t *testing.T) {
 
 func TestNewIssuesPostCommentCmd_HelpNamesSupersedingMarkers(t *testing.T) {
 	long := newIssuesPostCommentCmd().Long
-	for marker := range supersedingResultMarkers {
-		assert.Contains(t, long, marker, "the help text names every marker that folds earlier results")
+	for _, r := range marker.ResultMarkers {
+		assert.Contains(t, long, r.Marker, "the help text names every marker that folds earlier results")
 	}
 }
