@@ -197,6 +197,14 @@ type resultEvent struct {
 // may be zeroed, so the totals are those of what arrived before it.
 const claudeCrashSubtype = "error_during_execution"
 
+// claudeZeroedCrash reports whether re is a crash result with no cost: no
+// total_cost_usd or a total of 0. Its usage and modelUsage may be zeroed
+// too, so none of it is read. A crash result with a cost, Claude Code's
+// guess for a model with no price included, is read as usual.
+func claudeZeroedCrash(re resultEvent) bool {
+	return re.Subtype == claudeCrashSubtype && (re.TotalCostUSD == nil || *re.TotalCostUSD == 0)
+}
+
 // claudeCostBasisUnknown is the costBasis of a modelUsage entry whose model
 // matched no price table, so its costUSD is Claude Code's guess at the
 // default model's rate, not a price for the model.
@@ -243,7 +251,7 @@ func newClaudeResultEvent(re resultEvent, reasoningTokens int) ResultEvent {
 		CacheCreationInputTokens: re.Usage.CacheCreationInputTokens,
 		CacheReadInputTokens:     re.Usage.CacheReadInputTokens,
 	}
-	if re.TotalCostUSD != nil && (re.Subtype != claudeCrashSubtype || *re.TotalCostUSD != 0) {
+	if re.TotalCostUSD != nil && !claudeZeroedCrash(re) {
 		res.TotalCostUSD, res.CostReported = *re.TotalCostUSD, true
 	}
 	if len(re.ModelUsage) == 0 {
@@ -321,9 +329,10 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 	)
 
 	// Emit a final cumulative TokensEvent when the stream ends without
-	// a ResultEvent (cancelled/killed run) and the cumulative total
-	// exceeds the last emitted snapshot. The deferred call covers
-	// every exit path: EOF, read error, and normal return.
+	// a ResultEvent that carries usage (a cancelled or killed run, or only
+	// a zeroed crash result) and the cumulative total exceeds the last
+	// emitted snapshot. The deferred call covers every exit path: EOF,
+	// read error, and normal return.
 	defer func() {
 		if seenResult {
 			return
@@ -556,7 +565,11 @@ func parseClaudeStream(r io.Reader, onEvent func(AgentEvent)) error {
 			if err := json.Unmarshal(line, &re); err != nil {
 				continue
 			}
-			seenResult = true
+			// A zeroed crash result carries no usage, so the stream's own
+			// counts are still emitted at the end.
+			if !claudeZeroedCrash(re) {
+				seenResult = true
+			}
 			// num_turns counts one segment's turns (see resultEvent), so
 			// each ResultEvent carries the stream's turns so far, like the
 			// running totals beside it.
@@ -743,9 +756,11 @@ func recordClaudeMetrics(metrics *RunMetrics, evt AgentEvent) {
 		metrics.CacheReadInputTokens = e.CacheRead
 		metrics.CacheCreationInputTokens = e.CacheWrite
 	case ResultEvent:
-		if e.Subtype == claudeCrashSubtype && !e.CostReported {
-			// A crash's result may carry zeroed usage and cost, so the
-			// totals stay those of what arrived before it. The crashed
+		if e.Subtype == claudeCrashSubtype && e.TotalCostUSD == 0 {
+			// A crash result with no cost may carry zeroed usage (see
+			// claudeZeroedCrash), so the totals stay those of what arrived
+			// before it, and parseClaudeStream still emits the stream's
+			// token counts when no result came before it. The crashed
 			// segment's cost is missing: partial after a result that
 			// reported a cost, not reported without one.
 			metrics.NumTurns = e.NumTurns

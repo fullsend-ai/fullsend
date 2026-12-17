@@ -2054,6 +2054,13 @@ func TestProgressParserCrashResult(t *testing.T) {
 		earlier = `{"type":"result","subtype":"success","num_turns":3,"total_cost_usd":0.42,"usage":{"input_tokens":10,"output_tokens":5}}`
 		zeroed  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}}`
 		priced  = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0.5,"usage":{"input_tokens":12,"output_tokens":6}}`
+		// A crash whose only model had no price: its cost is Claude Code's
+		// guess, so it is kept with a status of not reported.
+		unpriced = `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"total_cost_usd":0.3,"usage":{"input_tokens":0,"output_tokens":0},` +
+			`"modelUsage":{"gateway/custom-model":{"inputTokens":12,"outputTokens":6,"costUSD":0.3,"costBasis":"unknown"}}}`
+		// Fewer tokens than tokenThreshold, so no TokensEvent before the crash.
+		streamed = `{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":100}}}}` + "\n" +
+			`{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":50}}}`
 	)
 	for _, tc := range []struct {
 		name              string
@@ -2065,6 +2072,8 @@ func TestProgressParserCrashResult(t *testing.T) {
 		{"a zeroed crash after a result with a cost", earlier + "\n" + zeroed, 0.42, true, true, 4, 5},
 		{"a zeroed crash with no earlier result", zeroed, 0, false, false, 1, 0},
 		{"a crash with a cost", earlier + "\n" + priced, 0.5, true, false, 4, 6},
+		{"a crash whose only model had no price", unpriced, 0.3, false, false, 1, 6},
+		{"a zeroed crash keeps the streamed tokens", streamed + "\n" + zeroed, 0, false, false, 1, 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer

@@ -135,10 +135,11 @@ func (u *ModelUsage) Add(other ModelUsage) {
 // a cost: pi 1.7.0's Usage.cost and OpenCode 1.19.1's StepFinishPart.cost
 // are required fields (pinned in images/sandbox/Containerfile). A model with
 // no price-list entry, such as a custom or inference-gateway model, gets 0.
-// So a cost of 0 for non-zero tokens is a missing price, not a real $0
-// (#10006). sawCost is whether any message or step carried a cost at all. A
-// cost above 0 is reported even without it, so a cost that is not reported
-// is always 0.
+// So a cost of 0 for non-zero tokens is read as a missing price (#10006). A
+// model the price list prices at $0, such as a free tier, also gets 0 and
+// cannot be told apart, so its real $0 is not reported either. sawCost is
+// whether any message or step carried a cost at all. A cost above 0 is
+// reported even without it, so a cost that is not reported is always 0.
 func priceListCostReported(sawCost bool, cost float64, tokens int) bool {
 	return cost > 0 || (sawCost && tokens == 0)
 }

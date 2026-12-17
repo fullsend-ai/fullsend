@@ -211,7 +211,7 @@ func TestPriceListCostReported(t *testing.T) {
 	}{
 		{"a cost above 0", true, 0.5, 10, true},
 		{"a cost above 0 with no cost object", false, 0.5, 10, true},
-		{"a cost of 0 for tokens: an unpriced model", true, 0, 10, false},
+		{"a cost of 0 for tokens: an unpriced or a free model", true, 0, 10, false},
 		{"a cost of 0 for no tokens", true, 0, 0, true},
 		{"no cost object, no tokens", false, 0, 0, false},
 		{"no cost object, tokens", false, 0, 10, false},

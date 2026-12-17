@@ -632,7 +632,10 @@ pi and OpenCode price usage on the client, from a model price list, so a
 model with no price there, such as a custom or inference-gateway model, has
 no cost. Claude marks such a model in its result event with a `costBasis` of
 `unknown` and gives it a guess at the default model's rate, which fullsend
-keeps as the cost; pi and OpenCode send a cost of `0` for it.
+keeps as the cost; pi and OpenCode send a cost of `0` for it. They also
+send `0` for a model their price list prices at `$0`, such as a free tier,
+so that real `$0` reads as `not_reported` too: fullsend cannot tell the two
+apart.
 An iteration's cost is `reported` when Claude's result event carries
 `total_cost_usd`, even if the value is `0`, and no model that used tokens
 has a `costBasis` of `unknown`. On pi and OpenCode it is `reported` when it
@@ -640,9 +643,11 @@ is above `0`, or when a cost was sent and the iteration used no tokens, and
 `not_reported` when it is `0` for tokens the model used. Codex is always
 `not_reported`, and so is a Claude iteration that stops before its result
 event, or whose crash result (`error_during_execution`) has a cost of `0`
-and follows no result with a cost. `reported` means the runtime sent a cost
-value; fullsend does not check how the runtime priced it, so it is an
-estimate from that price list, not a bill.
+and follows no result with a cost; such an iteration keeps the token counts
+streamed before the crash. A crash result with a cost is read like any
+other result. `reported` means the runtime sent a cost value; fullsend does
+not check how the runtime priced it, so it is an estimate from that price
+list, not a bill.
 Each per-model entry has its own status: a Claude entry's comes from the
 same result event as the iteration's and from its own `costBasis` (its cost
 is `0` when that event has no `total_cost_usd`), and a pi sub-agent's from
