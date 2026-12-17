@@ -414,6 +414,18 @@ func thenMintStatusOutcome(w *world.World, want string) error {
 	if got == want {
 		return nil
 	}
+	return markMintStatusHTML5xx(ms, mintStatusOutcomeFailure(w, ms, want, got))
+}
+
+// markMintStatusHTML5xx marks a failed run's err infrastructure when the
+// CLI reports a Cloudflare HTML 5xx from a preview mint's /v1/status.
+func markMintStatusHTML5xx(ms *world.MintStatus, err error) error {
+	return markPreviewMintHTML5xx(err, ms.MintURL, ms.ExitCode != 0 && mintStatusHTML5xx.MatchString(ms.Output))
+}
+
+// mintStatusOutcomeFailure is the error for a run whose outcome got is
+// not the expected want.
+func mintStatusOutcomeFailure(w *world.World, ms *world.MintStatus, want, got string) error {
 	switch {
 	case want == mintStatusOutcomeOK && got != mintStatusOutcomeUnclassifiable:
 		return mintStatusFailure(got, "%s", mintStatusFailureDetail(w, ms, got))
@@ -581,7 +593,7 @@ func thenMintStatusReportsFacts(w *world.World) error {
 		return fmt.Errorf("mint status was not run")
 	}
 	if got := classifyMintStatus(ms); got != mintStatusOutcomeOK {
-		return mintStatusFailure(got, "%s", mintStatusFailureDetail(w, ms, got))
+		return markMintStatusHTML5xx(ms, mintStatusFailure(got, "%s", mintStatusFailureDetail(w, ms, got)))
 	}
 	problems := mintStatusFacts(parseMintStatusOutput(ms.Output), ms.MintURL, mintStatusOwnHost(w), w.MintWorkflowHostRepos)
 	if len(problems) > 0 {

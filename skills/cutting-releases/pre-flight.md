@@ -88,6 +88,59 @@ gate needs: tool versions, schema, secrets or permissions. Additive
 changes, such as a new optional input or a longer timeout, do not need a
 bump.
 
+## A4. Check the image builds
+
+Sandbox Images and Runner Image run on `main` pushes as well as tags,
+and neither is part of the release gate. A broken build on `main` is
+usually broken on the tag too: v0.57.0 shipped with no runner image,
+and every GitLab job failed to pull it. Check the latest runs:
+
+```
+gh run list --workflow=sandbox-images.yml --branch main --limit=3
+gh run list --workflow=runner-image.yml --branch main --limit=3
+```
+
+A failure on the latest `main` run is a NO-GO until it is fixed or
+shown to be a flake. List the image changes since the last final; the
+repin issue (SKILL.md step 8) quotes them:
+
+```
+git log --oneline --no-merges v0..origin/main -- images/ .github/workflows/sandbox-images.yml .github/workflows/runner-image.yml .github/scripts/openshell-version.sh
+```
+
+## A5. List PRs the hold window will block
+
+From the RC push until the final tag, PRs touching the images must not
+merge (SKILL.md step 7). List the open ones so their owners can be told:
+
+```
+gh pr list --state open --limit 100 --json number,title,files \
+  --jq '.[] | select([.files[].path] | any(startswith("images/") or . == ".github/workflows/sandbox-images.yml" or . == ".github/workflows/runner-image.yml" or . == ".github/scripts/openshell-version.sh")) | "#\(.number) \(.title)"'
+```
+
+## A6. Confirm carry-in items
+
+Ask the user whether anyone asked for specific changes to ship in this
+release, for example a fix for a security advisory that is still a
+draft, or a sandbox tool bump with a note for the release text. For
+each one, confirm its merge commit is on `main`:
+
+```
+git merge-base --is-ancestor <merge-sha> origin/main && echo included
+```
+
+An ancestor check stays true after a revert, so also confirm the
+change is still in the tree, for example by reading the changed lines
+at `origin/main` or running the fix's regression test.
+
+Record how each item must be described. A fix for a draft advisory gets
+neutral wording everywhere the release is public: the tag message
+(SKILL.md step 6), the repin issue (step 8), the highlights (step 11)
+and the announcement (step 13). Its owner is told the version at step
+14. Commit subjects on `main` are already public and land in the
+generated changelog as they are; if one names the advisory, raise it
+with the advisory owner before tagging.
+
 ## B. Audit scaffold and template changes
 
 ```
@@ -180,6 +233,9 @@ Summarize findings to the user in a table:
 |------|---------|-----------|
 | Reusable workflows | ... | No/Yes |
 | Functional-tests gate pin | current / needs bump | — |
+| Image builds on `main` (sandbox, runner) | ... | — |
+| PRs held during the release | ... | — |
+| Carry-in items | ... | No/Yes |
 | Scaffold templates | ... | No/Yes |
 | CLI / internal | ... | No/Yes |
 

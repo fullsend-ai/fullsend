@@ -828,7 +828,7 @@ func LoadConfig(dir string, opts LoadOpts) (ConfigReader, error) {
 		return nil, err
 	}
 
-	return loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	return loadPerRepoDir(dir, overlayData, haveOverlay, baseData, haveBase)
 }
 
 // LoadConfigWriter reads config.yaml (and config.base.yaml if present)
@@ -861,7 +861,19 @@ func LoadConfigWriter(dir string, opts LoadOpts) (ConfigWriter, error) {
 		return nil, err
 	}
 
-	return loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	return loadPerRepoDir(dir, overlayData, haveOverlay, baseData, haveBase)
+}
+
+// loadPerRepoDir loads the layers read from dir (see loadPerRepoLayers) and
+// warns about each file that declares the deprecated legacy tracker block,
+// so every command that loads a per-repo configuration reports it.
+func loadPerRepoDir(dir string, overlayData []byte, haveOverlay bool, baseData []byte, haveBase bool) (*perRepoConfig, error) {
+	cfg, err := loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	if err != nil {
+		return nil, err
+	}
+	WarnLegacyTrackerLayers(cfg, PerRepoTrackerLayers(filepath.Join(dir, OverlayConfigFile), filepath.Join(dir, BaseConfigFile))...)
+	return cfg, nil
 }
 
 // checkLegacyCreateIssues rejects a config.yaml or config.base.yaml that

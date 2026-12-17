@@ -78,7 +78,7 @@ type gitlabJiraPollReconciler struct{}
 // Jira poller safely. A schedule an operator disabled is not reactivated.
 func (gitlabJiraPollReconciler) Ensure(ctx context.Context, req jiraPollRequest) ([]ComponentAction, error) {
 	client, owner, repo := req.Client, req.Owner, req.Repo
-	spec := jiraPollScheduleSpec
+	spec := jiraPollScheduleSpec.ForRepo(owner, repo)
 
 	repoInfo, err := client.GetRepo(ctx, owner, repo)
 	if err != nil {
@@ -227,7 +227,7 @@ func listJiraPollSchedules(ctx context.Context, client forge.Client, owner, repo
 // jiraPollScheduleInSync reports whether s runs the Jira poll spec on the
 // default branch without pipeline variables.
 func jiraPollScheduleInSync(ctx context.Context, client forge.Client, owner, repo string, s forge.PipelineSchedule, defaultBranch string) (bool, error) {
-	if !scheduleRefIsBranch(s.Ref, defaultBranch) || s.Cron != jiraPollScheduleSpec.Cron || s.CronTimezone != "UTC" {
+	if !scheduleRefIsBranch(s.Ref, defaultBranch) || s.Cron != jiraPollScheduleSpec.ForRepo(owner, repo).Cron || s.CronTimezone != "UTC" {
 		return false, nil
 	}
 	// The list endpoint omits schedule variables.

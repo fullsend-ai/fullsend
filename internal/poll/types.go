@@ -27,6 +27,13 @@ type Options struct {
 	// through the pipelines API (source "api"). It requires the typed
 	// pipeline-input contract. Empty keeps the Poller API route.
 	ChildDispatchJobToken string
+	// FixBotIterationCap is the bot-triggered fix iteration cap the poller
+	// checks before dispatching a bot-triggered fix pipeline (see
+	// fixBotCapReached). 0 uses DefaultFixBotIterationCap, the fix
+	// harness's ITERATION_CAP default; a negative value disables the
+	// pre-dispatch check, leaving the in-job pre-fix check as the only
+	// guard.
+	FixBotIterationCap int
 }
 
 // RoutableEvent is an intermediate representation of a detected change,

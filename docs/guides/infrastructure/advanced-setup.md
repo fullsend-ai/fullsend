@@ -115,10 +115,36 @@ OpenShell CLI installer, which needs `sudo` and starts a local gateway
 service. Install the CLI version pinned in
 `.github/scripts/openshell-version.sh` in the runner image.
 
-The action also needs the Python `jsonschema` package to validate agent
-output. It skips the install when `python3` can already import the package. On
-a container image whose Python is an externally managed environment, the
-action retries the install with `--break-system-packages`.
+The action also needs the Python `jsonschema` package, version 4.18.0 or
+later, to validate agent output. The package must be importable by
+`python3 -I`, which ignores the user site (`~/.local`), so it has to be in the
+site-packages of the `python3` on `PATH`.
+
+- The action skips the install when `python3 -I` can already import a
+  matching version.
+- Otherwise, it installs the package directly when your runner user can write
+  to that site-packages (root, or a Python from `actions/setup-python`). For
+  the system Python as a non-root user, it installs with `sudo -n` when your
+  runner user has passwordless sudo. Under sudo, pip runs with root's
+  environment, so put proxy and package index settings in `/etc/pip.conf`.
+- It retries with `--break-system-packages` when Python is an externally
+  managed environment. If an older distro package such as Ubuntu's
+  `python3-jsonschema` cannot be replaced, it retries with
+  `--ignore-installed`, which installs the new version and its dependencies
+  in `/usr/local`, alongside the distro copies.
+- The step fails with `jsonschema>=4.18.0 is not importable by an isolated
+  python3` if `python3 -I` still cannot import it. This happens, for example,
+  on a non-root runner without passwordless sudo. Install the package in your
+  runner image as root to fix it.
+- On a RHEL-family Python (UBI, Fedora, CentOS Stream), a root `pip install`
+  goes to `/usr/local/lib/python3.X/site-packages`, which `python3 -I` does
+  not see, so the step fails there too. Install the package in your runner
+  image with `pip install --prefix=/usr "jsonschema>=4.18.0"` instead. The
+  published `fullsend-runner` image already does this.
+- The action also ensures `/usr/local/bin/python3` and `/usr/bin/python3` can
+  import the package the same way when their site-packages differ from the
+  `python3` on `PATH`, for example with `actions/setup-python`. It skips one
+  that has no pip. A failure there is a warning, not an error.
 
 ### Custom app sets
 

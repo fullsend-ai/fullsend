@@ -149,7 +149,7 @@ func TestExpectedGitLabScaffoldForRecordedReleaseDefault(t *testing.T) {
 			// the release tag (matchingReleaseRefTag); only the release
 			// tag keeps the (SHA, tag) pair.
 			installRef, installTag := matchingReleaseRefTag(ref, dcfg.UpstreamRef, dcfg.UpstreamTag)
-			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, installRef, installTag)
+			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, installRef, installTag)
 			require.NoError(t, err)
 			require.NotEmpty(t, installed)
 
@@ -195,6 +195,10 @@ func TestMatchingReleasePinRendersSameRunnerImageInAllPaths(t *testing.T) {
 			want := scaffold.RunnerImageRepository + ":" + tc.wantImage
 			found := false
 			for _, f := range files {
+				if f.Path == fullsendPollTemplatePath || f.Path == fullsendDispatcherTemplatePath {
+					assert.Contains(t, string(f.Content), "name: "+scaffold.ControlImageRef(tc.wantImage, false)+"\n", "%s: status baseline control image", f.Path)
+					continue
+				}
 				if strings.Contains(string(f.Content), scaffold.RunnerImageRepository+":") {
 					found = true
 					assert.Contains(t, string(f.Content), want, "%s: status baseline runner image", f.Path)
@@ -215,7 +219,7 @@ func TestStatusWithoutGitHubUsesRecordedReleaseDefault(t *testing.T) {
 	// only the release tag. Without a GitHub resolver, comparing that
 	// recorded SHA against the manifest's tag must not report false
 	// fullsend_ref drift (#7850 review).
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "release-sha", "v1.0.0")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "release-sha", "v1.0.0")
 	require.NoError(t, err)
 	var wrapper []byte
 	for _, f := range files {

@@ -41,6 +41,13 @@ type FakeJiraClient struct {
 	CreatedIssues    []jira.CreateIssueInput
 	CreateIssueError error
 
+	// CreateCommentError, when non-nil, is returned by
+	// CreateCommentWithProperties.
+	CreateCommentError error
+
+	// ApplyTransitionError, when non-nil, is returned by ApplyTransition.
+	ApplyTransitionError error
+
 	// PropertyError, when non-nil, is returned by SetCommentProperty
 	// to simulate permission failures.
 	PropertyError error
@@ -63,6 +70,57 @@ type FakeJiraClient struct {
 	// non-nil, is returned by LinkIssues instead of recording the link.
 	Links     []FakeJiraLink
 	LinkError error
+
+	// LabelWrites counts label adds and removes that changed an issue.
+	// LabelError, when non-nil, is returned instead of making such a
+	// change.
+	LabelWrites int
+	LabelError  error
+
+	// ProjectComponents maps a project key to the components the project
+	// defines. ListProjectComponents reports a project missing from the
+	// map as not found.
+	ProjectComponents map[string][]jira.Component
+	// ComponentWrites counts component adds and removes that changed an
+	// issue. ComponentError, when non-nil, is returned instead of making
+	// such a change.
+	ComponentWrites int
+	ComponentError  error
+
+	// CatalogLabels lists labels LabelExists reports in addition to the
+	// labels on Issues. CatalogError, when non-nil, is returned by
+	// LabelExists.
+	CatalogLabels []string
+	CatalogError  error
+
+	// FieldState holds the field definitions, values, and issue entity
+	// properties the field API (ListFields, UpdateIssueFields, ...) reads
+	// and writes. See FakeJiraFields.
+	FieldState *FakeJiraFields
+
+	// IncompleteComments lists issue keys whose comment listing
+	// ListCommentsWithCompleteness reports as incomplete, as when the
+	// live client's page cap stops it.
+	IncompleteComments map[string]bool
+	// IncompleteCommentsRead, for an issue in IncompleteComments, is how
+	// many of its oldest comments the incomplete listing returns (0: all).
+	IncompleteCommentsRead map[string]int
+
+	// SearchResults are the issues SearchIssuesBounded returns, whatever
+	// the JQL, up to its maxResults. SearchIncomplete makes it report an
+	// incomplete search even within that bound; SearchError, when
+	// non-nil, is returned instead. Searches records every call.
+	SearchResults    []jira.Issue
+	SearchIncomplete bool
+	SearchError      error
+	Searches         []FakeJiraSearch
+}
+
+// FakeJiraSearch is a search recorded by FakeJiraClient.SearchIssuesBounded.
+type FakeJiraSearch struct {
+	JQL        string
+	Fields     []string
+	MaxResults int
 }
 
 // FakeJiraLink is an issue link recorded by FakeJiraClient.LinkIssues.
@@ -141,6 +199,7 @@ func (f *FakeJiraClient) CreateIssue(_ context.Context, in jira.CreateIssueInput
 		Fields: jira.IssueFields{
 			Summary: in.Summary, Description: description, IssueType: issueType,
 			Project: &jira.ProjectRef{ID: f.ProjectIDs[in.ProjectKey], Key: in.ProjectKey},
+			Status:  jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}},
 		},
 	}
 	return &jira.CreatedIssue{ID: fmt.Sprintf("%d", 10000+len(f.CreatedIssues)), Key: key}, nil
@@ -166,11 +225,50 @@ func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([
 	return result, nil
 }
 
+// ListCommentsWithCompleteness returns ListComments, complete unless
+// IncompleteComments lists the issue.
+func (f *FakeJiraClient) ListCommentsWithCompleteness(ctx context.Context, issueIDOrKey string) ([]jira.Comment, bool, error) {
+	comments, err := f.ListComments(ctx, issueIDOrKey)
+	if n := f.IncompleteCommentsRead[issueIDOrKey]; f.IncompleteComments[issueIDOrKey] && n > 0 && n < len(comments) {
+		comments = comments[:n]
+	}
+	return comments, !f.IncompleteComments[issueIDOrKey], err
+}
+
+// ListNewestComments returns the newest n comments of the issue, oldest
+// first, and the issue's total comment count.
+func (f *FakeJiraClient) ListNewestComments(ctx context.Context, issueIDOrKey string, n int) ([]jira.Comment, int, error) {
+	comments, err := f.ListComments(ctx, issueIDOrKey)
+	total := len(comments)
+	if n < total {
+		comments = comments[total-n:]
+	}
+	return comments, total, err
+}
+
+// SearchIssuesBounded records the search and returns SearchResults (see
+// FakeJiraClient.SearchResults).
+func (f *FakeJiraClient) SearchIssuesBounded(_ context.Context, jql string, fields []string, maxResults int) ([]jira.Issue, bool, error) {
+	f.Searches = append(f.Searches, FakeJiraSearch{JQL: jql, Fields: slices.Clone(fields), MaxResults: maxResults})
+	if f.SearchError != nil {
+		return nil, false, f.SearchError
+	}
+	issues := slices.Clone(f.SearchResults)
+	complete := !f.SearchIncomplete
+	if len(issues) > maxResults {
+		issues, complete = issues[:maxResults], false
+	}
+	return issues, complete, nil
+}
+
 func (f *FakeJiraClient) CreateComment(ctx context.Context, issueIDOrKey, body string) (*jira.Comment, error) {
 	return f.CreateCommentWithProperties(ctx, issueIDOrKey, body, nil)
 }
 
 func (f *FakeJiraClient) CreateCommentWithProperties(_ context.Context, issueIDOrKey, body string, properties []jira.CommentProperty) (*jira.Comment, error) {
+	if f.CreateCommentError != nil {
+		return nil, f.CreateCommentError
+	}
 	f.CreatedBody = body
 	adf, err := jira.MarkdownToADF(body) // mirrors Jira echoing back the ADF it stored
 	if err != nil {
@@ -263,7 +361,41 @@ func (f *FakeJiraClient) LinkIssues(_ context.Context, inwardIssueKey, outwardIs
 	return nil
 }
 
+// ListTransitions returns a Done transition when the issue is not already
+// in the done category, so TransitionIssue StateClosed can close it.
+func (f *FakeJiraClient) ListTransitions(ctx context.Context, issueIDOrKey string) ([]jira.Transition, error) {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if issue.Fields.Status.StatusCategory.Key == "done" {
+		return nil, nil
+	}
+	return []jira.Transition{{
+		ID:   "31",
+		Name: "Done",
+		To:   jira.Status{ID: "10001", Name: "Done", StatusCategory: jira.StatusCategory{Key: "done"}},
+	}}, nil
+}
+
+// ApplyTransition sets the issue status to the transition's target.
+func (f *FakeJiraClient) ApplyTransition(ctx context.Context, issueIDOrKey string, tr jira.Transition, _ map[string]any, comment string) error {
+	if f.ApplyTransitionError != nil {
+		return f.ApplyTransitionError
+	}
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	issue.Fields.Status = tr.To
+	if comment != "" {
+		_, err = f.CreateComment(ctx, issueIDOrKey, comment)
+	}
+	return err
+}
+
 var _ jiraClient = (*FakeJiraClient)(nil)
+var _ jiraTransitions = (*FakeJiraClient)(nil)
 
 // NewFakeJiraClient returns a tracker.Client backed by an in-memory fake
 // that round-trips comment bodies through the real
@@ -286,14 +418,130 @@ func NewFakeJiraClientWithFake(baseURL string) (*JiraClient, *FakeJiraClient, er
 	return tc, fc, nil
 }
 
-// AddIssueLabel mirrors Jira's additive label operation.
+// AddIssueLabel mirrors Jira's additive label operation. An already present
+// label is left alone and not counted in LabelWrites.
 func (f *FakeJiraClient) AddIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
 	issue, err := f.GetIssue(ctx, issueIDOrKey)
 	if err != nil {
 		return err
 	}
 	if !slices.Contains(issue.Fields.Labels, label) {
+		if f.LabelError != nil {
+			return f.LabelError
+		}
+		f.LabelWrites++
 		issue.Fields.Labels = append(issue.Fields.Labels, label)
 	}
 	return nil
+}
+
+// RemoveIssueLabel mirrors Jira's label remove operation. An absent label
+// is left alone and not counted in LabelWrites.
+func (f *FakeJiraClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(issue.Fields.Labels, label) {
+		if f.LabelError != nil {
+			return f.LabelError
+		}
+		f.LabelWrites++
+		issue.Fields.Labels = slices.DeleteFunc(issue.Fields.Labels, func(l string) bool { return l == label })
+	}
+	return nil
+}
+
+// ListProjectComponents returns ProjectComponents[projectIDOrKey], or a
+// not-found error when the project is missing from the map.
+func (f *FakeJiraClient) ListProjectComponents(_ context.Context, projectIDOrKey string) ([]jira.Component, error) {
+	components, ok := f.ProjectComponents[projectIDOrKey]
+	if !ok {
+		return nil, fmt.Errorf("list components of project %s: %w", projectIDOrKey, forge.ErrNotFound)
+	}
+	return slices.Clone(components), nil
+}
+
+// AddIssueComponent mirrors jira.LiveClient.AddIssueComponent: an already
+// present component is left alone and not counted in ComponentWrites, and
+// a component the issue's project does not define is a not-found error.
+func (f *FakeJiraClient) AddIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
+	}
+	if _, ok := jira.FindComponent(issue.Fields.Components, name); ok {
+		return nil
+	}
+	if issue.Fields.Project == nil || issue.Fields.Project.Key == "" {
+		return fmt.Errorf("add component %q to issue %s: the issue did not report its project", name, issueIDOrKey)
+	}
+	defined, err := f.ListProjectComponents(ctx, issue.Fields.Project.Key)
+	if err != nil {
+		return err
+	}
+	component, ok := jira.FindComponent(defined, name)
+	if !ok {
+		return fmt.Errorf("add component %q to issue %s: project %s defines no component named %q: %w",
+			name, issueIDOrKey, issue.Fields.Project.Key, name, forge.ErrNotFound)
+	}
+	if f.ComponentError != nil {
+		return f.ComponentError
+	}
+	f.ComponentWrites++
+	issue.Fields.Components = append(issue.Fields.Components, component)
+	return nil
+}
+
+// RemoveIssueComponent mirrors jira.LiveClient.RemoveIssueComponent: an
+// absent component is left alone and not counted in ComponentWrites.
+func (f *FakeJiraClient) RemoveIssueComponent(ctx context.Context, issueIDOrKey, name string, authorize func(project string) error) error {
+	issue, err := f.GetIssue(ctx, issueIDOrKey)
+	if err != nil {
+		return err
+	}
+	if authorize != nil {
+		project := ""
+		if issue.Fields.Project != nil {
+			project = issue.Fields.Project.Key
+		}
+		if err := authorize(project); err != nil {
+			return err
+		}
+	}
+	if _, ok := jira.FindComponent(issue.Fields.Components, name); !ok {
+		return nil
+	}
+	if f.ComponentError != nil {
+		return f.ComponentError
+	}
+	f.ComponentWrites++
+	issue.Fields.Components = slices.DeleteFunc(issue.Fields.Components, func(c jira.Component) bool { return c.Name == name })
+	return nil
+}
+
+// LabelExists mirrors Jira's label catalog: a label exists when it is in
+// CatalogLabels or on any issue.
+func (f *FakeJiraClient) LabelExists(_ context.Context, label string) (bool, error) {
+	if f.CatalogError != nil {
+		return false, f.CatalogError
+	}
+	if slices.Contains(f.CatalogLabels, label) {
+		return true, nil
+	}
+	for _, issue := range f.Issues {
+		if slices.Contains(issue.Fields.Labels, label) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

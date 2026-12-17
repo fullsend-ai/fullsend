@@ -17,7 +17,7 @@ import (
 var (
 	piEnvLoad       = envDataLoad(sandbox.SandboxWorkspace+"/.env", piBinaryVar, piNodeVar, piHookPythonEnv, piHookPathEnv, piChildBinEnv, piChildNodeEnv)
 	codexEnvLoad    = envDataLoad(sandbox.SandboxWorkspace+"/.env", codexBinaryVar, codexNodeVar, codexPathVar)
-	openCodeEnvLoad = envDataLoad(sandbox.SandboxWorkspace+"/.env", openCodeEnvDataDrop...)
+	openCodeEnvLoad = envDataLoad(sandbox.SandboxWorkspace+"/.env", openCodeLaunchEnvDataDrop...)
 )
 
 // envDataFixture is a temporary workspace with a .env, an .env.d directory
@@ -368,6 +368,32 @@ func TestEnvDataLoad_DropsShellStartupVariables(t *testing.T) {
 	assert.NoFileExists(t, marker, "a bash child must not run the .env BASH_ENV file")
 }
 
+// Debug switches that print credentials or request headers to stderr are
+// never taken from .env, an .env.d file or iteration.env; only the exact
+// names are dropped.
+func TestEnvDataLoad_DropsCredentialDebugSwitches(t *testing.T) {
+	names := []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"}
+	content := "export GOOGLE_SDK_NODE_LOGGING=*\nexport NODE_DEBUG=http,https,tls\nBUN_CONFIG_VERBOSE_FETCH=curl\nexport BUN_CONFIG_VERBOSE_FETCH\n"
+	for _, rel := range []string{".env", ".env.d/debug.env", ".fullsend/iteration.env"} {
+		f := newEnvDataFixture(t)
+		env := strings.Join(envDataControlLines(f.ws), "\n") + "\nexport KEEP=1\nexport NODE_DEBUGX=1\n"
+		if rel == ".env" {
+			env = content + env
+		} else {
+			f.write(t, rel, content)
+		}
+		f.write(t, ".env", env)
+		got, stderr := f.envOf(t)
+		assert.Equal(t, "1", got["KEEP"], rel)
+		assert.Equal(t, "1", got["NODE_DEBUGX"], "%s: only the exact name is dropped", rel)
+		for _, n := range names {
+			_, ok := got[n]
+			assert.False(t, ok, "%s from %s reaches the CLI", n, rel)
+			assert.Contains(t, stderr, n+" is not taken from .env", "%s from %s", n, rel)
+		}
+	}
+}
+
 // The dropped names stay dropped wherever the assignment comes from: an
 // .env.d file, iteration.env, or a plain assignment exported by a separate
 // `export NAME` line.
@@ -505,6 +531,9 @@ func TestEnvDataLoad_IgnoresPlantedModules(t *testing.T) {
 // The loader's python3 comes from the system default PATH when it has one,
 // not from a directory early on the launch PATH.
 func TestEnvDataLoad_PinsPythonFromDefaultPath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("env_data.go gates its writable-ancestor filter on `test -O /`; as root the trusted PATH degenerates and the planted launch-PATH python3 would be pinned")
+	}
 	if err := exec.Command("/bin/sh", "-c", "command -p -v python3").Run(); err != nil {
 		t.Skip("no python3 on the default PATH")
 	}
@@ -700,7 +729,7 @@ func TestEnvDataLoad_Shape(t *testing.T) {
 	assert.NotContains(t, frag, "readonly "+envDataReadlinkVar+"=")
 	assert.Contains(t, frag, `"$`+envDataPythonVar+`" -I -S -c `)
 	assert.Contains(t, frag, `eval "$`+envDataExportsVar+`" && unset `+envDataExportsVar)
-	assert.Contains(t, frag, "'LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHON* BASH_ENV ENV IFS "+envDataPythonVar+" "+envDataExportsVar+" "+envDataTrustedPathVar+" "+envDataReadlinkVar+" "+envDataUnprotectedVar+" FULLSEND_X_BIN'")
+	assert.Contains(t, frag, "'LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHON* BASH_ENV ENV IFS GOOGLE_SDK_NODE_LOGGING NODE_DEBUG BUN_CONFIG_VERBOSE_FETCH "+envDataPythonVar+" "+envDataExportsVar+" "+envDataTrustedPathVar+" "+envDataReadlinkVar+" "+envDataUnprotectedVar+" FULLSEND_X_BIN'")
 	assert.NotContains(t, frag, ". /sandbox/workspace/.env")
 	assert.NotContains(t, frag, "  ", "the launch commands are checked for double spaces")
 	for _, line := range EnvDataControlLines() {

@@ -1,5 +1,5 @@
 # GitHub only: fork pull request dispatch follows the GitHub shim (#9221).
-@skip:gitlab
+@skip:gitlab @layer:forge
 Feature: Fork PR bash routing smoke
 
   Verify the fork pull request path through bash routing (the
