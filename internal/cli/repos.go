@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -631,7 +632,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 			ctx, restore := reposVerboseContext(cmd, secrets...)
 			defer restore()
 			if opts.jsonOutput {
-				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), secrets...)
+				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), cmd.ErrOrStderr(), secrets...)
 			}
 			return runReposInstall(ctx, opts)
 		},
@@ -698,12 +699,12 @@ func removedReposInstallFlagError(_ *cobra.Command, err error) error {
 }
 
 func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
-	return runReposInstallWithReport(ctx, opts, nil)
+	return runReposInstallWithReport(ctx, opts, nil, os.Stdout)
 }
 
 // runReposInstallWithReport keeps the optional JSON recorder local to this
 // run. Text-mode callers pass nil and keep the usual progress stream.
-func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport) error {
+func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -719,7 +720,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		return err
 	}
 
-	printer := ui.New(report.progressWriter())
+	printer := ui.New(progress)
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -748,14 +749,12 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	if err := manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
-	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
-	// setManifest must run before trigger-account containment (and every
-	// other noteFailed/noteSkipped recorder below): until the manifest is
-	// set, flushPending is a no-op, so an early return would drop the
-	// outcomes already recorded. Do not move this call later.
+	// Record the manifest immediately after validation. Early failures can
+	// then report any known outcomes, including containment failures.
 	if report != nil {
 		report.setManifest(manifest)
 	}
+	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
 	ctx = repos.WithGitLabPipelineVarOptIns(ctx, manifest)
@@ -780,7 +779,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
 		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(report.progressWriter(), results)
+		printForgejoResults(progress, results)
 		if report != nil {
 			report.addForgejo(results)
 		}

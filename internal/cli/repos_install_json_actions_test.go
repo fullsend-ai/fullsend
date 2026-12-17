@@ -33,6 +33,7 @@ func reposInstallSchemaActionEnum(t *testing.T) map[string]bool {
 		} `json:"$defs"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &schema))
+	require.ElementsMatch(t, schema.Defs.Action.Properties.Action.Enum, installJSONActions)
 	enum := make(map[string]bool)
 	for _, v := range schema.Defs.Action.Properties.Action.Enum {
 		enum[v] = true

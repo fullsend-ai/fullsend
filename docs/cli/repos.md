@@ -1158,8 +1158,10 @@ For example, a change to a visible variable can include
 
 Install reports secrets by name and never prints the trace signing seed.
 It masks known credentials from `--openai-api-key`, `--jira-token`,
-`--jira-client-secret`, `--gitlab-role-token`, `--gitlab-token` and
-`GITLAB_TOKEN` as `[REDACTED]` in free-form fields, including literal,
+`--jira-client-secret`, `--gitlab-role-token` and `--gitlab-token`. It also
+masks `GITLAB_TOKEN`, `OPENAI_API_KEY`, `JIRA_TOKEN`, `FULLSEND_JIRA_TOKEN`,
+`JIRA_CLIENT_SECRET` and `FULLSEND_JIRA_CLIENT_SECRET`. Free-form fields
+use `[REDACTED]` for these values, including literal,
 query-escaped and path-escaped forms. A remote error can contain sensitive
 data that install does not know about. Review errors before sharing a report.
 

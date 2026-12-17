@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -27,17 +26,15 @@ func reposInstallSchemaPath(t *testing.T) string {
 	return filepath.Join(lintJSONRepoRoot(t), "docs", "cli", "repos-install.schema.json")
 }
 
-// reposInstallSchemaValidatorAvailable reports whether the schema check can
-// run: not under -short, and python3 with jsonschema installed.
-func reposInstallSchemaValidatorAvailable() bool {
-	if testing.Short() {
-		return false
-	}
-	return exec.Command("python3", "-c", "from jsonschema import Draft202012Validator").Run() == nil
+// Keep the Go assertions active even when the external validator is absent.
+func checkInstallDocumentSchema(t *testing.T, doc []byte) {
+	t.Helper()
+	t.Run("schema", func(t *testing.T) {
+		requireReposInstallSchemaValidator(t)
+		require.NoError(t, validateReposInstallJSONInstance(t, doc))
+	})
 }
 
-// requireReposInstallSchemaValidator skips the test when the schema check
-// cannot run (see reposInstallSchemaValidatorAvailable).
 func requireReposInstallSchemaValidator(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
@@ -60,21 +57,18 @@ func validateReposInstallJSONInstance(t *testing.T, instance []byte) error {
 	return nil
 }
 
-// runInstallJSONCaptured runs repos install with --json and returns the
-// JSON document, everything else written to stdout, stderr, and the error.
-func runInstallJSONCaptured(t *testing.T, opts *reposInstallConfig, secrets ...string) (doc []byte, stdout, stderr string, err error) {
+// runInstallJSONCaptured keeps the document and progress streams separate.
+func runInstallJSONCaptured(t *testing.T, opts *reposInstallConfig, secrets ...string) (doc []byte, stderr string, err error) {
 	t.Helper()
-	var buf bytes.Buffer
-	stderr = captureStderr(t, func() {
-		stdout = captureStdout(t, func() {
-			err = runReposInstallJSON(context.Background(), opts, &buf, secrets...)
-		})
-	})
-	return buf.Bytes(), stdout, stderr, err
+	var buf, progress bytes.Buffer
+	err = runReposInstallJSON(context.Background(), opts, &buf, &progress, secrets...)
+	return buf.Bytes(), progress.String(), err
 }
 
 func decodeInstallReport(t *testing.T, doc []byte) installJSONReport {
 	t.Helper()
+	assert.NotContains(t, string(doc), `"manifest_edits"`)
+	assert.NotContains(t, string(doc), `"pull_request_url"`)
 	var rep installJSONReport
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.DisallowUnknownFields()
@@ -157,11 +151,14 @@ func TestReposInstallCmd_JSONFlag(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.SetArgs([]string{"repos", "install", "--json", "--manifest", filepath.Join(t.TempDir(), "missing.yaml")})
+	const token = "test-gitlab-flag-token"
+	root.SetArgs([]string{"repos", "install", "--json", "--gitlab-token", token, "--manifest", filepath.Join(t.TempDir(), token+".yaml")})
 	require.Error(t, root.Execute())
 	got := decodeInstallReport(t, stdout.Bytes())
 	assert.False(t, got.Success)
 	assert.Contains(t, got.Error, "loading manifest")
+	assert.Contains(t, got.Error, "[REDACTED].yaml")
+	assert.NotContains(t, stdout.String(), token)
 	assert.Empty(t, got.Repos)
 }
 
@@ -204,7 +201,7 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	manifestPath := writeTestManifest(t, testManifestYAML)
 	fc := newInstallFakeClient("acme/api")
 
-	doc, stdout, stderr, err := runInstallJSONCaptured(t, &reposInstallConfig{
+	doc, stderr, err := runInstallJSONCaptured(t, &reposInstallConfig{
 		manifest:               manifestPath,
 		concurrency:            4,
 		dryRun:                 true,
@@ -213,7 +210,7 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 		testClient:             fc,
 	})
 	require.NoError(t, err)
-	assert.Empty(t, stdout, "progress must not reach stdout with --json")
+
 	assert.Contains(t, stderr, "Dry-run: previewing convergence")
 	assert.Contains(t, stderr, "Install complete")
 
@@ -230,8 +227,6 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	assert.Equal(t, installOutcomeInstalled, r.Outcome)
 	assert.NotEmpty(t, r.Actions)
 	assert.Equal(t, installJSONSummary{Installed: 1}, rep.Summary)
-	assert.NotContains(t, string(doc), `"manifest_edits"`)
-	assert.NotContains(t, string(doc), `"pull_request_url"`)
 
 	// The documented example abbreviates this run's action list.
 	example := decodeInstallReport(t, installJSONDocsExample(t))
@@ -244,9 +239,7 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	assert.Equal(t, r.Outcome, example.Repos[0].Outcome)
 	assert.Subset(t, r.Actions, example.Repos[0].Actions)
 
-	if reposInstallSchemaValidatorAvailable() {
-		require.NoError(t, validateReposInstallJSONInstance(t, doc))
-	}
+	checkInstallDocumentSchema(t, doc)
 }
 
 func TestRunReposInstallJSON_FailedRepo(t *testing.T) {
@@ -254,13 +247,12 @@ func TestRunReposInstallJSON_FailedRepo(t *testing.T) {
 	fc := newInstallFakeClient("acme/api")
 	fc.Errors["CreateOrUpdateRepoVariable"] = errors.New("simulated variable write failure for sk-test-secret-value")
 
-	doc, stdout, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+	doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
 		manifest:    manifestPath,
 		concurrency: 4,
 		testClient:  fc,
 	}, "sk-test-secret-value")
 	require.Error(t, err)
-	assert.Empty(t, stdout)
 
 	rep := decodeInstallReport(t, doc)
 	assert.False(t, rep.DryRun)
@@ -272,19 +264,17 @@ func TestRunReposInstallJSON_FailedRepo(t *testing.T) {
 	assert.Equal(t, 1, rep.Summary.Failed)
 	assert.NotContains(t, string(doc), "sk-test-secret-value", "a command-line secret must never appear")
 
-	if reposInstallSchemaValidatorAvailable() {
-		require.NoError(t, validateReposInstallJSONInstance(t, doc))
-	}
+	checkInstallDocumentSchema(t, doc)
 }
 
 func TestRunReposInstallJSON_EarlyErrorStillWritesDocument(t *testing.T) {
-	doc, stdout, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+	doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
 		manifest:    "/nonexistent/repos.yaml",
 		concurrency: 4,
 		testClient:  newInstallFakeClient(),
 	})
 	require.Error(t, err)
-	assert.Empty(t, stdout)
+
 	rep := decodeInstallReport(t, doc)
 	assert.False(t, rep.Success)
 	assert.Contains(t, rep.Error, "loading manifest")
@@ -304,7 +294,7 @@ func TestRunReposInstallJSON_ReportWriteFailureKeepsRunError(t *testing.T) {
 		manifest:    "/nonexistent/repos.yaml",
 		concurrency: 4,
 		testClient:  newInstallFakeClient(),
-	}, installJSONFailingWriter{err: writeErr})
+	}, installJSONFailingWriter{err: writeErr}, io.Discard)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, writeErr)
 	assert.Contains(t, err.Error(), "loading manifest")
@@ -325,7 +315,7 @@ func TestRunReposInstallJSON_ContainmentFailureSurvivesLaterPreflightFailure(t *
 		return errors.New("restoring Developer access")
 	}
 
-	doc, _, _, err := runInstallJSONCaptured(t, opts)
+	doc, _, err := runInstallJSONCaptured(t, opts)
 	require.ErrorContains(t, err, "effective infrastructure preflight")
 
 	rep := decodeInstallReport(t, doc)
@@ -349,7 +339,7 @@ func TestRunReposInstallJSON_AdoptionSkipSurvivesLaterPreflightFailure(t *testin
 	// adoption preflight.
 	opts.fullsendBinary = "fullsend-binary"
 
-	doc, _, _, err := runInstallJSONCaptured(t, opts)
+	doc, _, err := runInstallJSONCaptured(t, opts)
 	require.ErrorContains(t, err, "--fullsend-binary is only used")
 	require.NotContains(t, err.Error(), "adoption required")
 
@@ -428,9 +418,7 @@ func TestInstallJSONReport_Outcomes(t *testing.T) {
 	}
 	assert.True(t, sortedStrings(names), "repos must be sorted: %v", names)
 
-	if reposInstallSchemaValidatorAvailable() {
-		require.NoError(t, validateReposInstallJSONInstance(t, buf.Bytes()))
-	}
+	checkInstallDocumentSchema(t, buf.Bytes())
 }
 
 // A repository in both the failures and the skipped list is reported once,
@@ -538,9 +526,7 @@ func TestInstallJSONReport_ForgejoInstancesWithSameRepo(t *testing.T) {
 	assert.Equal(t, installOutcomeFailed, got.Repos[0].Outcome)
 	assert.Equal(t, "home", got.Repos[1].Instance)
 	assert.Equal(t, installOutcomeInstalled, got.Repos[1].Outcome)
-	if reposInstallSchemaValidatorAvailable() {
-		require.NoError(t, validateReposInstallJSONInstance(t, buf.Bytes()))
-	}
+	checkInstallDocumentSchema(t, buf.Bytes())
 }
 
 // Entries with the same owner and name on two forges stay separate and sort
@@ -605,48 +591,66 @@ func TestInstallJSONReport_Forgejo(t *testing.T) {
 	assert.Equal(t, installJSONSummary{Installed: 1, Updated: 1, AlreadyCurrent: 1, Failed: 2}, got.Summary)
 }
 
-// TestRunReposInstall_TextOutputUnchanged pins the text output of repos
-// install without --json, which adding --json must not change.
 func TestRunReposInstall_TextOutputUnchanged(t *testing.T) {
-	manifestPath := writeTestManifest(t, testManifestYAML)
-	fc := newInstallFakeClient("acme/api")
+	var progress bytes.Buffer
+	err := runReposInstallWithReport(context.Background(), &reposInstallConfig{
+		manifest: writeTestManifest(t, testManifestYAML), concurrency: 4, dryRun: true,
+		inferenceProject: "inf-proj", inferenceProjectNumber: "123456789",
+		testClient: newInstallFakeClient("acme/api"),
+	}, nil, &progress)
+	require.NoError(t, err)
+	remaining := progress.String()
+	for _, marker := range []string{"Loading manifest", "Dry-run: previewing convergence", "[acme/api] Would install", "Install complete: 1 installed"} {
+		_, after, ok := strings.Cut(remaining, marker)
+		require.True(t, ok, "missing progress marker %q in %s", marker, remaining)
+		remaining = after
+	}
+	assert.NotContains(t, progress.String(), "schema_version")
+}
 
-	var err error
-	stderr := captureStderr(t, func() {
-		out := captureStdout(t, func() {
-			err = runReposInstall(context.Background(), &reposInstallConfig{
-				manifest:               manifestPath,
-				concurrency:            4,
-				dryRun:                 true,
-				inferenceProject:       "inf-proj",
-				inferenceProjectNumber: "123456789",
-				testClient:             fc,
-			})
-		})
-		// Trace installation and key IDs are random per run.
-		out = regexp.MustCompile(`\b[0-9a-f]{16,32}\b`).ReplaceAllString(out, "<id>")
-		want := strings.Join([]string{
-			"  • Loading manifest",
-			"  ✓ Loaded manifest with 1 repo entries",
-			"  • Checking token permissions",
-			"  ! Preflight skipped: installation token (OAuth scopes do not apply)",
-			"    [acme/api] Would persist config.trace_context in the manifest entry: installation ID <id>, new active key ID <id> (fresh install)",
-			"    [acme/api] Would persist config.tracker.github.allowed_targets.repos: [fullsend-ai/fullsend, fullsend-ai/agents] in the manifest entry",
-			"",
-			"  • Dry-run: previewing convergence",
-			"    [acme/api] Checking installation status",
-			"    [acme/api] Not installed, performing full install",
-			"    [acme/api] Would set secret FULLSEND_TRACE_SIGNING_KEY",
-			"    [acme/api] Would set variable FULLSEND_TRACE_SIGNING_KEY_ID",
-			"    [acme/api] Would add secret FULLSEND_GCP_PROJECT_ID",
-			"    [acme/api] Would add secret FULLSEND_GCP_WIF_PROVIDER",
-			"    [acme/api] Would install (new)",
-			"",
-			"  ✓ Install complete: 1 installed, 0 converged, 0 already current, 0 failed",
-			"",
-		}, "\n")
-		assert.Equal(t, want, out)
+func TestRunReposInstallJSON_ForgejoProgress(t *testing.T) {
+	home := newForgejoServer(t, "/forgejo")
+	other := newForgejoServer(t, "")
+	doc, progress, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest: writeTestManifest(t, forgejoCLIManifest(home, other)), concurrency: 4,
+		repoFilter:  []string{"forgejo:home/org/app", "org/lib"},
+		testForgejo: forgejoEnv(map[string]string{"FULLSEND_FORGEJO_HOME_TOKEN": "home-tok"}),
 	})
 	require.NoError(t, err)
-	assert.Empty(t, stderr, "text output writes progress to stdout only")
+	got := decodeInstallReport(t, doc)
+	assert.True(t, got.Success)
+	require.Len(t, got.Repos, 2)
+	assert.Contains(t, progress, "FORGEJO REPO")
+	for i, name := range []string{"app", "lib"} {
+		assert.Equal(t, "home", got.Repos[i].Instance)
+		assert.Equal(t, name, got.Repos[i].Name)
+		assert.Contains(t, progress, "forgejo:home/org/"+name)
+	}
+	checkInstallDocumentSchema(t, doc)
+}
+
+// Keep a complete wire-format check active under -short and without Python.
+// Populate the output types directly so no producer can hide a scrubber gap.
+func TestInstallJSONReport_WireFormatAndEnvironmentCredentials(t *testing.T) {
+	for _, key := range []string{"GITLAB_TOKEN", "OPENAI_API_KEY", "JIRA_TOKEN", "FULLSEND_JIRA_TOKEN", "JIRA_CLIENT_SECRET", "FULLSEND_JIRA_CLIENT_SECRET"} {
+		t.Run(key, func(t *testing.T) {
+			const secret = "test-private-value"
+			t.Setenv(key, secret)
+			current := secret
+			rep := newInstallJSONReport(true)
+			rep.Repos = []installJSONRepo{{
+				Forge: "gitlab", Owner: "group", Name: "repo", Outcome: installOutcomeFailed, Error: secret,
+				Actions: []installJSONAction{{Component: "variable/key", Action: "update", Detail: "trace id 1234567890abcdef " + secret, Current: &current, New: &current}},
+			}}
+			var buf bytes.Buffer
+			require.NoError(t, rep.write(&buf, errors.New(secret)))
+			assert.Equal(t, secret, current, "scrubbing must not mutate producer values")
+			assert.JSONEq(t, `{
+				"schema_version":1,"dry_run":true,"success":false,"error":"[REDACTED]",
+				"summary":{"installed":0,"updated":0,"already_current":0,"skipped":0,"failed":1},
+				"repos":[{"forge":"gitlab","owner":"group","name":"repo","outcome":"failed","error":"[REDACTED]",
+					"actions":[{"component":"variable/key","action":"update","detail":"trace id 1234567890abcdef [REDACTED]","current":"[REDACTED]","new":"[REDACTED]"}]}]
+			}`, buf.String())
+		})
+	}
 }

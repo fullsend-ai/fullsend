@@ -156,9 +156,9 @@ func TestRunReposInstallJSON_EarlyReturnsKeepKnownOutcomes(t *testing.T) {
 			}
 			tc.setup(t, path, fc, opts)
 
-			doc, stdout, stderr, err := runInstallJSONCaptured(t, opts)
+			doc, stderr, err := runInstallJSONCaptured(t, opts)
 			require.ErrorContains(t, err, tc.wantErr)
-			assert.Empty(t, stdout, "only the JSON document may reach stdout")
+
 			assert.Contains(t, stderr, "Loading manifest")
 
 			rep := decodeInstallReport(t, doc)
@@ -203,9 +203,8 @@ func TestRunReposInstallJSON_TraceKeyRefusalIsReportedAsSkipped(t *testing.T) {
 	fc.VariableValues["acme/api/"+forge.VarTraceSigningKeyID] = "not-a-key-id"
 	fc.VariablesExist["acme/api/"+forge.VarTraceSigningKeyID] = true
 
-	doc, stdout, _, err := runInstallJSONCaptured(t, githubManagedInstallOpts(path, fc))
+	doc, _, err := runInstallJSONCaptured(t, githubManagedInstallOpts(path, fc))
 	require.EqualError(t, err, "1 repos failed")
-	assert.Empty(t, stdout)
 
 	rep := decodeInstallReport(t, doc)
 	assert.False(t, rep.Success)
