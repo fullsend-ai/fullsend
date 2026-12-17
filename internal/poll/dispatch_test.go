@@ -121,7 +121,7 @@ func TestDispatch_CreatesAPIpipelineAndAppendsRecord(t *testing.T) {
 }
 
 // TestDispatch_FixStopAppliesNoFixLabel covers the /fs-fix-stop control
-// stage: it applies fullsend-no-fix to the merge request (GitLab creates
+// stage: it applies fs:fix:no-fix to the merge request (GitLab creates
 // the label when it does not exist) and launches no pipeline.
 func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
 	mc := newMockClient()
@@ -143,10 +143,16 @@ func TestDispatch_FixStopAppliesNoFixLabel(t *testing.T) {
 		t.Errorf("pipelines created = %d, want 0 (control stage launches no agent)", mc.pipelineCounter)
 	}
 	if got := mc.mrLabels[7]; !slices.Equal(got, []string{dispatch.NoFixLabel}) {
-		t.Errorf("MR !7 labels = %v, want [%s]", got, dispatch.NoFixLabel)
+		t.Errorf("MR !7 labels = %v, want only %s", got, dispatch.NoFixLabel)
 	}
-	if got := mc.postedMRNotes[7]; !slices.Equal(got, []string{fixStopConfirmation}) {
-		t.Errorf("MR !7 notes = %v, want [%s]", got, fixStopConfirmation)
+	notes := mc.postedMRNotes[7]
+	if len(notes) != 1 {
+		t.Fatalf("MR !7 notes = %v, want one confirmation", notes)
+	}
+	for _, control := range []string{"`fs:fix:no-fix`", "`fullsend-no-fix`", "`/fs-fix`"} {
+		if !strings.Contains(notes[0], control) {
+			t.Errorf("confirmation %q missing %s", notes[0], control)
+		}
 	}
 	if len(p.dispatches) != 0 {
 		t.Errorf("dispatch records = %+v, want none", p.dispatches)

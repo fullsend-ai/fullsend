@@ -56,7 +56,7 @@ func resourceKey(event RoutableEvent) string {
 // created pipeline and appends a Dispatch record for tracking.
 //
 // The /fs-fix-stop control stage returns early: the router has already
-// authorized the actor, and applyFixStop applies the fullsend-no-fix
+// authorized the actor, and applyFixStop applies the fs:fix:no-fix
 // label and posts a confirmation note instead of creating a pipeline.
 // A bot-triggered fix stage whose merge request has reached the bot
 // iteration cap also returns early, without a pipeline (see
@@ -189,8 +189,9 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 
 // fixStopConfirmation tells the user the kill switch took effect and how
 // to re-engage, matching GitHub's stop-fix job comment.
-const fixStopConfirmation = "Fix agent disabled for this merge request. Remove the `" +
-	dispatch.NoFixLabel + "` label or use `/fs-fix` to re-engage."
+const fixStopConfirmation = "Fix agent disabled for this merge request. Remove both `" +
+	dispatch.NoFixLabel + "` and any legacy `" + dispatch.LegacyNoFixLabel +
+	"` label to resume automatic fixes, or use `/fs-fix` for a manual run."
 
 // applyFixStop implements the /fs-fix-stop control command: add the
 // project label to the merge request. GitLab creates the label if it does

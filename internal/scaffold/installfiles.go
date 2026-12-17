@@ -165,9 +165,11 @@ func CollectPerRepoInstallFilesWith(opts RenderOptions) (InstallFiles, error) {
 //
 // agentRunnerTags and controlRunnerTags specify GitLab runner tags to
 // inject into agent (data-plane) and control-plane CI job definitions.
+// controlRunnerVariables are merged into the control jobs' variables:
+// blocks (see RenderControlRunnerVariables).
 // upstreamRef and upstreamTag control the version marker embedded in the
 // pipeline wrapper for upgrade/status drift detection.
-func CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags []string, upstreamRef, upstreamTag string) (InstallFiles, error) {
+func CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags []string, controlRunnerVariables map[string]string, upstreamRef, upstreamTag string) (InstallFiles, error) {
 	agentTagYAML := FormatRunnerTags(agentRunnerTags)
 	controlTagYAML := FormatRunnerTags(controlRunnerTags)
 	versionMarker := FormatVersionMarker(upstreamRef, upstreamTag)
@@ -183,6 +185,10 @@ func CollectGitLabPerRepoInstallFiles(agentRunnerTags, controlRunnerTags []strin
 		rendered = strings.ReplaceAll(rendered, "__CONTROL_RUNNER_TAGS__", controlTagYAML)
 		rendered = strings.ReplaceAll(rendered, "__FULLSEND_VERSION__", fullsendVersion)
 		rendered = RenderRunnerImageTag(rendered, runnerImageTag, controlOnAgentRunners)
+		rendered, err := RenderControlRunnerVariables(path, rendered, controlRunnerVariables)
+		if err != nil {
+			return err
+		}
 		// Embed a version marker in the pipeline wrapper so that
 		// extractWorkflowRef (via glWorkflowRefPattern) can detect
 		// the installed version for status and upgrade operations.

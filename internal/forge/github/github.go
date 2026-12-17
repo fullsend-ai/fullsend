@@ -122,6 +122,7 @@ const (
 // Compile-time interface checks.
 var _ forge.Client = (*LiveClient)(nil)
 var _ forge.GitHubExtensions = (*LiveClient)(nil)
+var _ forge.IssueCloseReasoner = (*LiveClient)(nil)
 var _ forge.RateLimitReporter = (*LiveClient)(nil)
 var _ forge.APICallReporter = (*LiveClient)(nil)
 var _ forge.APIQuotaReporter = (*LiveClient)(nil)
@@ -3951,6 +3952,20 @@ func isAlreadyExistsValidationError(err *APIError) bool {
 // CloseIssue closes an issue by number.
 func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number int) error {
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// CloseIssueWithReason closes an issue and sets its state_reason. An
+// unsupported reason is rejected before any request.
+func (c *LiveClient) CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error {
+	if !forge.ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed", "state_reason": reason})
 	if err != nil {
 		return err
 	}

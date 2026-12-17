@@ -267,6 +267,80 @@ func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
 	}
 }
 
+// TestMatcher_RefusedAgents pins which label adds are refused requests
+// (ADR 0096): a person's Jira label add that matches an agent the person
+// may not start. A label no trigger matches, a removed label, a bot's
+// label, a failed role lookup, the labels-by-edit-permission policy, an
+// empty candidate list (the kill switch) and other forges refuse nothing.
+// Match skips an agent whose trigger fails to evaluate, so a failed trigger
+// of an agent the person may start leaves the refusal unproven, while one
+// of an agent they may not start changes nothing.
+func TestMatcher_RefusedAgents(t *testing.T) {
+	// The trigger does not check the label's action, so the removed-label
+	// row shows that RefusedAgents does.
+	codeTrigger := `event.transition.kind == "label_changed" && event.transition.label.name == "ready-to-code"`
+	candidates := []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "opened"`}},
+		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: codeTrigger}},
+	}
+	// state.issue_type is optional, and the event has none, so this
+	// trigger fails to evaluate.
+	failing := `event.transition.label.name == "ready-to-code" && event.state.issue_type.name == "Story"`
+	withFailing := func(role string) []harnessdispatch.TriggeredHarness {
+		return append([]harnessdispatch.TriggeredHarness{{Name: "custom", Harness: &harness.Harness{Role: role, Trigger: failing}}}, candidates...)
+	}
+	verified, notVerified := true, false
+	tests := []struct {
+		name    string
+		role    normevent.ActorRole
+		edit    func(*normevent.Event)
+		auth    harnessdispatch.AuthOptions
+		noCand  bool
+		cands   []harnessdispatch.TriggeredHarness
+		want    []string
+		wantErr string
+	}{
+		{name: "below the matching agent's threshold", role: normevent.RoleTriage, want: []string{"code"}},
+		{name: "below every threshold", role: normevent.RoleRead, want: []string{"code"}},
+		{name: "may start the matching agent", role: normevent.RoleWrite},
+		{name: "label no trigger matches", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition.Label.Name = "bug" }},
+		{name: "label removed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition.Label.Action = "removed" }},
+		{name: "not a label change", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition = normevent.Transition{Kind: normevent.TransitionOpened} }},
+		{name: "bot", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.Kind = normevent.ActorBot }},
+		{name: "verified role below threshold", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &verified }, want: []string{"code"}},
+		{name: "role lookup failed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &notVerified }},
+		{name: "labels by edit permission", role: normevent.RoleNone, auth: harnessdispatch.AuthOptions{JiraLabelsByEditPermission: true}},
+		{name: "kill switch", role: normevent.RoleRead, noCand: true},
+		{name: "GitLab", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Source.System = normevent.SystemGitLab }},
+		{name: "trigger fails for an agent the actor may start", role: normevent.RoleTriage, cands: withFailing("triage"), wantErr: `agent "custom", which the actor may start, failed to evaluate`},
+		{name: "trigger fails for an agent the actor may not start", role: normevent.RoleTriage, cands: withFailing("coder"), want: []string{"code"}},
+		{name: "trigger fails and nothing else matches", role: normevent.RoleTriage, cands: withFailing("triage")[:1]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := jiraLabelAddedEvent(t, "ready-to-code", tt.role)
+			if tt.edit != nil {
+				tt.edit(ev)
+			}
+			m := &Matcher{Candidates: candidates, Auth: tt.auth}
+			if tt.noCand {
+				m.Candidates = nil
+			}
+			if tt.cands != nil {
+				m.Candidates = tt.cands
+			}
+			got, err := m.RefusedAgents(ev)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // fakeWorkflowDispatcher records each workflow_dispatch call. It answers
 // with err, or with the context's error when the context has ended, as
 // the live client does.

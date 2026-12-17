@@ -17,6 +17,7 @@ var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
 var _ GitLabRunnerInspector = (*FakeClient)(nil)
+var _ IssueCloseReasoner = (*FakeClient)(nil)
 
 // fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
 // ref: the upstream fullsend-ai/fullsend repository declares the current
@@ -39,6 +40,7 @@ func NewFakeClient() *FakeClient {
 		VariablesExist:           make(map[string]bool),
 		VariableValues:           make(map[string]string),
 		VariableFileTypes:        make(map[string]bool),
+		VariableMasked:           make(map[string]bool),
 		Errors:                   make(map[string]error),
 		DirContents:              make(map[string][]DirectoryEntry),
 		FileContentsRef:          make(map[string][]byte),
@@ -141,10 +143,12 @@ type CreatedIssueRecord struct {
 	Number      int
 }
 
-// ClosedIssueRecord records a CloseIssue call.
+// ClosedIssueRecord records a CloseIssue or CloseIssueWithReason call.
+// Reason is empty for CloseIssue.
 type ClosedIssueRecord struct {
 	Owner, Repo string
 	Number      int
+	Reason      string
 }
 
 // UpdatedIssueBodyRecord records an UpdateIssueBody call.
@@ -254,6 +258,7 @@ type FakeClient struct {
 	VariablesExist            map[string]bool             // key: "owner/repo/name"
 	VariableValues            map[string]string           // key: "owner/repo/name"
 	VariableFileTypes         map[string]bool             // key: "owner/repo/name"; file-type metadata for repository variables
+	VariableMasked            map[string]bool             // key: "owner/repo/name"; masked metadata for repository variables
 
 	// ForkOwner controls the return value of CreateFork. When non-empty,
 	// CreateFork returns this value as the fork owner login. When empty,
@@ -1530,6 +1535,7 @@ func (f *FakeClient) CreateOrUpdateRepoVariable(_ context.Context, owner, repo, 
 	}
 	f.VariableValues[key] = value
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariablesExist == nil {
 		f.VariablesExist = make(map[string]bool)
 	}
@@ -1584,7 +1590,7 @@ func (f *FakeClient) GetRepoVariableInfo(_ context.Context, owner, repo, name st
 	if !exists {
 		return RepoVariable{}, false, nil
 	}
-	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key]}, exists, nil
+	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key], Masked: f.VariableMasked[key]}, exists, nil
 }
 
 func (f *FakeClient) ListRepoVariables(_ context.Context, owner, repo string) (map[string]string, error) {
@@ -1616,6 +1622,7 @@ func (f *FakeClient) DeleteRepoVariable(_ context.Context, owner, repo, name str
 
 	key := owner + "/" + repo + "/" + name
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariableValues != nil {
 		delete(f.VariableValues, key)
 	}
@@ -1858,6 +1865,27 @@ func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number in
 		Owner:  owner,
 		Repo:   repo,
 		Number: number,
+	})
+	return nil
+}
+
+// CloseIssueWithReason implements IssueCloseReasoner. It records the close
+// with its reason in ClosedIssues and, like the GitHub client, rejects an
+// unsupported reason without recording anything.
+func (f *FakeClient) CloseIssueWithReason(_ context.Context, owner, repo string, number int, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CloseIssueWithReason"); e != nil {
+		return e
+	}
+	if !ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+		Reason: reason,
 	})
 	return nil
 }

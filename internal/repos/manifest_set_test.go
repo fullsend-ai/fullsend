@@ -662,6 +662,31 @@ func TestSetManifestValue_UnsetMissingFileRejectsMissingEntryPath(t *testing.T) 
 	}
 }
 
+func TestSetManifestValue_ControlRunnerVariables(t *testing.T) {
+	const base = "version: 1\ngitlab:\n  url: https://gitlab.example.com\n  repos: []\n"
+	path := writeSetManifest(t, base)
+	changed, err := SetManifestValue(path, "gitlab.control_runner_variables", `{"KUBERNETES_CPU_REQUEST": 0.5, "KUBERNETES_MEMORY_LIMIT": "1Gi"}`)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	m := loadSetManifest(t, path)
+	assert.Equal(t, map[string]string{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}, m.GitLab.ControlRunnerVariables)
+
+	// A single variable can be set by name.
+	_, err = SetManifestValue(path, `gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]`, "1")
+	require.NoError(t, err)
+	m = loadSetManifest(t, path)
+	assert.Equal(t, "1", m.GitLab.ControlRunnerVariables["KUBERNETES_CPU_LIMIT"])
+
+	// A variable the control job templates already set is rejected and the
+	// file is left unchanged.
+	before := readFile(t, path)
+	changed, err = SetManifestValue(path, `gitlab.control_runner_variables["FULLSEND_POLL_MODE"]`, "slash")
+	require.Error(t, err)
+	assert.False(t, changed)
+	assert.Contains(t, err.Error(), "would override the FULLSEND_POLL_MODE variable")
+	assert.Equal(t, before, readFile(t, path))
+}
+
 func TestSetManifestValue_RunnerTagsRejectEmptyElements(t *testing.T) {
 	const base = "version: 1\ngitlab:\n  url: https://gitlab.example.com\n  repos: []\n"
 	for _, key := range []string{"gitlab.agent_runner_tags", "gitlab.control_runner_tags"} {
@@ -840,6 +865,7 @@ func TestSetManifestValue_WrongForgeFieldsRejectedWhateverTheValue(t *testing.T)
 	}{
 		{"github empty runner tags", "github.agent_runner_tags", "[]", "GitLab-only"},
 		{"github empty control tags", "github.control_runner_tags", "[]", "GitLab-only"},
+		{"github control variables", "github.control_runner_variables", `{"KUBERNETES_CPU_REQUEST": "1"}`, "GitLab-only"},
 		{"gitlab empty mint_url", "gitlab.mint_url", "", "GitHub-only"},
 		{"gitlab empty mint_mode", "gitlab.mint_mode", "", "GitHub-only"},
 		{"gitlab empty app_set", "gitlab.app_set", "", "GitHub-only"},

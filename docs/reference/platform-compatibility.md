@@ -152,7 +152,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | Scenario | GitHub | GitLab | Forgejo | Gate |
 | --- | --- | --- | --- | --- |
 | [an agents: entry selects the runtime for one agent over the repo-wide key](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L13) | ✅ | ❌ | ❌ |  |
-| [an agents: entry puts one custom agent on pi with its own model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L57) | ✅ | ❌ | ❌ | `runtime-pi` |
+| [an agents: entry puts one custom agent on pi with its own model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L58) | ✅ | ❌ | ❌ | `runtime-pi` |
 | [gateway run selects Claude Code and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/claude-gateway.feature#L24) | 🟡 | ❌ | ❌ | `runtime-claude-gateway` |
 | [gateway run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-gateway.feature#L27) | 🟡 | ❌ | ❌ | `runtime-codex-gateway` |
 | [OpenAI WIF run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-openai.feature#L26) | 🟡 | ❌ | ❌ | `runtime-codex-openai` |
@@ -202,7 +202,7 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
 | [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage-re-run-append.feature#L14) | ✅ | ⏭ | ❌ |  |
-| [Triage applies ready-to-code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | ❌ | ❌ |  |
+| [Triage queues Code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | ❌ | ❌ |  |
 
 ## How this page is built
 

@@ -303,6 +303,21 @@ does not know), install leaves `.fullsend/config.yaml` unchanged and fails that
 repository with the ref and the reason, and `repos status` reports
 compatibility as `unknown`.
 
+### Pinned workflow templates
+
+For a non-vendored GitHub installation with an explicit `fullsend_ref`,
+`repos install` and `repos status` need an upstream client that can read
+the scaffold templates at that ref. This check is independent of the
+configuration schema check. Substituting the CLI's embedded workflow could
+pair a new stop label with an older dispatcher that ignores it.
+
+If the fetch fails, status reports a rendering error. Installation or repair
+can fail for that repository. During a ref upgrade, install can still update
+the pin in the existing workflow and defer template repairs. Check the
+reported ref and upstream permissions, restore access, then rerun
+`repos install` to finish repairs and `repos status` to verify them.
+See [upgrading readers before writers](../guides/user/migrating-agent-labels.md#upgrade-readers-before-writers).
+
 ### Selecting repositories
 
 With no positional arguments, install converges every repository declared in the manifest. Positional arguments filter that set. Each one can be:
@@ -419,6 +434,11 @@ GitHub, a token that owns the repository or has write access pushes a
 Any other user token delivers from a fork: install reuses an existing fork, or
 creates one (interactive runs offer a choice; non-interactive runs fork by
 default; fine-grained PATs push to the repository instead).
+
+On GitLab, a token whose user has at least Developer access to the project,
+including access inherited from a group, pushes the branch to the project and
+opens the merge request there. Any other user token delivers from a fork as
+described above, as does a token whose project access level cannot be read.
 
 GitHub App installation tokens never fork. They push the branch and open the
 PR in the target repository, so the App needs the **Contents**, **Pull
@@ -541,6 +561,7 @@ Install, `--dry-run`, and `repos status` derive each repository's infrastructure
 - **Private mode.** `mint_mode: private` has no built-in mint URL. Declare it as `mint_url` (in the `github` section or on the entry), as `config.mint_url`, or in a `config_base` preset. A `config.mint_url` alone is enough; you do not have to repeat it as `github.mint_url`. Manifest validation does not load presets, so a repository whose URL comes only from a preset is checked when install, dry run, and status resolve its effective configuration, and a repository that still has no URL fails there.
 - **Mint URL conflicts.** When the manifest's explicit `mint_url` (in the `github` section or on the entry) and a `mint_url` declared in the managed configuration or preset differ, install, dry run, and status report a conflict for that repository before any write. Make the values match or unset one, for example `fullsend repos set --unset github.mint_url`. A `mint_url` that only a remote `config_base` preset supplies (none in the managed configuration) and that differs from the manifest-resolved value is accepted only when the preset is pinned with `config_base.sha256`; otherwise the preset's owner could redirect the mint endpoint without a `repos.yaml` change. Pin the preset or declare `mint_url` in `repos.yaml`.
 - **Region.** When the effective configuration declares `inference.region` (in `defaults.config`, a forge section's `config`, the entry's `config`, or the preset), the region is managed: `FULLSEND_GCP_REGION` is checked against the declared value whether or not it exists, so a changed value and a missing variable are both drift. Install repairs the drift, `--dry-run` previews the change, and `repos status` reports it. This holds on a repeat install that supplies no credential inputs, as well as on fresh installs and whenever Vertex credentials are written. When no region is declared, an existing `FULLSEND_GCP_REGION` is preserved as is, with no drift reported, the same way an undeclared `app_set` keeps an existing `FULLSEND_APP_SET`; `global` is written only where the variable is missing and Vertex credentials are being written (a fresh install or a credential write). Repositories whose `inference.auth` includes neither `vertex-wif` nor `openai-wif` (`openai-api-key` alone) never get it, and an existing one is removed once the OpenAI key is established. A mix such as `openai-wif,openai-api-key` includes `openai-wif`, so it keeps the region. Make the region managed with, for example, `fullsend repos set defaults.config.inference.region us-east5`.
+- **Dry run shows variable values.** On an installed repository, `--dry-run` prints each managed variable that would change with its current and new value, for example `Would update variable FULLSEND_APP_SET: <current> → <new>`, or `Would add variable FULLSEND_GCP_REGION: <new>` for a missing one. This applies on GitHub and GitLab. The managed variables hold configuration that is readable on the forge, not credentials. `FULLSEND_GCP_SERVICE_ACCOUNT` is the exception: it names a cloud identity, so the dry run lists it by name only, like secrets. When the forge reports the stored value as masked or file-delivered, both the current and the new value are shown as `(redacted)`. A live install likewise reports `FULLSEND_GCP_SERVICE_ACCOUNT` and masked variables by name only. Secrets are still listed by name only.
 - **Project and WIF provider.** A flag that disagrees with a declared `inference.project` or `inference.wif_provider` fails that repository before any write. Declared values count as supplied credentials: secret values cannot be read back to compare, so every install rewrites `FULLSEND_GCP_PROJECT_ID` and `FULLSEND_GCP_WIF_PROVIDER` from them. That lets a `github setup` installation whose project and provider lived only in layered configuration migrate without flags. A WIF provider (flag or declared) without a project is an error, and a declared `inference.wif_provider` requires a declared `inference.project` (`--vertex-project` alone does not satisfy it), so `repos status` and install agree. A project without a WIF provider derives the project number through the GCP Resource Manager API, which needs Application Default Credentials; declare `inference.wif_provider` or pass `--vertex-wif-provider` to skip the lookup. Existing secrets are reused only when neither a flag nor the effective configuration supplies a project.
 - **Existing WIF provider (GitLab).** `inference.wif_audience` and
   `inference.service_account` let a GitLab `vertex-wif` repository use a
@@ -2231,6 +2252,19 @@ makes GitHub API lookups, and agent jobs queue behind them. Use the tag of
 the instance's general-purpose shared runners, or of a separate lightweight
 control fleet such as `fullsend-api` above. See
 [Runner Configuration](../guides/getting-started/configuring-gitlab.md#runner-configuration).
+
+Set CI/CD variables on the GitLab control jobs (the poll jobs and the webhook
+dispatcher), for example Kubernetes executor resource requests and limits.
+Values are written as quoted strings, and names the control job templates
+already set can't be overridden:
+
+```bash
+fullsend repos set gitlab.control_runner_variables '{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}'
+fullsend repos set 'gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]' 1
+```
+
+See
+[Control job variables and sizing](../guides/getting-started/configuring-gitlab.md#control-job-variables-and-sizing).
 
 Opt one GitLab project in to a "Minimum role to use pipeline variables"
 weaker than "No one allowed". The field is accepted only on a concrete GitLab

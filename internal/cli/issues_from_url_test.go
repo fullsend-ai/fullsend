@@ -357,9 +357,81 @@ func TestApplyIssueFromURL_EntityKinds(t *testing.T) {
 	}
 }
 
+func TestApplyIssueFromURL_MergeRequests(t *testing.T) {
+	mrOpts := issueURLOptions{command: "post-comment", allowPullRequests: true, allowMergeRequests: true}
+	tests := []struct {
+		name  string
+		env   map[string]string
+		url   string
+		flags issueTargetFlags
+		want  issueTargetFlags
+	}{
+		{
+			name: "gitlab.com merge request",
+			url:  "https://gitlab.com/grp/proj/-/merge_requests/9",
+			want: issueTargetFlags{tracker: trackerGitLab, project: "grp/proj", number: 9, mergeRequest: true},
+		},
+		{
+			name: "self-managed gitlab with a port, relative URL root and nested groups",
+			env:  map[string]string{"GITLAB_API_URL": "https://git.example.com:8443/gitlab"},
+			url:  "https://git.example.com:8443/gitlab/platform/team/svc/-/merge_requests/12#note_1",
+			want: issueTargetFlags{tracker: trackerGitLab, project: "platform/team/svc", number: 12, mergeRequest: true},
+		},
+		{
+			name:  "explicit --merge-request agreeing with the URL",
+			url:   "https://gitlab.com/grp/proj/-/merge_requests/9",
+			flags: issueTargetFlags{tracker: trackerGitLab, project: "GRP/proj", number: 9, mergeRequest: true},
+			want:  issueTargetFlags{tracker: trackerGitLab, project: "grp/proj", number: 9, mergeRequest: true},
+		},
+		{
+			name: "gitlab issue stays an issue",
+			url:  "https://gitlab.com/grp/proj/-/issues/9",
+			want: issueTargetFlags{tracker: trackerGitLab, project: "grp/proj", number: 9},
+		},
+		{
+			name: "github pull request is not a merge request",
+			url:  "https://github.com/acme/widgets/pull/9",
+			want: issueTargetFlags{tracker: trackerGitHub, project: "acme/widgets", number: 9},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearForgeURLEnv(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			got, err := applyIssueFromURL(mrOpts, tt.url, tt.flags)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestApplyIssueFromURL_MergeRequestFlagConflicts(t *testing.T) {
+	clearForgeURLEnv(t)
+	mrOpts := issueURLOptions{command: "post-comment", allowPullRequests: true, allowMergeRequests: true}
+	for url, want := range map[string]string{
+		"https://gitlab.com/grp/proj/-/issues/9":    "--merge-request contradicts --from-url, which names a GitLab issue",
+		"https://github.com/acme/widgets/pull/9":    "--merge-request contradicts --from-url, which names a GitHub pull request",
+		"https://github.com/acme/widgets/issues/9":  "which names a GitHub issue",
+		"https://gitlab.com/grp/proj/-/issues/9#n1": "which names a GitLab issue",
+	} {
+		_, err := applyIssueFromURL(mrOpts, url, issueTargetFlags{mergeRequest: true})
+		require.Error(t, err, url)
+		assert.Contains(t, err.Error(), want, url)
+	}
+
+	// The instance check still applies to merge request URLs, port included.
+	t.Setenv("GITLAB_API_URL", "https://git.example.com:8443")
+	_, err := applyIssueFromURL(mrOpts, "https://git.example.com/grp/proj/-/merge_requests/9", issueTargetFlags{})
+	assertIssueTargetDenied(t, err)
+}
+
 func TestFromURLHelp(t *testing.T) {
 	assert.Contains(t, fromURLHelp(true), "pull request URL (https://host/owner/repo/pull/N) is accepted")
 	assert.Contains(t, fromURLHelp(false), "GitHub pull request or GitLab merge request URL sends no request")
+	assert.Contains(t, fromURLHelpFor(true, true), "merge_requests/N) is\naccepted")
+	assert.NotContains(t, fromURLHelpFor(true, true), "exits with status 14")
 	for _, c := range []*cobra.Command{
 		newIssuesGetCmd(), newIssuesPostCommentCmd(), newIssuesTransitionCmd(),
 		newIssuesAddLabelCmd(), newIssuesRemoveLabelCmd(),
