@@ -118,24 +118,37 @@ jobs:
               ;;
           esac
 
-          current_main_sha=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')
+          current_main_sha=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha') || {
+            echo "::error::GitHub API lookup for the current main SHA failed after retries"
+            exit 1
+          }
           if [[ "$EVENT_NAME" == "workflow_run" ]]; then
             if [[ ! "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
               echo "::error::Refusing an invalid E2E run number"
               exit 1
             fi
 
-            ancestry=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status')
+            ancestry=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status') || {
+              echo "::error::GitHub API lookup for the E2E commit ancestry failed after retries"
+              exit 1
+            }
             if [[ "$ancestry" != "ahead" && "$ancestry" != "identical" ]]; then
               echo "::notice::Skipping an E2E-tested commit that is no longer on main"
               echo "deploy=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
-            latest_successful_run=$(gh_api_retry \
-              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?branch=main&event=push&status=success&per_page=100" |
-              jq --exit-status --arg repo "$GITHUB_REPOSITORY" \
-                '[.workflow_runs[] | select(.name == "E2E Tests" and .event == "push" and .head_branch == "main" and .conclusion == "success" and .head_repository.full_name == $repo) | .run_number] | max // 0')
+            successful_main_e2e_runs=$(gh_api_retry \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?branch=main&event=push&status=success&per_page=100") || {
+              echo "::error::GitHub API lookup for the latest successful main E2E run failed after retries"
+              exit 1
+            }
+            latest_successful_run=$(jq --exit-status --arg repo "$GITHUB_REPOSITORY" \
+              '[.workflow_runs[] | select(.name == "E2E Tests" and .event == "push" and .head_branch == "main" and .conclusion == "success" and .head_repository.full_name == $repo) | .run_number] | max // 0' \
+              <<< "$successful_main_e2e_runs") || {
+              echo "::error::GitHub returned invalid data for the latest successful main E2E run"
+              exit 1
+            }
             if (( latest_successful_run > RUN_NUMBER )); then
               echo "::notice::Skipping this run because a newer successful main E2E run exists"
               echo "deploy=false" >> "$GITHUB_OUTPUT"
@@ -189,6 +202,8 @@ jobs:
         if: steps.resolve_domain.outputs.deploy == 'true'
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: internal/dispatch/cf/workersrc/package-lock.json
 
       - name: Install locked Wrangler
         if: steps.resolve_domain.outputs.deploy == 'true'
@@ -329,7 +344,7 @@ jobs:
             sleep "$delay"
           done
           if [[ "$ready" != "true" ]]; then
-            echo "::error::The mint did not report the deployed commit before the readiness deadline"
+            echo "::error::The mint did not report the deployed commit before the readiness deadline. Check deployment health and hostname propagation; if healthy, verify this SHA is still current main with a successful push E2E run before manually re-dispatching on main for the intended hostname."
             exit 1
           fi
 
