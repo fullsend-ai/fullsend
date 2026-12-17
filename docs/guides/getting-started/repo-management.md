@@ -175,6 +175,12 @@ rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
 
+For automatic re-review after a fix push to a same-repo draft, use the
+`{app-set}-coder` slug for your custom app set's coder App. If a standalone
+mint serves the coder role under a different login, the push starts a
+review only if the login matches another
+[recognized coder identity](../../agents/review.md#commands).
+
 #### Reusable workflow source
 
 `github.fullsend_repo` names the GitHub repository (`owner/repo`) that

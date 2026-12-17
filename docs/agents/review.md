@@ -51,14 +51,20 @@ synchronize event, or when it is moved out of draft by a user with
 triage-level repository permission or higher — but not when a draft PR is
 opened or pushed to, because its author has not asked for a review yet. On
 a draft, the `fs:review:ready` label (on a same-repo PR) or a
-`/fs-review` comment still starts one, and the fix agent's own pushes are
-exempt (the fix role reuses the coder app, so they arrive as
-`*-coder[bot]`), so a fix loop that a forced review started on a draft
-runs to completion. These are the default rules: a
-repository that opts in with a CEL `trigger` on the `review` entry
-replaces them. A trigger does not inherit the draft gate: it reviews only
-the events its expression matches, but it sees no draft field, so a
-trigger matching `opened` or `synchronize` cannot exclude draft pushes.
+`/fs-review` comment still starts one.
+
+The fix agent shares the coder App. Its pushes to a same-repo draft can
+start another review round when the pusher is `{org}-coder[bot]` for the
+repository owner, `fullsend-ai-coder[bot]`, or `{app-set}-coder[bot]` for
+the configured `FULLSEND_APP_SET`. If your standalone mint uses a coder
+App with a different login, mark the PR ready or comment `/fs-review`
+after a fix push to start the next review.
+
+A repository that opts in with a CEL `trigger` on the `review` entry
+replaces these default rules. A trigger does not inherit the draft gate:
+it reviews only the events its expression matches, but it sees no draft
+field, so a trigger matching `opened` or `synchronize` cannot exclude
+drafts.
 On GitHub, a fork PR is reviewed automatically under the same default
 rules — except that its draft state is read when the dispatch run resolves,
 not when the push happened (a bot author is checked like any other author),
