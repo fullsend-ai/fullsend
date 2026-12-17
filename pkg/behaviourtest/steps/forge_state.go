@@ -50,6 +50,9 @@ const (
 // existing pull request label and close steps write through the same
 // endpoints.
 func registerForgeStateSteps(sc *godog.ScenarioContext) {
+	sc.Step(`^the issue has exactly one of the labels "([^"]+)" or "([^"]+)"$`, func(ctx context.Context, first, second string) (context.Context, error) {
+		return ctx, thenIssueHasExactlyOneLabel(world.FromContext(ctx), first, second)
+	})
 	sc.Step(`^the (`+targetAlternation+`) does not have label "([^"]+)"$`, func(ctx context.Context, target, label string) (context.Context, error) {
 		return ctx, thenTargetLabel(world.FromContext(ctx), target, label, false)
 	})
@@ -172,6 +175,19 @@ func thenTargetLabel(w *world.World, target, label string, want bool) error {
 	}
 	if !want && has {
 		return fmt.Errorf("%s #%d labels %v include %q", target, item.Number, item.Labels, label)
+	}
+	return nil
+}
+
+// During the writer rollout either spelling can request work. Check both
+// against one snapshot so a double write cannot pass as a single handoff.
+func thenIssueHasExactlyOneLabel(w *world.World, first, second string) error {
+	issue, err := readTarget(w, targetIssue)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(issue.Labels, first) == slices.Contains(issue.Labels, second) {
+		return fmt.Errorf("issue #%d labels %v: want exactly one of %q or %q", issue.Number, issue.Labels, first, second)
 	}
 	return nil
 }

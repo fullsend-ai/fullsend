@@ -308,6 +308,102 @@ func TestCommitScaffoldViaPR_ReadAccessFallsThrough(t *testing.T) {
 	require.Len(t, client.CreatedForks, 1, "read-only user should fork")
 }
 
+// gitlabAccessClient presents a FakeClient as a GitLab client: it embeds only
+// the forge.Client interface, so it does not satisfy forge.GitHubExtensions,
+// and it reports a numeric authenticated user ID. It counts fork lookups.
+type gitlabAccessClient struct {
+	forge.Client
+	userID      int
+	userIDErr   error
+	forkLookups int
+}
+
+func (c *gitlabAccessClient) GetAuthenticatedUserID(context.Context) (int, error) {
+	return c.userID, c.userIDErr
+}
+
+func (c *gitlabAccessClient) FindExistingFork(ctx context.Context, owner, repo string) (string, string, error) {
+	c.forkLookups++
+	return c.Client.FindExistingFork(ctx, owner, repo)
+}
+
+// newGitLabForkFixture returns a group-owned project whose installer has an
+// existing fork, wrapped as a GitLab client with user ID 7.
+func newGitLabForkFixture() (*forge.FakeClient, *gitlabAccessClient) {
+	fake := forge.NewFakeClient()
+	fake.AuthenticatedUser = "installer"
+	fake.ExistingForks = map[string]string{"acme-group/widget": "installer"}
+	fake.BranchRefs["acme-group/widget/main"] = "upstream-sha"
+	return fake, &gitlabAccessClient{Client: fake, userID: 7}
+}
+
+func TestCommitScaffoldViaPR_GitLabAccessPushesUpstream(t *testing.T) {
+	for _, level := range []int{
+		forge.GitLabAccessLevelDeveloper,
+		forge.GitLabAccessLevelMaintainer,
+		forge.GitLabAccessLevelOwner,
+	} {
+		t.Run(fmt.Sprintf("level_%d", level), func(t *testing.T) {
+			fake, client := newGitLabForkFixture()
+			fake.ProjectMemberAccess = map[int64]int{7: level}
+			printer, buf := newTestPrinter()
+
+			_, err := CommitScaffoldFiles(context.Background(), client, printer,
+				"acme-group", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+			require.NoError(t, err)
+
+			assert.Contains(t, buf.String(), "has write access")
+			assert.Zero(t, client.forkLookups, "should not look up a fork")
+			assert.Empty(t, fake.CreatedForks)
+			assert.Equal(t, []string{"acme-group/widget/fullsend/scaffold-install"}, fake.CreatedBranches)
+			require.Len(t, fake.CreatedProposals, 1)
+			assert.Equal(t, "fullsend/scaffold-install", fake.CreatedProposals[0].Head)
+		})
+	}
+}
+
+func TestCommitScaffoldViaPR_GitLabFallsBackToFork(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*forge.FakeClient, *gitlabAccessClient)
+	}{
+		{"below developer", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: 20}
+		}},
+		{"not a member", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{}
+		}},
+		{"access lookup error", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: forge.GitLabAccessLevelMaintainer}
+			f.Errors = map[string]error{"GetProjectMemberAccessLevel": fmt.Errorf("boom")}
+		}},
+		{"user ID error", func(f *forge.FakeClient, c *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: forge.GitLabAccessLevelMaintainer}
+			c.userIDErr = fmt.Errorf("boom")
+		}},
+		{"zero user ID", func(f *forge.FakeClient, c *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{0: forge.GitLabAccessLevelMaintainer}
+			c.userID = 0
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, client := newGitLabForkFixture()
+			tt.setup(fake, client)
+			printer, buf := newTestPrinter()
+
+			_, err := CommitScaffoldFiles(context.Background(), client, printer,
+				"acme-group", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+			require.NoError(t, err)
+
+			assert.NotContains(t, buf.String(), "has write access")
+			assert.Contains(t, buf.String(), "Using existing fork")
+			assert.Equal(t, 1, client.forkLookups)
+			assert.Equal(t, []string{"installer/widget/fullsend/scaffold-install"}, fake.CreatedBranches)
+		})
+	}
+}
+
 func TestCommitScaffoldViaPR_NonInteractiveForksByDefault(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.AuthenticatedUser = "contributor"
