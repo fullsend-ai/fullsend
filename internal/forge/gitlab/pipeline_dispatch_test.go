@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func TestPipelineDispatchContext(t *testing.T) {
+func TestPipelineDispatchContext_RejectsExpiredBudgetAndHonorsCallerCancellation(t *testing.T) {
 	for _, job := range []bool{false, true} {
 		t.Run(map[bool]string{false: "PAT", true: "job token"}[job], func(t *testing.T) {
 			client, err := New("test-token")
@@ -54,7 +54,7 @@ func TestPipelineDispatchContext(t *testing.T) {
 
 // A 429 can wake the retry loop just as the dispatch window closes.
 // The deadline applies to every attempt, including one after Retry-After.
-func TestPipelineRetryDeadline(t *testing.T) {
+func TestPipelineRetryDeadline_Retries429OnlyBeforeDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		budget       time.Duration

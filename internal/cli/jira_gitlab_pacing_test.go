@@ -27,7 +27,7 @@ import (
 // One label on one issue starts 30 distinct pipelines. Exercise the real
 // dispatcher and GitLab client, including the HTTP 400 response that used
 // to cause the first 25 pipelines to be created again on every poll.
-func TestJiraGitLabPipelinePacing(t *testing.T) {
+func TestJiraGitLabPipelinePacing_CheckpointsOnlyCompleteIssues(t *testing.T) {
 	const lastCheck = "fullsend.poll.gitlab.gitlab%2Eexample%2Ecom.group/sub.project.lastCheck"
 	wrapper, err := scaffold.GitLabPerRepoFile(".gitlab/ci/fullsend-pipeline.yml")
 	require.NoError(t, err)
@@ -37,9 +37,9 @@ func TestJiraGitLabPipelinePacing(t *testing.T) {
 		wait        time.Duration
 		stop        bool
 	}{
-		{"API", "", time.Millisecond, false},
-		{"job token", "job-token", time.Millisecond, false},
-		{"window beyond deadline", "", time.Hour, true},
+		{"API retries only record 26 and creates all 30 pipelines once", "", time.Millisecond, false},
+		{"job token retries only record 26 and creates all 30 pipelines once", "job-token", time.Millisecond, false},
+		{"reset beyond deadline stops dispatch without advancing the checkpoint", "", time.Hour, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newJiraLifecycle(t, jirapoll.TargetForgeGitLab)
