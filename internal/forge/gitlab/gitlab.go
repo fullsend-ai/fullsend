@@ -220,7 +220,17 @@ func (c *LiveClient) send(ctx context.Context, method, reqURL, logPrefix, path s
 			reqBody = bytes.NewReader(bodyData)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
+		requestCtx := ctx
+		if method == http.MethodPost && strings.HasSuffix(path, "/pipeline") {
+			// Check again after every retry wait, even if both the timer
+			// and the dispatch deadline became ready together.
+			var err error
+			requestCtx, err = pipelineRequestContext(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(requestCtx, method, reqURL, reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("create request: %w", err)
 		}

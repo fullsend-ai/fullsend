@@ -1342,7 +1342,7 @@ func TestConverge_RefUpgradeDeliversFullShimTemplate(t *testing.T) {
 
 		// The commit leaves no shim content drift for a second run.
 		fc.FileContents["acme/api/"+shims[0].Path] = shims[0].Content
-		served, err := FetchRemoteScaffold(context.Background(), fc, "v2.0.0", targetSHA, ForgeGitHub, nil, nil, false)
+		served, err := FetchRemoteScaffold(context.Background(), fc, "v2.0.0", targetSHA, ForgeGitHub, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("FetchRemoteScaffold: %v", err)
 		}
@@ -3273,7 +3273,7 @@ func TestConverge_GitLab_RepairsStalePollTokenUsage(t *testing.T) {
 	fc := newFakeClientForBatch("acme/api")
 	populateGitLabInstalled(fc, "acme", "api")
 
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "v2.5.0", "v2.5.0")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v2.5.0", "v2.5.0")
 	if err != nil {
 		t.Fatalf("CollectGitLabPerRepoInstallFiles: %v", err)
 	}

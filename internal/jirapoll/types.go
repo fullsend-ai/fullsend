@@ -98,6 +98,7 @@ type Options struct {
 	IssueTimeLimit          time.Duration    // Reading budget per issue (default: 2m, ADR 0085)
 	RemoveLabelTimeout      time.Duration    // Budget for reading an issue and its changelog again and removing one refused label (default: 15s); a history too long to read in that time leaves the label on
 	RemoveLabelsTimeout     time.Duration    // Budget for removing all of a cycle's refused labels, which also stop this long after CycleTimeLimit runs out (default: 1m)
+	DispatchTimeLimit       time.Duration    // GitLab budget for starting creates (default 5m, twice that for an issue in progress). In-flight POSTs can finish.
 
 	// Authorization holds the jira authorization provider from
 	// config.yaml. The zero value (no provider entry) resolves every event

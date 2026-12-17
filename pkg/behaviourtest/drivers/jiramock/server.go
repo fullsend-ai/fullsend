@@ -234,6 +234,49 @@ func (s *State) AddLabelChangeAt(issueKey, label string, at time.Time) {
 	})
 }
 
+// RemoveLabelChange appends a changelog entry representing a label removal
+// and updates the issue's label list.
+func (s *State) RemoveLabelChange(issueKey, label string) {
+	s.RemoveLabelChangeAt(issueKey, label, time.Now())
+}
+
+// RemoveLabelChangeAt is RemoveLabelChange with an explicit changelog time.
+// It records nothing when the issue does not carry label.
+func (s *State) RemoveLabelChangeAt(issueKey, label string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	issue, ok := s.issues[issueKey]
+	if !ok || !slices.Contains(issue.Fields.Labels, label) {
+		return
+	}
+
+	fromLabels := strings.Join(issue.Fields.Labels, " ")
+	issue.Fields.Labels = slices.DeleteFunc(slices.Clone(issue.Fields.Labels), func(l string) bool { return l == label })
+	toLabels := strings.Join(issue.Fields.Labels, " ")
+
+	id := strconv.Itoa(len(s.changelog[issueKey]) + 1)
+	touch(issue, at)
+
+	s.changelog[issueKey] = append(s.changelog[issueKey], jira.ChangelogEntry{
+		ID: id,
+		Author: jira.User{
+			AccountID:   "changer-001",
+			DisplayName: "Test Changer",
+			AccountType: "atlassian",
+			Active:      true,
+		},
+		Created: at.Format(jiraTimeLayout),
+		Items: []jira.ChangeItem{
+			{
+				Field:      "labels",
+				FromString: fromLabels,
+				ToString:   toLabels,
+			},
+		},
+	})
+}
+
 // touch moves the issue's updated value forward to at, never back. The
 // caller holds s.mu.
 func touch(issue *jira.Issue, at time.Time) {

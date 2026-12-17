@@ -51,14 +51,14 @@ versioning note in [README.md](README.md)).
 |-------|-----------------|
 | `repo` | Target repo slug from poll context (`GITHUB_REPOSITORY` or config). |
 | `source.system` | `jira` |
-| `source.raw_type` | Native Jira object: `issue`, `comment`, `changelog` |
+| `source.raw_type` | Native Jira object: `issue`, `changelog` |
 | `source.raw_action` | Native action when applicable: `created`, `updated`, `deleted` |
 | `entity.kind` | `work_item` |
 | `entity.id` | Jira numeric issue id (`fields` or search result `id`) |
 | `entity.key` | Issue key (`PROJ-123`) |
 | `entity.url` | Browse URL (`{base}/browse/{key}`) |
 | `entity.linked_change_proposal` | Omitted — Jira poll emits work-item events only |
-| `actor` | Comment/changelog author (see below) |
+| `actor` | Issue or changelog author (see below) |
 | `transition` | Mapped semantic transition (see below) |
 | `state.issue_type` | Current issue type `{id, name, is_subtask}` from `fields.issuetype`; omitted when unavailable |
 | `state.labels` | Current Jira label names at event time |
@@ -72,20 +72,13 @@ versioning note in [README.md](README.md)).
 | Summary/description/fields updated | `edited` | — |
 | Label added | `label_changed` | `label.name`, `label.action: added` |
 | Label removed | `label_changed` | `label.name`, `label.action: removed` |
-| Comment added | `comment_added` | `comment.body`, optional `command` / `instruction` |
 | Issue closed | `closed` | — |
 
-Comment parsing matches the `gha-event` adapter: `command` is the first
-whitespace-delimited token of the first line; `instruction` is the remainder of
-the first line after the command (same rules as
-[README — execution ref projection](README.md)).
-
-The adapter still emits a `comment_added` event for a new or edited comment
-(an edited one has `source.raw_action: updated`), with or without a
-`command`. On Jira such an event starts no agent: the poller evaluates no
-harness trigger for it
-([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)). A
-person asks for an agent by adding a label.
+The poller uses new and edited Jira comment timestamps to advance the issue
+checkpoint. It drops comment events before the per-issue event cap, role
+resolution, normalization, and trigger matching. People request agents by
+adding a label
+([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)).
 
 ## Actor mapping
 
@@ -98,7 +91,7 @@ person asks for an agent by adding a label.
 |-------|--------|
 | `actor.id` | Jira `accountId` (preferred) or `name` when accountId unavailable |
 | `actor.kind` | For the target adapter contract, `bot` only when Jira's authoritative account metadata identifies an app or the adapter configuration identifies the authenticated poller as a verified service identity; otherwise `human`. A display-name automation pattern alone is insufficient. The current compatibility poller may retain its legacy heuristics until it adopts the ADR 0107 target implementation. |
-| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (every comment, since a comment starts no agent on Jira; label additions under a `jira` entry's `labels: jira_editors`; and every event other than a label addition when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every event but a comment takes its role from the Jira project role. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
+| `actor.role` | `none` for target bots; for humans, from the source the `jira` authorization provider selects ([Authorization v1](../../authorization/v1/README.md#forge-native-permission-mapping), [ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md)): from its lists, `write` or `triage` for listed actors and `none` otherwise; from the Jira project role, `admin` for Administrators, `write` for Developers, `read` for other named project roles, `external` when the actor does not hold any project role; `none` when the role is not resolved (label additions under a `jira` entry's `labels: jira_editors`; and every event other than a label addition when a `jira` entry sets no lists and not `labels: project_roles`). With no `jira` entry, every emitted event takes its role from the Jira project role. Cross-system identity resolution (Jira user → GitHub user → repo permission) is not performed; the Jira project is the authorization boundary for Jira-sourced events. |
 | `actor.bot_role` | Provider lookup of the verified bot identity; the canonical fullsend role when recognized, otherwise `null` |
 | `actor.role_verified` | `true` when bot-role or Jira project-role lookup completed, including a no-match result; `false` when resolution failed |
 | `actor.is_entity_author` | `true` when actor is the issue reporter |
@@ -152,15 +145,8 @@ than depending on either.
   smallest valid fix budget across both spellings. Other valid budgets,
   then an ordinary-label prefix, fill the remaining space; retained labels
   keep their input order. Arbitrary `fs:*` labels get no reservation,
-  and dropped labels never reach the harness on this transport. No comment
-  reaches trigger matching or the dispatch door, because a comment starts
-  no agent on Jira
-  ([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)),
-  so the comment body limits apply at normalization only: on the GitLab
-  target a command body is carried whole, and on the GitHub target every
-  body, command or not, keeps the schema's 4096-code-point cap. A raw
-  non-command body past that cap is cut on both targets. On
-  the GitLab target the same labels bound is
+  and dropped labels never reach the harness on this transport. On the GitLab
+  target the same labels bound is
   applied before trigger matching, so a trigger keyed on a label past the
   bound does not match: the matcher and the transported payload agree on
   the work item's labels. The GitHub target matches on the full label
@@ -180,7 +166,6 @@ When `source.system` is `jira`, projection supplements the GitHub-shaped
 | `FULLSEND_WORK_ITEM_SOURCE` | `jira` |
 | `FULLSEND_WORK_ITEM_KEY` | `entity.key` |
 | `ISSUE_NUMBER` | Omit or empty — a Jira key is not a GitHub issue number |
-| `event_payload.comment` | `transition.comment` when present |
 | `GITHUB_ISSUE_URL` | Omit or empty — not a GitHub issue |
 | `status-number` | `entity.id` (numeric Jira id) |
 

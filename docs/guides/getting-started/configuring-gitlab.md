@@ -2279,6 +2279,56 @@ a hub, see the
 [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
 README.
 
+### Control job variables and sizing
+
+`gitlab.control_runner_variables` sets CI/CD variables on the control jobs: the
+poll jobs (`.gitlab/ci/fullsend-poll.yml`) and the webhook dispatcher
+(`.gitlab/ci/fullsend-dispatcher.yml`). A common use is sizing those jobs with
+Kubernetes executor resource requests and limits. The agent job
+(`.gitlab/ci/fullsend-agent.yml`) does not receive these variables.
+
+```yaml
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_tags:
+    - <shared-runner-tag>
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: "0.5"
+    KUBERNETES_CPU_LIMIT: "1"
+    KUBERNETES_MEMORY_REQUEST: "1Gi"
+    KUBERNETES_MEMORY_LIMIT: "1Gi"
+```
+
+Or set them from the command line:
+
+```bash
+fullsend repos set gitlab.control_runner_variables \
+  '{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}'
+fullsend repos set 'gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]' 1
+```
+
+`repos install` adds the variables to the control jobs' existing `variables:`
+block. Values are written as quoted strings, and names may contain only
+letters, digits and underscores. Names the control job templates already set,
+such as `FULLSEND_FORGE` or `GIT_DEPTH`, can't be overridden; validation
+reports the conflicting name.
+
+Run `fullsend repos install -f repos.yaml` again to apply a change to a project
+that is already installed. Until then, `fullsend repos status` reports the poll
+and dispatcher templates as content drift. If `gitlab.fullsend_ref` pins a
+release that predates this setting, install fails rather than dropping the
+variables, so upgrade the ref or unset `gitlab.control_runner_variables`.
+
+The control jobs only call APIs with the `fullsend` CLI and fetch a single
+commit, so they need a small share of a node. The values above are a
+reasonable starting point. Raise the memory limit if jobs are killed for
+running out of memory (exit code 137), and allow for bursts, since a busy merge
+request can start several dispatcher jobs at once.
+
+For these `KUBERNETES_*` variables to take effect, the runner must permit
+overrides. See the
+[Kubernetes executor documentation](https://docs.gitlab.com/runner/executors/kubernetes/).
+
 ### Runner image version
 
 The agent job (`.gitlab/ci/fullsend-agent.yml`) runs

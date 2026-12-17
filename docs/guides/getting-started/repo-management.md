@@ -663,7 +663,8 @@ Install runs in two phases:
 > **Note:** When your token does not have direct push access to a target
 > repository, the install command creates a fork and submits the scaffold
 > PR from the fork. To avoid fork-based delivery, ensure you have write
-> (or admin) access to the target repositories before running install.
+> (or admin) access to the target repositories before running install
+> (on GitLab, Developer access or higher on the project).
 > GitHub App installation tokens never fork: they push a branch and open the
 > scaffold PR in the target repository. Install the App on each target
 > repository with Contents, Pull requests and Workflows read and write

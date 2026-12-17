@@ -390,9 +390,11 @@ func TestRunAuth_LabelsProjectRolesLoadFailureFailsCycle(t *testing.T) {
 }
 
 // TestRunAuth_CommentNeedsNoRole: a comment starts no agent on Jira (ADR
-// 0096), so it needs no role under any jira entry, or none. A cycle whose
-// only event is a typed command from a project Developer in a listed group
-// loads no project role roster and looks up no groups.
+// 0096), so the poller drops it before role resolution under any jira
+// entry, or none. A cycle whose only event is a typed command from a
+// project Developer in a listed group loads no project role roster and
+// looks up no groups, so lookups that would fail do not hold back the
+// checkpoint, which moves past the comment.
 func TestRunAuth_CommentNeedsNoRole(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -407,9 +409,13 @@ func TestRunAuth_CommentNeedsNoRole(t *testing.T) {
 			mc := newMockClient()
 			mc.roleMembership = map[string]string{"dev": "Developers"}
 			mc.userGroups = map[string][]jira.UserGroupInfo{"dev": {{Name: "devs"}}}
+			// Both lookups would fail if made.
+			mc.roleErr = errAdminOnly
+			mc.userGroupsErr = fmt.Errorf("jira api: 503 service unavailable")
 			mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
 			// Checked since the issue opened: the comment is its only event.
-			setLastCheck(mc, "PROJ-1", "acme", "platform", now.Add(-30*time.Minute))
+			lastCheck := now.Add(-30 * time.Minute)
+			setLastCheck(mc, "PROJ-1", "acme", "platform", lastCheck)
 			mc.comments["PROJ-1"] = []jira.Comment{authTestComment("1", "dev", "/fs-code please", now.Add(-10*time.Minute))}
 
 			m := newGateMatcher(harnessdispatch.AuthOptions{})
@@ -417,12 +423,15 @@ func TestRunAuth_CommentNeedsNoRole(t *testing.T) {
 			if err := p.Run(context.Background()); err != nil {
 				t.Fatalf("Run() error: %v", err)
 			}
-			if got := m.roleOf("dev"); got != "none" {
-				t.Errorf("actor.role = %q, want none", got)
+			if len(m.events) != 0 {
+				t.Errorf("matcher saw %d events, want the comment dropped before matching", len(m.events))
 			}
 			assertAgents(t, p, "dev")
 			if mc.roleActorsCalls != 0 || len(mc.userGroupsCalls) != 0 {
 				t.Errorf("Jira role calls: GetProjectRoleActors=%d GetUserGroups=%v, want none", mc.roleActorsCalls, mc.userGroupsCalls)
+			}
+			if got := storedLastCheckAt(t, mc, "PROJ-1"); !got.After(lastCheck) {
+				t.Errorf("lastCheck = %v, want it moved past %v", got, lastCheck)
 			}
 		})
 	}
@@ -527,10 +536,10 @@ func TestRunAuth_SelfAuthoredEventsFilteredWithLists(t *testing.T) {
 
 func TestRunAuth_EntryWithoutListsSkipsProjectRoles(t *testing.T) {
 	// With a jira entry that sets no lists, no event consults the roster:
-	// an issue opened (first poll), a plain comment and a typed command
-	// are not resolved and do not pass a role threshold, and the
-	// admin-only roster is never loaded. A comment starts no agent on
-	// Jira (ADR 0096), so a typed command needs no role either.
+	// an issue opened (first poll) is not resolved and does not pass a
+	// role threshold, and the admin-only roster is never loaded. A comment
+	// starts no agent on Jira (ADR 0096), so a plain comment and a typed
+	// command are dropped before they reach role resolution or matching.
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleErr = errAdminOnly
@@ -548,10 +557,15 @@ func TestRunAuth_EntryWithoutListsSkipsProjectRoles(t *testing.T) {
 	if mc.roleActorsCalls != 0 {
 		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 	}
-	for _, actor := range []string{"reporter-id", "commenter", "typist"} {
-		if got := m.roleOf(actor); got != "none" {
-			t.Errorf("actor.role for %s = %q, want none", actor, got)
+	if got := m.roleOf("reporter-id"); got != "none" {
+		t.Errorf("actor.role for reporter-id = %q, want none", got)
+	}
+	for _, actor := range []string{"commenter", "typist"} {
+		if got := m.roleOf(actor); got != "" {
+			t.Errorf("a comment by %s reached the matcher with actor.role %q", actor, got)
 		}
+	}
+	for _, actor := range []string{"reporter-id", "commenter", "typist"} {
 		assertAgents(t, p, actor)
 	}
 }
