@@ -763,6 +763,15 @@ sandbox environment, case-insensitively:
   (`IFS`, `CDPATH`, `PROMPT_COMMAND`) and the resolver alias file
   (`HOSTALIASES`).
 
+**Migration for `FULLSEND_JIRA_ORIGIN`:** This release reserves this name,
+including case variants, for the runner's fix-origin result. Rename any
+custom variable using it to a project-specific name, and update its
+consumers in every base and child harness. A regular harness's
+`env.sandbox` declaration is warned about and dropped. An `agents[].harness`
+override that declares the name in `env.runner` or `env.sandbox` is rejected
+before startup. Runner-secret bundles also refuse the name. Custom data
+must not overwrite the runner's origin result.
+
 The list is by name, not by namespace: harness-supplied hook inputs such as
 `FULLSEND_CANARY_TOKEN` and `FULLSEND_TOOL_ALLOWLIST` are still delivered
 through `env.sandbox` — see

@@ -499,6 +499,10 @@ func ValidInputSource(s string) bool {
 
 // AgentDefinitions returns the effective agent definition and definitions from
 // its base chain, including definitions overridden by a child harness.
+// Composition records these after each base's resource resolution, so a URL
+// resource may appear as a local cache path. The result is a fresh slice;
+// changing it does not update the harness. These paths are not authenticated
+// agent identities.
 func (h *Harness) AgentDefinitions() []string {
 	return append([]string{h.Agent}, h.inheritedAgentDefinitions...)
 }
