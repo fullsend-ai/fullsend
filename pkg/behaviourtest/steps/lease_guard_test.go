@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/runtime"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -41,6 +43,45 @@ func (h *slotHolder) leaseOwnedBy(scenario string) func(context.Context) (bool, 
 		}
 		return h.current.Load().(string) == scenario, nil
 	}
+}
+
+// markedLeaseLost is the message verifyLease's lost-lease error renders
+// to: the infrastructure mark around the errLeaseLost sentinel.
+func markedLeaseLost() string {
+	return behaviourfail.Mark(errLeaseLost, leaseLostInfraReason).Error()
+}
+
+// TestVerifyLeaseLostIsInfrastructure pins the classification the PR's
+// review asked for: a lease lost while the scenario holds it is an
+// environment condition — the guard failed closed before any write, and
+// the suite's single infrastructure retry re-runs the scenario on a
+// fresh slot — so verifyLease marks errLeaseLost as infrastructure
+// while the sentinel stays reachable for the ErrorIs assertions the
+// gateway and cleanup tests make. An unverifiable lease stays
+// unmarked: its class follows the verification error's own cause. The
+// provisioning-time races the install path raises stay scenario by
+// design.
+func TestVerifyLeaseLostIsInfrastructure(t *testing.T) {
+	holder := newSlotHolder("scenario")
+	w := &world.World{LeaseOwned: holder.leaseOwnedBy("scenario")}
+	holder.replaceWith("another holder")
+
+	err := verifyLease(context.Background(), w)
+	require.ErrorIs(t, err, errLeaseLost)
+	assert.True(t, behaviourfail.Is(err), "a lost lease is an environment condition")
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra)
+	assert.Equal(t, "lease: slot lost while the scenario held it", infra.Reason)
+	// Wrapped the way a step surfaces its mutation's error, the class
+	// survives the chain.
+	assert.Equal(t, behaviourfail.Infrastructure,
+		failclass.Classify(fmt.Errorf("create repo secret: %w", err)))
+
+	holder.err = errors.New("api down")
+	unverifiable := verifyLease(context.Background(), w)
+	assert.False(t, behaviourfail.Is(unverifiable), "an unverifiable lease is not marked")
+	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(unverifiable))
 }
 
 // leaseGuardWorld returns a world with state for every kind of
@@ -95,13 +136,13 @@ func TestCleanupScenario_ReplacementHolderBeforeAfterHook_NothingMutated(t *test
 	// Another holder replaces the slot before the After hook runs.
 	holder.replaceWith("replacement")
 	jiraDir := w.JiraConfigDir
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assertNoMutations(t, scm)
 	assert.True(t, w.GatewayConfigOverridden, "the gateway restore was skipped, not recorded as done")
 	assert.NoFileExists(t, jiraDir, "local cleanup still runs")
-	assert.Contains(t, *logs, "behaviour cleanup: close issue #7: "+errLeaseLost.Error())
-	assert.Contains(t, *logs, "behaviour cleanup: delete fork repo org/test-repo-01-fork: "+errLeaseLost.Error())
+	assert.Contains(t, *logs, "behaviour cleanup: close issue #7: "+markedLeaseLost())
+	assert.Contains(t, *logs, "behaviour cleanup: delete fork repo org/test-repo-01-fork: "+markedLeaseLost())
 }
 
 func TestCleanupScenario_OwnedLease_CleansEverything(t *testing.T) {
@@ -112,7 +153,7 @@ func TestCleanupScenario_OwnedLease_CleansEverything(t *testing.T) {
 	holder := newSlotHolder("scenario")
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.NotEmpty(t, scm.closedIssues)
 	assert.NotEmpty(t, scm.deletedBranches)
@@ -130,7 +171,7 @@ func TestCleanupScenario_ReplacementDuringCleanup_StopsAtTheNextMutation(t *test
 	w.GatewayConfigOverridden = false
 	w.GatewayConfigOriginal = nil
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Len(t, scm.closedIssues, 1, "only the close issued while the lease was still owned")
 	assert.Empty(t, scm.deletedBranches)
@@ -158,7 +199,7 @@ func TestCleanupScenario_UnverifiableLease_FailsClosed(t *testing.T) {
 	holder.err = errors.New("lookup unavailable")
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assertNoMutations(t, scm)
 	assert.Contains(t, *logs, "behaviour cleanup: close issue #7: cannot verify the leased slot is still this scenario's; refusing to mutate by name: lookup unavailable")
@@ -177,7 +218,7 @@ func TestCleanupScenario_TransientVerificationFailureIsRetried(t *testing.T) {
 		return true, nil
 	}
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scm.closedIssues, 1, "the retry verified the lease and closed the issue")
 	assert.GreaterOrEqual(t, checks, 2, "the failed verification was retried")
@@ -197,7 +238,7 @@ func TestCleanupScenario_RetryAfterTransientErrorReverifiesLease(t *testing.T) {
 	w := &world.World{Org: "org", RepoOwner: "org", RepoName: "test-repo-01", IssueNumber: 7, SCM: scm}
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Equal(t, 1, closes, "the retry must not be sent once the lease is lost")
 }
@@ -206,10 +247,10 @@ func TestCleanupScenario_NoLeaseTracking_Unguarded(t *testing.T) {
 	scm := &fakeCleanupSCM{}
 	w, _ := leaseGuardWorld(t, scm)
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.NotEmpty(t, scm.closedIssues, "a world without a lease check cleans as before")
-	assert.NoError(t, verifyLease(w))
+	assert.NoError(t, verifyLease(context.Background(), w))
 }
 
 // rateLimitedDeleteSCM models a forge client whose DELETE is rate-limited
@@ -254,7 +295,7 @@ func TestCleanupScenario_RetryGuardStopsRateLimitedDeleteForReplacedSlot(t *test
 	var logs []string
 	w.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Equal(t, int32(1), scm.deletes.Load(), "the DELETE sent while the lease was owned is not resent after the wait")
 	assert.True(t, scm.ambiguousRetryOn.Load(), "the DELETE must not be replayed after an ambiguous failure")
@@ -274,10 +315,10 @@ func TestCleanupScenario_ReactionNotificationsNotDisabledOnReplacedSlot(t *testi
 	require.True(t, reactionsEnabledInConfig(w), "precondition: the config enables reactions")
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits)
-	assert.Contains(t, logs, "behaviour cleanup: disable reaction notifications: "+errLeaseLost.Error())
+	assert.Contains(t, logs, "behaviour cleanup: disable reaction notifications: "+markedLeaseLost())
 }
 
 func TestCleanupScenario_OwnersAuthCleanupGuarded(t *testing.T) {
@@ -288,7 +329,7 @@ func TestCleanupScenario_OwnersAuthCleanupGuarded(t *testing.T) {
 	}
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits, "OWNERS files of a replacement holder's repo are not cleared")
 }
@@ -318,9 +359,9 @@ func TestCleanupScenario_LeaseLostDuringConfigRead_NoCommit(t *testing.T) {
 	w.SCM = &replaceDuringRead{fakeCleanupSCM: scm, holder: holder}
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits, "ownership is re-verified after the read, before the first commit")
 	assert.False(t, scm.commitFileCalled)
-	assert.Contains(t, logs, "behaviour cleanup: deactivate kill switch: updating config: "+errLeaseLost.Error())
+	assert.Contains(t, logs, "behaviour cleanup: deactivate kill switch: updating config: "+markedLeaseLost())
 }

@@ -169,6 +169,7 @@ func (p *Poller) RunWebhook(ctx context.Context, raw []byte) error {
 // label handoff to that branch in a single CAS write.
 func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events []WebhookEvent) error {
 	p.slashCommandsOnly = slash
+	p.newAgentRuns = nil
 	branch := p.stateBranch()
 
 	state, err := p.loadPollState(ctx, p.owner, p.repo)
@@ -296,8 +297,12 @@ func (p *Poller) dispatchWebhookEvents(ctx context.Context, slash bool, events [
 		}
 	}
 
-	if len(newDispatchedKeys) > 0 || len(pendingAdd) > 0 || len(pendingClear) > 0 || len(reconcile) > 0 {
-		deltas := persistDeltas{dispatched: newDispatchedKeys, pendingAdd: pendingAdd, pendingClear: pendingClear, reconcile: reconcile, mirrors: mirrors}
+	// Record the agent pipelines created here so the poll of this mode can
+	// retry one whose job fails before its script runs. The poll, not the
+	// webhook driver, acts on the records.
+	agentRuns, _ := p.agentRunDeltas(ctx, p.modeAgentRuns(state), false)
+	if len(newDispatchedKeys) > 0 || len(pendingAdd) > 0 || len(pendingClear) > 0 || len(reconcile) > 0 || len(agentRuns) > 0 {
+		deltas := persistDeltas{dispatched: newDispatchedKeys, pendingAdd: pendingAdd, pendingClear: pendingClear, reconcile: reconcile, mirrors: mirrors, agentRuns: agentRuns}
 		if err := p.persistWithCAS(ctx, p.owner, p.repo, deltas); err != nil {
 			errs = append(errs, fmt.Errorf("persist poll state on %s: %w", branch, err))
 		}

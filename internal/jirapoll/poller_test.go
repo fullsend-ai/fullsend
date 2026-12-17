@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -31,6 +35,8 @@ type mockClient struct {
 	searchErr    error
 	lastQuery    string
 	lastLimit    int
+
+	lastSearchProperties []string
 
 	issues   map[string]*jira.Issue
 	issueErr map[string]error
@@ -70,11 +76,24 @@ type mockClient struct {
 	listChangelogCalls map[string]int // issueKey -> ListChangelog calls
 	propertySetCalls   map[string]int // issueKey -> SetEntityProperty calls
 
+	removedLabels  []string // one "KEY label" per RemoveIssueLabel call
+	removeLabelErr error    // returned by every RemoveIssueLabel call
+	// removeLabelHook, when set, answers RemoveIssueLabel instead of
+	// removeLabelErr.
+	removeLabelHook func(ctx context.Context) error
+	// recheckChangelog, when set, answers ListChangelogWithCompleteness,
+	// the read just before a refused label is removed, instead of
+	// changelog, so a test can change the history after the poller read it.
+	recheckChangelog func(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error)
+
 	// getPropertyHook, if set, runs after each GetEntityProperty call
 	// captures its return value, and before that value is returned. Used
 	// to simulate a concurrent writer changing the stored property
 	// between reads.
 	getPropertyHook func(issueKey, propKey string)
+	// setPropertyHook, if set, runs at the start of each SetEntityProperty
+	// call, so a test can make a commit slow.
+	setPropertyHook func(issueKey, propKey string)
 }
 
 func newMockClient() *mockClient {
@@ -98,9 +117,10 @@ func newMockClient() *mockClient {
 	}
 }
 
-func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	m.lastQuery = jql
 	m.lastLimit = limit
+	m.lastSearchProperties = properties
 	if m.searchErr != nil {
 		return nil, m.searchErr
 	}
@@ -112,10 +132,25 @@ func (m *mockClient) SearchIssues(_ context.Context, jql string, limit int) ([]j
 			m.searchResult[i].Fields.Labels = []string{}
 		}
 	}
-	if limit > 0 && len(m.searchResult) > limit {
-		return m.searchResult[:limit], nil
+	rows := m.searchResult
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
 	}
-	return m.searchResult, nil
+	// Like Jira, return each requested entity property the issue has.
+	out := make([]jira.Issue, len(rows))
+	for i, issue := range rows {
+		for _, key := range properties {
+			if v, ok := m.properties[issue.Key][key]; ok {
+				issue.Properties = maps.Clone(issue.Properties)
+				if issue.Properties == nil {
+					issue.Properties = map[string]json.RawMessage{}
+				}
+				issue.Properties[key] = v
+			}
+		}
+		out[i] = issue
+	}
+	return out, nil
 }
 
 func (m *mockClient) GetIssue(_ context.Context, key string) (*jira.Issue, error) {
@@ -172,6 +207,9 @@ func (m *mockClient) GetEntityProperty(_ context.Context, issueKey, propKey stri
 }
 
 func (m *mockClient) SetEntityProperty(_ context.Context, issueKey, propKey string, value any) error {
+	if m.setPropertyHook != nil {
+		m.setPropertyHook(issueKey, propKey)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.propertySetCalls[issueKey]++
@@ -251,6 +289,32 @@ func (m *mockClient) GetUserGroups(_ context.Context, accountID string) ([]jira.
 	return nil, nil
 }
 
+func (m *mockClient) ListChangelogWithCompleteness(ctx context.Context, key string) ([]jira.ChangelogEntry, bool, error) {
+	if m.recheckChangelog != nil {
+		return m.recheckChangelog(ctx, key)
+	}
+	return m.changelog[key], true, nil
+}
+
+func (m *mockClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label string) error {
+	m.removedLabels = append(m.removedLabels, issueIDOrKey+" "+label)
+	if m.removeLabelHook != nil {
+		return m.removeLabelHook(ctx)
+	}
+	return m.removeLabelErr
+}
+
+// labelAdd returns changelog entry id in which author adds label at t, the
+// way a person asks for an agent on Jira (ADR 0096).
+func labelAdd(id string, author jira.User, t time.Time, label string) jira.ChangelogEntry {
+	return jira.ChangelogEntry{
+		ID:      id,
+		Created: t.Format(jiraTimeLayout),
+		Author:  author,
+		Items:   []jira.ChangeItem{{Field: "labels", ToString: label}},
+	}
+}
+
 // stubMatcher implements EventMatcher for testing. It returns a
 // DispatchRecord per agent name for every event, or the configured error.
 type stubMatcher struct {
@@ -277,17 +341,41 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 }
 
 func TestNew(t *testing.T) {
+	wantMax := config.DefaultJiraPollMaxDispatchesPerCycle
+	wantWindow := time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	mc := newMockClient()
 	p := New(mc, nil, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if p.opts.M != 50 {
-		t.Errorf("M = %d, want default 50", p.opts.M)
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
 	}
-	if p.opts.N != 5 {
-		t.Errorf("N = %d, want default 5", p.opts.N)
+	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
+		t.Errorf("time limits = %v per cycle, %v per issue; want the ADR 0085 defaults 5m and 2m", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets = %v per label, %v in all; want the defaults 15s and 1m", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
+	}
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
+	}
+	// A limit below zero gets the default too. Otherwise every read would
+	// start past its deadline, and a cycle would stop before its first issue.
+	// A window below zero would make a search Jira rejects, updated >= "--1h".
+	p = New(mc, nil, Options{MaxDispatchesPerCycle: -5, CycleTimeLimit: -time.Second, IssueTimeLimit: -time.Second, FirstPollBackfillWindow: -time.Hour, RemoveLabelTimeout: -time.Second, RemoveLabelsTimeout: -time.Second})
+	if p.opts.MaxDispatchesPerCycle != wantMax {
+		t.Errorf("MaxDispatchesPerCycle below zero = %d, want the config default %d", p.opts.MaxDispatchesPerCycle, wantMax)
+	}
+	if p.opts.CycleTimeLimit != 5*time.Minute || p.opts.IssueTimeLimit != 2*time.Minute {
+		t.Errorf("time limits below zero = %v per cycle, %v per issue; want the defaults", p.opts.CycleTimeLimit, p.opts.IssueTimeLimit)
+	}
+	if p.opts.RemoveLabelTimeout != 15*time.Second || p.opts.RemoveLabelsTimeout != time.Minute {
+		t.Errorf("removal budgets below zero = %v per label, %v in all; want the defaults", p.opts.RemoveLabelTimeout, p.opts.RemoveLabelsTimeout)
+	}
+	if p.opts.FirstPollBackfillWindow != wantWindow {
+		t.Errorf("FirstPollBackfillWindow below zero = %v, want the config default %v", p.opts.FirstPollBackfillWindow, wantWindow)
 	}
 }
 
@@ -412,7 +500,7 @@ func TestRun_AuthPreflightSuccess(t *testing.T) {
 	}
 }
 
-func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
+func TestRunHappyPath_TriageLabel(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{
@@ -439,16 +527,8 @@ func TestRunHappyPath_CommentWithSlashCommand(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check acceptance criteria",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "557058:abc123def456",
-				AccountType: "atlassian",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -524,12 +604,9 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 					Updated:  now.Format("2006-01-02T15:04:05.000-0700"),
 				},
 			}}
-			mc.comments["PROJ-123"] = []jira.Comment{{
-				ID:      "50001",
-				Body:    "/fs-triage check acceptance criteria",
-				Created: now.Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"},
-			}}
+			mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+				labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
+			}
 
 			outputPath := filepath.Join(t.TempDir(), "dispatches.json")
 			p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -547,9 +624,9 @@ func TestRun_InvalidEventNotDispatched(t *testing.T) {
 			if !strings.Contains(err.Error(), wantErr) {
 				t.Errorf("Run() error = %q, want it to name %q", err.Error(), wantErr)
 			}
-			// A comment event's key is comment-<id>, so the warning also
-			// names the issue the operator has to comment on again.
-			const want = "WARNING: skipping event comment-50001 for issue PROJ-123: normalized event: "
+			// A label event's key names the issue and the label, so the
+			// warning tells the operator which label to add again.
+			const want = "WARNING: skipping event label-PROJ-123-ready-for-triage-added-entry-50001 for issue PROJ-123: normalized event: "
 			if !strings.Contains(logBuf.String(), want) {
 				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
 			}
@@ -597,13 +674,8 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check acceptance criteria",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "557058:abc123def456", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	router := &stubMatcher{agents: []string{"triage"}}
@@ -637,7 +709,7 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 // even when an in-margin event dispatches.
 func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	commentTime := now.Add(-2 * time.Second) // inside the 10s safety margin
+	labelTime := now.Add(-2 * time.Second) // inside the 10s safety margin
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 	mc.searchResult = []jira.Issue{
@@ -650,13 +722,8 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage recent",
-			Created: commentTime.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, labelTime, "ready-for-triage"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -670,15 +737,15 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 		t.Fatalf("Run() error: %v", err)
 	}
 	if len(p.dispatches) == 0 {
-		t.Fatal("expected the in-margin comment to dispatch")
+		t.Fatal("expected the in-margin label add to dispatch")
 	}
 
 	lastCheck, err := p.readLastCheck(context.Background(), "PROJ-123")
 	if err != nil {
 		t.Fatalf("readLastCheck() error: %v", err)
 	}
-	if !lastCheck.IsZero() && !lastCheck.Before(commentTime) {
-		t.Errorf("committed lastCheck %v must stay below the in-margin comment time %v (safety margin defeated)", lastCheck, commentTime)
+	if !lastCheck.IsZero() && !lastCheck.Before(labelTime) {
+		t.Errorf("committed lastCheck %v must stay below the in-margin label add time %v (safety margin defeated)", lastCheck, labelTime)
 	}
 }
 
@@ -689,15 +756,10 @@ func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
 func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	storedLastCheck := now.Add(-5 * time.Second)
-	commentTime := now.Add(-2 * time.Second) // after lastCheck, inside margin
+	labelTime := now.Add(-2 * time.Second) // after lastCheck, inside margin
 	mc := newMockClient()
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage again",
-			Created: commentTime.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, labelTime, "ready-for-triage"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -718,18 +780,50 @@ func TestProcessIssue_CheckpointNeverRegresses(t *testing.T) {
 			Created:  now.Add(-1 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
 	}
-	checkpoint, err := p.processIssue(context.Background(), issue)
+	pc, err := p.processIssue(context.Background(), issue)
 	if err != nil {
 		t.Fatalf("processIssue() error: %v", err)
 	}
 	// The clamp puts maxSeen ~10s before now, which is before the stored
 	// lastCheck — the returned checkpoint must be zero (skip advance), not
 	// an earlier-than-stored value.
-	if !checkpoint.IsZero() && checkpoint.Before(storedLastCheck) {
-		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", checkpoint, storedLastCheck)
+	if !pc.t.IsZero() && pc.t.Before(storedLastCheck) {
+		t.Errorf("checkpoint %v regresses behind stored lastCheck %v; expected zero (skip)", pc.t, storedLastCheck)
 	}
-	if len(p.dispatches) == 0 {
-		t.Error("expected the comment after lastCheck to still dispatch")
+	if len(pc.records) == 0 {
+		t.Error("expected the label add after lastCheck to still dispatch")
+	}
+}
+
+// processIssue hands back an issue's records together with its checkpoint
+// and adds nothing to the cycle itself, so Run takes or leaves an issue's
+// records as one unit. The records are the issue's own events, in the order
+// of its label adds, and the checkpoint is the newest label add's time.
+func TestProcessIssue_ReturnsRecordsAsOneUnit(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	mc := newMockClient()
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-2*time.Minute))
+	addTriageLabel(mc, "PROJ-1", "502", now.Add(-time.Minute))
+	p := idleTestPoller(mc, t)
+	p.matcher = perLabelMatcher{embeddingMatcher{}} // each record carries its event
+
+	pc, err := p.processIssue(context.Background(), idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute)))
+	if err != nil {
+		t.Fatalf("processIssue() error: %v", err)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("processIssue added %d records to the cycle, want 0", len(p.dispatches))
+	}
+	if pc.issueKey != "PROJ-1" || pc.t.IsZero() || len(pc.records) != 2 {
+		t.Fatalf("processIssue() = key %q, checkpoint %v, %d records; want PROJ-1, a checkpoint and both label adds' records", pc.issueKey, pc.t, len(pc.records))
+	}
+	if want := now.Add(-time.Minute); !pc.t.Equal(want) {
+		t.Errorf("checkpoint = %v, want the newest label add's time %v", pc.t, want)
+	}
+	for i, want := range []string{`"name":"triage-501"`, `"name":"triage-502"`} {
+		if rec := pc.records[i]; rec.StatusNumber != "PROJ-1" || !strings.Contains(string(rec.EventPayload), want) {
+			t.Errorf("record %d = issue %q, payload %s; want PROJ-1's %s label add", i, rec.StatusNumber, rec.EventPayload, want)
+		}
 	}
 }
 
@@ -752,13 +846,8 @@ func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
@@ -773,7 +862,7 @@ func TestRun_NoActorEventSkippedWithoutRoster(t *testing.T) {
 	if mc.roleActorsCalls != 0 {
 		t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 	}
-	if !strings.Contains(logBuf.String(), "WARNING: skipping event comment-1 for issue PROJ-123") {
+	if !strings.Contains(logBuf.String(), "WARNING: skipping event label-PROJ-123-ready-to-code-added-") {
 		t.Errorf("poll log lacks the skip warning:\n%s", logBuf.String())
 	}
 	if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
@@ -800,13 +889,8 @@ func TestRunRoleLoadFailure_FailsCycle(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
@@ -1041,24 +1125,19 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-1 * time.Hour)
 	mc := newMockClient()
-	var comments []jira.Comment
-	for i := 0; i < maxEventsPerIssue+25; i++ {
-		comments = append(comments, jira.Comment{
-			ID:      fmt.Sprintf("%d", i),
-			Body:    "/fs-triage go",
-			Created: now.Add(-time.Duration(i) * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		})
+	var entries []jira.ChangelogEntry
+	for i := range maxEventsPerIssue + 25 {
+		entries = append(entries, labelAdd(fmt.Sprintf("%d", i), jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-time.Duration(i)*time.Second), fmt.Sprintf("label-%d", i)))
 	}
-	mc.comments["PROJ-123"] = comments
+	mc.changelog["PROJ-123"] = entries
 	mc.roleMembership = map[string]string{"u1": "Developers"}
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"triage"}}}, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
 		JiraProjects: []string{"PROJ"},
 	})
-	if _, err := p.processIssue(context.Background(), jira.Issue{
+	pc, err := p.processIssue(context.Background(), jira.Issue{
 		ID:  "10042",
 		Key: "PROJ-123",
 		Fields: jira.IssueFields{
@@ -1066,13 +1145,66 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 			Reporter: jira.User{AccountID: "reporter-id"},
 			Created:  now.Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000-0700"),
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		// seed a lastCheck so it's not a first poll
 		_ = lastCheck
 		t.Fatalf("processIssue() error: %v", err)
 	}
-	if len(p.dispatches) != maxEventsPerIssue {
-		t.Errorf("dispatched %d records, want capped at %d", len(p.dispatches), maxEventsPerIssue)
+	if len(pc.records) != maxEventsPerIssue {
+		t.Errorf("dispatched %d records, want capped at %d", len(pc.records), maxEventsPerIssue)
+	}
+}
+
+// TestRunCommentsDoNotCapOutLabelAdd: a comment starts no agent on Jira
+// (ADR 0096), so the poller drops comments before the per-issue event cap.
+// A poll that reads more than maxEventsPerIssue human comments on one issue
+// still dispatches a label add from the same poll, and the checkpoint moves
+// past the comments and the label add.
+func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	lastCheck := now.Add(-time.Hour)
+	mc := newMockClient()
+	mc.roleMembership = map[string]string{"u1": "Developers"}
+	mc.searchResult = []jira.Issue{idleTestIssue(123, now.Add(-48*time.Hour), now.Add(-time.Minute))}
+	setLastCheck(mc, "PROJ-123", "acme", "platform", lastCheck)
+	author := jira.User{AccountID: "u1", AccountType: "atlassian"}
+	commenter := jira.User{AccountID: "commenter", AccountType: "atlassian"}
+	newestComment := now.Add(-20 * time.Second)
+	// The comments are listed before the changelog, so without the drop
+	// they would fill the cap ahead of the label add.
+	for i := range maxEventsPerIssue + 25 {
+		mc.comments["PROJ-123"] = append(mc.comments["PROJ-123"], jira.Comment{
+			ID:      fmt.Sprintf("%d", i),
+			Body:    "/fs-triage go",
+			Created: newestComment.Add(-time.Duration(i) * time.Second).Format(jiraTimeLayout),
+			Author:  commenter,
+		})
+	}
+	labelAt := now.Add(-time.Minute)
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{labelAdd("100", author, labelAt, "ready-to-code")}
+
+	logs := captureLog(t)
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+	})
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(p.dispatches) != 1 || p.dispatches[0].EventType != "changelog" {
+		t.Errorf("dispatches = %+v, want one record for the label add", p.dispatches)
+	}
+	if strings.Contains(logs.String(), "capping dispatch") {
+		t.Errorf("comments counted toward the per-issue cap:\n%s", logs)
+	}
+	if mc.userGroupsCalls[commenter.AccountID] != 0 {
+		t.Error("looked up the commenter's role")
+	}
+	if got := storedLastCheckAt(t, mc, "PROJ-123"); !got.Equal(newestComment) {
+		t.Errorf("lastCheck = %v, want newest comment at %v", got, newestComment)
 	}
 }
 
@@ -1172,16 +1304,8 @@ func TestRunBotFiltering(t *testing.T) {
 	}
 	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage handle this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "bot-account",
-				AccountType: "app",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "bot-account", AccountType: "app"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -1306,9 +1430,9 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 	}
 }
 
-// TestRunHumanFollowupAlongsideSelfAuthored verifies a human comment and a
-// human /fs-triage still dispatch when mixed with self-authored activity
-// on a needs-info issue.
+// TestRunHumanFollowupAlongsideSelfAuthored verifies a human label add
+// still dispatches when mixed with self-authored activity on a needs-info
+// issue, while the human's comments, /fs-triage included, start nothing.
 func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1377,6 +1501,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 				},
 			},
 		},
+		labelAdd("101", human, now.Add(-30*time.Second), "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -1402,16 +1527,11 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	if err := json.Unmarshal(data, &dispatches); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(dispatches) != 2 {
-		t.Fatalf("expected 2 human dispatches, got %d: %+v", len(dispatches), dispatches)
+	if len(dispatches) != 1 {
+		t.Fatalf("expected 1 dispatch for the human label add, got %d: %+v", len(dispatches), dispatches)
 	}
-	for _, d := range dispatches {
-		if d.EventType != "comment" {
-			t.Errorf("unexpected event_type %q; self-authored changelog should have been filtered", d.EventType)
-		}
-		if d.Agent != "triage" {
-			t.Errorf("expected triage dispatch, got %q", d.Agent)
-		}
+	if d := dispatches[0]; d.EventType != "changelog" || d.Agent != "triage" {
+		t.Errorf("dispatch = %+v, want triage for the human label add", d)
 	}
 
 	lastCheck, err := p.readLastCheck(context.Background(), "PROJ-123")
@@ -1428,7 +1548,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 
 // A lock property left by an earlier version is neither read, honoured nor
 // removed (ADR 0085, Decision item 1): the issue is processed, and the
-// write-access check writes its own property.
+// write-access check writes its own property, which is never read either.
 func TestRunIgnoresLegacyLock(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1446,11 +1566,21 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 	}
 
 	const legacyLockKey = "fullsend.poll.acme.platform.lock"
+	writeCheckKey := writeCheckPropertyKey("acme", "platform")
 	legacyLock := json.RawMessage(`{"id":"other-poller-uuid","ts":"` + now.Format(time.RFC3339) + `","phase":"running"}`)
-	mc.properties["PROJ-123"] = map[string]json.RawMessage{legacyLockKey: legacyLock}
+	// An earlier cycle's write check is stored too: the mock only calls the
+	// hook for a property that exists, so without it a read would go unseen.
+	earlierCheck := now.Add(-time.Hour)
+	mc.properties["PROJ-123"] = map[string]json.RawMessage{
+		legacyLockKey: legacyLock,
+		writeCheckKey: json.RawMessage(`"` + earlierCheck.Format(time.RFC3339) + `"`),
+	}
 	mc.getPropertyHook = func(issueKey, propKey string) {
-		if propKey == legacyLockKey {
+		switch propKey {
+		case legacyLockKey:
 			t.Errorf("read the legacy lock of %s", issueKey)
+		case writeCheckKey:
+			t.Errorf("read the write-check property of %s", issueKey)
 		}
 	}
 
@@ -1472,11 +1602,11 @@ func TestRunIgnoresLegacyLock(t *testing.T) {
 		t.Errorf("legacy lock = %s, want it untouched", got)
 	}
 	var checked string
-	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckPropertyKey("acme", "platform")], &checked); err != nil {
+	if err := json.Unmarshal(mc.properties["PROJ-123"][writeCheckKey], &checked); err != nil {
 		t.Fatalf("write-check property: %v", err)
 	}
-	if _, err := time.Parse(time.RFC3339, checked); err != nil {
-		t.Errorf("write-check property = %q, want an RFC 3339 time: %v", checked, err)
+	if got, err := time.Parse(time.RFC3339, checked); err != nil || !got.After(earlierCheck) {
+		t.Errorf("write-check property = %q (parse error %v), want this cycle's RFC 3339 time", checked, err)
 	}
 	if n := mc.propertySetCalls["PROJ-123"]; n != 2 {
 		t.Errorf("wrote %d properties, want 2: one write check and one lastCheck", n)
@@ -1508,7 +1638,7 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		for n := 1; n <= 2; n++ {
 			key := fmt.Sprintf("PROJ-%d", n)
 			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-			addTriageComment(mc, key, fmt.Sprintf("50%d", n), now.Add(-time.Minute))
+			addTriageLabel(mc, key, fmt.Sprintf("50%d", n), now.Add(-time.Minute))
 		}
 		return mc
 	}
@@ -1546,13 +1676,26 @@ func TestRunWriteAccessCheck(t *testing.T) {
 		if want := "WARNING: processing PROJ-1: check write access to PROJ-1"; !strings.Contains(logs.String(), want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
 		}
+
+		// Cycle 2, with the denial lifted: the denied issue is picked again
+		// and its request goes out; the served issue has nothing new.
+		p2 := poller(mc)
+		if err := p2.Run(context.Background()); err != nil {
+			t.Fatalf("cycle 2: %v", err)
+		}
+		if len(p2.dispatches) != 1 || p2.dispatches[0].StatusNumber != "10001" {
+			t.Errorf("cycle 2 dispatched %+v, want PROJ-1's request only", p2.dispatches)
+		}
+		if storedLastCheckAt(t, mc, "PROJ-1").IsZero() {
+			t.Error("cycle 2 did not commit the retried issue's lastCheck")
+		}
 	})
 
 	t.Run("every issue denied", func(t *testing.T) {
 		mc := newMC()
 		p := poller(writeDeniedClient{mc, map[string]bool{"PROJ-1": true, "PROJ-2": true}})
 		err := p.Run(context.Background())
-		if err == nil || !strings.Contains(err.Error(), "all 2 selected issues failed to process") {
+		if err == nil || !strings.Contains(err.Error(), "all 2 active issues failed to process") {
 			t.Fatalf("Run() error = %v, want the all-failed guard", err)
 		}
 		if len(p.dispatches) != 0 {
@@ -1578,32 +1721,161 @@ func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
 
 	// The default predicate is config.DefaultJiraPollQuery, scoped exactly
 	// as the CLI's tracker.jira.poll default is.
-	want := `project = "PROJ" AND (statusCategory != Done) ORDER BY updated DESC`
+	want := `(project = "PROJ" AND (statusCategory != Done)) AND updated >= "-24h" ORDER BY updated ASC`
 	if mc.lastQuery != want {
 		t.Errorf("JQL = %q, want %q", mc.lastQuery, want)
 	}
 }
 
-// TestSearchCandidatesBoundsBySettingM checks that searchCandidates asks
-// SearchIssues to stop paginating once M results are collected, instead of
-// exhausting the full JQL match set and truncating client-side.
-func TestSearchCandidatesBoundsBySettingM(t *testing.T) {
+// TestSearchCandidatesHasNoRowLimit checks that searchCandidates reads every
+// row of the search instead of the first 50 (ADR 0085, Decision item 2).
+func TestSearchCandidatesHasNoRowLimit(t *testing.T) {
 	mc := newMockClient()
 	mc.searchResult = make([]jira.Issue, 200)
 	for i := range mc.searchResult {
 		mc.searchResult[i] = jira.Issue{ID: fmt.Sprintf("%d", i+1), Key: fmt.Sprintf("PROJ-%d", i+1)}
 	}
-	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}, M: 50})
+	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}})
 
 	candidates, err := p.searchCandidates(context.Background(), `project = "PROJ"`)
 	if err != nil {
 		t.Fatalf("searchCandidates() error: %v", err)
 	}
-	if len(candidates) != 50 {
-		t.Errorf("len(candidates) = %d, want 50", len(candidates))
+	if len(candidates) != 200 {
+		t.Errorf("len(candidates) = %d, want all 200", len(candidates))
 	}
-	if mc.lastLimit != 50 {
-		t.Errorf("SearchIssues called with limit %d, want 50 (p.opts.M)", mc.lastLimit)
+	if mc.lastLimit != 0 {
+		t.Errorf("SearchIssues called with limit %d, want 0 (no row limit)", mc.lastLimit)
+	}
+}
+
+// TestWindowJQL: the search is limited to the backfill window, keeps the
+// query's own ORDER BY, defaults to oldest change first, and warns only
+// when the query sorts newest change first (ADR 0085, Decision item 2).
+func TestWindowJQL(t *testing.T) {
+	cases := []struct {
+		name   string
+		query  string
+		window time.Duration
+		want   string
+		warn   bool
+	}{
+		{name: "no order by", query: `project = "PROJ" AND (labels = "fullsend")`, want: `(project = "PROJ" AND (labels = "fullsend")) AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "newest change first", query: `project = "PROJ" ORDER BY updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated DESC`, warn: true},
+		{name: "newest change first, lowercase alias and a second key", query: `project = "PROJ" order by updatedDate desc, key`, want: `(project = "PROJ") AND updated >= "-24h" order by updatedDate desc, key`, warn: true},
+		{name: "oldest change first", query: `project = "PROJ" ORDER BY updated ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "updated without a direction", query: `project = "PROJ" ORDER BY updated`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated`, warn: true},
+		{name: "updated without a direction and a second key", query: `project = "PROJ" ORDER BY updatedDate, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedDate, key`, warn: true},
+		{name: "oldest change first and a second key", query: `project = "PROJ" ORDER BY updated ASC, key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated ASC, key`},
+		{name: "a field whose name starts with updated", query: `project = "PROJ" ORDER BY updatedBy DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updatedBy DESC`},
+		{name: "a quoted field name", query: `project = "PROJ" ORDER BY "updated" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" DESC`, warn: true},
+		{name: "a single-quoted alias without a direction", query: `project = "PROJ" ORDER BY 'updatedDate'`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updatedDate'`, warn: true},
+		{name: "a single-quoted field name", query: `project = "PROJ" ORDER BY 'updated' DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY 'updated' DESC`, warn: true},
+		{name: "a quoted alias with no space around it", query: `project = "PROJ" ORDER BY"updatedDate"DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY"updatedDate"DESC`, warn: true},
+		{name: "oldest change first, quoted", query: `project = "PROJ" ORDER BY "updated" ASC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updated" ASC`},
+		{name: "a quoted field whose name starts with updated", query: `project = "PROJ" ORDER BY "updatedBy" DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY "updatedBy" DESC`},
+		{name: "a space before the comma", query: `project = "PROJ" ORDER BY updated , key`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY updated , key`, warn: true},
+		{name: "tabs and newlines between the words", query: "project = \"PROJ\" ORDER\tBY\nupdated\nDESC", want: "(project = \"PROJ\") AND updated >= \"-24h\" ORDER\tBY\nupdated\nDESC", warn: true},
+		{name: "another order", query: `project = "PROJ" ORDER BY created DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY created DESC`},
+		{name: "updated as a later key", query: `project = "PROJ" ORDER BY priority, updated DESC`, want: `(project = "PROJ") AND updated >= "-24h" ORDER BY priority, updated DESC`},
+		{name: "order by inside quotes", query: `summary ~ "order by updated desc"`, want: `(summary ~ "order by updated desc") AND updated >= "-24h" ORDER BY updated ASC`},
+		{name: "only an order by", query: `ORDER BY key`, want: `updated >= "-24h" ORDER BY key`},
+		{name: "longer window", query: `project = "PROJ"`, window: 72 * time.Hour, want: `(project = "PROJ") AND updated >= "-72h" ORDER BY updated ASC`},
+		{name: "part of an hour rounds up", query: `project = "PROJ"`, window: 90 * time.Minute, want: `(project = "PROJ") AND updated >= "-2h" ORDER BY updated ASC`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			p := newTestPoller(newMockClient(), nil, Options{JiraProjects: []string{"PROJ"}, FirstPollBackfillWindow: tc.window})
+			if got := p.windowJQL(tc.query); got != tc.want {
+				t.Errorf("windowJQL() = %q, want %q", got, tc.want)
+			}
+			if got := strings.Contains(logs.String(), "WARNING: the poll query sorts newest change first"); got != tc.warn {
+				t.Errorf("warned = %v, want %v:\n%s", got, tc.warn, logs)
+			}
+		})
+	}
+}
+
+// truncatedSearchClient serves the mock's rows as a search the client cut
+// short at its page cap.
+type truncatedSearchClient struct {
+	*mockClient
+}
+
+func (c truncatedSearchClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
+	issues, err := c.mockClient.SearchIssues(ctx, jql, limit, properties...)
+	if err != nil {
+		return nil, err
+	}
+	return issues, jira.ErrSearchTruncated
+}
+
+// A search cut short at the client's page cap is not silent: the cycle
+// warns, serves the rows it has, and exits normally. A query that sorts
+// newest change first draws its warning once per cycle.
+func TestRunSearchWarnings(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	logs := captureLog(t)
+	mc := newMockClient()
+	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Minute))}
+	addTriageLabel(mc, "PROJ-1", "501", now.Add(-time.Minute))
+	p := newTestPoller(truncatedSearchClient{mc}, &stubMatcher{agents: []string{"triage"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		JQL:          `project = "PROJ" ORDER BY updated DESC`,
+		OutputPath:   filepath.Join(t.TempDir(), "dispatches.json"),
+	})
+
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(p.dispatches) != 1 {
+		t.Errorf("dispatched %d, want the returned row served", len(p.dispatches))
+	}
+	if want := "WARNING: the search stopped after 1 issues with more remaining"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, logs)
+	}
+	if n := strings.Count(logs.String(), "WARNING: the poll query sorts newest change first"); n != 1 {
+		t.Errorf("newest-first warning logged %d times, want once per cycle:\n%s", n, logs)
+	}
+}
+
+// A search that fails before the cycle time limit fails the cycle with the
+// search error rather than being folded into the time-limit warning, and
+// nothing is dispatched or committed, so the next run retries.
+func TestRunSearchFailure(t *testing.T) {
+	logs := captureLog(t)
+	mc := newMockClient()
+	searchErr := errors.New("jira api: 500 internal server error")
+	mc.searchErr = searchErr
+	out := filepath.Join(t.TempDir(), "dispatches.json")
+	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
+		OutputPath:   out,
+	})
+
+	err := p.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "search candidates") {
+		t.Fatalf("Run() error = %v, want the search candidates error", err)
+	}
+	if !errors.Is(err, searchErr) {
+		t.Errorf("Run() error = %v, want it to wrap the search error", err)
+	}
+	if strings.Contains(logs.String(), "cycle time limit") {
+		t.Errorf("search failure logged as a time-limit warning:\n%s", logs)
+	}
+	if len(p.dispatches) != 0 {
+		t.Errorf("dispatched %d, want none after a failed search", len(p.dispatches))
+	}
+	if _, statErr := os.Stat(out); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("dispatch file stat = %v, want no dispatch file after a failed search", statErr)
+	}
+	if len(mc.propertySetCalls) != 0 {
+		t.Errorf("committed checkpoints %v after a failed search", mc.propertySetCalls)
 	}
 }
 
@@ -1689,15 +1961,8 @@ func TestRunMultipleEvents(t *testing.T) {
 
 	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "user1", AccountType: "atlassian"},
-		},
-	}
 	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("99", jira.User{AccountID: "user1", AccountType: "atlassian"}, now.Add(-time.Minute), "ready-for-triage"),
 		{
 			ID:      "100",
 			Created: now.Format("2006-01-02T15:04:05.000-0700"),
@@ -1715,7 +1980,7 @@ func TestRunMultipleEvents(t *testing.T) {
 	dir := t.TempDir()
 	outputPath := filepath.Join(dir, "dispatches.json")
 
-	router := &stubMatcher{agents: []string{"triage"}}
+	router := perLabelMatcher{&stubMatcher{agents: []string{"triage"}}}
 	p := newTestPoller(mc, router, Options{
 		TargetRepo:   "acme/platform",
 		JiraBaseURL:  "https://acme.atlassian.net",
@@ -1737,24 +2002,7 @@ func TestRunMultipleEvents(t *testing.T) {
 	}
 
 	if len(dispatches) < 2 {
-		t.Errorf("expected at least 2 dispatches (comment + label), got %d: %+v", len(dispatches), dispatches)
-	}
-}
-
-func TestSelectRandom(t *testing.T) {
-	issues := make([]jira.Issue, 10)
-	for i := range issues {
-		issues[i] = jira.Issue{Key: "PROJ-" + string(rune('0'+i))}
-	}
-
-	selected := selectRandom(issues, 3)
-	if len(selected) != 3 {
-		t.Errorf("selected %d, want 3", len(selected))
-	}
-
-	all := selectRandom(make([]jira.Issue, 2), 5)
-	if len(all) != 2 {
-		t.Errorf("selected %d, want 2", len(all))
+		t.Errorf("expected at least 2 dispatches (two label adds), got %d: %+v", len(dispatches), dispatches)
 	}
 }
 
@@ -1769,6 +2017,22 @@ func TestDeduplicate(t *testing.T) {
 	unique := deduplicate(events)
 	if len(unique) != 2 {
 		t.Errorf("expected 2 unique events, got %d", len(unique))
+	}
+}
+
+func TestDeduplicateLabelChanges(t *testing.T) {
+	first := JiraEvent{
+		Type: "label_changed", IssueKey: "PROJ-1", UpdatedAt: time.Unix(10, 0),
+		ChangedLabel: "ready-to-code", LabelAction: "added", ChangelogID: "10",
+	}
+	again := first
+	again.ChangelogID = "12"
+
+	// Two copies of one entry count once. A different entry at the same
+	// timestamp is a separate request.
+	got := deduplicate([]JiraEvent{first, first, again})
+	if len(got) != 2 || got[0].ChangelogID != "10" || got[1].ChangelogID != "12" {
+		t.Errorf("deduplicated events = %+v, want entries 10 and 12", got)
 	}
 }
 
@@ -1959,6 +2223,47 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 	// re-flood on cycle two.
 	if !result.maxSeen.Equal(recent) {
 		t.Errorf("maxSeen = %v, want %v (latest activity overall, regardless of backfill window)", result.maxSeen, recent)
+	}
+}
+
+// The window's length is a setting (ADR 0085, Decision item 2). With a
+// 72-hour window, a first poll reads a comment 48 hours old and a lastCheck
+// 48 hours old is kept; a lastCheck older than the window is floored at 72
+// hours. TestWindowJQL covers the search.
+func TestBackfillWindowLength(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	inside := now.Add(-48 * time.Hour)
+	mc := newMockClient()
+	mc.comments["PROJ-1"] = []jira.Comment{
+		{ID: "1", Created: inside.Format(jiraTimeLayout), Author: jira.User{AccountID: "human"}},
+	}
+	p := New(mc, nil, Options{
+		TargetRepo:              "acme/platform",
+		JiraBaseURL:             "https://acme.atlassian.net",
+		JiraProjects:            []string{"PROJ"},
+		FirstPollBackfillWindow: 72 * time.Hour,
+	})
+
+	issue := jira.Issue{ID: "10001", Key: "PROJ-1", Fields: jira.IssueFields{Created: now.Add(-96 * time.Hour).Format(jiraTimeLayout)}}
+	result, err := p.detectChanges(context.Background(), issue, time.Time{})
+	if err != nil {
+		t.Fatalf("detectChanges() error: %v", err)
+	}
+	if len(result.events) != 1 || result.events[0].CommentID != "1" {
+		t.Errorf("first poll events = %+v, want only the comment 48 hours old", result.events)
+	}
+
+	for key, stored := range map[string]time.Time{"PROJ-2": inside, "PROJ-3": now.Add(-96 * time.Hour)} {
+		if err := p.advanceLastCheck(context.Background(), key, stored); err != nil {
+			t.Fatalf("seed lastCheck for %s: %v", key, err)
+		}
+	}
+	if got, err := p.readLastCheck(context.Background(), "PROJ-2"); err != nil || !got.Equal(inside) {
+		t.Errorf("lastCheck inside the window = %v, %v; want %v unchanged", got, err, inside)
+	}
+	floor := now.Add(-72 * time.Hour)
+	if got, err := p.readLastCheck(context.Background(), "PROJ-3"); err != nil || got.Sub(floor).Abs() > time.Minute {
+		t.Errorf("lastCheck before the window = %v, %v; want it floored at about %v", got, err, floor)
 	}
 }
 
@@ -2493,13 +2798,8 @@ func TestRunFirstPoll_NoLockProperty(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "user1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("50001", jira.User{AccountID: "user1", AccountType: "atlassian"}, now, "ready-for-triage"),
 	}
 
 	dir := t.TempDir()
@@ -2647,17 +2947,11 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage check this",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author: jira.User{
-				AccountID:   "group-member-user",
-				AccountType: "atlassian",
-			},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "group-member-user", "ready-for-triage", now),
 	}
+	// Not a first poll, so the label is the issue's only new event.
+	setLastCheck(mc, "PROJ-123", "acme", "platform", now.Add(-30*time.Minute))
 
 	dir := t.TempDir()
 	outputPath := filepath.Join(dir, "dispatches.json")
@@ -2694,8 +2988,8 @@ func TestRunPerActorGroupResolution(t *testing.T) {
 	}
 
 	// The stub matcher produces an agent="triage" record for every event.
-	// Verify at least one dispatch was produced (the comment from
-	// group-member-user). Role verification is done above via
+	// Verify at least one dispatch was produced (the label
+	// group-member-user added). Role verification is done above via
 	// roleMembership; the matcher stub does not carry actor-level payload.
 	var foundTriage bool
 	for _, d := range dispatches {
@@ -2745,13 +3039,8 @@ func TestRunPerActorGroupResolution_HighestPriorityWins(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dual-group-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dual-group-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -2806,13 +3095,8 @@ func TestRunPerActorGroupResolution_DirectPlusGroupPriority(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "dev-and-admin-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "dev-and-admin-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -2861,13 +3145,8 @@ func TestRunPerActorGroupResolution_NoGroupMatch(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "50001",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "outsider-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("50001", "outsider-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -2931,25 +3210,10 @@ func TestRunPerActorGroupResolution_APIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "direct-user", AccountType: "atlassian"},
-		},
-		{
-			ID:      "2",
-			Body:    "/fs-triage go too",
-			Created: now.Add(1 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-fail", AccountType: "atlassian"},
-		},
-		{
-			ID:      "3",
-			Body:    "/fs-triage also go",
-			Created: now.Add(2 * time.Second).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "group-user-ok", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "direct-user", "ready-for-triage", now),
+		authTestLabelAdded("2", "group-user-fail", "ready-for-triage", now.Add(1*time.Second)),
+		authTestLabelAdded("3", "group-user-ok", "ready-for-triage", now.Add(2*time.Second)),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -2998,13 +3262,8 @@ func TestRunPerActorGroupResolution_AllActorsAPIError(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-triage go",
-			Created: now.Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "unknown-user", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		authTestLabelAdded("1", "unknown-user", "ready-for-triage", now),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"triage"}}, Options{
@@ -3037,8 +3296,8 @@ func TestPoller_DispatchesStructuredEventPayload(t *testing.T) {
 		},
 	}
 
-	if err := p.writeDispatches(outputPath); err != nil {
-		t.Fatalf("writeDispatches: %v", err)
+	if err := WriteDispatchFile(outputPath, p.dispatches); err != nil {
+		t.Fatalf("WriteDispatchFile: %v", err)
 	}
 
 	content, err := os.ReadFile(outputPath)

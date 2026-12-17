@@ -41,6 +41,7 @@ jobs:
 
 func populateInstalledRepo(t testing.TB, fc *forge.FakeClient, owner, repo, ref, mintURL, region string) {
 	t.Helper()
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, ref)
 	fc.VariableValues[owner+"/"+repo+"/FULLSEND_MINT_URL"] = mintURL
 	fc.VariableValues[owner+"/"+repo+"/FULLSEND_GCP_REGION"] = region
 	fc.VariableValues[owner+"/"+repo+"/FULLSEND_APP_SET"] = appsetup.DefaultAppSet
@@ -613,7 +614,7 @@ func TestStatus_APIError(t *testing.T) {
 		},
 	}
 
-	fc.Errors["GetRepoVariable"] = fmt.Errorf("API rate limit exceeded")
+	fc.Errors["GetRepoVariableInfo"] = fmt.Errorf("API rate limit exceeded")
 
 	result, err := Status(context.Background(), m, newTestClientFactory(fc), 4, nil)
 	if err != nil {
@@ -1379,6 +1380,7 @@ func TestRequireDeclaredSelections(t *testing.T) {
 
 func TestStatus_DetectsContentDrift_Workflow(t *testing.T) {
 	fc := forge.NewFakeClient()
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "v2.3.0")
 	m := &Manifest{
 		Version:  1,
 		Defaults: testInferenceDefaults(),
@@ -1629,6 +1631,7 @@ func TestStatus_ContentDrift_BranchRef(t *testing.T) {
 	// are the primary signal (the ref string never changes). Verify
 	// that content drift is detected even when the ref matches.
 	fc := forge.NewFakeClient()
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "main")
 	m := &Manifest{
 		Version:  1,
 		Defaults: testInferenceDefaults(),
@@ -1747,6 +1750,7 @@ func TestStatus_NoContentDrift_IndependentInstalledContent(t *testing.T) {
 	// BuildScaffoldFiles for both installed and expected sides, making
 	// them tautological for content-drift verification.
 	fc := forge.NewFakeClient()
+	serveGitHubScaffold(fc, shimOwner+"/"+shimRepo, "v2.3.0")
 	m := &Manifest{
 		Version:  1,
 		Defaults: testInferenceDefaults(),

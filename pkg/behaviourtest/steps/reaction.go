@@ -59,7 +59,7 @@ func givenReactionsEnabled(w *world.World) error {
 // DisableReactionNotifications removes the status_notifications from
 // the enrolled repo's config.yaml. Exported so CleanupScenario can
 // call it during scenario teardown.
-func DisableReactionNotifications(w *world.World) error {
+func DisableReactionNotifications(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
 	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
 	if err != nil {
@@ -74,7 +74,7 @@ func DisableReactionNotifications(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: disable reaction notifications", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: disable reaction notifications", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil

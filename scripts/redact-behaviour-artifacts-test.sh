@@ -128,6 +128,15 @@ ARTIFACT_DIR="${TMPDIR}/artifacts" TEST_CODER_PEM='literal-secret\value' bash "$
 cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
 run_test "redacts-literal-backslash-secret" 'literal-secret\value'
 
+cat >"${TMPDIR}/artifact.log" <<'EOF'
+named tunnel api literal-tunnel-api-value in log
+EOF
+mkdir -p "${TMPDIR}/artifacts"
+cp "${TMPDIR}/artifact.log" "${TMPDIR}/artifacts/artifact.log"
+ARTIFACT_DIR="${TMPDIR}/artifacts" CLOUDFLARE_TUNNEL_API_TOKEN="literal-tunnel-api-value" bash "${REDACT_SCRIPT}" >/dev/null
+cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
+run_test "redacts-cloudflare-tunnel-api-token" "literal-tunnel-api-value" "named tunnel api [REDACTED] in log"
+
 echo "==> Compressed artifact redaction"
 rm -rf "${TMPDIR}/artifacts"
 mkdir -p "${TMPDIR}/artifacts"

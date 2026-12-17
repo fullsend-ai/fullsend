@@ -236,6 +236,7 @@ func CheckOrphanVars(ctx context.Context, client forge.Client,
 	// not required.
 	if cfg.Forge != ForgeGitLab {
 		managedNames[forge.VarTraceSigningKeyID] = true
+		managedNames[forge.VarDispatchSecretCreatedAt] = true
 	}
 	// FULLSEND_DISPATCH_SECRET is auto-provisioned by install/converge
 	// to sign poll state. It is managed, not an orphan, but is
@@ -254,7 +255,7 @@ func CheckOrphanVars(ctx context.Context, client forge.Client,
 		// Install writes the Jira polling credentials (convergeJiraPoll)
 		// outside installSecretsForForge and keeps them while polling is
 		// disabled, so they are managed, not orphans, regardless of the
-		// current tracker.jira.poll.enabled. They stay out of
+		// current Jira discovery setting. They stay out of
 		// requiredSecretsForForge, which would mark installs without Jira
 		// incomplete.
 		for _, name := range jiraManagedSecrets {

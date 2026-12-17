@@ -28,7 +28,12 @@ missed.
 
 ### Which agents handle Jira events
 
-It matches each Jira event against the harness triggers of the agents that
+Jira comments cannot start an agent. If someone adds a label that matches
+only agents they lack permission to start, the poller removes it after it
+advances the issue checkpoint. See
+[ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md).
+
+The poller matches other events against the harness triggers of the agents that
 config makes effective. These are the built-in triage and code agents (review,
 fix, retro and prioritize are never dispatched from Jira) selected by the
 effective `roles:` setting and not disabled by `agents:`: omitting `roles`,
@@ -46,10 +51,10 @@ It reads the Jira site, API gateway, projects, and query only from the
 effective entity-source configuration: the source translated from
 `tracker.jira` (`base_url` and `project` required), which becomes
 `connections.jira` and the `jira` source; or Jira `entity_sources` entries
-with discovery that enabled agents bind (the removed `--jira-url`,
+with discovery enabled, whether or not an agent binds them (the removed `--jira-url`,
 `--jira-project`, and `--jql` flags are rejected). It skips the cycle unless a
 selected source permits discovery (`tracker.jira.poll.enabled` is `true` for
-the translated source).
+the translated source, or `discovery` is not `false` for an explicit source).
 
 ### Authentication
 
@@ -59,8 +64,7 @@ and `FULLSEND_JIRA_CLIENT_SECRET`. Those credentials are used only for the
 default connection, `connections.jira`, declared explicitly or translated from
 `tracker.jira`, after its `base_url` and `api_url` are verified as https URLs
 and its site's cloud ID is looked up without credentials. A source on a Jira
-connection with any other name is refused, and explicit sources are refused
-when enabled agents bind different `entities.source` lists.
+connection with any other name is refused.
 
 ### Dispatch target
 
@@ -73,6 +77,9 @@ GitLab project named by `--project` (full path, nested groups allowed; default
 signed, typed-input dispatch route and Poller credential as the GitLab poller,
 and advances a Jira issue's checkpoint only once its pipelines are created
 ([GitLab runtime](../guides/user/jira-integration.md#gitlab-runtime)).
+
+On GitHub the managed caller uses signed workflow dispatches.
+See [Direct Jira polling](README.md#direct-jira-polling).
 
 ## GitLab webhook fast path
 

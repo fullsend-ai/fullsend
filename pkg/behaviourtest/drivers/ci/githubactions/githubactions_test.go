@@ -1905,7 +1905,7 @@ func TestHarnessPollOnce_SkippedBuiltinJobDoesNotTriggerFailFast(t *testing.T) {
 
 	d := newTestDriver(client)
 	var artifactErrs, runsErrs, lookupErrs pollErrors
-	run, done, err := d.harnessPollOnce(context.Background(), time.Minute, "org", "repo", "fix", after, &artifactErrs, &runsErrs, &lookupErrs)
+	run, done, err := d.harnessPollOnce(context.Background(), time.Minute, "org", "repo", "fix", after, &artifactErrs, &runsErrs, &lookupErrs, nil)
 	require.NoError(t, err)
 	assert.False(t, done, "a skipped built-in job must not fail-fast on a sibling job's failure")
 	assert.Nil(t, run)
@@ -3944,12 +3944,14 @@ func assertAllPollsFailed(t *testing.T, msg, prefix string) {
 	assert.NotEqual(t, "0", m[1], "the wait should have polled at least once")
 }
 
-// TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix covers the #6647
+// TestHarnessTimeoutDiagnostics_ReportsUnexpandedMatrix covers the #6647
 // attempt-2 shape: the Harness dispatch job produced an empty matrix, so
 // the only run after the trigger time concluded "success" with the
 // harness matrix job skipped under its unexpanded name and no artifact
-// was ever uploaded.
-func TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix(t *testing.T) {
+// was ever uploaded. WaitForHarnessAgent now ends early on this shape
+// (settledEmptyMatrix, #10485; see empty_matrix_wait_test.go), so the
+// timeout diagnostics are checked directly.
+func TestHarnessTimeoutDiagnostics_ReportsUnexpandedMatrix(t *testing.T) {
 	t.Parallel()
 
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -3970,9 +3972,7 @@ func TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix(t *testing.T) {
 	}
 
 	d := newTimeoutTestDriver(client)
-	_, err := d.WaitForHarnessAgent(context.Background(), "org", "repo", "local-ping", after)
-	require.Error(t, err)
-	msg := err.Error()
+	msg := d.harnessTimeoutDiagnostics(context.Background(), "org", "repo", "local-ping", after, pollErrors{}, pollErrors{}, pollErrors{})
 	assert.Contains(t, msg, "run 300: status=completed conclusion=success")
 	assert.Contains(t, msg, `harness matrix not expanded (job "dispatch / Harness run (${{ matrix.agent }})" conclusion=skipped): the "dispatch / Harness dispatch" job succeeded with an empty matrix`)
 	assert.Contains(t, msg, "no repository artifacts listed")

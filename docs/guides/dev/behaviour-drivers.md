@@ -2,6 +2,11 @@
 
 Behaviour tests isolate forge-specific code behind drivers so Gherkin scenarios stay portable.
 
+The [platform compatibility page](../../reference/platform-compatibility.md)
+shows which scenarios each driver can run. It is generated from
+`pkg/behaviourtest/platforms.go`, so update that table and run
+`make generate-compat-matrix` when you add or wire a driver.
+
 ## Interfaces
 
 | Interface | Package | Responsibility |
@@ -11,7 +16,7 @@ Behaviour tests isolate forge-specific code behind drivers so Gherkin scenarios 
 | `install.Driver` | `pkg/behaviourtest/drivers/install` | Unified surface: repo allocation/deallocation, mint lifecycle, and suite teardown |
 | `install.Factory` | `pkg/behaviourtest/drivers/install` | `func(install.PoolConfig) (Driver, error)`: builds the one shared `Driver` over the pool orgs; `PoolConfig` carries the pool layout, per-org `TokenFor` and `NewClient`, CLI binary, GCP project, and logger |
 | `install.LeaseDriver` | `pkg/behaviourtest/drivers/install` | A `Driver` that leases `(org, repo)` slots across the pool orgs: `AllocateLease` returns an `install.RepoLease` (org, repo, token, client, mint URL) and `DeallocateLease` releases it. The shared pool driver's name-only `AllocateRepo`/`DeallocateRepo` return an error |
-| `install.LeaseVerifier` | `pkg/behaviourtest/drivers/install` | Optional companion to `LeaseDriver`: `StillOwnsLease(ctx, org, repo)` reports whether the repo under a leased slot name is still this lease's. Scenario cleanup calls it before each name-based mutation and skips the mutation when the answer is no or cannot be determined, so a `LeaseDriver` that does not implement it has all cleanup mutations skipped |
+| `install.LeaseVerifier` | `pkg/behaviourtest/drivers/install` | Optional companion to `LeaseDriver`: `StillOwnsLease(ctx, org, repo)` reports whether the repo under a leased slot name is still this lease's. The check is installed when the scenario acquires its leased repository (`givenEnrolledTestRepository`) and reinstalled by the After hook for cleanup, and guards the step-time and cleanup name-based mutations routed through `mutationCtx`/`commitVerified` (step-time `CommitFile` calls that pass a plain context are not guarded): a guarded step-time write fails and cleanup skips the mutation when the answer is no or cannot be determined, so a `LeaseDriver` that does not implement it now fails guarded step-time writes (the scenario fails), not just skips its cleanup mutations |
 | `install.SuiteBootstrap` | `pkg/behaviourtest/drivers/install` | Optional `Driver` interface that supplies what the suite runner needs before scenarios start: `DefaultConcurrency()` (godog workers when `GODOG_CONCURRENCY` is unset), `Describe()` (the suite log line), and `DefaultOrg(ctx)` (an `install.OrgAccess` with the org, token and client the template `World` uses until a lease). The runner gets it through `install.BootstrapFor(driver)` and never reads a pool layout or calls `TokenFor` itself. A driver without it falls back to `Capacity()` concurrency and no default org |
 
 v1 reference implementations:
@@ -56,7 +61,7 @@ Any other `ENVIRONMENT` value fails at suite startup; it never falls back to a G
 
 Each factory returns the same shared slot driver (`composed.go`), which owns the full lifecycle:
 
-1. Leases `(org, test-repo-NN)` slots across the pool orgs through the slot allocator (`slotpool.go`). A claim creates the slot repo, and an existing repo is another holder's and is never touched. The allocator also holds each org's shared `e2e-lock` and runs the repo-slot GC.
+1. Leases `(org, test-repo-NN)` slots across the pool orgs through the slot allocator (`slotpool.go`). A claim creates the slot repo, and an existing repo is another holder's and is never touched. The allocator also runs the repo-slot GC.
 2. On the first lease in any org of a mint group, deploys the group's mint (RepoPoolCFMintPreviews: public CF Worker preview; RepoPoolCFMintStage: durable Worker with custom domain; RepoPoolExternalMint: pre-configured URL, one group of every org). The orgs of the group share that deployment, its URL and its teardown. On each org's first lease the driver also creates that org's ensurer with the org's installation token and its group's mint URL.
 3. Installs fullsend into each claimed repo (concurrent-safe via singleflight). The ensurer never creates, deletes or resets the slot repo. The allocator's release deletes the repo, checking it is still the lease's, so the next lessee cannot inherit leftover state.
 4. Implements `install.LeaseDriver` (`AllocateLease` / `DeallocateLease`) and `install.LeaseVerifier` (`StillOwnsLease`, which scenario cleanup needs to mutate anything) plus `Finalize` / `Capacity`. The name-only `AllocateRepo` / `DeallocateRepo` return an error.

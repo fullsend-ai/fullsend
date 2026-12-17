@@ -42,6 +42,8 @@ type sandboxExecFunc func(sandboxName, cmd string, timeout time.Duration) (stdou
 
 type sandboxUploadFunc func(sandboxName, localPath, remotePath string) error
 
+type sandboxUploadDirsFunc func(sandboxName, remoteRoot string, dirs []sandbox.NamedDir) error
+
 type writeBehaviourResultsFunc func(sandboxName string, results BehaviourResults) error
 
 // hostGitFunc runs git with args in dir on the runner (the host running the
@@ -92,12 +94,13 @@ type BehaviourResults struct {
 }
 
 // DummyRuntime executes scripted operations in the real OpenShell sandbox.
-// ExecFn, UploadFn, WriteResultsFn, and HostGitFn are optional test
-// overrides; production uses sandbox.Exec, sandbox.Upload,
-// writeBehaviourResults, and runHostGit.
+// ExecFn, UploadFn, UploadDirsFn, WriteResultsFn, and HostGitFn are
+// optional test overrides; production uses sandbox.Exec, sandbox.Upload,
+// sandbox.UploadDirs, writeBehaviourResults, and runHostGit.
 type DummyRuntime struct {
 	ExecFn         sandboxExecFunc
 	UploadFn       sandboxUploadFunc
+	UploadDirsFn   sandboxUploadDirsFunc
 	WriteResultsFn writeBehaviourResultsFunc
 	HostGitFn      hostGitFunc
 
@@ -204,6 +207,13 @@ func (r DummyRuntime) uploadFn() sandboxUploadFunc {
 	return sandbox.Upload
 }
 
+func (r DummyRuntime) uploadDirsFn() sandboxUploadDirsFunc {
+	if r.UploadDirsFn != nil {
+		return r.UploadDirsFn
+	}
+	return sandbox.UploadDirs
+}
+
 func (r DummyRuntime) writeResultsFn() writeBehaviourResultsFunc {
 	if r.WriteResultsFn != nil {
 		return r.WriteResultsFn
@@ -244,7 +254,7 @@ func (r DummyRuntime) Bootstrap(input BootstrapInput) error {
 	}
 	// Stage the harness skills like the agent runtimes do, so behaviour
 	// scenarios can inspect the staged (override-merged) tree (#6158).
-	return uploadHarnessSkillsWith(r.uploadFn(), sandboxName, r.ConfigDir()+"/skills", input.SkillDirs())
+	return uploadHarnessSkillsWith(r.uploadDirsFn(), sandboxName, r.ConfigDir()+"/skills", input.SkillDirs())
 }
 
 func (r DummyRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printer, _ time.Time, _ *RunMetrics) (int, error) {

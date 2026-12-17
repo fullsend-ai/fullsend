@@ -264,7 +264,7 @@ func waitForDispatchRun(w *world.World) (*forge.WorkflowRun, error) {
 	return nil, fmt.Errorf("waiting for dispatch workflow (issue_comment): %w", retryErr)
 }
 
-func disableOwnersAuth(w *world.World) error {
+func disableOwnersAuth(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
 	cfgData, err := w.SCM.GetFileContent(context.Background(),
 		w.Org, w.RepoName, cfgPath)
@@ -280,14 +280,14 @@ func disableOwnersAuth(w *world.World) error {
 	if err != nil {
 		return err
 	}
-	if err := commitVerified(w, cfgPath, "behaviour: disable OWNERS authorization", merged); err != nil {
+	if err := commitVerified(ctx, w, cfgPath, "behaviour: disable OWNERS authorization", merged); err != nil {
 		return fmt.Errorf("updating config: %w", err)
 	}
 	return nil
 }
 
-func cleanupOwnersAuth(w *world.World) {
-	ctx := mutationCtx(w)
+func cleanupOwnersAuth(ctx context.Context, w *world.World) {
+	mctx := mutationCtx(ctx, w)
 	owner := w.Org
 	repo := w.RepoName
 
@@ -295,18 +295,18 @@ func cleanupOwnersAuth(w *world.World) {
 		desc string
 		fn   func() error
 	}{
-		{"disable OWNERS auth", func() error { return disableOwnersAuth(w) }},
+		{"disable OWNERS auth", func() error { return disableOwnersAuth(ctx, w) }},
 		{"clear OWNERS file", func() error {
-			return w.SCM.CommitFile(ctx, owner, repo, "OWNERS",
+			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS",
 				"behaviour: clear OWNERS file", []byte("approvers: []\nreviewers: []\n"))
 		}},
 		{"clear OWNERS_ALIASES file", func() error {
-			return w.SCM.CommitFile(ctx, owner, repo, "OWNERS_ALIASES",
+			return w.SCM.CommitFile(mctx, owner, repo, "OWNERS_ALIASES",
 				"behaviour: clear OWNERS_ALIASES file", []byte("aliases: {}\n"))
 		}},
 	}
 	for _, st := range steps {
-		if err := guardedCleanupRetry(w, st.desc, st.fn); err != nil {
+		if err := guardedCleanupRetry(ctx, w, st.desc, st.fn); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", st.desc, err)
 		}
 	}

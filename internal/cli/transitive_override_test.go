@@ -70,7 +70,7 @@ func TestLockDirectOverridesSurviveTransitiveDup(t *testing.T) {
 			h, err := harness.Load(filepath.Join(dir, "harness", "code.yaml"))
 			require.NoError(t, err)
 			require.NoError(t, h.ResolveRelativeTo(dir))
-			_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, nil, false, printer)
+			_, err = resolveFromLock(h, entry, "fullsend lock --update", dir, nil, false, true, printer)
 			require.NoError(t, err)
 
 			var bEntries []harness.SkillEntry
@@ -137,7 +137,7 @@ func TestResolveFromLock_URLOverrideSurvivesTransitiveDup(t *testing.T) {
 				AllowedRemoteResources: []string{"https://github.com/test-org/", "https://example.com/"},
 			}
 
-			_, err = resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+			_, err = resolveFromLock(h, &lock.HarnessLock{Dependencies: deps}, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			var bEntries []harness.SkillEntry
@@ -155,8 +155,8 @@ func TestResolveFromLock_URLOverrideSurvivesTransitiveDup(t *testing.T) {
 	}
 }
 
-// TestResolveFromLock_OverridesWithoutLockEntry: a direct URL skill with
-// overrides that the lock does not cover fails instead of dropping them.
+// TestResolveFromLock_OverridesWithoutLockEntry: a direct URL skill the
+// lock does not cover fails instead of dropping it.
 func TestResolveFromLock_OverridesWithoutLockEntry(t *testing.T) {
 	h := &harness.Harness{
 		Agent: "agents/code.md",
@@ -166,42 +166,58 @@ func TestResolveFromLock_OverridesWithoutLockEntry(t *testing.T) {
 		}},
 		AllowedRemoteResources: []string{"https://github.com/test-org/"},
 	}
-	_, err := resolveFromLock(h, &lock.HarnessLock{}, "fullsend lock --update", t.TempDir(), nil, false, ui.New(io.Discard))
+	_, err := resolveFromLock(h, &lock.HarnessLock{}, "fullsend lock --update", t.TempDir(), nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "skills[0]: file overrides cannot be applied")
+	assert.Contains(t, err.Error(), "skills[0]")
+	assert.Contains(t, err.Error(), "has no entry in the lock file")
 }
 
-// TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged: when the
-// duplicate-override merge fails after other mutations were applied, the
-// harness is restored so the caller can fall back to network resolution.
-func TestResolveFromLock_OverrideMergeFailureLeavesHarnessUnchanged(t *testing.T) {
+// TestResolveFromLock_SkillLockedOnlyUnderPolicyFailsBeforeMutations: a
+// skills URL the lock records only under another kind of field (here
+// policy) is a cross-role reuse replay cannot rebuild — the lock keys
+// entries by URL, so the first field wins and replay would resolve the
+// policy but silently drop the skill. The list-entry guard refuses it
+// before any mutation, the agent included, naming the field, the URL and
+// the recorded role, leaving the harness equal to its input so the caller
+// falls back to normal resolution. (The restore-after-mutation contract is
+// covered by TestResolveFromLock_OverrideConflictRestoresReplayedValues.)
+func TestResolveFromLock_SkillLockedOnlyUnderPolicyFailsBeforeMutations(t *testing.T) {
 	const agentURL = "https://github.com/test-org/test-repo/blob/main/agents/code.md"
-	const skillURL = "https://github.com/test-org/test-repo/tree/main/skills/b#sha256=abc"
+	const skillURL = "https://github.com/test-org/test-repo/blob/main/skills/b.md"
 	agentContent := []byte("agent")
 	agentHash := fetch.ComputeSHA256(agentContent)
+	skillContent := []byte("# Skill B")
+	skillHash := fetch.ComputeSHA256(skillContent)
 
 	root := t.TempDir()
 	require.NoError(t, fetch.CachePut(root, agentURL, agentContent))
+	require.NoError(t, fetch.CachePut(root, skillURL, skillContent))
 
-	h := &harness.Harness{
-		Agent: agentURL,
-		Skills: []harness.SkillEntry{{
-			Source:    skillURL,
-			Overrides: map[string]*string{"sub-agents/x.md": nil},
-		}},
-		AllowedRemoteResources: []string{"https://github.com/test-org/"},
+	newHarness := func() *harness.Harness {
+		return &harness.Harness{
+			Agent: agentURL,
+			Skills: []harness.SkillEntry{{
+				Source:    skillURL + "#sha256=" + skillHash,
+				Overrides: map[string]*string{"sub-agents/x.md": nil},
+			}},
+			AllowedRemoteResources: []string{"https://github.com/test-org/"},
+		}
 	}
+	// The skill URL is locked under policy, not under a skills[N] slot, so
+	// replay cannot rebuild it as a skill: the guard refuses instead of
+	// dropping the override-carrying skill after resolving the agent.
 	lockEntry := &lock.HarnessLock{Dependencies: []lock.DependencyEntry{
 		{Field: "agent", URL: agentURL, SHA256: agentHash},
+		{Field: "policy", URL: skillURL, SHA256: skillHash},
 	}}
 
-	_, err := resolveFromLock(h, lockEntry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	h := newHarness()
+	_, err := resolveFromLock(h, lockEntry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "skills[0]: file overrides cannot be applied")
-	assert.Equal(t, agentURL, h.Agent, "agent must be restored after a merge failure")
-	require.Len(t, h.Skills, 1)
-	assert.Equal(t, skillURL, h.Skills[0].Source)
-	assert.Equal(t, map[string]*string{"sub-agents/x.md": nil}, h.Skills[0].Overrides)
+	assert.Contains(t, err.Error(), "skills[0]")
+	assert.Contains(t, err.Error(), skillURL)
+	assert.Contains(t, err.Error(), "policy")
+	assert.Equal(t, newHarness(), h, "harness must equal its input so run falls back to normal resolution")
 }
 
 // TestResolveFromLock_OverrideConflictRestoresReplayedValues: two direct
@@ -245,7 +261,7 @@ func TestResolveFromLock_OverrideConflictRestoresReplayedValues(t *testing.T) {
 	}}
 
 	h := newHarness()
-	_, err = resolveFromLock(h, lockEntry, "fullsend lock --update", root, nil, false, ui.New(io.Discard))
+	_, err = resolveFromLock(h, lockEntry, "fullsend lock --update", root, nil, false, true, ui.New(io.Discard))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `override for "sub-agents/x.md" is also set by another entry`)
 	assert.Equal(t, newHarness(), h)

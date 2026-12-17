@@ -192,7 +192,10 @@ func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage 
 }
 
 // jiraDispatchRecord builds a dispatch record the way the jira-poll CEL
-// matcher does, from the normative Jira example retargeted at projectPath.
+// matcher does, from the normative Jira comment example retargeted at
+// projectPath. The matcher itself returns no record for a Jira comment
+// (ADR 0096); these tests need only a valid record for the GitLab record
+// dispatcher.
 func jiraDispatchRecord(t *testing.T, projectPath string) jirapoll.DispatchRecord {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))

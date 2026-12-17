@@ -85,13 +85,13 @@ comment_body() {
     "${MARKER}" \
     "Thank you for your interest in contributing to fullsend, @${author}." \
     '' \
-    'This project uses a **vouch system** for first-time contributors. Before submitting a pull request, you need to be vouched by a maintainer.' \
+    'This project uses a **vouch system** for first-time contributors. Before submitting a pull request, you need to be vouched by a writer or a maintainer.' \
     '' \
     '**To get vouched:**' \
     '1. Open a [Vouch Request](https://github.com/fullsend-ai/fullsend/discussions/new?category=vouch-request) discussion.' \
     '2. Describe what you want to change and why.' \
     '3. Write in your own words — do not have an AI generate the request.' \
-    '4. A maintainer will comment `/vouch` if approved.' \
+    '4. A writer or a maintainer will comment `/vouch` if approved.' \
     '5. Once vouched, open a new PR (preferred) or reopen this one.' \
     '' \
     'See [CONTRIBUTING.md](https://github.com/fullsend-ai/fullsend/blob/main/CONTRIBUTING.md#first-time-contributors) for details.'
