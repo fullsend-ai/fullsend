@@ -809,33 +809,54 @@ func TestRunAgent_RemovedResultWithoutValidation(t *testing.T) {
 	if !ok {
 		t.Fatal("missing split private key marker")
 	}
-	useFakeOpenshellRepoDownloadWithOutput(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/",
-		"/sandbox/workspace/output/result.json", string(marker))
-	posted := filepath.Join(t.TempDir(), "posted")
-	dir := writeValidationLoopFullsendDir(t, passingValidationScript, "#!/bin/sh\n: > "+shellQuoteForTest(posted)+"\n", 1, "")
-	enableValidationLoopSecurity(t, dir)
-	harnessPath := filepath.Join(dir, "harness", "code.yaml")
-	h, err := os.ReadFile(harnessPath)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	harness, _, found := strings.Cut(string(h), "validation_loop:\n")
-	if !found {
-		t.Fatal("validation loop fixture has no validation_loop section")
-	}
-	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
-	if !errors.Is(err, errOutputScanRemovedResult) {
-		t.Fatalf("error = %v; want cause %v", err, errOutputScanRemovedResult)
-	}
-	if !strings.Contains(out, "Skipping post-script: the output scan removed the result file") {
-		t.Errorf("got %q; missing substring %q", out, "Skipping post-script: the output scan removed the result file")
-	}
-	if _, err := os.Stat(posted); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("stat %s: expected no file, got %v", posted, err)
+	for _, tc := range []struct {
+		name, result string
+		wantErr      error
+	}{
+		{name: "valid result posts", result: `{"ok":true}`},
+		{name: "removed result does not post", result: string(marker), wantErr: errOutputScanRemovedResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeOpenshellRepoDownloadWithOutput(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/",
+				"/sandbox/workspace/output/result.json", tc.result)
+			dir := t.TempDir()
+			posted := filepath.Join(dir, "posted")
+			writePolicyFixture(t, dir)
+			writeTestFiles(t, dir, map[string]string{
+				"agents/code.md":                  "You are a coding agent.",
+				"behaviour/current-scenario.yaml": "ops:\n  - op: wait\n    args: '1'\n",
+				"config.yaml":                     "runtime: dummy\nagents:\n  - harness/code.yaml\n",
+				"harness/code.yaml": `agent: agents/code.md
+role: test
+policy: policies/base.yaml
+security:
+  enabled: true
+post_script: scripts/post.sh
+`,
+				"scripts/post.sh": "#!/bin/sh\n: > " + shellQuoteForTest(posted) + "\n",
+			})
+			if err := os.Chmod(filepath.Join(dir, "scripts", "post.sh"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runValidationLoopAgent(t, dir, t.TempDir(), repo)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("run error = %v; want %v\n%s", err, tc.wantErr, out)
+			}
+			_, statErr := os.Stat(posted)
+			if tc.wantErr == nil {
+				if statErr != nil {
+					t.Errorf("valid result did not run the configured post-script: %v", statErr)
+				}
+				return
+			}
+			const skipMessage = "Skipping post-script: the output scan removed the result file"
+			if !strings.Contains(out, skipMessage) {
+				t.Errorf("got %q; missing substring %q", out, skipMessage)
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("stat %s: expected no file, got %v", posted, statErr)
+			}
+		})
 	}
 }
 

@@ -349,8 +349,8 @@ artifacts:
   Add `fullsend-artifact/` to your `.gitignore` next to `output/`.
 - **GitHub Actions `version` input.** If your workflow pins the fullsend CLI
   through the fullsend action's `version` input, set it to this release or
-  later. An older CLI has no `prepare-artifacts` command, so the run uploads no
-  run artifact and logs the "predates prepare-artifacts" warning.
+  later. A CLI that lacks `prepare-artifacts --scan-snapshot-dir` logs a
+  warning and skips all run-artifact uploads.
 - **GitLab jobs killed mid-run.** The artifact is prepared at the end of the
   job script. A job that is cancelled or times out before then uploads no
   run artifact.
@@ -432,3 +432,8 @@ private directory for each invocation, pass it to `fullsend run` as
 `fullsend prepare-artifacts --scan-snapshot-dir`. Do not omit the flag to
 support older CLIs: an `all` request without it stages live output without
 requiring a scan.
+
+If you roll back only the CLI pin to a version without the flag, the newer
+wrapper skips artifact uploads. If you also roll back the action or scaffold,
+verify what the older wrapper and CLI upload before re-enabling uploads. The
+older pair may upload live output instead of the post-scan snapshot.

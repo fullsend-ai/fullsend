@@ -402,9 +402,8 @@ func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
 		{name: "complete snapshot", level: "all", want: "all", cleared: true, identified: true},
 		{name: "missing snapshot without a current run", level: "all"},
 		{name: "explicitly empty snapshot flag", level: "all", identified: true, emptyFlag: true},
-		{name: "security disabled", level: "all", want: "metadata", identified: true},
-		{name: "early return", level: "all", want: "metadata", identified: true},
-		{name: "uncontained scan", level: "all", want: "metadata", identified: true},
+		// Preparation sees the run identity and snapshot, not why capture was skipped.
+		{name: "identified run without captured snapshot", level: "all", want: "metadata", identified: true},
 		{name: "metadata needs no snapshot", level: "metadata", want: "metadata"},
 		{name: "none needs no snapshot", level: "none", want: "none"},
 	} {
