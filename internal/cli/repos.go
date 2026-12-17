@@ -426,6 +426,14 @@ type reposInstallConfig struct {
 	// only the repositories whose effective configuration differs from it
 	// (#10532). A one-run control: never persisted.
 	changedFrom string
+	// changedForgejo holds the qualified forgejo:<alias>/<owner>/<repo>
+	// selectors --changed-from selected, and changedSelected marks that the
+	// selection was made by it. repoFilter then holds only the bare
+	// github/gitlab names, which are not re-read as Forgejo selectors: the
+	// same path may also be declared on a Forgejo instance, and the caller
+	// supplied no ambiguous selector. Set by selectChangedRepos only.
+	changedForgejo  []string
+	changedSelected bool
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -645,6 +653,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
   fullsend repos install --changed-from /tmp/repos.before.yaml`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("changed-from") && opts.changedFrom == "" {
+				return fmt.Errorf("--changed-from requires a path to an older repos.yaml; an empty value would select every declared repository")
+			}
 			opts.repoFilter = args
 			opts.gitlabToken = getGitLabToken(cmd)
 			secrets := append([]string{opts.gitlabToken, opts.openAIAPIKey, opts.jiraToken, opts.jiraClientSecret}, roleTokenValues(opts.gitlabRoleTokens)...)
@@ -801,9 +812,24 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// undeclared selector fails before any credential lookup or write.
 	// The Forgejo lifecycle then resolves every selected instance's token
 	// before its first write and never contacts an unselected instance.
-	sel, err := manifest.SplitForgejoSelectors(opts.repoFilter)
-	if err != nil {
-		return err
+	var sel repos.ForgejoSelection
+	if opts.changedSelected {
+		// The changed selection is forge-aware already: qualified Forgejo
+		// selectors name one instance each, and the bare names are
+		// github/gitlab repositories.
+		if len(opts.changedForgejo) > 0 {
+			sel, err = manifest.SplitForgejoSelectors(opts.changedForgejo)
+			if err != nil {
+				return err
+			}
+		}
+		sel.Rest = opts.repoFilter
+		sel.RunOthers = len(sel.Rest) > 0
+	} else {
+		sel, err = manifest.SplitForgejoSelectors(opts.repoFilter)
+		if err != nil {
+			return err
+		}
 	}
 	installForgejo := func() error {
 		if len(sel.Targets) == 0 {
@@ -2155,7 +2181,16 @@ func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest 
 	printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
 		len(selected), opts.changedFrom, strings.Join(selected, ", ")))
 	narrowed := *opts
-	narrowed.repoFilter = selected
+	narrowed.repoFilter = nil
+	narrowed.changedForgejo = nil
+	narrowed.changedSelected = true
+	for _, name := range selected {
+		if strings.HasPrefix(name, repos.ForgejoSelectorPrefix) {
+			narrowed.changedForgejo = append(narrowed.changedForgejo, name)
+		} else {
+			narrowed.repoFilter = append(narrowed.repoFilter, name)
+		}
+	}
 	return &narrowed, nil
 }
 

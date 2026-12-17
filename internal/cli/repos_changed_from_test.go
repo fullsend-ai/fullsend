@@ -235,3 +235,66 @@ func TestRunReposInstall_ChangedFromRejectsUnmatchedGlobSelector(t *testing.T) {
 		})
 	}
 }
+
+func TestReposInstallCmd_ChangedFromRejectsEmptyValue(t *testing.T) {
+	for _, args := range [][]string{{"--changed-from="}, {"--changed-from", ""}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			cmd := newReposInstallCmd()
+			cmd.SilenceUsage = true
+			cmd.SilenceErrors = true
+			cmd.SetContext(context.Background())
+			cmd.SetArgs(append([]string{"--manifest", filepath.Join(t.TempDir(), "missing.yaml")}, args...))
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--changed-from requires a path")
+			assert.NotContains(t, err.Error(), "loading manifest", "rejected before the manifest is read")
+		})
+	}
+}
+
+// A repository path declared on github and on a Forgejo instance is valid
+// for ordinary install. --changed-from must not turn the changed github
+// repository into a bare selector that the Forgejo declaration makes
+// ambiguous, and must not touch the unchanged Forgejo repository.
+func TestRunReposInstall_ChangedFromSamePathOnGitHubAndForgejo(t *testing.T) {
+	home := newForgejoServer(t, "")
+	manifestYAML := func(githubConfig string) string {
+		return `version: 1
+defaults:
+  vendor: true
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: org/lib
+` + githubConfig + `forgejo:
+  instances:
+    - alias: home
+      url: ` + home.url() + `
+      repos:
+        - name: org/lib
+`
+	}
+	beforePath, afterPath := writeChangedFromManifests(t, manifestYAML(""), manifestYAML("      config:\n        kill_switch: true\n"))
+	fc := newInstallFakeClient("org/lib")
+	var err error
+	out := captureStdout(t, func() {
+		err = runReposInstall(context.Background(), &reposInstallConfig{
+			manifest:               afterPath,
+			changedFrom:            beforePath,
+			direct:                 true,
+			concurrency:            4,
+			inferenceProject:       "inf-proj",
+			inferenceProjectNumber: "123456789",
+			testClient:             fc,
+			testForgejo:            forgejoEnv(map[string]string{}),
+		})
+	})
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "Selected 1 repositories whose configuration changed since "+beforePath+": org/lib")
+	assert.Contains(t, out, "[org/lib]")
+	assert.Zero(t, home.writes, "the unchanged Forgejo repository is not installed")
+	assert.Empty(t, home.auth, "the unchanged Forgejo instance is not contacted")
+}
