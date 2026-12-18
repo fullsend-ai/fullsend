@@ -170,21 +170,29 @@ func listTreeWithoutLink(tree []string) []string {
 	return slices.DeleteFunc(slices.Clone(tree), func(path string) bool { return path == testRunDir+"/link.json" })
 }
 
-func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
-	// Keep this test nonparallel: it captures the process's stderr.
-	stderr := func(stage func() error) string {
-		t.Helper()
-		f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
-		require.NoError(t, err)
-		defer f.Close()
-		previous := os.Stderr
-		os.Stderr = f
-		defer func() { os.Stderr = previous }()
-		require.NoError(t, stage())
-		got, err := os.ReadFile(f.Name())
-		require.NoError(t, err)
-		return string(got)
+// captureStagingStderr must only be used in nonparallel tests: it temporarily
+// replaces the process's stderr while staging runs synchronously.
+func captureStagingStderr(t *testing.T, stage func() error) string {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer f.Close()
+	previous := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = previous }()
+	if err := stage(); err != nil {
+		t.Fatalf("staging failed: %v", err)
+	}
+	got, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(got)
+}
+
+func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
 	out, dest, snapshot := t.TempDir(), t.TempDir(), newSnapshotTestDir(t)
 	run := filepath.Join(out, testRunDir)
 	writeTree(t, run, map[string]string{"notes.txt": "fixture"})
@@ -194,12 +202,12 @@ func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
 	require.NoError(t, os.Symlink(other, filepath.Join(run, "linked-dir")))
 	const warning = "fullsend: skipping symlinks when staging artifacts\n"
 	wantFiles := []string{testRunDir + "/notes.txt"}
-	assert.Equal(t, warning, stderr(func() error { return Prepare(out, dest, "all") }))
+	assert.Equal(t, warning, captureStagingStderr(t, func() error { return Prepare(out, dest, "all") }))
 	assert.Equal(t, wantFiles, listTree(t, dest))
 
 	require.NoError(t, RecordSnapshotRun(snapshot, run))
-	assert.Equal(t, warning, stderr(func() error { return CaptureScanSnapshot(snapshot, run) }))
-	assert.Empty(t, stderr(func() error { return PrepareScanSnapshot(out, dest, snapshot) }))
+	assert.Equal(t, warning, captureStagingStderr(t, func() error { return CaptureScanSnapshot(snapshot, run) }))
+	assert.Empty(t, captureStagingStderr(t, func() error { return PrepareScanSnapshot(out, dest, snapshot) }))
 	assert.Equal(t, wantFiles, listTree(t, dest))
 }
 
