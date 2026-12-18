@@ -16,7 +16,7 @@ import (
 var openCodeHookAdapter []byte
 
 const openCodeHookConfigEnv = "FULLSEND_OPENCODE_HOOK_CONFIG"
-const openCodeHookRuntimeVersion = "1.19.1"
+const openCodeHookRuntimeVersion = "1.19.6"
 
 // openCodeSDKDir is image-owned so an earlier sandbox iteration cannot replace
 // the SDK that OpenCode loads before the hook plugin can enforce policy.

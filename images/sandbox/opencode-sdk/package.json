@@ -2,6 +2,6 @@
   "name": "fullsend-opencode-sdk",
   "private": true,
   "dependencies": {
-    "@opencode-ai/plugin": "1.19.1"
+    "@opencode-ai/plugin": "1.19.6"
   }
 }
