@@ -41,12 +41,12 @@ jobs:
       - name: Compare the record with the batch
         env:
           RECORD: ${{ toJSON(matrix) }}
-          DIGESTS: ${{ inputs.digests }}
+          DIGEST: ${{ fromJSON(inputs.digests)[strategy.job-index] }}
           INDEX: ${{ strategy.job-index }}
         run: |
           set -euo pipefail
           digest=$(printf '%s' "${RECORD}" | .github/scripts/jira-poll-record-digest.sh)
-          if ! jq -e --arg digest "${digest}" --argjson index "${INDEX}" '.[$index] == $digest' <<<"${DIGESTS}" > /dev/null; then
+          if [[ "${digest}" != "${DIGEST}" ]]; then
             echo "::error::record ${INDEX} (${digest}) is not record ${INDEX} of the batch"
             exit 1
           fi
