@@ -23,11 +23,21 @@ Follow these steps in order.
 
 ### 1. Confirm the branch
 
-Releases should be cut from `main`. Verify you are on `main` and up to date:
+Releases should be cut from `main`. Verify you are on `main` and up to
+date. Record the current commit as `<old-head>` first, then compare the
+skill's files after updating:
 
 ```
+git rev-parse HEAD
 git checkout main && git pull --tags --force
+git diff --stat <old-head> HEAD -- skills/cutting-releases/
 ```
+
+If the diff is not empty, updating the checkout changed this skill, and
+the copy you are following is stale. Stop, re-read this file,
+[pre-flight.md](pre-flight.md) and [post-flight.md](post-flight.md),
+and start the skill again from the top, including the pre-flight
+audit. Do nothing else first. If the diff is empty, continue.
 
 ### 2. Determine the version
 
