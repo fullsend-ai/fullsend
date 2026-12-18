@@ -820,8 +820,12 @@ outdated. They collapse, and a reader can still expand them.
 - `<!-- fullsend:risk-assessment -->`
 
 Minimizing is best effort: if it fails, the earlier comments stay
-expanded. GitLab and Jira cannot minimize comments, and other markers
-never minimize anything.
+expanded. Other markers never minimize anything.
+
+GitLab cannot minimize comments. There, the earlier comments are edited
+instead: their text moves into a collapsed section that links to the new
+comment, and the hidden marker stays at the top. Jira comments stay as
+they are.
 
 ```bash
 echo "Triage complete. See PR #99." | fullsend issues post-comment \
@@ -880,8 +884,8 @@ root; otherwise exit code `12`).
 The marker, `--only-if-exists`, and `--dry-run` work as they do on an
 issue. Each run appends a new note with the marker embedded as a hidden
 HTML comment. `--only-if-exists` looks only at notes on the merge request
-itself, not on an issue with the same number. GitLab cannot minimize
-notes, so earlier notes stay visible.
+itself, not on an issue with the same number. Earlier notes with an
+agent result marker are folded by editing them, as on an issue.
 
 These targets fail before anything is written:
 
