@@ -46,8 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           digest=$(printf '%s' "${RECORD}" | .github/scripts/jira-poll-record-digest.sh)
-          if [[ "${digest}" != "${DIGEST}" ]]; then
-            echo "::error::record ${INDEX} (${digest}) is not record ${INDEX} of the batch"
+          if [[ -z "${DIGEST}" ]] || [[ "${digest}" != "${DIGEST}" ]]; then
+            echo "::error::record ${INDEX} (${digest}) is not record ${INDEX} of the batch (expected ${DIGEST})"
             exit 1
           fi
           echo "Record ${INDEX} arrived unchanged (${digest})."
