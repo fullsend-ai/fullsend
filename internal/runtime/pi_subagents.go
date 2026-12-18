@@ -17,12 +17,13 @@ import (
 // folds on every Agent-enabled iteration, dispatching or not, so the
 // parent's entry is always in the breakdown (see foldPiSubagentUsage).
 //
-// The fold covers exactly the fields a per-model entry has: input,
-// output, cache-creation and cache-read tokens, and cost. Reasoning
-// tokens are not among them — RunMetrics carries a run-level
-// ReasoningTokens with no ModelUsage counterpart — so the
+// The per-model breakdown covers exactly the fields a per-model entry
+// has: input, output, cache-creation and cache-read tokens, and cost.
+// Child reasoning tokens go to the run-level ReasoningTokens only —
+// ModelUsage has no reasoning counterpart — so the
 // breakdown-sums-to-the-totals invariant is about those five and not
-// about every number in metrics.json.
+// about every number in metrics.json. Reasoning is not added to output:
+// pi counts it inside output already (see token_semantics.go).
 
 // piSubagentUnknownModel keys a usage record that carries no model spec:
 // the line has a seq and a usage object but its "model" is empty or
@@ -39,6 +40,7 @@ type piSubagentUsageRecord struct {
 		Output     int     `json:"output"`
 		CacheRead  int     `json:"cacheRead"`
 		CacheWrite int     `json:"cacheWrite"`
+		Reasoning  int     `json:"reasoning"`
 		Cost       float64 `json:"cost"`
 	} `json:"usage"`
 }
@@ -129,6 +131,7 @@ func foldPiSubagentUsage(data []byte, parentSpec string, m *RunMetrics) (folded,
 		m.CacheCreationInputTokens += u.CacheCreationInputTokens
 		m.CacheReadInputTokens += u.CacheReadInputTokens
 		m.TotalCostUSD += u.CostUSD
+		m.ReasoningTokens += nonNegative(rec.Usage.Reasoning)
 	}
 	m.PerModelUsage = per
 	return len(records), skipped
