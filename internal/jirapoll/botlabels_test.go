@@ -206,11 +206,11 @@ func TestRunAuth_SelfAuthoredEventsBesideLabelAddsFiltered(t *testing.T) {
 	}
 }
 
-// TestRunBotLabelAddLimit covers the per-issue backstop of ADR 0172,
+// TestRun_BotLabelAddLimit covers the per-issue backstop of ADR 0172,
 // Decision 5: at most maxBotLabelAdds admitted bot label additions on one
 // issue within botLabelAddWindow reach the matcher, counted from the whole
 // changelog.
-func TestRunBotLabelAddLimit(t *testing.T) {
+func TestRun_BotLabelAddLimit(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-2 * time.Hour)
 	self := jira.User{AccountID: selfAccount, AccountType: "atlassian"}
@@ -367,12 +367,12 @@ func TestRunBotLabelAddLimit(t *testing.T) {
 	}
 }
 
-// TestRunBotLabelAddsPastLimitDoNotCapOutLabelAdd: the poller drops bot
+// TestRun_BotLabelAddsPastLimitDoNotCapOutLabelAdd: the poller drops bot
 // label additions past the per-issue limit (ADR 0172, Decision 5) before
 // the per-issue event cap. A poll that reads maxEventsPerIssue of the
 // poller's own label additions on one issue still passes a person's label
 // add from the same poll to the matcher.
-func TestRunBotLabelAddsPastLimitDoNotCapOutLabelAdd(t *testing.T) {
+func TestRun_BotLabelAddsPastLimitDoNotCapOutLabelAdd(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	self := jira.User{AccountID: selfAccount, AccountType: "atlassian"}
 	person := jira.User{AccountID: "person-id", AccountType: "atlassian"}
@@ -401,10 +401,10 @@ func TestRunBotLabelAddsPastLimitDoNotCapOutLabelAdd(t *testing.T) {
 	}
 }
 
-// TestAdmittedBotAdds pins what one changelog entry adds to the per-issue
-// limit: the entry's time once for each label that an admitted bot adds,
-// from the entry's labels item alone.
-func TestAdmittedBotAdds(t *testing.T) {
+// TestAdmittedBotAdds_LabelAddsOfAdmittedBots pins what one changelog
+// entry adds to the per-issue limit: the entry's time once for each label
+// that an admitted bot adds, from the entry's labels item alone.
+func TestAdmittedBotAdds_LabelAddsOfAdmittedBots(t *testing.T) {
 	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	self := jira.User{AccountID: selfAccount, AccountType: "atlassian"}
 	listedBot := jira.User{AccountID: "write-app", AccountType: "app"}
@@ -449,9 +449,9 @@ func TestAdmittedBotAdds(t *testing.T) {
 	}
 }
 
-// TestCountBotAdds pins the window: an addition counts toward the one at t
-// when it falls in the 24 hours up to and including t.
-func TestCountBotAdds(t *testing.T) {
+// TestCountBotAdds_24HourWindow pins the window: an addition counts toward
+// the one at t when it falls in the 24 hours up to and including t.
+func TestCountBotAdds_24HourWindow(t *testing.T) {
 	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	times := []time.Time{
 		at.Add(-24 * time.Hour),                  // out: exactly 24 hours before
