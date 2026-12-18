@@ -1,0 +1,524 @@
+package repos
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+)
+
+func TestValidateCodeOwners(t *testing.T) {
+	tests := []struct {
+		name    string
+		owners  []string
+		wantErr string
+	}{
+		{name: "empty", owners: nil},
+		{name: "user team email", owners: []string{"@alice", "@acme/platform", "ops@example.com"}},
+		{name: "gitlab subgroup", owners: []string{"@group/sub/team"}},
+		{name: "no at sign", owners: []string{"alice"}, wantErr: `code_owners[0]: "alice" is not a code owner`},
+		{name: "space", owners: []string{"@acme/plat form"}, wantErr: "is not a code owner"},
+		{name: "trailing slash", owners: []string{"@acme/"}, wantErr: "is not a code owner"},
+		{name: "empty string", owners: []string{""}, wantErr: "is not a code owner"},
+		{name: "duplicate ignoring case", owners: []string{"@Alice", "@alice"}, wantErr: `code_owners[1]: "@alice" is listed more than once`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateCodeOwners("code_owners", tt.owners)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestManifestCodeOwnersResolution(t *testing.T) {
+	m := &Manifest{
+		Version:  1,
+		Defaults: DefaultsConfig{CodeOwners: []string{"@acme/default"}},
+		GitHub: &PlatformConfig{
+			CodeOwners: []string{"@acme/github"},
+			Repos: []RepoEntry{
+				{Name: "acme/inherits"},
+				{Name: "acme/own", CodeOwners: []string{"@acme/own"}},
+			},
+		},
+		GitLab: &PlatformConfig{URL: "https://gitlab.example.com", Repos: []RepoEntry{{Name: "grp/proj"}}},
+	}
+	gh := m.PlatformFor(ForgeGitHub)
+	assert.Equal(t, []string{"@acme/github"}, m.resolveWithEntry("acme", "inherits", ForgeGitHub, gh, gh.Repos[0]).CodeOwners)
+	assert.Equal(t, []string{"@acme/own"}, m.resolveWithEntry("acme", "own", ForgeGitHub, gh, gh.Repos[1]).CodeOwners)
+	gl := m.PlatformFor(ForgeGitLab)
+	assert.Equal(t, []string{"@acme/default"}, m.resolveWithEntry("grp", "proj", ForgeGitLab, gl, gl.Repos[0]).CodeOwners)
+	assert.Empty(t, m.resolveWithEntry("o", "r", ForgeForgejo, &PlatformConfig{}, RepoEntry{}).CodeOwners)
+}
+
+func TestManifestValidateCodeOwners(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		mutate  func(m *Manifest)
+		wantErr string
+	}{
+		{"defaults", func(m *Manifest) { m.Defaults.CodeOwners = []string{"bad"} }, "defaults.code_owners[0]"},
+		{"platform", func(m *Manifest) { m.GitHub.CodeOwners = []string{"bad"} }, "github.code_owners[0]"},
+		{"entry", func(m *Manifest) { m.GitHub.Repos[0].CodeOwners = []string{"@ok", "bad"} }, "github.repos[0].code_owners[1]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Manifest{Version: 1, GitHub: &PlatformConfig{Repos: []RepoEntry{{Name: "acme/app"}}}}
+			tt.mutate(m)
+			err := m.ValidateStructure()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestManagedCodeOwnersPatterns(t *testing.T) {
+	gh := managedCodeOwnersPatterns(ForgeGitHub, []forge.TreeFile{
+		{Path: ".github/workflows/fullsend.yaml"},
+		{Path: ".fullsend/config.yaml"},
+		{Path: ".github/workflows/old.yaml", Delete: true},
+	})
+	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gh)
+
+	gl := managedCodeOwnersPatterns(ForgeGitLab, []forge.TreeFile{
+		{Path: ".gitlab/ci/fullsend-agent.yml"},
+		{Path: ".fullsend/config.yaml"},
+	})
+	assert.Equal(t, []string{"repos.yaml", "/.gitlab-ci.yml", "/.gitlab/CODEOWNERS", "/.gitlab/ci/fullsend-agent.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gl)
+}
+
+func TestManagedScaffoldFilesCoverWorkflows(t *testing.T) {
+	files, err := managedScaffoldFiles("acme", "app", ForgeGitHub)
+	require.NoError(t, err)
+	patterns := managedCodeOwnersPatterns(ForgeGitHub, files)
+	assert.Contains(t, patterns, "/.github/workflows/fullsend.yaml")
+	assert.NotContains(t, patterns, "/.fullsend/config.yaml")
+}
+
+func TestRenderCodeOwnersBlock(t *testing.T) {
+	got := renderCodeOwnersBlock(ForgeGitHub, []string{"repos.yaml", "/.github/CODEOWNERS"}, []string{"@acme/a", "@b"})
+	assert.Equal(t, codeOwnersBlockBegin+"\nrepos.yaml @acme/a @b\n/.github/CODEOWNERS @acme/a @b\n"+codeOwnersBlockEnd+"\n", got)
+
+	gl := renderCodeOwnersBlock(ForgeGitLab, []string{"repos.yaml"}, []string{"@g"})
+	assert.Equal(t, codeOwnersBlockBegin+"\n[fullsend]\nrepos.yaml @g\n"+codeOwnersBlockEnd+"\n", gl)
+}
+
+func TestMergeCodeOwnersBlock(t *testing.T) {
+	block := codeOwnersBlockBegin + "\nrepos.yaml @new\n" + codeOwnersBlockEnd + "\n"
+	oldBlock := codeOwnersBlockBegin + "\nrepos.yaml @old\n" + codeOwnersBlockEnd + "\n"
+	tests := []struct {
+		name     string
+		existing string
+		want     string
+		wantErr  string
+	}{
+		{name: "no file", existing: "", want: block},
+		{name: "keeps user lines", existing: "* @team\n", want: "* @team\n\n" + block},
+		{name: "trims trailing blank lines", existing: "* @team\n\n\n", want: "* @team\n\n" + block},
+		{name: "replaces block", existing: "* @team\n\n" + oldBlock, want: "* @team\n\n" + block},
+		{name: "moves block to the end", existing: oldBlock + "/docs/ @docs\n", want: "/docs/ @docs\n\n" + block},
+		{name: "idempotent", existing: "* @team\n\n" + block, want: "* @team\n\n" + block},
+		{name: "begin only", existing: codeOwnersBlockBegin + "\n", wantErr: "incomplete"},
+		{name: "end only", existing: codeOwnersBlockEnd + "\n", wantErr: "incomplete"},
+		{name: "end before begin", existing: codeOwnersBlockEnd + "\n" + codeOwnersBlockBegin + "\n", wantErr: "incomplete"},
+		{name: "two blocks", existing: oldBlock + oldBlock, wantErr: "more than one"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := mergeCodeOwnersBlock([]byte(tt.existing), block)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(got))
+		})
+	}
+}
+
+func TestPlanCodeOwnersFile(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no owners", func(t *testing.T) {
+		plan, err := planCodeOwnersFile(ctx, forge.NewFakeClient(), "acme", "app", ForgeGitHub, nil)
+		require.NoError(t, err)
+		assert.Nil(t, plan)
+	})
+	t.Run("forgejo", func(t *testing.T) {
+		plan, err := planCodeOwnersFile(ctx, forge.NewFakeClient(), "acme", "app", ForgeForgejo, []string{"@a"})
+		require.NoError(t, err)
+		assert.Nil(t, plan)
+	})
+	t.Run("github creates .github/CODEOWNERS", func(t *testing.T) {
+		plan, err := planCodeOwnersFile(ctx, forge.NewFakeClient(), "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+		require.NoError(t, err)
+		require.NotNil(t, plan)
+		assert.Equal(t, ".github/CODEOWNERS", plan.Path)
+		assert.True(t, plan.Created)
+		assert.True(t, plan.Changed)
+		assert.Contains(t, string(plan.Content), "repos.yaml @acme/admins\n")
+		assert.Contains(t, string(plan.Content), "/.github/CODEOWNERS @acme/admins\n")
+		assert.Contains(t, string(plan.Content), "/.github/workflows/fullsend.yaml @acme/admins\n")
+	})
+	t.Run("github uses existing root CODEOWNERS", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["acme/app/CODEOWNERS"] = []byte("* @acme/all\n")
+		plan, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+		require.NoError(t, err)
+		assert.Equal(t, "CODEOWNERS", plan.Path)
+		assert.False(t, plan.Created)
+		assert.False(t, plan.HadBlock)
+		assert.True(t, strings.HasPrefix(string(plan.Content), "* @acme/all\n\n"+codeOwnersBlockBegin))
+		assert.Contains(t, string(plan.Content), "/CODEOWNERS @acme/admins\n")
+
+		fc.FileContents["acme/app/CODEOWNERS"] = plan.Content
+		again, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+		require.NoError(t, err)
+		assert.False(t, again.Changed)
+		assert.True(t, again.HadBlock)
+	})
+	t.Run("gitlab prefers root CODEOWNERS over .gitlab", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["grp/proj/CODEOWNERS"] = []byte("* @grp\n")
+		fc.FileContents["grp/proj/.gitlab/CODEOWNERS"] = []byte("* @other\n")
+		plan, err := planCodeOwnersFile(ctx, fc, "grp", "proj", ForgeGitLab, []string{"@grp/admins"})
+		require.NoError(t, err)
+		assert.Equal(t, "CODEOWNERS", plan.Path)
+		assert.Contains(t, string(plan.Content), "[fullsend]\n")
+		assert.Contains(t, string(plan.Content), "/.gitlab-ci.yml @grp/admins\n")
+	})
+	t.Run("gitlab creates .gitlab/CODEOWNERS", func(t *testing.T) {
+		plan, err := planCodeOwnersFile(ctx, forge.NewFakeClient(), "grp", "proj", ForgeGitLab, []string{"@grp/admins"})
+		require.NoError(t, err)
+		assert.Equal(t, ".gitlab/CODEOWNERS", plan.Path)
+	})
+	t.Run("read error", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.GetFileContentErrors = map[string]error{"acme/app/.github/CODEOWNERS": errors.New("boom")}
+		_, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@a"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reading .github/CODEOWNERS")
+	})
+	t.Run("malformed block", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(codeOwnersBlockBegin + "\n")
+		_, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@a"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), ".github/CODEOWNERS: the code owners file has an incomplete")
+	})
+}
+
+func protectedRuleset() forge.BranchRuleset {
+	return forge.BranchRuleset{
+		ID: 7, Name: "protect manifest", Enforcement: "active", CurrentUserCanBypass: "never",
+		PullRequest: &forge.PullRequestRule{RequiredApprovingReviewCount: 1, RequireCodeOwnerReview: true, DismissStaleReviewsOnPush: true},
+	}
+}
+
+func TestCheckManifestProtection(t *testing.T) {
+	owners := []string{"@acme/admins"}
+	tests := []struct {
+		name          string
+		forgeName     string
+		branch        string
+		owners        []string
+		rulesets      []forge.BranchRuleset
+		listErr       error
+		seedBlockFor  []string
+		seedRaw       string
+		fileErr       bool
+		wantSupported bool
+		wantOK        bool
+		wantProblem   string
+	}{
+		{name: "satisfied", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantOK: true},
+		{name: "satisfied without a live code owners file", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "the default branch has no code owners file"},
+		{name: "satisfied with stale managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			seedBlockFor: []string{"@acme/other"},
+			rulesets:     []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "not current with the declared owners"},
+		{name: "satisfied with no managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			seedRaw:  "README.md @acme/admins\n",
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "no fullsend managed entries"},
+		{name: "satisfied with a code owners read error", forgeName: ForgeGitHub, branch: "main", owners: owners, fileErr: true,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "checking the code owners file on the default branch"},
+		{name: "gitlab not checked", forgeName: ForgeGitLab, branch: "main", owners: owners},
+		{name: "no code owners", forgeName: ForgeGitHub, branch: "main",
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantProblem: "declares no code_owners"},
+		{name: "no rulesets", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			wantSupported: true, wantProblem: "no active ruleset on main requires a pull request with code owner review"},
+		{name: "unknown branch", forgeName: ForgeGitHub, owners: owners,
+			wantSupported: true, wantProblem: "default branch is unknown"},
+		{name: "list error", forgeName: ForgeGitHub, branch: "main", owners: owners, listErr: errors.New("403"),
+			wantSupported: true, wantProblem: "reading the rulesets of main"},
+		{name: "evaluate mode ignored", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.Enforcement = "evaluate"; return r }()},
+			wantSupported: true, wantProblem: "no active ruleset"},
+		{name: "no pull request rule", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets:      []forge.BranchRuleset{{ID: 1, Name: "deletion", Enforcement: "active", CurrentUserCanBypass: "never"}},
+			wantSupported: true, wantProblem: "no active ruleset"},
+		{name: "no code owner review", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequireCodeOwnerReview = false
+				r.PullRequest.DismissStaleReviewsOnPush = false
+				return r
+			}()},
+			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals`},
+		{name: "zero approving reviews", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequiredApprovingReviewCount = 0
+				return r
+			}()},
+			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require at least one approving review`},
+		{name: "zero approving reviews with other prerequisites missing", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequiredApprovingReviewCount = 0
+				r.PullRequest.RequireCodeOwnerReview = false
+				r.PullRequest.DismissStaleReviewsOnPush = false
+				return r
+			}()},
+			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals or at least one approving review`},
+		{name: "caller can bypass", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = "always"; return r }()},
+			wantSupported: true, wantProblem: "the caller can bypass ruleset \"protect manifest\" (id 7) (current_user_can_bypass: always)"},
+		{name: "bypass unknown", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = ""; return r }()},
+			wantSupported: true, wantProblem: "does not say whether the caller can bypass it"},
+		{name: "second ruleset satisfies", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets: []forge.BranchRuleset{
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.ID = 3
+					r.CurrentUserCanBypass = "always"
+					return r
+				}(),
+				protectedRuleset(),
+			},
+			wantSupported: true, wantOK: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := forge.NewFakeClient()
+			fc.BranchRulesets["acme/app/main"] = tt.rulesets
+			if tt.listErr != nil {
+				fc.Errors = map[string]error{"ListBranchRulesets": tt.listErr}
+			}
+			if tt.fileErr {
+				fc.GetFileContentErrors = map[string]error{"acme/app/.github/CODEOWNERS": errors.New("500")}
+			}
+			seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, tt.seedBlockFor)
+			if tt.seedRaw != "" {
+				fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(tt.seedRaw)
+			}
+			p := CheckManifestProtection(context.Background(), fc, "acme", "app", tt.forgeName, tt.branch, tt.owners)
+			assert.Equal(t, tt.wantSupported, p.Supported)
+			assert.Equal(t, tt.wantOK, p.Satisfied())
+			if tt.wantOK {
+				require.NotNil(t, p.Ruleset)
+				assert.Equal(t, int64(7), p.Ruleset.ID)
+				assert.Contains(t, p.Summary(), `ruleset "protect manifest" (id 7) requires code owner review`)
+				require.NoError(t, RequireManifestProtection("acme/app", p))
+				return
+			}
+			err := RequireManifestProtection("acme/app", p)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrManifestUnprotected)
+			if !tt.wantSupported {
+				assert.Contains(t, p.Summary(), "not checked: gitlab has no rulesets")
+				return
+			}
+			assert.Contains(t, p.Summary(), tt.wantProblem)
+		})
+	}
+}
+
+func codeOwnersResolved(fc *forge.FakeClient, forgeName string, owners []string) ResolvedConfig {
+	return ResolvedConfig{
+		Owner: "acme", Repo: "app", Forge: forgeName,
+		ForgeConfig: ForgeConfig{Client: fc},
+		CodeOwners:  owners,
+	}
+}
+
+// seedManagedCodeOwners writes the managed block for owners into the fake
+// repository's code owners file, as a merged install leaves it.
+func seedManagedCodeOwners(t *testing.T, fc *forge.FakeClient, owner, repo, forgeName string, owners []string) {
+	t.Helper()
+	if len(owners) == 0 {
+		return
+	}
+	plan, err := planCodeOwnersFile(context.Background(), fc, owner, repo, forgeName, owners)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	fc.FileContents[owner+"/"+repo+"/"+plan.Path] = plan.Content
+}
+
+func TestConvergeManifestProtection(t *testing.T) {
+	ctx := context.Background()
+	var lines []string
+	progress := func(_, _, msg string) { lines = append(lines, msg) }
+
+	fc := forge.NewFakeClient()
+	fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
+
+	assert.Nil(t, convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, nil), ConvergeConfig{}, progress))
+	assert.Nil(t, convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitLab, []string{"@g"}), ConvergeConfig{}, progress))
+	assert.Empty(t, lines)
+
+	p := convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	require.NotNil(t, p)
+	assert.False(t, p.Satisfied())
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], "privileged apply prerequisites not met: no active ruleset on main")
+
+	fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
+
+	// A qualifying ruleset alone is not met: the default branch has no
+	// live code owners file, so no path has an owner to approve it.
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	require.NotNil(t, p)
+	assert.False(t, p.Satisfied())
+	require.Len(t, lines, 2)
+	assert.Contains(t, lines[1], "privileged apply prerequisites not met: the default branch has no code owners file")
+
+	seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	assert.True(t, p.Satisfied())
+	require.Len(t, lines, 3)
+	assert.Contains(t, lines[2], "privileged apply prerequisites met: ruleset")
+
+	// Required on GitLab: checked, and not satisfied.
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitLab, nil), ConvergeConfig{RequireManifestProtection: true}, progress)
+	require.NotNil(t, p)
+	assert.False(t, p.Satisfied())
+
+	fc.Errors = map[string]error{"GetRepo": errors.New("boom")}
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	assert.False(t, p.Satisfied())
+	assert.Contains(t, p.Summary(), "reading the default branch")
+}
+
+func TestConvergeCodeOwnersFile(t *testing.T) {
+	ctx := context.Background()
+	noop := func(_, _, _ string) {}
+
+	t.Run("none declared", func(t *testing.T) {
+		files, actions, err := convergeCodeOwnersFile(ctx, codeOwnersResolved(forge.NewFakeClient(), ForgeGitHub, nil), false, noop)
+		require.NoError(t, err)
+		assert.Empty(t, files)
+		assert.Empty(t, actions)
+	})
+	t.Run("dry run add", func(t *testing.T) {
+		var lines []string
+		files, actions, err := convergeCodeOwnersFile(ctx, codeOwnersResolved(forge.NewFakeClient(), ForgeGitHub, []string{"@acme/admins"}), true,
+			func(_, _, msg string) { lines = append(lines, msg) })
+		require.NoError(t, err)
+		assert.Empty(t, files)
+		require.Len(t, actions, 1)
+		assert.Equal(t, "add", actions[0].Action)
+		assert.Contains(t, actions[0].Detail, "would add code owners entries for repos.yaml and the managed workflow files in .github/CODEOWNERS (@acme/admins)")
+		require.Len(t, lines, 1)
+		assert.True(t, strings.HasPrefix(lines[0], "Would add code owners entries"))
+	})
+	t.Run("update", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte("* @acme/all\n")
+		files, actions, err := convergeCodeOwnersFile(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), false, noop)
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		assert.Equal(t, ".github/CODEOWNERS", files[0].Path)
+		assert.Equal(t, "update", actions[0].Action)
+		assert.True(t, strings.HasPrefix(actions[0].Detail, "updated code owners entries"))
+
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = files[0].Content
+		files, actions, err = convergeCodeOwnersFile(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), false, noop)
+		require.NoError(t, err)
+		assert.Empty(t, files)
+		assert.Equal(t, "none", actions[0].Action)
+	})
+	t.Run("error", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(codeOwnersBlockEnd + "\n")
+		_, actions, err := convergeCodeOwnersFile(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@a"}), false, noop)
+		require.Error(t, err)
+		assert.Equal(t, "error", actions[0].Action)
+	})
+}
+
+func TestCheckCodeOwnersStatus(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("not declared", func(t *testing.T) {
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(forge.NewFakeClient(), ForgeGitHub, nil), &st)
+		assert.Empty(t, st.Drifts)
+		assert.Nil(t, st.ManifestProtection)
+	})
+	t.Run("github missing file and ruleset", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		require.Len(t, st.Drifts, 1)
+		assert.Equal(t, Drift{Field: "code-owners", Expected: "managed entries in .github/CODEOWNERS", Actual: "no code owners file"}, st.Drifts[0])
+		require.NotNil(t, st.ManifestProtection)
+		assert.False(t, st.ManifestProtection.Satisfied)
+		assert.NotEmpty(t, st.ManifestProtection.Problems)
+	})
+	t.Run("github current and protected", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
+		fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
+		plan, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+		require.NoError(t, err)
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = plan.Content
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		assert.Empty(t, st.Drifts)
+		require.NotNil(t, st.ManifestProtection)
+		assert.True(t, st.ManifestProtection.Satisfied)
+	})
+	t.Run("gitlab drift only", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.FileContents["acme/app/CODEOWNERS"] = []byte("* @grp\n")
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitLab, []string{"@grp/admins"}), &st)
+		require.Len(t, st.Drifts, 1)
+		assert.Equal(t, "no managed entries", st.Drifts[0].Actual)
+		assert.Nil(t, st.ManifestProtection)
+	})
+	t.Run("out of date", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
+		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(codeOwnersBlockBegin + "\nrepos.yaml @old\n" + codeOwnersBlockEnd + "\n")
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		require.Len(t, st.Drifts, 1)
+		assert.Equal(t, "managed entries out of date", st.Drifts[0].Actual)
+	})
+	t.Run("error", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.GetFileContentErrors = map[string]error{"acme/app/.github/CODEOWNERS": errors.New("boom")}
+		var st RepoStatus
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@a"}), &st)
+		assert.Contains(t, st.Error, "checking code owners for acme/app")
+	})
+}

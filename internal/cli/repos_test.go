@@ -2987,3 +2987,34 @@ gitlab:
 	assert.Contains(t, output, "Install complete: 0 installed, 0 converged, 0 already current, 1 failed")
 	assert.Equal(t, 1, strings.Count(output, "FAILED: group/project"))
 }
+
+// The ADR 0101 privileged apply prerequisites are listed per repository
+// without adding drift.
+func TestPrintStatusTable_ManifestProtection(t *testing.T) {
+	result := &repos.StatusResult{
+		Repos: []repos.RepoStatus{
+			{Owner: "acme", Repo: "plain", Forge: repos.ForgeGitHub, Installed: true},
+			{
+				Owner: "acme", Repo: "open", Forge: repos.ForgeGitHub, Installed: true,
+				ManifestProtection: &repos.ManifestProtectionStatus{Summary: "no active ruleset on main requires a pull request with code owner review\x1b[31m"},
+			},
+			{
+				Owner: "acme", Repo: "closed", Forge: repos.ForgeGitHub, Installed: true,
+				ManifestProtection: &repos.ManifestProtectionStatus{Satisfied: true, Summary: `ruleset "manifest" (id 7) requires code owner review on the default branch`},
+			},
+		},
+		Summary: repos.StatusSummary{Total: 3, Installed: 3},
+	}
+
+	var buf bytes.Buffer
+	cmd := newReposStatusCmd()
+	cmd.SetOut(&buf)
+	printStatusTable(cmd, result)
+
+	output := buf.String()
+	assert.Contains(t, output, "\n3 installed, 0 drifted, 0 not installed\n")
+	assert.Contains(t, output, "acme/open privileged apply prerequisites (ADR 0101): not met\n  no active ruleset on main requires a pull request with code owner review")
+	assert.Contains(t, output, "acme/closed privileged apply prerequisites (ADR 0101): met\n  ruleset \"manifest\" (id 7) requires code owner review on the default branch\n")
+	assert.NotContains(t, output, "\x1b")
+	assert.NotContains(t, output, "acme/plain privileged apply")
+}

@@ -1582,6 +1582,12 @@ func (c *LiveClient) CreateProtectedCIVariable(ctx context.Context, owner, repo,
 // Branch protection
 // ---------------------------------------------------------------------------
 
+// ListBranchRulesets is not supported on GitLab, which has protected
+// branches and approval rules rather than rulesets.
+func (c *LiveClient) ListBranchRulesets(_ context.Context, _, _, _ string) ([]forge.BranchRuleset, error) {
+	return nil, forge.ErrNotSupported
+}
+
 // IsProtectedBranch checks whether the given branch has protection rules.
 // GitLab returns 200 if the branch is protected, 404 if not.
 func (c *LiveClient) IsProtectedBranch(ctx context.Context, owner, repo, branch string) (bool, error) {
