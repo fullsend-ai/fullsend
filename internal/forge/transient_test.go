@@ -143,3 +143,35 @@ func TestIsTransient(t *testing.T) {
 		})
 	}
 }
+
+// fakeRateLimitErr implements the rateLimitReporter interface used by
+// forge.IsRateLimited.
+type fakeRateLimitErr struct {
+	limited bool
+}
+
+func (e *fakeRateLimitErr) Error() string       { return "fake rate limit" }
+func (e *fakeRateLimitErr) IsRateLimited() bool { return e.limited }
+
+func TestIsRateLimited(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "plain error", err: errors.New("boom"), want: false},
+		{name: "not found", err: ErrNotFound, want: false},
+		{name: "reporter not limited", err: &fakeRateLimitErr{limited: false}, want: false},
+		{name: "reporter limited", err: &fakeRateLimitErr{limited: true}, want: true},
+		{name: "wrapped reporter limited", err: fmt.Errorf("reading: %w", &fakeRateLimitErr{limited: true}), want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsRateLimited(tt.err))
+		})
+	}
+}

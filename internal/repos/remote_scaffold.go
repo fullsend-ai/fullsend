@@ -94,10 +94,27 @@ func (r *RefResolver) fetchScaffold(ctx context.Context,
 	controlRunnerVariables map[string]string,
 	vendored bool,
 ) (scaffold.InstallFiles, error) {
-	return fetchRemoteScaffoldFrom(ctx, r.client, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
+	files, err := fetchRemoteScaffoldFrom(r.requestContext(ctx), r, r.owner, r.repo, manifestRef, resolvedSHA, forgeName, agentRunnerTags, controlRunnerTags, controlRunnerVariables, vendored)
+	if err != nil && r.anonymous && forge.IsRateLimited(err) {
+		// An exhausted anonymous quota is a rate limit, not a broken
+		// template: say so and how to get a quota of one's own.
+		return nil, &anonymousRateLimitError{reason: anonymousRateLimitReason(r, err), err: err}
+	}
+	return files, err
 }
 
-func fetchRemoteScaffoldFrom(ctx context.Context, ghClient forge.Client,
+// anonymousRateLimitError is a scaffold-fetch failure caused by an exhausted
+// anonymous quota. It reads as anonymousRateLimitReason and still unwraps to
+// the underlying rate-limit error.
+type anonymousRateLimitError struct {
+	reason string
+	err    error
+}
+
+func (e *anonymousRateLimitError) Error() string { return e.reason }
+func (e *anonymousRateLimitError) Unwrap() error { return e.err }
+
+func fetchRemoteScaffoldFrom(ctx context.Context, ghClient templateReader,
 	upOwner, upRepo, manifestRef, resolvedSHA, forgeName string,
 	agentRunnerTags, controlRunnerTags []string,
 	controlRunnerVariables map[string]string,
@@ -113,7 +130,7 @@ func fetchRemoteScaffoldFrom(ctx context.Context, ghClient forge.Client,
 	}
 }
 
-func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
+func fetchRemoteGitHubScaffold(ctx context.Context, client templateReader,
 	upOwner, upRepo, manifestRef, resolvedSHA string, vendored bool,
 ) (scaffold.InstallFiles, error) {
 	content, err := client.GetFileContentAtRef(ctx, upOwner, upRepo, scaffoldGitHubShimPath, manifestRef)
@@ -171,7 +188,7 @@ func fetchRemoteGitHubScaffold(ctx context.Context, client forge.Client,
 	return files, nil
 }
 
-func fetchRemoteGitLabScaffold(ctx context.Context, client forge.Client,
+func fetchRemoteGitLabScaffold(ctx context.Context, client templateReader,
 	manifestRef, resolvedSHA string, agentRunnerTags, controlRunnerTags []string,
 	controlRunnerVariables map[string]string,
 ) (scaffold.InstallFiles, error) {

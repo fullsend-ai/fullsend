@@ -145,6 +145,13 @@ func (f *forgeClientFactory) ConfigFor(forgeName string) (repos.ForgeConfig, err
 	return cfg, nil
 }
 
+// AnonymousUpstreamClient returns a GitHub client without credentials for
+// the manifest-configured GitHub host (repos.AnonymousUpstreamClientFactory).
+// It reads public workflow repositories when no GitHub token is available.
+func (f *forgeClientFactory) AnonymousUpstreamClient() forge.Client {
+	return newGitHubLiveClient("", f.githubURL)
+}
+
 // forgeURL returns the manifest-configured URL for the given forge.
 // Returns "" when no URL is set, letting newForgeClient fall back to
 // env vars or built-in defaults.
