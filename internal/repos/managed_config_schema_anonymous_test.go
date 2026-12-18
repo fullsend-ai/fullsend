@@ -331,7 +331,7 @@ func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\n")
 		rec := &upstreamRequestRecorder{Client: fc}
-		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, nil, false)
 		require.NoError(t, err)
 		assert.Positive(t, rec.reads)
 		assert.False(t, rec.waitedRead, "anonymous scaffold reads must not wait out a rate limit")
@@ -343,7 +343,7 @@ func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
 			fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+sp.repoPath+"@"+ref] = []byte("---\n")
 		}
 		rec := &upstreamRequestRecorder{Client: fc}
-		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, false)
+		_, err := NewAnonymousRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, nil, false)
 		require.NoError(t, err)
 		assert.Positive(t, rec.reads)
 		assert.False(t, rec.waitedRead, "anonymous scaffold reads must not wait out a rate limit")
@@ -364,7 +364,7 @@ func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubShimPath+"@"+ref] = []byte("---\nname: fullsend\n")
 		rec := &upstreamRequestRecorder{Client: fc}
-		_, err := NewRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		_, err := NewRefResolver(rec).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, nil, false)
 		require.NoError(t, err)
 		assert.True(t, rec.waitedRead, "an authenticated resolver still waits out rate limits")
 	})
@@ -377,7 +377,7 @@ func TestAnonymousResolver_UpstreamReadsDoNotWaitOutRateLimit(t *testing.T) {
 func TestStatus_GitLabOnlyReleaseDefaultIgnoresFailingAnonymousLookup(t *testing.T) {
 	fc := newFakeClientWithRepo()
 	m := &Manifest{Version: 1, Defaults: testInferenceDefaults(), GitLab: &PlatformConfig{FullsendRef: "v1.0.0", Repos: []RepoEntry{{Name: "acme/widgets"}}}}
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "release-sha", "v1.0.0")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "release-sha", "v1.0.0")
 	require.NoError(t, err)
 	for _, f := range files {
 		if f.Path == fullsendPipelineInclude {
@@ -431,12 +431,12 @@ func TestRefResolver_ScaffoldTemplateReadsAreShared(t *testing.T) {
 	t.Run("N repositories read each GitLab template once", func(t *testing.T) {
 		rec := gitlabUpstream(t)
 		resolver := NewAnonymousRefResolver(rec)
-		_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, false)
+		_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, nil, nil, nil, false)
 		require.NoError(t, err)
 		perRepo := rec.reads
 		require.Positive(t, perRepo)
 		for range 5 {
-			_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, []string{"docker"}, nil, false)
+			_, err := resolver.fetchScaffold(ctx, ref, sha, ForgeGitLab, []string{"docker"}, nil, nil, false)
 			require.NoError(t, err)
 		}
 		assert.Equal(t, perRepo, rec.reads, "later repositories on the same ref read nothing")
@@ -446,7 +446,7 @@ func TestRefResolver_ScaffoldTemplateReadsAreShared(t *testing.T) {
 		status := func(t *testing.T, repoCount int) int {
 			t.Helper()
 			const overlay = "agents:\n  - name: review\n    harness:\n      timeout_minutes: 30\n"
-			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, sha, ref)
+			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, sha, ref)
 			require.NoError(t, err)
 			fc := newFakeClientWithRepo()
 			entries := make([]RepoEntry, 0, repoCount)
@@ -489,14 +489,14 @@ func TestRefResolver_ScaffoldTemplateReadsAreShared(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.Errors = map[string]error{"GetFileContentAtRef": rateLimitedError{}}
 		for _, forgeName := range []string{ForgeGitHub, ForgeGitLab} {
-			_, err := NewAnonymousRefResolver(fc).fetchScaffold(ctx, ref, sha, forgeName, nil, nil, false)
+			_, err := NewAnonymousRefResolver(fc).fetchScaffold(ctx, ref, sha, forgeName, nil, nil, nil, false)
 			require.Error(t, err, forgeName)
 			assert.Contains(t, err.Error(), "GitHub rate-limited the unauthenticated lookup on fullsend-ai/fullsend", forgeName)
 			assert.Contains(t, err.Error(), "GH_TOKEN", forgeName)
 			assert.True(t, forge.IsRateLimited(err), forgeName)
 		}
 		// An authenticated resolver reports the raw fetch error.
-		_, err := NewRefResolver(fc).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, false)
+		_, err := NewRefResolver(fc).fetchScaffold(ctx, ref, sha, ForgeGitHub, nil, nil, nil, false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "fetching GitHub shim template")
 	})
@@ -575,4 +575,31 @@ func TestConverge_GitLabRefUpgradeSharesTemplateReadsAcrossRepos(t *testing.T) {
 	require.Positive(t, one, "the pinned templates are read from upstream")
 	assert.Equal(t, one, run(t, "acme/api", "acme/web", "acme/docs"),
 		"upstream template reads do not grow with the repository count")
+}
+
+// TestPinnedServiceAccountSupport_UpstreamReadsStayFlat asserts the pinned
+// service-account compatibility check reads the agent job script through the
+// resolver's cache, so repositories sharing a ref share one upstream read.
+func TestPinnedServiceAccountSupport_UpstreamReadsStayFlat(t *testing.T) {
+	ref := "v3.0.0"
+	run := func(t *testing.T, repoCount int) int {
+		fc := forge.NewFakeClient()
+		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+gitlabAgentJobScriptUpstreamPath+"@"+ref] =
+			[]byte("export " + forge.VarGCPServiceAccount + "=x\n")
+		rec := &upstreamRequestRecorder{Client: fc}
+		resolver := NewAnonymousRefResolver(rec)
+		for i := 0; i < repoCount; i++ {
+			rc := ResolvedConfig{
+				Owner: "acme", Repo: fmt.Sprintf("repo%d", i), Forge: ForgeGitLab, FullsendRef: ref,
+				DeclaredServiceAccount: testServiceAccount,
+			}
+			require.NoError(t, checkPinnedServiceAccountSupport(context.Background(), rc, "", "", resolver))
+		}
+		assert.False(t, rec.waitedRead, "anonymous reads must not wait out a rate limit")
+		return rec.reads
+	}
+
+	one := run(t, 1)
+	require.Positive(t, one)
+	assert.Equal(t, one, run(t, 5), "upstream reads do not grow with the repository count")
 }

@@ -203,7 +203,7 @@ func (r *RefResolver) GetFileContentAtRef(ctx context.Context, owner, repo, path
 	if e.done {
 		return e.content, e.notFound
 	}
-	content, err := r.client.GetFileContentAtRef(ctx, owner, repo, path, ref)
+	content, err := r.client.GetFileContentAtRef(r.requestContext(ctx), owner, repo, path, ref)
 	switch {
 	case err == nil:
 		e.done, e.content = true, content
