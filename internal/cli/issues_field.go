@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -328,6 +329,9 @@ func prepareIssuesField(cfg *issuesFieldConfig, authorizeTarget bool, parse func
 		return t, fieldInvalid(fmt.Errorf("required flag missing: pass --field or, for Jira rich-text writes, --field-file: %w", tracker.ErrFieldInvalid))
 	}
 	if err := parse(); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return t, err
+		}
 		return t, fieldInvalid(err)
 	}
 	trackerName, err := resolveTracker(cfg.trackerName, cfg.fullsendDir, cfg.testConfigReader)
@@ -509,7 +513,7 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 				return fmt.Errorf("--field-file cannot be combined with --field or --hidden: %w", tracker.ErrFieldInvalid)
 			}
 			var err error
-			documents, err = readIssueFieldFiles(cfg.fieldFiles)
+			documents, err = readIssueFieldFiles(ctx, cfg.fieldFiles)
 			return err
 		}
 		for _, f := range cfg.fields {
@@ -574,22 +578,25 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	return writeIssueFields(cfg.testWriter, values, true)
 }
 
-func readIssueFieldFiles(args []string) (map[string]json.RawMessage, error) {
+func readIssueFieldFiles(ctx context.Context, args []string) (map[string]json.RawMessage, error) {
 	const maxADFBytes = 1 << 20
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	docs := make(map[string]json.RawMessage, len(args))
 	for _, arg := range args {
 		id, path, ok := strings.Cut(arg, "=")
 		if !ok || id == "" || path == "" || docs[id] != nil {
 			return nil, fmt.Errorf("each --field-file must supply a distinct FIELD_ID=PATH: %w", tracker.ErrFieldInvalid)
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("cannot open --field-file input: %w", tracker.ErrFieldInvalid)
+		data, err := readIssueFieldInput(ctx, path, maxADFBytes+1)
+		if stop := ctx.Err(); stop != nil {
+			return nil, fmt.Errorf("reading --field-file input: %w", stop)
 		}
-		data, err := io.ReadAll(io.LimitReader(f, maxADFBytes+1))
-		_ = f.Close()
-		if err != nil || len(data) > maxADFBytes {
-			return nil, fmt.Errorf("cannot read --field-file input or it exceeds 1 MiB: %w", tracker.ErrFieldInvalid)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read --field-file input (expected a regular file or, on Unix, a pipe): %w", tracker.ErrFieldInvalid)
+		}
+		if len(data) > maxADFBytes {
+			return nil, fmt.Errorf("--field-file input exceeds 1 MiB: %w", tracker.ErrFieldInvalid)
 		}
 		docs[id] = data
 	}

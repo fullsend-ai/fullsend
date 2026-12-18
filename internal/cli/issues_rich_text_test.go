@@ -40,6 +40,7 @@ func TestIssueRichTextFields(t *testing.T) {
 		{name: "invalid document", field: "customfield_9=" + invalid, code: FieldInvalidExitCode},
 		{name: "duplicate", field: "description=" + input, code: FieldInvalidExitCode},
 		{name: "missing file", field: "customfield_9=" + input + ".missing", code: FieldInvalidExitCode},
+		{name: "directory input", field: "customfield_9=" + filepath.Dir(input), code: FieldInvalidExitCode},
 		{name: "oversize file", field: "customfield_9=" + large, code: FieldInvalidExitCode},
 		{name: "wrong site", field: "customfield_9=" + input, url: "https://other.atlassian.net/browse/PROJ-5", code: 12},
 	} {
