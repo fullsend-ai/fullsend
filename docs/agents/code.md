@@ -112,7 +112,31 @@ composition.
 
 ### Variables
 
-None.
+| Variable | Description | Default | Valid values |
+|----------|-------------|---------|--------------|
+| `CODE_ALLOWED_TARGET_BRANCHES` | Branches the agent's pull request may target. The agent writes its chosen branch to its structured output and the post-script validates it against this list ([ADR 0053](../ADRs/0053-agent-driven-branch-targeting.md)). | Empty | Comma-separated branch names, or `*` for any branch |
+
+When the value is empty, only the repository's auto-detected default branch
+is allowed: a different branch the agent asks for is auto-corrected to the
+default with a warning and the run continues. When the value is non-empty, a
+branch outside the list is a hard failure reported on the issue. The default
+branch is **not** implicitly allowed alongside an explicit list, so include
+it in the list.
+
+The upstream default lives in `harness/code.yaml`, in `env.runner` only —
+the post-script enforces the policy on the runner, so the sandbox never sees
+it. To override it per repo or org, set it in the code entry's `harness:`
+block in `config.yaml` (or `config.base.yaml`), which keeps the agent on
+upstream updates
+([ADR 0162](../ADRs/0162-agent-entries-may-carry-harness-overrides.md)):
+
+```yaml
+agents:
+  - name: code
+    harness:
+      env:
+        runner: { CODE_ALLOWED_TARGET_BRANCHES: "main,release-1.0" }
+```
 
 ## Source
 
