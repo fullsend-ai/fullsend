@@ -365,7 +365,7 @@ func TestPostScanEmptyErrors(t *testing.T) {
 	}
 }
 
-func TestScanOutputSkipsNonRegularEntries(t *testing.T) {
+func TestScanOutputContainsNonRegularEntries(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(t.TempDir(), "fixture.txt")
 	if err := os.WriteFile(target, []byte("fixture"), 0o600); err != nil {
