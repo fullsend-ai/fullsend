@@ -170,6 +170,39 @@ func listTreeWithoutLink(tree []string) []string {
 	return slices.DeleteFunc(slices.Clone(tree), func(path string) bool { return path == testRunDir+"/link.json" })
 }
 
+func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
+	// Keep this test nonparallel: it captures the process's stderr.
+	stderr := func(stage func() error) string {
+		t.Helper()
+		f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+		require.NoError(t, err)
+		defer f.Close()
+		previous := os.Stderr
+		os.Stderr = f
+		defer func() { os.Stderr = previous }()
+		require.NoError(t, stage())
+		got, err := os.ReadFile(f.Name())
+		require.NoError(t, err)
+		return string(got)
+	}
+	out, dest, snapshot := t.TempDir(), t.TempDir(), newSnapshotTestDir(t)
+	run := filepath.Join(out, testRunDir)
+	writeTree(t, run, map[string]string{"notes.txt": "fixture"})
+	require.NoError(t, os.Symlink("missing-target", filepath.Join(run, "latest")))
+	other := t.TempDir()
+	writeTree(t, other, map[string]string{"not-for-staging.txt": "fixture"})
+	require.NoError(t, os.Symlink(other, filepath.Join(run, "linked-dir")))
+	const warning = "fullsend: skipping symlinks when staging artifacts\n"
+	wantFiles := []string{testRunDir + "/notes.txt"}
+	assert.Equal(t, warning, stderr(func() error { return Prepare(out, dest, "all") }))
+	assert.Equal(t, wantFiles, listTree(t, dest))
+
+	require.NoError(t, RecordSnapshotRun(snapshot, run))
+	assert.Equal(t, warning, stderr(func() error { return CaptureScanSnapshot(snapshot, run) }))
+	assert.Empty(t, stderr(func() error { return PrepareScanSnapshot(out, dest, snapshot) }))
+	assert.Equal(t, wantFiles, listTree(t, dest))
+}
+
 // The working files a download uses before its file is final are left out
 // of the "all" copy at any depth, whether a file or a directory; other dot
 // entries are copied as before.

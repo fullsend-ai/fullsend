@@ -171,6 +171,7 @@ func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 	if _, err := os.Lstat(outputDir); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	warnedSymlink := false
 	return filepath.WalkDir(outputDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -194,6 +195,11 @@ func prepareAll(outputDir, artifactDir string, maxFileBytes int64) error {
 		dst := filepath.Join(artifactDir, rel)
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
+			// Warn once without exposing agent-chosen names or targets in CI.
+			if !warnedSymlink {
+				fmt.Fprintln(os.Stderr, "fullsend: skipping symlinks when staging artifacts")
+				warnedSymlink = true
+			}
 			return nil
 		case d.IsDir():
 			info, err := d.Info()
