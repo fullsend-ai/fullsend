@@ -271,7 +271,8 @@ fullsend
 │   │   ├── --token <token>                  #     GitHub or GitLab token override; rejected for Jira (runner credentials)
 │   │   └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings)
 │   ├── set-fields                           #   Set typed issue fields, several per call, keeping the others (idempotent); exit 15 undefined, 16 invalid
-│   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
+│   │   ├── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
+│   │   └── --field-file <field_id=path>      #     Jira only: replace a visible rich-text field from an ADF file (repeatable; instead of --field)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │       ├── --project <project>              #     owner/repo or an allowed Jira project key
@@ -1188,7 +1189,7 @@ var executableFiles = map[string]struct{}{
 | `internal/cli/issues_find_duplicates.go` | ~280 | `fullsend issues find-duplicates`: exact-title lookup through `tracker.FindIssuesByTitle`, the shared connection selection of `issues create`, and the exit-code-15 incomplete-search result |
 | `internal/cli/issues_label.go` | ~450 | `fullsend issues add-label` and `remove-label`: idempotent label changes, `--only-if-exists` (exit code 13 when skipped) and label-definition metadata, `allowed_targets` checks (including the location an issue currently lives in after a move, rename, or transfer), and the exit-code-12 denial |
 | `internal/cli/issues_component.go` | ~320 | `fullsend issues list-components`, `add-component`, and `remove-component` (Jira only): idempotent component changes, `allowed_targets` checks (including the project a moved issue lives in), the exit-code-12 denial, and the exit-code-14 unsupported-operation error |
-| `internal/cli/issues_field.go` | ~570 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`), `allowed_targets` checks (including the project a moved issue lives in), and exit codes 12, 14, 15 (field not defined), and 16 (validation error) |
+| `internal/cli/issues_field.go` | ~650 | `fullsend issues get-fields` and `set-fields` (Jira, GitHub, and GitLab): typed multi-field reads and idempotent writes through `tracker.Fielder` (`tracker.JiraClient`, `tracker.ForgeClient`, `tracker.GitLabFieldClient`). Jira also supports atomic ADF replacement through `set-fields --field-file`. Writes check `allowed_targets` (including the project a moved issue lives in); exit codes include 12, 14, 15 (field not defined), and 16 (validation error) |
 | `internal/cli/issues_target.go` | ~250 | `issues create` and `issues move` destination policy: connection selection, `allowed_targets` checks, and the exit-code-12 denial error |
 | `internal/cli/issues_from_url.go` | ~420 | Shared `--from-url` resolution for the single-issue `issues` commands: URL shape to tracker/project/number, the configured-instance check (exit code 12 before any request), explicit-flag conflicts, and the pull/merge request refusal (exit code 14) unless the command opts in (`allowPullRequests`, `allowMergeRequests`; only `post-comment` accepts GitLab merge requests, which it routes to the merge request notes endpoint) |
 | `internal/cli/jira.go` | ~115 | `jira` command group and the shared project config (Jira gateway project configuration; the `grant` and `service-account` subcommands are in their own files) |

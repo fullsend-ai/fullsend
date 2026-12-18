@@ -51,8 +51,13 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 
 For Jira visible rich-text fields, `fullsend issues set-fields` also accepts
 repeated `--field-file FIELD_ID=PATH` flags in place of `--field`. It replaces
-the supplied ADF documents together in one edit. See the
+changed ADF documents together in one edit and skips the edit if all documents
+match, after checking permissions and editability. See the
 [rich-text example](../guides/user/issues-commands.md#fullsend-issues-get-fields-and-set-fields).
+
+Jira single-select writes require one enabled option with an exact label match
+and a valid option ID. Ambiguous or disabled choices can now fail with exit code
+16, and a stored disabled option reads as `valid: false`.
 
 ### Direct Jira polling
 

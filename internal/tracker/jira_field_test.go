@@ -188,7 +188,7 @@ func TestJiraIssueField_Errors(t *testing.T) {
 		{"not on screen", FieldSpec{Name: "Hidden from screen", Type: FieldNumber}, "1", true, "is not on the edit screen of issue PROJ-5"},
 		{"wrong type", FieldSpec{Name: "Reach", Type: FieldString}, "1", false, "holds a number, not a string"},
 		{"unsupported shape", FieldSpec{Name: "Teams", Type: FieldString}, "x", false, `Jira type "array of option"`},
-		{"bad option", FieldSpec{Name: "Confidence", Type: FieldString}, "Huge", false, `"Huge" is not an allowed value of field "Confidence"`},
+		{"bad option", FieldSpec{Name: "Confidence", Type: FieldString}, "Huge", false, `"Huge" is not an allowed value of field "Confidence" (allowed: "High", "Medium", "Low")`},
 		{"bad number", FieldSpec{Name: "Reach", Type: FieldNumber}, "lots", false, "is not a finite number"},
 		{"bad date", FieldSpec{Name: "Due date", Type: FieldDate}, "31/12/2026", false, "YYYY-MM-DD"},
 		{"no type", FieldSpec{Name: "Reach"}, "1", false, "a field type is required"},
@@ -522,6 +522,54 @@ func TestJiraSetIssueField_HiddenProviderRejection(t *testing.T) {
 	_, err = setIssueField(context.Background(), jc, "PROJ", 5, spec, "x", nil)
 	assert.True(t, forge.IsForbidden(err))
 	assert.False(t, IsFieldInvalid(err))
+}
+
+func TestJiraSelectRequiresUniqueEnabledExactOption(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options []jira.FieldOption
+		allowed string
+		valid   bool
+	}{
+		{name: "disabled", options: []jira.FieldOption{{ID: "10", Value: "High", Disabled: true}}},
+		{name: "duplicate enabled", options: []jira.FieldOption{{ID: "10", Value: "High"}, {ID: "11", Value: "High"}}},
+		{name: "exact case", options: []jira.FieldOption{{ID: "10", Value: "high"}}, allowed: `"high"`},
+		{name: "missing ID", options: []jira.FieldOption{{Value: "High"}}},
+		{name: "padded ID", options: []jira.FieldOption{{ID: " 10", Value: "High"}}},
+		{name: "one enabled match", options: []jira.FieldOption{{ID: "10", Value: "High", Disabled: true}, {ID: "11", Value: "High"}}, valid: true},
+		{
+			name: "list only usable labels",
+			options: []jira.FieldOption{
+				{ID: "1", Value: "High", Disabled: true}, {ID: "2", Value: "Medium"},
+				{ID: "3", Value: "Medium", Disabled: true}, {ID: "4", Value: "Duplicate"},
+				{ID: "5", Value: "Duplicate"}, {Value: "Missing ID"}, {ID: "6", Value: "Low"},
+			},
+			allowed: `"Medium", "Low"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jc, fake := newFieldFake(t)
+			meta := fake.FieldState.EditMeta["customfield_3"]
+			meta.AllowedValues = tc.options
+			fake.FieldState.EditMeta["customfield_3"] = meta
+			spec := FieldSpec{Name: "Confidence", Type: FieldString, Kind: FieldKindSelect}
+			if tc.valid {
+				fake.FieldState.Values["PROJ-5"]["customfield_3"] = json.RawMessage(`{"id":"10","value":"High"}`)
+				got, err := getIssueField(t.Context(), jc, "PROJ", 5, spec)
+				require.NoError(t, err)
+				assert.False(t, got.Valid, "the stored ID is disabled despite an enabled option with the same label")
+				_, err = setIssueField(t.Context(), jc, "PROJ", 5, spec, "High", nil)
+				require.NoError(t, err)
+				assert.Equal(t, 1, fake.FieldState.FieldWrites)
+				assert.Equal(t, "11", storedJiraOptionID(fake.FieldState.Values["PROJ-5"]["customfield_3"]))
+				return
+			}
+			_, err := setIssueField(t.Context(), jc, "PROJ", 5, spec, "High", nil)
+			require.ErrorIs(t, err, ErrFieldInvalid)
+			assert.ErrorContains(t, err, `(allowed: `+tc.allowed+`)`)
+			assert.NotContains(t, fake.FieldState.Requests, "UpdateIssueFields")
+		})
+	}
 }
 
 func TestJiraGetIssueField_Values(t *testing.T) {

@@ -195,11 +195,14 @@ and type, split at the last colon, so a name may contain colons but not
 "=". TYPE may be string/select to require a single select. The value is
 everything after the first "=", parsed according to the type. Quote the
 flag so the shell keeps spaces, e.g. --field "RICE Score:number=12.5".
+Jira single-select values must exactly match one enabled option with a
+valid option ID; otherwise the command exits with status 16.
 
 For Jira visible rich-text fields, use repeated --field-file FIELD_ID=PATH
 instead of --field. Each file contains one Atlassian Document Format (ADF)
 document. The native description and custom textarea fields can be
-replaced together in one request. On success prints {"updated":true}.
+replaced together in one request. Matching documents are not written.
+On success prints {"updated":true}, including when nothing changed.
 
 Jira visible fields, GitHub issue fields, GitHub hidden fields, GitLab
 visible fields, and GitLab hidden fields are written in one request, so
@@ -226,6 +229,7 @@ project, whether refused by allowed_targets or by the tracker with HTTP
 	}
 	addIssuesFieldFlags(cmd, &cfg, "field to write, as NAME:TYPE=VALUE, where TYPE is string, number, date, or string/select (repeatable)")
 	cmd.Flags().StringArrayVar(&cfg.fieldFiles, "field-file", nil, "Jira only: replace a visible rich-text field from an ADF file, as FIELD_ID=PATH (repeatable)")
+	cmd.MarkFlagsOneRequired("field", "field-file")
 	return cmd
 }
 
@@ -551,7 +555,7 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	if documents != nil {
 		client, ok := fielder.(*tracker.JiraClient)
 		if !ok {
-			return fieldsUnsupported(t.trackerName)
+			return &issueOperationUnsupportedError{msg: "--field-file requires a Jira client with rich-text field support"}
 		}
 		if err := client.SetIssueRichTextFields(ctx, t.project, cfg.number, documents, authorize); err != nil {
 			return issueFieldFailure("set", ref, t.trackerName, err)
