@@ -136,8 +136,8 @@ at `origin/main` or running the fix's regression test.
 Record how each item must be described. A fix for a draft advisory gets
 neutral wording everywhere the release is public: the tag message
 (SKILL.md step 6), the repin issue (step 8), the highlights (step 11)
-and the announcement (step 13). Its owner is told the version at step
-14. Commit subjects on `main` are already public and land in the
+and the announcement reply (step 13). Its owner is told the version at
+step 14. Commit subjects on `main` are already public and land in the
 generated changelog as they are; if one names the advisory, raise it
 with the advisory owner before tagging.
 

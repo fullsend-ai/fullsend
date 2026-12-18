@@ -360,12 +360,19 @@ bash skills/cutting-releases/scripts/install-binary.sh <tag> [install-dir]
 The script downloads the archive, verifies its SHA-256 checksum, and
 installs the binary as `fullsend-<tag>` so multiple versions can coexist.
 
-### 13. Draft the announcement
+### 13. Draft the announcement reply
 
-If the user posts releases to a chat channel, draft the post from the
-confirmed highlights. Lead with what users must do: upgrade steps,
-then breaking changes under a "Check before upgrading" heading, then
-the other changes as short bullets. Link to the release and to the
+If the user posts releases to a chat channel, a bot already posts
+"fullsend vX.Y.Z is out!" with the release link there when the release
+is published. Do not draft a new top-level post; that duplicates the
+bot's post. The user posts the announcement as a reply in the thread
+of the bot's release post, with the option to also send the reply to
+the channel turned on.
+
+Draft only the reply text, from the confirmed highlights. Lead with
+what users must do: upgrade steps, then breaking changes under a
+"Check before upgrading" heading, then the other changes as short
+bullets. Link to the release and to the
 versioned docs (`https://fullsend.sh/docs/v/vX.Y.Z/...`), which exist
 only after post-flight step D2.
 
@@ -378,7 +385,8 @@ curl -s -L -o /dev/null -w '%{http_code}\n' <url-without-anchor>
 curl -s -L <url-without-anchor> | grep -c 'id="<anchor>"'
 ```
 
-Show the draft with `AskUserQuestion`; the user posts it.
+Show the draft with `AskUserQuestion`; the user posts it as a reply in
+the bot's release thread with "also send to channel" turned on.
 
 ### 14. Close out
 
