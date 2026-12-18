@@ -605,7 +605,7 @@ func TestRunGitHubTarget_CheckpointWriteFailure(t *testing.T) {
 	}
 }
 
-func TestCredentialIn(t *testing.T) {
+func TestCredentialIn_FindsValuesInRecords(t *testing.T) {
 	record := func(payload string) []DispatchRecord {
 		return []DispatchRecord{{Agent: "triage", StatusNumber: "PROJ-1", EventPayload: []byte(payload)}}
 	}

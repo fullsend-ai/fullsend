@@ -279,7 +279,7 @@ func TestWarnNoMatch_BoundsEventList(t *testing.T) {
 	}
 }
 
-func TestLooksLikeRequest(t *testing.T) {
+func TestLooksLikeRequest_OnlyHumanLabelAdd(t *testing.T) {
 	tests := []struct {
 		name string
 		ne   normevent.Event
@@ -301,7 +301,7 @@ func TestLooksLikeRequest(t *testing.T) {
 	}
 }
 
-func TestDescribeEvent(t *testing.T) {
+func TestDescribeEvent_KindAndLabel(t *testing.T) {
 	tests := []struct {
 		ne   normevent.Event
 		want string
