@@ -152,12 +152,11 @@ type postScriptDecision struct {
 var errOutputScanRemovedResult = errors.New("the output scan removed the result file")
 
 // postScriptGate decides whether the post-script runs once the agent is done.
-// With a validation_loop it needs a validated result (ADR 0022). Without one
-// it runs after a successful agent, after a failed agent only when the agent
-// left a result file that parses (#8305), and after a failed output scan only
-// when that scan is the run's only failure and it left a result file that
-// parses, so the result is still reported while the run fails. --no-post-script
-// is checked by the caller.
+// With a validation_loop it needs a validated result (ADR 0022), even after
+// a contained scan-only failure. Without one it runs after a successful agent,
+// or after an agent or contained scan failure if the agent left a result file
+// that parses and no other cause blocks posting. --no-post-script is checked
+// by the caller.
 func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverride bool, runErr error, outputDir string) postScriptDecision {
 	if h.ValidationLoop != nil && !validationPassed {
 		return postScriptDecision{message: "Skipping post-script: validation did not pass"}
@@ -200,12 +199,17 @@ func postScriptGate(h *harness.Harness, validationPassed, transcriptErrorOverrid
 			agentExitCode: agentErr.exitCode,
 		}
 	}
-	// A scan failure fails the run, but one unreadable, unwritable or
-	// unsanitizable file anywhere under the run directory must not turn a
-	// completed report into silence: when the agent's own result file survived
-	// the scan and still parses, the post-script runs and the run still fails
-	// (#5705).
+	// Validation establishes that the harness has a usable result, which need
+	// not be the conventional JSON file. The containment and result vetoes
+	// above still apply. Without validation, require a parseable result (#5705).
 	if scanOnly {
+		if h.ValidationLoop != nil {
+			return postScriptDecision{
+				run:      true,
+				message:  "Validation passed but the output scan failed: running the post-script; the run still fails",
+				scanOnly: true,
+			}
+		}
 		resultFile, ok := agentResultFile(h, outputDir)
 		if !ok {
 			return postScriptDecision{message: "Skipping post-script: the output scan failed and left no result file that parses"}

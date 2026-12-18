@@ -703,6 +703,48 @@ func enableValidationLoopSecurity(t *testing.T, dir string) {
 	}
 }
 
+func TestRunAgentValidationLoop_CustomResultAfterScanFailure(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the production size cap")
+	}
+	const report = "validated custom report\n"
+	repo := newShallowTestRepo(t)
+	useFakeOpenshellRepoDownloadWithOutput(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/",
+		"/sandbox/workspace/output/reports/review.txt", report)
+	validation := fmt.Sprintf(`#!/bin/sh
+set -eu
+grep -Fxq 'validated custom report' output/reports/review.txt
+test ! -e output/agent-result.json
+dd if=/dev/zero of=output/unrelated.txt bs=1 count=1 seek=%d 2>/dev/null
+`, artifacts.MaxOutputFileBytes)
+	posted := filepath.Join(t.TempDir(), "posted")
+	postScript := fmt.Sprintf("#!/bin/sh\nset -eu\ncat \"$FULLSEND_VALIDATED_ITERATION_DIR/reports/review.txt\" >> %s\n", shellQuoteForTest(posted))
+	dir := writeValidationLoopFullsendDir(t, validation, postScript, 1, "")
+	enableValidationLoopSecurity(t, dir)
+	outputBase := t.TempDir()
+	out, err := runValidationLoopAgent(t, dir, outputBase, repo)
+	var scanErr *outputScanError
+	if !errors.As(err, &scanErr) || !errors.Is(err, artifacts.ErrOutputFileTooLarge) {
+		t.Fatalf("run error = %v, want oversized output scan error\n%s", err, out)
+	}
+	if !strings.Contains(out, "Validation passed:") {
+		t.Fatalf("expected the custom result to pass validation:\n%s", out)
+	}
+	got, err := os.ReadFile(posted)
+	if err != nil || string(got) != report {
+		t.Errorf("post-script recorded %q, err = %v; want %q exactly once\n%s", got, err, report, out)
+	}
+	path := filepath.Join(outputBase, mustRunDir(t, outputBase), "iteration-1", "output", "unrelated.txt")
+	if !scanErr.failedOn(path) {
+		t.Errorf("scan error did not record the unrelated file: %v", scanErr)
+	}
+	if data, err := os.ReadFile(path); err != nil {
+		t.Errorf("read removal marker: %v", err)
+	} else if _, removed := security.OutputRemoval(data); !removed {
+		t.Error("unrelated oversized output was not replaced with a removal marker")
+	}
+}
+
 func TestRunAgentValidationLoop_SelectedResultGate(t *testing.T) {
 	for _, key := range []string{"OTEL_SDK_DISABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
 		t.Setenv(key, "")

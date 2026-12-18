@@ -832,10 +832,13 @@ uses counts, and the log omits individual redaction warnings (ADR 0163). The
 underlying error and telemetry retain the paths and causes; the final CLI
 error does not print them.
 
-When the scan is the run's only failure, the post-script can still publish the
-harness's result (`agent-result.json` by default) if it survived the scan and
-contains a JSON object. A removal marker or a file the scan failed to sanitize
-does not qualify. When the post-script completes successfully after a scan-only
+When a contained scan failure is the run's only failure, a passed validation
+loop can still run the post-script for the validated iteration without requiring
+a JSON result file. Without a loop, the runner requires a surviving result file
+that parses as a JSON object. In both cases, a removal marker or a scan failure
+on a runner-known result path still blocks posting. A post-script that reads a
+custom result path must check that its own input survived sanitization. When the
+post-script completes successfully after a scan-only
 failure, the root span records `fullsend.post_script.completed_after_scan_failure=true`.
 The run still exits non-zero and its root span keeps error status. The attribute
 reports script completion, not confirmation that the script published to a forge.

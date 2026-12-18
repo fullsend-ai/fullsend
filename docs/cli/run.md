@@ -556,13 +556,15 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 - `<code>` is the `Agent exit code` value in the Results block. It is `1` when the agent exited 0
   but its transcript reported an error.
 - A post-run scan failure makes the run exit non-zero. If the scan contained all
-  affected files and the selected result still parses as a JSON object, the
-  post-script can still run. With validation, it uses the validated iteration's
-  output, even when that isn't the final iteration. A removed or unscanned result,
-  uncontained output, or an audit-chain failure blocks posting; a scan failure
-  does not make a timed-out run or a transcript error eligible. If the scan
-  replaced the selected result with a removal marker, skipping the post-script
-  also fails an otherwise successful run.
+  affected files, the post-script can still run. With a passed validation loop,
+  it uses the validated iteration's output, even when that isn't the final
+  iteration, without requiring a JSON result file. Without a loop, the runner
+  still requires a result file that parses as a JSON object. A removed or
+  unscanned runner-known result (`FULLSEND_OUTPUT_FILE` or `agent-result.json`,
+  plus `result.json`), uncontained output, or an audit-chain failure blocks
+  posting. A scan failure does not make a timed-out run or a transcript error
+  eligible. If the scan replaced the selected result with a removal marker,
+  skipping the post-script also fails an otherwise successful run.
 
 ## Provider profiles in run output
 

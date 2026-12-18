@@ -6489,6 +6489,33 @@ func TestPostScriptGate(t *testing.T) {
 		t.Parallel()
 		assert.True(t, postScriptGate(withLoop, true, false, nil, t.TempDir()).run)
 	})
+	t.Run("contained scan failure with a non-JSON configured result", func(t *testing.T) {
+		t.Parallel()
+		dir := writeResult(t, "agent-result.json", "plain text report")
+		scan := &outputScanError{err: os.ErrPermission, files: 1, failed: []string{filepath.Join(dir, "notes.txt")}}
+		if got := postScriptGate(withLoop, true, false, scan, dir); !got.run || !got.scanOnly || got.failure != nil {
+			t.Errorf("validated loop gate = %+v, want posting after contained scan failure", got)
+		}
+		if got := postScriptGate(noLoop, false, false, scan, dir); got.run {
+			t.Errorf("no-loop gate = %+v, want no posting without a JSON object", got)
+		}
+		for _, tc := range []struct {
+			name       string
+			runErr     error
+			transcript bool
+		}{
+			{name: "uncontained", runErr: &outputScanError{err: errUncontainedOutput, files: 1}},
+			{name: "audit", runErr: postScanRunError(nil, postScanArtifactsOutcome(scan, errors.New("audit failed")))},
+			{name: "terminal", runErr: postScanRunError(errors.New("terminal failure"), scan)},
+			{name: "transcript", runErr: scan, transcript: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := postScriptGate(withLoop, true, tc.transcript, tc.runErr, dir); got.run || got.scanOnly {
+					t.Errorf("validated loop gate = %+v, want posting blocked", got)
+				}
+			})
+		}
+	})
 	t.Run("loop, validation failed with a result present", func(t *testing.T) {
 		t.Parallel()
 		runErr := runTerminalError(true, false, false, 1, "", 2, time.Minute, time.Hour)
