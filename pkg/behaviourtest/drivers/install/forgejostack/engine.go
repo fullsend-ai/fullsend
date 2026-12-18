@@ -54,6 +54,14 @@ type Engine interface {
 	RootlessDocker(ctx context.Context) (bool, error)
 }
 
+// VolumeRemover is the optional Engine extension LocalReset needs to
+// remove a persistent stack's named volumes. SocketEngine implements it.
+type VolumeRemover interface {
+	// RemoveVolume removes the named volume. A volume that is already
+	// gone is not an error.
+	RemoveVolume(ctx context.Context, name string) error
+}
+
 // ContainerSpec is the configuration of a container the stack creates.
 type ContainerSpec struct {
 	Image       string
@@ -136,7 +144,10 @@ type SocketEngine struct {
 	client *http.Client
 }
 
-var _ Engine = (*SocketEngine)(nil)
+var (
+	_ Engine        = (*SocketEngine)(nil)
+	_ VolumeRemover = (*SocketEngine)(nil)
+)
 
 // NewSocketEngine returns a SocketEngine for the socket at path.
 func NewSocketEngine(path string) *SocketEngine {
@@ -427,6 +438,15 @@ func (e *SocketEngine) ListContainers(ctx context.Context, key, value string) ([
 		ids = append(ids, c.ID)
 	}
 	return ids, nil
+}
+
+// RemoveVolume force-removes a named volume.
+func (e *SocketEngine) RemoveVolume(ctx context.Context, name string) error {
+	if err := e.doDiscard(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(name), url.Values{"force": {"true"}}, nil,
+		http.StatusNoContent, http.StatusNotFound, http.StatusOK); err != nil {
+		return fmt.Errorf("removing volume %s: %w", name, err)
+	}
+	return nil
 }
 
 // RootlessDocker reports whether the engine is a rootless Docker daemon.

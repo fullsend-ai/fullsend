@@ -61,14 +61,16 @@ var commitSHAPattern = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 // AgentsRepo repository, commits the fixture in one commit, and records
 // that commit as the pinned revision.
 func (s *Stack) seedAgentDefinitions(ctx context.Context) error {
-	if err := s.apiExpect(ctx, http.MethodPost, "api/v1/orgs", map[string]any{
+	// An organization or repository left by an interrupted earlier start
+	// is kept, so a persistent stack's bootstrap can resume.
+	if err := s.apiCreate(ctx, "api/v1/orgs", map[string]any{
 		"username": AgentsOwner, "visibility": "public",
-	}, http.StatusCreated); err != nil {
+	}); err != nil {
 		return fmt.Errorf("creating organization %s: %w", AgentsOwner, err)
 	}
-	if err := s.apiExpect(ctx, http.MethodPost, "api/v1/orgs/"+AgentsOwner+"/repos", map[string]any{
+	if err := s.apiCreate(ctx, "api/v1/orgs/"+AgentsOwner+"/repos", map[string]any{
 		"name": AgentsRepo, "auto_init": true, "default_branch": defaultBranch, "private": false,
-	}, http.StatusCreated); err != nil {
+	}); err != nil {
 		return fmt.Errorf("creating repository %s/%s: %w", AgentsOwner, AgentsRepo, err)
 	}
 	paths := make([]string, 0, len(agentFixture))
@@ -90,22 +92,58 @@ func (s *Stack) seedAgentDefinitions(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("committing the fixture: %w", err)
 	}
-	if status != http.StatusCreated {
-		return fmt.Errorf("committing the fixture: HTTP %d: %s", status, truncate(body))
+	repoPath := "api/v1/repos/" + AgentsOwner + "/" + AgentsRepo
+	switch status {
+	case http.StatusCreated:
+		var out struct {
+			Commit struct {
+				SHA string `json:"sha"`
+			} `json:"commit"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return fmt.Errorf("committing the fixture: %w", err)
+		}
+		if !commitSHAPattern.MatchString(out.Commit.SHA) {
+			return fmt.Errorf("committing the fixture: response has no commit SHA: %s", truncate(body))
+		}
+		s.agentsRef = out.Commit.SHA
+		return nil
+	case http.StatusConflict, http.StatusUnprocessableEntity:
+		// The fixture files exist: an earlier start committed them (the
+		// commit is atomic) but did not record the revision. Pin the
+		// branch head, which is that commit.
+		sha, err := s.branchHead(ctx, repoPath)
+		if err != nil {
+			return fmt.Errorf("the fixture is already committed, but its revision cannot be read: %w", err)
+		}
+		s.agentsRef = sha
+		return nil
+	}
+	return fmt.Errorf("committing the fixture: HTTP %d: %s", status, truncate(body))
+}
+
+// branchHead returns the head commit of the default branch of the
+// repository at repoPath (an API path relative to the canonical URL).
+func (s *Stack) branchHead(ctx context.Context, repoPath string) (string, error) {
+	status, body, err := s.api(ctx, http.MethodGet, repoPath+"/branches/"+defaultBranch, nil, true)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("GET %s/branches/%s: HTTP %d: %s", repoPath, defaultBranch, status, truncate(body))
 	}
 	var out struct {
 		Commit struct {
-			SHA string `json:"sha"`
+			ID string `json:"id"`
 		} `json:"commit"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return fmt.Errorf("committing the fixture: %w", err)
+		return "", err
 	}
-	if !commitSHAPattern.MatchString(out.Commit.SHA) {
-		return fmt.Errorf("committing the fixture: response has no commit SHA: %s", truncate(body))
+	if !commitSHAPattern.MatchString(out.Commit.ID) {
+		return "", fmt.Errorf("response has no commit id: %s", truncate(body))
 	}
-	s.agentsRef = out.Commit.SHA
-	return nil
+	return out.Commit.ID, nil
 }
 
 // AgentsRef returns the commit of the seeded agent-definition repository.

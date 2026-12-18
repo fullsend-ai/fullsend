@@ -75,6 +75,37 @@ type Config struct {
 	// PollInterval is the readiness poll interval. Zero uses
 	// DefaultPollInterval.
 	PollInterval time.Duration
+	// State, when set, makes the stack persistent: Forgejo's data and
+	// configuration and the runner's registration live in named engine
+	// volumes (VolumeNames) that outlive the containers, and Start
+	// reuses the secrets and seeding recorded in State, updating it as
+	// it seeds. Name and Port are then required, since the volumes and
+	// the canonical URL must stay the same across starts. Nil makes a
+	// disposable stack whose state is removed with its containers.
+	State *PersistentState
+}
+
+// PersistentState is what a persistent stack (Config.State) keeps
+// between starts, besides its volumes. It holds credentials: store it
+// only where the developer alone can read it.
+type PersistentState struct {
+	// SecretKey is Forgejo's SECRET_KEY. Empty generates one.
+	SecretKey string `json:"secret_key"`
+	// AdminPassword is the local admin user's password. Empty
+	// generates one.
+	AdminPassword string `json:"admin_password"`
+	// Seeded records that the admin user and the agent-definition
+	// repository exist, so a later start does not create them again.
+	Seeded bool `json:"seeded"`
+	// AgentsRef is the commit of the seeded agent-definition repository.
+	AgentsRef string `json:"agents_ref,omitempty"`
+}
+
+// VolumeNames returns the named volumes a persistent stack called name
+// keeps its state in: Forgejo's data, Forgejo's configuration, and the
+// runner's registration.
+func VolumeNames(name string) []string {
+	return []string{name + "-forgejo-data", name + "-forgejo-config", name + "-runner-data"}
 }
 
 // Stack is a running managed Forgejo and Forgejo Runner stack.
@@ -95,6 +126,10 @@ type Stack struct {
 
 	// agentsRef is the commit of the seeded agent-definition repository.
 	agentsRef string
+
+	// state holds the stack's secrets and seeding progress: Config.State
+	// for a persistent stack, a private copy otherwise.
+	state *PersistentState
 
 	mu         sync.Mutex
 	containers []startedContainer
@@ -135,6 +170,9 @@ func Start(ctx context.Context, cfg Config) (*Stack, error) {
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = DefaultPollInterval
 	}
+	if cfg.State != nil && (cfg.Name == "" || cfg.Port == 0) {
+		return nil, errors.New("forgejo stack: a persistent stack needs a fixed name and port")
+	}
 	if cfg.Name == "" {
 		suffix, err := randomHex(4)
 		if err != nil {
@@ -149,15 +187,30 @@ func Start(ctx context.Context, cfg Config) (*Stack, error) {
 		}
 		cfg.Port = port
 	}
-	password, err := randomHex(16)
-	if err != nil {
-		return nil, err
+	state := cfg.State
+	if state == nil {
+		state = &PersistentState{}
+	}
+	if state.AdminPassword == "" {
+		password, err := randomHex(16)
+		if err != nil {
+			return nil, err
+		}
+		state.AdminPassword = password
+	}
+	if state.SecretKey == "" {
+		secretKey, err := randomHex(32)
+		if err != nil {
+			return nil, err
+		}
+		state.SecretKey = secretKey
 	}
 	s := &Stack{
 		cfg:           cfg,
 		name:          cfg.Name,
 		url:           "http://127.0.0.1:" + strconv.Itoa(cfg.Port) + "/",
-		adminPassword: password,
+		adminPassword: state.AdminPassword,
+		state:         state,
 	}
 	if err := s.start(ctx); err != nil {
 		err = fmt.Errorf("forgejo stack %s: %w%s", s.name, err, s.diagnostics(ctx))
@@ -196,11 +249,7 @@ func (s *Stack) start(ctx context.Context) error {
 		}
 	}
 
-	secretKey, err := randomHex(32)
-	if err != nil {
-		return err
-	}
-	if err := s.run(ctx, "forgejo", s.forgejoSpec(secretKey)); err != nil {
+	if err := s.run(ctx, "forgejo", s.forgejoSpec(s.state.SecretKey)); err != nil {
 		return fmt.Errorf("startup: %w", err)
 	}
 	logf("forgejo-dev: waiting for Forgejo at %s", s.url)
@@ -208,14 +257,27 @@ func (s *Stack) start(ctx context.Context) error {
 		return fmt.Errorf("readiness: %w", err)
 	}
 	forgejoID := s.containerID("forgejo")
-	if _, err := s.exec(ctx, forgejoID, "forgejo", "admin", "user", "create", "--admin",
-		"--username", adminUser, "--password", s.adminPassword, "--email", adminEmail,
-		"--must-change-password=false"); err != nil {
-		return fmt.Errorf("startup: creating the admin user: %w", err)
-	}
-	logf("forgejo-dev: seeding the agent-definition repository %s/%s", AgentsOwner, AgentsRepo)
-	if err := s.seedAgentDefinitions(ctx); err != nil {
-		return fmt.Errorf("startup: seeding the agent-definition repository: %w", err)
+	if s.state.Seeded {
+		// A persistent stack's volumes already hold the admin user and
+		// the agent-definition repository.
+		logf("forgejo-dev: reusing the seeded agent-definition repository %s/%s at %s", AgentsOwner, AgentsRepo, s.state.AgentsRef)
+		s.agentsRef = s.state.AgentsRef
+	} else {
+		// A first start that failed after creating the admin user leaves
+		// it in the kept volume; resume from there instead of failing.
+		if s.adminExists(ctx) {
+			logf("forgejo-dev: reusing the admin user %s", adminUser)
+		} else if _, err := s.exec(ctx, forgejoID, "forgejo", "admin", "user", "create", "--admin",
+			"--username", adminUser, "--password", s.adminPassword, "--email", adminEmail,
+			"--must-change-password=false"); err != nil {
+			return fmt.Errorf("startup: creating the admin user: %w", err)
+		}
+		logf("forgejo-dev: seeding the agent-definition repository %s/%s", AgentsOwner, AgentsRepo)
+		if err := s.seedAgentDefinitions(ctx); err != nil {
+			return fmt.Errorf("startup: seeding the agent-definition repository: %w", err)
+		}
+		s.state.Seeded = true
+		s.state.AgentsRef = s.agentsRef
 	}
 	token, err := s.exec(ctx, forgejoID, "forgejo", "actions", "generate-runner-token")
 	if err != nil {
@@ -243,7 +305,13 @@ func (s *Stack) start(ctx context.Context) error {
 // on the canonical URL's loopback port.
 func (s *Stack) forgejoSpec(secretKey string) ContainerSpec {
 	port := strconv.Itoa(s.cfg.Port)
+	var binds []string
+	if s.cfg.State != nil {
+		volumes := VolumeNames(s.name)
+		binds = []string{volumes[0] + ":/var/lib/gitea", volumes[1] + ":/etc/gitea"}
+	}
 	return ContainerSpec{
+		Binds:  binds,
 		Image:  ForgejoImage,
 		Labels: map[string]string{StackLabel: s.name},
 		Env: []string{
@@ -264,14 +332,17 @@ func (s *Stack) forgejoSpec(secretKey string) ContainerSpec {
 	}
 }
 
-// runnerScript registers the runner, then runs its daemon. Values come
-// from the container environment so nothing is interpolated into the
-// script itself.
+// runnerScript registers the runner unless /data already holds its
+// registration (a persistent stack's runner volume), then runs its
+// daemon. Values come from the container environment so nothing is
+// interpolated into the script itself.
 const runnerScript = `set -eu
 printf '%s\n' "$FULLSEND_RUNNER_CONFIG" > /data/config.yml
-forgejo-runner register --no-interactive --config /data/config.yml \
-  --instance "$FULLSEND_FORGEJO_URL" --token "$FULLSEND_RUNNER_TOKEN" \
-  --name "$FULLSEND_RUNNER_NAME" --labels "$FULLSEND_RUNNER_LABELS"
+if [ ! -s /data/.runner ]; then
+  forgejo-runner register --no-interactive --config /data/config.yml \
+    --instance "$FULLSEND_FORGEJO_URL" --token "$FULLSEND_RUNNER_TOKEN" \
+    --name "$FULLSEND_RUNNER_NAME" --labels "$FULLSEND_RUNNER_LABELS"
+fi
 exec forgejo-runner daemon --config /data/config.yml`
 
 // runnerSpec configures the runner: it reaches the engine through the
@@ -281,6 +352,10 @@ exec forgejo-runner daemon --config /data/config.yml`
 // mounted socket under rootful Docker; under rootless Podman, root is
 // the invoking user.
 func (s *Stack) runnerSpec(token string) ContainerSpec {
+	binds := []string{s.cfg.SocketPath + ":/var/run/docker.sock"}
+	if s.cfg.State != nil {
+		binds = append(binds, VolumeNames(s.name)[2]+":/data")
+	}
 	return ContainerSpec{
 		Image:  RunnerImage,
 		Labels: map[string]string{StackLabel: s.name},
@@ -297,7 +372,7 @@ func (s *Stack) runnerSpec(token string) ContainerSpec {
 		User:        "0:0",
 		WorkingDir:  "/data",
 		NetworkMode: "host",
-		Binds:       []string{s.cfg.SocketPath + ":/var/run/docker.sock"},
+		Binds:       binds,
 		SecurityOpt: []string{"label=disable"},
 	}
 }
@@ -415,6 +490,17 @@ func (s *Stack) awaitJob(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.JobTimeout)
 	defer cancel()
 	repoPath := "api/v1/repos/" + adminUser + "/" + readinessRepo
+	if s.cfg.State != nil {
+		// A persistent stack keeps the previous start's readiness
+		// repository; recreate it so its run is this start's.
+		status, body, err := s.api(ctx, http.MethodDelete, repoPath, nil, true)
+		if err != nil {
+			return fmt.Errorf("deleting the previous readiness repository: %w", err)
+		}
+		if status != http.StatusNoContent && status != http.StatusNotFound {
+			return fmt.Errorf("deleting the previous readiness repository: HTTP %d: %s", status, truncate(body))
+		}
+	}
 	if err := s.apiExpect(ctx, http.MethodPost, "api/v1/user/repos", map[string]any{
 		"name": readinessRepo, "auto_init": true, "default_branch": defaultBranch, "private": true,
 	}, http.StatusCreated); err != nil {
@@ -524,6 +610,15 @@ func (s *Stack) serverVersion(ctx context.Context) string {
 // api calls the Forgejo API at path (relative to the canonical URL),
 // authenticating as the admin user when auth is set.
 func (s *Stack) api(ctx context.Context, method, path string, body any, auth bool) (int, []byte, error) {
+	if auth {
+		return s.apiAs(ctx, method, path, body, adminUser, s.adminPassword)
+	}
+	return s.apiAs(ctx, method, path, body, "", "")
+}
+
+// apiAs calls the Forgejo API at path (relative to the canonical URL),
+// authenticating as user with password when user is set.
+func (s *Stack) apiAs(ctx context.Context, method, path string, body any, user, password string) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -539,8 +634,8 @@ func (s *Stack) api(ctx context.Context, method, path string, body any, auth boo
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if auth {
-		req.SetBasicAuth(adminUser, s.adminPassword)
+	if user != "" {
+		req.SetBasicAuth(user, password)
 	}
 	resp, err := s.cfg.HTTPClient.Do(req)
 	if err != nil {
@@ -549,6 +644,13 @@ func (s *Stack) api(ctx context.Context, method, path string, body any, auth boo
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, data, err
+}
+
+// adminExists reports whether the admin user already exists with the
+// stack's admin password: an authenticated API call as the admin succeeds.
+func (s *Stack) adminExists(ctx context.Context) bool {
+	status, _, err := s.api(ctx, http.MethodGet, "api/v1/user", nil, true)
+	return err == nil && status == http.StatusOK
 }
 
 // apiExpect is an authenticated api call that must return want.
