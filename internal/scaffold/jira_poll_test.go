@@ -545,6 +545,7 @@ func TestJiraPollWorkflowCheckDispatches(t *testing.T) {
 // The batch check's verify step names the poll when it ended without a record
 // count. A batch that GitHub rejects at "Build dispatch matrix" also fails the
 // poll but keeps its count, so it still fails as one that did not arrive whole.
+// A poll that succeeded without records still fails as an empty batch.
 func TestJiraPollBatchCheckVerify_TellsFailedPollFromRejectedBatch(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs a workflow step in Bash")
@@ -552,15 +553,27 @@ func TestJiraPollBatchCheckVerify_TellsFailedPollFromRejectedBatch(t *testing.T)
 	step := extractWorkflowStep(t, "jira-poll-batch-check.yml", "verify", "Count the records that reached their own job")
 	assert.Equal(t, "${{ needs.poll.result }}", step.Env["POLL_RESULT"])
 
-	tests := []struct{ name, count, want string }{
-		{name: "poll ended without a count", want: "::error::the poll ended as 'failure' without a record count: see the 'Poll a fake Jira' job"},
-		{name: "batch rejected at the matrix", count: "30", want: "::error::the dispatch job ended as 'skipped': the batch did not arrive whole"},
+	// The verify job runs after a failed poll only under always(), and the
+	// message names the poll stand-in's job.
+	var batchCheck, pollStandIn struct {
+		Jobs map[string]struct{ Name, If string } `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/jira-poll-batch-check.yml")(t), &batchCheck))
+	require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/jira-poll-batch-check-poll.yml")(t), &pollStandIn))
+	assert.Equal(t, "${{ always() }}", batchCheck.Jobs["verify"].If)
+	assert.Contains(t, step.Run, "see the '"+pollStandIn.Jobs["poll"].Name+"' job")
+
+	tests := []struct{ name, count, poll, want string }{
+		{name: "poll ended without a count", poll: "failure", want: "::error::the poll ended as 'failure' without a record count: see the 'Poll a fake Jira' job"},
+		{name: "batch rejected at the matrix", count: "30", poll: "failure", want: "::error::the dispatch job ended as 'skipped': the batch did not arrive whole"},
+		{name: "poll succeeded without a count", poll: "success", want: "::error::the batch holds no records"},
+		{name: "poll succeeded with no records", count: "0", poll: "success", want: "::error::the batch holds no records"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.Command("bash", "-c", step.Run)
 			cmd.Env = append(os.Environ(), "CASE=wide", "EXPECTED="+tt.count, "BYTES=",
-				"POLL_RESULT=failure", "DISPATCH_RESULT=skipped")
+				"POLL_RESULT="+tt.poll, "DISPATCH_RESULT=skipped")
 			out, err := cmd.CombinedOutput()
 			require.Error(t, err)
 			assert.Contains(t, string(out), tt.want)
