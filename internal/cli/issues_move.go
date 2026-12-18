@@ -224,7 +224,7 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 		// source project can address an issue that now lives in a project
 		// that is not allowed. Authorize the canonical project before any write.
 		ref := issueRef(trackerName, sourceProject, number)
-		if err := checkJiraIssueCurrentProject(ctx, tc, ref, sourceProject, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		if _, err := checkJiraIssueCurrentProject(ctx, tc, ref, sourceProject, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			if forge.IsForbidden(err) {
 				return jiraReadRefused("read issue "+ref, err)
 			}
