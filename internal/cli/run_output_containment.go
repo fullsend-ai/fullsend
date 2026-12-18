@@ -16,7 +16,8 @@ import (
 // check avoids allocating a large buffer for a file already over the limit;
 // the bounded read enforces the limit even if the file grows after Stat.
 func readOutputFile(path string, maxBytes int64) ([]byte, error) {
-	if err := checkRegularOutput(path); err != nil {
+	expected, err := lstatRegularOutput(path)
+	if err != nil {
 		return nil, err
 	}
 	f, err := os.Open(path)
@@ -24,9 +25,18 @@ func readOutputFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readOpenedOutputFile(f, expected, maxBytes)
+}
+
+func readOpenedOutputFile(f *os.File, expected os.FileInfo, maxBytes int64) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
+	}
+	// Validate the opened file before reading any bytes: the path may have
+	// changed between Lstat and Open.
+	if !info.Mode().IsRegular() || !os.SameFile(expected, info) {
+		return nil, errors.New("output file changed before it could be read")
 	}
 	var data bytes.Buffer
 	if err := artifacts.CopyOutputBounded(&data, f, info.Size(), maxBytes); err != nil {
@@ -36,14 +46,19 @@ func readOutputFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 func checkRegularOutput(path string) error {
+	_, err := lstatRegularOutput(path)
+	return err
+}
+
+func lstatRegularOutput(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("output is not a regular file")
+		return nil, errors.New("output is not a regular file")
 	}
-	return nil
+	return info, nil
 }
 
 // failedOutputPaths collects the paths of the output files the scan could not
