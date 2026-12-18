@@ -100,6 +100,9 @@ func TestArtifactSnapshotEnvIsReserved(t *testing.T) {
 	if !isReservedSandboxKey(key) {
 		t.Error("sandbox must reserve the artifact handoff key")
 	}
+	if !isReservedSandboxKey(strings.ToLower(key)) {
+		t.Error("sandbox must reserve the lowercase artifact handoff key")
+	}
 	h := &harness.Harness{RunnerEnv: map[string]string{key: "fixture"}}
 	for name, env := range map[string][]string{
 		"inherited": inheritedScriptEnv(),
@@ -427,8 +430,8 @@ func TestScanOutputContainsNonRegularEntries(t *testing.T) {
 	if !errors.As(err, &scan) {
 		t.Fatalf("error = %v; want As %v", err, &scan)
 	}
-	if !(scan.failedOn(link)) {
-		t.Error("expected True: scan.failedOn(link)")
+	if !scan.failedOn(link) {
+		t.Error("scan did not record the quarantined symlink")
 	}
 	_, err = os.Lstat(link)
 	if !errors.Is(err, os.ErrNotExist) {
@@ -467,8 +470,8 @@ func TestScanReadContainment(t *testing.T) {
 			if !errors.As(err, &scan) {
 				t.Fatalf("error = %v; want As %v", err, &scan)
 			}
-			if !(scan.failedOn(path)) {
-				t.Error("expected True: scan.failedOn(path)")
+			if !scan.failedOn(path) {
+				t.Error("scan did not record the failed path")
 			}
 			if got, want := scanPermitsFullArtifact(postScanArtifactsOutcome(err, nil)), tc.contained; got != want {
 				t.Errorf("got %v, want %v", got, want)
@@ -488,8 +491,8 @@ func TestScanReadContainment(t *testing.T) {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				reason, removed := security.OutputRemoval(data)
-				if !(removed) {
-					t.Error("expected True: removed")
+				if !removed {
+					t.Error("quarantine did not remove the entry")
 				}
 				if got, want := reason, security.RemovalReasonUnwritable; got != want {
 					t.Errorf("got %v, want %v", got, want)
@@ -658,8 +661,8 @@ func TestScanHostFindingAppend(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if !(chain.Valid) {
-				t.Error("expected True: chain.Valid")
+			if !chain.Valid {
+				t.Error("findings audit chain did not verify")
 			}
 			want := 1
 			if state == "existing chain" {

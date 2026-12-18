@@ -410,8 +410,8 @@ func TestScanOutputFiles_SingleRecordJSONL_PreservesLineCount(t *testing.T) {
 func assertSplitPrivateKeyRemoval(t *testing.T, doc []byte) {
 	t.Helper()
 	reason, removed := security.OutputRemoval(doc)
-	if !(removed) {
-		t.Fatal("expected True: removed")
+	if !removed {
+		t.Fatal("expected the output to be removed")
 	}
 	if got, want := reason, security.RemovalReasonSplitPrivateKey; got != want {
 		t.Errorf("got %v, want %v", got, want)
@@ -436,8 +436,8 @@ func TestScanOutputFiles_JSONLCrossValuePrivateKeyRemainsValid(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 	line := strings.TrimSpace(string(got))
-	if !(json.Valid([]byte(line))) {
-		t.Errorf("each JSONL record must remain valid JSON: %s: expected True: json.Valid([]byte(line))", line)
+	if !json.Valid([]byte(line)) {
+		t.Errorf("each JSONL record must remain valid JSON: %s", line)
 	}
 	if strings.Contains(line, "PRIVATE KEY-----") {
 		t.Errorf("the members carrying the markers must be masked: %q unexpectedly contains %q", line, "PRIVATE KEY-----")
@@ -469,8 +469,8 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 	for _, line := range lines {
-		if !(json.Valid([]byte(line))) {
-			t.Errorf("each line must be valid JSON: %s: expected True: json.Valid([]byte(line))", line)
+		if !json.Valid([]byte(line)) {
+			t.Errorf("each line must be valid JSON: %s", line)
 		}
 		if !strings.Contains(line, "output removed") {
 			t.Errorf("%q does not contain %q", line, "output removed")
@@ -485,6 +485,9 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 // the child registers the fixture and continues, so no sibling test sees it.
 func registerScanTestSecret(t *testing.T, value string) bool {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping isolated runtime secret test in short mode")
+	}
 	const childEnv = "FULLSEND_TEST_SCAN_RUNTIME_SECRET_CHILD"
 	if os.Getenv(childEnv) == t.Name() {
 		if !security.RegisterRuntimeSecret(value) {
@@ -542,8 +545,8 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if !(json.Valid(got)) {
-				t.Errorf("a replaced file must still be valid JSON: %s: expected True: json.Valid(got)", got)
+			if !json.Valid(got) {
+				t.Errorf("a replaced file must still be valid JSON: %s", got)
 			}
 			if strings.Contains(string(got), secret) {
 				t.Errorf("%q unexpectedly contains %q", string(got), secret)
@@ -588,11 +591,11 @@ func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !(bytes.HasPrefix(got, []byte("\ufeff"))) {
-		t.Errorf("the encoding mark must survive: %q: expected True: bytes.HasPrefix(got, []byte(\"\\ufeff\"))", got)
+	if !bytes.HasPrefix(got, []byte("\ufeff")) {
+		t.Errorf("the encoding mark must survive: %q", got)
 	}
-	if !(json.Valid(bytes.TrimPrefix(got, []byte("\ufeff")))) {
-		t.Errorf("a replaced file must still be valid JSON: %s: expected True: json.Valid(bytes.TrimPrefix(got, []byte(\"\\ufeff\")))", got)
+	if !json.Valid(bytes.TrimPrefix(got, []byte("\ufeff"))) {
+		t.Errorf("a replaced file must still be valid JSON after its encoding mark: %s", got)
 	}
 	if strings.Contains(string(got), secret) {
 		t.Errorf("%q unexpectedly contains %q", string(got), secret)
@@ -665,8 +668,8 @@ func TestScanOutputFiles_ReportsFailedQuarantine(t *testing.T) {
 	if !errors.As(err, &scanErr) {
 		t.Fatalf("error = %v; want As %v", err, &scanErr)
 	}
-	if !(scanErr.failedOn(path)) {
-		t.Error("the file whose write and quarantine both failed must be recorded, so the gate cannot post its unredacted bytes: expected True: scanErr.failedOn(path)")
+	if !scanErr.failedOn(path) {
+		t.Error("the scan did not record the path whose write and quarantine both failed")
 	}
 	if scanErr.failedOn(filepath.Join(dir, "other.json")) {
 		t.Error("a file the scan handled is not recorded: expected False: scanErr.failedOn(filepath.Join(dir, \"other.json\"))")
@@ -708,8 +711,8 @@ func TestScanOutputFiles_SanitizerErrorContainsFileAndContinues(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	reason, removed := security.OutputRemoval(got)
-	if !(removed) {
-		t.Error("an unsanitizable file must be contained: expected True: removed")
+	if !removed {
+		t.Error("an unsanitizable file must be contained")
 	}
 	if got, want := reason, security.RemovalReasonUnwritable; got != want {
 		t.Errorf("got %v, want %v", got, want)
@@ -814,8 +817,8 @@ func TestScanOutputFiles_HandlesJSONLAndNDJSON(t *testing.T) {
 				t.Fatalf("record count must not change in %s: got %v, want %v", ext, got, want)
 			}
 			for _, line := range lines {
-				if !(json.Valid([]byte(line))) {
-					t.Errorf("each record must stay valid JSON in %s: %s: expected True: json.Valid([]byte(line))", ext, line)
+				if !json.Valid([]byte(line)) {
+					t.Errorf("each record must stay valid JSON in %s: %s", ext, line)
 				}
 			}
 		})
@@ -856,8 +859,8 @@ func TestScanOutputFiles_WritesWhenBytesModifiedEvenWithZeroFindings(t *testing.
 // purpose (#5705).
 func TestScanOutputFiles_NoAnnotationForPreexistingMarkerLine(t *testing.T) {
 	marker, ok := security.OutputRemovalDocument(security.RemovalReasonCrossRecord)
-	if !(ok) {
-		t.Fatal("expected True: ok")
+	if !ok {
+		t.Fatal("could not construct a cross-record removal marker")
 	}
 	content := string(marker) + "\n" +
 		`{"event":"done"}` + "\n"
@@ -1041,8 +1044,8 @@ func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	if strings.Contains(string(gotJSON), secretNum) {
 		t.Errorf("%q unexpectedly contains %q", string(gotJSON), secretNum)
 	}
-	if !(json.Valid(gotJSON)) {
-		t.Error("expected True: json.Valid(gotJSON)")
+	if !json.Valid(gotJSON) {
+		t.Errorf("sanitized JSON is invalid: %s", gotJSON)
 	}
 
 	gotJSONL, err := os.ReadFile(jsonlPath)
@@ -1056,8 +1059,8 @@ func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	if got, want := len(lines), 1; got != want {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if !(json.Valid([]byte(lines[0]))) {
-		t.Error("expected True: json.Valid([]byte(lines[0]))")
+	if !json.Valid([]byte(lines[0])) {
+		t.Errorf("sanitized JSONL record is invalid: %s", lines[0])
 	}
 }
 
@@ -1141,8 +1144,8 @@ func TestScanOutputFiles_UnreadableFileFailsClosed(t *testing.T) {
 			t.Errorf("want an unwritable removal marker; got %q", contained)
 		}
 	} else {
-		if !(os.IsNotExist(readErr)) {
-			t.Errorf("an unreadable file that cannot be replaced must be removed: %v: expected True: os.IsNotExist(readErr)", readErr)
+		if !os.IsNotExist(readErr) {
+			t.Errorf("an unreadable file that cannot be replaced must be removed: %v", readErr)
 		}
 	}
 }
@@ -1286,12 +1289,12 @@ func TestScanOutputFiles_SanitizesBOMPrefixedJSONStructurally(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	bom := []byte("\ufeff")
-	if !(bytes.HasPrefix(got, bom)) {
-		t.Fatalf("a BOM-prefixed file keeps its encoding mark: %q: expected True: bytes.HasPrefix(got, bom)", got)
+	if !bytes.HasPrefix(got, bom) {
+		t.Fatalf("a BOM-prefixed file keeps its encoding mark: %q", got)
 	}
 	body := bytes.TrimPrefix(got, bom)
-	if !(json.Valid(body)) {
-		t.Errorf("the sanitized document must stay valid JSON: %s: expected True: json.Valid(body)", body)
+	if !json.Valid(body) {
+		t.Errorf("the sanitized document must stay valid JSON: %s", body)
 	}
 	if strings.Contains(string(body), "BEGIN RSA") {
 		t.Errorf("%q unexpectedly contains %q", string(body), "BEGIN RSA")

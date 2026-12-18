@@ -7861,6 +7861,7 @@ func printExtractedOutputFiles(printer *ui.Printer, extracted []string, elapsed 
 	printer.StepDone(fmt.Sprintf("Extracted %d output file(s) (%.1fs)", len(extracted), elapsed.Seconds()))
 }
 
+// injectTraceID appends FULLSEND_TRACE_ID to the sandbox .env file.
 func injectTraceID(sandboxName, traceID string) error {
 	if !security.IsShellSafeTraceID(traceID) {
 		return fmt.Errorf("invalid trace ID format: %q", traceID)

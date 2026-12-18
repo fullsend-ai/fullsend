@@ -553,8 +553,10 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 - Without a loop, a behavioral limit (`error_max_turns`, `error_max_budget_usd`) does not fail the
   run, even though the agent exits non-zero. The post-script runs with
   `FULLSEND_AGENT_EXIT_REASON` set so it can report the interruption.
-- `<code>` is the `Agent exit code` value in the Results block. It is `1` when the agent exited 0
-  but its transcript reported an error.
+- `<code>` is the effective agent exit code: it is `1` when the agent exited 0
+  but its transcript reported an error. When a Results block is printed, its
+  `Agent exit code` field shows this value. Some post-run failures return
+  before the Results block.
 - A post-run scan failure makes the run exit non-zero. If the scan contained all
   affected files, the post-script can still run. With a passed validation loop,
   it uses the validated iteration's output, even when that isn't the final
@@ -565,6 +567,13 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
   posting. A scan failure does not make a timed-out run or a transcript error
   eligible. If the scan replaced the selected result with a removal marker,
   skipping the post-script also fails an otherwise successful run.
+- A non-regular output entry, such as a symlink, counts as a scan failure even
+  when the scanner removes it. Removal contains the entry; it does not make
+  the scan pass.
+- If the runner cannot create the findings directory, finds a non-regular
+  `findings.jsonl`, cannot read the chain during verification, or detects an
+  invalid chain, the run fails and the post-script is skipped. No findings
+  file by itself is not a failure.
 
 ## Provider profiles in run output
 

@@ -399,9 +399,10 @@ produce a complete snapshot, CI falls back to `metadata` for the current run
 only. Metadata comes from the live run and can include final telemetry and eval
 measurements, subject to the metadata filters. A failure before the runner
 can identify a run directory produces no upload. The fallback does not change
-the run's exit status. Explicit `metadata` and `none` do not need a snapshot.
-At `all`, an explicitly empty `--scan-snapshot-dir=` cannot identify a run, so
-staging fails and uploads nothing. Omitting the flag stages eligible files from every run under
+the run's exit status. Explicit `metadata` needs a current-run identity but
+not a captured snapshot. `none` needs neither. At `all` or `metadata`, an
+explicitly empty `--scan-snapshot-dir=` cannot identify a run, so staging
+fails and uploads nothing. Omitting the flag stages eligible files from every run under
 `--output-dir` without requiring a scan. Do this only when you intend to stage
 existing output locally or manually.
 
@@ -427,12 +428,9 @@ and skips run-artifact uploads at every level, including `metadata`. The
 warning does not change the run's exit status.
 
 If you use GitLab, re-sync the scaffold as well as upgrading the CLI. If you
-maintain a custom wrapper, follow the shipped wrappers: allocate a fresh
-private directory for each invocation, pass it to `fullsend run` as
-`FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR`, and pass the same path to
-`fullsend prepare-artifacts --scan-snapshot-dir`. Do not omit the flag to
-support older CLIs: an `all` request without it stages live output without
-requiring a scan.
+maintain a custom wrapper, follow the [CI artifact handoff contract](../../normative/run-artifacts/v1/README.md).
+Do not omit the flag to support older CLIs: an `all` request without it stages
+live output without requiring a scan.
 
 If you roll back only the CLI pin to a version without the flag, the newer
 wrapper skips artifact uploads. If you also roll back the action or scaffold,

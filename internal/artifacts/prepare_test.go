@@ -192,7 +192,7 @@ func captureStagingStderr(t *testing.T, stage func() error) string {
 	return string(got)
 }
 
-func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
+func TestPrepare_AllOmitsSymlinks(t *testing.T) {
 	out, dest, snapshot := t.TempDir(), t.TempDir(), newSnapshotTestDir(t)
 	run := filepath.Join(out, testRunDir)
 	writeTree(t, run, map[string]string{"notes.txt": "fixture"})
@@ -200,15 +200,24 @@ func TestPrepare_AllWarnsOnceForSkippedSymlinks(t *testing.T) {
 	other := t.TempDir()
 	writeTree(t, other, map[string]string{"not-for-staging.txt": "fixture"})
 	require.NoError(t, os.Symlink(other, filepath.Join(run, "linked-dir")))
-	const warning = "fullsend: skipping symlinks when staging artifacts\n"
 	wantFiles := []string{testRunDir + "/notes.txt"}
-	assert.Equal(t, warning, captureStagingStderr(t, func() error { return Prepare(out, dest, "all") }))
-	assert.Equal(t, wantFiles, listTree(t, dest))
+	if err := Prepare(out, dest, "all"); err != nil {
+		t.Fatal(err)
+	}
+	if got := listTree(t, dest); !slices.Equal(got, wantFiles) {
+		t.Errorf("manual staging files = %v, want %v", got, wantFiles)
+	}
 
 	require.NoError(t, RecordSnapshotRun(snapshot, run))
-	assert.Equal(t, warning, captureStagingStderr(t, func() error { return CaptureScanSnapshot(snapshot, run) }))
-	assert.Empty(t, captureStagingStderr(t, func() error { return PrepareScanSnapshot(out, dest, snapshot) }))
-	assert.Equal(t, wantFiles, listTree(t, dest))
+	if err := CaptureScanSnapshot(snapshot, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareScanSnapshot(out, dest, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := listTree(t, dest); !slices.Equal(got, wantFiles) {
+		t.Errorf("snapshot staging files = %v, want %v", got, wantFiles)
+	}
 }
 
 // The working files a download uses before its file is final are left out

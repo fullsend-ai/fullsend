@@ -40,16 +40,17 @@ artifact directory; --output-dir is never modified.
             .*.fullsend-staging or .*.redact-*, at any depth).
   metadata  only metrics.json, eval-measurements.jsonl and
             run-telemetry.jsonl (with content capture stripped) from
-            each run directory
+            the selected run directory (every run when no handoff is supplied)
   none      nothing; CI skips the upload
 
 Both all and metadata refuse files larger than 256 MiB.
 
-For level all, CI passes --scan-snapshot-dir to stage only the snapshot taken
-after the current run's output scan, before post-scripts and later CI steps.
-Without a valid snapshot at the supplied path, only the current run's metadata
-is staged if a run identity is available; otherwise (including an empty flag
-value) nothing is staged and the command fails. Omitting --scan-snapshot-dir
+CI passes --scan-snapshot-dir to identify the current run. At all, it stages
+only the snapshot taken after the output scan and before post-scripts. If no
+valid snapshot is available, it falls back to current-run metadata. At metadata,
+it stages only the current run's metadata without needing a captured snapshot.
+Both levels fail if the supplied handoff cannot identify a run (including an
+empty flag value). Omitting --scan-snapshot-dir
 does not require a scan: all eligible files from every run in --output-dir
 are staged. Omit it only for deliberate local or manual use.
 
@@ -86,7 +87,7 @@ snapshot. Do not upload --artifact-dir after a non-zero exit.`,
 	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "staging directory to clear and build the upload copy in; must be separate from input directories (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
-	cmd.Flags().StringVar(&snapshotDir, "scan-snapshot-dir", "", "stage full artifacts only from this invocation's post-scan snapshot (CI)")
+	cmd.Flags().StringVar(&snapshotDir, "scan-snapshot-dir", "", "scope staging to this invocation; stage full artifacts only from its post-scan snapshot (CI)")
 	_ = cmd.MarkFlagRequired("output-dir")
 	_ = cmd.MarkFlagRequired("artifact-dir")
 	return cmd
@@ -126,7 +127,8 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 	} else {
 		printer.StepInfo(ruleLine)
 	}
-	if snapshot != nil && res.level == config.ArtifactContentAll {
+	switch {
+	case snapshot != nil && res.level == config.ArtifactContentAll:
 		err = artifacts.PrepareScanSnapshot(outputDir, artifactDir, *snapshot)
 		if errors.Is(err, artifacts.ErrMissingScanSnapshot) {
 			if err := artifacts.PrepareRunMetadata(outputDir, artifactDir, *snapshot); err != nil {
@@ -135,7 +137,9 @@ func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 			warnArtifact(printer, stderr, "No post-scan snapshot is available; staging metadata only")
 			return config.ArtifactContentMetadata, nil
 		}
-	} else {
+	case snapshot != nil && res.level == config.ArtifactContentMetadata:
+		err = artifacts.PrepareRunMetadata(outputDir, artifactDir, *snapshot)
+	default:
 		err = artifacts.Prepare(outputDir, artifactDir, res.level)
 	}
 	if err != nil {

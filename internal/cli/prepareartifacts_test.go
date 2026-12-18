@@ -458,22 +458,24 @@ func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
 		{name: "explicitly empty snapshot flag", level: "all", identified: true, emptyFlag: true},
 		// Preparation sees the run identity and snapshot, not why capture was skipped.
 		{name: "identified run without captured snapshot", level: "all", want: "metadata", identified: true},
-		{name: "metadata needs no snapshot", level: "metadata", want: "metadata"},
+		{name: "metadata with complete snapshot", level: "metadata", want: "metadata", cleared: true, identified: true},
+		{name: "metadata needs only run identity", level: "metadata", want: "metadata", identified: true},
+		{name: "metadata without a current run", level: "metadata"},
+		{name: "metadata with explicitly empty flag", level: "metadata", identified: true, emptyFlag: true},
 		{name: "none needs no snapshot", level: "none", want: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fullsendDir, out, dest := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: "+tc.level+"\n")
-			otherRun := filepath.Join(out, "fs-cod-def456")
-			writeTestFiles(t, out, map[string]string{"fs-cod-def456/notes.txt": "another run"})
+			writeTestFiles(t, out, map[string]string{
+				"fs-cod-def456/notes.txt":    "another run",
+				"fs-cod-def456/metrics.json": `{"stale":true}`,
+			})
 			snapshot := newSnapshotTestDir(t)
 			run := filepath.Join(out, prepareTestRunDir)
 			if tc.identified {
 				if err := artifacts.RecordSnapshotRun(snapshot, run); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if tc.level == "all" {
-				writeTestFiles(t, otherRun, map[string]string{"metrics.json": `{"stale":true}`})
 			}
 			if tc.cleared {
 				if err := artifacts.CaptureScanSnapshot(snapshot, run); err != nil {
@@ -528,10 +530,12 @@ func TestPrepareArtifactsCmd_UnsetCopiesEverything(t *testing.T) {
 
 func TestPrepareArtifactsCmd_ContentMetadata(t *testing.T) {
 	fullsendDir, outputDir, artifactDir := prepareFixture(t, "version: \"1\"\nartifacts:\n  content: metadata\n")
+	writeTestFiles(t, outputDir, map[string]string{"fs-cod-def456/metrics.json": `{"stale":true}`})
 	level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir, "--fullsend-dir", fullsendDir)
 	require.NoError(t, err)
 	assert.Equal(t, "metadata", level)
 	assert.ElementsMatch(t, []string{
+		"fs-cod-def456/metrics.json",
 		prepareTestRunDir + "/metrics.json",
 		prepareTestRunDir + "/run-telemetry.jsonl",
 	}, preparedFiles(t, artifactDir))
