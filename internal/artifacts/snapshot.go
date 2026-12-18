@@ -118,6 +118,15 @@ func CheckSnapshotPaths(outputDir, artifactDir, dir string) error {
 	return errors.Join(checkDisjoint(outputDir, dir), checkDisjoint(dir, artifactDir))
 }
 
+// ResetArtifactDirAfterSnapshotError clears stale staging only when it is
+// separate from both the nonempty snapshot path and the raw output.
+func ResetArtifactDirAfterSnapshotError(outputDir, artifactDir, dir string) error {
+	if err := checkDisjoint(dir, artifactDir); err != nil {
+		return err
+	}
+	return ResetArtifactDir(outputDir, artifactDir)
+}
+
 // PrepareRunMetadata stages allowlisted live metadata for the identified run.
 func PrepareRunMetadata(outputDir, artifactDir, dir string) error {
 	if err := CheckSnapshotPaths(outputDir, artifactDir, dir); err != nil {

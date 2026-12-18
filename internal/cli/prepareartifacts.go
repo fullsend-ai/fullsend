@@ -64,9 +64,10 @@ artifacts.by_source entry, with a warning when that is stricter than
 artifacts.content. A known source with no by_source entry gets
 artifacts.content. The rule applied is printed on stderr.
 
-Prints the staged level on stdout. Fails closed: when the level cannot
-be resolved, a metadata fallback cannot identify the current run, or the
-copy fails, --artifact-dir is left empty and the command exits non-zero.`,
+Prints the staged level on stdout. If preparation fails, the command exits
+non-zero without printing a level. It clears --artifact-dir when it can do so
+safely, but refuses to clear a directory that overlaps the raw output or
+snapshot. Do not upload --artifact-dir after a non-zero exit.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var snapshot *string
@@ -82,7 +83,7 @@ copy fails, --artifact-dir is left empty and the command exits non-zero.`,
 		},
 	}
 	cmd.Flags().StringVar(&outputDir, "output-dir", "", "run output directory written by fullsend run (required)")
-	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "directory to build the copy CI uploads in; emptied first (required)")
+	cmd.Flags().StringVar(&artifactDir, "artifact-dir", "", "staging directory to clear and build the upload copy in; must be separate from input directories (required)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", ".", "fullsend config directory holding config.yaml")
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "normalized event JSON passed to fullsend run, if any")
 	cmd.Flags().StringVar(&snapshotDir, "scan-snapshot-dir", "", "stage full artifacts only from this invocation's post-scan snapshot (CI)")
@@ -101,6 +102,9 @@ func runPrepareArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, 
 func prepareRunArtifacts(outputDir, artifactDir, fullsendDir, eventFile string, stderr io.Writer, snapshot *string) (string, error) {
 	if snapshot != nil {
 		if err := artifacts.CheckSnapshotPaths(outputDir, artifactDir, *snapshot); err != nil {
+			if clearErr := artifacts.ResetArtifactDirAfterSnapshotError(outputDir, artifactDir, *snapshot); clearErr != nil {
+				return "", &artifactStagingError{cause: errors.Join(err, clearErr), cleanupFailed: true}
+			}
 			return "", &artifactStagingError{cause: err}
 		}
 	}
@@ -152,10 +156,15 @@ func warnArtifact(printer *ui.Printer, stderr io.Writer, msg string) {
 	}
 }
 
-type artifactStagingError struct{ cause error }
+type artifactStagingError struct {
+	cause         error
+	cleanupFailed bool
+}
 
 func (e *artifactStagingError) Error() string {
 	switch {
+	case e.cleanupFailed:
+		return "preparing artifacts failed; the staging directory could not be safely cleared and must not be uploaded"
 	case errors.Is(e.cause, artifacts.ErrMissingRunIdentity):
 		return artifacts.ErrMissingRunIdentity.Error()
 	case errors.Is(e.cause, artifacts.ErrOutputFileTooLarge):

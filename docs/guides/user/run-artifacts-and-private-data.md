@@ -377,8 +377,9 @@ level you set, and CI uploads only that copy. The scan rejects files larger than
 256 MiB without reading a truncated copy. If uncleared output cannot be replaced
 or removed, the run skips its post-script and CI does not stage a full artifact.
 Staging omits symlinks and temporary download entries. At `all` or `metadata`,
-if a file to be staged exceeds 256 MiB, preparation fails and leaves no partial
-artifact to upload.
+if a file to be staged exceeds 256 MiB, preparation fails and CI skips the
+upload. For manual staging, upload only after a successful command: a
+failed command can leave old files if it cannot safely clear `--artifact-dir`.
 
 After the output scan, `fullsend run` captures a separate copy before the
 post-script runs. The CI wrappers use `--scan-snapshot-dir` to stage `all` from

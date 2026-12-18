@@ -393,6 +393,60 @@ func newSnapshotTestDir(t *testing.T) string {
 	return dir
 }
 
+func TestPrepareArtifactsCmd_SnapshotPathFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		artifact string
+		snapshot string
+		clear    bool
+	}{
+		{name: "snapshot overlaps output", artifact: "staging", snapshot: "output/snapshot", clear: true},
+		{name: "snapshot overlaps staging through symlink", artifact: "staging", snapshot: "alias/snapshot"},
+		{name: "staging also overlaps output", artifact: "output/staging", snapshot: "output/snapshot"},
+		{name: "unresolvable snapshot", artifact: "staging", snapshot: "loop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			outputDir := filepath.Join(root, "output")
+			artifactDir := filepath.Join(root, tc.artifact)
+			snapshotDir := filepath.Join(root, tc.snapshot)
+			require.NoError(t, os.MkdirAll(outputDir, 0o755))
+			require.NoError(t, os.MkdirAll(artifactDir, 0o755))
+			require.NoError(t, os.Symlink(artifactDir, filepath.Join(root, "alias")))
+			require.NoError(t, os.Symlink("loop", filepath.Join(root, "loop")))
+			protected := map[string]string{filepath.Join(outputDir, "raw"): "raw output"}
+			if tc.snapshot != "loop" {
+				require.NoError(t, os.MkdirAll(snapshotDir, 0o700))
+				protected[filepath.Join(snapshotDir, "marker")] = "snapshot contents"
+			}
+			for path, content := range protected {
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			}
+			stale := filepath.Join(artifactDir, "previous")
+			require.NoError(t, os.WriteFile(stale, []byte("stale artifact"), 0o600))
+
+			level, err := runPrepareCmd(t, "--output-dir", outputDir, "--artifact-dir", artifactDir,
+				"--scan-snapshot-dir", snapshotDir, "--fullsend-dir", root)
+			require.Error(t, err)
+			assert.Empty(t, level)
+			if tc.clear {
+				assert.EqualError(t, err, "preparing artifacts failed; nothing is prepared")
+				entries, err := os.ReadDir(artifactDir)
+				require.NoError(t, err)
+				assert.Empty(t, entries)
+			} else {
+				assert.EqualError(t, err, "preparing artifacts failed; the staging directory could not be safely cleared and must not be uploaded")
+				protected[stale] = "stale artifact"
+			}
+			for path, content := range protected {
+				got, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, content, string(got), path)
+			}
+		})
+	}
+}
+
 func TestPrepareArtifactsCmd_ScanSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name, level, want   string
