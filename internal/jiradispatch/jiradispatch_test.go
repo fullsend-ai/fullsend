@@ -494,7 +494,7 @@ func TestGitHubDispatcher_SendsSignedRecord(t *testing.T) {
 
 	// The signature verifies until RecordValidity after the send, to the
 	// second, and no longer.
-	assert.Equal(t, 25*time.Hour, RecordValidity, "docs/cli/README.md states this window")
+	assert.Equal(t, 25*time.Hour, RecordValidity, "docs/cli/poll.md states this window")
 	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], before.Add(RecordValidity-time.Second))
 	assert.NoError(t, err, "the signature verifies until RecordValidity after the send")
 	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], after.Add(RecordValidity+time.Second))
@@ -717,7 +717,7 @@ func TestDocsStateTheLimits(t *testing.T) {
 	byteLimit := regexp.MustCompile(`\b` + regexp.QuoteMeta(bytes) + `\s+bytes\b`)
 	validity := regexp.MustCompile(`\b` + regexp.QuoteMeta(hours) + `\s+hours\b`)
 	nextSection := regexp.MustCompile(`(?m)^#{1,2} `)
-	cli := filepath.Join("..", "..", "docs", "cli", "README.md")
+	cli := filepath.Join("..", "..", "docs", "cli", "poll.md")
 	guide := filepath.Join("..", "..", "docs", "guides", "user", "jira-integration.md")
 	for _, tc := range []struct {
 		doc, heading string
