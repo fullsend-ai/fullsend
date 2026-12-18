@@ -312,6 +312,75 @@ func TestThenLastIssueCommentContainingContains(t *testing.T) {
 	require.ErrorContains(t, thenLastIssueCommentContainingContains(w, "m", "x"), "listing comments on issue #7")
 }
 
+// The anchored matching variants pin the marker family exactly on the
+// issue-comment steps too (#9335): the plain and run-scoped forms
+// satisfy the step, a stem-extending marker never does, and an invalid
+// pattern fails the step rather than every comment.
+func TestThenIssueCommentCountMatches(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "<!-- fullsend:triage-agent:123456 -->\nRe-triage on the second run"},
+			{Body: "<!-- fullsend:triage-agent-extras -->\nNot a triage result"},
+		},
+	}}
+	w := forgeStateWorld(f)
+	const family = `<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->`
+
+	require.NoError(t, thenIssueCommentCountMatches(w, 2, family),
+		"the plain and run-scoped forms match, the stem-extending marker never does")
+	require.ErrorContains(t, thenIssueCommentCountMatches(w, 3, family),
+		`issue #7 has 2 comments matching "<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->", want 3 (3 comments checked)`)
+	require.ErrorContains(t, thenIssueCommentCountMatches(w, 1, "("), `parsing comment match pattern "("`)
+	require.ErrorContains(t, thenIssueCommentCountMatches(&world.World{}, 1, family), "no issue created")
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenIssueCommentCountMatches(w, 1, family), "listing comments on issue #7")
+}
+
+func TestThenLastIssueCommentMatchingContains(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{
+		7: {
+			{Body: "<!-- fullsend:triage-agent -->\nThis issue is ready for implementation."},
+			{Body: "<!-- fullsend:triage-agent:123456 -->\nRe-triage on the second run"},
+			{Body: "<!-- fullsend:triage-agent-extras -->\nNot a triage result"},
+			// A status completion appended behind the result: the
+			// marker-scoped step must ignore it, where the any-kind
+			// last-comment step would read it instead.
+			{Body: "🤖 Triage · Completed"},
+		},
+	}}
+	w := forgeStateWorld(f)
+	const family = `<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->`
+
+	require.NoError(t, thenLastIssueCommentMatchingContains(w, family, "Re-triage on the second run"))
+	// Only the last marker comment satisfies the step, not an earlier one.
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(w, family, "This issue is ready for implementation."),
+		`the last comment on issue #7 matching "<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->" does not contain "This issue is ready for implementation."`)
+	// The stem-extending marker never satisfies the anchored match, so the
+	// step reads the run-scoped result, not the extras comment.
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(w, family, "Not a triage result"),
+		`does not contain "Not a triage result"`)
+	// The comment behind the last marker comment is not the one asserted on.
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(w, family, "Completed"),
+		`does not contain "Completed"`)
+
+	// No comment matches the family.
+	f2 := &fakeForgeStateSCM{comments: map[int][]forge.IssueComment{7: {{Body: "unrelated"}}}}
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(forgeStateWorld(f2), family, "x"),
+		`no comment on issue #7 matching "<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->" (1 comments checked)`)
+
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(&world.World{}, family, "x"), "no issue created")
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(w, "(", "x"), `parsing comment match pattern "("`)
+
+	f.err = errors.New("HTTP 403")
+	require.ErrorContains(t, thenLastIssueCommentMatchingContains(w, family, "x"), "listing comments on issue #7")
+}
+
 func TestThenIssueCommentOtherThanLastContains(t *testing.T) {
 	t.Parallel()
 

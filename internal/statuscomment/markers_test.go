@@ -257,3 +257,46 @@ func TestPostCompletion_LiveStatusMarkerAfterStart_IsStatusComment(t *testing.T)
 		}
 	}
 }
+
+// A live status marker quoted in a bot comment's agent text does not
+// bound the timeline scan (#9335): only a comment carrying its run
+// marker as the body's complete first line is a status comment (see
+// bodyIsStatusComment), so this run's result posted behind a
+// raw-posted comment that quotes another run's live marker is still
+// found and merged, where the unanchored scan stopped at the quote and
+// left the result unwritten.
+func TestPostCompletion_QuotedLiveStatusMarkerInBotComment_DoesNotBoundScan(t *testing.T) {
+	fc := forge.NewFakeClient()
+	cfg := config.StatusNotificationConfig{
+		Comment: config.CommentNotificationConfig{Start: "enabled", Completion: "enabled"},
+	}
+	n, fc := newTestNotifier(fc, cfg)
+
+	require.NoError(t, n.PostStart(context.Background(), "Triaging issue"))
+
+	// Another run's result posted raw (no door): its agent text quotes a
+	// live status marker mid-body, the exact text the unanchored scan
+	// read as a status comment.
+	_, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"**Other run's result**\n\nits status comment was <!-- fullsend:agent-status:run-other --> all along")
+	require.NoError(t, err)
+	result, err := fc.CreateIssueComment(context.Background(), "org", "repo", 7,
+		"<!-- fullsend:triage-agent -->\n**This run's result**")
+	require.NoError(t, err)
+
+	n.now = func() time.Time { return fixedTime().Add(5 * time.Minute) }
+	require.NoError(t, n.PostCompletion(context.Background(), "Triaging issue", "success"))
+
+	// This run's result behind the quote is found and merged, not left
+	// unwritten by a scan that stopped at the quoted marker.
+	require.Len(t, fc.UpdatedComments, 1)
+	assert.Equal(t, result.ID, fc.UpdatedComments[0].CommentID,
+		"this run's own result is the merge target")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "Finished Triaging issue")
+	assert.Contains(t, fc.UpdatedComments[0].Body, "<!-- fullsend:status:terminal -->")
+	assert.Equal(t, []int{1}, fc.DeletedComments, "the merge removes the start comment")
+	comments := fc.IssueComments["org/repo/7"]
+	require.Len(t, comments, 2)
+	assert.Equal(t, "**Other run's result**\n\nits status comment was <!-- fullsend:agent-status:run-other --> all along",
+		comments[0].Body, "the quoting comment is neither rewritten nor deleted")
+}

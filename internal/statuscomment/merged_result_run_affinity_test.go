@@ -634,6 +634,12 @@ func TestPostCompletion_InterleavedRuns_EveryBuiltInAgentIsRunAffine(t *testing.
 
 		comments, err := jiraFake.ListComments(ctx, "PROJ", 42)
 		require.NoError(t, err)
+		// Pin presence and count before the per-ID checks, the way the
+		// GitHub sibling does: a wrongly missing comment fails here, not
+		// at the final len check with a misleading failure, and an
+		// unexpected survivor hits the default arm.
+		require.Len(t, comments, 3,
+			"the triage completion merges into its own result and deletes its own start; the review's comments remain")
 		for _, c := range comments {
 			switch c.ID {
 			case reviewResult.ID:
@@ -643,6 +649,11 @@ func TestPostCompletion_InterleavedRuns_EveryBuiltInAgentIsRunAffine(t *testing.
 				assert.Contains(t, string(c.Body), "Finished Triaging issue",
 					"the triage run merges into its own result")
 				assert.Contains(t, string(c.Body), "**Triage**")
+			case reviewStart:
+				// The review run has not completed yet: its start comment
+				// stays as posted.
+			default:
+				t.Fatalf("unexpected comment %s survives the triage run's completion", c.ID)
 			}
 		}
 

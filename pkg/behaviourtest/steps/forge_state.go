@@ -31,8 +31,10 @@ const targetAlternation = targetIssue + "|" + targetPullRequest
 // verbatim copy that can drift (thread 4586481481).
 const (
 	stepIssueCommentCountContains           = `^the issue has (\d+) comments? containing "([^"]+)"$`
+	stepIssueCommentCountMatches            = `^the issue has (\d+) comments? matching "([^"]+)"$`
 	stepLastIssueCommentContains            = `^the last comment on the issue contains "([^"]+)"$`
 	stepLastIssueCommentContainingContains  = `^the last comment on the issue containing "([^"]+)" contains "([^"]+)"$`
+	stepLastIssueCommentMatchingContains    = `^the last comment on the issue matching "([^"]+)" contains "([^"]+)"$`
 	stepIssueCommentOtherThanLastContains   = `^a comment on the issue other than the last contains "([^"]+)"$`
 	stepNoTargetCommentContains             = `^no comment on the (issue|pull request) contains "([^"]+)"$`
 	stepTargetVisibleCommentCountContains   = `^the (issue|pull request) has (\d+) visible comments? containing "([^"]+)"$`
@@ -80,6 +82,16 @@ func registerForgeStateSteps(sc *godog.ScenarioContext) {
 			return ctx, fmt.Errorf("parsing comment count %q: %w", count, err)
 		}
 		return ctx, thenIssueCommentCountContains(world.FromContext(ctx), n, text)
+	})
+	sc.Step(stepIssueCommentCountMatches, func(ctx context.Context, count, pattern string) (context.Context, error) {
+		n, err := strconv.Atoi(count)
+		if err != nil {
+			return ctx, fmt.Errorf("parsing comment count %q: %w", count, err)
+		}
+		return ctx, thenIssueCommentCountMatches(world.FromContext(ctx), n, pattern)
+	})
+	sc.Step(stepLastIssueCommentMatchingContains, func(ctx context.Context, pattern, text string) (context.Context, error) {
+		return ctx, thenLastIssueCommentMatchingContains(world.FromContext(ctx), pattern, text)
 	})
 	sc.Step(stepLastIssueCommentContains, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenLastIssueCommentContains(world.FromContext(ctx), text)
@@ -273,18 +285,36 @@ func thenNoTargetCommentContains(w *world.World, target, text string) error {
 // append-on-every-run from a regression to edit-in-place, which keeps
 // the count at one.
 func thenIssueCommentCountContains(w *world.World, count int, text string) error {
+	return thenIssueCommentCount(w, count, containsMatcher(text))
+}
+
+// thenIssueCommentCountMatches asserts that exactly count comments on
+// the scenario's issue match the anchored pattern, so a step can pin a
+// marker family exactly — "<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->"
+// accepts the plain and run-scoped forms and refuses a stem-extending
+// marker — the same anchoring the visible-comment and minimized
+// variants apply (#9335).
+func thenIssueCommentCountMatches(w *world.World, count int, pattern string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	return thenIssueCommentCount(w, count, m)
+}
+
+func thenIssueCommentCount(w *world.World, count int, m commentMatcher) error {
 	comments, number, err := listTargetComments(w, targetIssue)
 	if err != nil {
 		return err
 	}
 	matched := 0
 	for _, c := range comments {
-		if strings.Contains(c.Body, text) {
+		if m.match(c) {
 			matched++
 		}
 	}
 	if matched != count {
-		return fmt.Errorf("issue #%d has %d comments containing %q, want %d (%d comments checked)", number, matched, text, count, len(comments))
+		return fmt.Errorf("issue #%d has %d comments %s, want %d (%d comments checked)", number, matched, m.criterion, count, len(comments))
 	}
 	return nil
 }
@@ -329,6 +359,36 @@ func thenLastIssueCommentContainingContains(w *world.World, marker, text string)
 	}
 	if !strings.Contains(comments[last].Body, text) {
 		return fmt.Errorf("the last comment on issue #%d containing %q does not contain %q:\n%s", number, marker, text, comments[last].Body)
+	}
+	return nil
+}
+
+// thenLastIssueCommentMatchingContains is the anchored-pattern form of
+// thenLastIssueCommentContainingContains: the last comment on the
+// scenario's issue matching the anchored marker family also contains
+// text, so a stem-extending marker can never satisfy the step
+// (#9335), the same anchoring the visible-comment and minimized
+// variants apply.
+func thenLastIssueCommentMatchingContains(w *world.World, pattern, text string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	comments, number, err := listTargetComments(w, targetIssue)
+	if err != nil {
+		return err
+	}
+	last := -1
+	for i, c := range comments {
+		if m.match(c) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return fmt.Errorf("no comment on issue #%d %s (%d comments checked)", number, m.criterion, len(comments))
+	}
+	if !strings.Contains(comments[last].Body, text) {
+		return fmt.Errorf("the last comment on issue #%d %s does not contain %q:\n%s", number, m.criterion, text, comments[last].Body)
 	}
 	return nil
 }

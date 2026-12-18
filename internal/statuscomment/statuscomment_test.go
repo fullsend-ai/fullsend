@@ -1453,6 +1453,122 @@ func TestReconcileOrphaned_QuotedMarkerCommentIsNotADeletionTarget(t *testing.T)
 	assert.Equal(t, mergedBody, comments[1].Body)
 }
 
+// The body-based status recognition is anchored (#9335): a bot-authored
+// result posted around the CLI doors — the agents repo's raw gh post
+// scripts — can quote the current run's live marker and the terminal tag
+// anywhere below its runner-owned opening, and the unanchored scan used
+// to read that quote as a terminal record, deleting the genuine start
+// comment of a crashed run instead of reporting it interrupted. The
+// match requires the exact run marker as the body's complete first line
+// and the terminal tag inside the opening, matching nextwork's parser
+// and the Jira property leg.
+func TestReconcileOrphaned_QuotedLiveMarkersBelowOpeningNotTrusted(t *testing.T) {
+	startBody := "<!-- fullsend:agent-status:run-99 -->\n🤖 Code · Started 6:43 AM UTC"
+	// A bot-authored agent result quoting the run's live marker and the
+	// terminal tag in its agent text: the injection premise. Both
+	// markers sit below the runner-owned opening (the text before the
+	// first blank line), where no door writes them.
+	quotedBody := "**Code report**\n\nthe run posted <!-- fullsend:agent-status:run-99 --> and <!-- fullsend:status:terminal --> inside its result text"
+
+	t.Run("github quoted terminal record beside genuine start", func(t *testing.T) {
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: quotedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		// The quote supplied no terminal record: the genuine start is
+		// finalized as interrupted, never deleted as a stale start, and
+		// the quoting result is neither a rewrite nor a deletion
+		// target.
+		assert.Empty(t, fc.DeletedComments, "the genuine start is never deleted on a quoted terminal record")
+		require.Len(t, fc.UpdatedComments, 1)
+		assert.Equal(t, 42, fc.UpdatedComments[0].CommentID)
+		assert.Contains(t, fc.UpdatedComments[0].Body, "❌ Terminated",
+			"the interrupted run is still reported as interrupted")
+		comments := fc.IssueComments["org/repo/7"]
+		require.Len(t, comments, 2)
+		assert.Equal(t, quotedBody, comments[1].Body, "the quoting result is left exactly as the agent posted it")
+	})
+
+	t.Run("github genuine terminal record with quoted markers below the opening", func(t *testing.T) {
+		// The anchoring must not break the genuine path: a merged result
+		// carries the marker as its first line and the terminal tag
+		// inside its opening, and quotes below the opening change
+		// nothing.
+		mergedBody := "<!-- fullsend:agent-status:run-99 -->\n<!-- fullsend:status:terminal -->\n🤖 Finished Code · ✅ Success · Started 6:43 AM UTC · Ended 6:50 AM UTC\n\nAgent result quoting <!-- fullsend:agent-status:run-99 --> and <!-- fullsend:status:terminal --> in its text"
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 41, Body: startBody, Author: "fullsend-bot[bot]"},
+			{ID: 43, Body: mergedBody, Author: "fullsend-bot[bot]"},
+		}
+		tc := tracker.NewForgeClient(fc)
+
+		err := ReconcileOrphaned(context.Background(), tc, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.NoError(t, err)
+
+		assert.Empty(t, fc.UpdatedComments, "a run whose merged result is terminal is never rewritten as interrupted")
+		assert.Equal(t, []int{41}, fc.DeletedComments, "the bot's own stale start is still cleaned up")
+		assert.Equal(t, mergedBody, fc.IssueComments["org/repo/7"][0].Body)
+	})
+
+	t.Run("client naming no identity fails closed", func(t *testing.T) {
+		// authenticatedMatches' fail-closed branch: a tracker that names
+		// no authenticated identity — neither tracker.
+		// CommentAuthorIdentity nor authenticatedLoginResolver — must
+		// stop reconciliation before any comment is trusted, rewritten
+		// or deleted, pinning the type-assertion order (#9335).
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "fullsend-bot[bot]"
+		fc.IssueComments = map[string][]forge.IssueComment{}
+		fc.IssueComments["org/repo/7"] = []forge.IssueComment{
+			{ID: 42, Body: startBody, Author: "fullsend-bot[bot]"},
+		}
+		comments, err := tracker.NewForgeClient(fc).ListComments(context.Background(), "org/repo", 7)
+		require.NoError(t, err)
+		stub := &listOnlyNoIdentityClient{comments: comments}
+
+		err = ReconcileOrphaned(context.Background(), stub, "org/repo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot name the authenticated account")
+		assert.Empty(t, stub.writes, "nothing is trusted, rewritten or deleted when the tracker names no identity")
+	})
+}
+
+// listOnlyNoIdentityClient implements tracker.Client's comment half
+// only and names no authenticated identity — neither tracker.
+// CommentAuthorIdentity nor authenticatedLoginResolver — so
+// authenticatedMatches takes its fail-closed branch (#9335).
+type listOnlyNoIdentityClient struct {
+	tracker.Client
+	comments []tracker.Comment
+	writes   []string
+}
+
+func (c *listOnlyNoIdentityClient) ListComments(ctx context.Context, project string, number int) ([]tracker.Comment, error) {
+	return c.comments, nil
+}
+
+func (c *listOnlyNoIdentityClient) UpdateComment(ctx context.Context, project string, number int, commentID string, body tracker.Body) error {
+	c.writes = append(c.writes, "update:"+commentID)
+	return nil
+}
+
+func (c *listOnlyNoIdentityClient) DeleteComment(ctx context.Context, project string, number int, commentID string) error {
+	c.writes = append(c.writes, "delete:"+commentID)
+	return nil
+}
+
 // A workflow re-run keeps its run ID, so both attempts share one status
 // marker (#9335): when the first attempt already completed and the
 // re-run is killed, its start comment is newer than every terminal
