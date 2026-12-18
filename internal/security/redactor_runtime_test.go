@@ -22,13 +22,13 @@ func registerTestRuntimeSecrets(t *testing.T, values ...string) {
 
 func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	const token = "opaque-token-value-with-no-known-prefix-$1"
+	r := NewSecretRedactor() // An existing redactor must see later registrations.
 	registerTestRuntimeSecrets(t, token)
 
 	assert.True(t, RegisterRuntimeSecret(token), "idempotent")
 	assert.False(t, RegisterRuntimeSecret("short"), "below the minimum length: refused")
 	assert.Len(t, runtimeSecretSnapshot(), 1)
 
-	r := NewSecretRedactor()
 	res := r.Scan("Authorization: Bearer " + token + " and again " + token + " short short")
 	assert.False(t, res.Safe)
 	assert.NotContains(t, res.Sanitized, token)
@@ -43,6 +43,7 @@ func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	clean := r.Scan("nothing to see")
 	assert.True(t, clean.Safe)
 	assert.Empty(t, clean.Sanitized)
+	assert.Equal(t, [][2]int{{7, 7 + len(token)}}, r.MatchSpans("prefix "+token))
 }
 
 // A shorter value that is a substring of a longer one, registered first,

@@ -822,6 +822,33 @@ The post-run output scan skips `<runDir>/skills/` and
 origins and warnings are documented in
 [Configuring with Skills § The persona list file](../guides/user/customizing-with-skills.md#the-persona-list-file).
 
+### Post-run scan failures
+
+If the host output scan cannot read, sanitize, or rewrite a file, it tries to
+replace the file with a removal marker or delete it. It continues scanning the
+remaining files, then fails the run with the collected errors. The printed log
+counts scan failures at every verbosity. At `quiet`, the completion comment also
+uses counts, and the log omits individual redaction warnings (ADR 0163). The
+underlying error and telemetry retain the paths and causes; the final CLI
+error does not print them.
+
+When a contained scan failure is the run's only failure, a passed validation
+loop can still run the post-script for the validated iteration without requiring
+a JSON result file. Without a loop, the runner requires a surviving result file
+that parses as a JSON object. In both cases, a removal marker or a scan failure
+on a runner-known result path still blocks posting. A post-script that reads a
+custom result path must check that its own input survived sanitization. When the
+post-script completes successfully after a scan-only
+failure, the root span records `fullsend.post_script.completed_after_scan_failure=true`.
+The run still exits non-zero and its root span keeps error status. The attribute
+reports script completion, not confirmation that the script published to a forge.
+
+The host scan rejects files over 256 MiB before format detection. If it cannot
+replace or delete an oversized file, it skips the post-script even when the
+result is intact. [Artifact preparation](../guides/user/run-artifacts-and-private-data.md)
+independently rejects oversized regular files at level `all` and clears staging
+on copy failure.
+
 ## Agent rule layering
 
 When `fullsend run` executes an agent, Claude Code loads instructions from

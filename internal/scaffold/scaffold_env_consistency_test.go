@@ -103,6 +103,8 @@ var gitlabCIScaffoldLocalEnvVars = map[string]struct{}{
 	"FULLSEND_VAULT_ID_TOKEN": {},
 	// Harness/CLI: status comments target MRs rather than issues.
 	"FULLSEND_NOTE_TARGET": {},
+	// Private handoff for this invocation's post-scan artifact snapshot.
+	"FULLSEND_ARTIFACT_SCAN_SNAPSHOT_DIR": {},
 	// trust-ci-server-ca.sh idempotency flag.
 	"FULLSEND_CI_SERVER_CA_TRUSTED": {},
 	// pin-ci-job-identity.sh caller input and pinned job-record exports.

@@ -49,7 +49,8 @@ default name and the matching `.matrix-<job-index>` names. Artifacts are
 uploaded even when a run fails, so check the run's conclusion before trusting
 their contents.
 
-The tree below is the default, `all`. A repository that sets the
+The tree below shows a CI artifact when the default level, `all`, has a
+complete post-scan snapshot. A repository that sets the
 [`artifacts`](../../reference/config-reference.md#artifacts) level to
 `metadata` for a run gets only `metrics.json`, `eval-measurements.jsonl` and
 `run-telemetry.jsonl` (without conversation content) in each run directory: no
@@ -57,6 +58,10 @@ The tree below is the default, `all`. A repository that sets the
 uploads no artifact at all. A follow-up that reads the result needs `all` for
 the runs it consumes. See
 [Run artifacts and private data](run-artifacts-and-private-data.md).
+
+The `all` snapshot is taken before post-scripts and eval steps run. Use
+`metadata` for filtered final telemetry and eval measurements, when produced.
+Neither level includes the eval ledger or arbitrary post-script output.
 
 ```text
 fullsend-<agent>[.matrix-<job-index>]/ # suffix on later rows for repeated agents
@@ -69,9 +74,7 @@ fullsend-<agent>[.matrix-<job-index>]/ # suffix on later rows for repeated agent
     │   └── transcripts/             # agent transcripts, not for consumers
     ├── logs/                        # sandbox and gateway logs
     ├── metrics.json                 # model, runtime, turns, tool calls, cost
-    ├── run-telemetry.jsonl          # OpenTelemetry spans
-    ├── eval-measurements.jsonl
-    └── eval-measure-ledger.txt
+    └── run-telemetry.jsonl          # OpenTelemetry spans present at capture
 ```
 
 A run whose output never validates fails, so filter on

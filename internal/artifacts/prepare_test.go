@@ -1,6 +1,7 @@
 package artifacts
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -8,12 +9,87 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
 )
+
+func TestPrepare_AllOversized(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+	writeTree(t, src, map[string]string{"a-result.json": "data"})
+	if err := prepare(src, dst, "all", 4); err != nil {
+		t.Fatalf("prepare at limit: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "a-result.json")); string(got) != "data" || err != nil {
+		t.Fatalf("staged at limit: got %q, %v", got, err)
+	}
+	writeTree(t, src, map[string]string{"z-oversized.json": "large"})
+	if err := prepare(src, dst, "all", 4); !errors.Is(err, ErrOutputFileTooLarge) {
+		t.Fatalf("oversized staging: got %v", err)
+	}
+	if entries, err := os.ReadDir(dst); len(entries) != 0 || err != nil {
+		t.Fatalf("failed staging must be empty: got %v, %v", entries, err)
+	}
+}
+
+func TestPrepare_MetadataOversized(t *testing.T) {
+	for _, name := range []string{MetricsFile, "eval-measurements.jsonl"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+			path := filepath.Join(testRunDir, name)
+			const content = `{"label":"test","value":1}` + "\n"
+			writeTree(t, src, map[string]string{path: content})
+			if err := prepare(src, dst, "metadata", int64(len(content))); err != nil {
+				t.Fatalf("prepare at limit: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dst, path)); err != nil {
+				t.Fatalf("file at limit was not staged: %v", err)
+			}
+			writeTree(t, src, map[string]string{path: content + " "})
+			if err := prepare(src, dst, "metadata", int64(len(content))); !errors.Is(err, ErrOutputFileTooLarge) {
+				t.Fatalf("oversized metadata: got %v, want %v", err, ErrOutputFileTooLarge)
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+				t.Fatalf("failed staging must be empty: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestPrepare_AllNonDirectoryRoot(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "output"), filepath.Join(root, "staging")
+	writeTree(t, root, map[string]string{"output": "not a directory", "staging/stale": "old"})
+	if err := Prepare(src, dst, "all"); err == nil || err.Error() != "output root is not a directory" {
+		t.Fatalf("prepare with non-directory output root: %v", err)
+	}
+	if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+		t.Fatalf("failed staging must be empty: %v, %v", entries, err)
+	}
+}
+
+func TestBoundedCopy(t *testing.T) {
+	var dst strings.Builder
+	if err := CopyOutputBounded(&dst, strings.NewReader("data"), 4, 4); err != nil || dst.String() != "data" {
+		t.Fatalf("exact limit: got %q, %v", dst.String(), err)
+	}
+	dst.Reset()
+	if err := CopyOutputBounded(&dst, iotest.ErrReader(os.ErrPermission), 5, 4); !errors.Is(err, ErrOutputFileTooLarge) || dst.Len() != 0 {
+		t.Fatalf("expected size precheck before I/O: got %q, %v", dst.String(), err)
+	}
+	src := strings.NewReader("too long")
+	if err := CopyOutputBounded(&dst, src, 4, 4); !errors.Is(err, ErrOutputFileTooLarge) || src.Len() != len("too long")-5 {
+		t.Fatalf("expected bounded rejection: got %v, %d bytes left", err, src.Len())
+	}
+	if err := CopyOutputBounded(&dst, iotest.ErrReader(os.ErrPermission), 0, 4); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected read error: got %v", err)
+	}
+}
 
 const testRunDir = "fs-cod-0a1b2c"
 
@@ -81,14 +157,67 @@ func TestPrepare_All(t *testing.T) {
 	before := listTree(t, out)
 
 	require.NoError(t, Prepare(out, artifactDir, "all"))
-	assert.Equal(t, before, listTree(t, artifactDir), "all copies the whole tree")
+	if got, want := listTree(t, artifactDir), listTreeWithoutLink(before); !slices.Equal(got, want) {
+		t.Errorf("staged files = %v, want only regular files %v", got, want)
+	}
 	got, err := os.ReadFile(filepath.Join(artifactDir, testRunDir, "run-telemetry.jsonl"))
 	require.NoError(t, err)
 	assert.Equal(t, contentTelemetry, string(got), "all leaves telemetry as written")
-	target, err := os.Readlink(filepath.Join(artifactDir, testRunDir, "link.json"))
-	require.NoError(t, err)
-	assert.Equal(t, "metrics.json", target, "symlinks stay symlinks")
 	assert.Equal(t, before, listTree(t, out), "output is untouched")
+}
+
+func listTreeWithoutLink(tree []string) []string {
+	return slices.DeleteFunc(slices.Clone(tree), func(path string) bool { return path == testRunDir+"/link.json" })
+}
+
+// captureStagingStderr must only be used in nonparallel tests: it temporarily
+// replaces the process's stderr while staging runs synchronously.
+func captureStagingStderr(t *testing.T, stage func() error) string {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	previous := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = previous }()
+	if err := stage(); err != nil {
+		t.Fatalf("staging failed: %v", err)
+	}
+	got, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(got)
+}
+
+func TestPrepare_AllOmitsSymlinks(t *testing.T) {
+	out, dest, snapshot := t.TempDir(), t.TempDir(), newSnapshotTestDir(t)
+	run := filepath.Join(out, testRunDir)
+	writeTree(t, run, map[string]string{"notes.txt": "fixture"})
+	require.NoError(t, os.Symlink("missing-target", filepath.Join(run, "latest")))
+	other := t.TempDir()
+	writeTree(t, other, map[string]string{"not-for-staging.txt": "fixture"})
+	require.NoError(t, os.Symlink(other, filepath.Join(run, "linked-dir")))
+	wantFiles := []string{testRunDir + "/notes.txt"}
+	if err := Prepare(out, dest, "all"); err != nil {
+		t.Fatal(err)
+	}
+	if got := listTree(t, dest); !slices.Equal(got, wantFiles) {
+		t.Errorf("manual staging files = %v, want %v", got, wantFiles)
+	}
+
+	require.NoError(t, RecordSnapshotRun(snapshot, run))
+	if err := CaptureScanSnapshot(snapshot, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareScanSnapshot(out, dest, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := listTree(t, dest); !slices.Equal(got, wantFiles) {
+		t.Errorf("snapshot staging files = %v, want %v", got, wantFiles)
+	}
 }
 
 // The working files a download uses before its file is final are left out
