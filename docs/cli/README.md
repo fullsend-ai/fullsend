@@ -52,7 +52,9 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 For Jira visible rich-text fields, `fullsend issues set-fields` also accepts
 repeated `--field-file FIELD_ID=PATH` flags in place of `--field`. It replaces
 changed ADF documents together in one edit and skips the edit if all documents
-match, after checking permissions and editability. See the
+match, after checking permissions and editability. All input documents must be
+read within 30 seconds; Unix pipes, including Bash process substitution, are
+supported. See the
 [rich-text example](../guides/user/issues-commands.md#fullsend-issues-get-fields-and-set-fields).
 
 Jira single-select writes require one enabled option with an exact label match

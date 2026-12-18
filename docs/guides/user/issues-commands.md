@@ -1194,6 +1194,12 @@ editable Jira textarea. Changed documents are sent together in one edit;
 other fields are left alone. This replaces documents rather than merging them.
 If all documents match, the command still checks permissions and editability
 but sends no edit.
+
+On Unix, `--field-file` also accepts pipes, including Bash process
+substitution. Close each pipe after writing its document. If the inputs do not
+finish within 30 seconds, or you cancel the command while it waits for a pipe,
+the command stops without contacting Jira.
+
 You cannot combine `--field-file` with `--field` or `--hidden`. On success,
 this mode prints `{"updated":true}`, including when nothing changed.
 
@@ -1380,10 +1386,19 @@ GitHub, and `gitlab-custom-field` or `gitlab-issue-description` on GitLab.
 
 Jira single-select writes require exactly one enabled option with a label that
 matches the value, including letter case. Jira must report a nonempty option ID
-without leading or trailing whitespace. A previously accepted disabled or
-ambiguous label can now fail with exit code `16`. Choose a uniquely named enabled
-option or ask a Jira administrator to fix the options. A stored disabled option
-reads as `valid: false`, even if an enabled option shares its label.
+without leading or trailing whitespace. If a previously accepted value now
+fails with exit code `16`:
+
+- **Only disabled options match:** Choose an enabled alternative or ask a Jira
+  administrator to enable the intended option.
+- **Multiple enabled options match:** Choose a different label or ask a Jira
+  administrator to rename or disable duplicates so only one enabled option
+  matches.
+- **The matching option ID is missing or padded:** Ask a Jira administrator to
+  correct the option configuration.
+
+A stored disabled option reads as `valid: false`, even if an enabled option
+shares its label.
 
 Typed `--field` operations do not support Jira rich-text or multi-value fields
 and fail with exit code `16`. To replace a visible description or textarea, use
