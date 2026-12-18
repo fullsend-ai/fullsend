@@ -109,8 +109,9 @@ func PostComment(ctx context.Context, client forge.Client, owner, repo string, n
 //
 // It is best effort and returns nothing: the new comment is already
 // posted, so a listing or minimize failure is logged and the earlier
-// comments stay visible. Forges that cannot minimize (GitLab, Forgejo)
-// leave every earlier comment as it is.
+// comments stay visible. GitLab cannot minimize, so there the earlier
+// comments are edited to collapse their text; Forgejo leaves them as they
+// are.
 //
 // The rules live in supersede.Minimize, shared with tracker.ForgeClient.
 func MinimizeSuperseded(ctx context.Context, client forge.Client, owner, repo string, number int, marker string, newest *forge.IssueComment, printer *ui.Printer) {

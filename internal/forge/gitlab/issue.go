@@ -618,6 +618,17 @@ func (c *LiveClient) UpdateNoteOnParent(ctx context.Context, owner, repo, parent
 	return c.tryNoteOperation(ctx, projectPath(owner, repo), parentType, parentIID, noteID, &body)
 }
 
+// ReplaceCommentBody replaces the body of a note on the issue or merge
+// request number (forge.CommentFolder). Like ListIssueComments, it
+// addresses the noteable type the client was constructed for, so a note
+// taken from that listing needs no scan for its parent.
+func (c *LiveClient) ReplaceCommentBody(ctx context.Context, owner, repo string, number, commentID int, body string) error {
+	if err := c.tryNoteOperation(ctx, projectPath(owner, repo), c.noteTarget, number, commentID, &body); err != nil {
+		return fmt.Errorf("replace body of note %d on %s %d: %w", commentID, c.noteTarget, number, err)
+	}
+	return nil
+}
+
 // DeleteIssueComment deletes a note on an issue.
 // See UpdateIssueComment for the note-lookup strategy.
 func (c *LiveClient) DeleteIssueComment(ctx context.Context, owner, repo string, commentID int) error {
@@ -738,7 +749,8 @@ func (c *LiveClient) tryNoteOperation(ctx context.Context, proj, parentType stri
 }
 
 // MinimizeComment is not supported on GitLab -- there is no equivalent
-// concept of hiding/minimizing individual comments.
+// concept of hiding/minimizing individual comments. Superseded results are
+// folded by editing them instead (see ReplaceCommentBody).
 func (c *LiveClient) MinimizeComment(_ context.Context, _, _ string) error {
 	return forge.ErrNotSupported
 }

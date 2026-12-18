@@ -364,8 +364,8 @@ func (c *ForgeClient) DeleteCommentReaction(ctx context.Context, project string,
 }
 
 // MinimizeSuperseded implements SupersededMinimizer with the same rules as
-// sticky.MinimizeSuperseded (see supersede.Minimize). A forge that cannot
-// minimize, such as GitLab, leaves the earlier comments visible.
+// sticky.MinimizeSuperseded (see supersede.Minimize), including folding by
+// editing on GitLab, which cannot minimize.
 func (c *ForgeClient) MinimizeSuperseded(ctx context.Context, project string, number int, marker string, newest *Comment, printer *ui.Printer) {
 	owner, repo, err := splitProject(project)
 	if err != nil {
