@@ -596,7 +596,10 @@ tracker:
   runs independently of status-comment settings. API failures warn without
   failing the run. The label remains after cancellation or failure.
   Choose a name that does not collide with your poll query's trigger/exclusion
-  labels. See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
+  labels, and that no harness `trigger:` matches: the poller's own account
+  adds the run label, and a label it adds can start agents (see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
+  See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
 - **`tracker.jira.poll.enabled`** — Controls the managed poll workflow. `true`
   installs or enables it, `false` removes or disables it. When `poll` or
   `poll.enabled` is omitted, the workflow is not installed. `fullsend poll
@@ -859,8 +862,8 @@ GitLab authorization
 
 | Key | Meaning |
 |---|---|
-| `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role |
-| `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role |
+| `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role. A bot's account ID here also lets the labels it adds start agents |
+| `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role. A bot's account ID here also lets the labels it adds start agents |
 | `write.groups_from`, `write.accounts_from`, `triage.groups_from`, `triage.accounts_from` | The name of an environment variable that holds that list as comma-separated values, instead of the inline list |
 | `labels` | How a label-added event is authorized: `jira_editors` (default once the entry is present), `allowlist`, or `project_roles` |
 
@@ -885,11 +888,19 @@ GitLab authorization
   label, which needs Jira's Edit Issues permission. `allowlist` checks the
   label author against the same `write` and `triage` lists. `project_roles`
   uses the Jira project role lookup.
+- **Labels that bots add:** a label added by the poller's own account, or by
+  an account that a list names by account ID, follows the same `labels` rule.
+  Under `allowlist`, only an account entry gives such a bot its role. Other
+  bots' labels start nothing. A listed account that the poller does not
+  recognize as a bot follows the rules for a person. At most 10 labels that
+  bots add to one issue in 24 hours start agents
+  ([ADR 0172](../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md); see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
 - Group entries are resolved with Jira's user-groups API, once per actor per
   poll cycle. That needs the poller account to hold the Browse users and
-  groups global permission. Account entries need no Jira call. Project-role
-  resolution calls the same API for an actor when a project role is granted
-  to a group.
+  groups global permission. Account entries need no Jira call. A group entry
+  never admits a bot or gives it a role. Project-role resolution calls the
+  same API for an actor when a project role is granted to a group.
 
 - **Lists from the environment:** on a public repository, anyone can read
   `config.yaml`, including the lists. `groups_from` and `accounts_from` name
@@ -1335,7 +1346,8 @@ of the `vault_*` fields:
   contain whitespace or control characters. Jira-sourced runs add it to
   the work item before sandbox setup, on a best-effort basis, from
   `connections.jira` (declared explicitly or translated from
-  `tracker.jira.run_label`).
+  `tracker.jira.run_label`). Keep it out of every harness `trigger:` (see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
 - **`poll`** — Jira only. The `jira-poll` driver's limits, the replacement
   for the same keys under `tracker.jira.poll`, with the same bounds and
   defaults: `max_dispatches_per_cycle`, a whole number from 1 to 250 (default

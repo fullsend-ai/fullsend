@@ -1559,6 +1559,15 @@ That function selects the Analyst credential in a subshell for a single
 inherited value is discarded first. A failed lookup only warns and leaves
 the variable unset, and the poller then retains no marker.
 
+The same jobs export the registered Coder identity's numeric user ID the
+same way (#7421): `fullsend_resolve_gitlab_coder_user_id` selects the
+Coder credential in a subshell for one `GET /user`, and only the
+job-local `FULLSEND_GITLAB_CODER_USER_ID` outlives the step. The poller
+matches MR authors against it to classify the fullsend coder — the one
+author class exempt from the `fullsend-fix` opt-in gate on bot-triggered
+changes-requested markers. A failed or absent lookup fails closed: no
+author classifies as the coder, so every such marker requires the label.
+
 The `STAGE=fix` review-body pre-fetch is a separate case: it looks up
 the prior review note, which is always authored by the Analyst identity
 (`STAGE=review` maps to the analyst role) regardless of which role is

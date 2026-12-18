@@ -632,7 +632,7 @@ func (p *Poller) retryAgentRun(ctx context.Context, r agentRunRecord, now time.T
 		log.Printf("  → not retrying %s on %s: the retry was claimed or the record changed since this cycle loaded it", r.Stage, r.ref())
 		return r, false, nil
 	}
-	id, webURL, err := p.createAgentPipeline(ctx, p.owner, p.repo, r.Stage, r.target(), r.Variables)
+	id, webURL, err := p.createAgentPipeline(ctx, time.Time{}, p.owner, p.repo, r.Stage, r.target(), r.Variables)
 	if err != nil {
 		retryErr := fmt.Errorf("retry %d of %d for %s on %s: %w", r.Attempt+1, maxAgentRunRetries, r.Stage, r.ref(), err)
 		if !forge.IsDefinitiveRejection(err) {

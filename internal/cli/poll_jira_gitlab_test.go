@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,7 +186,7 @@ type fakeJiraPipelineDispatcher struct {
 	err   error
 }
 
-func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage string, event *normevent.Event) error {
+func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, _ time.Time, stage string, event *normevent.Event) error {
 	f.stage = stage
 	f.event = event
 	return f.err

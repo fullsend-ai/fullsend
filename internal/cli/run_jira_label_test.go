@@ -101,6 +101,10 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 		}
 	}
 	added := labelEvent("jira", "label_changed", "added", "ready-to-code")
+	// ADR 0172: a label that a bot adds, such as triage's hand-off to code,
+	// comes off as the run starts like a person's.
+	botAdded := labelEvent("jira", "label_changed", "added", "ready-to-code")
+	botAdded["actor"] = map[string]any{"kind": "bot"}
 	comment := map[string]any{"source": map[string]any{"system": "jira"}, "transition": map[string]any{"kind": "comment_added"}}
 	for _, tc := range []struct {
 		name, runLabel, want                string
@@ -112,6 +116,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 		writes                              int
 	}{
 		{name: "label request", event: added, onIssue: true, want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
+		{name: "label a bot added", event: botAdded, onIssue: true, want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
 		{name: "run label stays", event: added, onIssue: true, runLabel: "fs-code-agent", want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
 		{name: "already gone", event: added, want: `✓ Jira request label "ready-to-code" removed`},
 		{name: "write failure", event: added, onIssue: true, fail: true, want: `! Failed to remove Jira request label "ready-to-code"`, writes: 1},

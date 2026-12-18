@@ -129,9 +129,10 @@ func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
 }
 
 // EventPipelineDispatcher is the GitLab dispatch surface the record
-// dispatcher needs; poll.Poller implements it.
+// dispatcher needs. The deadline bounds preflight reads and the start
+// of each attempt. A zero deadline leaves only ctx in effect.
 type EventPipelineDispatcher interface {
-	DispatchJiraEvent(ctx context.Context, stage string, event *normevent.Event) error
+	DispatchJiraEvent(ctx context.Context, deadline time.Time, stage string, event *normevent.Event) error
 }
 
 // GitLabDispatcher is the jirapoll output driver for GitLab targets. It
@@ -182,7 +183,7 @@ func (d GitLabDispatcher) DispatchBy(ctx context.Context, deadline time.Time, re
 		wait = DefaultCreationLimitWait
 	}
 	for {
-		err = d.dispatchEvent(ctx, deadline, record.Agent, event)
+		err = d.Poller.DispatchJiraEvent(ctx, deadline, record.Agent, event)
 		if !gitlab.IsPipelineCreationLimit(err) {
 			break
 		}
@@ -202,16 +203,6 @@ func (d GitLabDispatcher) DispatchBy(ctx context.Context, deadline time.Time, re
 		return fmt.Errorf("%w: %w", jirapoll.ErrDiscardRecord, err)
 	}
 	return err
-}
-
-// dispatchEvent starts the agent pipeline for event with deadline applied.
-func (d GitLabDispatcher) dispatchEvent(ctx context.Context, deadline time.Time, agent string, event *normevent.Event) error {
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = gitlab.WithPipelineDispatchDeadline(ctx, deadline)
-		defer cancel()
-	}
-	return d.Poller.DispatchJiraEvent(ctx, agent, event)
 }
 
 // recordEvent recovers the normalized event embedded in record's

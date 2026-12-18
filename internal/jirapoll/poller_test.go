@@ -1337,9 +1337,11 @@ func TestRunBotFiltering(t *testing.T) {
 }
 
 // TestRunSelfAuthoredEventsFiltered covers the service-account loop in
-// #6835: comments and changelog entries from the authenticated poller
+// #6835: comments and label removals from the authenticated poller
 // account (accountType: atlassian, ordinary display name) must not
-// dispatch, but lastCheck must still advance past them.
+// dispatch, but lastCheck must still advance past them. Its label
+// additions are hand-offs that reach the gate (ADR 0172; see
+// TestRunAuth_BotLabelAdds).
 func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1353,7 +1355,7 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 			ID:  "10042",
 			Key: "PROJ-123",
 			Fields: jira.IssueFields{
-				Labels: []string{"needs-info", "bug"},
+				Labels: []string{"bug"},
 				Status: jira.Status{
 					Name:           "Open",
 					StatusCategory: jira.StatusCategory{Key: "new"},
@@ -1384,8 +1386,8 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 			Items: []jira.ChangeItem{
 				{
 					Field:      "labels",
-					FromString: "bug",
-					ToString:   "bug needs-info",
+					FromString: "bug needs-info",
+					ToString:   "bug",
 				},
 			},
 		},
@@ -1432,7 +1434,8 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 
 // TestRunHumanFollowupAlongsideSelfAuthored verifies a human label add
 // still dispatches when mixed with self-authored activity on a needs-info
-// issue, while the human's comments, /fs-triage included, start nothing.
+// issue (a comment, and the request label coming off as triage's run
+// started), while the human's comments, /fs-triage included, start nothing.
 func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -1496,7 +1499,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 			Items: []jira.ChangeItem{
 				{
 					Field:      "labels",
-					FromString: "bug",
+					FromString: "bug needs-info ready-for-triage",
 					ToString:   "bug needs-info",
 				},
 			},

@@ -10,7 +10,13 @@ Code review specialist that evaluates pull requests for correctness, security, i
 
 ## How the agent works
 
-The review agent is triggered when a PR is opened or updated, subject to the synchronize diff guard described below. It follows the same pre-script / sandbox / post-script pipeline as the other agents.
+On GitHub, the review agent is triggered by default when a PR is opened or
+updated while not in draft state, subject to the synchronize diff guard
+described below; a `trigger` on the `review` entry replaces these default
+rules. On GitLab there is no draft skip: merge requests are reviewed on
+open and push whether or not they are drafts. It
+follows the same pre-script / sandbox / post-script pipeline as the other
+agents.
 
 1. **Pre-script** validates inputs and fetches PR metadata.
 2. **Sandbox** — the agent runs the `pr-review` orchestrator skill. The orchestrator triages the change, then dispatches specialized sub-agents in parallel — each covering a distinct review dimension (correctness, security, intent & coherence, style & conventions, docs currency, and optionally cross-repo contracts). Sub-agents run concurrently and return structured findings. The orchestrator collects, deduplicates, and synthesizes findings across dimensions, runs PR-level checks (scope authorization, protected paths), and produces a structured JSON review result. The agent cannot push files, edit code, or push — it is strictly read-only.
@@ -24,7 +30,7 @@ If a prior review exists (e.g., re-review after fixes), it is injected into the 
 
 ## How it helps
 
-- Every PR gets a thorough review within minutes, regardless of team availability.
+- Every non-draft GitHub PR gets a thorough review within minutes, regardless of team availability.
 - Reviews cover security, correctness, intent & coherence, style, and docs currency — dimensions humans sometimes skip under time pressure.
 - The structured output format makes it easy to see what was flagged and why.
 
@@ -38,11 +44,39 @@ Requires triage-level repository permission or higher (triage, write,
 maintain, or admin). Mutation stages such as `/fs-fix` still require
 write or higher.
 
-The `/fs-review` command does not accept arguments and always forces a review. The review agent also runs automatically on a same-repository PR when it is opened,
-when its effective diff changes on a synchronize event, or when it is moved out of draft by a user with triage-level repository permission or higher.
-On GitHub, a fork PR is reviewed automatically under the same rules (a bot author is checked like any other author), through the managed `fullsend-fork-pr.yaml` workflow (see [Fork pull requests](../guides/getting-started/repo-management.md#fork-pull-requests)); the `fs:review:ready` label does not start a fork PR review. Dependabot PRs are not reviewed automatically. On either, someone with triage access or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
+The `/fs-review` command does not accept arguments and always forces a
+review. By default, the review agent also runs automatically on a
+same-repository PR when it is opened, when its effective diff changes on a
+synchronize event, or when it is moved out of draft by a user with
+triage-level repository permission or higher — but not when a draft PR is
+opened or pushed to, because its author has not asked for a review yet. On
+a draft, the `fs:review:ready` label (on a same-repo PR) or a
+`/fs-review` comment still starts one.
+
+The fix agent shares the coder App. Its pushes to a same-repo draft can
+start another review round when the pusher is `{org}-coder[bot]` for the
+repository owner, `fullsend-ai-coder[bot]`, or `{app-set}-coder[bot]` for
+the configured `FULLSEND_APP_SET`. If your standalone mint uses a coder
+App with a different login, mark the PR ready or comment `/fs-review`
+after a fix push to start the next review.
+
+A repository that opts in with a CEL `trigger` on the `review` entry
+replaces these default rules. A trigger does not inherit the draft gate:
+it reviews only the events its expression matches, but it sees no draft
+field, so a trigger matching `opened` or `synchronize` cannot exclude
+drafts.
+On GitHub, a fork PR is reviewed automatically under the same default
+rules — except that its draft state is read when the dispatch run resolves,
+not when the push happened (a bot author is checked like any other author),
+through the managed `fullsend-fork-pr.yaml` workflow (see
+[Fork pull requests](../guides/getting-started/repo-management.md#fork-pull-requests));
+the `fs:review:ready` label does not start a fork PR review. Dependabot
+PRs are not reviewed automatically. On either, someone with triage access
+or higher (or an OWNERS approver or reviewer) can comment `/fs-review`.
 For GitHub `pull_request` synchronize events (and `pull_request_target` from shims that have not been upgraded), the review is skipped when the complete effective diff matches the previous app-verified approved review. For each skip, the guard posts a new PR-visible `fullsend:review-skip` status comment that links the previous approved review, and minimizes the bot's earlier skip notes as outdated. A later full review edits each skip note once, in place, to name the commit that superseded it. GitLab diff metadata uses the same normalized model, but the GitLab poller does not consume this marker yet and continues to review synchronized merge requests.
-The deduplication check runs before final Bash/CEL stage selection, so CEL-selected review routes participate as well. File modes are part of the compared effective diff identity, so executable-bit changes cannot be hidden by an otherwise identical textual patch.
+The deduplication check runs only after the default rules or a CEL trigger
+select review. File modes are part of the compared effective diff, so an
+otherwise identical textual patch cannot hide executable-bit changes.
 The guard fails open and runs the review when there is no prior diff hash, the prior review cannot be verified, a required hash/head or base/head tree-mode API call fails,
 the file listing is incomplete or truncated, or any file has no representable patch (for example, a binary or rename-only change).
 If a built-in GitHub review run is cancelled while its commit is still the
@@ -67,7 +101,9 @@ On GitLab, opening an MR triggers automatic review through the
 [ADR 0125](../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md) webhook fast
 path. `fullsend repos install` provisions a project webhook with merge-request
 events enabled. Each event starts a dispatcher pipeline on the protected default
-branch, which dispatches review without waiting for a poll. Provisioning is
+branch, which dispatches review without waiting for a poll. Draft MRs are not
+skipped: the draft gate is GitHub-only, so a GitLab merge request is reviewed
+on every open and push whether or not it is a draft. Provisioning is
 deferred until the dispatcher and its scripts are on the default branch, the
 default branch is protected, and `no_one_allowed` is verified. A repository
 whose scaffold merge request is still open therefore relies on the poller alone
@@ -115,8 +151,11 @@ event, the review bot posts an MR note with the hidden
 `<!-- fullsend:changes-requested -->` marker; the webhook fast path, with the
 scheduled poller as reconciliation backstop, retains that bot-authored note and
 the dispatch router routes it to fix. Both paths retain the note only when its
-author is the Poller bot user, so with distinct Analyst and Poller identities
-it does not dispatch automatically and `/fs-fix` is needed. Fork merge requests
+author is the registered Analyst identity (the Poller bot user in
+single-identity installs), so with distinct Analyst and Poller identities the
+Analyst-authored changes-requested note does dispatch fix automatically; the
+router enforces the `fullsend-fix` opt-in label per the MR author (see the
+GitLab scope note in the [fix agent](fix.md) docs). Fork merge requests
 are blocked from automatic fix runs, matching GitHub. Comment-only reviews do
 not carry the marker and do not dispatch fix.
 

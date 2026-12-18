@@ -136,6 +136,7 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 		matcher EventMatcher
 		body    string
 		label   string
+		labelBy string // the label's author when not a project member
 	}{
 		"an agent matched": {
 			matcher: &reportingMatcher{stubMatcher: stubMatcher{agents: []string{"code"}}, candidates: []string{"code"}},
@@ -155,6 +156,14 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 			matcher: &reportingMatcher{candidates: []string{"code"}},
 			body:    "/fs-code please",
 		},
+		// ADR 0172: a label that a bot adds, such as a triage status
+		// label, is not a person's request.
+		"a label the poller's account adds is not a request": {
+			matcher: &reportingMatcher{candidates: []string{"code"}},
+			body:    "thanks",
+			label:   "fs:triage:needs-info",
+			labelBy: selfAccount,
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -163,6 +172,9 @@ func TestRun_NoMatchWarningSkipped(t *testing.T) {
 			mc := noMatchClient(tt.body)
 			if tt.label != "" {
 				withLabelAdded(mc, tt.label)
+			}
+			if tt.labelBy != "" {
+				mc.changelog["PROJ-123"][0].Author.AccountID = tt.labelBy
 			}
 			p := newTestPoller(mc, tt.matcher, Options{
 				TargetRepo:   "acme/platform",
@@ -275,7 +287,8 @@ func TestLooksLikeRequest(t *testing.T) {
 	}{
 		{"typed command", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Command: "/fs-code"}}}, false},
 		{"ordinary comment", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionCommentAdded, Comment: &normevent.Comment{Body: "thanks"}}}, false},
-		{"label added", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"}}}, true},
+		{"label added", normevent.Event{Actor: normevent.Actor{Kind: normevent.ActorHuman}, Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"}}}, true},
+		{"label added by a bot", normevent.Event{Actor: normevent.Actor{Kind: normevent.ActorBot}, Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"}}}, false},
 		{"label removed", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "ready-to-code", Action: "removed"}}}, false},
 		{"opened", normevent.Event{Transition: normevent.Transition{Kind: normevent.TransitionOpened}}, false},
 	}

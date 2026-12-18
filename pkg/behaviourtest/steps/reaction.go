@@ -58,10 +58,12 @@ func givenReactionsEnabled(w *world.World) error {
 
 // DisableReactionNotifications removes the status_notifications from
 // the enrolled repo's config.yaml. Exported so CleanupScenario can
-// call it during scenario teardown.
+// call it during scenario teardown. The preparatory config read runs
+// on ctx — cleanup's own bounded context — so a hung forge read is
+// cut at the cleanup ceiling instead of holding the After hook.
 func DisableReactionNotifications(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -117,24 +119,35 @@ func thenIssueDoesNotHaveReaction(w *world.World, content string) error {
 }
 
 // reactionsEnabledInConfig checks if status_notifications.reaction is
-// set in the repo config. Used by cleanup to decide whether to reset.
-func reactionsEnabledInConfig(w *world.World) bool {
+// set in the repo config. Used by cleanup to decide whether to reset;
+// the probe reads on ctx — cleanup's own bounded context — so a hung
+// forge read is cut at the cleanup ceiling instead of holding the
+// After hook (a failed read still reports no reactions and returns
+// the read error so the cleanup call site logs why the reset was
+// skipped, fail-closed, instead of a cut probe passing silently; the
+// slot then keeps its reaction config, which nothing else checks —
+// ValidateSlotClean looks at kill_switch and owners auth only — and
+// what the leased repo keeps goes with it when the next lease
+// recreates it, see cleanupContextTimeout; a config that fails to
+// parse reads the same way: no reactions, the parse error returned,
+// so the skipped disable is logged rather than passing silently).
+func reactionsEnabledInConfig(ctx context.Context, w *world.World) (bool, error) {
 	if w.SCM == nil || w.Org == "" || w.RepoName == "" {
-		return false
+		return false, nil
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("reading config: %w", err)
 	}
 	cfg, err := config.ParsePerRepoConfigWriter(cfgData)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("parsing config: %w", err)
 	}
 	sn := cfg.StatusNotifications()
 	if sn == nil {
-		return false
+		return false, nil
 	}
 	return (sn.Reaction.Start != "" && sn.Reaction.Start != "disabled") ||
-		(sn.Reaction.Completion != "" && sn.Reaction.Completion != "disabled")
+		(sn.Reaction.Completion != "" && sn.Reaction.Completion != "disabled"), nil
 }
