@@ -427,6 +427,9 @@ if [ "$marker" = yes ] && [ -n "$TARGET_REPO_DIR" ]; then exit 1; fi
 }
 
 func TestRunAgent_OpenShellLogOrdering(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the full agent validation flow")
+	}
 	repo := newShallowTestRepo(t)
 	milestone := filepath.Join(t.TempDir(), "validated")
 	calls := filepath.Join(t.TempDir(), "log-calls")
@@ -528,6 +531,9 @@ printf 'new' > post-script.txt
 }
 
 func TestRunAgent_DeniedArtifactScanSnapshot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises the full agent validation flow")
+	}
 	for _, name := range []string{"broken audit chain", "snapshot initialization fails"} {
 		t.Run(name, func(t *testing.T) {
 			repo := newShallowTestRepo(t)
