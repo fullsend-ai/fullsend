@@ -189,6 +189,36 @@ func TestDecideReviewDedup_SkipsMatchingApprovedReview(t *testing.T) {
 	assert.False(t, result.Skip, "a head change before the final check must fail open")
 }
 
+// The prior-review lookup must find a review posted with the run-scoped
+// marker (#10277) exactly like a plain one: post-review writes
+// "<!-- fullsend:review-agent:<runID> -->" in CI, which does not contain
+// the plain marker as a substring.
+func TestLatestVerifiedReviewComment_MatchesRunScopedMarker(t *testing.T) {
+	comments := []forge.IssueComment{
+		{ID: 1, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-01T00:00:00Z",
+			Body: reviewMarker + "\nolder plain review"},
+		{ID: 2, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-02T00:00:00Z",
+			Body: "<!-- fullsend:review-agent:9876543210 -->\nnewer scoped review"},
+	}
+	prior := latestVerifiedReviewComment(comments, "fullsend-ai", "", "client")
+	require.NotNil(t, prior)
+	assert.Equal(t, 2, prior.ID, "the newest review is found through its run-scoped marker")
+}
+
+// A stem-extending marker is not a review marker: a hypothetical
+// "<!-- fullsend:review-agent-extras -->" comment must not count as a
+// prior review — the selector anchors at the marker's own closer and the
+// run-ID charset, matching the supersede fold tests' negative for the
+// same marker family.
+func TestLatestVerifiedReviewComment_RejectsStemExtension(t *testing.T) {
+	comments := []forge.IssueComment{
+		{ID: 1, Author: "fullsend-ai-review[bot]", AppClientID: "client", CreatedAt: "2026-01-01T00:00:00Z",
+			Body: "<!-- fullsend:review-agent-extras -->\nA different, longer review name."},
+	}
+	prior := latestVerifiedReviewComment(comments, "fullsend-ai", "", "client")
+	assert.Nil(t, prior, "a stem-extending marker does not count as a prior review")
+}
+
 func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 	const head = "0123456789012345678901234567890123456789"
 	reviews := []forge.PullRequestReview{
@@ -375,12 +405,20 @@ func TestPublishReviewSkip_FailsOpenOnPublicationErrors(t *testing.T) {
 }
 
 func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
+	// A skip note a run's completion merged its status preamble onto
+	// (#9335) carries the run's terminal record, so it must be left
+	// alone even though the skip marker starts a line of its body.
+	mergedSkipNote := "<!-- fullsend:agent-status:run-7 -->\n" +
+		"<!-- fullsend:status:terminal -->\n" +
+		"🤖 Finished Review · ✅ Success · Started 2:34 PM UTC · Completed 2:39 PM UTC\n\n" +
+		reviewSkipMarker + "\nskip text"
 	fc := forge.NewFakeClient()
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"o/r/1": {
 			{ID: 1, Author: "o-review[bot]", AppClientID: "client", Body: reviewSkipMarker + "\nold"},
 			{ID: 2, Author: "o-review[bot]", AppClientID: "other", Body: reviewSkipMarker + "\nleave me alone"},
 			{ID: 3, Author: "human", AppClientID: "client", Body: reviewSkipMarker + "\nleave me alone"},
+			{ID: 4, Author: "o-review[bot]", AppClientID: "client", Body: mergedSkipNote},
 		},
 	}
 
@@ -391,6 +429,8 @@ func TestSupersedeReviewSkip_UpdatesOnlyVerifiedBotNotes(t *testing.T) {
 	assert.Contains(t, comments[0].Body, "superseded by a full review")
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[1].Body)
 	assert.Equal(t, reviewSkipMarker+"\nleave me alone", comments[2].Body)
+	assert.Equal(t, mergedSkipNote, comments[3].Body, "a merged skip note keeps the run's terminal record")
+	require.Len(t, fc.UpdatedComments, 1)
 }
 
 func TestSupersedeReviewSkip_SkipsAlreadySupersededNotes(t *testing.T) {

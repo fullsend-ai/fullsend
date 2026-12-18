@@ -27,6 +27,32 @@ import (
 // against a mocked fullsend_gate_curl, mirroring that script's cases.
 const gitlabReviewMarker = "<!-- fullsend:review-agent -->"
 
+// gitlabRunScopedReviewMarker is the review marker with a CI run ID
+// spliced in — `<!-- fullsend:review-agent:<run id> -->`, the same
+// suffixed form pre-fetch-prior-review-test.sh case 15 pins on the
+// GitHub side (#10277) — which the fetchers' jq selectors must select
+// exactly like the plain form.
+const gitlabRunScopedReviewMarker = "<!-- fullsend:review-agent:9876543210 -->"
+
+// gitlabRunScopedReviewBody returns a review-note body carrying the
+// run-scoped marker: the form the review stage posts in CI.
+func gitlabRunScopedReviewBody(text string) string {
+	return gitlabRunScopedReviewMarker + "\n" + text
+}
+
+// gitlabStemExtendedReviewMarker extends the review marker's stem —
+// `<!-- fullsend:review-agent-foo -->` — the form the fetchers' anchored
+// jq selectors must NOT select: a future marker family whose name merely
+// starts with the review stem is not a prior review. The GitHub twin of
+// this negative is pre-fetch-prior-review-test.sh case 16.
+const gitlabStemExtendedReviewMarker = "<!-- fullsend:review-agent-foo -->"
+
+// gitlabStemExtendedReviewBody returns a note body carrying the
+// stem-extending marker.
+func gitlabStemExtendedReviewBody(text string) string {
+	return gitlabStemExtendedReviewMarker + "\n" + text
+}
+
 // Fixture identities for the notes API mock: the review bot the fetchers
 // filter by, and a bystander user whose marked notes must never win.
 const (

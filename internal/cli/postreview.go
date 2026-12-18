@@ -21,13 +21,29 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
+	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-const reviewMarker = "<!-- fullsend:review-agent -->"
+// reviewMarkerStem is the review result marker without its closing
+// " -->", taken from the marker package's registry of the built-in
+// agents' marked results, so the review door's stem and the registry's
+// review marker cannot drift apart. A comment carries the review marker
+// when its body matches the family pattern anchored at the marker's own
+// closer: the plain marker the review door posts now, and any run's
+// scoped form (#10277) — neither of which contains the other. The
+// anchored match rejects a stem-extending marker (review-agent-extras),
+// which the bare stem would select.
+const reviewMarkerStem = marker.ReviewAgentStem
+
+// reviewMarker is assembled from the shared grammar's closer
+// (marker.Closer) rather than a literal, so the review marker's
+// delimiters cannot drift from the family it belongs to.
+const reviewMarker = reviewMarkerStem + marker.Closer
 
 // reviewNoticeMarker marks stale-head and failure notices. It is
 // deliberately distinct from reviewMarker: the prior-review fetchers
@@ -36,6 +52,33 @@ const reviewMarker = "<!-- fullsend:review-agent -->"
 // notice posted with the review marker would be read as the prior
 // review and hide the real review content the next re-review needs.
 const reviewNoticeMarker = "<!-- fullsend:review-notice -->"
+
+// reviewRunIDMarkerBase is the base form of the separate hidden marker
+// that names the CI run a review comment was posted under:
+// "<!-- fullsend:review-run:<runID> -->". The review body keeps the
+// plain reviewMarker byte-for-byte beside it (#9335): every exact-match
+// reader outside this repo — the fix agent's review lookup, the review
+// evals, autonomy-analysis, GitLab .fullsend repos scaffolded before the
+// run-scoped marker — keeps working, and the run marker gives timeline
+// analysis the run affinity the scoped review-agent form used to carry.
+// Derived from reviewMarker so the door's base and the notifier's
+// (tracker.RunMarkerBase(preferred), run.go) cannot drift apart. Calls
+// marker.RunMarkerBase directly — the file already imports the marker
+// package — rather than the tracker's forwarding wrapper (AP-007).
+var reviewRunIDMarkerBase = marker.RunMarkerBase(reviewMarker)
+
+// reviewRunIDMarker returns the run marker this run's review body
+// carries: reviewRunIDMarkerBase scoped with this CI run's ID — the same
+// GITHUB_RUN_ID / CI_PIPELINE_ID the status notifier derives its run ID
+// from, read in the same process. Outside CI it returns "": the plain
+// review marker alone keeps the legacy positional rules there.
+func reviewRunIDMarker(getenv func(string) string) string {
+	runID := doorRunID(getenv)
+	if runID == "" {
+		return ""
+	}
+	return tracker.RunScopedMarker(reviewRunIDMarkerBase, runID)
+}
 
 // StaleHeadExitCode is the process exit code used when a review is
 // discarded because the PR HEAD moved after the agent reviewed it.
@@ -100,13 +143,24 @@ fails; that failure is logged as a warning so a posted verdict is
 not reported as a workflow Failure.
 
 Every run adds a new comment with a hidden HTML marker at the end of
-the thread: nothing is edited in place and there are no collapsed
-"Previous run" sections — the thread itself is the history. Once the
-new review comment is posted, the same user's earlier review comments
-are minimized as outdated, and stale formal reviews by the same user
-are minimized before submitting a new one. Stale-head and failure
-notices never minimize a review. Forges without comment minimization
-(GitLab) leave earlier comments visible.
+the thread: the plain review marker byte-for-byte, plus — in CI — a
+separate hidden run marker ("<!-- fullsend:review-run:<run id> -->")
+naming the run that posted it, so concurrent runs of the same bot each
+leave a comment only their own run claims when the status merges in
+(#10277); outside CI the plain marker alone is used. The
+command never edits an earlier run's comment; when the
+run that posted it completes, its status merges into that comment (one
+comment per run) when the run's start comment was posted and this
+comment is an eligible result; otherwise (suppressed start comment,
+later activity pushing past the start with no result posted, or a review
+run whose review comment never posted) completion
+appears as its own comment. There are no collapsed "Previous run" sections — the
+thread itself is the history. Once the new review comment is posted,
+the same user's earlier review comments are minimized as outdated, and
+stale formal reviews by the same user are minimized before submitting
+a new one. Stale-head and failure notices never minimize a review.
+Forges without comment minimization (GitLab) leave earlier comments
+visible.
 
 The --result flag accepts a file path containing a JSON review result
 (with action, body, and optionally head_sha fields), or reads from
@@ -168,9 +222,17 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 				return err
 			}
 
+			// The review body carries the plain review marker
+			// byte-for-byte — the format every exact-match reader
+			// outside this repo depends on — plus the run marker
+			// naming this CI run, so the status merge can tell this
+			// run's review from another run's (#9335). The notices
+			// share this config's marker only for their hidden
+			// bookkeeping line; they never claim a review.
 			cfg := sticky.Config{
-				Marker: reviewMarker,
-				DryRun: dryRun,
+				Marker:      reviewMarker,
+				RunIDMarker: reviewRunIDMarker(os.Getenv),
+				DryRun:      dryRun,
 			}
 
 			// Stale-head check: refuse to post a review against code

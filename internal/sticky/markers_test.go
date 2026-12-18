@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/tracker"
+
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -168,5 +170,78 @@ func TestPost_TrustedLeadingLine_AcrossRuns(t *testing.T) {
 		assert.Len(t, liveMarkerRe.FindAllString(got, -1), 2, "run %d: only the runner marker and trusted line are live", i)
 		assert.Zero(t, strings.Count(got, "&lt;!-- fullsend:review-findings-v2:"),
 			"run %d: the trusted line is never escaped", i)
+	}
+}
+
+// The review body keeps the plain review marker byte-for-byte beside the
+// run marker (#9335): every exact-match reader outside this repo — the
+// fix agent's review lookup, the review evals, autonomy-analysis,
+// GitLab .fullsend repos scaffolded before the run-scoped marker —
+// keeps working, and the run marker carries the run affinity the
+// completion's claim reads.
+func TestPrepareBodyKeepsPlainMarkerBesideRunIDMarker(t *testing.T) {
+	cfg := Config{
+		Marker:      "<!-- fullsend:review-agent -->",
+		RunIDMarker: "<!-- fullsend:review-run:9876543210 -->",
+	}
+	body, err := prepareBody("Review findings", cfg)
+	require.NoError(t, err)
+	assert.Equal(t,
+		"<!-- fullsend:review-agent -->\n<!-- fullsend:review-run:9876543210 -->\nReview findings",
+		body, "the plain marker stays byte-for-byte on line 1 and the run marker on line 2")
+
+	// The agent body's own marker syntax stays escaped below both runner
+	// markers, exactly as with no run marker.
+	body, err = prepareBody("quoted &lt;!-- fullsend:review-agent -->", cfg)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(body, cfg.Marker+"\n"+cfg.RunIDMarker+"\nquoted"),
+		"the run marker shifts nothing below it")
+
+	// Without a run marker (outside CI) the body is exactly as before.
+	plain, err := prepareBody("Review findings", Config{Marker: cfg.Marker})
+	require.NoError(t, err)
+	assert.Equal(t, "<!-- fullsend:review-agent -->\nReview findings", plain)
+
+	// The trusted-line guard accounts for the run marker: a cap that
+	// would cut the trusted line still refuses.
+	trusted := "<!-- fullsend:review-findings-v2:abc -->"
+	tcfg := Config{
+		Marker:                 cfg.Marker,
+		RunIDMarker:            cfg.RunIDMarker,
+		TrustedLeadingLine:     regexp.MustCompile(`^<!-- fullsend:review-findings-v2:[a-z0-9]+ -->$`),
+		MaxTrustedLeadingLines: 1,
+		MaxSize:                len(cfg.Marker) + 1 + len(cfg.RunIDMarker) + 1 + len(trusted),
+	}
+	_, err = prepareBody(trusted+"\nReview findings", tcfg)
+	require.Error(t, err, "the cap has no room for the trusted line after both runner markers")
+}
+
+// The plain-marker-beside-run-marker shape is every built-in agent's,
+// not only the review body's (#9335, #10277): the posting doors keep
+// the agent's plain result marker byte-for-byte on line 1 and write the
+// run-scoped form of its run base (tracker.RunMarkerBase) on line 2, so
+// exact-match readers outside this repo keep working on every agent's
+// result while the run marker carries the run affinity.
+func TestPrepareBodyKeepsPlainMarkerBesideRunIDMarkerEveryBuiltInAgent(t *testing.T) {
+	cases := []struct {
+		name   string
+		marker string
+	}{
+		{"review", "<!-- fullsend:review-agent -->"},
+		{"triage", "<!-- fullsend:triage-agent -->"},
+		{"prioritize", "<!-- fullsend:prioritize-agent -->"},
+		{"risk assessment", "<!-- fullsend:risk-assessment -->"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Marker:      tc.marker,
+				RunIDMarker: tracker.RunScopedMarker(tracker.RunMarkerBase(tc.marker), "run-1"),
+			}
+			body, err := prepareBody("Agent result", cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tc.marker+"\n"+cfg.RunIDMarker+"\nAgent result", body,
+				"the plain marker stays byte-for-byte on line 1 and the run marker on line 2")
+		})
 	}
 }

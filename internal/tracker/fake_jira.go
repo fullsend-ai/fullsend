@@ -31,6 +31,11 @@ type FakeJiraClient struct {
 	// property store.
 	CommentProperties map[string]map[string]json.RawMessage
 
+	// CommentListCalls counts ListComments calls. Tests use it to pin
+	// that a timeline scan costs one listing for the whole pass, not one
+	// per candidate comment (#9335).
+	CommentListCalls int
+
 	CreatedBody      string
 	UpdatedIssueKey  string
 	UpdatedCommentID string
@@ -206,6 +211,7 @@ func (f *FakeJiraClient) CreateIssue(_ context.Context, in jira.CreateIssueInput
 }
 
 func (f *FakeJiraClient) ListComments(_ context.Context, issueIDOrKey string) ([]jira.Comment, error) {
+	f.CommentListCalls++
 	comments := f.Comments[issueIDOrKey]
 	// Attach properties to each comment, mirroring the
 	// ?expand=properties behavior of the real API.

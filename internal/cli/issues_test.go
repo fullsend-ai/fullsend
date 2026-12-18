@@ -21,6 +21,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -433,6 +434,45 @@ func TestFindMarkedTrackerComment_Empty(t *testing.T) {
 	assert.Nil(t, found)
 }
 
+// The --only-if-exists gate matches the whole marker family, and only
+// that family, directly over mixed shapes: the legacy plain form older
+// CLIs posted, any other run's scoped form, the comment's own scoped
+// form, and the shapes that must never match — a foreign marker's
+// content-payload stems, a stem-extending marker, and another author.
+// The coverage used to ride only on the post-comment door integration
+// test.
+func TestFindMarkedTrackerComment_MixedFamilies(t *testing.T) {
+	// The marker a CI run of the door posts: run-scoped with its own ID.
+	scoped := tracker.RunScopedMarker("<!-- fullsend:review-agent -->", "9876543210")
+
+	tests := []struct {
+		name    string
+		body    string
+		author  string
+		want    string
+		wantNil bool
+	}{
+		{name: "exact run-scoped form", body: scoped + "\nown scoped", author: "bot", want: "1"},
+		{name: "legacy plain form older CLIs posted", body: "<!-- fullsend:review-agent -->\nplain", author: "bot", want: "1"},
+		{name: "another run's scoped form of the same family", body: "<!-- fullsend:review-agent:12345 -->\nforeign run", author: "bot", want: "1"},
+		{name: "content-payload stem is not the family", body: "<!-- fullsend:review-diff-hash:deadbeef -->\npayload", author: "bot", wantNil: true},
+		{name: "stem-extending marker is not the family", body: "<!-- fullsend:review-agent-extras -->\nlonger name", author: "bot", wantNil: true},
+		{name: "another author's own marker is never returned", body: scoped + "\nnot mine", author: "someone-else", wantNil: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			comments := []tracker.Comment{{ID: "1", Body: tracker.Body(tc.body), Author: tc.author}}
+			found := findMarkedTrackerComment(comments, scoped, "bot")
+			if tc.wantNil {
+				assert.Nil(t, found)
+				return
+			}
+			require.NotNil(t, found)
+			assert.Equal(t, tc.want, found.ID)
+		})
+	}
+}
+
 func TestPostTrackerStickyComment_Create(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
@@ -811,6 +851,55 @@ func TestRunIssuesGet_IssueNotFound(t *testing.T) {
 }
 
 // --- runIssuesPostComment tests ---
+
+// The issues post-comment door in CI keeps the plain marker
+// byte-for-byte with the run ID in a separate hidden run marker beside
+// it (#9335, #10277) — the review body's shape — so exact-match readers
+// outside this repo keep working while the run-scoped form drives run
+// affinity. Outside CI the plain marker alone is posted.
+func TestRunIssuesPostComment_KeepsPlainMarkerBesideRunMarker(t *testing.T) {
+	post := func(t *testing.T, marker string) string {
+		t.Helper()
+		fc := forge.NewFakeClient()
+		fc.AuthenticatedUser = "bot"
+		tc := tracker.NewForgeClient(fc)
+		cfg := &issuesPostCommentConfig{
+			trackerName: trackerGitHub,
+			project:     "acme/widgets",
+			number:      42,
+			marker:      marker,
+			testClient:  tc,
+			testPrinter: ui.New(io.Discard),
+			testBody:    "automated comment body",
+		}
+		require.NoError(t, runIssuesPostComment(context.Background(), cfg))
+		comments, err := tc.ListComments(context.Background(), "acme/widgets", 42)
+		require.NoError(t, err)
+		require.Len(t, comments, 1)
+		return string(comments[0].Body)
+	}
+
+	t.Run("in CI the plain marker and the run marker both post", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "49670208658")
+		body := post(t, marker.AgentResultMarker("triage"))
+		assert.Equal(t,
+			"<!-- fullsend:triage-agent -->\n<!-- fullsend:triage-run:49670208658 -->\nautomated comment body",
+			body, "line 1 keeps the plain marker byte-for-byte, line 2 carries the run ID")
+	})
+
+	t.Run("outside CI the plain marker alone posts", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "")
+		t.Setenv("CI_PIPELINE_ID", "")
+		body := post(t, marker.AgentResultMarker("triage"))
+		assert.Equal(t, "<!-- fullsend:triage-agent -->\nautomated comment body", body)
+	})
+
+	t.Run("a custom marker outside the fullsend namespace keeps its plain form", func(t *testing.T) {
+		t.Setenv("GITHUB_RUN_ID", "49670208658")
+		body := post(t, "<!-- test:agent -->")
+		assert.Equal(t, "<!-- test:agent -->\nautomated comment body", body)
+	})
+}
 
 func TestRunIssuesPostComment_Create(t *testing.T) {
 	fc := forge.NewFakeClient()

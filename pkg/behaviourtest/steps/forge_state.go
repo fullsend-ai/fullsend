@@ -3,6 +3,7 @@ package steps
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,13 +30,17 @@ const targetAlternation = targetIssue + "|" + targetPullRequest
 // so the test checks the registered patterns themselves instead of a
 // verbatim copy that can drift (thread 4586481481).
 const (
-	stepIssueCommentCountContains          = `^the issue has (\d+) comments? containing "([^"]+)"$`
-	stepLastIssueCommentContains           = `^the last comment on the issue contains "([^"]+)"$`
-	stepLastIssueCommentContainingContains = `^the last comment on the issue containing "([^"]+)" contains "([^"]+)"$`
-	stepIssueCommentOtherThanLastContains  = `^a comment on the issue other than the last contains "([^"]+)"$`
-	stepNoTargetCommentContains            = `^no comment on the (issue|pull request) contains "([^"]+)"$`
-	stepTargetVisibleCommentCountContains  = `^the (issue|pull request) has (\d+) visible comments? containing "([^"]+)"$`
-	stepTargetEarlierCommentsMinimized     = `^every comment on the (issue|pull request) containing "([^"]+)" other than the last is minimized$`
+	stepIssueCommentCountContains           = `^the issue has (\d+) comments? containing "([^"]+)"$`
+	stepIssueCommentCountMatches            = `^the issue has (\d+) comments? matching "([^"]+)"$`
+	stepLastIssueCommentContains            = `^the last comment on the issue contains "([^"]+)"$`
+	stepLastIssueCommentContainingContains  = `^the last comment on the issue containing "([^"]+)" contains "([^"]+)"$`
+	stepLastIssueCommentMatchingContains    = `^the last comment on the issue matching "([^"]+)" contains "([^"]+)"$`
+	stepIssueCommentOtherThanLastContains   = `^a comment on the issue other than the last contains "([^"]+)"$`
+	stepNoTargetCommentContains             = `^no comment on the (issue|pull request) contains "([^"]+)"$`
+	stepTargetVisibleCommentCountContains   = `^the (issue|pull request) has (\d+) visible comments? containing "([^"]+)"$`
+	stepTargetEarlierCommentsMinimized      = `^every comment on the (issue|pull request) containing "([^"]+)" other than the last is minimized$`
+	stepTargetVisibleCommentCountMatches    = `^the (issue|pull request) has (\d+) visible comments? matching "([^"]+)"$`
+	stepTargetEarlierCommentsMatchMinimized = `^every comment on the (issue|pull request) matching "([^"]+)" other than the last is minimized$`
 )
 
 // registerForgeStateSteps binds Then steps that assert what agent
@@ -78,6 +83,16 @@ func registerForgeStateSteps(sc *godog.ScenarioContext) {
 		}
 		return ctx, thenIssueCommentCountContains(world.FromContext(ctx), n, text)
 	})
+	sc.Step(stepIssueCommentCountMatches, func(ctx context.Context, count, pattern string) (context.Context, error) {
+		n, err := strconv.Atoi(count)
+		if err != nil {
+			return ctx, fmt.Errorf("parsing comment count %q: %w", count, err)
+		}
+		return ctx, thenIssueCommentCountMatches(world.FromContext(ctx), n, pattern)
+	})
+	sc.Step(stepLastIssueCommentMatchingContains, func(ctx context.Context, pattern, text string) (context.Context, error) {
+		return ctx, thenLastIssueCommentMatchingContains(world.FromContext(ctx), pattern, text)
+	})
 	sc.Step(stepLastIssueCommentContains, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenLastIssueCommentContains(world.FromContext(ctx), text)
 	})
@@ -96,6 +111,16 @@ func registerForgeStateSteps(sc *godog.ScenarioContext) {
 	})
 	sc.Step(stepTargetEarlierCommentsMinimized, func(ctx context.Context, target, text string) (context.Context, error) {
 		return ctx, thenTargetEarlierCommentsMinimized(world.FromContext(ctx), target, text)
+	})
+	sc.Step(stepTargetVisibleCommentCountMatches, func(ctx context.Context, target, count, pattern string) (context.Context, error) {
+		n, err := strconv.Atoi(count)
+		if err != nil {
+			return ctx, fmt.Errorf("parsing comment count %q: %w", count, err)
+		}
+		return ctx, thenTargetVisibleCommentCountMatches(world.FromContext(ctx), target, n, pattern)
+	})
+	sc.Step(stepTargetEarlierCommentsMatchMinimized, func(ctx context.Context, target, pattern string) (context.Context, error) {
+		return ctx, thenTargetEarlierCommentsMatchMinimized(world.FromContext(ctx), target, pattern)
 	})
 	sc.Step(`^the pull request body contains "([^"]+)"$`, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenPullRequestBodyContains(world.FromContext(ctx), text)
@@ -260,18 +285,36 @@ func thenNoTargetCommentContains(w *world.World, target, text string) error {
 // append-on-every-run from a regression to edit-in-place, which keeps
 // the count at one.
 func thenIssueCommentCountContains(w *world.World, count int, text string) error {
+	return thenIssueCommentCount(w, count, containsMatcher(text))
+}
+
+// thenIssueCommentCountMatches asserts that exactly count comments on
+// the scenario's issue match the anchored pattern, so a step can pin a
+// marker family exactly — "<!-- fullsend:triage-agent(:[a-zA-Z0-9_-]+)? -->"
+// accepts the plain and run-scoped forms and refuses a stem-extending
+// marker — the same anchoring the visible-comment and minimized
+// variants apply (#9335).
+func thenIssueCommentCountMatches(w *world.World, count int, pattern string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	return thenIssueCommentCount(w, count, m)
+}
+
+func thenIssueCommentCount(w *world.World, count int, m commentMatcher) error {
 	comments, number, err := listTargetComments(w, targetIssue)
 	if err != nil {
 		return err
 	}
 	matched := 0
 	for _, c := range comments {
-		if strings.Contains(c.Body, text) {
+		if m.match(c) {
 			matched++
 		}
 	}
 	if matched != count {
-		return fmt.Errorf("issue #%d has %d comments containing %q, want %d (%d comments checked)", number, matched, text, count, len(comments))
+		return fmt.Errorf("issue #%d has %d comments %s, want %d (%d comments checked)", number, matched, m.criterion, count, len(comments))
 	}
 	return nil
 }
@@ -320,6 +363,36 @@ func thenLastIssueCommentContainingContains(w *world.World, marker, text string)
 	return nil
 }
 
+// thenLastIssueCommentMatchingContains is the anchored-pattern form of
+// thenLastIssueCommentContainingContains: the last comment on the
+// scenario's issue matching the anchored marker family also contains
+// text, so a stem-extending marker can never satisfy the step
+// (#9335), the same anchoring the visible-comment and minimized
+// variants apply.
+func thenLastIssueCommentMatchingContains(w *world.World, pattern, text string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	comments, number, err := listTargetComments(w, targetIssue)
+	if err != nil {
+		return err
+	}
+	last := -1
+	for i, c := range comments {
+		if m.match(c) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return fmt.Errorf("no comment on issue #%d %s (%d comments checked)", number, m.criterion, len(comments))
+	}
+	if !strings.Contains(comments[last].Body, text) {
+		return fmt.Errorf("the last comment on issue #%d %s does not contain %q:\n%s", number, m.criterion, text, comments[last].Body)
+	}
+	return nil
+}
+
 // thenIssueCommentOtherThanLastContains asserts that a comment before
 // the last on the scenario's issue contains text: an earlier result
 // stays where it was posted instead of being folded into the newest
@@ -340,11 +413,45 @@ func thenIssueCommentOtherThanLastContains(w *world.World, text string) error {
 	return fmt.Errorf("no comment before the last on issue #%d contains %q (%d comments checked)", number, text, len(comments)-1)
 }
 
+// commentMatcher decides whether a comment satisfies a step's criterion
+// and names that criterion the way the step's error messages quote it:
+// "containing \"…\"" for the literal steps, "matching \"…\"" for the
+// anchored pattern steps.
+type commentMatcher struct {
+	match     func(forge.IssueComment) bool
+	criterion string
+}
+
+// containsMatcher matches comment bodies containing text, the loose
+// containment the literal steps assert with.
+func containsMatcher(text string) commentMatcher {
+	return commentMatcher{
+		match:     func(c forge.IssueComment) bool { return strings.Contains(c.Body, text) },
+		criterion: fmt.Sprintf("containing %q", text),
+	}
+}
+
+// patternMatcher matches comment bodies against a compiled regular
+// expression, so a step can anchor to a marker family exactly —
+// "<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->" accepts the plain
+// and run-scoped forms and refuses a stem-extending marker — the same
+// anchoring the unit layers pin (#9335).
+func patternMatcher(pattern string) (commentMatcher, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return commentMatcher{}, fmt.Errorf("parsing comment match pattern %q: %w", pattern, err)
+	}
+	return commentMatcher{
+		match:     func(c forge.IssueComment) bool { return re.MatchString(c.Body) },
+		criterion: fmt.Sprintf("matching %q", pattern),
+	}, nil
+}
+
 // matchingCommentsMinimized lists the comments on the scenario's issue or
-// pull request that contain text, oldest first, with whether each one is
+// pull request that satisfy m, oldest first, with whether each one is
 // minimized. It needs an SCM driver that implements
 // scm.CommentMinimizedReader.
-func matchingCommentsMinimized(w *world.World, target, text string) ([]forge.IssueComment, []bool, int, error) {
+func matchingCommentsMinimized(w *world.World, target string, m commentMatcher) ([]forge.IssueComment, []bool, int, error) {
 	reader, ok := w.SCM.(scm.CommentMinimizedReader)
 	if !ok {
 		return nil, nil, 0, fmt.Errorf("the SCM driver cannot read whether a comment is minimized")
@@ -365,7 +472,7 @@ func matchingCommentsMinimized(w *world.World, target, text string) ([]forge.Iss
 	var matched []forge.IssueComment
 	var minimized []bool
 	for _, c := range comments {
-		if !strings.Contains(c.Body, text) {
+		if !m.match(c) {
 			continue
 		}
 		folded, ok := states[c.NodeID]
@@ -384,7 +491,22 @@ func matchingCommentsMinimized(w *world.World, target, text string) ([]forge.Iss
 // (#9957), so one result per marker stays expanded however many runs
 // appended a comment.
 func thenTargetVisibleCommentCountContains(w *world.World, target string, count int, text string) error {
-	matched, minimized, number, err := matchingCommentsMinimized(w, target, text)
+	return thenTargetVisibleCommentCount(w, target, count, containsMatcher(text))
+}
+
+// thenTargetVisibleCommentCountMatches asserts that exactly count
+// comments on the scenario's issue or pull request match the anchored
+// pattern and are not minimized.
+func thenTargetVisibleCommentCountMatches(w *world.World, target string, count int, pattern string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	return thenTargetVisibleCommentCount(w, target, count, m)
+}
+
+func thenTargetVisibleCommentCount(w *world.World, target string, count int, m commentMatcher) error {
+	matched, minimized, number, err := matchingCommentsMinimized(w, target, m)
 	if err != nil {
 		return err
 	}
@@ -395,7 +517,7 @@ func thenTargetVisibleCommentCountContains(w *world.World, target string, count 
 		}
 	}
 	if visible != count {
-		return fmt.Errorf("%s #%d has %d visible comments containing %q, want %d (%d matching comments checked)", target, number, visible, text, count, len(matched))
+		return fmt.Errorf("%s #%d has %d visible comments %s, want %d (%d matching comments checked)", target, number, visible, m.criterion, count, len(matched))
 	}
 	return nil
 }
@@ -405,21 +527,35 @@ func thenTargetVisibleCommentCountContains(w *world.World, target string, count 
 // of them but the newest is minimized, and that the newest is not: the
 // earlier results show as outdated and the current one stays readable.
 func thenTargetEarlierCommentsMinimized(w *world.World, target, text string) error {
-	matched, minimized, number, err := matchingCommentsMinimized(w, target, text)
+	return thenTargetEarlierComments(w, target, containsMatcher(text))
+}
+
+// thenTargetEarlierCommentsMatchMinimized asserts the same fold shape
+// over the comments matching the anchored pattern.
+func thenTargetEarlierCommentsMatchMinimized(w *world.World, target, pattern string) error {
+	m, err := patternMatcher(pattern)
+	if err != nil {
+		return err
+	}
+	return thenTargetEarlierComments(w, target, m)
+}
+
+func thenTargetEarlierComments(w *world.World, target string, m commentMatcher) error {
+	matched, minimized, number, err := matchingCommentsMinimized(w, target, m)
 	if err != nil {
 		return err
 	}
 	if len(matched) < 2 {
-		return fmt.Errorf("%s #%d has %d comments containing %q, need at least 2", target, number, len(matched), text)
+		return fmt.Errorf("%s #%d has %d comments %s, need at least 2", target, number, len(matched), m.criterion)
 	}
 	last := len(matched) - 1
 	for i := range last {
 		if !minimized[i] {
-			return fmt.Errorf("comment %d on %s #%d containing %q is not minimized:\n%s", matched[i].ID, target, number, text, matched[i].Body)
+			return fmt.Errorf("comment %d on %s #%d %s is not minimized:\n%s", matched[i].ID, target, number, m.criterion, matched[i].Body)
 		}
 	}
 	if minimized[last] {
-		return fmt.Errorf("the newest comment on %s #%d containing %q is minimized:\n%s", target, number, text, matched[last].Body)
+		return fmt.Errorf("the newest comment on %s #%d %s is minimized:\n%s", target, number, m.criterion, matched[last].Body)
 	}
 	return nil
 }

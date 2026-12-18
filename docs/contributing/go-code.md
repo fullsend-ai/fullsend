@@ -216,6 +216,23 @@ This applies to all `require` functions (`require.NoError`, `require.Equal`, `re
 
 Stubs that implement an interface with no-ops or stateless pass-throughs hold no mutable state, so the race detector has nothing to detect. Even stubs that use `atomic.Int64` counters are invisible to `-race` because atomics are correctly synchronized by definition. The point of a race test is to exercise the **real type's fields** — only a real constructor backed by a thread-safe fake can trigger the detector on unsynchronized production code.
 
+## Test assertion style
+
+A test follows the assertion style of the package it lives in. A package
+whose tests already use testify (`testify/assert` / `testify/require`)
+keeps testify; a package on the standard library's `t.Errorf` /
+`t.Fatalf` keeps that. The two styles are never mixed inside one
+package: new tests in a testify package use testify, and new tests in a
+stdlib package use stdlib, so a reader never meets both styles in one
+package. A package with no tests yet starts on the standard library
+style, keeping the suite dependency-free where it is;
+`internal/statuscomment` is the standing example of a package that was
+testify before it grew, and stays testify.
+
+**When reviewing:** a diff that introduces the other style into a
+package is a finding — the new tests follow the package's convention,
+never the reverse.
+
 ## Concurrent error handling
 
 When goroutines fan out to perform **independent** operations that can each

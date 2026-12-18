@@ -801,13 +801,37 @@ after a rename), the move is refused before anything is created.
 ## `fullsend issues post-comment`
 
 Posts a comment carrying a hidden marker on an issue, or on a GitLab merge
-request. Every run adds
-a new comment at the end of the thread: nothing is edited in place and
-there are no collapsed "Previous run" sections — the thread itself is
+request. The command itself never edits a comment in place; when the run
+that posted it completes, its status merges into that comment (one comment
+per run, #9335), so the posted body gains the run's status header and a
+folded run-details section. That merge happens only when the run's start
+comment was posted and this comment is an eligible result; otherwise
+(suppressed start comment, later activity pushing past the start with no
+result posted, or a review run whose review comment never posted)
+completion appears as its own comment. There are no collapsed "Previous
+run" sections — the thread itself is
 the history. For GitHub and GitLab, the marker is embedded as an invisible
 HTML comment in the body. For Jira, the marker is stored as a comment
 entity property (Jira has no HTML comments, so a body-embedded marker
 would be visible to users).
+
+In CI, a body posted on GitHub or GitLab keeps the plain marker
+byte-for-byte on its first line and carries a second hidden marker line
+beside it naming the CI run — `<!-- fullsend:triage-run:42 -->` beside
+`<!-- fullsend:triage-agent -->` for the triage agent in CI run 42.
+Outside CI, and for results posted by older CLIs, the plain marker alone
+is what the body carries, so a consumer matching the plain literal keeps
+finding every comment. On Jira the property instead holds the
+run-scoped form of the marker in CI (see
+[Jira marker storage](#jira-marker-storage)); a consumer matching
+markers by exact equality should match the marker's base form there —
+or parse the scope off any run-scoped value — rather than the exact CI
+value:
+
+```bash
+# finds the plain form and every run-scoped form of the marker
+grep -E '<!-- fullsend:triage-agent( -->|:[a-zA-Z0-9_-]+ -->)'
+```
 
 On GitHub, when you post with one of these agent result markers, your
 identity's earlier comments with the same marker are minimized as
@@ -905,6 +929,18 @@ body. Jira's ADF format has no HTML comment equivalent, so
 body-embedded markers would be visible to users. Because the marker
 lives in a property, character restrictions do not apply — any
 characters valid in the `--marker` flag are fine for Jira.
+
+In CI the property holds the run-scoped form of the marker —
+`<!-- fullsend:triage-agent:42 -->` for the triage agent in run 42 —
+while outside CI, and for results posted by older CLIs, it holds the
+plain base form (`<!-- fullsend:triage-agent -->`), exactly as the
+`--marker` flag spells it. One property carries one value, and the
+visible Jira body cannot hold a separate run marker line, so the scope
+rides in the property itself. Fullsend's own lookups match the plain
+base and every scoped form of a marker, but an external consumer that
+matches the property by exact equality must match the base form (or
+parse the scope off) rather than the exact CI value, or it stops
+finding CI-posted results.
 
 ## `fullsend issues link`
 

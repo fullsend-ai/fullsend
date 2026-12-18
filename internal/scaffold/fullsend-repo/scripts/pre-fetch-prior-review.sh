@@ -31,13 +31,18 @@ PROVENANCE="none"
 # Match the org-specific bot, the shared vendor App identity, or the
 # configured custom app-set identity (see ADR 0029/0059/0068, #5550,
 # and #5480). Identity matching is exact — no wildcard bot matching.
+# 2>/dev/null suppresses jq's own stderr only — jq parses the JSON stream
+# gh emits, never the comment bodies (they stay escaped strings inside it),
+# and gh fetch errors still print to the script's stderr. Any jq failure
+# exits non-zero, which the empty fallback below covers, so a failed fetch
+# reads as "no prior review".
 COMMENT_JSON=$(gh api "repos/${SOURCE_REPO}/issues/${PR_NUM}/comments" \
   --paginate --jq '.[]' \
   | jq --arg bot "${REVIEW_BOT}" --arg shared_bot "${SHARED_REVIEW_BOT}" \
     --arg custom_bot "${CUSTOM_REVIEW_BOT}" -s \
     '[.[] | select((.user.login == $bot or .user.login == $shared_bot
         or ($custom_bot != "" and .user.login == $custom_bot))
-      and (.body | contains("<!-- fullsend:review-agent -->")))] | last // empty' \
+      and (.body | test("<!-- fullsend:review-agent(:[a-zA-Z0-9_-]+)? -->")))] | last // empty' \
   2>/dev/null || echo "")
 
 if [[ -z "${COMMENT_JSON}" || "${COMMENT_JSON}" == "null" ]]; then
