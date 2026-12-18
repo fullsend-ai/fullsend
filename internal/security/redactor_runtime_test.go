@@ -22,13 +22,13 @@ func registerTestRuntimeSecrets(t *testing.T, values ...string) {
 
 func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	const token = "opaque-token-value-with-no-known-prefix-$1"
+	r := NewSecretRedactor() // An existing redactor must see later registrations.
 	registerTestRuntimeSecrets(t, token)
 
 	assert.True(t, RegisterRuntimeSecret(token), "idempotent")
 	assert.False(t, RegisterRuntimeSecret("short"), "below the minimum length: refused")
 	assert.Len(t, runtimeSecretSnapshot(), 1)
 
-	r := NewSecretRedactor()
 	res := r.Scan("Authorization: Bearer " + token + " and again " + token + " short short")
 	assert.False(t, res.Safe)
 	assert.NotContains(t, res.Sanitized, token)
@@ -43,6 +43,7 @@ func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	clean := r.Scan("nothing to see")
 	assert.True(t, clean.Safe)
 	assert.Empty(t, clean.Sanitized)
+	assert.Equal(t, [][2]int{{7, 7 + len(token)}}, r.MatchSpans("prefix "+token))
 }
 
 // A shorter value that is a substring of a longer one, registered first,
@@ -52,19 +53,4 @@ func TestSecretRedactor_RuntimeSecretsLongestFirst(t *testing.T) {
 
 	res := NewSecretRedactor().Scan("token opaqueAABBBBBBBB and opaqueAA")
 	assert.Equal(t, "token *** and ***", res.Sanitized)
-}
-
-// TestSecretRedactorPrivateRuntimeSecrets checks that isolated pipelines can
-// use fixture values without registering them for other callers.
-func TestSecretRedactorPrivateRuntimeSecrets(t *testing.T) {
-	values := []string{"sampleAA", "sampleAABBBBBBBB", "tiny"}
-	redactor := NewSecretRedactorWithRuntimeSecrets(values...)
-	values[1] = "otherExample"
-	const fixture = "sampleAABBBBBBBB tiny otherExample"
-	if got := redactor.Scan(fixture).Sanitized; got != "*** tiny otherExample" {
-		t.Fatalf("private literal set: got %q", got)
-	}
-	if got := NewSecretRedactor().Scan(fixture); len(got.Findings) != 0 {
-		t.Fatalf("private values affected the default redactor: %+v", got.Findings)
-	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -480,6 +481,25 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 	}
 }
 
+// registerScanTestSecret runs the current top-level test in a subprocess. Only
+// the child registers the fixture and continues, so no sibling test sees it.
+func registerScanTestSecret(t *testing.T, value string) bool {
+	t.Helper()
+	const childEnv = "FULLSEND_TEST_SCAN_RUNTIME_SECRET_CHILD"
+	if os.Getenv(childEnv) == t.Name() {
+		if !security.RegisterRuntimeSecret(value) {
+			t.Fatal("could not register runtime secret fixture")
+		}
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run", "^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+	cmd.Env = append(os.Environ(), childEnv+"="+t.Name())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("isolated runtime secret test: %v\n%s", err, out)
+	}
+	return false
+}
+
 // TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved pins that a whole-file
 // fail-closed replacement is announced as a workflow command. A review lost to
 // redaction must not pass silently: the run still exits 0, so the line is the
@@ -490,6 +510,9 @@ func TestScanOutputFiles_JSONLRawMultilinePEMRemainsValid(t *testing.T) {
 // the line in the step log and the exit status stays 0.
 func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 	const secret = `"v1","k2"`
+	if !registerScanTestSecret(t, secret) {
+		return
+	}
 
 	for name, tc := range map[string]struct {
 		annotation bool
@@ -511,7 +534,7 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 			}
 
 			var output bytes.Buffer
-			if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation, pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}); err != nil {
+			if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: &tc.annotation}); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -545,6 +568,9 @@ func TestScanOutputFiles_EmitsAnnotationWhenOutputIsRemoved(t *testing.T) {
 // (#5705).
 func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	const secret = `"v1","k2"`
+	if !registerScanTestSecret(t, secret) {
+		return
+	}
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-result.json")
@@ -554,7 +580,7 @@ func TestScanOutputFiles_EmitsAnnotationForBOMPrefixedRemoval(t *testing.T) {
 	}
 
 	var output bytes.Buffer
-	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true), pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secret))}); err != nil {
+	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{annotation: new(true)}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -988,6 +1014,9 @@ func TestScanOutputFiles_CleanJSON(t *testing.T) {
 
 func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	const secretNum = "9617284530196743"
+	if !registerScanTestSecret(t, secretNum) {
+		return
+	}
 
 	dir := t.TempDir()
 	jsonPath := filepath.Join(dir, "numeric.json")
@@ -1001,7 +1030,7 @@ func TestScanOutputFiles_NumericRuntimeSecretRedacted(t *testing.T) {
 	}
 
 	var output bytes.Buffer
-	if err := scanOutputFilesWithOptions(dir, "trace-id", "", ui.New(&output), outputScanOptions{pipeline: security.NewPipeline(security.NewSecretRedactorWithRuntimeSecrets(secretNum))}); err != nil {
+	if err := scanOutputFiles(dir, "trace-id", "", ui.New(&output)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 

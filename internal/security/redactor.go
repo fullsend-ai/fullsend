@@ -74,7 +74,6 @@ func resetRuntimeSecrets() {
 type SecretRedactor struct {
 	prefixPatterns     []secretPattern
 	structuralPatterns []secretPattern
-	runtimeSecrets     func() []string // nil uses the live shared registry
 }
 
 type secretPattern struct {
@@ -88,16 +87,6 @@ func NewSecretRedactor() *SecretRedactor {
 		prefixPatterns:     defaultPrefixPatterns(),
 		structuralPatterns: defaultStructuralPatterns(),
 	}
-}
-
-// NewSecretRedactorWithRuntimeSecrets uses a private, fixed set of exact
-// values rather than the live process registry.
-func NewSecretRedactorWithRuntimeSecrets(values ...string) *SecretRedactor {
-	snapshot := slices.DeleteFunc(slices.Clone(values), func(v string) bool { return len(v) < minRuntimeSecretLen })
-	slices.SortStableFunc(snapshot, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
-	r := NewSecretRedactor()
-	r.runtimeSecrets = func() []string { return snapshot }
-	return r
 }
 
 // NewDebugOutputRedactor creates a redactor with the default pattern set plus
@@ -131,11 +120,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 
 	// Exact runtime values first: they are the highest-confidence match
 	// and must not be partially consumed by a looser pattern.
-	runtimeSecrets := s.runtimeSecrets
-	if runtimeSecrets == nil {
-		runtimeSecrets = runtimeSecretSnapshot
-	}
-	for _, secret := range runtimeSecrets() {
+	for _, secret := range runtimeSecretSnapshot() {
 		if !strings.Contains(current, secret) {
 			continue
 		}
@@ -272,11 +257,7 @@ func (s *SecretRedactor) scan(text string, wholeValueOnly bool) ScanResult {
 // so each match falls wholly in one part.
 func (s *SecretRedactor) MatchSpans(text string) [][2]int {
 	var spans [][2]int
-	runtimeSecrets := s.runtimeSecrets
-	if runtimeSecrets == nil {
-		runtimeSecrets = runtimeSecretSnapshot
-	}
-	for _, secret := range runtimeSecrets() {
+	for _, secret := range runtimeSecretSnapshot() {
 		for off := 0; ; {
 			i := strings.Index(text[off:], secret)
 			if i < 0 {
