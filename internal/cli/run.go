@@ -232,9 +232,10 @@ type statusOpts struct {
 
 // aggregateMetrics holds accumulated behavioral metrics across retry iterations.
 type aggregateMetrics struct {
-	NumTurns     int     `json:"num_turns"`
-	TotalCostUSD float64 `json:"total_cost_usd"`
-	TokenUsage   struct {
+	NumTurns        int     `json:"num_turns"`
+	TotalCostUSD    float64 `json:"total_cost_usd"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	TokenUsage      struct {
 		Input         int `json:"input"`
 		Output        int `json:"output"`
 		Reasoning     int `json:"reasoning"`
@@ -279,6 +280,18 @@ type aggregateMetrics struct {
 	// at the same index (see agentruntime.RunMetrics.FallbackReasons), from
 	// the same iteration. Absent when none fell back.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// OverBudget is set when the max_cost_usd cap actually suppressed a
+	// retry: aggregate cost reached the cap while another iteration would
+	// otherwise have started — after a failed validation, or after an
+	// extraction failure whose `continue` retries without reaching
+	// validation. A run whose final iteration merely crossed the cap on
+	// its way to stopping normally (single iteration, validation passed,
+	// iterations exhausted) is NOT marked. It records why the run stopped
+	// retrying and implies nothing about the final validation state (the
+	// post-loop sweep may still pass a completed iteration). Callers
+	// should read it as "do not blame the model for stopping here", not
+	// as a success or failure signal.
+	OverBudget bool `json:"over_budget,omitempty"`
 }
 
 func writeMetricsJSON(dir string, m aggregateMetrics) error {
@@ -3236,6 +3249,40 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	execCtx := func(name, command string, timeout time.Duration) (string, string, int, error) {
 		return sandbox.ExecContext(ctx, name, command, timeout)
 	}
+	// max_cost_usd resolves to one number at runtime: nil (unset) and an
+	// explicit 0 both mean unlimited — the pointer only exists so base
+	// composition can tell them apart.
+	maxCostUSD := 0.0
+	if h.MaxCostUSD != nil {
+		maxCostUSD = *h.MaxCostUSD
+	}
+	// budgetExhausted latches once the aggregate cost reaches the cap. It
+	// is what stops the loop; aggMetrics.OverBudget is set only at the
+	// point a retry is actually suppressed, so the metrics marker means
+	// "the cap stopped this run", not merely "the cap was crossed".
+	budgetExhausted := false
+
+	// One best-effort writer for the aggregated behavioral metrics. The
+	// happy path calls it eagerly after the loop (post-scripts and
+	// downstream judges read the file); the deferred call catches every
+	// fatal exit after an agent has run, such as an agent failure on a
+	// later iteration, so a completed iteration's cost/duration and the
+	// over_budget marker are never lost. An exit before any agent ran
+	// writes no file: readers take metrics.json to mean an iteration ran.
+	// Write failures are logged, not fatal: metrics are evidence, not the
+	// run.
+	metricsWritten := false
+	writeAggMetrics := func() {
+		metricsWritten = true
+		if err := writeMetricsJSON(runDir, aggMetrics); err != nil {
+			printer.StepWarn("Failed to write metrics.json: " + err.Error())
+		}
+	}
+	defer func() {
+		if !metricsWritten && aggMetrics.Iterations > 0 {
+			writeAggMetrics()
+		}
+	}()
 
 	// Provider identity is the serving endpoint of the model the run
 	// uses, not the runtime name. Resolved from the same inputs rt.Run
@@ -3245,6 +3292,19 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	genAISystem := agentruntime.GenAISystemFor(rt, h.Model, agentDefModel, configModelAliases)
 
 	for iteration := 1; iteration <= maxIterations; iteration++ {
+		// Claude Code reports total_cost_usd only in the final result event
+		// of a completed iteration, so max_cost_usd cannot interrupt work
+		// already in flight — it stops the loop from starting more. This
+		// guard is what halts the extraction-failure `continue` paths,
+		// which skip the bottom-of-loop check; reaching it exhausted means
+		// another iteration was about to start, so the suppression is
+		// recorded in the metrics.
+		if budgetExhausted {
+			aggMetrics.OverBudget = true
+			printer.StepInfo("Skipping remaining retries: reached max_cost_usd budget")
+			break
+		}
+
 		runCount = iteration
 		transcriptErrorOverride = false
 		agentExitReason = ""
@@ -3307,9 +3367,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// iteration is the only harmful state, so clear it and go on.
 			printer.StepWarn(failureLine("Could not export the iteration deadline", err, progressVerbosity))
 			if rmErr := clearIterationEnv(execCtx, sandboxName); rmErr != nil {
-				if mErr := writeMetricsJSON(runDir, aggMetrics); mErr != nil {
-					printer.StepWarn("Failed to write metrics.json: " + mErr.Error())
-				}
 				endAgentSpanOnSetupError(agentSpan, rmErr)
 				return fmt.Errorf("clearing stale iteration deadline (iteration %d): %w", iteration, rmErr)
 			}
@@ -3337,6 +3394,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		if h.SecurityEnabled() {
 			hooksSettings = security.SandboxHooksSettings
 		}
+		runStart := time.Now()
 		exitCode, runErr := rt.Run(agentCtx, agentruntime.RunParams{
 			SandboxName:       sandboxName,
 			AgentBaseName:     agentBaseName,
@@ -3362,6 +3420,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			OnEvent:           iterationEventHandler(renderer.Handle, collector, toolSpans),
 			ProgressVerbosity: progressVerbosity,
 		}, printer, agentStart, &metrics)
+		agentElapsed := time.Since(runStart)
 		close(heartbeatDone)
 		lastIterElapsed = time.Since(agentStart)
 
@@ -3384,8 +3443,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			}
 		}
 
+		// Runtime output is untrusted. A negative cost would lower the
+		// aggregate and a NaN would make the cap comparison always false,
+		// so a cost that is not a finite, non-negative number counts as
+		// unreported. This runs before the metrics are aggregated or put on
+		// spans, so no surface carries a cost that was rejected here.
+		zeroInvalidReportedCost(&metrics, printer)
+
 		// Accumulate behavioral metrics across iterations.
-		aggregateRunMetrics(&aggMetrics, &metrics, iteration)
+		aggregateRunMetrics(&aggMetrics, &metrics, iteration, agentElapsed)
 
 		if cancelled, cancelExitCode, cancelledErr := handleRunCancellation(
 			ctx, runErr, iteration, exitCode, genAISystem, rt.Name(),
@@ -3404,14 +3470,38 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// started) so the telemetry summary reports the failure faithfully
 			// instead of collapsing every infra failure to a generic 1.
 			lastExitCode = exitCode
-			// Write partial metrics before returning so downstream judges
-			// (e.g., max_turns, max_cost) can inspect what happened.
-			if err := writeMetricsJSON(runDir, aggMetrics); err != nil {
-				printer.StepWarn("Failed to write metrics.json: " + err.Error())
-			}
+			// The deferred writeAggMetrics persists the partial metrics so
+			// downstream judges (e.g., max_turns, max_cost) can inspect
+			// what happened.
 			return fmt.Errorf("running agent (iteration %d): %w", iteration, runErr)
 		}
 		lastExitCode = exitCode
+
+		// Enforcement relies on runtime-self-reported cost. An iteration
+		// that completes without reporting any (no result event after a
+		// crash, an unpriced provider) contributes $0 to the aggregate
+		// and silently weakens the cap — say so.
+		if maxCostUSD > 0 && metrics.TotalCostUSD == 0 {
+			printer.StepWarn("Iteration reported no cost data — max_cost_usd cannot account for it")
+		}
+
+		// Budget check: latch as soon as the aggregate cost is known to
+		// have reached the cap. The flag alone stops the loop — see the
+		// guard at the top and the retry check at the bottom, which are
+		// also where aggMetrics.OverBudget is set, so the marker records
+		// an actually suppressed retry rather than a run that was ending
+		// anyway. Cancelling the run's context here instead would reassign
+		// the ctx that the status-comment defer closes over, making every
+		// run report "cancelled".
+		// The message says only what crossing the cap guarantees. Whether
+		// a retry is actually suppressed is not known yet: this iteration
+		// may still pass validation and break out, or be the last one, in
+		// which case nothing was skipped and over_budget stays unset. The
+		// two suppression sites announce that when it happens.
+		if !budgetExhausted && costBudgetReached(aggMetrics.TotalCostUSD, maxCostUSD) {
+			budgetExhausted = true
+			printer.StepWarn(fmt.Sprintf("Reached max_cost_usd budget ($%.4f of $%.4f) — any remaining retries will be skipped", aggMetrics.TotalCostUSD, maxCostUSD))
+		}
 
 		// Check the tee'd output.jsonl for is_error:true result events.
 		// The transcript is checked regardless of exit code to catch both:
@@ -3662,6 +3752,15 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			break
 		}
 		if iteration < maxIterations {
+			// A retry is due. If the budget is exhausted this is the
+			// moment the cap suppresses real work, which is what the
+			// over_budget marker records; on the final iteration the
+			// loop ends for its own reasons and the marker stays unset.
+			if budgetExhausted {
+				aggMetrics.OverBudget = true
+				printer.StepInfo("Skipping remaining retries: reached max_cost_usd budget")
+				break
+			}
 			printer.StepInfo(fmt.Sprintf("Will retry (%d iterations remaining)", maxIterations-iteration))
 		}
 	}
@@ -3686,9 +3785,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 
 	// Write aggregated behavioral metrics.
-	if err := writeMetricsJSON(runDir, aggMetrics); err != nil {
-		printer.StepWarn("Failed to write metrics.json: " + err.Error())
-	}
+	writeAggMetrics()
 	// Same runtime/model/effort/cost line as the status-comment footer, as a
 	// workflow annotation — emitted whether or not status comments are on.
 	emitRunInfoNotice(os.Stderr, os.Getenv("GITHUB_ACTIONS") == "true", runInfoFor(aggMetrics, h.Effort))
@@ -5939,6 +6036,7 @@ func rootSpanEndAttrs(agg aggregateMetrics, runCount int) []attribute.KeyValue {
 		attribute.Int("fullsend.tool_calls", agg.ToolCalls),
 		attribute.Float64("fullsend.cost_usd", roundUSD(agg.TotalCostUSD)),
 		attribute.Int("fullsend.iterations", runCount),
+		attribute.Bool("fullsend.over_budget", agg.OverBudget),
 	}
 }
 
@@ -6004,10 +6102,13 @@ func agentSpanEndAttrs(iteration, exitCode int, system, runtimeName string, m *a
 
 // aggregateRunMetrics folds one iteration's metrics into the cross-iteration
 // aggregate: tokens/cost/turns/tool calls are summed; the last non-empty model
-// wins. iteration records the highest iteration reached.
-func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iteration int) {
+// wins. iteration records the highest iteration reached. duration is the
+// time rt.Run took for the iteration, summed across iterations so the
+// aggregate reflects total agent time, not sandbox/setup overhead.
+func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iteration int, duration time.Duration) {
 	agg.NumTurns += m.NumTurns
 	agg.TotalCostUSD += m.TotalCostUSD
+	agg.DurationSeconds += duration.Seconds()
 	agg.TokenUsage.Input += m.InputTokens
 	agg.TokenUsage.Output += m.OutputTokens
 	agg.TokenUsage.Reasoning += m.ReasoningTokens
@@ -6031,6 +6132,75 @@ func aggregateRunMetrics(agg *aggregateMetrics, m *agentruntime.RunMetrics, iter
 		entry := agg.PerModelUsage[spec]
 		entry.Add(u)
 		agg.PerModelUsage[spec] = entry
+	}
+}
+
+// costBudgetRelativeTolerance is the relative tolerance costBudgetReached
+// allows at the cap: one part per billion. The aggregate is a float64 running sum, so
+// costs that add up to exactly the cap can land a rounding unit under it
+// (0.1 + 0.7 is 0.7999999999999999), and a bare >= would call that budget
+// unspent. It is relative because float64 rounding is: each addition drifts
+// the sum by at most ~1.1e-16 of its value, so 1e-9 absorbs millions of
+// additions at any magnitude, where a fixed epsilon stops covering large
+// totals (10,000 additions of 99.99 land 7.8e-8 under 999,900). A billionth
+// of the cap — $0.000000005 on a $5 cap — is not spend worth distinguishing;
+// rounding to cents would be, tripping up to half a cent early.
+const costBudgetRelativeTolerance = 1e-9
+
+// costBudgetReached reports whether totalCostUSD has reached the harness's
+// max_cost_usd cap. Landing exactly on the cap means it is spent, so >= — the
+// aggregate is known before the next iteration starts, and a retry at exactly
+// the cap would be work the budget has already refused.
+// The comparison is made within costBudgetRelativeTolerance, so that
+// summation error in the aggregate cannot leave an exactly-spent budget
+// unspent; the threshold scales with the cap, so it stays positive and a zero
+// total never trips. A zero (or unset) cap means unlimited, so it never trips.
+func costBudgetReached(totalCostUSD, maxCostUSD float64) bool {
+	return maxCostUSD > 0 && totalCostUSD >= maxCostUSD*(1-costBudgetRelativeTolerance)
+}
+
+// validReportedCost reports whether a runtime-reported cost can be added to
+// the aggregate: a finite number that is not negative. The finite check is
+// the one Harness.validate applies to max_cost_usd.
+func validReportedCost(costUSD float64) bool {
+	if math.IsNaN(costUSD) || math.IsInf(costUSD, 0) {
+		return false
+	}
+	return costUSD >= 0
+}
+
+// zeroInvalidReportedCost zeroes the cost figures in one iteration's metrics
+// that validReportedCost rejects, and says so in the run log. Token counts
+// are kept.
+//
+// A rejected total means the iteration's cost is unreported, so every
+// per-model cost is zeroed with it and the breakdown still sums to the total.
+// A per-model cost that is rejected on its own is zeroed alone: the total is
+// what the cap is checked against, so it stays as reported. Either way no NaN
+// or infinity is left in the breakdown, where json.Marshal would fail on it
+// and the run would have no metrics.json.
+func zeroInvalidReportedCost(m *agentruntime.RunMetrics, printer *ui.Printer) {
+	totalValid := validReportedCost(m.TotalCostUSD)
+	if !totalValid {
+		printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost (%v); counting it as unreported", m.TotalCostUSD))
+		m.TotalCostUSD = 0
+	}
+	rejected := 0
+	for spec, u := range m.PerModelUsage {
+		entryValid := validReportedCost(u.CostUSD)
+		if totalValid && entryValid {
+			continue
+		}
+		if !entryValid {
+			rejected++
+		}
+		u.CostUSD = 0
+		m.PerModelUsage[spec] = u
+	}
+	// The count, not the model specs: a spec can come from a file the
+	// sandbox writes.
+	if totalValid && rejected > 0 {
+		printer.StepWarn(fmt.Sprintf("Iteration reported an invalid cost for %d model(s); counting it as unreported in per_model_usage", rejected))
 	}
 }
 

@@ -136,7 +136,7 @@ starts.
 
 End attributes (set in a deferred cleanup): `exit_code`,
 `fullsend.cost_usd`, `fullsend.num_turns`, `fullsend.tool_calls`,
-`fullsend.iterations`.
+`fullsend.iterations`, `fullsend.over_budget`.
 
 For the full attribute list (including `fullsend.security_trace_id` and
 `fullsend.prescript.*`), see the
