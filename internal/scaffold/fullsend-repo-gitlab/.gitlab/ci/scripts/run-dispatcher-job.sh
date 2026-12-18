@@ -201,6 +201,10 @@ FULLSEND_JOB_KIND=poller
 # this step.
 fullsend_resolve_gitlab_analyst_user_id
 
+# Export the registered Coder's numeric user ID the same way (#7421) —
+# same reasoning as run-poll-job.sh.
+fullsend_resolve_gitlab_coder_user_id
+
 # Blank sibling role secrets for the rest of the dispatcher job's
 # lifetime — same reasoning as run-poll-job.sh: GitLab injects every
 # registered role secret plus FULLSEND_FORGE_TOKEN into every
