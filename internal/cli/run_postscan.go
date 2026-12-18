@@ -63,6 +63,19 @@ func (e *postScanError) QuietStatusDetail() string {
 			parts = append(parts, "agent run did not complete successfully")
 		}
 	}
+	return strings.Join(e.appendArtifactSummaries(parts), "; ")
+}
+
+func (e *postScanError) consoleDetail() string {
+	var parts []string
+	if e.terminal != nil {
+		// runTerminalError only formats runner-owned counts, durations and exit codes.
+		parts = append(parts, e.terminal.Error())
+	}
+	return strings.Join(e.appendArtifactSummaries(parts), "; ")
+}
+
+func (e *postScanError) appendArtifactSummaries(parts []string) []string {
 	if e.scan != nil {
 		var detail quietStatusDetailer
 		if errors.As(e.scan, &detail) {
@@ -74,7 +87,7 @@ func (e *postScanError) QuietStatusDetail() string {
 	if e.chain != nil {
 		parts = append(parts, "audit log collection or integrity check failed")
 	}
-	return strings.Join(parts, "; ")
+	return parts
 }
 
 func (e *postScanError) Unwrap() []error {

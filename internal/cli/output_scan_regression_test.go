@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/artifacts"
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -351,6 +352,47 @@ func TestPostScanQuietCombinedStatus(t *testing.T) {
 	}
 	if !errors.Is(combined, timeout) {
 		t.Errorf("error = %v; want Is %v", combined, timeout)
+	}
+}
+
+func TestPostScanFinalRunError(t *testing.T) {
+	const summary = "post-agent output scan failed: 2 file(s) could not be scanned"
+	scan := &outputScanError{err: errors.New("private-fixture-filename.txt"), files: 2}
+	audit := errors.New("private audit detail")
+	timeout := runTerminalError(false, false, true, 0, "", 1, 7*time.Second, 10*time.Second)
+	validation := runTerminalError(true, false, false, 0, "", 3, 0, 0)
+	const timeoutMessage = "agent timed out after 7s without completing (timeout: 10s)"
+	for _, tc := range []struct {
+		name      string
+		verbosity string
+		terminal  error
+		artifacts error
+		want      string
+	}{
+		{name: "default timeout", terminal: timeout, artifacts: scan, want: timeoutMessage + "; " + summary},
+		{name: "full timeout", verbosity: config.ProgressVerbosityFull, terminal: timeout, artifacts: scan, want: timeoutMessage + "; " + summary},
+		{name: "tools validation", verbosity: config.ProgressVerbosityTools, terminal: validation, artifacts: scan, want: "validation failed after 3 iteration(s); " + summary},
+		{name: "scan only", artifacts: scan, want: summary},
+		{name: "scan and audit", artifacts: postScanArtifactsOutcome(scan, audit), want: summary + "; audit log collection or integrity check failed"},
+		{name: "untyped scan", artifacts: scan.err, want: postAgentScanFailurePrefix},
+		{name: "quiet", verbosity: config.ProgressVerbosityQuiet, terminal: timeout, artifacts: scan, want: quietRunErrorMessage},
+		{name: "unknown verbosity", verbosity: "unknown", terminal: timeout, artifacts: scan, want: quietRunErrorMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := postScanRunError(tc.terminal, tc.artifacts)
+			got := finalRunError(original, true, tc.verbosity)
+			if got == nil || got.Error() != tc.want {
+				t.Errorf("final error = %v, want %q", got, tc.want)
+			}
+			for _, cause := range []error{original, tc.terminal, scan, scan.err, audit} {
+				if cause != nil && errors.Is(original, cause) && !errors.Is(got, cause) {
+					t.Errorf("final error no longer wraps %v", cause)
+				}
+			}
+		})
+	}
+	if got := finalRunError(validation, true, ""); got != validation {
+		t.Errorf("final error without scan = %v, want unchanged %v", got, validation)
 	}
 }
 

@@ -1255,13 +1255,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	// the root span starts carry no agent text and print as before.
 	var runErrRecorded bool
 	defer func() {
-		runErr = quietRunError(runErr, runErrRecorded, progressVerbosity)
-		if !config.ProgressIsQuiet(progressVerbosity) {
-			var postScan *postScanError
-			if errors.As(runErr, &postScan) {
-				runErr = &quietRunErr{err: runErr, message: postScan.QuietStatusDetail()}
-			}
-		}
+		runErr = finalRunError(runErr, runErrRecorded, progressVerbosity)
 	}()
 	// resolvedModel is the alias-table target when models.aliases remaps
 	// h.Model, h.Model otherwise. It is what the echo and the Claude Code
@@ -5814,10 +5808,21 @@ func (e *quietRunErr) ExitCode() int {
 	return 1
 }
 
-// quietRunError returns the error runAgent hands back to main. At quiet
-// (ADR 0163) an error the root span has recorded is replaced by a fixed
-// message; any other level, or an error telemetry has not recorded, is
-// returned unchanged.
+// finalRunError preserves terminal diagnostics at non-quiet levels while
+// summarizing post-scan causes that can contain agent-chosen text.
+func finalRunError(err error, recorded bool, progressVerbosity string) error {
+	if config.ProgressIsQuiet(progressVerbosity) {
+		return quietRunError(err, recorded, progressVerbosity)
+	}
+	var postScan *postScanError
+	if errors.As(err, &postScan) {
+		return &quietRunErr{err: err, message: postScan.consoleDetail()}
+	}
+	return err
+}
+
+// quietRunError replaces a recorded error with a fixed message at quiet
+// (ADR 0163). Other levels and unrecorded errors are unchanged.
 func quietRunError(err error, recorded bool, progressVerbosity string) error {
 	if err == nil || !recorded || !config.ProgressIsQuiet(progressVerbosity) {
 		return err

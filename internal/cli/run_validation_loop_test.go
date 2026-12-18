@@ -578,20 +578,26 @@ func TestRunAgent_OutputScanFailureLog(t *testing.T) {
 		t.Skip("exercises the production size cap")
 	}
 	const filename = "private-fixture-filename.txt"
-	for _, verbosity := range []string{"full", "quiet"} {
-		t.Run(verbosity, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, verbosity, validationExit, wantError string
+	}{
+		{name: "default validation failure", validationExit: "exit 1\n", wantError: "validation failed after 1 iteration(s); post-agent output scan failed: 1 file(s) could not be scanned"},
+		{name: "full", verbosity: "full", wantError: "post-agent output scan failed: 1 file(s) could not be scanned"},
+		{name: "quiet", verbosity: "quiet", wantError: quietRunErrorMessage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			repo := newShallowTestRepo(t)
 			useFakeOpenshellRepoDownload(t, "cp -R "+shellQuoteForTest(repo)+"/. \"$dest\"/", "")
 			validate := fmt.Sprintf("#!/bin/sh\nset -eu\nmkdir -p output\ndd if=/dev/zero of=output/%s bs=1 count=1 seek=%d 2>/dev/null\n", filename, artifacts.MaxOutputFileBytes)
-			dir := writeValidationLoopFullsendDir(t, validate, "", 1, "")
+			dir := writeValidationLoopFullsendDir(t, validate+tc.validationExit, "", 1, "")
 			enableValidationLoopSecurity(t, dir)
-			if verbosity == "quiet" {
+			if tc.verbosity != "" {
 				cfgPath := filepath.Join(dir, "config.yaml")
 				cfg, err := os.ReadFile(cfgPath)
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if err := os.WriteFile(cfgPath, append(cfg, []byte("progress:\n  verbosity: quiet\n")...), 0o600); err != nil {
+				if err := os.WriteFile(cfgPath, append(cfg, []byte("progress:\n  verbosity: "+tc.verbosity+"\n")...), 0o600); err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 			}
@@ -605,13 +611,8 @@ func TestRunAgent_OutputScanFailureLog(t *testing.T) {
 			if strings.Contains(out, filename) {
 				t.Errorf("got %q; unexpected substring %q", out, filename)
 			}
-			if strings.Contains(err.Error(), filename) {
-				t.Errorf("got %q; unexpected substring %q", err.Error(), filename)
-			}
-			if verbosity == "full" {
-				if !strings.Contains(err.Error(), "1 file(s) could not be scanned") {
-					t.Errorf("got %q; missing substring %q", err.Error(), "1 file(s) could not be scanned")
-				}
+			if got := err.Error(); got != tc.wantError {
+				t.Errorf("final error = %q, want %q", got, tc.wantError)
 			}
 			var scanErr *outputScanError
 			if !errors.As(err, &scanErr) {
