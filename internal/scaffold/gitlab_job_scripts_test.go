@@ -586,12 +586,16 @@ func TestInstallFullsendCLIScript_DebugTraceAborts(t *testing.T) {
 // installSourceBuildEnvNames lists every setting the source build must hide
 // from its git calls and go build: the FS_ENV entries in install-fullsend-cli.sh
 // plus the Git helper, config and TLS names it unsets in the shell.
+// GIT_TRACE_PACKET and GIT_TRACE_SETUP (#10545) are a packet trace and a
+// setup trace, not token- or pack-printing settings: every git call the
+// source build makes and its go build must see each name absent, the way
+// they see GIT_TRACE and GIT_TRACE_PACKFILE absent.
 var installSourceBuildEnvNames = []string{
 	"GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR",
 	"GIT_SSL_NO_VERIFY", "GIT_SSL_CAPATH", "GIT_CURL_VERBOSE", "GIT_TRACE_CURL",
 	"GIT_SSL_CAINFO", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE",
 	"GIT_ASKPASS", "SSH_ASKPASS",
-	"GIT_TRACE", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_PACKFILE",
+	"GIT_TRACE", "GIT_TRACE_PACKET", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_PACKFILE", "GIT_TRACE_SETUP",
 	"GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE2_ENV_VARS",
 	"GIT_TRACE_REDACT", "GIT_TRACE2_REDACT",
 }
@@ -612,6 +616,15 @@ var installEnvDump = `if [ -n "${GIT_ENV_LOG:-}" ]; then { for v in ` + strings.
 // x86_64) so the release path does not depend on the host architecture (macOS
 // reports arm64, which the Linux-runner script rejects).
 func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env ...string) (out, goEnv string, err error) {
+	t.Helper()
+	return sourceInstallFullsendCLIScript(t, version, goExit, `set -euo pipefail; . "$SCRIPT"`, env...)
+}
+
+// sourceInstallFullsendCLIScript is runInstallFullsendCLIScript with the bash
+// command the rendered script is sourced under left to the caller: a test can
+// probe the sourcing shell's own environment after a successful source build
+// (runInstallFullsendCLIScript discards that shell when bash exits).
+func sourceInstallFullsendCLIScript(t *testing.T, version string, goExit int, command string, env ...string) (out, goEnv string, err error) {
 	t.Helper()
 	root := t.TempDir()
 	writeGitLabScript(t, root, ".gitlab/ci/scripts/trust-ci-server-ca.sh")
@@ -638,7 +651,7 @@ func runInstallFullsendCLIScript(t *testing.T, version string, goExit int, env .
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755))
 	}
 
-	cmd := exec.Command("bash", "-c", "set -euo pipefail; . \"$SCRIPT\"")
+	cmd := exec.Command("bash", "-c", command)
 	cmd.Env = append([]string{
 		"SCRIPT=" + script,
 		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
@@ -674,7 +687,10 @@ func TestInstallFullsendCLIScript_SourceBuildNamesClearedSettings(t *testing.T) 
 // sees before the pin clears them) would let an on-path attacker serve the
 // source this job builds and runs, and
 // GIT_CURL_VERBOSE/GIT_TRACE_CURL would trace the fetch. Every git call
-// and go build must see them unset, and the notice names them.
+// and go build must see them unset, and the notice names them. The packet
+// and setup traces GIT_TRACE_PACKET and GIT_TRACE_SETUP (#10545) are
+// covered the same way: every git invocation the source build makes and
+// its go build see each name absent.
 func TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings(t *testing.T) {
 	gitLog := filepath.Join(t.TempDir(), "git-env")
 	// GIT_SSL_NO_VERIFY and GIT_CURL_VERBOSE are set but empty: git acts on
@@ -690,6 +706,10 @@ func TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings(t *tes
 	out, _, err := runInstallFullsendCLIScript(t, "0123456789abcdef0123456789abcdef01234567", 0, env...)
 	require.NoError(t, err, "stdout/stderr: %s", out)
 	assert.Contains(t, out, "cleared runner settings: GIT_EXEC_PATH GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR GIT_SSL_NO_VERIFY GIT_SSL_CAPATH GIT_CURL_VERBOSE GIT_TRACE_CURL")
+	assert.NotContains(t, out, "GIT_TRACE_PACKET",
+		"the source-build notice must not name GIT_TRACE_PACKET: the source build neutralises it per invocation (FS_ENV), it does not join the notice-covered cleared list")
+	assert.NotContains(t, out, "GIT_TRACE_SETUP",
+		"the source-build notice must not name GIT_TRACE_SETUP: the source build neutralises it per invocation (FS_ENV), it does not join the notice-covered cleared list")
 	logged, readErr := os.ReadFile(gitLog)
 	require.NoError(t, readErr, "the git stub never ran")
 	lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
@@ -697,6 +717,32 @@ func TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings(t *tes
 	for _, line := range lines {
 		assert.Equal(t, strings.Join(want, " "), strings.TrimSpace(line))
 	}
+}
+
+// TestInstallFullsendCLIScript_SourceBuildKeepsPacketTraceSettingsInParentShell
+// pins where the source build neutralises GIT_TRACE_PACKET and GIT_TRACE_SETUP
+// (#10545): FS_ENV must carry both names as per-invocation unsets, the way it
+// already carries -u GIT_TRACE and -u GIT_TRACE_PACKFILE, so no git call the
+// build makes and no go build it runs sees either name — which
+// TestInstallFullsendCLIScript_SourceBuildClearsGitTLSAndTraceSettings asserts
+// through the stub environment dump for every git invocation and the go build.
+// They must not join the script's shell-level unset list instead: that list
+// runs in every job before the identity pin, and a variable already unset
+// there would keep the pin's job-log notice from naming the two names when the
+// runner had set them (see TestPinCIJobIdentity_ClearsPacketTraceSettingsInParentShell).
+// The job shell therefore still carries the runner's values after the script
+// is sourced, which is what this test probes.
+func TestInstallFullsendCLIScript_SourceBuildKeepsPacketTraceSettingsInParentShell(t *testing.T) {
+	probe := `set -euo pipefail; . "$SCRIPT"` +
+		`; echo PARENT_GIT_TRACE_PACKET="${GIT_TRACE_PACKET+SET}"` +
+		`; echo PARENT_GIT_TRACE_SETUP="${GIT_TRACE_SETUP+SET}"`
+	out, _, err := sourceInstallFullsendCLIScript(t, "0123456789abcdef0123456789abcdef01234567", 0, probe,
+		"GIT_TRACE_PACKET=1", "GIT_TRACE_SETUP=1")
+	require.NoError(t, err, "stdout/stderr: %s", out)
+	assert.Contains(t, out, "PARENT_GIT_TRACE_PACKET=SET\n",
+		"the source build must neutralise GIT_TRACE_PACKET per invocation (FS_ENV), not unset it in the job shell")
+	assert.Contains(t, out, "PARENT_GIT_TRACE_SETUP=SET\n",
+		"the source build must neutralise GIT_TRACE_SETUP per invocation (FS_ENV), not unset it in the job shell")
 }
 
 func TestInstallFullsendCLIScript_SourceBuildWithoutSettingsHasNoNotice(t *testing.T) {

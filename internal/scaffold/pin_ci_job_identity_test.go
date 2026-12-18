@@ -54,7 +54,16 @@ func noRetryCurlDir(t *testing.T) string {
 
 func sourcePinScript(t *testing.T, root, script string, extraEnv []string) (combined string, err error) {
 	t.Helper()
-	cmd := exec.Command("bash", "-c", "set -euo pipefail; . \"$SCRIPT\"; echo PINNED_PROJECT=$FULLSEND_PINNED_PROJECT_ID; echo PINNED_PIPELINE=$FULLSEND_PINNED_PIPELINE_ID; echo PINNED_REF=$FULLSEND_PINNED_REF; echo PINNED_SOURCE=$FULLSEND_PINNED_PIPELINE_SOURCE")
+	return sourcePinScriptWithCommand(t, root, script, `set -euo pipefail; . "$SCRIPT"; echo PINNED_PROJECT=$FULLSEND_PINNED_PROJECT_ID; echo PINNED_PIPELINE=$FULLSEND_PINNED_PIPELINE_ID; echo PINNED_REF=$FULLSEND_PINNED_REF; echo PINNED_SOURCE=$FULLSEND_PINNED_PIPELINE_SOURCE`, extraEnv)
+}
+
+// sourcePinScriptWithCommand is sourcePinScript with the bash command the
+// pin script is sourced under left to the caller: a test can probe the
+// sourcing shell's own environment after a successful pin (sourcePinScript
+// discards that shell when bash exits).
+func sourcePinScriptWithCommand(t *testing.T, root, script, command string, extraEnv []string) (combined string, err error) {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", command)
 	cmd.Env = append([]string{
 		"SCRIPT=" + script,
 		"PATH=" + noRetryCurlDir(t) + string(os.PathListSeparator) + os.Getenv("PATH"),
@@ -737,15 +746,7 @@ func TestPinCIJobIdentity_UnsetsGitTLSAndTraceEnvInParentShellOnSuccess(t *testi
 	for _, n := range names {
 		probe += "; echo POST_PIN_" + n + "=\"${" + n + "+SET}\""
 	}
-	cmd := exec.Command("bash", "-c", probe)
-	cmd.Env = append([]string{
-		"SCRIPT=" + script,
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + t.TempDir(),
-		"CI_PROJECT_DIR=" + root,
-		"RUNNER_TEMP=" + t.TempDir(),
-		"FULLSEND_ADMIT_SOURCE=api",
-		"CI_JOB_TOKEN=job-token",
+	out, err := sourcePinScriptWithCommand(t, root, script, probe, append([]string{
 		"GIT_SSL_NO_VERIFY=",
 		"GIT_SSL_CAPATH=/tmp/attacker-ca",
 		"GIT_CURL_VERBOSE=0",
@@ -768,15 +769,12 @@ func TestPinCIJobIdentity_UnsetsGitTLSAndTraceEnvInParentShellOnSuccess(t *testi
 		"GIT_TRACE2_ENV_VARS=CI_JOB_TOKEN",
 		"GIT_TRACE_REDACT=false",
 		"GIT_TRACE2_REDACT=false",
-	}, pinTLSEnv(t, srv)...)
-	out, err := cmd.CombinedOutput()
+	}, pinTLSEnv(t, srv)...))
 	require.NoError(t, err, "stdout/stderr: %s", out)
-	idx := strings.Index(string(out), "NOTICE: cleared runner git settings this job does not honour: ")
-	require.GreaterOrEqual(t, idx, 0, "the pin must name the git settings it cleared: %s", out)
-	notice, _, _ := strings.Cut(string(out)[idx:], "\n")
+	notice := pinClearedNotice(t, out)
 	for _, n := range names {
-		assert.Contains(t, string(out), "POST_PIN_"+n+"=\n", "%s must be unset in the job shell after the pin", n)
-		assert.Contains(t, " "+notice+" ", " "+n+" ", "the pin's notice must name %s", n)
+		assert.Contains(t, out, "POST_PIN_"+n+"=\n", "%s must be unset in the job shell after the pin", n)
+		assert.True(t, noticeNames(notice, n), "the pin's notice must name %s; notice: %s", n, notice)
 	}
 	assert.NotContains(t, notice, "/tmp/attacker", "the notice must name settings, never their values")
 }

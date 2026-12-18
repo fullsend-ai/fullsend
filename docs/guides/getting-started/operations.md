@@ -520,11 +520,72 @@ Local `fullsend poll` / `fullsend run --forge gitlab` against a private-CA insta
 
 ### Git settings every job clears
 
-GitLab exports every project, group, instance and trigger CI/CD variable into each job, so a job script cannot assume git's environment is clean. Every agent, poll and dispatcher job therefore clears, when it pins its job identity, the Git settings that can turn off TLS verification or admit another CA, point git at an askpass program or helper directory that receives the job token, or print the token or the fetched pack. Every job Git call uses HTTPS, so the SSH transport settings (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`) are not on the list. [`pin-ci-job-identity.sh`](https://github.com/fullsend-ai/fullsend/blob/main/internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/pin-ci-job-identity.sh) holds the list, and the job log names (never the values of) any of them the runner had set.
+GitLab exports every project, group, instance and trigger CI/CD variable
+into each job, so a job script cannot assume git's environment is clean.
+Every agent, poll and dispatcher job therefore clears, when it pins its job
+identity, the Git settings that can turn off TLS verification or admit
+another CA, point git at an askpass program or helper directory that
+receives the job token, or print the token or the fetched pack. The
+clearing applies from the job identity pin onward: the pin clears those
+settings in the job shell from that point on, so the job's scripts inherit
+a cleared environment (what each later git call reads, the file-config
+isolation the job's own git calls do not get from the pin, and the
+per-invocation settings a script applies to its own git calls, are the
+subject of the "What post-pin git calls read" paragraph below). GitLab
+Runner's own project checkout runs before any job script, so it is
+unaffected. Every job Git call uses HTTPS, so the SSH transport settings
+(`GIT_SSH`, `GIT_SSH_COMMAND`) are not on the list. A release-pinned project
+gets this change only once `gitlab.fullsend_ref` points at a release that
+contains it; the upgrade steps are in [Runner image
+version](configuring-gitlab.md#runner-image-version).
+[`pin-ci-job-identity.sh`](https://github.com/fullsend-ai/fullsend/blob/main/internal/scaffold/fullsend-repo-gitlab/.gitlab/ci/scripts/pin-ci-job-identity.sh)
+holds the list, and the job log names (never the values of) any of them the
+runner had set, except CA values fullsend's own trust step had already replaced.
 
-A runner that reached a self-signed GitLab through `GIT_SSL_NO_VERIFY`, a CA directory in `GIT_SSL_CAPATH`, or an `http.sslCAInfo` in a config file named by `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` should trust its CA through `tls-ca-file` and `CI_SERVER_TLS_CA_FILE`, as described above, or the runner image's system trust store instead. A CA in the system trust store, or a private CA through `tls-ca-file`, keeps working everywhere. `http.sslCAInfo` in `~/.gitconfig` or `/etc/gitconfig` applies to the trusted-config fetch but not to the fix stage's merge request source fetch, which reads no Git config files.
+A runner that reached a self-signed GitLab through `GIT_SSL_NO_VERIFY`, a
+CA directory in `GIT_SSL_CAPATH`, or an `http.sslCAInfo` in a config file
+named by `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM` should trust its CA
+through `tls-ca-file` and `CI_SERVER_TLS_CA_FILE`, as described above, or
+the runner image's system trust store instead. A CA in the system trust
+store, or a private CA through `tls-ca-file`, keeps working everywhere.
+`http.sslCAInfo` in `~/.gitconfig` or `/etc/gitconfig` applies to the
+trusted-config fetch but not to the fix stage's merge request source fetch,
+which reads neither `~/.gitconfig` nor `/etc/gitconfig` (only the minimal
+working-copy repository config the script writes).
 
-**Known limitation:** because the job clears `GIT_CONFIG_GLOBAL`, a runner that sets it to a config file it relies on, such as one that defines a credential helper or `safe.directory`, makes the trusted-config fetch fail (for example with an authentication or "dubious ownership" error); the job stops and nothing leaks.
+What post-pin git calls read: the pin clears `GIT_CONFIG_GLOBAL`,
+`GIT_CONFIG_SYSTEM` and the env-config layer (`GIT_CONFIG_COUNT`,
+`GIT_CONFIG_PARAMETERS`) from the runner's environment, and clears neither
+a runner-set `GIT_CONFIG_NOSYSTEM` nor the deprecated `GIT_CONFIG` file
+override. Git calls the job makes outside `checkout-mr-source.sh` therefore
+run against git's usual config sources: the repository's own `.git/config`
+for calls inside the project repository, which takes precedence as it
+always did, plus git's global and system config files —
+`$XDG_CONFIG_HOME/git/config` (or `$HOME/.config/git/config` when
+`XDG_CONFIG_HOME` is unset or empty, the usual case in a job container) and
+`~/.gitconfig`, whichever exist, and `/etc/gitconfig` unless the runner had
+set `GIT_CONFIG_NOSYSTEM` to a true value — because the pin discards the
+runner-set `GIT_CONFIG_GLOBAL` value while leaving the file it named in
+place. The merge-request source fetch keeps its per-invocation isolation:
+every git invocation `checkout-mr-source.sh` makes against the
+merge-request working copy runs with `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_CONFIG_GLOBAL=/dev/null` (clearing `GIT_CONFIG` for its own invocations
+too), so the only config file those invocations read is the minimal
+repository config the script itself writes into the working copy. A
+runner-set deprecated `GIT_CONFIG`, which the pin also leaves in place,
+changes nothing about what the job's git calls read: git ignores it for
+every command except `git config`, where it acts like `--file`.
+
+**Known limitation:** because the job clears `GIT_CONFIG_GLOBAL`, a runner
+that sets it to a config file it relies on, such as one that defines a
+credential helper or `safe.directory`, makes the trusted-config fetch fail
+(for example with an authentication or "dubious ownership" error); the job
+stops and nothing leaks. With `FF_GIT_URLS_WITHOUT_TOKENS=true` (opt-in),
+GitLab Runner 19.2+ exports `GIT_CONFIG_GLOBAL` pointing at a per-job seed
+file under the job's `.tmp` directory; the pin clears the variable here
+too, and post-pin git calls do not read that seed config. A runner that
+points `GIT_CONFIG_GLOBAL` at a config file of its own, not at the Runner's
+seed file, has to move that setting into the default config files.
 
 ### Sandbox hosts
 
