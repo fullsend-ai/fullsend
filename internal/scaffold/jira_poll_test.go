@@ -542,6 +542,33 @@ func TestJiraPollWorkflowCheckDispatches(t *testing.T) {
 	}
 }
 
+// The batch check's verify step names the poll when it ended without a record
+// count. A batch that GitHub rejects at "Build dispatch matrix" also fails the
+// poll but keeps its count, so it still fails as one that did not arrive whole.
+func TestJiraPollBatchCheckVerify_TellsFailedPollFromRejectedBatch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a workflow step in Bash")
+	}
+	step := extractWorkflowStep(t, "jira-poll-batch-check.yml", "verify", "Count the records that reached their own job")
+	assert.Equal(t, "${{ needs.poll.result }}", step.Env["POLL_RESULT"])
+
+	tests := []struct{ name, count, want string }{
+		{name: "poll ended without a count", want: "::error::the poll ended as 'failure' without a record count: see the 'Poll a fake Jira' job"},
+		{name: "batch rejected at the matrix", count: "30", want: "::error::the dispatch job ended as 'skipped': the batch did not arrive whole"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "-c", step.Run)
+			cmd.Env = append(os.Environ(), "CASE=wide", "EXPECTED="+tt.count, "BYTES=",
+				"POLL_RESULT=failure", "DISPATCH_RESULT=skipped")
+			out, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			assert.Contains(t, string(out), tt.want)
+			assert.Equal(t, 1, strings.Count(string(out), "::error::"), "one error only: %s", out)
+		})
+	}
+}
+
 func TestIsManagedJiraPollCaller(t *testing.T) {
 	assert.True(t, IsManagedJiraPollCaller([]byte("---\n"+JiraPollCallerMarker+"\nname: x\n")))
 	assert.True(t, IsManagedJiraPollCaller([]byte(JiraPollCallerMarker+"  \r\n")))
