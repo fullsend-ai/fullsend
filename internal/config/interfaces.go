@@ -119,6 +119,10 @@ type PerRepoConfigReader interface {
 	// nil when it has none. There is no parent fallback: config.base.yaml
 	// never supplies it (ADR 0154).
 	TraceContext() *TraceContextConfig
+	// ConfigRoleAttestation returns the role_attestation block (ADR 0168)
+	// layered field by field through the parent chain; the zero value
+	// means no layer sets it. ResolveRoleAttestation applies the defaults.
+	ConfigRoleAttestation() RoleAttestationConfig
 }
 
 // --- Write superset interfaces ---

@@ -162,6 +162,10 @@ the overlay → base → code defaults chain.
 | `artifacts.by_source` | `map[string]string` (nested) | Per-key merge | `nil` (no per-source levels) |
 | `progress.verbosity` | `string` (nested) | Scalar override | `"full"` |
 | `progress.by_source` | `map[string]string` (nested) | Per-key merge | `nil` (no per-source levels) |
+| `role_attestation.signing` | `*bool` (nested) | Scalar override | `true` |
+| `role_attestation.trusted_workflow_repositories` | `[]string` (nested) | Replace list if set (`[]` clears it) | empty (only `fullsend-ai/fullsend`) |
+| `role_attestation.allowed_workflow_files` | list or `"*"` (nested) | Replace if set | `reusable-dispatch.yml`, `reusable-prioritize.yml` |
+| `role_attestation.sigstore` | `*SigstoreInstanceConfig` (nested) | Replace whole mapping if set | `nil` (public Sigstore instance) |
 | `tracker` | `*TrackingConfig` | Replace whole object if set | `nil` |
 | `status_notifications` | `*StatusNotificationConfig` | Replace whole object if set | `nil` |
 | `authorization` | `[]AuthorizationProvider` | Overlay only (not layered) | `nil` |
@@ -608,6 +612,7 @@ compiled-in defaults apply:
 | `status_notifications` | `nil` |
 | `authorization` | `nil` |
 | `trace_context` | `nil` (no trace-context keys) |
+| `role_attestation` | signing on, default workflow files, no extra workflow hosts, public Sigstore instance |
 
 ## Related
 
