@@ -3695,6 +3695,15 @@ func TestRememberNoteable_FIFOEvictionAtLimit(t *testing.T) {
 	}
 	assert.Equal(t, expected, c.noteOrder)
 
+	// The evicted association reads as unknown, so the ID-only note
+	// operations fall back to the documented project scan; a surviving
+	// one still addresses its parent directly.
+	_, known := c.knownNoteable(1)
+	assert.False(t, known, "the evicted note is unknown again and falls back to the project scan")
+	iid, known := c.knownNoteable(3)
+	assert.True(t, known, "a surviving note keeps its direct parent lookup")
+	assert.Equal(t, 3, iid)
+
 	// Re-observing a note the cache still holds updates its association
 	// without evicting another or duplicating the order entry.
 	c.rememberNoteable("merge_requests", 7, 2)

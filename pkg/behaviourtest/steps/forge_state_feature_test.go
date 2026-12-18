@@ -18,7 +18,9 @@ import (
 // package-level consts the registration binds), so a typo in the
 // feature or a reworded step text fails here rather than after a
 // lease: the scenario's behaviour job skips on fork PRs, so its
-// wiring is otherwise only checked live.
+// wiring is otherwise only checked live. The marker assertions anchor
+// to the marker family through the matching variants (#9335), so they
+// must never fall back to the loose containing ones.
 func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 	t.Parallel()
 
@@ -38,34 +40,34 @@ func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 	require.NoError(t, scanner.Err())
 
 	patterns := []*regexp.Regexp{
-		regexp.MustCompile(stepIssueCommentCountContains),
-		regexp.MustCompile(stepLastIssueCommentContains),
-		regexp.MustCompile(stepLastIssueCommentContainingContains),
+		regexp.MustCompile(stepIssueCommentCountMatches),
+		regexp.MustCompile(stepLastIssueCommentMatchingContains),
 		regexp.MustCompile(stepIssueCommentOtherThanLastContains),
 		regexp.MustCompile(stepNoTargetCommentContains),
 	}
+	loose := []*regexp.Regexp{
+		regexp.MustCompile(stepIssueCommentCountContains),
+		regexp.MustCompile(stepLastIssueCommentContains),
+		regexp.MustCompile(stepLastIssueCommentContainingContains),
+	}
 	var commentAssertions []string
 	for _, step := range steps {
+		for _, p := range loose {
+			assert.False(t, p.MatchString(step),
+				"the scenario's marker assertions are anchored family matches, not loose containment: %s", step)
+		}
+		matched := 0
 		for _, p := range patterns {
 			if p.MatchString(step) {
-				commentAssertions = append(commentAssertions, step)
+				matched++
 			}
+		}
+		if matched > 0 {
+			commentAssertions = append(commentAssertions, step)
+			assert.Equal(t, 1, matched, "step matches more than one registered pattern: %s", step)
 		}
 	}
 	require.Len(t, commentAssertions, 5, "the scenario's five comment assertions, each matching exactly one pattern")
-
-	// The marker-scoped assertion matches its own pattern, never the
-	// any-kind last-comment one.
-	markerScoped := 0
-	for _, step := range steps {
-		if !strings.HasPrefix(step, `the last comment on the issue containing "`) {
-			continue
-		}
-		markerScoped++
-		assert.True(t, patterns[2].MatchString(step), "step does not match the registered pattern: %s", step)
-		assert.False(t, patterns[1].MatchString(step), "step also matches the any-kind pattern: %s", step)
-	}
-	assert.Equal(t, 1, markerScoped, "exactly one marker-scoped last-comment assertion")
 }
 
 // TestReviewReRunMinimizeFeature_StepsMatchPatterns checks that every

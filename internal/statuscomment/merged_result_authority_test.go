@@ -99,18 +99,23 @@ func TestPostCompletion_JiraDoesNotRewriteSameDisplayNameForeignComment(t *testi
 
 	comments, err := fake.ListComments(ctx, "PROJ-42")
 	require.NoError(t, err)
+	// Each planted comment is pinned present, the way the file's second
+	// test pins its foreign comment: an absent plant must fail here, not
+	// pass silently because the loop found nothing to assert on.
 	for _, id := range []string{"901", "902", "903", "905", "906"} {
-		for _, c := range comments {
-			if c.ID != id {
-				continue
+		var planted *jira.Comment
+		for i, c := range comments {
+			if c.ID == id {
+				planted = &comments[i]
 			}
-			assert.Equal(t, foreignBody, jira.ADFToMarkdown(c.Body),
-				"comment %s (not the authenticated account's) must not be rewritten", id)
-			isStatus, statusErr := tc.IsStatusComment(ctx, "PROJ", 42, id)
-			require.NoError(t, statusErr)
-			assert.False(t, isStatus,
-				"comment %s must not be tagged as this run's status comment", id)
 		}
+		require.NotNil(t, planted, "planted comment %s must still be present after the merge", id)
+		assert.Equal(t, foreignBody, jira.ADFToMarkdown(planted.Body),
+			"comment %s (not the authenticated account's) must not be rewritten", id)
+		isStatus, statusErr := tc.IsStatusComment(ctx, "PROJ", 42, id)
+		require.NoError(t, statusErr)
+		assert.False(t, isStatus,
+			"comment %s must not be tagged as this run's status comment", id)
 	}
 
 	// The run still reaches a terminal state — on a comment the

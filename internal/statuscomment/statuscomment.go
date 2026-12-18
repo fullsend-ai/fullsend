@@ -687,7 +687,13 @@ func (n *Notifier) analyzeTimeline(ctx context.Context) (result *tracker.Comment
 		} else if c.Author != botUser {
 			continue
 		}
-		isStatus := strings.Contains(string(c.Body), statusMarkerOpener)
+		// A body-based status comment carries its run marker as the
+		// body's complete first line (see bodyIsStatusComment): a live
+		// marker quoted in agent text below a raw-posted result's
+		// opening does not read as another run's status comment, so it
+		// cannot bound this scan (#9335) — the same anchoring
+		// nextwork's first-line parser applies.
+		isStatus := bodyIsStatusComment(string(c.Body))
 		if hasStatusProps {
 			// The status identity lives in the tracker's own bookkeeping,
 			// not in a live marker the body scan could find: read what the
@@ -1308,7 +1314,13 @@ type ReconcileOptions struct {
 // on more than one comment of the run — a merged result made terminal
 // beside a start comment a hard kill interrupted before its cleanup.
 // Jira uses comment properties; GitHub and GitLab use the
-// fullsend:agent-status and fullsend:status:terminal HTML markers. When
+// fullsend:agent-status and fullsend:status:terminal HTML markers,
+// anchored the way nextwork's parser reads them: a body-based match
+// requires the exact run marker as the body's complete first line, and
+// the terminal tag is read only inside the runner-owned opening before
+// the first blank line, so agent text quoting live markers below a
+// result's opening can supply neither a terminal record nor a deletion
+// target. When
 // any matching comment is terminal the run reached its end: a
 // non-terminal match older than the newest terminal record is a stale
 // start — the cleanup the killed completion was about to do — and is
@@ -1383,12 +1395,24 @@ func ReconcileOrphaned(ctx context.Context, client tracker.Client, project strin
 			return fmt.Errorf("listing comments: %w", listErr)
 		}
 		for i := range comments {
-			if strings.Contains(string(comments[i].Body), marker) {
-				matches = append(matches, tracker.StatusCommentMatch{
-					Comment:  comments[i],
-					Terminal: strings.Contains(string(comments[i].Body), terminalTag),
-				})
+			body := string(comments[i].Body)
+			// A body-based status comment carries the run's exact
+			// marker as its complete first line, and its terminal tag
+			// is read only inside the runner-owned opening before the
+			// first blank line (see bodyCarriesRunMarker and
+			// terminalInRunnerOpening): agent text quoting both below a
+			// raw-posted result's opening is not the run's
+			// bookkeeping, so an injected quote can supply neither a
+			// terminal record nor a deletion target (#9335) — the same
+			// anchoring nextwork's first-line parser and the Jira
+			// property leg apply.
+			if !bodyCarriesRunMarker(body, marker) {
+				continue
 			}
+			matches = append(matches, tracker.StatusCommentMatch{
+				Comment:  comments[i],
+				Terminal: terminalInRunnerOpening(body),
+			})
 		}
 	}
 

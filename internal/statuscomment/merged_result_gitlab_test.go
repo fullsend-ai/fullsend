@@ -99,9 +99,22 @@ func newGitlabNoteFake(t *testing.T) *gitlabNoteFake {
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": "404 the merge must not list the project's issues"})
 	})
 
+	// The authenticated user, so reconciliation can resolve the login the
+	// client posts as (authenticatedMatches).
+	mux.HandleFunc("/api/v4/user", func(w http.ResponseWriter, r *http.Request) {
+		writeGitlabJSON(f.t, w, http.StatusOK, map[string]any{"id": 1, "username": "fullsend-bot"})
+	})
+
 	// The collection endpoint: GET lists, POST creates.
 	mux.HandleFunc(notesPath, func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(f.t, "test-token", r.Header.Get("PRIVATE-TOKEN"))
+		// Handler-side assertions record failures through the fake's t
+		// instead of require: a FailNow inside the handler goroutine ends
+		// only the handler, writes no response and leaves the live client
+		// retrying a dead endpoint until the package timeout, so the
+		// failure surfaces as a hang instead of an assertion.
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "test-token" {
+			f.t.Errorf("PRIVATE-TOKEN header = %q, want %q", got, "test-token")
+		}
 		switch r.Method {
 		case http.MethodGet:
 			f.mu.Lock()
@@ -142,11 +155,21 @@ func newGitlabNoteFake(t *testing.T) *gitlabNoteFake {
 	// The note endpoint: PUT updates, DELETE deletes, GET fetches — the
 	// direct note endpoints #10276 added.
 	mux.HandleFunc(notesPath+"/", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(f.t, "test-token", r.Header.Get("PRIVATE-TOKEN"))
+		// Handler-side assertions record failures through the fake's t
+		// (see the collection handler's note on require inside a handler
+		// goroutine).
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "test-token" {
+			f.t.Errorf("PRIVATE-TOKEN header = %q, want %q", got, "test-token")
+		}
 		// Routing matches the escaped path, so trim the prefix from the
 		// escaped form too (r.URL.Path decodes %2F and would not match).
 		id, err := strconv.Atoi(strings.TrimPrefix(r.URL.EscapedPath(), notesPath+"/"))
-		require.NoError(f.t, err, "note path must end in the numeric note ID")
+		if err != nil {
+			f.t.Errorf("note path must end in the numeric note ID: %v", err)
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "404 Note not found"})
+			return
+		}
 
 		f.mu.Lock()
 		note, ok := f.notes[id]
@@ -230,18 +253,29 @@ func (n gitlabFakeNote) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// writeGitlabJSON and readGitlabJSON record failures through t.Errorf:
+// both run on the server's handler goroutine, where require's FailNow
+// ends only the handler and leaves the client hanging on a dead
+// endpoint instead of failing the test.
 func writeGitlabJSON(t *testing.T, w http.ResponseWriter, status int, v any) {
 	t.Helper()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	require.NoError(t, json.NewEncoder(w).Encode(v))
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		t.Errorf("encoding the fake GitLab response: %v", err)
+	}
 }
 
 func readGitlabJSON(t *testing.T, r *http.Request, v any) {
 	t.Helper()
 	data, err := io.ReadAll(r.Body)
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(data, v), "body: %s", data)
+	if err != nil {
+		t.Errorf("reading the fake GitLab request body: %v", err)
+		return
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		t.Errorf("decoding the fake GitLab request body: %v (body: %s)", err, data)
+	}
 }
 
 // TestPostCompletion_GitLabMergesStatusAndResultIntoOneComment mirrors
@@ -332,4 +366,43 @@ func mustAtoiNoteID(t *testing.T, id string) int {
 	n, err := strconv.Atoi(id)
 	require.NoError(t, err, "GitLab note IDs are numeric, got %q", id)
 	return n
+}
+
+// The GitLab leg of the #9335 injection anchoring, the sibling of
+// TestReconcileOrphaned_QuotedLiveMarkersBelowOpeningNotTrusted: the
+// reconciler runs against the production gitlab.LiveClient over the note
+// fake, which attributes every note to the token's user, so a bot result
+// quoting the run's live marker and the terminal tag below its
+// runner-owned opening is the injection premise. The anchored match
+// requires the exact run marker as the body's complete first line, so
+// the quote supplies no terminal record: the genuine start note is
+// finalized as interrupted through the #10276 direct note endpoints, and
+// the quoting note is left exactly as posted.
+func TestReconcileOrphaned_GitLabQuotedLiveMarkersBelowOpeningNotTrusted(t *testing.T) {
+	f := newGitlabNoteFake(t)
+	tc, err := f.client()
+	require.NoError(t, err)
+	setNow(t, time.Date(2026, 6, 3, 7, 12, 0, 0, time.UTC))
+
+	startBody := mustBuildMarker("run-99") + "\n🤖 Code · Started 6:43 AM UTC"
+	quotedBody := "**Code report**\n\nthe run posted " + mustBuildMarker("run-99") + " and " + terminalTag + " inside its result text"
+
+	f.mu.Lock()
+	f.notes[101] = gitlabFakeNote{ID: 101, Body: startBody, CreatedAt: "2026-06-03T06:43:00.000Z"}
+	f.notes[102] = gitlabFakeNote{ID: 102, Body: quotedBody, CreatedAt: "2026-06-03T06:50:00.000Z"}
+	f.mu.Unlock()
+
+	err = ReconcileOrphaned(context.Background(), tc, "myorg/myrepo", 7, "run-99", "https://ci/run/99", "abc1234def", ReasonTerminated, "", "", false, "", ReconcileOptions{})
+	require.NoError(t, err)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	assert.Empty(t, f.deleted, "the genuine start note is never deleted on a quoted terminal record")
+	require.Len(t, f.updated, 1, "exactly the start note was finalized in place")
+	assert.Contains(t, f.updated[101], "❌ Terminated",
+		"the interrupted run is still reported as interrupted")
+	assert.Equal(t, quotedBody, f.notes[102].Body,
+		"the quoting result note is left exactly as the agent posted it")
+	assert.Equal(t, 0, f.projectListCalls,
+		"the direct note endpoints keep the finalize off the pre-#10276 project scan")
 }
