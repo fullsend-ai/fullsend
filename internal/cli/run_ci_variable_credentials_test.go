@@ -340,7 +340,7 @@ func TestRunAgent_GitLabCIVariableCredentialReport(t *testing.T) {
 
 			var buf strings.Builder
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-			err := runAgent(context.Background(), "triage", dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+			err := runAgent(context.Background(), "triage", dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err, "the stub cannot bootstrap an agent; the provider block runs first")
 			out := buf.String()
 			if tc.want != "" {

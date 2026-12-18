@@ -728,7 +728,8 @@ sandbox environment, case-insensitively:
   and every `FULLSEND_*` variable the runner itself exports into the sandbox
   (its output and fetch plumbing, the repository path, role and slug, the
   iteration budget and deadline, the persona manifest path
-  `FULLSEND_PERSONAS_FILE`, and its own `PATH` entry). The set grows
+  `FULLSEND_PERSONAS_FILE`, the fix run's resolved Jira origin
+  `FULLSEND_JIRA_ORIGIN`, and its own `PATH` entry). The set grows
   with the runner; the warnings described below name any such key a harness
   sets.
 - **Credentials it mints or receives:** `FULLSEND_GCP_OIDC_AUTH_FILE`,
@@ -761,6 +762,15 @@ sandbox environment, case-insensitively:
   dynamic-linker hooks (`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`), shell behavior
   (`IFS`, `CDPATH`, `PROMPT_COMMAND`) and the resolver alias file
   (`HOSTALIASES`).
+
+**Migration for `FULLSEND_JIRA_ORIGIN`:** This release reserves this name,
+including case variants, for the runner's fix-origin result. Rename any
+custom variable using it to a project-specific name, and update its
+consumers in every base and child harness. A regular harness's
+`env.sandbox` declaration is warned about and dropped. An `agents[].harness`
+override that declares the name in `env.runner` or `env.sandbox` is rejected
+before startup. Runner-secret bundles also refuse the name. Custom data
+must not overwrite the runner's origin result.
 
 The list is by name, not by namespace: harness-supplied hook inputs such as
 `FULLSEND_CANARY_TOKEN` and `FULLSEND_TOOL_ALLOWLIST` are still delivered

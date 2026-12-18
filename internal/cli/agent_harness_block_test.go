@@ -83,7 +83,7 @@ func TestRunAgent_HarnessBlockInSiblingConfigFails(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.base.yaml"), []byte("version: \"1\"\n"), 0o644))
 		}
 
-		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `the "code" agents entry has a harness: block`)
 		assert.Contains(t, err.Error(), "--fullsend-dir "+filepath.Join(dir, ".fullsend"))

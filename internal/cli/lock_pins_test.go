@@ -286,7 +286,7 @@ func TestRunAgent_ReportsLockPinning(t *testing.T) {
 			tt.lock(t, dir)
 			var out bytes.Buffer
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+				resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.NoError(t, err)
 			assert.Contains(t, out.String(), tt.want)
 		})
@@ -342,7 +342,7 @@ func TestRunAgent_WarnsWhenLockEntryLeavesDependenciesUnpinned(t *testing.T) {
 		t.Helper()
 		var out bytes.Buffer
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-			resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+			resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.NoError(t, err)
 		return out.String()
 	}
@@ -401,7 +401,7 @@ func TestRunAgent_PlainLockPinsThinChildBaseForgeFiles(t *testing.T) {
 		t.Helper()
 		var out bytes.Buffer
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-			resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+			resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.NoError(t, err)
 		return out.String()
 	}
@@ -458,7 +458,7 @@ func TestRunAgent_UnpinnedWarningOmitsForgeForMultiForgeChild(t *testing.T) {
 
 	var out bytes.Buffer
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}))
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{}))
 	assert.Contains(t, out.String(), "fullsend lock --update code")
 	assert.NotContains(t, out.String(), "--forge")
 }

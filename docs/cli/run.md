@@ -33,6 +33,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--model` | Override the harness/agent model for this run (alias, model id, or `provider/id` on pi, codex, and opencode — codex takes OpenAI ids and `gateway/<model>` only); also `FULLSEND_MODEL` |
 | `--effort` | Override the harness effort level for this run (`low`…`max`); also `FULLSEND_EFFORT` |
 | `--output-dir` | Base directory for run output (default: `/tmp/fullsend`) |
+| `--artifact-policy-file` | Write the resolved artifact policy before sandbox startup. Use `policy.json` inside a mode-0700 `fullsend-artifact-policy.*` directory under `RUNNER_TEMP` (the OS temporary directory outside CI). The mode-0600 file is replaced atomically; symlinks and paths outside this root are rejected. CI uses a fresh host-only file outside the target repository and output directory, then passes it to `prepare-artifacts --run-policy-file`. Missing, empty or invalid policy files withhold uploads, including when the run fails before it records the policy. An invalid `artifacts.content` or `artifacts.by_source` setting prints a warning and records content `none` instead of stopping the run; failing to write the file still stops it. |
 | `--target-repo` | Path to the target repository; see the layout and setting restrictions below |
 | `--fullsend-binary` | Path to a Linux fullsend binary to copy into the sandbox |
 | `--env-file` | Load environment variables from a dotenv file (repeatable) |
@@ -617,6 +618,78 @@ read-only Jira access as `JIRA_TOKEN`. The runner environment picks the mode:
 
 See
 [Read-only Jira access from the sandbox](../guides/user/jira-integration.md#read-only-jira-access-from-the-sandbox-jira-provider).
+
+## Jira origin in fix runs
+
+For a `fix` run, selecting the built-in `jira` provider also requires a
+valid Jira-origin record in the live PR/MR description. The gate applies to
+the `fix` agent and to any harness derived from it under another name, which
+Fullsend recognizes by its effective or inherited agent definition
+(`agents/fix.md`). The
+harness role is not used: code runs share the `coder` role and keep their
+existing Jira-source behavior, as do triage runs.
+Fullsend reads the record through the forge client before provider
+creation, checks that the change is same-repository and the Jira site
+matches the configured connection, and removes the Jira provider when the
+origin is absent, invalid, ambiguous, or unavailable. On a forge that has no
+origin lookup (for example Forgejo) the lookup never runs and the Jira
+provider is always removed. Composition retains base-agent definitions even when a derived harness
+replaces the prompt file. Unrelated custom agents keep their existing policy. The fix run's source and
+status target remain on the code forge.
+
+Jira-enabled fixes apply the stricter of the forge and Jira settings in
+`progress.by_source` and `artifacts.by_source`. CI carries the artifact
+decision from before sandbox startup in a host-only policy file; it does
+not infer access from agent output or reread the PR marker afterward.
+Required Jira metadata discovery and initial OAuth token failures stop
+the run before the agent starts.
+
+The managed GitHub fix workflow checks origin before forwarding Jira
+secrets. The GitLab runner removes its inherited Jira credentials from a
+fix launch without an available origin. Both use:
+
+```bash
+fullsend resolve-fix-jira-origin --repo acme/api --pr 42 \
+  --forge github --fullsend-dir .fullsend
+```
+
+`--repo` must be `owner/repository` for GitHub; GitLab also accepts nested
+group paths such as `group/subgroup/project`. Other shapes are argument errors.
+Invalid repository arguments report the required format for the selected
+forge. This command needs the forge read credential, not a Jira credential.
+`--base-url` selects a trusted forge instance. It returns JSON with a
+`status`, and only an `available` result includes `source`, `key`, and
+`url`. Lookup or configuration failures return `unavailable`; they never
+enable Jira access. Argument errors exit non-zero. The runtime rechecks the
+live description, so the workflow result is not an authorization override.
+
+The marker is the single `fullsend:work-item` HTML comment under the last
+exposed `### Post-script verification` heading, as written by the code
+agent. Its `url` ends in `/browse/<key>`; for a Jira site with a context path,
+such as `https://jira.example.com/jira`, the path must be exactly the
+configured base path followed by `/browse/<key>`. HTTPS URLs may include an
+explicit port. An omitted port and `:443` identify the same site; other ports
+must match the trusted connection exactly. Empty or out-of-range ports are
+invalid. Examples in Markdown code are ignored. The canonical configuration
+resolver supports legacy `tracker.jira` and explicit `connections.jira`,
+including their base/overlay composition.
+
+Inside the fix sandbox, the reserved `FULLSEND_JIRA_ORIGIN` environment
+variable holds the lookup result as JSON. This release reserves the name,
+including case variants; rename any custom use before upgrading. See the
+[migration guidance](../reference/harness-reference.md#reserved-envsandbox-names)
+for ordinary harnesses, configuration overrides, and runner-secret bundles.
+An `available` result identifies
+the issue the shared Jira skill should read. Other statuses describe why
+Jira is not enabled. The variable contains identity metadata only; no Jira
+description, comments, or real credentials are staged into it. The companion
+fix-agent harness and procedure must consume this variable; the platform
+change alone does not make older agents read Jira requirements.
+
+Use a Fullsend CLI containing `resolve-fix-jira-origin` when deploying the
+updated workflows and companion fix harness. An explicitly enabled provider
+still requires working Jira credentials; existing static-token and OAuth
+setup applies.
 
 <a id="inference-gateway-credentials-on-pi"></a>
 <a id="inference-gateway-credentials-on-pi-and-codex"></a>

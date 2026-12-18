@@ -99,7 +99,7 @@ func TestRunAgent_TraceContext_MalformedFailsBeforeSandbox(t *testing.T) {
 			var buf bytes.Buffer
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-				statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+				statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantField, "the error names the field")
 			assert.False(t, strings.Contains(err.Error(), tt.value), "the error never contains the value")
@@ -122,7 +122,7 @@ func TestRunAgent_TraceContext_ValidBlockReachesSandbox(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox", "validation passed; the run reached sandbox creation")
 }

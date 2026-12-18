@@ -1058,7 +1058,7 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		t.Helper()
 		return runAgent(context.Background(), agent, dir, "", t.TempDir(), "", nil, false, "",
 			"", "", resolveFlags{maxDepth: 10, maxResources: 50},
-			statusOpts{trackerSource: source}, ui.New(io.Discard), false, runOverrideFlags{})
+			statusOpts{trackerSource: source}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	}
 	// The retro agent name must resolve to the local fixture harness: with
 	// only the code fixture registered, resolveAgentSource falls back to the
@@ -1242,7 +1242,7 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 		dir := newRunnerSecretHarnessDir(t, overlay, "touch "+marker+"\n")
 		err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "",
 			"jira", "", resolveFlags{maxDepth: 10, maxResources: 50},
-			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "FULLSEND_JIRA_TOKEN is not set")
 		assert.NoFileExists(t, marker, "an event-less Jira forge run must refuse before the pre-script")
@@ -1383,7 +1383,7 @@ func TestRunAgent_ForgeJiraTokenOptionality(t *testing.T) {
 			"env:\n  runner:\n    FULLSEND_TRACKER: jira\n    RETRO_MODE: summary_only\n", "touch "+marker+"\n")
 		err := runAgent(context.Background(), "retro", dir, "", t.TempDir(), "", nil, false, "",
 			"jira", "", resolveFlags{maxDepth: 10, maxResources: 50},
-			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+			statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no Jira credential")
 		assert.NoFileExists(t, marker, "a Jira-source run keeps the gate in summary_only")

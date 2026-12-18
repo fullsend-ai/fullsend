@@ -260,7 +260,7 @@ func runCodeAgentForWorkItemTest(t *testing.T, dir string) error {
 	t.Helper()
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 func unsetWorkItemEnv(t *testing.T) {

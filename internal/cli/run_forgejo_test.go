@@ -148,7 +148,7 @@ func TestRunAgent_ForgejoTriggeredRun(t *testing.T) {
 	var out bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	sOpts := statusOpts{statusRepo: "org/my-repo", statusNum: 7}
-	err := runAgent(context.Background(), "hello", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, sOpts, ui.New(&out), false, runOverrideFlags{})
+	err := runAgent(context.Background(), "hello", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, sOpts, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 	// The stub cannot bootstrap an agent; credentials, profiles and sandbox
 	// creation, which this test checks, come first. The run must stop at the
 	// first bootstrap step (uploading the fullsend binary), so an unrelated
@@ -256,7 +256,7 @@ func TestRunAgent_ForgejoFailsClearly(t *testing.T) {
 
 			var out bytes.Buffer
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-			err := runAgent(context.Background(), "hello", dir, "", t.TempDir(), "", nil, false, "", "forgejo", "", rFlags, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+			err := runAgent(context.Background(), "hello", dir, "", t.TempDir(), "", nil, false, "", "forgejo", "", rFlags, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err)
 			if tc.wantIs != nil {
 				assert.ErrorIs(t, err, tc.wantIs)
@@ -289,7 +289,7 @@ func TestRunAgent_ForgejoTokenRegisteredForRedaction(t *testing.T) {
 
 	var out bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-	_ = runAgent(context.Background(), "hello", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+	_ = runAgent(context.Background(), "hello", dir, "", t.TempDir(), fakeSandboxBinary(t), nil, false, "", "", "", rFlags, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 
 	got := redactFeedback("script failed: token "+opaque+" rejected", nil)
 	assert.NotContains(t, got, opaque)

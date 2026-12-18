@@ -144,6 +144,12 @@ inputs:
     default: ""
 
 outputs:
+  install-method:
+    description: >-
+      How this invocation obtained the CLI: "vendored", "release", "source",
+      or "reused" (an installation recorded earlier in the same job for the
+      same version input; see docs/guides/dev/testing-workflows.md).
+    value: ${{ steps.detect.outputs.install-method }}
   skipped:
     description: >-
       "true" when the harness pre-script requested a skip via the
@@ -213,6 +219,37 @@ runs:
 
         VERSION="$(printf '%s' "${VERSION:-latest}" | tr -d '[:space:]')"
         VERSION="${VERSION:-latest}"
+        echo "requested-version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+        # Reuse only an installation that an earlier invocation of this action
+        # recorded in this same job (for example an install-only call followed
+        # by the agent run). The vendored binary was handled above and always
+        # wins. A fullsend found elsewhere on PATH is never reused: the record
+        # must name the same requested version and action checkout, belong to
+        # this run attempt, and match the binary's SHA-256, and the record and
+        # binary must be plain files owned by the runner user.
+        INSTALL_DIR="${RUNNER_TEMP}/fullsend"
+        RECORD="${INSTALL_DIR}/.install-record.json"
+        BIN="${INSTALL_DIR}/fullsend"
+        if [[ -f "${RECORD}" && ! -L "${RECORD}" && -f "${BIN}" && ! -L "${BIN}" \
+            && -O "${RECORD}" && -O "${BIN}" && -x "${BIN}" ]]; then
+          want="$(jq -cn \
+            --arg version "${VERSION}" \
+            --arg action_path "${GITHUB_ACTION_PATH}" \
+            --arg run_id "${GITHUB_RUN_ID}" \
+            --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+            --arg job "${GITHUB_JOB}" \
+            '{version: $version, action_path: $action_path, run_id: $run_id, run_attempt: $run_attempt, job: $job}')"
+          have="$(jq -c 'del(.sha256)' "${RECORD}" 2>/dev/null || true)"
+          recorded_sha="$(jq -r '.sha256 // empty' "${RECORD}" 2>/dev/null || true)"
+          actual_sha="$(sha256sum "${BIN}" | cut -d' ' -f1)"
+          if [[ -n "${recorded_sha}" && "${have}" == "${want}" && "${recorded_sha}" == "${actual_sha}" ]]; then
+            echo "Reusing the fullsend installation recorded earlier in this job for version ${VERSION}"
+            echo "install-method=reused" >> "${GITHUB_OUTPUT}"
+            echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+            exit 0
+          fi
+        fi
 
         # Resolve 'latest' to the actual tag before checking the release API.
         if [[ "${VERSION}" == "latest" ]]; then
@@ -427,7 +464,10 @@ runs:
           echo "::warning::Release download failed; falling back to source build"
         fi
         echo "::add-mask::${GH_TOKEN}"
-        SRC="${RUNNER_TEMP}/fullsend-src"
+        # Each invocation builds in a fresh checkout, including install-only
+        # followed by a real agent in the same job.
+        SRC="$(mktemp -d "${RUNNER_TEMP}/fullsend-src.XXXXXXXX")"
+        echo "source-dir=${SRC}" >> "${GITHUB_OUTPUT}"
         REMOTE="${SERVER_URL%%://*}://x-access-token:${GH_TOKEN}@${SERVER_URL#*://}/fullsend-ai/fullsend.git"
         echo "Cloning fullsend at ref: ${SOURCE_REF}"
         git init "${SRC}"
@@ -447,33 +487,69 @@ runs:
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
       with:
-        go-version-file: ${{ runner.temp }}/fullsend-src/go.mod
-        cache-dependency-path: ${{ runner.temp }}/fullsend-src/go.sum
+        go-version-file: ${{ steps.clone-source.outputs.source-dir }}/go.mod
+        cache-dependency-path: ${{ steps.clone-source.outputs.source-dir }}/go.sum
 
     - name: Build fullsend from source
       id: build-source
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       shell: bash
+      env:
+        SOURCE_DIR: ${{ steps.clone-source.outputs.source-dir }}
       run: |
         set -euo pipefail
         mkdir -p "${RUNNER_TEMP}/fullsend"
-        cd "${RUNNER_TEMP}/fullsend-src"
+        cd "${SOURCE_DIR}"
         make go-build
         cp bin/fullsend "${RUNNER_TEMP}/fullsend/fullsend"
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
+
+    - name: Remove fullsend source checkout
+      if: always() && steps.clone-source.outputs.source-dir != ''
+      shell: bash
+      env:
+        SOURCE_DIR: ${{ steps.clone-source.outputs.source-dir }}
+      run: rm -rf -- "${SOURCE_DIR}"
 
     - name: Print fullsend version
       id: print-version
       shell: bash
       run: fullsend --version
 
+    # Leaves the record that a later invocation of this action in the same
+    # job may reuse (see "Detect install method"). Skipped for a reused or
+    # vendored install, which never create a new record.
+    - name: Record trusted installation
+      if: steps.detect.outputs.install-method == 'release' || steps.detect.outputs.install-method == 'source'
+      shell: bash
+      env:
+        REQUESTED_VERSION: ${{ steps.detect.outputs.requested-version }}
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP}/fullsend/fullsend"
+        RECORD="${RUNNER_TEMP}/fullsend/.install-record.json"
+        rm -f "${RECORD}"
+        umask 077
+        jq -n \
+          --arg version "${REQUESTED_VERSION}" \
+          --arg action_path "${GITHUB_ACTION_PATH}" \
+          --arg run_id "${GITHUB_RUN_ID}" \
+          --arg run_attempt "${GITHUB_RUN_ATTEMPT}" \
+          --arg job "${GITHUB_JOB}" \
+          --arg sha256 "$(sha256sum "${BIN}" | cut -d' ' -f1)" \
+          '{version: $version, action_path: $action_path, run_id: $run_id, run_attempt: $run_attempt, job: $job, sha256: $sha256}' \
+          > "${RECORD}"
+
     # A runner that sets OPENSHELL_GATEWAY_ENDPOINT uses an OpenShell gateway
     # that runs elsewhere. Sandboxes are created on that gateway, so the
     # runner needs no Podman and no local gateway (#9044). This step reads the
     # runner process environment: the `env` context in an `if:` holds only
     # workflow, job and step variables, not the runner's own environment.
+    # Install-only calls never start a sandbox, so they skip this detection and
+    # every step that depends on its outputs.
     - name: Detect sandbox host
       id: sandbox-host
+      if: inputs.agent != '__install_only__'
       shell: bash
       run: |
         set -euo pipefail
@@ -556,6 +632,7 @@ runs:
     # /usr/bin/python3, when their site-packages differ from it, are also
     # prepared, best effort: a failure there is a warning.
     - name: Install validation dependencies
+      if: inputs.agent != '__install_only__'
       shell: bash
       run: |
         set -euo pipefail
@@ -644,7 +721,7 @@ runs:
         done
 
     - name: Set up Go for target repo pre-commit hooks
-      if: hashFiles(format('{0}/go.mod', inputs.target-repo)) != ''
+      if: inputs.agent != '__install_only__' && hashFiles(format('{0}/go.mod', inputs.target-repo)) != ''
       uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
       with:
         go-version-file: ${{ inputs.target-repo }}/go.mod
@@ -672,6 +749,24 @@ runs:
         echo "path=${path}" >> "${GITHUB_OUTPUT}"
         printf '%s' "${bundle}" > "${path}"
 
+    # The policy path is runner-owned and outside both output/ and the target
+    # checkout. A fresh empty file fails closed if startup never records it.
+    - name: Allocate run artifact policy
+      id: artifact-policy
+      if: inputs.agent != '__install_only__'
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        policy_root="${RUNNER_TEMP}"
+        while [[ "${policy_root}" == */ && "${policy_root}" != / ]]; do
+          policy_root="${policy_root%/}"
+        done
+        directory="$(mktemp -d "${policy_root%/}/fullsend-artifact-policy.XXXXXXXX")"
+        path="${directory}/policy.json"
+        touch "${path}"
+        echo "path=${path}" >> "${GITHUB_OUTPUT}"
+
     - name: Run fullsend
       id: run
       if: inputs.agent != '__install_only__'
@@ -694,6 +789,7 @@ runs:
         FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
         FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
         FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
       run: |
         set -euo pipefail
         if [[ -z "${FULLSEND_JIRA_TOKEN}" ]]; then
@@ -734,12 +830,19 @@ runs:
         if [[ -n "${MINT_URL}" ]]; then
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
+        POLICY_FLAGS=()
+        # Older CLIs can still run ordinary fixes. Without a recorded policy
+        # the artifact step withholds the upload.
+        if fullsend run --help | grep -F -- '--artifact-policy-file' >/dev/null; then
+          POLICY_FLAGS+=(--artifact-policy-file "${ARTIFACT_POLICY_FILE}")
+        fi
         # Replace this shell so Actions cancellation signals reach the CLI.
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --target-repo "${TARGET_REPO}" \
           "${STATUS_FLAGS[@]+"${STATUS_FLAGS[@]}"}" \
+          "${POLICY_FLAGS[@]+"${POLICY_FLAGS[@]}"}" \
           "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}"
 
     # fullsend run deletes the staged bundle as soon as it reads it; this
@@ -818,15 +921,31 @@ runs:
       shell: bash
       env:
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
       run: |
         set -uo pipefail
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
         ARTIFACT_DIR="${RUNNER_TEMP}/fullsend-artifact"
         echo "dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
-        if LEVEL="$(fullsend prepare-artifacts \
+        # The runner-recorded policy carries the Jira restrictions of a
+        # Jira-enabled fix. Only a CLI that ships --run-policy-file can honor
+        # it. An older CLI never records one (it also predates Jira-enabled
+        # fixes), so it keeps the original invocation. A policy recorded for
+        # a CLI that cannot read it is never ignored: the upload is withheld.
+        POLICY_FLAGS=()
+        POLICY_SUPPORTED=false
+        POLICY_UNREADABLE=false
+        if fullsend prepare-artifacts --help 2>/dev/null | grep -F -- '--run-policy-file' >/dev/null; then
+          POLICY_SUPPORTED=true
+          POLICY_FLAGS+=(--run-policy-file "${ARTIFACT_POLICY_FILE}")
+        elif [[ -s "${ARTIFACT_POLICY_FILE}" ]]; then
+          POLICY_UNREADABLE=true
+        fi
+        if [[ "${POLICY_UNREADABLE}" != "true" ]] && LEVEL="$(fullsend prepare-artifacts \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --artifact-dir "${ARTIFACT_DIR}" \
-          --fullsend-dir "${FULLSEND_DIR}")"; then
+          --fullsend-dir "${FULLSEND_DIR}" \
+          "${POLICY_FLAGS[@]+"${POLICY_FLAGS[@]}"}")"; then
           echo "Run artifact content level: ${LEVEL}"
         else
           LEVEL="unresolved"
@@ -834,16 +953,48 @@ runs:
           mkdir -p -- "${ARTIFACT_DIR}"
           # Tell apart a missing binary (a failed install), a CLI that
           # predates the command (cobra exits non-zero for an unknown
-          # subcommand even with --help) and a failed resolution.
+          # subcommand even with --help), a CLI whose run and
+          # prepare-artifacts disagree about the policy file, a run that
+          # stopped before recording its policy, and a failed resolution.
           if ! command -v fullsend >/dev/null 2>&1; then
             echo "::warning::The fullsend CLI is not installed (check the install step), so no run artifact is uploaded."
+          elif [[ "${POLICY_UNREADABLE}" == "true" ]]; then
+            echo "::warning::fullsend version mismatch: the run recorded an artifact policy, but the installed fullsend CLI has a prepare-artifacts command without --run-policy-file, so the policy cannot be applied and no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
           elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then
             echo "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
+          elif [[ "${POLICY_SUPPORTED}" == "true" && ! -s "${ARTIFACT_POLICY_FILE:-}" ]]; then
+            echo "::warning::fullsend run stopped before it recorded its artifact policy, so it is unknown whether Jira access was enabled. The run artifact is withheld on purpose to protect private data; see the Run fullsend step log for the startup failure."
           else
             echo "::warning::Run artifact level could not be resolved; no run artifact is uploaded"
           fi
         fi
         echo "level=${LEVEL}" >> "${GITHUB_OUTPUT}"
+
+    - name: Remove run artifact policy
+      if: always() && steps.artifact-policy.outputs.path != ''
+      shell: bash
+      env:
+        ARTIFACT_POLICY_FILE: ${{ steps.artifact-policy.outputs.path }}
+      run: |
+        policy_root="${RUNNER_TEMP}"
+        while [[ "${policy_root}" == */ && "${policy_root}" != / ]]; do
+          policy_root="${policy_root%/}"
+        done
+        policy_dir="$(dirname "${ARTIFACT_POLICY_FILE}")"
+        if [[ "${ARTIFACT_POLICY_FILE##*/}" == policy.json &&
+              "${policy_dir%/*}" == "${policy_root%/}" &&
+              "${policy_dir##*/}" == fullsend-artifact-policy.* &&
+              -d "${policy_dir}" && ! -L "${policy_dir}" ]]; then
+          # Remove only our policy and interrupted atomic-publication files.
+          if ! rm -f -- "${ARTIFACT_POLICY_FILE}" "${policy_dir}"/.policy-*; then
+            echo "::warning::Artifact policy file cleanup failed"
+          fi
+          if ! rmdir -- "${policy_dir}"; then
+            echo "::warning::Artifact policy directory cleanup failed"
+          fi
+        else
+          echo "::warning::Artifact policy cleanup refused an unexpected path"
+        fi
 
     - name: Upload fullsend artifacts
       if: always() && inputs.agent != '__install_only__' && contains(fromJSON('["all","metadata"]'), steps.prepare-artifacts.outputs.level)

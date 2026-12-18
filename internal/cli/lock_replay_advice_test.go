@@ -236,7 +236,7 @@ func TestRunAgent_LockReplayCacheMissAdviceNamesHarness(t *testing.T) {
 
 	var out bytes.Buffer
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "not in cache")
 	assert.Contains(t, out.String(), "fullsend lock code --update")

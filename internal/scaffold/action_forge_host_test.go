@@ -169,6 +169,7 @@ func TestActionDetectInstallMethodUsesJobAPIURL(t *testing.T) {
 				"VERSION="+tc.version,
 				"GH_TOKEN="+token,
 				"API_URL="+srv.URL+"/api/v3/",
+				"RUNNER_TEMP="+dir,
 				"GITHUB_WORKSPACE="+workspace,
 				"GITHUB_OUTPUT="+outputPath,
 			)
@@ -177,7 +178,7 @@ func TestActionDetectInstallMethodUsesJobAPIURL(t *testing.T) {
 
 			got, err := os.ReadFile(outputPath)
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantOutput, string(got))
+			assert.Equal(t, "requested-version="+tc.version+"\n"+tc.wantOutput, string(got))
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Equal(t, tc.wantPaths, paths)
@@ -298,6 +299,7 @@ func TestSourceBuildClonesFromJobServerURL(t *testing.T) {
 					"GIT_ARGS="+argsPath,
 					"GH_TOKEN="+token,
 					"SERVER_URL="+host.serverURL,
+					"GITHUB_OUTPUT="+filepath.Join(dir, "github-output"),
 					"RUNNER_TEMP="+dir,
 					"SOURCE_DIR="+filepath.Join(dir, "fullsend-src"),
 				)
@@ -307,6 +309,13 @@ func TestSourceBuildClonesFromJobServerURL(t *testing.T) {
 				args, err := os.ReadFile(argsPath)
 				require.NoError(t, err)
 				src := filepath.Join(dir, "fullsend-src")
+				if step.name == "agent action" {
+					output, err := os.ReadFile(filepath.Join(dir, "github-output"))
+					require.NoError(t, err)
+					src = strings.TrimSpace(strings.TrimPrefix(string(output), "source-dir="))
+					assert.Equal(t, dir, filepath.Dir(src))
+					assert.True(t, strings.HasPrefix(filepath.Base(src), "fullsend-src."))
+				}
 				assert.Contains(t, strings.Split(strings.TrimSpace(string(args)), "\n"),
 					"-C "+src+" remote add origin "+host.wantBase+step.repoPath+".git")
 			})

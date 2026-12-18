@@ -27,7 +27,7 @@ func (s *lockAdviceSetup) runAgentForge(t *testing.T, forgeFlag string) error {
 	t.Helper()
 	var out bytes.Buffer
 	return runAgent(context.Background(), "code", s.dir, "", t.TempDir(), "", nil, false, "", forgeFlag, "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // TestRunAgent_PinMismatchAdviceOmitsForge checks that a pin-mismatch error
@@ -78,7 +78,7 @@ func TestRunAgent_StaleLockAdviceOmitsForge(t *testing.T) {
 
 	var out bytes.Buffer
 	err = runAgent(context.Background(), "code", s.dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Harness has changed since lock file was generated")
 	assert.Contains(t, out.String(), "fullsend lock code")
@@ -103,7 +103,7 @@ func TestRunAgent_StaleLockAdviceOmitsForge(t *testing.T) {
 	require.NoError(t, s.runLockForge(t, "", false))
 	var out2 bytes.Buffer
 	err = runAgent(context.Background(), "code", s.dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out2), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&out2), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.NoError(t, err)
 	assert.NotContains(t, out2.String(), "Harness has changed since lock file was generated")
 }

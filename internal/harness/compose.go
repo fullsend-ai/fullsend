@@ -1092,6 +1092,11 @@ func mergeBaseIntoChild(base, child *Harness) error {
 		child.fieldTypeDiags = append(child.fieldTypeDiags, d)
 	}
 
+	// Retain base definitions even when a child replaces its prompt. Runtime
+	// eligibility checks must not disappear when a derived agent is renamed.
+	child.inheritedAgentDefinitions = append(child.inheritedAgentDefinitions, base.Agent)
+	child.inheritedAgentDefinitions = append(child.inheritedAgentDefinitions, base.inheritedAgentDefinitions...)
+
 	// Scalars: child overrides if non-zero
 	if child.Agent == "" {
 		child.Agent = base.Agent
