@@ -242,22 +242,23 @@ func TestRunAgent_DefaultBranchKillSwitch(t *testing.T) {
 // policy recorded on #10393: when the switch cannot be read from the
 // default branch, the run stops before harness resolution with an error
 // that is not the active-switch error, and posts it as a failure status
-// comment. A read that cannot be sent to the right GitHub instance is not
-// sent at all.
+// comment unless the run itself was cancelled. A read that cannot be sent
+// to the right GitHub instance is not sent at all.
 func TestRunAgent_DefaultBranchKillSwitchUnreadable(t *testing.T) {
 	const agents = "agents:\n  - harness/code.yaml\n"
 	present := map[string]string{defaultBranchOverlay: agents}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, tt := range []struct {
-		name         string
-		api          *defaultBranchAPI
-		env          map[string]string
-		noGHAuth     bool // `gh auth token` has no token either
-		ctx          context.Context
-		wantInError  []string
-		wantNoClient bool // the run stops before it builds a client
-		wantNoFileIO bool // the run stops before it reads a config file
+		name          string
+		api           *defaultBranchAPI
+		env           map[string]string
+		noGHAuth      bool // `gh auth token` has no token either
+		ctx           context.Context
+		wantInError   []string
+		wantNoClient  bool // the run stops before it builds a client
+		wantNoFileIO  bool // the run stops before it reads a config file
+		wantNoComment bool // a cancelled run posts no failure comment
 	}{
 		{name: "GITHUB_REPOSITORY unset", env: map[string]string{"GITHUB_REPOSITORY": ""},
 			wantInError: []string{"GITHUB_REPOSITORY"}, wantNoClient: true},
@@ -298,7 +299,7 @@ func TestRunAgent_DefaultBranchKillSwitchUnreadable(t *testing.T) {
 			wantInError: []string{"config.yaml"}},
 		{name: "no fullsend config on the default branch", api: &defaultBranchAPI{},
 			wantInError: []string{defaultBranchOverlay, defaultBranchBase, "main", defaultBranchTestSHA, "symlink"}},
-		{name: "run context already cancelled", api: &defaultBranchAPI{files: present}, ctx: cancelled},
+		{name: "run context already cancelled", api: &defaultBranchAPI{files: present}, ctx: cancelled, wantNoComment: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			useFakeOpenshell(t)
@@ -340,6 +341,10 @@ func TestRunAgent_DefaultBranchKillSwitchUnreadable(t *testing.T) {
 			}
 			assert.NotContains(t, buf.String(), "Loading harness", "the run stops before harness resolution")
 			comments := fc.IssueComments["org/my-repo/42"]
+			if tt.wantNoComment {
+				assert.Empty(t, comments, "output: %s", buf.String())
+				return
+			}
 			require.Len(t, comments, 1, "output: %s", buf.String())
 			assert.Contains(t, comments[0].Body, "Failure")
 			assert.Contains(t, comments[0].Body, "default branch")

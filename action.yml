@@ -25,6 +25,12 @@ inputs:
   fullsend-dir:
     description: Path to fullsend config directory (default GITHUB_WORKSPACE).
     default: ""
+  check-default-branch-kill-switch:
+    description: >-
+      Also stop when kill_switch is on in .fullsend/ on the default branch of
+      the workflow's repository (github_token needs contents read). A failed
+      read stops the run too.
+    default: 'false'
   target-repo:
     description: Path to target repo checkout (default GITHUB_WORKSPACE/target-repo).
     default: ""
@@ -694,6 +700,7 @@ runs:
         FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
         FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
         FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
+        FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT: ${{ inputs.check-default-branch-kill-switch }}
       run: |
         set -euo pipefail
         if [[ -z "${FULLSEND_JIRA_TOKEN}" ]]; then
@@ -734,13 +741,19 @@ runs:
         if [[ -n "${MINT_URL}" ]]; then
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
+        KILL_SWITCH_FLAGS=()
+        if [[ "${FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT:-}" == "true" ]]; then
+          KILL_SWITCH_FLAGS+=(--check-default-branch-kill-switch)
+        fi
+        unset FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT
         # Replace this shell so Actions cancellation signals reach the CLI.
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --target-repo "${TARGET_REPO}" \
           "${STATUS_FLAGS[@]+"${STATUS_FLAGS[@]}"}" \
-          "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}"
+          "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}" \
+          "${KILL_SWITCH_FLAGS[@]+"${KILL_SWITCH_FLAGS[@]}"}"
 
     # fullsend run deletes the staged bundle as soon as it reads it; this
     # removes it when the run never started or stopped before reading it.

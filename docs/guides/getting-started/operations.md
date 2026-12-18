@@ -434,8 +434,8 @@ this path. It is independent of `status_notifications`; after it posts
 successfully, orphaned status reconciliation is skipped to avoid a duplicate
 notification.
 
-The composite action accepts optional inputs for status notifications and
-review reconciliation:
+The composite action accepts optional inputs for status notifications,
+review reconciliation and the default-branch kill switch:
 
 | Input | Description |
 |-------|-------------|
@@ -450,6 +450,7 @@ review reconciliation:
 | `status-comment-id` | ID of the comment that triggered a slash-command run; when set, reactions target that comment instead of the issue/PR |
 | `mint-url` | URL of the token mint service used to obtain fresh tokens for posting comments |
 | `role` | Mint role selected by dispatch, used to reconcile an interrupted run before the agent reports its resolved role (default: empty) |
+| `check-default-branch-kill-switch` | `'true'` passes `--check-default-branch-kill-switch` to `fullsend run`, which then also reads `kill_switch` at the head of the default branch and stops when it is on or cannot be read; fullsend's reusable workflows set it on every agent job (default: `'false'`). See [Kill switch](../../cli/run.md#kill-switch) |
 | `pr-head-sha` | PR head commit SHA for per-repo workflows whose event payload does not include it; takes precedence over native PR and workflow dispatch event extraction (default: empty) |
 | `jira-token` | Scoped Jira API token for status notifications on Jira-originated runs, and for the retro stage so it can file proposals in Jira when the repository opts in; forwarded only when the secret is set |
 | `jira-email` | Optional account email for a scoped user token; leave empty for a service-account token. Forwarded to the same runs as `jira-token` |

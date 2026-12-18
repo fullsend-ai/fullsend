@@ -208,6 +208,13 @@ type resolveFlags struct {
 	maxResources int
 	treeFetcher  gitfetch.TreeFetchFunc // injected by tests; nil means use default
 	gitToken     string                 // injected by tests; empty means resolve from env
+
+	// checkDefaultBranchKillSwitch also reads kill_switch at the head of
+	// the default branch of GITHUB_REPOSITORY (#10393).
+	checkDefaultBranchKillSwitch bool
+	// defaultBranchClient builds the client for that read; injected by
+	// tests, nil means newConfiguredHostGitHubClient.
+	defaultBranchClient func(token string) *gh.LiveClient
 }
 
 // statusOpts holds the optional status notification parameters for a run.
@@ -506,6 +513,8 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab", "forgejo"); auto-detected from CI env vars when omitted`)
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "path to a normalized event JSON file for CEL overlay resolution (ADR 0088)")
 	cmd.Flags().BoolVar(&rFlags.offline, "offline", false, "reject network fetches; only use cached remote resources")
+	cmd.Flags().BoolVar(&rFlags.checkDefaultBranchKillSwitch, "check-default-branch-kill-switch", false, "GitHub only: also stop when kill_switch is on in .fullsend/ at the head of the default branch of $GITHUB_REPOSITORY, or when it cannot be read there")
+	cmd.MarkFlagsMutuallyExclusive("offline", "check-default-branch-kill-switch")
 	cmd.Flags().IntVar(&rFlags.maxDepth, "max-depth", resolve.DefaultMaxDepth, "maximum dependency depth for transitive resolution (0 disables)")
 	cmd.Flags().IntVar(&rFlags.maxResources, "max-resources", resolve.DefaultMaxResources, "maximum total remote resources per harness")
 	cmd.Flags().StringVar(&sOpts.runURL, "run-url", "", "URL of the CI/CD run for status comments")
@@ -714,6 +723,30 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			return rcErr
 		}
 		killSwitch = rc.perRepo != nil && rc.perRepo.IsKillSwitchActive()
+	}
+	// A switch merged after a job was queued is not in its checkout, so a
+	// shipped GitHub agent job also reads the default branch (#10393). A
+	// read that fails stops the run too, reported apart from a switch that
+	// is on.
+	if !killSwitch && rFlags.checkDefaultBranchKillSwitch {
+		if forgePlatform != repos.ForgeGitHub {
+			return fmt.Errorf("--check-default-branch-kill-switch reads the default branch through the GitHub API; this run's forge is %q", forgePlatform)
+		}
+		newClient := rFlags.defaultBranchClient
+		if newClient == nil {
+			newClient = newConfiguredHostGitHubClient
+		}
+		active, readErr := readDefaultBranchKillSwitch(ctx, composeGitToken, newClient)
+		if readErr != nil {
+			printer.StepFail("Could not read the kill switch from the default branch")
+			// A run cancelled during the read did not fail to read the
+			// switch, so it posts no failure comment.
+			if ctx.Err() == nil {
+				reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, readErr.Error(), "Kill switch read failure", printer)
+			}
+			return readErr
+		}
+		killSwitch = active
 	}
 	if killSwitch {
 		printer.StepFail("Kill switch is active — all agent dispatch halted")
