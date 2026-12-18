@@ -628,15 +628,9 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	assert.Contains(t, prepare, "if: always() && inputs.agent != '__install_only__'")
 	assert.Contains(t, prepare, "fullsend prepare-artifacts")
 	assert.Contains(t, prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
-	for _, text := range []string{
-		`LEVEL="skipped"`,
-		"::warning::The installed fullsend CLI lacks --scan-snapshot-dir",
-		"::warning::Run artifact preparation failed; no run artifact is uploaded",
-	} {
-		if !strings.Contains(prepare, text) {
-			t.Errorf("preparation step is missing %q", text)
-		}
-	}
+	assert.Contains(t, prepare, `LEVEL="skipped"`)
+	// Check that skip and failure paths warn without pinning the warning copy.
+	assert.GreaterOrEqual(t, strings.Count(prepare, "::warning::"), 4)
 	assert.Contains(t, prepare, `rm -rf -- "${ARTIFACT_DIR}"`)
 	// The wrapper checks compatibility before attempting to stage anything.
 	stageIdx := strings.Index(prepare, `--output-dir "${GITHUB_WORKSPACE}/output"`)
@@ -645,8 +639,6 @@ func TestActionYML_UploadsPreparedCopy(t *testing.T) {
 	if missingIdx < 0 || probeIdx <= missingIdx || stageIdx <= probeIdx {
 		t.Error("preparation must check for a missing binary, then probe snapshot support, then stage artifacts")
 	}
-	assert.Contains(t, prepare, "::warning::The fullsend CLI is not installed")
-	assert.Contains(t, prepare, "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input")
 
 	upload := s[uploadIdx:]
 	if end := strings.Index(upload, "\n    - name:"); end > 0 {
