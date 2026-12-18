@@ -85,6 +85,7 @@ type issuesFieldConfig struct {
 	fromURL     string
 	// fields are the raw --field values.
 	fields      []string
+	fieldFiles  []string
 	hidden      bool
 	token       string
 	fullsendDir string
@@ -173,6 +174,7 @@ name may itself contain colons.
 		},
 	}
 	addIssuesFieldFlags(cmd, &cfg, "field to read, as NAME or NAME:TYPE, where TYPE is string, number, date, or string/select (repeatable, required)")
+	_ = cmd.MarkFlagRequired("field")
 	return cmd
 }
 
@@ -193,6 +195,11 @@ and type, split at the last colon, so a name may contain colons but not
 "=". TYPE may be string/select to require a single select. The value is
 everything after the first "=", parsed according to the type. Quote the
 flag so the shell keeps spaces, e.g. --field "RICE Score:number=12.5".
+
+For Jira visible rich-text fields, use repeated --field-file FIELD_ID=PATH
+instead of --field. Each file contains one Atlassian Document Format (ADF)
+document. The native description and custom textarea fields can be
+replaced together in one request. On success prints {"updated":true}.
 
 Jira visible fields, GitHub issue fields, GitHub hidden fields, GitLab
 visible fields, and GitLab hidden fields are written in one request, so
@@ -217,7 +224,8 @@ project, whether refused by allowed_targets or by the tracker with HTTP
 			return runIssuesSetFields(cmd.Context(), &cfg)
 		},
 	}
-	addIssuesFieldFlags(cmd, &cfg, "field to write, as NAME:TYPE=VALUE, where TYPE is string, number, date, or string/select (repeatable, required)")
+	addIssuesFieldFlags(cmd, &cfg, "field to write, as NAME:TYPE=VALUE, where TYPE is string, number, date, or string/select (repeatable)")
+	cmd.Flags().StringArrayVar(&cfg.fieldFiles, "field-file", nil, "Jira only: replace a visible rich-text field from an ADF file, as FIELD_ID=PATH (repeatable)")
 	return cmd
 }
 
@@ -232,7 +240,6 @@ func addIssuesFieldFlags(cmd *cobra.Command, cfg *issuesFieldConfig, fieldUsage 
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
 	addFromURLFlag(cmd, &cfg.fromURL)
-	_ = cmd.MarkFlagRequired("field")
 }
 
 // parseGetFieldFlag parses a get-fields --field value, NAME, NAME:TYPE, or
@@ -313,8 +320,8 @@ func prepareIssuesField(cfg *issuesFieldConfig, authorizeTarget bool, parse func
 	if cfg.number <= 0 {
 		return t, fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
-	if len(cfg.fields) == 0 {
-		return t, fieldInvalid(fmt.Errorf("at least one --field is required: %w", tracker.ErrFieldInvalid))
+	if len(cfg.fields) == 0 && len(cfg.fieldFiles) == 0 {
+		return t, fieldInvalid(fmt.Errorf("required flag missing: pass --field or, for Jira rich-text writes, --field-file: %w", tracker.ErrFieldInvalid))
 	}
 	if err := parse(); err != nil {
 		return t, fieldInvalid(err)
@@ -491,7 +498,16 @@ func runIssuesGetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 
 func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	var assignments []tracker.FieldAssignment
+	var documents map[string]json.RawMessage
 	t, err := prepareIssuesField(cfg, true, func() error {
+		if len(cfg.fieldFiles) > 0 {
+			if cfg.hidden || len(cfg.fields) > 0 {
+				return fmt.Errorf("--field-file cannot be combined with --field or --hidden: %w", tracker.ErrFieldInvalid)
+			}
+			var err error
+			documents, err = readIssueFieldFiles(cfg.fieldFiles)
+			return err
+		}
 		for _, f := range cfg.fields {
 			a, err := parseSetFieldFlag(f, cfg.hidden)
 			if err != nil {
@@ -506,6 +522,9 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 	})
 	if err != nil {
 		return err
+	}
+	if documents != nil && t.trackerName != trackerJira {
+		return &issueOperationUnsupportedError{msg: "--field-file is only supported on Jira"}
 	}
 	fielder, err := issuesFielder(cfg, t)
 	if err != nil {
@@ -529,11 +548,48 @@ func runIssuesSetFields(ctx context.Context, cfg *issuesFieldConfig) error {
 		}
 		return checkForgeFieldTarget(t, issueProject)
 	}
+	if documents != nil {
+		client, ok := fielder.(*tracker.JiraClient)
+		if !ok {
+			return fieldsUnsupported(t.trackerName)
+		}
+		if err := client.SetIssueRichTextFields(ctx, t.project, cfg.number, documents, authorize); err != nil {
+			return issueFieldFailure("set", ref, t.trackerName, err)
+		}
+		w := cfg.testWriter
+		if w == nil {
+			w = os.Stdout
+		}
+		_, err := fmt.Fprintln(w, `{"updated":true}`)
+		return err
+	}
 	values, err := fielder.SetIssueFields(ctx, t.project, cfg.number, assignments, authorize)
 	if err != nil {
 		return issueFieldFailure("set", ref, t.trackerName, err)
 	}
 	return writeIssueFields(cfg.testWriter, values, true)
+}
+
+func readIssueFieldFiles(args []string) (map[string]json.RawMessage, error) {
+	const maxADFBytes = 1 << 20
+	docs := make(map[string]json.RawMessage, len(args))
+	for _, arg := range args {
+		id, path, ok := strings.Cut(arg, "=")
+		if !ok || id == "" || path == "" || docs[id] != nil {
+			return nil, fmt.Errorf("each --field-file must supply a distinct FIELD_ID=PATH: %w", tracker.ErrFieldInvalid)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("cannot open --field-file input: %w", tracker.ErrFieldInvalid)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxADFBytes+1))
+		_ = f.Close()
+		if err != nil || len(data) > maxADFBytes {
+			return nil, fmt.Errorf("cannot read --field-file input or it exceeds 1 MiB: %w", tracker.ErrFieldInvalid)
+		}
+		docs[id] = data
+	}
+	return docs, nil
 }
 
 // fieldInvalid wraps a validation error with FieldInvalidExitCode.

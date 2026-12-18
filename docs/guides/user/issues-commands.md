@@ -1186,6 +1186,21 @@ project.
 
 ## `fullsend issues get-fields` and `set-fields`
 
+To replace Jira rich-text fields without converting their contents, pass one
+`--field-file FIELD_ID=PATH` per field instead of `--field`. Each file must
+contain an Atlassian Document Format (ADF) document and be at most 1 MiB. Use
+`description` for the issue description or the `customfield_NNNNN` ID of an
+editable Jira textarea. All documents are sent in one edit; other fields
+are left alone. This replaces the named documents (it does not merge them).
+You cannot combine `--field-file` with `--field` or `--hidden`. On success,
+this mode prints `{"updated":true}`.
+
+```bash
+fullsend issues set-fields --from-url https://example.atlassian.net/browse/PROJ-42 \
+  --field-file customfield_10000=criteria.adf.json \
+  --field-file description=description.adf.json
+```
+
 Read or write typed fields of an issue, several fields in one call. Agents
 pass each field's name, type, and value; the CLI resolves the field IDs,
 the tracker's encoding, the connection, and the credentials. Agents do not

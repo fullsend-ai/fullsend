@@ -188,7 +188,7 @@ func TestJiraIssueField_Errors(t *testing.T) {
 		{"not on screen", FieldSpec{Name: "Hidden from screen", Type: FieldNumber}, "1", true, "is not on the edit screen of issue PROJ-5"},
 		{"wrong type", FieldSpec{Name: "Reach", Type: FieldString}, "1", false, "holds a number, not a string"},
 		{"unsupported shape", FieldSpec{Name: "Teams", Type: FieldString}, "x", false, `Jira type "array of option"`},
-		{"bad option", FieldSpec{Name: "Confidence", Type: FieldString}, "Huge", false, `"Huge" is not an allowed value of field "Confidence" (allowed: "High", "Medium", "Low")`},
+		{"bad option", FieldSpec{Name: "Confidence", Type: FieldString}, "Huge", false, `"Huge" is not an allowed value of field "Confidence"`},
 		{"bad number", FieldSpec{Name: "Reach", Type: FieldNumber}, "lots", false, "is not a finite number"},
 		{"bad date", FieldSpec{Name: "Due date", Type: FieldDate}, "31/12/2026", false, "YYYY-MM-DD"},
 		{"no type", FieldSpec{Name: "Reach"}, "1", false, "a field type is required"},

@@ -201,7 +201,7 @@ func (c *JiraClient) SetIssueFields(ctx context.Context, project string, number 
 				for j, o := range m.AllowedValues {
 					allowed[j] = fmt.Sprintf("%q", o.Value)
 				}
-				return nil, fmt.Errorf("%q is not an allowed value of field %q (allowed: %s): %w",
+				return nil, fmt.Errorf("%q is not an allowed value of field %q (expected one enabled exact match among: %s): %w",
 					parsed[i], name, strings.Join(allowed, ", "), ErrFieldInvalid)
 			}
 			encoded = map[string]string{"id": option.ID}
@@ -452,21 +452,26 @@ func storedJiraOptionID(raw json.RawMessage) string {
 // compared only when the stored value carries no ID.
 func jiraOptionAllowed(options []jira.FieldOption, storedID, value string) bool {
 	for _, o := range options {
-		if storedID != "" && o.ID == storedID || storedID == "" && o.Value == value {
+		if !o.Disabled && (storedID != "" && o.ID == storedID || storedID == "" && o.Value == value) {
 			return true
 		}
 	}
 	return false
 }
 
-// findJiraOption returns the option whose value is exactly value.
+// findJiraOption returns the unique enabled option whose value matches exactly.
 func findJiraOption(options []jira.FieldOption, value string) (jira.FieldOption, bool) {
+	var match jira.FieldOption
 	for _, o := range options {
-		if o.Value == value {
-			return o, true
+		if o.Disabled || o.Value != value {
+			continue
 		}
+		if match.ID != "" || o.ID == "" || strings.TrimSpace(o.ID) != o.ID {
+			return jira.FieldOption{}, false
+		}
+		match = o
 	}
-	return jira.FieldOption{}, false
+	return match, match.ID != ""
 }
 
 // getJiraHiddenFields reads hidden fields from their issue entity
