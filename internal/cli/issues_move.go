@@ -136,7 +136,8 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 	var number int
 	if trackerName == trackerJira {
 		if cfg.token != "" {
-			return fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable instead", jira.TokenEnvVar)
+			return fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable, or %s and %s, instead",
+				jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
 		}
 		sourceProject, number, err = parseJiraIssueRef(cfg.source)
 		if err != nil {

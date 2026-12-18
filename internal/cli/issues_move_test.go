@@ -473,6 +473,22 @@ func jiraMoveFixture(t *testing.T) (tracker.Client, *tracker.FakeJiraClient) {
 	return tc, fake
 }
 
+// assertJiraMoveNoWrites checks the contract of a Jira move that stops
+// before any write: no destination is created, the source stays open, and
+// no comments or comment or issue properties are written.
+func assertJiraMoveNoWrites(t *testing.T, fake *tracker.FakeJiraClient, sourceKey string) {
+	t.Helper()
+	assert.Empty(t, fake.CreatedIssues)
+	assert.Equal(t, "new", fake.Issues[sourceKey].Fields.Status.StatusCategory.Key)
+	assert.Empty(t, fake.Comments)
+	assert.Empty(t, fake.CommentProperties)
+	assert.Zero(t, fake.PropertyWrites)
+	if fake.FieldState != nil {
+		assert.Empty(t, fake.FieldState.Properties)
+		assert.Zero(t, fake.FieldState.PropertyWrites)
+	}
+}
+
 func TestRunIssuesMove_Jira(t *testing.T) {
 	tc, fake := jiraMoveFixture(t)
 	var buf bytes.Buffer
@@ -527,7 +543,7 @@ func TestRunIssuesMove_JiraDryRun(t *testing.T) {
 		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
 	}
 	require.NoError(t, runIssuesMove(context.Background(), cfg))
-	assert.Empty(t, fake.CreatedIssues)
+	assertJiraMoveNoWrites(t, fake, "PROJ-42")
 	var raw map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &raw))
 	assert.Equal(t, true, raw["dry_run"])
@@ -549,7 +565,7 @@ func TestRunIssuesMove_JiraDeniedDestination(t *testing.T) {
 	}
 	err := runIssuesMove(context.Background(), cfg)
 	assertIssueTargetDenied(t, err)
-	assert.Empty(t, fake.CreatedIssues)
+	assertJiraMoveNoWrites(t, fake, "PROJ-42")
 }
 
 func TestRunIssuesMove_JiraSameProject(t *testing.T) {
@@ -582,6 +598,9 @@ func TestRunIssuesMove_JiraTokenRejected(t *testing.T) {
 	err := runIssuesMove(context.Background(), cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--token is not supported with --tracker jira")
+	for _, name := range []string{jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar} {
+		assert.Contains(t, err.Error(), name)
+	}
 	assert.Empty(t, fake.CreatedIssues)
 }
 
@@ -601,59 +620,40 @@ func TestRunIssuesMove_JiraForbiddenIsDenied(t *testing.T) {
 	assert.ErrorIs(t, err, forge.ErrForbidden)
 }
 
-// jiraMoveReadClient refuses the source GetIssue that
-// checkJiraIssueCurrentProject runs before any write. FakeJiraClient.GetIssue
-// can only fail as not-found, so this wrapper is the seam that reaches the
-// 403-to-jiraReadRefused branch (exit 12) and the 404-stays-ordinary converse.
-type jiraMoveReadClient struct {
-	*tracker.JiraClient
-	err error
-}
-
-func (c jiraMoveReadClient) GetIssue(context.Context, string, int) (*tracker.Issue, error) {
-	return nil, c.err
-}
-
+// The source GetIssue that checkJiraIssueCurrentProject runs before any
+// write fails through FakeJiraClient.GetIssueError: a 403 maps to
+// jiraReadRefused (exit 12), and a 404 stays an ordinary failure.
 func TestRunIssuesMove_JiraReadForbiddenIsDenied(t *testing.T) {
 	tc, fake := jiraMoveFixture(t)
+	fake.GetIssueError = fmt.Errorf("get issue PROJ-42: jira api: 403: %w", forge.ErrForbidden)
 	cfg := &issuesMoveConfig{
-		trackerName: trackerJira,
-		source:      "PROJ-42",
-		target:      "OPS",
-		testClient: jiraMoveReadClient{
-			JiraClient: tc.(*tracker.JiraClient),
-			err:        fmt.Errorf("read: jira api: 403: %w", forge.ErrForbidden),
-		},
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		testClient:       tc,
 		testWriter:       &bytes.Buffer{},
 		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
 	}
 	err := runIssuesMove(context.Background(), cfg)
 	assertJiraReadDenied(t, err, "Jira refused to read issue PROJ-42")
-	assert.Empty(t, fake.CreatedIssues)
-	assert.Equal(t, "new", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
-	comments, cerr := fake.ListComments(context.Background(), "PROJ-42")
-	require.NoError(t, cerr)
-	assert.Empty(t, comments)
+	assertJiraMoveNoWrites(t, fake, "PROJ-42")
 }
 
 func TestRunIssuesMove_JiraReadNotFoundIsOrdinary(t *testing.T) {
 	tc, fake := jiraMoveFixture(t)
+	fake.GetIssueError = fmt.Errorf("get issue PROJ-42: jira api: 404: %w", forge.ErrNotFound)
 	cfg := &issuesMoveConfig{
-		trackerName: trackerJira,
-		source:      "PROJ-42",
-		target:      "OPS",
-		testClient: jiraMoveReadClient{
-			JiraClient: tc.(*tracker.JiraClient),
-			err:        fmt.Errorf("read: jira api: 404: %w", forge.ErrNotFound),
-		},
+		trackerName:      trackerJira,
+		source:           "PROJ-42",
+		target:           "OPS",
+		testClient:       tc,
 		testWriter:       &bytes.Buffer{},
 		testConfigReader: parseTestConfig(t, jiraConnectionsConfig),
 	}
 	err := runIssuesMove(context.Background(), cfg)
 	assertOrdinaryFailure(t, err)
 	assert.ErrorIs(t, err, forge.ErrNotFound)
-	assert.Empty(t, fake.CreatedIssues)
-	assert.Equal(t, "new", fake.Issues["PROJ-42"].Fields.Status.StatusCategory.Key)
+	assertJiraMoveNoWrites(t, fake, "PROJ-42")
 }
 
 func TestRunIssuesMove_JiraInvalidSourceProject(t *testing.T) {
