@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -135,7 +136,7 @@ func newDefaultBranchFixture(t *testing.T, api *defaultBranchAPI) *defaultBranch
 	return &defaultBranchFixture{api: api, url: srv.URL}
 }
 
-func (f *defaultBranchFixture) client(token string) *gh.LiveClient {
+func (f *defaultBranchFixture) client(token string) forge.Client {
 	f.mu.Lock()
 	f.tokens = append(f.tokens, token)
 	f.mu.Unlock()

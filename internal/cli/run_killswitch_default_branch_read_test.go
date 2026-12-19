@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
@@ -32,4 +33,20 @@ func TestRunAgent_DefaultBranchKillSwitchReadFailureRedacted(t *testing.T) {
 	require.Len(t, comments, 1, "output: %s", buf.String())
 	assert.Contains(t, comments[0].Body, "GITHUB_REPOSITORY")
 	assert.NotContains(t, comments[0].Body, secret)
+}
+
+// TestReadDefaultBranchKillSwitch_NeedsWholeFileReads: a forge client that
+// cannot read a file in full fails the read. Falling back to
+// GetFileContentAtRef would read a config.yaml over 1 MiB on GitHub as
+// empty, and so the switch as off.
+func TestReadDefaultBranchKillSwitch_NeedsWholeFileReads(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", defaultBranchTestRepo)
+	t.Setenv("GITHUB_SERVER_URL", "")
+	t.Setenv("GITHUB_API_URL", "")
+
+	active, err := readDefaultBranchKillSwitch(context.Background(), defaultBranchJobToken,
+		func(string) forge.Client { return forge.NewFakeClient() })
+	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
+	assert.Contains(t, err.Error(), "cannot read a file in full")
+	assert.False(t, active)
 }

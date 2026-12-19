@@ -214,7 +214,7 @@ type resolveFlags struct {
 	checkDefaultBranchKillSwitch bool
 	// defaultBranchClient builds the client for that read; injected by
 	// tests, nil means newConfiguredHostGitHubClient.
-	defaultBranchClient func(token string) *gh.LiveClient
+	defaultBranchClient func(token string) forge.Client
 }
 
 // statusOpts holds the optional status notification parameters for a run.
@@ -734,7 +734,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 		newClient := rFlags.defaultBranchClient
 		if newClient == nil {
-			newClient = newConfiguredHostGitHubClient
+			newClient = func(token string) forge.Client { return newConfiguredHostGitHubClient(token) }
 		}
 		active, readErr := readDefaultBranchKillSwitch(ctx, composeGitToken, newClient)
 		if readErr != nil {
@@ -9480,8 +9480,9 @@ func withAgentsRepoHostAllowed(policy fetch.FetchPolicy, forgeClient forge.Clien
 
 // rawFileContentReader is implemented by forge clients that can read a
 // file in full through the contents API's raw media type
-// (gh.LiveClient.GetRawFileContentAtRef). It is kept local to the
-// agents-repo host path rather than added to forge.Client.
+// (gh.LiveClient.GetRawFileContentAtRef). It is kept local to this package,
+// for the agents-repo host path and the default-branch kill switch read,
+// rather than added to forge.Client.
 type rawFileContentReader interface {
 	GetRawFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 }

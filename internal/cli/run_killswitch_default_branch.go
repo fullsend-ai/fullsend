@@ -10,7 +10,6 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
-	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 )
 
 // errDefaultBranchKillSwitchUnreadable marks a run that
@@ -33,10 +32,10 @@ const (
 
 // readDefaultBranchKillSwitch reports whether kill_switch is on in
 // .fullsend/config.yaml over .fullsend/config.base.yaml at the head of the
-// default branch of GITHUB_REPOSITORY, read with token through the client
-// newClient builds. Any failure, including a repository with neither file
-// there, is an error wrapping errDefaultBranchKillSwitchUnreadable.
-func readDefaultBranchKillSwitch(ctx context.Context, token string, newClient func(token string) *gh.LiveClient) (bool, error) {
+// default branch of GITHUB_REPOSITORY, read with token through the forge
+// client newClient builds. Any failure, including a repository with neither
+// file there, is an error wrapping errDefaultBranchKillSwitchUnreadable.
+func readDefaultBranchKillSwitch(ctx context.Context, token string, newClient func(token string) forge.Client) (bool, error) {
 	active, err := defaultBranchKillSwitch(ctx, token, newClient)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errDefaultBranchKillSwitchUnreadable, err)
@@ -48,7 +47,7 @@ func readDefaultBranchKillSwitch(ctx context.Context, token string, newClient fu
 // files are read at the commit the branch ref resolves to, so they come
 // from the same commit. The ref lookup needs contents read, so a file that
 // is then not found is absent, not hidden from the token.
-func defaultBranchKillSwitch(ctx context.Context, token string, newClient func(token string) *gh.LiveClient) (bool, error) {
+func defaultBranchKillSwitch(ctx context.Context, token string, newClient func(token string) forge.Client) (bool, error) {
 	repo := os.Getenv("GITHUB_REPOSITORY")
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
@@ -63,6 +62,14 @@ func defaultBranchKillSwitch(ctx context.Context, token string, newClient func(t
 	ctx, cancel := context.WithTimeout(ctx, defaultBranchKillSwitchTimeout)
 	defer cancel()
 	client := newClient(token)
+	// The files are read in full with the raw media type, kept off
+	// forge.Client as in readAgentsRepoFileAtRef. There is no fallback to
+	// GetFileContentAtRef: on GitHub it reads a file over 1 MiB as empty,
+	// which would read the switch as off.
+	raw, ok := client.(rawFileContentReader)
+	if !ok {
+		return false, fmt.Errorf("%T cannot read a file in full", client)
+	}
 	info, err := client.GetRepo(ctx, owner, name)
 	if err != nil {
 		return false, err
@@ -75,11 +82,11 @@ func defaultBranchKillSwitch(ctx context.Context, token string, newClient func(t
 	if err != nil {
 		return false, fmt.Errorf("resolve branch %q: %w", branch, err)
 	}
-	overlay, haveOverlay, err := readConfigFileAtCommit(ctx, client, owner, name, defaultBranchOverlayConfig, sha)
+	overlay, haveOverlay, err := readConfigFileAtCommit(ctx, raw, owner, name, defaultBranchOverlayConfig, sha)
 	if err != nil {
 		return false, err
 	}
-	base, haveBase, err := readConfigFileAtCommit(ctx, client, owner, name, defaultBranchBaseConfig, sha)
+	base, haveBase, err := readConfigFileAtCommit(ctx, raw, owner, name, defaultBranchBaseConfig, sha)
 	if err != nil {
 		return false, err
 	}
@@ -93,7 +100,7 @@ func defaultBranchKillSwitch(ctx context.Context, token string, newClient func(t
 // readConfigFileAtCommit reads path at sha in full (the raw media type, so
 // a file over the contents API's 1 MiB JSON limit is not read as empty).
 // found is false only when the file is not there.
-func readConfigFileAtCommit(ctx context.Context, client *gh.LiveClient, owner, repo, path, sha string) (data []byte, found bool, err error) {
+func readConfigFileAtCommit(ctx context.Context, client rawFileContentReader, owner, repo, path, sha string) (data []byte, found bool, err error) {
 	data, err = client.GetRawFileContentAtRef(ctx, owner, repo, path, sha)
 	if errors.Is(err, forge.ErrNotFound) {
 		return nil, false, nil
