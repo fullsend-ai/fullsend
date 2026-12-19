@@ -610,6 +610,62 @@ func TestMergeManaged_ModelsOntoEmptyParentAndNilWriter(t *testing.T) {
 
 func boolPtr(v bool) *bool { return &v }
 
+func TestMergeManaged_ResolveFixedThreads(t *testing.T) {
+	// 1. Child override: child true overrides parent false
+	parent := &perRepoConfig{
+		ResolveFixedThreads: boolPtr(false),
+		parent:              &perRepoDefaults{},
+	}
+	child := &perRepoConfig{
+		ResolveFixedThreads: boolPtr(true),
+		parent:              &perRepoDefaults{},
+	}
+	merged := MergeManaged(parent, child)
+	require.NotNil(t, merged)
+	mergedCfg, ok := merged.(*perRepoConfig)
+	require.True(t, ok)
+	require.NotNil(t, mergedCfg.ResolveFixedThreads)
+	assert.True(t, *mergedCfg.ResolveFixedThreads)
+	assert.True(t, merged.ConfigResolveFixedThreads())
+
+	// 2. Child nil preserves parent value
+	childNil := &perRepoConfig{
+		parent: &perRepoDefaults{},
+	}
+	mergedInherited := MergeManaged(parent, childNil)
+	require.NotNil(t, mergedInherited)
+	mergedInheritedCfg, ok := mergedInherited.(*perRepoConfig)
+	require.True(t, ok)
+	require.NotNil(t, mergedInheritedCfg.ResolveFixedThreads)
+	assert.False(t, *mergedInheritedCfg.ResolveFixedThreads)
+	assert.False(t, mergedInherited.ConfigResolveFixedThreads())
+
+	// 3. Both nil falls through to code default false
+	parentNil := &perRepoConfig{
+		parent: &perRepoDefaults{},
+	}
+	mergedDefault := MergeManaged(parentNil, childNil)
+	require.NotNil(t, mergedDefault)
+	mergedDefaultCfg, ok := mergedDefault.(*perRepoConfig)
+	require.True(t, ok)
+	assert.Nil(t, mergedDefaultCfg.ResolveFixedThreads)
+	assert.False(t, mergedDefault.ConfigResolveFixedThreads())
+}
+
+func TestClonePerRepo_ResolveFixedThreadsDeepCopied(t *testing.T) {
+	src := &perRepoConfig{
+		ResolveFixedThreads: boolPtr(true),
+	}
+	cloned := clonePerRepo(src)
+	require.NotNil(t, cloned)
+	require.NotNil(t, cloned.ResolveFixedThreads)
+	assert.True(t, *cloned.ResolveFixedThreads)
+
+	// Mutating source pointer must not mutate cloned value
+	*src.ResolveFixedThreads = false
+	assert.True(t, *cloned.ResolveFixedThreads, "clonePerRepo must deep-copy ResolveFixedThreads pointer")
+}
+
 func TestManagedConfig_MarshalOmitsUnset(t *testing.T) {
 	type wrap struct {
 		Config ManagedConfig `yaml:"config,omitempty"`

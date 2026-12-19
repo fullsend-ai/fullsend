@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,6 +80,64 @@ func TestParseReviewResult_Findings(t *testing.T) {
 	assert.Equal(t, "low", result.Findings[0].Severity)
 	assert.True(t, result.Findings[0].Actionable)
 	assert.EqualValues(t, "f_abc123", result.Findings[0].ID)
+}
+
+func TestParseReviewResult_DispositionsWireJSON(t *testing.T) {
+	input := `{
+		"body": "Review body",
+		"action": "comment",
+		"head_sha": "abc1234567890abcdef1234567890abcdef123456",
+		"dispositions": [
+			{
+				"id": "f_fixed1",
+				"status": "resolved_by_change",
+				"rationale": "Bug was fixed in commit xyz",
+				"evidence": "verified line is removed"
+			},
+			{
+				"id": "f_open1",
+				"status": "open",
+				"rationale": "still reproducible"
+			},
+			{
+				"id": "f_rec1",
+				"status": "reclassified",
+				"rationale": "downgraded to minor",
+				"evidence": "perf impact is negligible"
+			},
+			{
+				"id": "f_dismissed1",
+				"status": "dismissed_by_human",
+				"rationale": "accepted risk per issue #123"
+			}
+		]
+	}`
+	result, err := parseReviewResult(input)
+	require.NoError(t, err)
+	assert.Equal(t, "Review body", result.Body)
+	assert.Equal(t, "comment", result.Action)
+	assert.Equal(t, "abc1234567890abcdef1234567890abcdef123456", result.HeadSHA)
+	require.Len(t, result.Dispositions, 4)
+
+	assert.Equal(t, "f_fixed1", result.Dispositions[0].ID)
+	assert.Equal(t, "resolved_by_change", result.Dispositions[0].Status)
+	assert.Equal(t, "Bug was fixed in commit xyz", result.Dispositions[0].Rationale)
+	assert.Equal(t, "verified line is removed", result.Dispositions[0].Evidence)
+
+	assert.Equal(t, "f_open1", result.Dispositions[1].ID)
+	assert.Equal(t, "open", result.Dispositions[1].Status)
+	assert.Equal(t, "still reproducible", result.Dispositions[1].Rationale)
+	assert.Empty(t, result.Dispositions[1].Evidence)
+
+	assert.Equal(t, "f_rec1", result.Dispositions[2].ID)
+	assert.Equal(t, "reclassified", result.Dispositions[2].Status)
+	assert.Equal(t, "downgraded to minor", result.Dispositions[2].Rationale)
+	assert.Equal(t, "perf impact is negligible", result.Dispositions[2].Evidence)
+
+	assert.Equal(t, "f_dismissed1", result.Dispositions[3].ID)
+	assert.Equal(t, "dismissed_by_human", result.Dispositions[3].Status)
+	assert.Equal(t, "accepted risk per issue #123", result.Dispositions[3].Rationale)
+	assert.Empty(t, result.Dispositions[3].Evidence)
 }
 
 func TestParseReviewResult_NonStringIDIgnored(t *testing.T) {
@@ -254,7 +313,7 @@ func TestPostReviewContent_FormalReviewFailureDoesNotFailCommand(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.NoError(t, err, "sticky comment success must not fail the command when formal review fails")
 
 	comments := fc.IssueComments["o/r/1"]
@@ -275,7 +334,7 @@ func TestPostReviewContent_RequestChangesFormalReviewFailureDoesNotFailCommand(t
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Please fix these issues", Action: "request-changes"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -294,7 +353,7 @@ func TestPostReviewContent_StickyFailureStillFails(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating comment")
 	assert.Empty(t, fc.CreatedReviews)
@@ -309,7 +368,7 @@ func TestPostReviewContent_SuccessSubmitsFormalReview(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -337,7 +396,7 @@ func TestPostReviewContent_MinimizesEarlierReviewComments(t *testing.T) {
 
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good now", Action: "comment"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 
 	require.Len(t, fc.MinimizedComments, 1)
@@ -526,7 +585,7 @@ func TestPostReviewContent_IncludesDiffHashMarker(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.NoError(t, err)
 	// An approve run leaves exactly one review-agent comment: the review
 	// body is posted once, and the deduplication markers are added to
@@ -568,7 +627,7 @@ Earlier review
 
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 
 	// The prior comment stands exactly as it was (nothing is folded into
@@ -593,14 +652,14 @@ func TestPostReviewContent_PublishesDiffHashOnlyAfterApproval(t *testing.T) {
 	}
 
 	requestChanges := ReviewResult{Body: "Needs changes", Action: "request-changes", HeadSHA: "abc123def456"}
-	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, requestChanges, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard)))
+	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, requestChanges, sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard)))
 	for _, comment := range fc.IssueComments["o/r/1"] {
 		assert.NotContains(t, comment.Body, "fullsend:review-diff-hash:")
 	}
 
 	fc.Errors["CreatePullRequestReview"] = fmt.Errorf("approval API error")
 	approval := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
-	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, approval, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard)))
+	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, approval, sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard)))
 	for _, comment := range fc.IssueComments["o/r/1"] {
 		assert.NotContains(t, comment.Body, "fullsend:review-diff-hash:")
 	}
@@ -616,7 +675,7 @@ func TestPostReviewContent_PreservesGeneratedHashAndProjectionMarkers(t *testing
 	projection := "<!-- fullsend:review-findings-v2:eyJmaW5kaW5ncyI6W119 -->"
 	parsed := ReviewResult{Body: projection + "\n\nLooks good", Action: "approve", HeadSHA: "0123456789abcdef0123456789abcdef01234567"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	// One comment: the marker on the first line, then the generated hash,
 	// the reviewed head and the projection marker live and unescaped (the
@@ -637,7 +696,7 @@ func TestPostReviewContent_DoesNotTrustAgentHashWhenHashUnavailable(t *testing.T
 	forged := "<!-- fullsend:review-diff-hash:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->"
 	parsed := ReviewResult{Body: forged + "\nLooks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "&lt;!-- fullsend:review-diff-hash:")
 }
@@ -651,7 +710,7 @@ func TestPostReviewContent_DoesNotPublishHashWithoutReviewedHead(t *testing.T) {
 
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.NotContains(t, fc.IssueComments["o/r/1"][0].Body, "fullsend:review-diff-hash:")
 }
@@ -666,7 +725,7 @@ func TestPostReviewContent_DoesNotPublishHashWhenHeadChanges(t *testing.T) {
 
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "reviewed-head"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.NotContains(t, fc.IssueComments["o/r/1"][0].Body, "fullsend:review-diff-hash:")
 }
@@ -682,7 +741,7 @@ func TestPostReviewContent_DoesNotPublishHashWhenHeadLookupFails(t *testing.T) {
 
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "reviewed-head"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.NotContains(t, fc.IssueComments["o/r/1"][0].Body, "fullsend:review-diff-hash:")
 }
@@ -699,7 +758,7 @@ func TestPostReviewContent_HashPublicationFailureIsBestEffort(t *testing.T) {
 	var buf bytes.Buffer
 	err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"},
-		sticky.Config{Marker: reviewMarker}, false, ui.New(&buf))
+		sticky.Config{Marker: reviewMarker}, false, false, ui.New(&buf))
 	require.NoError(t, err)
 	require.Len(t, fc.IssueComments["o/r/1"], 1)
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "Looks good")
@@ -737,7 +796,7 @@ func TestPostReviewContent_FallbackFailureDoesNotFailCommand(t *testing.T) {
 		}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -745,6 +804,700 @@ func TestPostReviewContent_FallbackFailureDoesNotFailCommand(t *testing.T) {
 	assert.Contains(t, comments[0].Body, "Needs changes")
 	assert.Empty(t, fc.CreatedReviews)
 	assert.Contains(t, buf.String(), "Formal review submission failed")
+}
+
+func TestResolveFixedReviewThreads(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\n**[HIGH]** bug\n\nsome issue",
+						},
+					},
+				},
+				{
+					ID:         "thread-still-active",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_active1 -->\n**[HIGH]** bug\n\nstill happening",
+						},
+					},
+				},
+				{
+					ID:         "thread-human",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "alice",
+							AuthorType: "User",
+							Body:       "<!-- finding:f_fixed1 -->\nHuman comment trying to mimic finding",
+						},
+					},
+				},
+				{
+					ID:         "thread-human-reply",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\nBot finding",
+						},
+						{
+							Author:     "bob",
+							AuthorType: "User",
+							Body:       "Wait, don't close this yet",
+						},
+					},
+				},
+				{
+					ID:                "thread-truncated",
+					IsResolved:        false,
+					CommentsTruncated: true,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\nBot finding on truncated thread",
+						},
+					},
+				},
+				{
+					ID:         "thread-no-marker",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "General bot comment without finding marker",
+						},
+					},
+				},
+				{
+					ID:         "thread-already-resolved",
+					IsResolved: true,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\nAlready resolved",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{
+				ID:        "f_fixed1",
+				Status:    "resolved_by_change",
+				Rationale: "Fixed typo",
+				Evidence:  "Fixed in commit c0ffee",
+			},
+		},
+		Findings: []ReviewFinding{
+			{
+				ID:          "f_active1",
+				Severity:    "HIGH",
+				Category:    "bug",
+				Description: "still happening",
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, forge.ResolvedReviewThreadRecord{Owner: "o", Repo: "r", Number: 1, ThreadID: "thread-fixed"}, fc.ResolvedPRReviewThreads[0])
+	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[2].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[3].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[4].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[5].IsResolved)
+	assert.Contains(t, buf.String(), "Resolved 1 fixed review thread(s)")
+}
+
+func TestResolveFixedReviewThreads_NegativeDispositions(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-1",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_invalid -->\nFinding 1",
+						},
+					},
+				},
+				{
+					ID:         "thread-2",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_dismissed -->\nFinding 2",
+						},
+					},
+				},
+				{
+					ID:         "thread-3",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_norationale -->\nFinding 3",
+						},
+					},
+				},
+				{
+					ID:         "thread-4",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_noevidence -->\nFinding 4",
+						},
+					},
+				},
+				{
+					ID:         "thread-5",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_reclassified -->\nFinding 5",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{
+				ID:        "f-invalid", // non-matching regex
+				Status:    "resolved_by_change",
+				Rationale: "fixed",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_dismissed",
+				Status:    "dismissed_by_human",
+				Rationale: "dismissed by team lead",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_norationale",
+				Status:    "resolved_by_change",
+				Rationale: "   ",
+				Evidence:  "evidence",
+			},
+			{
+				ID:        "f_noevidence",
+				Status:    "resolved_by_change",
+				Rationale: "rationale",
+				Evidence:  "",
+			},
+			{
+				ID:        "f_reclassified",
+				Status:    "reclassified",
+				Rationale: "reclassified to warning",
+				Evidence:  "evidence",
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads, "no thread should be resolved for negative disposition cases")
+	for i, thread := range fc.PRReviewThreads["o/r/1"].Threads {
+		assert.False(t, thread.IsResolved, "thread %d (%s) should remain unresolved", i, thread.ID)
+	}
+}
+
+func TestResolveFixedReviewThreads_Dispositions(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_disp1 -->\n**[HIGH]** bug",
+						},
+					},
+				},
+				{
+					ID:         "thread-open",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_disp2 -->\n**[MED]** style",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_disp1", Status: "resolved_by_change", Rationale: "fixed bug", Evidence: "commit c0ffee"},
+			{ID: "f_disp2", Status: "open", Rationale: "pending", Evidence: "still broken"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, "thread-fixed", fc.ResolvedPRReviewThreads[0].ThreadID)
+}
+
+func TestResolveFixedReviewThreads_EmptyHeadSHA(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\n**[HIGH]** bug",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "", // missing head SHA
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+}
+
+func TestResolveFixedReviewThreads_NoResolvedFindings(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors["ListPullRequestReviewThreads"] = errors.New("should not be called")
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+}
+
+func TestResolveFixedReviewThreads_DryRun(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors["ListPullRequestReviewThreads"] = errors.New("must not list threads on dry run")
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, true, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.NotContains(t, buf.String(), "must not list threads")
+}
+
+func TestResolveFixedReviewThreads_ErrNotSupported(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors["ListPullRequestReviewThreads"] = forge.ErrNotSupported
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.NotContains(t, buf.String(), "Failed to list review threads")
+}
+
+func TestResolveFixedReviewThreads_ListGenericError(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.Errors["ListPullRequestReviewThreads"] = errors.New("rate limit exceeded")
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.Contains(t, buf.String(), "Failed to list review threads for resolution check: rate limit exceeded")
+}
+
+func TestResolveFixedReviewThreads_EmptyComments(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-empty-comments",
+					IsResolved: false,
+					Comments:   []forge.ReviewThreadComment{},
+				},
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\nFixed finding",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, "thread-fixed", fc.ResolvedPRReviewThreads[0].ThreadID)
+	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+}
+
+func TestResolveFixedReviewThreads_ErrorsLoggedWithoutFailing(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed1 -->\n**[HIGH]** bug",
+						},
+					},
+				},
+			},
+		},
+	}
+	fc.Errors["ResolvePullRequestReviewThread"] = errors.New("network error")
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_fixed1", Status: "resolved_by_change", Rationale: "fixed", Evidence: "commit c0ffee"},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Contains(t, buf.String(), "Failed to resolve review thread thread-fixed")
+}
+
+func TestResolveFixedReviewThreads_StillReportedFindingNotResolved(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-fixed",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_fixed -->\nFixed finding",
+						},
+					},
+				},
+				{
+					ID:         "thread-still-present",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_stillpresent -->\nStill present finding",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{
+				ID:        "f_fixed",
+				Status:    "resolved_by_change",
+				Rationale: "resolved",
+				Evidence:  "fixed in commit",
+			},
+			{
+				ID:        "f_stillpresent",
+				Status:    "resolved_by_change",
+				Rationale: "thought it was resolved",
+				Evidence:  "evidence",
+			},
+		},
+		Findings: []ReviewFinding{
+			{
+				ID:          "f_stillpresent",
+				Severity:    "HIGH",
+				Category:    "bug",
+				Description: "still happening",
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, "thread-fixed", fc.ResolvedPRReviewThreads[0].ThreadID)
+	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
+	assert.Contains(t, buf.String(), "Resolved 1 fixed review thread(s)")
+}
+
+func TestResolveFixedReviewThreads_MissingRationaleOrEvidence(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-1",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_norat -->\nNo rationale",
+						},
+					},
+				},
+				{
+					ID:         "thread-2",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_noevid -->\nNo evidence",
+						},
+					},
+				},
+				{
+					ID:         "thread-3",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_whitesp -->\nWhitespace only",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	parsed := ReviewResult{
+		HeadSHA: "c0ffee",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_norat", Status: "resolved_by_change", Rationale: "", Evidence: "evidence"},
+			{ID: "f_noevid", Status: "resolved_by_change", Rationale: "rationale", Evidence: ""},
+			{ID: "f_whitesp", Status: "resolved_by_change", Rationale: "   ", Evidence: "   "},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	resolveFixedReviewThreads(context.Background(), fc, "o", "r", 1, parsed, false, printer)
+
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[1].IsResolved)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[2].IsResolved)
+}
+
+func TestPostReviewContent_ResolvesFixedThreads(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.AuthenticatedUser = "bot"
+	fc.PRReviewThreads = map[string]forge.ReviewThreadPage{
+		"o/r/1": {
+			Threads: []forge.ReviewThread{
+				{
+					ID:         "thread-1",
+					IsResolved: false,
+					Comments: []forge.ReviewThreadComment{
+						{
+							Author:     "bot",
+							AuthorType: "Bot",
+							Body:       "<!-- finding:f_prior -->\n**[MED]** style\n\nfix me",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	printer := ui.New(&buf)
+	cfg := sticky.Config{Marker: reviewMarker}
+	parsed := ReviewResult{
+		Body:    "LGTM now",
+		Action:  "approve",
+		HeadSHA: "abc123def456",
+		Dispositions: []ReviewDisposition{
+			{ID: "f_prior", Status: "resolved_by_change", Rationale: "addressed in patch", Evidence: "see diff"},
+		},
+	}
+
+	// resolveFixed = false (default) -> threads should not be resolved
+	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, printer)
+	require.NoError(t, err)
+	assert.Empty(t, fc.ResolvedPRReviewThreads)
+	assert.False(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+
+	// resolveFixed = true -> threads should be resolved
+	err = postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, true, false, printer)
+	require.NoError(t, err)
+
+	require.Len(t, fc.ResolvedPRReviewThreads, 1)
+	assert.Equal(t, "thread-1", fc.ResolvedPRReviewThreads[0].ThreadID)
+	assert.True(t, fc.PRReviewThreads["o/r/1"].Threads[0].IsResolved)
+	assert.Contains(t, buf.String(), "Resolved 1 fixed review thread(s)")
+}
+
+func TestResolveFixedThreadsConfig(t *testing.T) {
+	tr := true
+	f := false
+
+	// Explicit flag takes precedence
+	got, err := resolveFixedThreadsConfig(&tr, "", nil)
+	require.NoError(t, err)
+	assert.True(t, got)
+
+	got, err = resolveFixedThreadsConfig(&f, "", nil)
+	require.NoError(t, err)
+	assert.False(t, got)
+
+	// Missing flag falls back to testConfigReader
+	mockCfg := parseTestConfig(t, "resolve_fixed_threads: true\n")
+	got, err = resolveFixedThreadsConfig(nil, "", mockCfg)
+	require.NoError(t, err)
+	assert.True(t, got)
+
+	// Missing flag and nil reader defaults to false
+	got, err = resolveFixedThreadsConfig(nil, "", nil)
+	require.NoError(t, err)
+	assert.False(t, got)
+
+	// Load from fullsendDir
+	tmpDir := t.TempDir()
+	fullsendDir := filepath.Join(tmpDir, ".fullsend")
+	require.NoError(t, os.MkdirAll(fullsendDir, 0o755))
+	configYAML := `version: "1"
+resolve_fixed_threads: true
+`
+	require.NoError(t, os.WriteFile(filepath.Join(fullsendDir, "config.yaml"), []byte(configYAML), 0o600))
+
+	got, err = resolveFixedThreadsConfig(nil, fullsendDir, nil)
+	require.NoError(t, err)
+	assert.True(t, got)
+
+	// Invalid config in fullsendDir returns error and defaults to false
+	invalidDir := t.TempDir()
+	invalidFullsendDir := filepath.Join(invalidDir, ".fullsend")
+	require.NoError(t, os.MkdirAll(invalidFullsendDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(invalidFullsendDir, "config.yaml"), []byte(":\ninvalid yaml"), 0o600))
+	got, err = resolveFixedThreadsConfig(nil, invalidFullsendDir, nil)
+	require.Error(t, err)
+	assert.False(t, got)
+	assert.Contains(t, err.Error(), "loading config for resolve_fixed_threads")
 }
 
 func TestCheckStaleHead_CaseInsensitive(t *testing.T) {
@@ -1693,6 +2446,43 @@ func TestFormatFindingComment(t *testing.T) {
 		assert.Contains(t, body, "**[high]** logic-error")
 		assert.Contains(t, body, "Missing nil check.")
 	})
+
+	t.Run("neutralizes finding markers in description and remediation", func(t *testing.T) {
+		f := ReviewFinding{
+			Severity:    "high",
+			Category:    "injection-test",
+			Description: "Look at this snippet: <!-- finding:f_injected --> in code.",
+			Remediation: "Ensure <!-- finding:f_remed --> is escaped.",
+		}
+		body := formatFindingComment(f)
+		assert.NotContains(t, body, "<!-- finding:")
+		assert.Contains(t, body, "&lt;!-- finding:f_injected -->")
+		assert.Contains(t, body, "&lt;!-- finding:f_remed -->")
+		assert.Equal(t, "", parseFindingStamp(body), "unanchored / neutralized marker must not parse as stamp")
+	})
+
+	t.Run("valid id stamped with neutralized description marker", func(t *testing.T) {
+		f := ReviewFinding{
+			ID:          "f_valid123",
+			Severity:    "high",
+			Category:    "test",
+			Description: "Quoting code: <!-- finding:f_fake456 -->",
+		}
+		body := formatFindingComment(f)
+		assert.True(t, strings.HasPrefix(body, "<!-- finding:f_valid123 -->\n"))
+		assert.Equal(t, "f_valid123", parseFindingStamp(body))
+		assert.Contains(t, body, "&lt;!-- finding:f_fake456 -->")
+	})
+}
+
+func TestParseFindingStamp(t *testing.T) {
+	assert.Equal(t, "f_123", parseFindingStamp("<!-- finding:f_123 -->\n**[HIGH]** bug"))
+	assert.Equal(t, "f_123", parseFindingStamp("<!-- finding:f_123 -->\r\n**[HIGH]** bug"))
+	assert.Equal(t, "f_123", parseFindingStamp("<!-- finding:f_123 -->"))
+	assert.Equal(t, "", parseFindingStamp("Leading text\n<!-- finding:f_123 -->\n"))
+	assert.Equal(t, "", parseFindingStamp("**[HIGH]** bug\n\n<!-- finding:f_123 -->"))
+	assert.Equal(t, "", parseFindingStamp("&lt;!-- finding:f_123 -->\n**[HIGH]** bug"))
+	assert.Equal(t, "", parseFindingStamp(""))
 }
 
 func TestFindingsToReviewComments_StampsFindingID(t *testing.T) {
@@ -2580,6 +3370,42 @@ func TestPostReviewCmd_GitLabCoderCannotApprove(t *testing.T) {
 	assert.NotContains(t, err.Error(), "glpat-")
 }
 
+func TestPostReviewCmd_ConfigLoadErrorWarnsAndDefaultsFalse(t *testing.T) {
+	dir := t.TempDir()
+	result := filepath.Join(dir, "result.json")
+	require.NoError(t, os.WriteFile(result, []byte(`{"action":"comment","body":"LGTM"}`), 0o644))
+
+	invalidFullsendDir := filepath.Join(dir, ".fullsend")
+	require.NoError(t, os.MkdirAll(invalidFullsendDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(invalidFullsendDir, "config.yaml"), []byte(":\ninvalid yaml"), 0o600))
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+
+	cmd := newPostReviewCmd()
+	cmd.SetArgs([]string{
+		"--repo", "acme/repo",
+		"--pr", "1",
+		"--result", result,
+		"--token", "ghp-test",
+		"--fullsend-dir", invalidFullsendDir,
+		"--dry-run",
+	})
+	execErr := cmd.Execute()
+
+	w.Close()
+	os.Stdout = oldStdout
+
+	require.NoError(t, execErr)
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	output := buf.String()
+	assert.Contains(t, output, "Warning: loading config for resolve_fixed_threads")
+	assert.Contains(t, output, "defaulting to resolve_fixed_threads=false")
+}
+
 // The review-findings-v2 projection marker that the agents post-review
 // script places at the start of the body must stay a live, hidden marker,
 // while every other marker in the review is escaped (#8544).
@@ -2625,7 +3451,7 @@ func TestPostReviewContent_KeepsLeadingProjectionMarkerLive(t *testing.T) {
 			cfg := sticky.Config{Marker: reviewMarker}
 			parsed := ReviewResult{Body: tt.body, Action: "comment"}
 
-			err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, ui.New(io.Discard))
+			err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, false, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			comments := fc.IssueComments["o/r/1"]
