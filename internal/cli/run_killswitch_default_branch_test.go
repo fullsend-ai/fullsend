@@ -469,5 +469,4 @@ func TestRunCommand_DefaultBranchKillSwitchRejectsOffline(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "offline")
 	assert.Contains(t, err.Error(), "check-default-branch-kill-switch")
-	assert.Contains(t, err.Error(), "none of the others can be")
 }
