@@ -17,7 +17,7 @@ import (
 
 // The matrix output is measured as the compact JSON the managed workflow
 // builds, at two bytes for each byte of its UTF-8 text.
-func TestMatrixOutputSize(t *testing.T) {
+func TestMatrixOutputSize_CompactJSON(t *testing.T) {
 	counted := func(s string) int { return 2 * len(s) }
 
 	if got, want := matrixOutputSize(nil), counted(`{"include":[]}`); got != want {
@@ -53,7 +53,7 @@ func TestMatrixOutputSize(t *testing.T) {
 // The count is never below the size of the matrix jq builds from the same
 // records, whatever characters a comment holds, and is exact for text that
 // Go and jq write alike.
-func TestMatrixOutputSizeIsNotBelowJq(t *testing.T) {
+func TestMatrixOutputSize_IsNotBelowJq(t *testing.T) {
 	jq, err := exec.LookPath("jq")
 	if err != nil {
 		t.Skip("jq is not installed")
@@ -200,7 +200,7 @@ func labelsOf(t *testing.T, records []DispatchRecord) []string {
 // kept in the order they were produced, the rest dropped with a WARNING
 // that names the issue, and the checkpoint advances (ADR 0085, Decision
 // item 3).
-func TestProcessIssueKeepsOldest250Records(t *testing.T) {
+func TestProcessIssue_KeepsOldest250Records(t *testing.T) {
 	for _, targetForge := range []string{TargetForgeGitHub, TargetForgeGitLab} {
 		t.Run(targetForge, func(t *testing.T) {
 			// 90 label adds with 3 records each: 270 records.
@@ -233,7 +233,7 @@ func TestProcessIssueKeepsOldest250Records(t *testing.T) {
 // On the GitHub target one issue also contributes at most 768 KB of matrix
 // output; GitLab has no batch output, so the size limit does not apply
 // there.
-func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
+func TestProcessIssue_KeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 	// 10 records of about 200 KB each: 100,000 padding characters at two
 	// bytes each.
 	matcher := labelMatcher{agents: 1, pad: 100_000}
@@ -308,7 +308,7 @@ func TestProcessIssueKeepsOldestRecordsWithinSizeLimit(t *testing.T) {
 }
 
 // Records within the limits keep the order they were produced in.
-func TestProcessIssueWithinLimitsKeepsOrder(t *testing.T) {
+func TestProcessIssue_WithinLimitsKeepsOrder(t *testing.T) {
 	pc, logs := limitsTestIssue(t, TargetForgeGitHub, 3, labelMatcher{agents: 1})
 
 	if got, want := strings.Join(labelsOf(t, pc.records), ","), "c000,c001,c002"; got != want {
@@ -388,7 +388,7 @@ const oneRecord = "records=1,pad=0"
 
 // The active issues are served in the search's order, with no random pick
 // and no limit of five issues (ADR 0085, Decision item 3).
-func TestRunServesActiveIssuesInSearchOrder(t *testing.T) {
+func TestRun_ServesActiveIssuesInSearchOrder(t *testing.T) {
 	labels := make([][]string, 8)
 	for i := range labels {
 		labels[i] = []string{oneRecord}
@@ -405,7 +405,7 @@ func TestRunServesActiveIssuesInSearchOrder(t *testing.T) {
 
 // A cycle stops reading issues once it holds max_dispatches_per_cycle
 // records; the issues behind wait, unread, for the next cycle.
-func TestRunStopsAtTheRecordLimit(t *testing.T) {
+func TestRun_StopsAtTheRecordLimit(t *testing.T) {
 	mc := cycleTestClient([]string{oneRecord}, []string{oneRecord}, []string{oneRecord}, []string{oneRecord}, []string{oneRecord})
 
 	served, logs := runCycleWithLimit(t, mc, TargetForgeGitHub, 3)
@@ -429,7 +429,7 @@ func TestRunStopsAtTheRecordLimit(t *testing.T) {
 // not fit in the room left waits, and the cycle does not skip ahead to a
 // smaller issue behind it. Its events are not counted in the cycle it sat
 // out.
-func TestRunIssueThatDoesNotFitWaits(t *testing.T) {
+func TestRun_IssueThatDoesNotFitWaits(t *testing.T) {
 	mc := cycleTestClient(
 		[]string{"records=2,pad=0"},
 		[]string{"records=2,pad=0", "fail"},
@@ -465,7 +465,7 @@ func TestRunIssueThatDoesNotFitWaits(t *testing.T) {
 // An issue with more records than the limit is taken when the cycle holds
 // none, so it is dispatched alone and does not hold back the issues behind
 // it.
-func TestRunIssueOverTheLimitGoesAlone(t *testing.T) {
+func TestRun_IssueOverTheLimitGoesAlone(t *testing.T) {
 	mc := cycleTestClient(
 		[]string{oneRecord},
 		[]string{"records=3,pad=0"},
@@ -483,7 +483,7 @@ func TestRunIssueOverTheLimitGoesAlone(t *testing.T) {
 // On the GitHub target a cycle also stops before the issue whose records
 // would take the matrix output past 768 KB. GitLab has no batch output, so
 // the size limit does not apply there.
-func TestRunStopsBeforeTheSizeLimit(t *testing.T) {
+func TestRun_StopsBeforeTheSizeLimit(t *testing.T) {
 	// Five issues with one record of about 200 KB each.
 	big := []string{"records=1,pad=100000"}
 

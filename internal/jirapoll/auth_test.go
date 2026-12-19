@@ -628,7 +628,7 @@ func TestResolveRole_ListsApplyToNonCommandEvents(t *testing.T) {
 	}
 }
 
-func TestRoleSourceFor(t *testing.T) {
+func TestRoleSourceFor_ModesAndEvents(t *testing.T) {
 	label := JiraEvent{Type: "label_changed", LabelAction: "added"}
 	comment := JiraEvent{Type: "comment_added", CommentBody: "/fs-code now"}
 	plain := JiraEvent{Type: "comment_added", CommentBody: "looks good"}
@@ -707,7 +707,7 @@ func TestEnsureRoleStructure_LoadsOncePerProject(t *testing.T) {
 	}
 }
 
-func TestRoleLoadError(t *testing.T) {
+func TestRoleLoadError_WrapsCause(t *testing.T) {
 	err := &roleLoadError{project: "PROJ", err: errAdminOnly}
 	if err.Error() != errAdminOnly.Error() {
 		t.Errorf("Error() = %q", err.Error())
