@@ -29,7 +29,8 @@ inputs:
     description: >-
       Also stop when kill_switch is on in .fullsend/ on the default branch of
       the workflow's repository (github_token needs contents read). A failed
-      read stops the run too.
+      read stops the run too. Takes 'true' or 'false' (empty means 'false');
+      any other value fails the step.
     default: 'false'
   target-repo:
     description: Path to target repo checkout (default GITHUB_WORKSPACE/target-repo).
@@ -741,10 +742,16 @@ runs:
         if [[ -n "${MINT_URL}" ]]; then
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
+        # Any other value fails the step, so a typo cannot turn the read off.
         KILL_SWITCH_FLAGS=()
-        if [[ "${FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT:-}" == "true" ]]; then
-          KILL_SWITCH_FLAGS+=(--check-default-branch-kill-switch)
-        fi
+        case "${FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT:-}" in
+          true) KILL_SWITCH_FLAGS+=(--check-default-branch-kill-switch) ;;
+          false | "") ;;
+          *)
+            echo "::error::check-default-branch-kill-switch must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
         unset FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT
         # Replace this shell so Actions cancellation signals reach the CLI.
         exec fullsend run "${AGENT}" \
