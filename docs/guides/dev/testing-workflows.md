@@ -22,7 +22,7 @@ credentials skip this step.
 If `uses:` and `fullsend_version` diverge, the workflows/agents and
 CLI diverge, potentially causing mismatch in behavior and failures. For
 example, every shipped agent job passes `--check-default-branch-kill-switch`,
-which a CLI older than that flag rejects.
+which first ships in the release after v0.59.0; an older CLI rejects it.
 
 ## Vendored installs (recommended for PR testing)
 

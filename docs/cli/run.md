@@ -545,8 +545,11 @@ A stopped run is not retried on its own: re-run it once the cause is fixed.
 During a GitHub API outage every agent job that passes the flag stops, and
 its failure comment may not post either, which leaves the reason in the job
 log only. The flag needs the GitHub forge, and `--offline` cannot be combined
-with it. Custom workflows and local runs that do not pass it read only their
-own config.
+with it. It first ships in the release after v0.59.0, so an older CLI fails on
+it with an unknown-flag error, whether that CLI comes from a
+`fullsend_version` pin or from a vendored `.fullsend/bin/fullsend` without a
+vendored `.defaults/`. Custom workflows and local runs that do not pass it
+read only their own config.
 
 ## Preflight check
 
