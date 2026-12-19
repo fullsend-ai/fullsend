@@ -1589,7 +1589,7 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 
 	return c.retryOnRepoRace(ctx, path, func() error {
 		// Try to get existing file on the branch for its SHA.
-		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+branch, nil)
+		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+url.QueryEscape(branch), nil)
 		if err != nil {
 			return fmt.Errorf("check existing file on branch: %w", err)
 		}
@@ -1908,7 +1908,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	// the ref may not be materialized yet (async auto_init).
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2115,7 +2115,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	refPayload := map[string]string{
 		"sha": newCommit.SHA,
 	}
-	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, branch), refPayload)
+	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, escapePathSegments(branch)), refPayload)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
@@ -2163,7 +2163,7 @@ func (c *LiveClient) DeleteFiles(ctx context.Context, owner, repo, message strin
 func (c *LiveClient) deleteFilesOnce(ctx context.Context, owner, repo, branch, message string, paths []string) (int, error) {
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2721,7 +2721,7 @@ func (c *LiveClient) ListRepositoryFiles(ctx context.Context, owner, repo string
 	// 2. Get branch ref → commit SHA.
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2851,7 +2851,7 @@ func (c *LiveClient) GetBranchRef(ctx context.Context, owner, repo, branch strin
 // CompareCommits compares two commits and returns their relationship status:
 // "ahead" (head is ahead of base), "behind", "identical", or "diverged".
 func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head string) (string, error) {
-	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, base, head))
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, escapePathSegments(base), escapePathSegments(head)))
 	if err != nil {
 		return "", fmt.Errorf("compare commits %s/%s %s...%s: %w", owner, repo, base, head, err)
 	}
@@ -2893,7 +2893,7 @@ func (c *LiveClient) CreateBranch(ctx context.Context, owner, repo, branchName s
 	}
 
 	// Step 2: Get the SHA of the default branch.
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 	if err != nil {
 		return fmt.Errorf("get ref for default branch: %w", wrapForbidden(err))
 	}
@@ -2948,7 +2948,7 @@ func (c *LiveClient) DeleteBranch(ctx context.Context, owner, repo, branchName s
 // than 404, so that response is mapped to forge.ErrNotFound here; the
 // generic APIError.Unwrap 422 handling is deliberately left unchanged.
 func (c *LiveClient) DeleteRef(ctx context.Context, owner, repo, refPath string) error {
-	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, refPath)); err != nil {
+	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, escapePathSegments(refPath))); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity &&
 			strings.Contains(lowerAPIErrorText(apiErr), "reference does not exist") {
