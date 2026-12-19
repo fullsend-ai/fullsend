@@ -1399,6 +1399,8 @@ func TestPiShouldFallBack(t *testing.T) {
 	assert.False(t, piShouldFallBack(piRunResult{lastResult: notServed, exitCode: 1}))
 	assert.False(t, piShouldFallBack(piRunResult{lastResult: notServed, execErr: errors.New("exec")}))
 	assert.False(t, piShouldFallBack(piRunResult{lastResult: notServed, guardErr: errors.New("guard")}))
+	assert.False(t, piShouldFallBack(piRunResult{lastResult: notServed, stallErr: ErrStalled}),
+		"a stalled attempt is final, even one that reported the model as not served and exited 0")
 	assert.False(t, piShouldFallBack(piRunResult{lastResult: &ResultEvent{IsError: true, ErrorMessage: "429 quota exceeded"}}))
 	assert.False(t, piShouldFallBack(piRunResult{lastResult: &ResultEvent{}}))
 	assert.False(t, piShouldFallBack(piRunResult{}))

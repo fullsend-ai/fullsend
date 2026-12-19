@@ -1,16 +1,24 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/harness"
+	agentruntime "github.com/fullsend-ai/fullsend/internal/runtime"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -169,6 +177,179 @@ func TestResolveBackend_OverrideWinsOverConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "pi", backend.Runtime.Name())
 	assert.Equal(t, sourceFlagRuntime, source)
+}
+
+func TestResolveStallTimeout(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		env     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "unset leaves the watchdog off", want: 0},
+		{name: "explicit duration", env: "90s", want: 90 * time.Second},
+		{name: "surrounding space is trimmed", env: " 2m ", want: 2 * time.Minute},
+		{name: "zero disables the watchdog", env: "0", want: 0},
+		{name: "malformed value is reported and leaves the watchdog off", env: "ten minutes", want: 0, wantErr: true},
+		{name: "bare number is not a duration", env: "600", want: 0, wantErr: true},
+		{name: "negative is rejected", env: "-1m", want: 0, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveStallTimeout(envMap(map[string]string{envStallTimeout: tc.env}))
+			assert.Equal(t, tc.want, got)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), envStallTimeout)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// TestEffectiveStallTimeout: the watchdog is disabled (0, the value
+// startStallWatchdog treats as "no watchdog") when the global deadline would
+// reach the wedged run first — measured against the kill's worst case, one
+// poll interval past the threshold, not against the threshold itself — and
+// passes through untouched when it is clear of that.
+func TestEffectiveStallTimeout(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		stall, run time.Duration
+		want       time.Duration
+	}{
+		{name: "below the run timeout stays enabled", stall: 5 * time.Minute, run: 30 * time.Minute, want: 5 * time.Minute},
+		{name: "equal to the run timeout is disabled", stall: 10 * time.Minute, run: 10 * time.Minute, want: 0},
+		{name: "above the run timeout is disabled", stall: 31 * time.Minute, run: 30 * time.Minute, want: 0},
+		{name: "explicitly disabled stays disabled", stall: 0, run: 30 * time.Minute, want: 0},
+		{name: "15m vs the default run timeout stays enabled", stall: 15 * time.Minute, run: 30 * time.Minute, want: 15 * time.Minute},
+		// The fleet's triage and prioritize harnesses run timeout_minutes: 10,
+		// under a 15m stall timeout: the watchdog can never fire there.
+		{name: "15m vs a 10m harness is disabled", stall: 15 * time.Minute, run: 10 * time.Minute, want: 0},
+		// Detection latency, not the threshold, decides: 14m50s of silence is
+		// noticed up to 30s later, by which time the 15m deadline has won.
+		{name: "inside the detection interval is disabled", stall: 14*time.Minute + 50*time.Second, run: 15 * time.Minute, want: 0},
+		{name: "clear of the detection interval stays enabled", stall: 14 * time.Minute, run: 15 * time.Minute, want: 14 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, effectiveStallTimeout(tc.stall, tc.run))
+		})
+	}
+}
+
+// TestRunStallTimeout: the decision runAgent makes per run — resolve the env,
+// report a malformed value instead of silently running unguarded, and disarm
+// out loud when the run's own timeout would always win the race.
+func TestRunStallTimeout(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		env      string
+		run      time.Duration
+		runtime  string
+		want     time.Duration
+		contains []string
+	}{
+		{name: "unset leaves the watchdog off without complaining",
+			run: 30 * time.Minute, want: 0},
+		{name: "explicit value is armed silently",
+			env: "90s", run: 30 * time.Minute, want: 90 * time.Second},
+		{name: "zero disables without complaining",
+			env: "0", run: 30 * time.Minute, want: 0},
+		// want is a literal 0 on purpose: the warning says the watchdog is
+		// off, which is only true while the default is.
+		{name: "malformed value warns that the watchdog is off",
+			env: "ten minutes", run: 30 * time.Minute, want: 0,
+			contains: []string{"Stall watchdog:", envStallTimeout, "the watchdog is off for this run"}},
+		{name: "a run timeout the watchdog cannot beat disarms it and says so",
+			env: "20m", run: 10 * time.Minute, want: 0,
+			contains: []string{"Stall watchdog inactive", "20m0s", "10m0s", "30s detection interval"}},
+		{name: "a value below the sub-agent liveness floor is raised and says so",
+			env: "30s", run: 30 * time.Minute, want: minStallTimeout,
+			contains: []string{"Stall watchdog:", envStallTimeout, "floor", "1m0s"}},
+		{name: "codex is floored above one silent poll",
+			env: "2m", run: 30 * time.Minute, runtime: "codex", want: 6 * time.Minute,
+			contains: []string{"Stall watchdog:", envStallTimeout, "6m0s floor", "codex poll", "5m0s"}},
+		{name: "codex above its floor is armed silently",
+			env: "10m", run: 30 * time.Minute, runtime: "codex", want: 10 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			got := runStallTimeout(envMap(map[string]string{envStallTimeout: tc.env}), tc.run, tc.runtime, ui.New(&out))
+			assert.Equal(t, tc.want, got)
+			if len(tc.contains) == 0 {
+				assert.NotContains(t, out.String(), "Stall watchdog")
+				return
+			}
+			for _, want := range tc.contains {
+				assert.Contains(t, out.String(), want)
+			}
+		})
+	}
+}
+
+// TestSubagentLivenessTick_MatchesThePiExtension: the stall floor is built on
+// subagentLivenessTick, a copy of a constant in the pi Agent extension that no
+// compiler ties to it. Read the JavaScript, so that a bump on either side
+// alone fails here and not as a parent killed between ticks.
+func TestSubagentLivenessTick_MatchesThePiExtension(t *testing.T) {
+	t.Parallel()
+
+	src, err := os.ReadFile(filepath.Join("..", "runtime", "pi_extension", "fullsend-agent.js"))
+	require.NoError(t, err)
+	m := regexp.MustCompile(`(?m)^const DEFAULT_LIVENESS_MS = ([0-9_]+);`).FindSubmatch(src)
+	require.NotNil(t, m, "fullsend-agent.js no longer declares DEFAULT_LIVENESS_MS as a numeric constant")
+	ms, err := strconv.Atoi(strings.ReplaceAll(string(m[1]), "_", ""))
+	require.NoError(t, err)
+
+	assert.Equal(t, time.Duration(ms)*time.Millisecond, subagentLivenessTick,
+		"subagentLivenessTick must equal DEFAULT_LIVENESS_MS in fullsend-agent.js")
+}
+
+// TestNoteStalledRun: a stall verdict has to reach both the console and
+// metrics.json, and nothing else may be mistaken for one — every failed
+// iteration passes through here, and a mislabelled failure would report a
+// merely broken agent as wedged.
+func TestNoteStalledRun(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a wrapped ErrStalled is recorded and announced", func(t *testing.T) {
+		var out strings.Builder
+		agg := aggregateMetrics{}
+		err := fmt.Errorf("running agent (iteration 1): %w", agentruntime.ErrStalled)
+
+		noteStalledRun(err, 15*time.Minute, &agg, ui.New(&out))
+
+		assert.True(t, agg.Stalled)
+		assert.Contains(t, out.String(), "no events for 15m0s")
+		assert.Contains(t, out.String(), envStallTimeout)
+	})
+
+	t.Run("any other failure is left alone", func(t *testing.T) {
+		var out strings.Builder
+		agg := aggregateMetrics{}
+
+		noteStalledRun(errors.New("exit status 1"), 15*time.Minute, &agg, ui.New(&out))
+
+		assert.False(t, agg.Stalled)
+		assert.NotContains(t, out.String(), "stalled")
+	})
+}
+
+func TestAggregateMetrics_StalledOmittedWhenFalse(t *testing.T) {
+	t.Parallel()
+	clean, err := json.Marshal(aggregateMetrics{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(clean), "stalled")
+
+	stalled, err := json.Marshal(aggregateMetrics{Stalled: true})
+	require.NoError(t, err)
+	assert.Contains(t, string(stalled), `"stalled":true`)
 }
 
 func TestModelOverrideSource(t *testing.T) {

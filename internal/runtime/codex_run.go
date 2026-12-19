@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -603,6 +604,14 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 	}
 	defer cancel()
 
+	// stallKill terminates the agent inside the sandbox, then cancels the
+	// sandbox command's own context (derived inside ExecStreamReader) to
+	// release the local exec client — see the stallKill doc. The watchdog
+	// never touches ctx, which the caller owns.
+	stall := startStallWatchdog(params.StallTimeout, printer,
+		stallKill(sandbox.Exec, params.SandboxName, os.Stderr, cancel))
+	defer stall.stop()
+
 	var reader io.Reader = stdout
 	if params.OutputPath != "" {
 		f, ferr := os.Create(params.OutputPath)
@@ -642,6 +651,7 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 	var lastResult *ResultEvent
 	innerHandler := handler
 	handler = func(evt AgentEvent) {
+		stall.note()
 		if e, ok := evt.(ResultEvent); ok {
 			lastResult = &e
 		}
@@ -649,12 +659,20 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 		innerHandler(evt)
 	}
 
-	primaryThreadID, parseErr := parseCodexStream(reader, handler)
+	// stall.note as the line hook: every well-formed stream line — including
+	// the item.started/item.completed lines that map to no AgentEvent —
+	// resets the silence clock. Codex writes nothing while a command runs,
+	// polls included (see parseCodexStreamLines), so a codex command longer
+	// than the stall timeout is killed as stalled.
+	primaryThreadID, parseErr := parseCodexStreamLines(reader, handler, stall.note)
 	if parseErr != nil {
 		fmt.Fprintf(os.Stderr, "  progress parser: %v\n", sanitizeOutput(parseErr.Error()))
 		cancel()
 		io.Copy(io.Discard, reader)
 	}
+	// The stream is over, so no further event can arrive: disarm before Wait
+	// so a slow reap is never mistaken for a stall.
+	stall.stop()
 
 	waitErr := execCmd.Wait()
 	_ = stderrW.Flush()
@@ -673,18 +691,34 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 		stderr.Dropped += dropped
 		stderr.BackfillFailed += backfillFailed
 	}
-	if waitErr != nil && execCmd.ProcessState == nil {
+
+	// A stall is the cause of whatever Wait reports, so it outranks the exec
+	// failure just below and the stream-error result at the end. Run does not
+	// return on it yet: the sweep kills processes, not files, so the child
+	// rollouts are still there, and the usage fold and the spawn checks below
+	// run as on any other exit. A check that fails on a stalled run is
+	// returned joined with the stall, so a guard bypass does not read as a
+	// plain hang and the caller still matches ErrStalled.
+	stallErr := stall.stalledErr()
+	withStall := func(err error) error {
+		if stallErr == nil {
+			return err
+		}
+		return errors.Join(err, stallErr)
+	}
+
+	if stallErr == nil && waitErr != nil && execCmd.ProcessState == nil {
 		return exitCode, fmt.Errorf("openshell exec failed: %w", waitErr)
 	}
 	if exitCode == codexHooksMissingExit {
-		return exitCode, fmt.Errorf(
+		return exitCode, withStall(fmt.Errorf(
 			"codex config, hook adapter or auth script missing or modified in %s; refusing to run (was Bootstrap run, or did the agent change it?)",
-			r.ConfigDir())
+			r.ConfigDir()))
 	}
 	if exitCode == codexConfigTamperedExit {
-		return exitCode, fmt.Errorf(
+		return exitCode, withStall(fmt.Errorf(
 			"codex config.toml in %s no longer pins the run-scoped provider endpoint, its auth command, or leaves the project untrusted; refusing to run because any of those can redirect or replace the runner's credential (did the agent write there between iterations?)",
-			r.ConfigDir())
+			r.ConfigDir()))
 	}
 
 	// The children on disk are read whatever the exit code, for a delegating
@@ -711,8 +745,9 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 			printer.StepInfo(fmt.Sprintf("%d sub-agent thread(s) folded into the run metrics", n))
 		}
 		// At the budget or on a cancel OpenShell kills nothing, so codex's
-		// children can record more after the read.
-		if len(foldIDs) > 0 && (ctx.Err() != nil || exitCode == 124 || exitCode == -1) {
+		// children can record more after the read. A stall's sweep killed
+		// them before the read.
+		if len(foldIDs) > 0 && stallErr == nil && (ctx.Err() != nil || exitCode == 124 || exitCode == -1) {
 			printer.StepWarn("Sub-agent usage may be undercounted: codex was stopped, and its children can record more after the read")
 		}
 	}
@@ -739,10 +774,10 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 		recordRunnerHeldDigests(params.SandboxName, digests)
 	}
 	if childIDs.UnreadSpawn {
-		return exitCode, fmt.Errorf("%s: a spawn_agent item longer than %d bytes could not be read", codexSpawnWithoutAdmission, streamBufSize)
+		return exitCode, withStall(fmt.Errorf("%s: a spawn_agent item longer than %d bytes could not be read", codexSpawnWithoutAdmission, streamBufSize))
 	}
 	if rolloutsErr != nil {
-		return exitCode, fmt.Errorf("%s: counting the child rollouts: %w", codexSpawnWithoutAdmission, rolloutsErr)
+		return exitCode, withStall(fmt.Errorf("%s: counting the child rollouts: %w", codexSpawnWithoutAdmission, rolloutsErr))
 	}
 	spawned := slices.Compact(slices.Sorted(slices.Values(slices.Concat(childIDs.Receivers, diskIDs))))
 	union := len(spawned) + childIDs.NoReceiver + (diskChildren - len(diskIDs))
@@ -750,8 +785,11 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 		digests.CompletedSpawns += children
 		recordRunnerHeldDigests(params.SandboxName, digests)
 		if err := checkCodexSpawnAdmissions(params.SandboxName, primaryThreadID, childIDs.Senders, digests.CompletedSpawns); err != nil {
-			return exitCode, err
+			return exitCode, withStall(err)
 		}
+	}
+	if stallErr != nil {
+		return exitCode, stallErr
 	}
 
 	if exitCode == 0 && lastResult != nil && lastResult.IsError {
