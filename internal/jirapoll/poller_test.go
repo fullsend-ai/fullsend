@@ -340,7 +340,7 @@ func (m *stubMatcher) Match(_ context.Context, event *normevent.Event) ([]Dispat
 	return records, nil
 }
 
-func TestNew(t *testing.T) {
+func TestNew_AppliesDefaults(t *testing.T) {
 	wantMax := config.DefaultJiraPollMaxDispatchesPerCycle
 	wantWindow := time.Duration(config.DefaultJiraPollBackfillWindowHours) * time.Hour
 	mc := newMockClient()
@@ -379,7 +379,7 @@ func TestNew(t *testing.T) {
 	}
 }
 
-func TestRunEmptyPoll(t *testing.T) {
+func TestRun_EmptyPoll(t *testing.T) {
 	mc := newMockClient()
 
 	dir := t.TempDir()
@@ -700,14 +700,14 @@ func TestRunDispatchWriteFailure_NoCheckpointCommitted(t *testing.T) {
 	}
 }
 
-// TestRunCheckpointRespectsSafetyMargin is a regression test: processIssue
+// TestRun_CheckpointRespectsSafetyMargin is a regression test: processIssue
 // previously lifted the checkpoint to each dispatched event's timestamp,
 // which could only ever fire when detectChanges' cross-fetch clamp had
 // lowered maxSeen — silently undoing the clamp and re-opening permanent
 // loss of an entry created between the comment and changelog fetches. The
 // committed checkpoint must stay at or below fetch-start minus the margin
 // even when an in-margin event dispatches.
-func TestRunCheckpointRespectsSafetyMargin(t *testing.T) {
+func TestRun_CheckpointRespectsSafetyMargin(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	labelTime := now.Add(-2 * time.Second) // inside the 10s safety margin
 	mc := newMockClient()
@@ -1156,12 +1156,12 @@ func TestProcessIssue_CapsEventsPerIssue(t *testing.T) {
 	}
 }
 
-// TestRunCommentsDoNotCapOutLabelAdd: a comment starts no agent on Jira
+// TestRun_CommentsDoNotCapOutLabelAdd: a comment starts no agent on Jira
 // (ADR 0096), so the poller drops comments before the per-issue event cap.
 // A poll that reads more than maxEventsPerIssue human comments on one issue
 // still dispatches a label add from the same poll, and the checkpoint moves
 // past the comments and the label add.
-func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
+func TestRun_CommentsDoNotCapOutLabelAdd(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-time.Hour)
 	mc := newMockClient()
@@ -1208,7 +1208,7 @@ func TestRunCommentsDoNotCapOutLabelAdd(t *testing.T) {
 	}
 }
 
-func TestRunLabelChange(t *testing.T) {
+func TestRun_LabelChange(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{
@@ -1283,7 +1283,7 @@ func TestRunLabelChange(t *testing.T) {
 	}
 }
 
-func TestRunBotFiltering(t *testing.T) {
+func TestRun_BotFiltering(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{
@@ -1336,13 +1336,13 @@ func TestRunBotFiltering(t *testing.T) {
 	}
 }
 
-// TestRunSelfAuthoredEventsFiltered covers the service-account loop in
+// TestRun_SelfAuthoredEventsFiltered covers the service-account loop in
 // #6835: comments and label removals from the authenticated poller
 // account (accountType: atlassian, ordinary display name) must not
 // dispatch, but lastCheck must still advance past them. Its label
 // additions are hand-offs that reach the gate (ADR 0172; see
 // TestRunAuth_BotLabelAdds).
-func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
+func TestRun_SelfAuthoredEventsFiltered(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	self := *mc.myselfUser
@@ -1432,11 +1432,11 @@ func TestRunSelfAuthoredEventsFiltered(t *testing.T) {
 	}
 }
 
-// TestRunHumanFollowupAlongsideSelfAuthored verifies a human label add
+// TestRun_HumanFollowupAlongsideSelfAuthored verifies a human label add
 // still dispatches when mixed with self-authored activity on a needs-info
 // issue (a comment, and the request label coming off as triage's run
 // started), while the human's comments, /fs-triage included, start nothing.
-func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
+func TestRun_HumanFollowupAlongsideSelfAuthored(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	self := *mc.myselfUser
@@ -1552,7 +1552,7 @@ func TestRunHumanFollowupAlongsideSelfAuthored(t *testing.T) {
 // A lock property left by an earlier version is neither read, honoured nor
 // removed (ADR 0085, Decision item 1): the issue is processed, and the
 // write-access check writes its own property, which is never read either.
-func TestRunIgnoresLegacyLock(t *testing.T) {
+func TestRun_IgnoresLegacyLock(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{
@@ -1634,7 +1634,7 @@ func (c writeDeniedClient) SetEntityProperty(ctx context.Context, issueKey, prop
 // comments and history are not read; the other issues are processed. A
 // cycle in which every issue fails ends in an error (ADR 0085, Decision
 // item 1).
-func TestRunWriteAccessCheck(t *testing.T) {
+func TestRun_WriteAccessCheck(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	newMC := func() *mockClient {
 		mc := newMockClient()
@@ -1707,10 +1707,10 @@ func TestRunWriteAccessCheck(t *testing.T) {
 	})
 }
 
-// TestSearchCandidatesQuotesProjectKey checks that the default JQL quotes
+// TestSearchCandidates_QuotesProjectKey checks that the default JQL quotes
 // the project key rather than interpolating it bare, as defense in depth
 // against JQL injection even though the key is already validated upstream.
-func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
+func TestSearchCandidates_QuotesProjectKey(t *testing.T) {
 	mc := newMockClient()
 	p := newTestPoller(mc, nil, Options{JiraProjects: []string{"PROJ"}})
 
@@ -1730,9 +1730,9 @@ func TestSearchCandidatesQuotesProjectKey(t *testing.T) {
 	}
 }
 
-// TestSearchCandidatesHasNoRowLimit checks that searchCandidates reads every
+// TestSearchCandidates_HasNoRowLimit checks that searchCandidates reads every
 // row of the search instead of the first 50 (ADR 0085, Decision item 2).
-func TestSearchCandidatesHasNoRowLimit(t *testing.T) {
+func TestSearchCandidates_HasNoRowLimit(t *testing.T) {
 	mc := newMockClient()
 	mc.searchResult = make([]jira.Issue, 200)
 	for i := range mc.searchResult {
@@ -1752,10 +1752,11 @@ func TestSearchCandidatesHasNoRowLimit(t *testing.T) {
 	}
 }
 
-// TestWindowJQL: the search is limited to the backfill window, keeps the
-// query's own ORDER BY, defaults to oldest change first, and warns only
-// when the query sorts newest change first (ADR 0085, Decision item 2).
-func TestWindowJQL(t *testing.T) {
+// TestWindowJQL_WindowAndOrder: the search is limited to the backfill
+// window, keeps the query's own ORDER BY, defaults to oldest change first,
+// and warns only when the query sorts newest change first (ADR 0085,
+// Decision item 2).
+func TestWindowJQL_WindowAndOrder(t *testing.T) {
 	cases := []struct {
 		name   string
 		query  string
@@ -1817,7 +1818,7 @@ func (c truncatedSearchClient) SearchIssues(ctx context.Context, jql string, lim
 // A search cut short at the client's page cap is not silent: the cycle
 // warns, serves the rows it has, and exits normally. A query that sorts
 // newest change first draws its warning once per cycle.
-func TestRunSearchWarnings(t *testing.T) {
+func TestRun_SearchWarnings(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	logs := captureLog(t)
 	mc := newMockClient()
@@ -1848,7 +1849,7 @@ func TestRunSearchWarnings(t *testing.T) {
 // A search that fails before the cycle time limit fails the cycle with the
 // search error rather than being folded into the time-limit warning, and
 // nothing is dispatched or committed, so the next run retries.
-func TestRunSearchFailure(t *testing.T) {
+func TestRun_SearchFailure(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	searchErr := errors.New("jira api: 500 internal server error")
@@ -1882,7 +1883,7 @@ func TestRunSearchFailure(t *testing.T) {
 	}
 }
 
-func TestRunNoChangesSinceLastCheck(t *testing.T) {
+func TestRun_NoChangesSinceLastCheck(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{
@@ -1939,7 +1940,7 @@ func TestRunNoChangesSinceLastCheck(t *testing.T) {
 	}
 }
 
-func TestRunMultipleEvents(t *testing.T) {
+func TestRun_MultipleEvents(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.roleMembership = map[string]string{
@@ -2009,7 +2010,7 @@ func TestRunMultipleEvents(t *testing.T) {
 	}
 }
 
-func TestDeduplicate(t *testing.T) {
+func TestDeduplicate_RepeatedComment(t *testing.T) {
 	now := time.Now()
 	events := []JiraEvent{
 		{Type: "comment_added", CommentID: "123", IssueKey: "PROJ-1", UpdatedAt: now},
@@ -2023,7 +2024,7 @@ func TestDeduplicate(t *testing.T) {
 	}
 }
 
-func TestDeduplicateLabelChanges(t *testing.T) {
+func TestDeduplicate_LabelChanges(t *testing.T) {
 	first := JiraEvent{
 		Type: "label_changed", IssueKey: "PROJ-1", UpdatedAt: time.Unix(10, 0),
 		ChangedLabel: "ready-to-code", LabelAction: "added", ChangelogID: "10",
@@ -2039,7 +2040,7 @@ func TestDeduplicateLabelChanges(t *testing.T) {
 	}
 }
 
-func TestFilterBotEvents(t *testing.T) {
+func TestFilterBotEvents_AppAccount(t *testing.T) {
 	events := []JiraEvent{
 		{
 			Type:          "comment_added",
@@ -2097,7 +2098,7 @@ func TestFilterBotEvents_SelfAccount(t *testing.T) {
 	}
 }
 
-func TestSplitOwnerRepo(t *testing.T) {
+func TestSplitOwnerRepo_SplitsAtLastSlash(t *testing.T) {
 	tests := []struct {
 		input     string
 		wantOwner string
@@ -2232,8 +2233,8 @@ func TestDetectChanges_FirstPoll_BackfillWindow(t *testing.T) {
 // The window's length is a setting (ADR 0085, Decision item 2). With a
 // 72-hour window, a first poll reads a comment 48 hours old and a lastCheck
 // 48 hours old is kept; a lastCheck older than the window is floored at 72
-// hours. TestWindowJQL covers the search.
-func TestBackfillWindowLength(t *testing.T) {
+// hours. TestWindowJQL_WindowAndOrder covers the search.
+func TestBackfillWindow_Length(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	inside := now.Add(-48 * time.Hour)
 	mc := newMockClient()
@@ -2706,7 +2707,7 @@ func TestDetectChanges_UnsupportedFieldAdvancesMaxSeen(t *testing.T) {
 	}
 }
 
-func TestParseJiraTimestamp(t *testing.T) {
+func TestParseJiraTimestamp_Formats(t *testing.T) {
 	tests := []struct {
 		input string
 		valid bool
@@ -2910,11 +2911,11 @@ func TestRunUnsupportedChangelogField_AdvancesLastCheck(t *testing.T) {
 	}
 }
 
-// TestRunPerActorGroupResolution verifies that an actor who belongs to a
-// group assigned to a project role (but is NOT a direct user actor)
-// resolves to the correct role via per-actor group lookup, overcoming
-// the 100-page group member pagination cap.
-func TestRunPerActorGroupResolution(t *testing.T) {
+// TestRunPerActorGroupResolution_GroupMatch verifies that an actor who
+// belongs to a group assigned to a project role (but is NOT a direct user
+// actor) resolves to the correct role via per-actor group lookup,
+// overcoming the 100-page group member pagination cap.
+func TestRunPerActorGroupResolution_GroupMatch(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 

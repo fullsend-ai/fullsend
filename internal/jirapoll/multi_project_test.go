@@ -94,7 +94,7 @@ func roleByIssue(m *gateMatcher) map[string]string {
 	return out
 }
 
-func TestSearchJQL(t *testing.T) {
+func TestSearchJQL_ScopesQueryToProjects(t *testing.T) {
 	tests := []struct {
 		name     string
 		projects []string
@@ -411,7 +411,7 @@ func TestRun_DuplicateCanonicalIssueProcessedOnce(t *testing.T) {
 	}
 }
 
-func TestUniqueIssues(t *testing.T) {
+func TestUniqueIssues_KeepsFirstRowPerIssue(t *testing.T) {
 	got := uniqueIssues([]jira.Issue{
 		{ID: "1", Key: "A-1"},
 		{ID: "2", Key: "A-2"},
