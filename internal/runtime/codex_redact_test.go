@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -69,6 +70,196 @@ func TestCodexRedactJSONLine_RedactsNonJSON(t *testing.T) {
 	assert.NotContains(t, got, codexTestSecret)
 }
 
+// A line with more than one JSON value, or text after its value, is
+// redacted as text whole: re-encoding only the first value would drop the
+// rest of the line, a secret in the rest included.
+func TestCodexRedactJSONLine_KeepsTrailingContent(t *testing.T) {
+	t.Parallel()
+
+	for name, line := range map[string]string{
+		"trailing text":       `{"type":"message"} token ` + codexTestSecret + ` kept`,
+		"two values":          `{"type":"message"}{"text":"token ` + codexTestSecret + ` kept"}`,
+		"secret in the first": `{"text":"token ` + codexTestSecret + `"} kept`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, codexTestSecret)
+			assert.Contains(t, got, "kept", "nothing after the first value is dropped")
+		})
+	}
+	// Trailing whitespace (a CRLF line ending) is not content: the line is
+	// still re-encoded as JSON.
+	assert.Equal(t, `{"type":"message"}`, string(codexRedactJSONLine([]byte(`{"type":"message"}`+" \r"))))
+}
+
+// A registered secret written with JSON escapes is matched in every JSON
+// value on a line, not only when the line holds one value: each value is
+// decoded before it is redacted.
+func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
+	const secret = "opaque-escaped-codex-line-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	escaped := `\u006f` + secret[1:]
+	for name, line := range map[string]string{
+		"first value, trailing text": `{"text":"` + escaped + `"} kept`,
+		"second value":               `{"type":"message"} {"text":"` + escaped + `"}`,
+		"only value":                 `{"text":"` + escaped + `"}`,
+		"string after an object":     `{} "` + escaped + `"`,
+		"string, then text":          `"` + escaped + `" kept`,
+		"string between objects":     `{"a":1} "` + escaped + `" {"b":2}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, secret[1:])
+		})
+	}
+}
+
+// A registered secret that starts like a JSON number or literal is not split
+// by the decoder: the text scan sees it whole, alone or after an object.
+func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
+	secrets := []string{"123opaque-split-codex-line-value", "trueopaque-split-codex-line-value", "nullopaque-split-codex-line-value"}
+	for _, secret := range secrets {
+		require.True(t, security.RegisterRuntimeSecret(secret))
+	}
+	for _, secret := range secrets {
+		for name, line := range map[string]string{
+			"alone":                 secret,
+			"after an object":       `{"type":"message"}` + secret,
+			"after an object space": `{"type":"message"} ` + secret,
+			"between objects":       `{"type":"message"}` + secret + `{"b":"y"}`,
+		} {
+			t.Run(secret[:4]+"/"+name, func(t *testing.T) {
+				got := string(codexRedactJSONLine([]byte(line)))
+				assert.NotContains(t, got, secret)
+				assert.NotContains(t, got, "opaque-split-codex-line-value")
+			})
+		}
+	}
+}
+
+// A registered secret in an object key, written plainly or with JSON
+// escapes, is masked too: codexRedactValue redacts values only.
+func TestCodexRedactJSONLine_MasksSecretsInKeys(t *testing.T) {
+	const secret = "opaque-key-codex-line-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	for name, line := range map[string]string{
+		"plain key":   `{"` + secret + `":1}`,
+		"escaped key": `{"\u006f` + secret[1:] + `":1}`,
+		"nested key":  `{"a":{"` + secret + `":"x"}} trailing`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, secret[1:])
+			assert.Contains(t, got, "***")
+		})
+	}
+}
+
+// A key that is credential-shaped is masked on a line that is one JSON value
+// too: keys are scanned, not only values.
+func TestCodexRedactJSONLine_MasksTokenShapedKeys(t *testing.T) {
+	t.Parallel()
+	line := `{"toolUseResult":{"` + codexTestSecret + `":1}}`
+	got := string(codexRedactJSONLine([]byte(line)))
+	assert.NotContains(t, got, codexTestSecret)
+	assert.Contains(t, got, `"toolUseResult"`, "ordinary keys survive")
+}
+
+// A value under a key that names a credential is masked even when it matches
+// no pattern, and an ordinary key containing "auth" such as "author" is left
+// alone: masking it would lose the sender a transcript parser reads.
+func TestCodexRedactJSONLine_MasksValuesUnderSensitiveKeys(t *testing.T) {
+	t.Parallel()
+	for name, line := range map[string]string{
+		"password":             `{"input":{"password":"hunter2hunter2"}}`,
+		"authorization header": `{"headers":{"Authorization":"Bearer abcdefgh12345"}}`,
+		"api key":              `{"x":{"api_key":"opaque-value-here"}}`,
+		"nested refresh token": `{"a":{"b":{"refresh_token":"placeholder-refresh-value"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, "hunter2")
+			assert.NotContains(t, got, "Bearer abcdefgh12345")
+			assert.NotContains(t, got, "opaque-value-here")
+			assert.NotContains(t, got, "placeholder-refresh-value")
+			assert.Contains(t, got, "***")
+		})
+	}
+	for name, line := range map[string]string{
+		"author is not sensitive": `{"author":"somebody-long"}`,
+		"short value":             `{"password":"short"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, line, string(codexRedactJSONLine([]byte(line))))
+		})
+	}
+}
+
+// A registered secret that happens to be part of a JSON number is not
+// replaced there: rewriting a number would leave invalid JSON, and the number
+// is not a credential a reader can use.
+func TestCodexRedactJSONLine_KeepsNumbersIntact(t *testing.T) {
+	// Distinctive digits: the registry is process-wide, and a common value
+	// such as "12345678" would also mask unrelated text in other tests.
+	const secret = "864209753197531"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	line := `{"exit_code":` + secret + `}`
+	assert.Equal(t, line, string(codexRedactJSONLine([]byte(line))))
+}
+
+// Two credential-shaped keys that mask to the same text both survive: a map
+// keyed by the mask would keep only the last.
+func TestCodexRedactJSONLine_KeepsCollidingKeysApart(t *testing.T) {
+	t.Parallel()
+	line := `{"` + codexTestSecret + `":1,"` + codexTestSecret + `x":2}`
+	got := string(codexRedactJSONLine([]byte(line)))
+	assert.NotContains(t, got, codexTestSecret)
+	var out map[string]any
+	require.NoError(t, json.Unmarshal([]byte(got), &out))
+	assert.Len(t, out, 2, "both entries survive, under distinct masked keys")
+}
+
+// A line past the parsers' line limit is redacted as text, not decoded: a
+// single huge array would otherwise be expanded into memory.
+func TestCodexRedactJSONLine_RedactsAnOversizeLineWithoutDecoding(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	// The object's keys are out of order: the text path keeps it as written,
+	// while a decode would re-encode it in sorted order.
+	b.WriteString(`["` + codexTestSecret + `",{"b":1,"a":2},`)
+	for b.Len() <= maxTranscriptLineSize {
+		b.WriteString("0,")
+	}
+	b.WriteString("0]")
+	got := string(codexRedactJSONLine([]byte(b.String())))
+	assert.NotContains(t, got, codexTestSecret)
+	assert.Contains(t, got, `{"b":1,"a":2}`, "the line is not decoded or re-encoded")
+	assert.True(t, strings.HasSuffix(got, "0,0]"), "the line is kept")
+}
+
+// A line that is one value of any type is still redacted as JSON: a secret
+// written with JSON escapes in a top-level string is matched.
+func TestCodexRedactJSONLine_RedactsASingleTopLevelString(t *testing.T) {
+	const secret = "opaque-top-level-string-value"
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	got := string(codexRedactJSONLine([]byte(`"\u006f` + secret[1:] + `"`)))
+	assert.NotContains(t, got, secret[1:])
+}
+
+// The whitespace between values and the text after them are kept, and
+// HTML characters are not escaped, so a re-encoded line does not grow.
+func TestCodexRedactJSONLine_KeepsLayoutAndHTML(t *testing.T) {
+	t.Parallel()
+	for _, line := range []string{
+		`{"a":"x"} {"b":"y"}`,
+		`{"a":"x"}` + "\t" + `tail text`,
+		`{"text":"<b>a & b</b>"}`,
+	} {
+		assert.Equal(t, line, string(codexRedactJSONLine([]byte(line))))
+	}
+}
+
 func TestCodexRedactingWriter_HandlesSplitWrites(t *testing.T) {
 	t.Parallel()
 
@@ -118,7 +309,7 @@ func TestCodexRedactFile_RewritesRolloutInPlace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout-2026-09-02T10-00-00-abc.jsonl")
 	body := `{"type":"session_meta","payload":{"id":"abc"}}` + "\n" +
 		`{"type":"response_item","payload":{"output":"token ` + codexTestSecret + `"}}` + "\n"
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 
 	require.NoError(t, codexRedactFile(path))
 
@@ -130,7 +321,7 @@ func TestCodexRedactFile_RewritesRolloutInPlace(t *testing.T) {
 
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the file's mode is preserved")
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the rewritten file is owner-only, whatever the download's mode")
 }
 
 // Compressed rollouts are no longer a redaction concern: ExtractTranscripts
@@ -311,7 +502,7 @@ func TestCodexReadRegular_RefusesAnOversizedArtifact(t *testing.T) {
 	require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
 	require.NoError(t, f.Close())
 
-	_, _, err = codexReadRegular(path)
+	_, err = codexReadRegular(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "artifact limit")
 
@@ -399,7 +590,7 @@ func TestDownloadRedactedDebugLog_FailedDownloadLeavesNothing(t *testing.T) {
 		require.NoError(t, os.WriteFile(dst, []byte(debugLogBody), 0o644))
 		return errors.New("transfer cut")
 	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
-	require.ErrorContains(t, err, "downloading /sandbox/workspace/debug.log: transfer cut")
+	require.ErrorContains(t, err, `downloading "/sandbox/workspace/debug.log": transfer cut`)
 	assertDirHolds(t, dir, map[string]string{})
 }
 
@@ -575,6 +766,6 @@ func TestCodexReadRegular_ReportsAnUnreadableFile(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "locked.log")
 	require.NoError(t, os.WriteFile(path, []byte(debugLogBody), 0o000))
-	_, _, err := codexReadRegular(path)
+	_, err := codexReadRegular(path)
 	assert.ErrorIs(t, err, os.ErrPermission)
 }

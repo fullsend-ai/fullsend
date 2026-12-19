@@ -704,7 +704,7 @@ echo "$@" >> '` + logPath + `'
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-22T10-00-00_abc.jsonl' '/sandbox/pi-config/sessions/sub/2026-08-22T11-00-00_def.jsonl'; exit 0 ;;
+    find\ *) printf '%s\000' '/sandbox/pi-config/sessions/2026-08-22T10-00-00_abc.jsonl' '/sandbox/pi-config/sessions/sub/2026-08-22T11-00-00_def.jsonl'; exit 0 ;;
   esac
   exit 0
 fi
@@ -747,7 +747,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
-    find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl' '/sandbox/pi-config/sessions/agent-1/2026-08-29T10-01-00_kid.jsonl' '/sandbox/pi-config/sessions/agent-12/repo/2026-08-29T10-01-00_kid.jsonl'; exit 0 ;;
+    find\ *) printf '%s\000' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl' '/sandbox/pi-config/sessions/agent-1/2026-08-29T10-01-00_kid.jsonl' '/sandbox/pi-config/sessions/agent-12/repo/2026-08-29T10-01-00_kid.jsonl'; exit 0 ;;
   esac
   exit 0
 fi
@@ -797,7 +797,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     if\ [\ -f\ *) printf '%s\n' '/sandbox/pi-config/subagents/usage.jsonl.read'; exit 0 ;;
-    find\ *) printf '%s\n' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl'; exit 0 ;;
+    find\ *) printf '%s\000' '/sandbox/pi-config/sessions/2026-08-29T10-00-00_parent.jsonl'; exit 0 ;;
   esac
   exit 0
 fi
