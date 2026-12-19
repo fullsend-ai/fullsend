@@ -525,8 +525,9 @@ cancel it in GitHub Actions.
 
 If that read fails, the run stops too, before Vault and the harness, with an
 error that starts `could not read kill_switch from the default branch`. Like
-the stop above, it posts that error as a failure status comment, unless the
-run was cancelled during the read. The read fails when:
+the stop above, it posts that error, with secret values redacted, as a
+failure status comment, unless the run was cancelled during the read. The
+read fails when:
 
 - a GitHub API request still fails after the client's own retries. A 500 to
   504 response, a timeout or a rate limit gets up to five attempts, never past

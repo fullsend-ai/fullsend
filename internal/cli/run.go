@@ -742,7 +742,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// A run cancelled during the read did not fail to read the
 			// switch, so it posts no failure comment.
 			if ctx.Err() == nil {
-				reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, readErr.Error(), "Kill switch read failure", printer)
+				// The detail lands on the issue or PR, where Actions log
+				// masking does not apply, so it gets the same redaction as
+				// a config load failure. Best effort: the native bundle
+				// only feeds redaction here.
+				failureSecrets, _ := nativeBundle.parse()
+				detail := redactFeedback(readErr.Error(), failureSecrets)
+				reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, detail, "Kill switch read failure", printer)
 			}
 			return readErr
 		}
