@@ -3264,7 +3264,8 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// One best-effort writer for the aggregated behavioral metrics. The
 	// happy path calls it eagerly after the loop (post-scripts and
-	// downstream judges read the file); the deferred call catches every
+	// downstream judges read the file), and handleRunCancellation before
+	// SIGTERM can kill the process; the deferred call catches every
 	// fatal exit after an agent has run, such as an agent failure on a
 	// later iteration, so a completed iteration's cost/duration and the
 	// over_budget marker are never lost. An exit before any agent ran
@@ -3455,7 +3456,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 		if cancelled, cancelExitCode, cancelledErr := handleRunCancellation(
 			ctx, runErr, iteration, exitCode, genAISystem, rt.Name(),
-			&metrics, aggMetrics, runDir, agentSpan, toolSpans, attachIterationContent,
+			&metrics, writeAggMetrics, agentSpan, toolSpans, attachIterationContent,
 			printer, lastIterElapsed,
 		); cancelled {
 			lastExitCode = cancelExitCode
@@ -6465,7 +6466,9 @@ func transcriptErrorMessage(te agentruntime.TranscriptError) string {
 }
 
 // handleRunCancellation short-circuits the per-iteration loop in runAgent on
-// context cancellation: it persists partial metrics and finalizes the agent
+// context cancellation: it persists partial metrics through writeMetrics
+// (runAgent's one metrics writer, so the deferred write does not repeat it)
+// and finalizes the agent
 // span immediately, before extraction and validation that would be
 // pointless on a dead sandbox. GitHub Actions cancellation (SIGTERM)
 // terminates the process shortly after — writing metrics here ensures the
@@ -6487,8 +6490,7 @@ func handleRunCancellation(
 	iteration, exitCode int,
 	system, runtimeName string,
 	metrics *agentruntime.RunMetrics,
-	aggMetrics aggregateMetrics,
-	runDir string,
+	writeMetrics func(),
 	agentSpan trace.Span,
 	toolSpans *toolSpanTracker,
 	attachIterationContent func(finishReason string),
@@ -6505,9 +6507,7 @@ func handleRunCancellation(
 	attachIterationContent("error")
 	finalizeAgentSpan(agentSpan, runErr, iteration, exitCode, system, runtimeName, metrics, "", toolSpans)
 	printer.StepWarn(fmt.Sprintf("Run cancelled (iteration %d, %.1fs elapsed)", iteration, lastIterElapsed.Seconds()))
-	if writeErr := writeMetricsJSON(runDir, aggMetrics); writeErr != nil {
-		printer.StepWarn("Failed to write metrics.json: " + writeErr.Error())
-	}
+	writeMetrics()
 	return true, exitCode, fmt.Errorf("run cancelled (iteration %d): %w", iteration, runErr)
 }
 

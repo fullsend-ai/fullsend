@@ -36,6 +36,9 @@ type budgetStub struct {
 	// failIterationEnv fails both the write and the removal of the
 	// per-iteration deadline file, so the run ends before the agent starts.
 	failIterationEnv bool
+	// hangRun makes every claude invocation emit its init event and then
+	// block until killed, so a test can cancel the run mid-iteration.
+	hangRun bool
 }
 
 // useBudgetRunStub is useBudgetRunStubWith for the common case: every claude
@@ -77,6 +80,12 @@ func useBudgetRunStubWith(t *testing.T, stub budgetStub) string {
 		failRun = fmt.Sprintf("        if [ \"$(grep -c '^RUN$' %s)\" -ge %d ]; then exit 97; fi\n",
 			shellQuoteForTest(logPath), stub.failRunFrom)
 	}
+	initLine := shellQuoteForTest(`{"type":"system","subtype":"init","model":"stub-model"}`)
+	hang := ""
+	if stub.hangRun {
+		// exec, so killing the process the runner started kills the sleep.
+		hang = "        printf '%s\\n' " + initLine + "\n        exec sleep 60\n"
+	}
 	iterationEnv := ""
 	if stub.failIterationEnv {
 		// Only the two commands that write and remove the file: .env
@@ -98,7 +107,8 @@ func useBudgetRunStubWith(t *testing.T, stub budgetStub) string {
 		"      *'--output-format stream-json'*)\n" +
 		"        echo RUN >> " + shellQuoteForTest(logPath) + "\n" +
 		failRun +
-		"        printf '%s\\n' " + shellQuoteForTest(`{"type":"system","subtype":"init","model":"stub-model"}`) + "\n" +
+		hang +
+		"        printf '%s\\n' " + initLine + "\n" +
 		"        printf '%s\\n' " + shellQuoteForTest(resultLine) + "\n" +
 		"        exit 0 ;;\n" +
 		// The GitHub connectivity preflight probes for a token; reporting
@@ -473,4 +483,35 @@ func TestRunAgent_NoMetricsWhenNoAgentRan(t *testing.T) {
 	require.Len(t, entries, 1)
 	_, statErr := os.Stat(filepath.Join(outputBase, entries[0].Name(), "metrics.json"))
 	assert.True(t, os.IsNotExist(statErr), "metrics.json was written although no agent ran")
+}
+
+// A cancelled run writes metrics.json once: the cancellation path goes
+// through the run's one writer, so the deferred write does not repeat it.
+// metrics.json is made a directory mid-run so every write attempt fails and
+// logs a line the test can count.
+func TestRunAgent_CancelledRunWritesMetricsOnce(t *testing.T) {
+	logPath := useBudgetRunStubWith(t, budgetStub{hangRun: true})
+	dir := newBudgetHarnessDir(t, 5.00, 3)
+	outputBase := t.TempDir()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer cancel()
+		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if data, _ := os.ReadFile(logPath); strings.Contains(string(data), "\nRUN\n") {
+				if entries, _ := os.ReadDir(outputBase); len(entries) == 1 {
+					_ = os.Mkdir(filepath.Join(outputBase, entries[0].Name(), "metrics.json"), 0o755)
+				}
+				return
+			}
+		}
+	}()
+
+	var out strings.Builder
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err := runAgent(ctx, "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+	require.ErrorContains(t, err, "run cancelled (iteration 1)")
+	assert.Equal(t, 1, strings.Count(out.String(), "Failed to write metrics.json"), out.String())
 }

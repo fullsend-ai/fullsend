@@ -2568,6 +2568,13 @@ func TestHandleRunCancellation(t *testing.T) {
 		agg.TokenUsage.CacheRead = 583_298
 		return agg
 	}
+	// writerFor stands in for runAgent's writeAggMetrics and counts calls.
+	writerFor := func(runDir string, calls *int) func() {
+		return func() {
+			*calls++
+			require.NoError(t, writeMetricsJSON(runDir, buildAgg()))
+		}
+	}
 
 	t.Run("cancelled context persists metrics, finalizes span, skips downstream", func(t *testing.T) {
 		runDir := t.TempDir()
@@ -2582,13 +2589,15 @@ func TestHandleRunCancellation(t *testing.T) {
 		var attachedReasons []string
 		attach := func(reason string) { attachedReasons = append(attachedReasons, reason) }
 		printer := ui.New(io.Discard)
+		writes := 0
 
 		cancelled, lastExitCode, err := handleRunCancellation(
 			ctx, nil, 2, 0, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 1500*time.Millisecond,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 1500*time.Millisecond,
 		)
 
 		require.True(t, cancelled, "ctx.Err() is non-nil: the short-circuit must fire")
+		assert.Equal(t, 1, writes, "metrics go through the run's one writer, once")
 		assert.Equal(t, 0, lastExitCode)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.Canceled, "the returned error must wrap the cancellation cause")
@@ -2625,10 +2634,11 @@ func TestHandleRunCancellation(t *testing.T) {
 		attach := func(string) {}
 		printer := ui.New(io.Discard)
 		runErr := errors.New("sandbox killed")
+		writes := 0
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, runErr, 1, -1, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 0,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 0,
 		)
 
 		require.True(t, cancelled)
@@ -2648,13 +2658,15 @@ func TestHandleRunCancellation(t *testing.T) {
 		attachCalled := false
 		attach := func(string) { attachCalled = true }
 		printer := ui.New(io.Discard)
+		writes := 0
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, nil, 1, 0, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 0,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 0,
 		)
 
 		assert.False(t, cancelled, "a live context must not trigger the short-circuit")
+		assert.Zero(t, writes)
 		assert.NoError(t, err)
 		assert.False(t, attachCalled, "content must not be attached when the run was not cancelled")
 		assert.Empty(t, rec.Ended(), "the span must not be finalized when the run was not cancelled")
@@ -2680,7 +2692,7 @@ func TestHandleRunCancellation(t *testing.T) {
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, nil, 1, 0, "anthropic", "claude",
-			&agentruntime.RunMetrics{}, aggregateMetrics{}, t.TempDir(), agentSpan, tr, func(string) {}, ui.New(io.Discard), time.Second,
+			&agentruntime.RunMetrics{}, func() {}, agentSpan, tr, func(string) {}, ui.New(io.Discard), time.Second,
 		)
 		require.True(t, cancelled)
 		require.Error(t, err)
