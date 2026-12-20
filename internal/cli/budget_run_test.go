@@ -26,6 +26,9 @@ type budgetStub struct {
 	// extraction fails every iteration and the loop retries via its
 	// `continue` path without ever reaching validation.
 	failDownload bool
+	// rejectRepo makes every download a tree whose root .git is a file,
+	// which SafeDownload rejects as a repository-validation failure.
+	rejectRepo bool
 	// failRunFrom makes every claude invocation from this one on exit with
 	// the runtime's hooks-missing code and no result event, which rt.Run
 	// returns as an error. Zero never fails.
@@ -64,6 +67,9 @@ func useBudgetRunStubWith(t *testing.T, stub budgetStub) string {
 	downloadAction := `mkdir -p "$5"; exit 0`
 	if stub.failDownload {
 		downloadAction = "exit 1"
+	}
+	if stub.rejectRepo {
+		downloadAction = `mkdir -p "$5"; : > "$5/.git"; exit 0`
 	}
 	failRun := ""
 	if stub.failRunFrom > 0 {
@@ -317,6 +323,33 @@ func TestRunAgent_BudgetHaltsExtractionFailureRetries(t *testing.T) {
 	assert.True(t, m.OverBudget, "the top-of-loop guard must record the suppressed extraction-failure retry")
 	assert.InDelta(t, 0.06, m.TotalCostUSD, 1e-9)
 	assert.Equal(t, 1, m.Iterations)
+}
+
+// A repository-validation failure under feedback_mode: append retries through
+// its own `continue`. With the budget already reached, the log must not
+// promise that retry and then skip it.
+func TestRunAgent_BudgetHaltsRepositoryValidationRetryWithoutPromisingIt(t *testing.T) {
+	logPath := useBudgetRunStubWith(t, budgetStub{costPerIteration: 0.06, rejectRepo: true})
+	dir := newBudgetHarnessDir(t, 0.05, 3)
+	f, err := os.OpenFile(filepath.Join(dir, "harness", "code.yaml"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteString("  feedback_mode: append\n") // validation_loop is the last block
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	outputBase := t.TempDir()
+
+	var out strings.Builder
+	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
+	err = runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
+		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+	require.EqualError(t, err, "validation failed after 1 iteration(s) (retries stopped by max_cost_usd)")
+
+	assert.Equal(t, 1, countStubRuns(t, logPath))
+	assert.Contains(t, out.String(), "Repository validation failed")
+	assert.Contains(t, out.String(), "Skipping remaining retries")
+	assert.NotContains(t, out.String(), "Will retry")
+	assert.NotContains(t, out.String(), "retrying with validation feedback")
+	assert.True(t, readRunMetrics(t, outputBase).OverBudget)
 }
 
 // Enforcement relies on runtime-reported cost: an iteration reporting $0

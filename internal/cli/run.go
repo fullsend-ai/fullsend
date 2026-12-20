@@ -3665,6 +3665,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				rejected := errors.Is(err, sandbox.ErrRepositoryRejected)
 				if validationFailed && !lastIterTimedOut {
 					if feedbackEnabled && iteration < maxIterations {
+						// The cap suppresses this retry: the top-of-loop
+						// guard records and announces it, so promise nothing.
+						if budgetExhausted {
+							printer.StepWarn("Repository validation failed")
+							continue
+						}
 						feedback := repoValidationUncertainFeedback
 						if rejected {
 							feedback = repoRejectedFeedback
