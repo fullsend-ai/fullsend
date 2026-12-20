@@ -582,15 +582,20 @@ disables nothing because no agent has that harness name.
 
 ## Choosing when review runs
 
-By default, the dispatch workflow decides when the review agent runs: when a
-pull request is opened, pushed to or marked ready (on GitHub a fork pull
-request through [`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests); Dependabot pull
-requests need a `/fs-review` comment), when the
-`fs:review:ready` label is added, and on a `/fs-review` comment. To decide it
-yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
-[CEL expression](cel-triggers-reference.md) over the event. The review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+On GitHub, the dispatch workflow starts review by default when a pull request
+is opened or pushed to outside draft state, or when it is marked ready. The fix
+agent's pushes can also trigger review on a same-repo draft. Fork pull
+requests go through
+[`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests);
+Dependabot pull requests need a `/fs-review` comment. Adding the
+`fs:review:ready` label (same-repo PRs) or commenting `/fs-review` also
+starts review. To decide when review runs, give the `review` entry in
+`.fullsend/config.yaml` a `trigger`: a
+[CEL expression](cel-triggers-reference.md) over the event. The trigger replaces
+the default rules, so it does not inherit the draft gate: it reviews only
+the events its expression matches, but it sees no draft field. A trigger
+matching `opened` or `synchronize` cannot exclude drafts. Review still runs
+in the same `Review` job; the trigger only decides whether that job starts.
 
 To stop the automatic review on every pull request but keep `/fs-review`, add
 this entry to `.fullsend/config.yaml` on your default branch:
@@ -716,6 +721,12 @@ Callers that run `fullsend dispatch` outside the shipped dispatch workflow,
 or an older shim, must provide a mint URL and grant the job `id-token: write`;
 without them the lookup fails and every bot actor is denied. See
 [ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md).
+
+On Jira, the thresholds above also apply to a label that the poller's own
+account adds, or that a bot the `jira` authorization entry lists by account
+ID adds, except under `labels: jira_editors`, the default for a `jira` entry,
+where no threshold applies to any label (see
+[Labels that bots add](jira-integration.md#labels-that-bots-add)).
 
 GitLab uses its own stage router, which applies the same triage and write
 split to slash commands. The GitLab agent job also requires the event actor

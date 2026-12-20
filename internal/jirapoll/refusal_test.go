@@ -27,7 +27,8 @@ type refusingMatcher struct {
 
 func (m *refusingMatcher) RefusedAgents(e *normevent.Event) ([]string, error) {
 	m.calls++
-	if e.Transition.Label == nil || e.Transition.Label.Action != "added" {
+	// Like jiradispatch.Matcher, it answers only a person's label add.
+	if e.Actor.Kind != normevent.ActorHuman || e.Transition.Label == nil || e.Transition.Label.Action != "added" {
 		return nil, nil
 	}
 	return m.refused, m.err

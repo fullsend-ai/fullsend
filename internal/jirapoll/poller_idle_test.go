@@ -79,7 +79,7 @@ func dispatchedKeys(p *Poller) []string {
 
 // An idle candidate is dropped before processing and costs no property write,
 // no listing and no lastCheck write; the cycle line carries the active count.
-func TestRunSkipsIdleCandidates(t *testing.T) {
+func TestRun_SkipsIdleCandidates(t *testing.T) {
 	logs := captureLog(t)
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -141,7 +141,7 @@ func sameSet(a, b []string) bool {
 // Clamped lastCheck values are reported in one line per cycle, not one
 // WARNING per idle issue. The line is an alert only when an issue's
 // activity after its lastCheck is itself older than the backfill window.
-func TestRunLogsOneClampLinePerCycle(t *testing.T) {
+func TestRun_LogsOneClampLinePerCycle(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	seed := func(mc *mockClient) {
 		for n := 1; n <= 2; n++ {
@@ -246,7 +246,7 @@ func TestRunLogsOneClampLinePerCycle(t *testing.T) {
 // A change inside detectChanges' 10-second margin is handed off, stays
 // active (lastCheck is held below it) and is handed off again next cycle:
 // today's accepted duplicate, not a loss.
-func TestRunInMarginChangeStaysActive(t *testing.T) {
+func TestRun_InMarginChangeStaysActive(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-2*time.Second))}
@@ -278,7 +278,7 @@ func TestRunInMarginChangeStaysActive(t *testing.T) {
 
 // A first look at an issue whose activity is all older than the backfill
 // window hands off nothing, saves a lastCheck, and the next cycle skips it.
-func TestRunFirstLookOldActivityThenIdle(t *testing.T) {
+func TestRun_FirstLookOldActivityThenIdle(t *testing.T) {
 	old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, old, old)}
@@ -310,7 +310,7 @@ func TestRunFirstLookOldActivityThenIdle(t *testing.T) {
 // Neither warning prints the stored value. The cases cover both ways a
 // stored value can fail: JSON that is not a string, and a string that is
 // not a timestamp.
-func TestRunGarbageLastCheckTreatedAsUnset(t *testing.T) {
+func TestRun_GarbageLastCheckTreatedAsUnset(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		stored string
@@ -362,7 +362,7 @@ func TestRunGarbageLastCheckTreatedAsUnset(t *testing.T) {
 
 // A cycle whose every active issue fails ends in an error. Here the one
 // active issue's lastCheck cannot be read.
-func TestRunAllActiveIssuesFailedFailsCycle(t *testing.T) {
+func TestRun_AllActiveIssuesFailedFailsCycle(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{idleTestIssue(1, now.Add(-48*time.Hour), now.Add(-time.Hour))}
@@ -383,7 +383,7 @@ func TestRunAllActiveIssuesFailedFailsCycle(t *testing.T) {
 // item 2): only an issue whose usable lastCheck is at or after its updated
 // value is dropped; every error and unset case keeps the issue. The filter
 // reads no property itself.
-func TestFilterActiveDecision(t *testing.T) {
+func TestFilterActive_Decision(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	key := lastCheckPropertyKey("acme", "platform")
 	stamp := func(t time.Time) json.RawMessage {
@@ -433,7 +433,7 @@ func TestFilterActiveDecision(t *testing.T) {
 
 // A GitLab-target poller compares updated with its own lastCheck key, not
 // the GitHub-style one.
-func TestFilterActiveGitLabTargetReadsItsOwnKey(t *testing.T) {
+func TestFilterActive_GitLabTargetReadsItsOwnKey(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	opts := Options{
 		TargetRepo:   "group/project",
@@ -469,7 +469,7 @@ func runCycle(t *testing.T, mc *mockClient, name string) *Poller {
 
 // After a look, lastCheck reaches the issue's updated value even when that
 // is after the newest label add, so the next cycle skips the issue.
-func TestRunLastCheckReachesUpdated(t *testing.T) {
+func TestRun_LastCheckReachesUpdated(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	updated := now.Add(-time.Minute)
 	mc := newMockClient()
@@ -494,7 +494,7 @@ func TestRunLastCheckReachesUpdated(t *testing.T) {
 
 // Jira can stamp updated after every comment and changelog entry. One look
 // finds nothing, moves lastCheck to updated, and the issue goes quiet.
-func TestRunUpdatedWithoutEntryLooksOnce(t *testing.T) {
+func TestRun_UpdatedWithoutEntryLooksOnce(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	updated := now.Add(-time.Minute)
 	mc := newMockClient()
@@ -521,7 +521,7 @@ func TestRunUpdatedWithoutEntryLooksOnce(t *testing.T) {
 // on the look that finds it; the row then catches up a few milliseconds
 // past the entry, which costs one more look with no hand-off, and then the
 // issue is idle.
-func TestRunSearchRowOlderThanListing(t *testing.T) {
+func TestRun_SearchRowOlderThanListing(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	labelAt := now.Add(-5 * time.Minute)
 	mc := newMockClient()
@@ -552,7 +552,7 @@ func TestRunSearchRowOlderThanListing(t *testing.T) {
 // A search row can lag a new label add (the search is eventually
 // consistent). The filter then skips the issue, but the label add is not
 // lost: it is handed off once the row catches up.
-func TestRunStaleSearchRowDelaysButDoesNotLose(t *testing.T) {
+func TestRun_StaleSearchRowDelaysButDoesNotLose(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-20 * time.Minute)
 	labelAt := now.Add(-5 * time.Minute)
@@ -574,7 +574,7 @@ func TestRunStaleSearchRowDelaysButDoesNotLose(t *testing.T) {
 // detectChanges raises maxSeen to the search row's updated value when that
 // is later, never lowers it, ignores an unparseable value, and still caps
 // the result below fetch start.
-func TestDetectChangesMaxSeenReachesUpdated(t *testing.T) {
+func TestDetectChanges_MaxSeenReachesUpdated(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	lastCheck := now.Add(-time.Hour)
 	labelAt := now.Add(-10 * time.Minute)
@@ -619,7 +619,7 @@ func TestDetectChangesMaxSeenReachesUpdated(t *testing.T) {
 // The search returns each candidate's lastCheck, so an idle candidate costs
 // no property read (ADR 0085, Decision item 2); a processed issue's lastCheck
 // is still read from the issue before processing.
-func TestRunTakesLastCheckFromSearch(t *testing.T) {
+func TestRun_TakesLastCheckFromSearch(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
 	mc.searchResult = []jira.Issue{
