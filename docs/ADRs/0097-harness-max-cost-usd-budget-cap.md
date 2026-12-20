@@ -24,6 +24,13 @@ overlay may set any harness field, including fields added later: like
 `base`, `trigger`, `overlays`, `slug` and `role`, the cap stays top level.
 ADR 0112's other overlay rules remain current.
 
+<!-- ADRs are point-in-time records, but not fully frozen after acceptance.
+     Minor annotations are welcome: cross-references to related ADRs, short
+     notes linking to newer decisions, or clarifying remarks. However, do not
+     substantially rewrite the Context, Decision, or Consequences sections. If
+     the decision itself needs to change, write a new ADR that supersedes this
+     one. For evolving design narrative, use docs/architecture.md. -->
+
 ## Context
 
 The harness schema ([ADR 0024](0024-harness-definitions.md)) caps a run's
@@ -56,6 +63,9 @@ means deciding what per-iteration remainder each invocation gets and what
 a mid-iteration budget trip should mean for the run's outcome. Wiring it
 would tighten the cap on the Claude runtime only, and is left to its own
 decision.
+
+This ADR aims to let a repo stop a run from starting more `validation_loop`
+retries once the run's reported spend reaches a set amount.
 
 ## Decision
 
