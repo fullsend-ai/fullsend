@@ -183,12 +183,17 @@ var minStallTimeout = 2 * subagentLivenessTick
 const codexPollSilence = 5 * time.Minute
 
 // stallTimeoutFloor is the least non-zero stall timeout runtimeName can run
-// under without a healthy run reading as silence, and why.
+// under without a healthy run reading as silence, and why. minStallTimeout is
+// sized for pi's sub-agent tick but applies to every runtime, so only pi is
+// given that reason.
 func stallTimeoutFloor(runtimeName string) (time.Duration, string) {
-	if runtimeName == "codex" {
+	switch runtimeName {
+	case "codex":
 		return codexPollSilence + minStallTimeout, fmt.Sprintf("a codex poll of a running command writes nothing for up to %s", codexPollSilence)
+	case "pi":
+		return minStallTimeout, fmt.Sprintf("a pi sub-agent feeds the watchdog only every %s", subagentLivenessTick)
 	}
-	return minStallTimeout, fmt.Sprintf("a pi sub-agent feeds the watchdog only every %s", subagentLivenessTick)
+	return minStallTimeout, "the least stall timeout on any runtime"
 }
 
 // resolveStallTimeout returns the event-inactivity timeout for the run:
