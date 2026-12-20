@@ -3591,6 +3591,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 
 		if fatalStallErr != nil {
+			// This return skips the post-agent output scan (9f), so run it on
+			// the output files just pulled before they are kept.
+			if h.SecurityEnabled() {
+				printer.StepStart("Running post-agent output scan")
+				if err := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer); err != nil {
+					printer.StepWarn(failureLine("Output scan error", err, progressVerbosity))
+				}
+			}
 			return fatalStallErr
 		}
 
