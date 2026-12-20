@@ -94,8 +94,8 @@ func TestIsAuthorized_JiraLabelAddedRequiresRoleByDefault(t *testing.T) {
 func TestIsAuthorized_JiraOpenedFollowsActorRole(t *testing.T) {
 	// A Jira issue-opened event takes the per-harness role threshold under
 	// every AuthOptions value, including the labels: project_roles policy
-	// that resolves every event through project roles: a write actor
-	// dispatches triage, an unresolved actor does not.
+	// that resolves every event but a comment through project roles: a
+	// write actor dispatches triage, an unresolved actor does not.
 	jiraOpened := func(role normevent.ActorRole) *normevent.Event {
 		return &normevent.Event{
 			Transition: normevent.Transition{Kind: normevent.TransitionOpened},
@@ -447,6 +447,14 @@ func TestFilterAuthorizedHarnesses(t *testing.T) {
 		names(FilterAuthorizedHarnesses(candidates, jiraLabel)))
 	assert.Equal(t, []string{"review", "code", "triage", "custom", "nil-harness"},
 		names(FilterAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{JiraLabelsByEditPermission: true})))
+
+	// The partition decides each harness as the filter does, in order.
+	allowed, refused := PartitionAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{})
+	assert.Equal(t, []string{"review", "triage"}, names(allowed))
+	assert.Equal(t, []string{"code", "custom", "nil-harness"}, names(refused))
+	allowed, refused = PartitionAuthorizedHarnessesWith(candidates, jiraLabel, AuthOptions{JiraLabelsByEditPermission: true})
+	assert.Len(t, allowed, len(candidates))
+	assert.Empty(t, refused)
 }
 
 func TestAuthOptionsFor(t *testing.T) {

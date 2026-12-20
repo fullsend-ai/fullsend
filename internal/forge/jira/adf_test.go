@@ -2490,10 +2490,10 @@ func TestMarkdownToADF_DetailsToExpandNode(t *testing.T) {
 
 func TestMarkdownToADF_DetailsWithStickySentinelsStripped(t *testing.T) {
 	// Sticky history sentinels (<!-- sticky:history-start/end -->) are
-	// parser metadata used by sticky.BuildUpdatedBody for history
-	// reconstruction. They must be consumed during the <details> →
-	// expand conversion and must not appear as visible text inside the
-	// rendered expansion.
+	// parser metadata carried by comments posted by pre-#9334 CLIs that
+	// folded prior results into <details> blocks. They must be consumed
+	// during the <details> → expand conversion and must not appear as
+	// visible text inside the rendered expansion.
 	input := "text\n\n<details><summary>Prior run</summary>\n" +
 		"<!-- sticky:history-start -->\n- item one\n- item two\n" +
 		"<!-- sticky:history-end -->\n</details>\n\nmore text"
@@ -2532,7 +2532,7 @@ func TestMarkdownToADF_DetailsWithStickySentinelsStripped(t *testing.T) {
 }
 
 func TestMarkdownToADF_DetailsMultiBlock(t *testing.T) {
-	// When sticky.BuildUpdatedBody produces <details> blocks with blank
+	// When pre-#9334 CLIs produced <details> blocks with blank
 	// lines inside (between <summary> and the sentinel, and between the
 	// sentinel and </details>), goldmark splits the markup across
 	// multiple AST siblings. tryDetailsExpand must collect them all into

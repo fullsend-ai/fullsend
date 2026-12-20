@@ -11,6 +11,8 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/fullsend-ai/fullsend/internal/sticky"
+	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
 const reviewSkipMarker = "<!-- fullsend:review-skip -->"
@@ -65,7 +67,9 @@ func newReviewDedupCmd() *cobra.Command {
 			result := decideReviewDedup(cmd.Context(), client, owner, repoName, pr, appSet, appClientID)
 			writeReviewDedupOutput(cmd, result)
 			if publish && result.Skip {
-				if err := publishReviewSkip(cmd.Context(), client, owner, repoName, pr, result.PriorURL); err != nil {
+				// Progress goes to stderr: stdout carries the key=value
+				// lines the workflow parses.
+				if err := publishReviewSkip(cmd.Context(), client, owner, repoName, pr, result.PriorURL, ui.New(cmd.ErrOrStderr())); err != nil {
 					fmt.Fprintln(cmd.ErrOrStderr(), "::warning::Could not publish review skip note; running review")
 					fmt.Fprintln(cmd.OutOrStdout(), "skipped=false")
 					return nil
@@ -186,7 +190,7 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 		result.Reason, result.Warning = "formal reviews are unavailable", true
 		return result
 	}
-	if !hasApprovedReview(reviews, owner, appSet, priorHead) {
+	if !hasApprovedReview(reviews, owner, appSet, priorHead, after.HeadSHA) {
 		result.Reason = "no approved bot review for the reviewed head"
 		return result
 	}
@@ -228,6 +232,11 @@ func latestVerifiedReviewComment(comments []forge.IssueComment, owner, appSet, a
 
 func reviewHashAndHead(body string) (string, string) {
 	section := body
+	// Read-side shim: reviews posted by pre-#9334 CLIs folded prior
+	// results below a sticky:history-start sentinel; the diff-hash and
+	// head markers to compare live in the current section above it. The
+	// machinery that wrote the sentinel is gone (#9517) — keep reading
+	// it until those review comments have aged out of open PRs.
 	if idx := strings.Index(section, "<!-- sticky:history-start -->"); idx >= 0 {
 		section = section[:idx]
 	}
@@ -244,7 +253,24 @@ func reviewHashAndHead(body string) (string, string) {
 	return hash, head
 }
 
-func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head string) bool {
+// hasApprovedReview reports whether the bot's latest formal review is the
+// approval of head. Besides a live APPROVED review it accepts one that GitHub
+// later marked DISMISSED, because repositories that dismiss stale approvals on
+// push do so before the synchronize dispatch runs. GitHub overwrites the
+// dismissed review's state, so the original verdict comes from the caller:
+// post-review publishes the diff-hash and head markers only after a formal
+// approval of that head succeeds, and every later bot verdict posts a newer
+// review comment, so a matching marker on the latest review comment is the
+// approval of head. A dismissal while head is still the PR head cannot come
+// from a push, so it fails open.
+//
+// Known limitation: a DISMISSED review carries no dismissal metadata here
+// (forge.Client does not expose the review_dismissed timeline event), so an
+// automatic stale dismissal cannot be told apart from a manual one made after
+// a push. A manual dismissal followed by an unchanged-diff push is therefore
+// also treated as approved and its synchronize review is skipped; a manual
+// review trigger still forces a review.
+func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, currentHead string) bool {
 	logins := reviewBotLogins(owner, appSet)
 	var latest *forge.PullRequestReview
 	for i := range reviews {
@@ -263,20 +289,36 @@ func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head st
 			latest = review
 		}
 	}
-	return latest != nil && latest.State == "APPROVED" && latest.CommitID != "" && strings.EqualFold(latest.CommitID, head)
+	if latest == nil || latest.CommitID == "" || !strings.EqualFold(latest.CommitID, head) {
+		return false
+	}
+	switch latest.State {
+	case "APPROVED":
+		return true
+	case "DISMISSED":
+		return currentHead != "" && !strings.EqualFold(currentHead, head)
+	default:
+		return false
+	}
 }
 
 // publishReviewSkip posts a new skip note at the end of the thread for every
-// skipped review, like every other posting door; it never lists comments,
-// resolves the posting identity, or updates an earlier note in place.
-func publishReviewSkip(ctx context.Context, client forge.Client, owner, repo string, pr int, priorURL string) error {
+// skipped review, like every other posting door; it never updates an earlier
+// note in place. Once the note is posted, the poster's earlier skip notes are
+// minimized as outdated (#9957), best effort: a failure there is logged to
+// printer and the skip still counts as published.
+func publishReviewSkip(ctx context.Context, client forge.Client, owner, repo string, pr int, priorURL string, printer *ui.Printer) error {
 	body := reviewSkipMarker + "\nFullsend skipped this synchronize review because the effective diff is unchanged from the previous approved review"
 	if priorURL != "" {
 		body += " (" + priorURL + ")"
 	}
 	body += ". No new review findings were generated."
-	_, err := client.CreateIssueComment(ctx, owner, repo, pr, body)
-	return err
+	created, err := client.CreateIssueComment(ctx, owner, repo, pr, body)
+	if err != nil {
+		return err
+	}
+	sticky.MinimizeSuperseded(ctx, client, owner, repo, pr, reviewSkipMarker, created, printer)
+	return nil
 }
 
 // supersedeReviewSkip edits the bot's earlier skip notes in place — unlike

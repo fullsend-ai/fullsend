@@ -10,6 +10,7 @@ import (
 	"github.com/cucumber/godog"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -33,6 +34,8 @@ const (
 	stepLastIssueCommentContainingContains = `^the last comment on the issue containing "([^"]+)" contains "([^"]+)"$`
 	stepIssueCommentOtherThanLastContains  = `^a comment on the issue other than the last contains "([^"]+)"$`
 	stepNoTargetCommentContains            = `^no comment on the (issue|pull request) contains "([^"]+)"$`
+	stepTargetVisibleCommentCountContains  = `^the (issue|pull request) has (\d+) visible comments? containing "([^"]+)"$`
+	stepTargetEarlierCommentsMinimized     = `^every comment on the (issue|pull request) containing "([^"]+)" other than the last is minimized$`
 )
 
 // registerForgeStateSteps binds Then steps that assert what agent
@@ -47,6 +50,9 @@ const (
 // existing pull request label and close steps write through the same
 // endpoints.
 func registerForgeStateSteps(sc *godog.ScenarioContext) {
+	sc.Step(`^the issue has exactly one of the labels "([^"]+)" or "([^"]+)"$`, func(ctx context.Context, first, second string) (context.Context, error) {
+		return ctx, thenIssueHasExactlyOneLabel(world.FromContext(ctx), first, second)
+	})
 	sc.Step(`^the (`+targetAlternation+`) does not have label "([^"]+)"$`, func(ctx context.Context, target, label string) (context.Context, error) {
 		return ctx, thenTargetLabel(world.FromContext(ctx), target, label, false)
 	})
@@ -80,6 +86,16 @@ func registerForgeStateSteps(sc *godog.ScenarioContext) {
 	})
 	sc.Step(stepIssueCommentOtherThanLastContains, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenIssueCommentOtherThanLastContains(world.FromContext(ctx), text)
+	})
+	sc.Step(stepTargetVisibleCommentCountContains, func(ctx context.Context, target, count, text string) (context.Context, error) {
+		n, err := strconv.Atoi(count)
+		if err != nil {
+			return ctx, fmt.Errorf("parsing comment count %q: %w", count, err)
+		}
+		return ctx, thenTargetVisibleCommentCountContains(world.FromContext(ctx), target, n, text)
+	})
+	sc.Step(stepTargetEarlierCommentsMinimized, func(ctx context.Context, target, text string) (context.Context, error) {
+		return ctx, thenTargetEarlierCommentsMinimized(world.FromContext(ctx), target, text)
 	})
 	sc.Step(`^the pull request body contains "([^"]+)"$`, func(ctx context.Context, text string) (context.Context, error) {
 		return ctx, thenPullRequestBodyContains(world.FromContext(ctx), text)
@@ -159,6 +175,19 @@ func thenTargetLabel(w *world.World, target, label string, want bool) error {
 	}
 	if !want && has {
 		return fmt.Errorf("%s #%d labels %v include %q", target, item.Number, item.Labels, label)
+	}
+	return nil
+}
+
+// During the writer rollout either spelling can request work. Check both
+// against one snapshot so a double write cannot pass as a single handoff.
+func thenIssueHasExactlyOneLabel(w *world.World, first, second string) error {
+	issue, err := readTarget(w, targetIssue)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(issue.Labels, first) == slices.Contains(issue.Labels, second) {
+		return fmt.Errorf("issue #%d labels %v: want exactly one of %q or %q", issue.Number, issue.Labels, first, second)
 	}
 	return nil
 }
@@ -309,6 +338,90 @@ func thenIssueCommentOtherThanLastContains(w *world.World, text string) error {
 		}
 	}
 	return fmt.Errorf("no comment before the last on issue #%d contains %q (%d comments checked)", number, text, len(comments)-1)
+}
+
+// matchingCommentsMinimized lists the comments on the scenario's issue or
+// pull request that contain text, oldest first, with whether each one is
+// minimized. It needs an SCM driver that implements
+// scm.CommentMinimizedReader.
+func matchingCommentsMinimized(w *world.World, target, text string) ([]forge.IssueComment, []bool, int, error) {
+	reader, ok := w.SCM.(scm.CommentMinimizedReader)
+	if !ok {
+		return nil, nil, 0, fmt.Errorf("the SCM driver cannot read whether a comment is minimized")
+	}
+	comments, number, err := listTargetComments(w, target)
+	if err != nil {
+		return nil, nil, number, err
+	}
+	var states map[string]bool
+	err = cleanupRetry(w.Logf, fmt.Sprintf("read minimized comment states on %s #%d", target, number), func() error {
+		var readErr error
+		states, readErr = reader.ListCommentMinimizedStates(context.Background(), w.RepoOwner, w.RepoName, number)
+		return readErr
+	})
+	if err != nil {
+		return nil, nil, number, fmt.Errorf("reading minimized comment states on %s #%d: %w", target, number, err)
+	}
+	var matched []forge.IssueComment
+	var minimized []bool
+	for _, c := range comments {
+		if !strings.Contains(c.Body, text) {
+			continue
+		}
+		folded, ok := states[c.NodeID]
+		if !ok {
+			return nil, nil, number, fmt.Errorf("no minimized state read for comment %d (node %q) on %s #%d", c.ID, c.NodeID, target, number)
+		}
+		matched = append(matched, c)
+		minimized = append(minimized, folded)
+	}
+	return matched, minimized, number, nil
+}
+
+// thenTargetVisibleCommentCountContains asserts that exactly count
+// comments on the scenario's issue or pull request contain text and are
+// not minimized. A re-run folds the earlier results it supersedes
+// (#9957), so one result per marker stays expanded however many runs
+// appended a comment.
+func thenTargetVisibleCommentCountContains(w *world.World, target string, count int, text string) error {
+	matched, minimized, number, err := matchingCommentsMinimized(w, target, text)
+	if err != nil {
+		return err
+	}
+	visible := 0
+	for _, folded := range minimized {
+		if !folded {
+			visible++
+		}
+	}
+	if visible != count {
+		return fmt.Errorf("%s #%d has %d visible comments containing %q, want %d (%d matching comments checked)", target, number, visible, text, count, len(matched))
+	}
+	return nil
+}
+
+// thenTargetEarlierCommentsMinimized asserts that the scenario's issue or
+// pull request has at least two comments containing text, that every one
+// of them but the newest is minimized, and that the newest is not: the
+// earlier results show as outdated and the current one stays readable.
+func thenTargetEarlierCommentsMinimized(w *world.World, target, text string) error {
+	matched, minimized, number, err := matchingCommentsMinimized(w, target, text)
+	if err != nil {
+		return err
+	}
+	if len(matched) < 2 {
+		return fmt.Errorf("%s #%d has %d comments containing %q, need at least 2", target, number, len(matched), text)
+	}
+	last := len(matched) - 1
+	for i := range last {
+		if !minimized[i] {
+			return fmt.Errorf("comment %d on %s #%d containing %q is not minimized:\n%s", matched[i].ID, target, number, text, matched[i].Body)
+		}
+	}
+	if minimized[last] {
+		return fmt.Errorf("the newest comment on %s #%d containing %q is minimized:\n%s", target, number, text, matched[last].Body)
+	}
+	return nil
 }
 
 // thenPullRequestBodyContains asserts that the scenario's pull request

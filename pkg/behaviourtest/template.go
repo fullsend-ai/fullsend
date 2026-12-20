@@ -44,7 +44,11 @@ func newTemplateWorld(
 		// a fresh recorder for the bootstrap record.
 		failRun(t, nil, suiteName, err)
 	}
-	orgDrivers := orgDriversFor(cfg.SCM, cfg.CI)
+	// The CI driver caps its waits by the go test deadline, so a stuck
+	// wait fails one scenario as infrastructure instead of panicking the
+	// whole suite at its timeout (#10485).
+	suiteDeadline, _ := t.Deadline()
+	orgDrivers := orgDriversFor(cfg.SCM, cfg.CI, suiteDeadline)
 	scmDriver, ciDriver, err := orgDrivers(access.Client, access.Token)
 	if err != nil {
 		failRun(t, nil, suiteName, fmt.Errorf("creating SCM and CI drivers: %w", err))

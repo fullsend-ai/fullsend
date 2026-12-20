@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,17 +96,23 @@ Examples:
 
 func newAgentListCmd() *cobra.Command {
 	var fullsendDir string
+	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered agents",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if jsonOutput {
+				// Stdout holds only the JSON document; warnings go to stderr.
+				return runAgentListJSON(fullsendDir, cmd.OutOrStdout(), ui.New(cmd.ErrOrStderr()))
+			}
 			printer := ui.New(os.Stdout)
 			return runAgentList(fullsendDir, printer)
 		},
 	}
 	addFullsendDirFlag(cmd, &fullsendDir)
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON output instead of table")
 	return cmd
 }
 
@@ -230,8 +238,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 		return fmt.Errorf("agent set applies to per-repo configs; %s is an org config", configPath)
 	}
 
-	// Start from the current effective values so an unset flag keeps them.
-	current, _ := config.AgentSettingsFor(cfg.AgentEntries(), agentName)
+	// Seed from the overlay's own entry so an unset flag keeps this
+	// layer's value: starting from the merged view would freeze the
+	// parent layer's settings (e.g. a base model) into this config.
+	current, _ := config.AgentSettingsFor(localAgentEntries(cfg), agentName)
 	runtimeName, model, effort := current.Runtime, current.Model, current.Effort
 	if f.runtimeSet {
 		runtimeName = f.runtime
@@ -243,14 +253,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 		effort = f.effort
 	}
 
-	// Seed from the overlay's own entry: writing the merged map back
-	// would freeze the parent layer's entries into this config.
-	localSubagents, _ := config.AgentSettingsFor(localAgentEntries(cfg), agentName)
-
 	var subagents map[string]*string
-	if localSubagents.Subagents != nil {
-		subagents = make(map[string]*string, len(localSubagents.Subagents))
-		for k, v := range localSubagents.Subagents {
+	if current.Subagents != nil {
+		subagents = make(map[string]*string, len(current.Subagents))
+		for k, v := range current.Subagents {
 			// A nil value is a tombstone; carry it over rather than
 			// dereferencing it.
 			if v == nil {
@@ -315,7 +321,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 	}
 	printer.StepDone(msg)
 	if f.subagentSet {
-		warnOpenAISubagentWithoutProvider(cfg, absDir, agentName, runtimeName, subagents, printer)
+		// The warning needs the effective runtime, which an unset local
+		// value inherits from the parent layer.
+		effective, _ := config.AgentSettingsFor(cfg.AgentEntries(), agentName)
+		warnOpenAISubagentWithoutProvider(cfg, absDir, agentName, effective.Runtime, subagents, printer)
 	}
 	return nil
 }
@@ -513,6 +522,140 @@ func runAgentList(fullsendDir string, printer *ui.Printer) error {
 		printer.Raw(fmt.Sprintf("%-*s  %s\n", maxName, a.DerivedName(), displaySource))
 	}
 	return nil
+}
+
+// agentListJSONSchemaVersion is the schema_version `agent list --json`
+// writes. Keep it in lockstep with docs/cli/agent-list.schema.json.
+const agentListJSONSchemaVersion = 1
+
+// Values of agentListEntry.Kind.
+const (
+	agentListKindBuiltIn = "built-in"
+	agentListKindURL     = "url"
+	agentListKindLocal   = "local"
+)
+
+// agentListJSON is the stdout document of `agent list --json`. It is a
+// dedicated output type so the config types carry no JSON contract.
+type agentListJSON struct {
+	SchemaVersion int              `json:"schema_version"`
+	Agents        []agentListEntry `json:"agents"`
+}
+
+// agentListEntry describes one registered agent.
+type agentListEntry struct {
+	Name      string             `json:"name"`
+	Kind      string             `json:"kind"`
+	Source    string             `json:"source,omitempty"`
+	SHA       string             `json:"sha,omitempty"`
+	Ref       string             `json:"ref,omitempty"`
+	Integrity string             `json:"integrity,omitempty"`
+	Base      *agentListBase     `json:"base,omitempty"`
+	Runtime   string             `json:"runtime,omitempty"`
+	Model     string             `json:"model,omitempty"`
+	Effort    string             `json:"effort,omitempty"`
+	Subagents map[string]*string `json:"subagents,omitempty"`
+	Trigger   string             `json:"trigger,omitempty"`
+	Harness   bool               `json:"harness,omitempty"`
+}
+
+// agentListBase describes the base: reference of a local harness.
+type agentListBase struct {
+	Source    string `json:"source"`
+	SHA       string `json:"sha,omitempty"`
+	Integrity string `json:"integrity,omitempty"`
+}
+
+// splitAgentSource splits a raw source into the source without its
+// #sha256= fragment, the commit SHA in a URL path and the integrity hash.
+// It reads the raw value, so the hash is still present.
+func splitAgentSource(raw string) (source, sha, integrity string) {
+	source, integrity, _ = urlutil.ParseIntegrityHash(raw)
+	if urlutil.IsURL(source) {
+		sha = findSHAInURL(source)
+	}
+	return source, sha, integrity
+}
+
+// runAgentListJSON writes the registered agents as one JSON document to
+// out. Nothing else is written to out; a local harness whose base: cannot
+// be read is reported on warn and listed without base.
+func runAgentListJSON(fullsendDir string, out io.Writer, warn *ui.Printer) error {
+	absDir, err := filepath.Abs(fullsendDir)
+	if err != nil {
+		return fmt.Errorf("resolving fullsend dir: %w", err)
+	}
+
+	dirCfg, err := config.LoadConfig(absDir, config.LoadOpts{MissingOK: false})
+	if err != nil {
+		return err
+	}
+	if _, err := harness.RegisteredAgents(dirCfg); err != nil {
+		return err
+	}
+
+	doc := agentListJSON{
+		SchemaVersion: agentListJSONSchemaVersion,
+		Agents:        []agentListEntry{},
+	}
+	for _, a := range dirCfg.AgentEntries() {
+		e := agentListEntry{
+			Name:      a.DerivedName(),
+			Ref:       a.Ref,
+			Runtime:   a.Runtime,
+			Model:     a.Model,
+			Effort:    a.Effort,
+			Subagents: a.Subagents,
+			Harness:   len(a.HarnessBlocks()) > 0,
+		}
+		if strings.TrimSpace(a.Trigger) != "" {
+			e.Trigger = a.Trigger
+		}
+		e.Source, e.SHA, e.Integrity = splitAgentSource(a.Source)
+		switch {
+		case a.Source == "":
+			e.Kind = agentListKindBuiltIn
+		case urlutil.IsURL(e.Source):
+			e.Kind = agentListKindURL
+		default:
+			e.Kind = agentListKindLocal
+			base, err := localHarnessBase(absDir, a.Source)
+			if err != nil {
+				warn.StepWarn(fmt.Sprintf("agent %q: base not listed: %v", e.Name, err))
+			}
+			e.Base = base
+		}
+		doc.Agents = append(doc.Agents, e)
+	}
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding JSON: %w", err)
+	}
+	data = append(data, '\n')
+	if _, err := out.Write(data); err != nil {
+		return fmt.Errorf("writing JSON: %w", err)
+	}
+	return nil
+}
+
+// localHarnessBase reads the base: reference of the local harness at
+// source. It returns nil when the harness declares no base.
+func localHarnessBase(absDir, source string) (*agentListBase, error) {
+	path, err := containedLocalPath(absDir, source)
+	if err != nil {
+		return nil, err
+	}
+	h, err := harness.LoadRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	if h.Base == "" {
+		return nil, nil
+	}
+	b := &agentListBase{}
+	b.Source, b.SHA, b.Integrity = splitAgentSource(h.Base)
+	return b, nil
 }
 
 func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {

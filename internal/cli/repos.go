@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -39,6 +40,7 @@ managing fullsend across many repositories and organizations.`,
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
+	cmd.AddCommand(newReposMigrateTrackerCmd())
 	return cmd
 }
 
@@ -420,6 +422,7 @@ type reposInstallConfig struct {
 	force               bool
 	reactivateSchedules bool
 	gitlabToken         string
+	jsonOutput          bool
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -565,9 +568,10 @@ is supplied) for Vertex sub-agents; FULLSEND_OPENAI_API_KEY is removed only
 once the identifiers are live on the default branch. openai-wif on a GitLab
 repo is rejected before any write.
 
-Jira polling follows each repo's effective Jira discovery setting:
-tracker.jira.poll.enabled, or a Jira entity source with discovery that an
-enabled agent binds in entities.source. The Jira site, project and query come
+Jira polling follows each repo's effective Jira discovery setting: a Jira
+entity source with discovery enabled (the default), including the source
+normalized in memory from tracker.jira when tracker.jira.poll.enabled is
+true. Agent entities bindings do not affect it. The Jira site, project and query come
 only from the effective configuration. When discovery is enabled, --jira-token and the optional --jira-email are written as
 FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL, or an Atlassian service
 account's OAuth 2.0 credential is written with --jira-client-id and
@@ -576,7 +580,12 @@ FULLSEND_JIRA_CLIENT_SECRET. A credential set is required when the repo has
 no Jira credentials yet, and an omitted flag keeps the existing secret. The
 two credential sets are mutually exclusive; supplying one removes existing
 secrets of the other. When polling is false or omitted, Fullsend-owned poll
-resources are removed and the Jira secrets are left in place.
+resources are removed and the Jira secrets are left in place. On GitHub, when
+the managed poll workflow sends each dispatch record as a signed
+workflow_dispatch event, install also writes FULLSEND_DISPATCH_SECRET, the key
+that signs and checks the records, if the repo has none. Disabling polling
+keeps that secret. Uninstall deletes the GitHub key only when the recorded
+ownership matches the secret's current timestamps.
 
 Trace signing keys (ADR 0154) are provisioned on GitHub only. A fresh
 install generates a trace installation ID and an Ed25519 key pair,
@@ -622,6 +631,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 			secrets := append([]string{opts.gitlabToken, opts.openAIAPIKey, opts.jiraToken, opts.jiraClientSecret}, roleTokenValues(opts.gitlabRoleTokens)...)
 			ctx, restore := reposVerboseContext(cmd, secrets...)
 			defer restore()
+			if opts.jsonOutput {
+				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), cmd.ErrOrStderr(), secrets...)
+			}
 			return runReposInstall(ctx, opts)
 		},
 	}
@@ -629,6 +641,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -636,10 +649,10 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.openAIAPIKey, "openai-api-key", "", "OpenAI API key written as FULLSEND_OPENAI_API_KEY to selected repos whose inference.auth includes openai-api-key; command-line only, never written to repos.yaml and never logged")
-	cmd.Flags().StringVar(&opts.jiraToken, "jira-token", "", "Jira API token written as FULLSEND_JIRA_TOKEN to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery); required on the first Jira-enabled install unless client credentials are supplied, an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
-	cmd.Flags().StringVar(&opts.jiraEmail, "jira-email", "", "Jira account email written as FULLSEND_JIRA_EMAIL to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery) (optional); an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
-	cmd.Flags().StringVar(&opts.jiraClientID, "jira-client-id", "", "Atlassian service account OAuth 2.0 client ID written as FULLSEND_JIRA_CLIENT_ID to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
-	cmd.Flags().StringVar(&opts.jiraClientSecret, "jira-client-secret", "", "Atlassian service account OAuth 2.0 client secret written as FULLSEND_JIRA_CLIENT_SECRET to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a bound Jira source with discovery), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
+	cmd.Flags().StringVar(&opts.jiraToken, "jira-token", "", "Jira API token written as FULLSEND_JIRA_TOKEN to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a Jira entity source with discovery enabled); required on the first Jira-enabled install unless client credentials are supplied, an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
+	cmd.Flags().StringVar(&opts.jiraEmail, "jira-email", "", "Jira account email written as FULLSEND_JIRA_EMAIL to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a Jira entity source with discovery enabled) (optional); an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
+	cmd.Flags().StringVar(&opts.jiraClientID, "jira-client-id", "", "Atlassian service account OAuth 2.0 client ID written as FULLSEND_JIRA_CLIENT_ID to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a Jira entity source with discovery enabled), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml")
+	cmd.Flags().StringVar(&opts.jiraClientSecret, "jira-client-secret", "", "Atlassian service account OAuth 2.0 client secret written as FULLSEND_JIRA_CLIENT_SECRET to selected repos whose Jira discovery is enabled (tracker.jira.poll.enabled, or a Jira entity source with discovery enabled), instead of --jira-token; an omitted value keeps the existing secret; command-line only, never written to repos.yaml and never logged")
 	cmd.Flags().BoolVar(&opts.rotateTraceSigningKey, "rotate-trace-signing-key", false, "generate a new trace signing key pair for each selected GitHub repo, written as FULLSEND_TRACE_SIGNING_KEY with its public key recorded in repos.yaml, and keep the previous verification key as retained unless the secret cannot hold it; on an existing install without trace_context, the first rotation provisions the keys; needs a writable repos.yaml; GitLab repos get no key yet")
 	cmd.Flags().StringVar(&opts.gitlabRoleRegistry, "gitlab-role-registry", "", "path to administrator GitLab role registry JSON (custom roles; never secret values)")
 	cmd.Flags().StringArrayVar(&opts.gitlabRoleTokens, "gitlab-role-token", nil, "administrator-provided GitLab role PAT (repeatable, role=token); values are never logged")
@@ -686,6 +699,12 @@ func removedReposInstallFlagError(_ *cobra.Command, err error) error {
 }
 
 func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
+	return runReposInstallWithReport(ctx, opts, nil, os.Stdout)
+}
+
+// runReposInstallWithReport keeps the optional JSON recorder local to this
+// run. Text-mode callers pass nil and keep the usual progress stream.
+func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -701,7 +720,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return err
 	}
 
-	printer := ui.New(os.Stdout)
+	printer := ui.New(progress)
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -730,12 +749,20 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if err := manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
+	// Record the manifest immediately after validation. Early failures can
+	// then report any known outcomes, including containment failures.
+	if report != nil {
+		report.setManifest(manifest)
+	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
 	ctx = repos.WithGitLabPipelineVarOptIns(ctx, manifest)
 	for _, name := range repos.GitLabPipelineVarOptInRepos(manifest) {
 		printer.StepWarn(repos.GitLabPipelineVarOptInWarning(name))
+	}
+	if w := repos.GitLabRunnerTagOverlapWarning(manifest); w != "" {
+		printer.StepWarn(w)
 	}
 
 	// Forgejo selectors resolve first: an ambiguous, unknown-alias or
@@ -751,8 +778,21 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return nil
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
-		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(os.Stdout, results)
+		lc := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo)
+		if report != nil {
+			// Capture the selected instance's token, whether from its
+			// configured environment variable or the OAuth fallback.
+			newClient := lc.NewClient
+			lc.NewClient = func(baseURL, token string) (repos.ForgejoFileClient, error) {
+				report.noteCredential(token)
+				return newClient(baseURL, token)
+			}
+		}
+		results, err := lc.Install(ctx, sel.Targets)
+		printForgejoResults(progress, results)
+		if report != nil {
+			report.addForgejo(results)
+		}
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)
 		}
@@ -782,7 +822,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	case opts.testClient != nil:
 		clients = newSingleClientFactory(opts.testClient)
 	default:
-		clients = newForgeClientFactory(opts.gitlabToken, manifest)
+		clients = newForgeClientFactoryWithRedaction(opts.gitlabToken, manifest, report.noteCredential)
 	}
 
 	// Every selector must also match a declared repository once glob
@@ -826,6 +866,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if selErr != nil {
 		printer.StepWarn(fmt.Sprintf("Could not select every GitLab repo for trigger account recovery: %v", selErr))
 	}
+	// The selected GitLab projects are known now, so the unset-control-tags
+	// check can look for an untagged runner per project (#9529). It only reads.
+	for _, w := range repos.GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, gitlabRepos) {
+		printer.StepWarn(w)
+	}
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo
 		fc, fcErr := clients.ConfigFor(repos.ForgeGitLab)
@@ -849,6 +894,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 				Owner: gr.Owner, Repo: gr.Repo,
 				Error: fmt.Errorf("GitLab trigger account recovery: %w", cErr),
 			})
+			if report != nil {
+				report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
+			}
 			continue
 		}
 	}
@@ -899,6 +947,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			Owner: a.Owner, Repo: a.Repo,
 			Error: fmt.Errorf("adoption required: %s exists without the managed-configuration ownership marker (ADR-0122); see the guidance above; nothing was written", preset.OverlayPath),
 		})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 
 	// The token-scope check only reads, so it runs before install plans any
@@ -938,7 +989,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		ManifestPath: opts.manifest,
 		Deferred:     !opts.dryRun,
 		RepoFilter:   opts.repoFilter,
-		ExcludeRepos: adoptionSkip,
+		ExcludeRepos: append(containFailedKeys(containFailedRepos), adoptionSkip...),
 		Rotate:       opts.rotateTraceSigningKey,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
@@ -956,6 +1007,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Err))
 		skipped = append(skipped, name)
 		skippedRepos = append(skippedRepos, repos.ConvergeResult{Owner: r.Owner, Repo: r.Repo, Error: r.Err})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 	if len(traceKeyPlans) > 0 {
 		manifestChanged = true
@@ -1078,6 +1132,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fcErr
 		}
 
+		// The update PR body lists the scaffold files and only counts the
+		// vendored assets appended below.
+		scaffoldFiles := files
+
 		// When the manifest enables vendor for this repo, append vendored
 		// binary and content files to the scaffold commit so they are
 		// delivered atomically.
@@ -1098,7 +1156,15 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
+			repos.ScaffoldMetadataOpts{
+				GuardInstalled: &installed,
+				DeliveredFiles: files,
+				Changes: &repos.ScaffoldChanges{
+					Files:         scaffoldFiles,
+					VendoredFiles: len(files) - len(scaffoldFiles),
+					Actions:       repos.ScaffoldActionsFromContext(ctx),
+				},
+			})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"
@@ -1560,7 +1626,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 					roleFailInstalledCount++
 				}
 				roleFailedRepos = append(roleFailedRepos, item.r)
+				continue
 			}
+			// Dispatcher early-exit hint (#10174): the Poller and Analyst
+			// accounts settled by the stages above. A failure only warns.
+			convergeGitLabBotUserIDs(ctx, fc.Client, printer, item.r.Owner, item.r.Repo, opts.dryRun)
 		}
 	}
 
@@ -1575,6 +1645,12 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// preserved.
 	reconcileFailedGitLabWebhookSafety(ctx, opts, clients, manifest, printer, webhookSafetyDone,
 		failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos)
+
+	if report != nil {
+		report.addInstallResults(manifest, result.Results,
+			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos},
+			nil)
+	}
 
 	printer.Blank()
 	installedCount := len(installed) - installedPostFail - roleFailInstalledCount

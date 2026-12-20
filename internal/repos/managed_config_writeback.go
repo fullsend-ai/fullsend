@@ -170,6 +170,7 @@ func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients Fo
 			errs = append(errs, fmt.Errorf("creating %q client for %s: %w", rr.Forge, name, err))
 			continue
 		}
+		fc = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
 		resolved.ForgeConfig = fc
 		components, err := ProbeComponentsForAuth(ctx, fc.Client, rr.Owner, rr.Repo, rr.Forge, resolved.InferenceAuth, fc, nil)
 		if err != nil {
@@ -242,7 +243,7 @@ func preflightManagedConfigRepos(ctx context.Context, m *Manifest, clients Forge
 			case readErr != nil:
 				repoErrs = append(repoErrs, fmt.Errorf("%s: reading %s: %w", name, preset.BasePath, readErr))
 			case found:
-				if validErr := validateExistingBase(existing); validErr != nil {
+				if validErr := validateInstalledBase(resolved.Owner, resolved.Repo, existing); validErr != nil {
 					repoErrs = append(repoErrs, fmt.Errorf("%s: %w", name, validErr))
 				}
 			}
@@ -281,7 +282,7 @@ func preflightOverlay(ctx context.Context, store *presetCache, client forge.Clie
 	if !found {
 		return "", nil
 	}
-	if err := validateExistingOverlay(existing, resolved.Forge); err != nil {
+	if err := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); err != nil {
 		return "", fmt.Errorf("%s: %w: fix or remove it, then re-run; nothing was written", name, err)
 	}
 	if !overlayNeedsAdoption(found, existing) {
@@ -445,6 +446,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 // pristine, so install defaults that widen permissions are not granted to
 // it implicitly.
 func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
+	fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 	resolved.ForgeConfig = fc
 	_, baseFound, err := readManagedConfigBaseFile(ctx, resolved)
 	if err != nil {

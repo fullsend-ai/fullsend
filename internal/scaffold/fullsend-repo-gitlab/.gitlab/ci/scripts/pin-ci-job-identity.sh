@@ -116,10 +116,35 @@ fullsend_gate_curl() {
   # CI_API_V4_URL such as https://{attacker.example,gitlab.example}/api/v4
   # cannot make a single call fan out to an attacker-chosen host with
   # the JOB-TOKEN/PRIVATE-TOKEN header attached.
+  #
+  # By default every failed call is retried (--retry-all-errors). A
+  # caller may pass --fs-retry-transient-only as the first argument to
+  # drop --retry-all-errors, so curl retries only its transient errors
+  # (timeouts, HTTP 408/429/500/502/503/504) and returns any other
+  # failure, such as an HTTP 404, at once. Dropping --retry-all-errors
+  # also stops retries on a refused connection (curl exit 7), so that
+  # mode adds --retry-connrefused to keep retrying those. The JOB-TOKEN
+  # project-detail and branch lookups below use this: on some GitLab
+  # versions (#7965) they 404 by design before the Poller-role PAT
+  # fallback, and retrying an expected 404 only adds delay to every
+  # job. A failure there goes to that fallback, which keeps
+  # --retry-all-errors.
+  local _fs_retry_all_errors=1
+  if [ "${1:-}" = "--fs-retry-transient-only" ]; then
+    _fs_retry_all_errors=0
+    shift
+  fi
   _fs_curl_args=(
     -q
     --silent --show-error --fail
-    --retry 3 --retry-delay 2 --retry-all-errors
+    --retry 3 --retry-delay 2
+  )
+  if [ "${_fs_retry_all_errors}" -eq 1 ]; then
+    _fs_curl_args+=(--retry-all-errors)
+  else
+    _fs_curl_args+=(--retry-connrefused)
+  fi
+  _fs_curl_args+=(
     --noproxy '*' --proto '=https' --max-redirs 0 --globoff
   )
   if [ -n "${CURL_CA_BUNDLE:-}" ] && [ -f "${CURL_CA_BUNDLE}" ]; then
@@ -230,6 +255,44 @@ fullsend_pin_ci_job_identity() {
   unset FULLSEND_CI_SERVER_CA_TRUSTED
   unset SSL_CERT_FILE GIT_SSL_CAINFO CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS
   unset SSL_CERT_DIR SSLKEYLOGFILE
+  # The same class for every git call later in this job (run-agent-job.sh's
+  # trusted-config fetch over the runner's job-token origin, and the git the
+  # fullsend CLI starts). Unlike GitHub Actions, GitLab exports every
+  # project, group, instance and trigger variable into the job, so these
+  # arrive without any job script naming them:
+  # - TLS: git reads GIT_SSL_NO_VERIFY by presence, so any value turns
+  #   verification off; GIT_SSL_CAPATH can admit an attacker's CA; the
+  #   env-config layer (GIT_CONFIG_COUNT with GIT_CONFIG_KEY_n/VALUE_n,
+  #   GIT_CONFIG_PARAMETERS) and GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM can set
+  #   http.sslVerify=false.
+  # - Programs that receive the token: GIT_EXEC_PATH picks the
+  #   git-remote-https helper; GIT_ASKPASS, or SSH_ASKPASS when it is unset,
+  #   names a program git runs with the job's environment. Every job git
+  #   call uses HTTPS, so the SSH transport settings are not cleared.
+  # - Traces that print the token or the pack: GIT_CURL_VERBOSE (read by
+  #   presence) and GIT_TRACE_CURL print headers, GIT_TRACE and
+  #   GIT_TRACE_PERFORMANCE print the remote URL, GIT_TRACE_PACKFILE writes
+  #   the pack, the trace2 targets print the variables GIT_TRACE2_ENV_VARS
+  #   names, and GIT_TRACE_REDACT/GIT_TRACE2_REDACT=false turn off redaction.
+  # Nothing in these jobs sets any of them. Name (never the values of) the
+  # ones the runner had set, so an operator whose runner relied on one
+  # learns why a later git call behaves differently.
+  _fs_git_cleared=""
+  for _fs_git_var in GIT_SSL_NO_VERIFY GIT_SSL_CAPATH \
+    GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+    GIT_EXEC_PATH GIT_ASKPASS SSH_ASKPASS \
+    GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE GIT_TRACE_PERFORMANCE \
+    GIT_TRACE_PACKFILE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF \
+    GIT_TRACE2_ENV_VARS GIT_TRACE_REDACT GIT_TRACE2_REDACT; do
+    if [ -n "${!_fs_git_var+set}" ]; then
+      _fs_git_cleared="${_fs_git_cleared:+${_fs_git_cleared} }${_fs_git_var}"
+      unset "${_fs_git_var}"
+    fi
+  done
+  if [ -n "${_fs_git_cleared}" ]; then
+    echo "NOTICE: cleared runner git settings this job does not honour: ${_fs_git_cleared}" >&2
+  fi
+  unset _fs_git_cleared _fs_git_var
   _fs_trust="${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/trust-ci-server-ca.sh"
   if [ ! -f "${_fs_trust}" ]; then
     echo "ERROR: ${_fs_trust} is missing — cannot pin transport for the identity gate (fail-closed)" >&2
@@ -281,7 +344,7 @@ fullsend_pin_ci_job_identity() {
   FULLSEND_PINNED_REF="${FULLSEND_PINNED_REF#refs/heads/}"
 
   _fs_project_json=""
-  if ! _fs_project_json=$(fullsend_gate_curl \
+  if ! _fs_project_json=$(fullsend_gate_curl --fs-retry-transient-only \
     -H "JOB-TOKEN: ${CI_JOB_TOKEN}" \
     "${_fs_api}/projects/${FULLSEND_PINNED_PROJECT_ID}"); then
     # Some GitLab versions (observed: self-hosted EE 19.2.7, #7965) 404 on
@@ -344,7 +407,7 @@ fullsend_pin_ci_job_identity() {
   # same Poller-role PAT fallback applies here.
   _fs_ref_enc=$(printf '%s' "${FULLSEND_PINNED_REF}" | jq -sRr @uri)
   _fs_branch_json=""
-  if ! _fs_branch_json=$(fullsend_gate_curl \
+  if ! _fs_branch_json=$(fullsend_gate_curl --fs-retry-transient-only \
     -H "JOB-TOKEN: ${CI_JOB_TOKEN}" \
     "${_fs_api}/projects/${FULLSEND_PINNED_PROJECT_ID}/repository/branches/${_fs_ref_enc}"); then
     _fs_branch_json=""
@@ -586,6 +649,46 @@ fullsend_resolve_gitlab_analyst_user_id() {
       ;;
   esac
   export FULLSEND_GITLAB_ANALYST_USER_ID="${_fs_id}"
+}
+
+# fullsend_resolve_gitlab_coder_user_id exports
+# FULLSEND_GITLAB_CODER_USER_ID, the numeric GitLab user ID of the
+# registered Coder identity, for `fullsend poll` in the poll and
+# dispatcher jobs (#7421). The coder authors the MRs the fix agent may
+# re-enter on a bot-triggered changes-requested marker without the
+# fullsend-fix opt-in label, so the poller needs the Coder ID to classify
+# an MR author as that identity. Only the numeric ID is exported: the
+# Coder credential is selected inside a subshell for a single GET /user
+# call through fullsend_gate_curl and never replaces FULLSEND_JOB_TOKEN.
+# Call it after select-gitlab-role-token.sh (so
+# fullsend_select_gitlab_role_token is defined) and before the caller
+# blanks sibling role secrets. Any inherited value is discarded first,
+# and a failed lookup only warns: the poller then classifies no author
+# as the coder, so every bot-triggered marker requires the fullsend-fix
+# label — the safe outcome — instead of stopping unrelated dispatch.
+fullsend_resolve_gitlab_coder_user_id() {
+  local _fs_resp _fs_id
+  unset FULLSEND_GITLAB_CODER_USER_ID
+  if ! _fs_resp=$(
+    # shellcheck disable=SC2034  # consumed by fullsend_select_gitlab_role_token
+    FULLSEND_JOB_KIND=agent
+    # shellcheck disable=SC2034  # consumed by fullsend_select_gitlab_role_token
+    FULLSEND_JOB_AGENT=coder
+    fullsend_select_gitlab_role_token || exit 1
+    fullsend_gate_curl "${FULLSEND_PINNED_GITLAB_URL}/api/v4/user" \
+      -H "PRIVATE-TOKEN: ${FULLSEND_JOB_TOKEN}"
+  ); then
+    echo "WARNING: could not resolve the Coder identity; every bot-triggered fix will require the fullsend-fix label in this job" >&2
+    return 0
+  fi
+  _fs_id=$(printf '%s' "${_fs_resp}" | jq -r '.id // empty' 2>/dev/null || true)
+  case "${_fs_id}" in
+    ''|0|*[!0-9]*)
+      echo "WARNING: GitLab returned no valid user ID for the Coder identity; every bot-triggered fix will require the fullsend-fix label in this job" >&2
+      return 0
+      ;;
+  esac
+  export FULLSEND_GITLAB_CODER_USER_ID="${_fs_id}"
 }
 
 fullsend_pin_ci_job_identity

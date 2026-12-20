@@ -16,6 +16,9 @@
     "docs:build": "git submodule update --init && mvb docs",
     "docs:preview": "vitepress preview docs"
   },
+  "dependencies": {
+    "wrangler": "^4.110.0"
+  },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@cloudflare/workers-types": "^5.20260708.1",
@@ -39,8 +42,7 @@
     "vite": "^6.0.0",
     "vitepress": "1.6.4",
     "vitest": "^4.1.4",
-    "vue": "^3.5.14",
-    "wrangler": "^4.110.0"
+    "vue": "^3.5.14"
   },
   "lint-staged": {
     "docs/.vitepress/**/*.{ts,js}": [

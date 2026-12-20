@@ -77,7 +77,6 @@ type PerRepoConfigReader interface {
 	// "the file resolves to the default" (e.g. fullsend run's
 	// warn-and-skip-minting fallback) use this instead of ConfigMintURL.
 	ConfigMintURLFromFile() string
-	ConfigKeepHistory() bool
 	ConfigInferenceProvider() string
 	ConfigInferenceProject() string
 	ConfigInferenceRegion() string
@@ -146,7 +145,6 @@ type PerRepoConfigWriter interface {
 	SetRoles([]string)
 	SetRuntime(string)
 	SetMintURL(string)
-	SetKeepHistory(bool)
 	SetInferenceProvider(string)
 	SetInferenceProject(string)
 	SetInferenceRegion(string)
@@ -471,21 +469,6 @@ func (c *perRepoConfig) ConfigForge() string {
 	return ""
 }
 
-// ConfigKeepHistory reports the keep_history setting, which is deprecated
-// and has no effect on posting: sticky comments were removed (#9334);
-// every result is a new comment. The field stays until a cleanup removes
-// it. KeepHistory is a *bool: nil falls through to parent, non-nil is the
-// local decision. Code default is true.
-func (c *perRepoConfig) ConfigKeepHistory() bool {
-	if c.KeepHistory != nil {
-		return *c.KeepHistory
-	}
-	if c.parent != nil {
-		return c.parent.ConfigKeepHistory()
-	}
-	return true
-}
-
 // ConfigTracker returns the provider selected by the tracker mapping
 // ("github", "gitlab", "jira"), or "" when none is selected. It is the
 // default for `fullsend issues` commands' --tracker flag when that flag
@@ -703,11 +686,6 @@ func (c *perRepoConfig) SetRoles(roles []string) { c.Roles = roles }
 // SetRuntime replaces the configured agent runtime.
 func (c *perRepoConfig) SetRuntime(runtime string) { c.Runtime = runtime }
 
-// SetKeepHistory stores the deprecated keep_history setting, which has
-// no effect on posting (see ConfigKeepHistory). Stores a *bool so that
-// an explicit false is distinguishable from unset (nil) across layers.
-func (c *perRepoConfig) SetKeepHistory(v bool) { c.KeepHistory = &v }
-
 // SetMintURL sets the token mint URL.
 func (c *perRepoConfig) SetMintURL(mintURL string) { c.MintURL = mintURL }
 
@@ -850,7 +828,7 @@ func LoadConfig(dir string, opts LoadOpts) (ConfigReader, error) {
 		return nil, err
 	}
 
-	return loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	return loadPerRepoDir(dir, overlayData, haveOverlay, baseData, haveBase)
 }
 
 // LoadConfigWriter reads config.yaml (and config.base.yaml if present)
@@ -883,7 +861,19 @@ func LoadConfigWriter(dir string, opts LoadOpts) (ConfigWriter, error) {
 		return nil, err
 	}
 
-	return loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	return loadPerRepoDir(dir, overlayData, haveOverlay, baseData, haveBase)
+}
+
+// loadPerRepoDir loads the layers read from dir (see loadPerRepoLayers) and
+// warns about each file that declares the deprecated legacy tracker block,
+// so every command that loads a per-repo configuration reports it.
+func loadPerRepoDir(dir string, overlayData []byte, haveOverlay bool, baseData []byte, haveBase bool) (*perRepoConfig, error) {
+	cfg, err := loadPerRepoLayers(overlayData, haveOverlay, baseData, haveBase)
+	if err != nil {
+		return nil, err
+	}
+	WarnLegacyTrackerLayers(cfg, PerRepoTrackerLayers(filepath.Join(dir, OverlayConfigFile), filepath.Join(dir, BaseConfigFile))...)
+	return cfg, nil
 }
 
 // checkLegacyCreateIssues rejects a config.yaml or config.base.yaml that

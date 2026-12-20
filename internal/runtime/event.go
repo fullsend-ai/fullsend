@@ -108,7 +108,11 @@ type TokensEvent struct {
 
 func (TokensEvent) agentEvent() {}
 
-// ResultEvent is emitted once at stream end with final metrics.
+// ResultEvent carries a run's metrics. It is emitted once at stream end,
+// except on claude, which emits one per result in the stream: each holds the
+// totals so far, so the last one is final (its token counts are totals when
+// the result carries modelUsage; without it, on Claude Code 2.1.306, they are
+// the last segment's).
 type ResultEvent struct {
 	NumTurns                 int
 	TotalCostUSD             float64

@@ -963,17 +963,36 @@ func gitlintTitleRegex(ctx context.Context, client forge.Client, owner, repo str
 	return nil
 }
 
-// hasWriteAccess checks whether the user has write or admin permission on the
-// repo. Returns false on any error (or non-GitHub forges) so the caller falls
-// through to the fork path.
+// authenticatedUserIDer is implemented by forge clients that identify the
+// authenticated user by a numeric ID (the GitLab client).
+type authenticatedUserIDer interface {
+	GetAuthenticatedUserID(ctx context.Context) (int, error)
+}
+
+// hasWriteAccess checks whether the user can push a branch to the repo and
+// open a change proposal from it. On GitHub it requires the write, maintain or
+// admin role. On GitLab it requires at least Developer access, including
+// access inherited from group membership. Returns false on any error (or on
+// forges with neither check) so the caller falls through to the fork path.
 func hasWriteAccess(ctx context.Context, client forge.Client, owner, repo, user string) bool {
-	ghExt, ok := client.(forge.GitHubExtensions)
+	if ghExt, ok := client.(forge.GitHubExtensions); ok {
+		role, err := ghExt.GetCollaboratorPermission(ctx, owner, repo, user)
+		if err != nil {
+			return false
+		}
+		return role == "write" || role == "maintain" || role == "admin"
+	}
+	idClient, ok := client.(authenticatedUserIDer)
 	if !ok {
 		return false
 	}
-	role, err := ghExt.GetCollaboratorPermission(ctx, owner, repo, user)
+	userID, err := idClient.GetAuthenticatedUserID(ctx)
+	if err != nil || userID <= 0 {
+		return false
+	}
+	level, err := client.GetProjectMemberAccessLevel(ctx, owner, repo, int64(userID))
 	if err != nil {
 		return false
 	}
-	return role == "write" || role == "maintain" || role == "admin"
+	return level >= forge.GitLabAccessLevelDeveloper
 }

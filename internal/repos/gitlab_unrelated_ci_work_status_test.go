@@ -16,17 +16,18 @@ const unguardedBranchJob = "build:\n  script: [./build.sh]\n  rules:\n    - if: 
 
 // repos status reports the dispatch gate's unrelated-work scan whatever the
 // trigger account's state (#9708). A branch-only job with no pipeline-source
-// guard runs in trigger, agent child and scheduled pipelines, and every
-// source's finding is listed.
+// guard runs in trigger, agent child, API-dispatched agent (#9727) and
+// scheduled pipelines, and every source's finding is listed.
 func TestDiagnoseGitLabUnrelatedCIWork_ReportsEverySource(t *testing.T) {
 	fc := newFakeClientForBatch("acme/widgets")
 	fc.FileContents["acme/widgets/.gitlab-ci.yml"] = []byte(unguardedBranchJob)
 
 	problems := DiagnoseGitLabUnrelatedCIWork(context.Background(), fc, "acme", "widgets")
-	require.Len(t, problems, 3, "%v", problems)
+	require.Len(t, problems, 4, "%v", problems)
 	assert.Contains(t, problems[0], `the committed .gitlab-ci.yml has job "build" that a trigger pipeline would run`)
 	assert.Contains(t, problems[1], "agent child pipeline (source=pipeline)")
-	assert.Contains(t, problems[2], "scheduled pipeline (source=schedule)")
+	assert.Contains(t, problems[2], "API-dispatched agent pipeline (source=api)")
+	assert.Contains(t, problems[3], "scheduled pipeline (source=schedule)")
 }
 
 func TestDiagnoseGitLabUnrelatedCIWork_CleanReportsNothing(t *testing.T) {
@@ -86,8 +87,9 @@ func TestStatus_GitLab_ReportsUnrelatedCIWork(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Repos, 1)
 	st := result.Repos[0]
-	require.Len(t, st.GitLabUnrelatedCIWork, 3, "%v", st.GitLabUnrelatedCIWork)
-	assert.Contains(t, st.GitLabUnrelatedCIWork[2], "scheduled pipeline (source=schedule)")
+	require.Len(t, st.GitLabUnrelatedCIWork, 4, "%v", st.GitLabUnrelatedCIWork)
+	assert.Contains(t, st.GitLabUnrelatedCIWork[2], "API-dispatched agent pipeline (source=api)")
+	assert.Contains(t, st.GitLabUnrelatedCIWork[3], "scheduled pipeline (source=schedule)")
 	assert.Equal(t, baseline.Repos[0].Drifts, st.Drifts)
 	assert.Equal(t, baseline.Summary, result.Summary)
 

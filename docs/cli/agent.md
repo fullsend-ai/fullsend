@@ -162,7 +162,7 @@ command refuses an unknown one up front. The hosted mint serves these:
 | `--role` | Permissions | Providers |
 |----------|-------------|-----------|
 | `triage` (default) | `contents:read`, `issues:write`, `metadata:read` | vertex-ai, github-ro, openai |
-| `review` | `contents:read`, `pull_requests:write`, `issues:write`, `checks:read`, `metadata:read` | vertex-ai, github-ro, openai |
+| `review` | `contents:write`, `pull_requests:write`, `issues:write`, `checks:read`, `metadata:read` | vertex-ai, github-ro, openai |
 | `coder` | `contents:write`, `packages:read`, `pull_requests:write`, `issues:write`, `checks:read`, `metadata:read` | vertex-ai, github, openai |
 | `retro` | `actions:read`, `contents:read`, `pull_requests:write`, `issues:write`, `metadata:read` | vertex-ai, github-ro, github-artifacts, openai |
 | `prioritize` | `contents:read`, `issues:write`, `organization_projects:write`, `metadata:read` | vertex-ai, github-ro, openai |
@@ -213,6 +213,10 @@ file is written, so a mistake fails here rather than at the first event.
 
 Both `command:` and `pr-opened` refuse comments and pull requests from forks.
 That matters most for `--role coder`, which can write to the repository.
+
+The `command:` preset makes a comment trigger, and a comment starts no agent
+on a Jira issue. For an agent that runs on Jira issues, use `--on label:<label>`
+([ADR 0096](../ADRs/0096-request-agents-on-jira-by-label-only.md)).
 
 ### Spec files
 
@@ -378,6 +382,7 @@ fullsend agent list
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
+| `--json` | `false` | Print one JSON document instead of the table (see [JSON output](#json-output)) |
 
 Read-only. Displays a table with `NAME` and `SOURCE` columns. For URL agents,
 the `#sha256=...` integrity hash suffix is stripped from the displayed source
@@ -393,6 +398,81 @@ NAME     SOURCE
 triage   https://raw.githubusercontent.com/fullsend-ai/agents/abc123/harness/triage.yaml
 my-lint  harness/my-lint.yaml
 ```
+
+### JSON output
+
+The table is for reading, not for scripts. For a script, use `--json`:
+
+```bash
+fullsend agent list --json
+```
+
+Stdout holds only the JSON document. With no registered agents, `agents` is
+`[]` and the command exits 0. Example:
+
+```json
+{
+  "schema_version": 1,
+  "agents": [
+    {
+      "name": "review",
+      "kind": "built-in",
+      "model": "sonnet",
+      "subagents": {
+        "default": "haiku"
+      },
+      "trigger": "event.transition.kind == \"comment_added\""
+    },
+    {
+      "name": "triage",
+      "kind": "url",
+      "source": "https://raw.githubusercontent.com/fullsend-ai/agents/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2/harness/triage.yaml",
+      "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "ref": "main",
+      "integrity": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    },
+    {
+      "name": "code",
+      "kind": "local",
+      "source": "harness/code.yaml",
+      "base": {
+        "source": "https://raw.githubusercontent.com/fullsend-ai/agents/b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3/harness/code.yaml",
+        "sha": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
+        "integrity": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `schema_version` | Document version. `1` is the current schema |
+| `agents` | One object per agent entry, in config order. Disabled entries are included |
+| `name` | Agent name |
+| `kind` | `built-in` (an entry without `source:` that tunes a built-in agent), `url` or `local` |
+| `source` | The source without its `#sha256=` fragment. Absent for `built-in` |
+| `sha` | The commit SHA in the URL path, when there is one |
+| `ref` | The branch ref stored when the agent was added, when there is one |
+| `integrity` | The SHA-256 hex digest from the `#sha256=` fragment, when there is one |
+| `base` | For a `local` harness with a `base:` field: its `source`, `sha` and `integrity`, read from the harness file |
+| `runtime`, `model`, `effort` | The entry's settings |
+| `subagents` | Sub-agent overrides by key; `null` marks an override this layer clears |
+| `trigger` | The full `agents[].trigger` expression |
+| `harness` | `true` when the entry has a `harness:` block |
+
+A field without a value is left out. If a local harness file cannot be read,
+the agent is listed without `base` and a warning is printed on stderr.
+
+The document matches [`agent-list.schema.json`](agent-list.schema.json).
+Consumers can validate stdout against that file. The schema sets
+`additionalProperties` to `false` and enumerates `kind`, so unknown fields
+and unknown `kind` values are errors. Adding, removing, or renaming a field,
+adding a `kind` value, or changing a type, pattern, or enum is an
+incompatible change: bump `schema_version` and update the schema in the same
+change. Do not add fields or `kind` values under version `1`. Consumers should
+switch on `schema_version` and validate against the schema that ships with
+that CLI version.
 
 ## `agent update`
 

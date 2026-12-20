@@ -175,6 +175,70 @@ rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
 
+For automatic re-review after a fix push to a same-repo draft, use the
+`{app-set}-coder` slug for your custom app set's coder App. If a standalone
+mint serves the coder role under a different login, the push starts a
+review only if the login matches another
+[recognized coder identity](../../agents/review.md#commands).
+
+#### Reusable workflow source
+
+`github.fullsend_repo` names the GitHub repository (`owner/repo`) that
+hosts the reusable workflows a non-vendored GitHub repository calls. Use
+it to run from a fork or mirror of Fullsend that you maintain. It defaults
+to `fullsend-ai/fullsend`, so manifests that do not set it keep their
+current behavior. Like `fullsend_ref`, set it in the `github` section and
+override it on an entry. On an entry, `none` resets it to
+`fullsend-ai/fullsend`:
+
+```yaml
+github:
+  fullsend_repo: myorg/fullsend-fork
+  fullsend_ref: v2.5.0
+  repos:
+    - name: acme/api            # myorg/fullsend-fork@v2.5.0
+    - name: acme/canary
+      fullsend_repo: myorg/fullsend-canary
+    - name: acme/upstream
+      fullsend_repo: none       # fullsend-ai/fullsend@v2.5.0
+```
+
+```bash
+fullsend repos set github.fullsend_repo myorg/fullsend-fork
+```
+
+- **Callers.** `repos install` writes every Fullsend-managed caller with
+  `<fullsend_repo>/.github/workflows/<name>@<ref>`. Managed callers are the
+  dispatch shim (`.github/workflows/fullsend.yaml`), the `prioritize.yml`
+  thin caller and the Jira poll caller. A vendored repository
+  (`vendor: true`) calls its local copies and ignores `fullsend_repo`.
+- **Ref.** `fullsend_ref` is resolved against `fullsend_repo`: a
+  semver tag pins to that tag's commit in the configured repository. When
+  `fullsend_ref` pins a release other than the running CLI's, install
+  and status read the scaffold templates from `fullsend_repo` at that
+  ref. The ref must exist in the configured repository. Without
+  `fullsend_ref`, callers pin the running CLI's release commit, which a
+  fork must also contain.
+- **Install, upgrade and status.** Status reads the installed callers'
+  ref whether they name `fullsend-ai/fullsend` or `fullsend_repo`. A
+  caller that names a different repository from `fullsend_repo` is
+  reported as content drift. `repos install` rewrites it, so setting,
+  changing or removing `fullsend_repo` moves existing callers on the next
+  install instead of leaving or resetting them.
+- **Validation.** The value must be a GitHub `owner/repo`. Owners may use
+  letters, digits and hyphens; repository names may also use dots and
+  underscores. `fullsend_repo` is GitHub-only: setting it under `gitlab`
+  or on a GitLab entry is a validation error.
+- **Mint credentials.** The token mint always accepts token requests from
+  workflows hosted in `fullsend-ai/fullsend`. Workflows hosted anywhere
+  else must be in the mint's workflow-host allow-list
+  (`WORKFLOW_HOST_REPOS`), which is managed separately from `repos.yaml`.
+  When the workflows in a custom `fullsend_repo` request mint-issued
+  credentials, add that repository to the allow-list before installing,
+  for example with
+  `fullsend mint workflow-host add myorg/fullsend-fork --project <GCP_PROJECT>`.
+  See [`mint workflow-host`](../../cli/mint.md#mint-workflow-host).
+
 For GitLab repos, set the `GITLAB_TOKEN` environment variable or pass
 `--gitlab-token` to `fullsend repos` subcommands. Manifest-driven commands
 (`repos install` and `repos status`) require `gitlab.url` whenever GitLab
@@ -218,7 +282,8 @@ The `none` sentinel works for string fields (`fullsend_ref`,
 inside `config`, such as `allowed_remote_resources`, follow their own merge
 rules instead; see [Managed configuration](#managed-configuration). For `app_set`, `none` resets the effective
 value to the built-in default `fullsend-ai` rather than disabling the
-field (an app set is always required to resolve App slugs).
+field (an app set is always required to resolve App slugs). Likewise, an
+entry's `fullsend_repo: none` resets it to `fullsend-ai/fullsend`.
 
 ### Inference authentication
 
@@ -497,6 +562,19 @@ blocks, the `# Source manifest:` comment line, adoption details, the pre-write
 safety gate and read-only manifests, see
 [`fullsend repos` — Managed configuration](../../cli/repos.md#managed-configuration).
 
+### Migrating legacy `tracker` settings
+
+If a managed `config:` layer in `repos.yaml` still sets the legacy `tracker`
+block, `fullsend repos migrate-tracker` previews its replacement by
+`connections` and `entity_sources`, and `--write` applies it. Deploy the
+compatible Fullsend and agent versions listed under
+[Prerequisites](../../cli/repos.md#prerequisites) before you use `--write`. See
+[`fullsend repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker).
+Until you migrate, each `fullsend` command that loads such a layer, a preset,
+or a repository's `.fullsend/config.yaml` warns on stderr. The warning names
+the layer and the next step. See
+[Deprecation warnings](../../reference/config-reference.md#legacy-tracker-translation).
+
 ### Editing the manifest from the command line
 
 `fullsend repos set <path> <value>` edits any field in `repos.yaml`
@@ -591,7 +669,8 @@ Install runs in two phases:
 > **Note:** When your token does not have direct push access to a target
 > repository, the install command creates a fork and submits the scaffold
 > PR from the fork. To avoid fork-based delivery, ensure you have write
-> (or admin) access to the target repositories before running install.
+> (or admin) access to the target repositories before running install
+> (on GitLab, Developer access or higher on the project).
 > GitHub App installation tokens never fork: they push a branch and open the
 > scaffold PR in the target repository. Install the App on each target
 > repository with Contents, Pull requests and Workflows read and write
@@ -763,10 +842,21 @@ branch is unprotected, dispatches nothing on either path until then.
 
 For installed GitLab repos, status also scans the default-branch CI
 configuration for unrelated CI work across trigger, agent child
-(`source=pipeline`) and scheduled (`source=schedule`) pipelines, whatever the
+(`source=pipeline`), API-dispatched agent (`source=api`) and scheduled
+(`source=schedule`) pipelines, whatever the
 trigger account state. Results appear as a warning section in table output and
 as `gitlab_unrelated_ci_work` in `--json` output, and they add no drift. See
 [`repos status` output](../../cli/repos.md#output).
+
+Status also warns when every `gitlab.control_runner_tags` entry is also in
+`gitlab.agent_runner_tags`. The warning appears in `warnings` in `--json`
+output and adds no drift. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
+Status also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not and a project has no runner that accepts
+untagged jobs, because control-plane jobs then render untagged and never
+start. See
+[GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset).
 
 Use `--json` for machine-readable output:
 
@@ -879,8 +969,8 @@ Edits to the glob entry apply only to repositories that have no entry of their
 own.
 
 Per-repo settings live on the entry, never in install flags:
-`fullsend_ref`, `mint_url`, `app_set`, `inference.auth`, `vendor`,
-`signoff`, `config_base`, and every per-repo config field under `config`
+`fullsend_ref`, `fullsend_repo`, `mint_url`, `app_set`, `inference.auth`,
+`vendor`, `signoff`, `config_base`, and every per-repo config field under `config`
 (for example `config.roles`, `config.runtime`, or
 `config.inference.region`). For example:
 
@@ -1025,6 +1115,13 @@ Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
 
+The reusable dispatch workflow controls draft review for both `pull_request`
+and legacy `pull_request_target` events. Once the workflow pin includes the
+draft gate, opening or pushing to a same-repo draft does not start a review
+by default, even if the shim still uses `pull_request_target`. To start a
+review, mark the PR ready, add `fs:review:ready`, or comment `/fs-review`.
+The fix agent's pushes can still trigger re-review on a draft.
+
 ### Fork pull requests
 
 On GitHub, `fullsend repos install` adds a second managed workflow,
@@ -1047,11 +1144,11 @@ What it does:
 
    | Event | Runs | Who must be authorized |
    |---|---|---|
-   | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
+   | Opened, pushed to, marked ready | Review (not when the PR is a draft when the shim looks it up) | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
 For any other fork PR, such as an outside contributor's, someone with
-triage access or higher comments `/fs-review`. The `ready-for-review`
+triage access or higher comments `/fs-review`. The `fs:review:ready`
 label does not start a fork PR review: nothing GitHub records ties a
 label to the commit it was added on.
 

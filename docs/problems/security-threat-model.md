@@ -170,7 +170,11 @@ Agents amplify authority. If a compromised account can trigger agent actions, th
 - Should agent authority be tied to individual human identity, or to roles?
   (The actor-admission gate uses verified roles and each harness's minimum under
   [ADR 0151](../ADRs/0151-harness-human-role-minimums.md); that decision does
-  not grant agent capabilities or settle identity-specific policy.)
+  not grant agent capabilities or settle identity-specific policy. Fullsend-authored
+  non-label contributions use repository-scoped Sigstore keyless role
+  attestations based on workflow OIDC across forge and Jira sources under
+  [ADR 0168](../ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md);
+  broader authority policy remains open.)
 - How do we handle the bootstrap problem — who sets up the initial agent configuration, and how is that secured?
 
 ## Threat 3: Agent drift
@@ -514,7 +518,7 @@ The [xz backdoor](https://en.wikipedia.org/wiki/XZ_Utils_backdoor) is the slow-b
 
 Two controls already shrink the blast radius; neither addresses the identity/intent core.
 
-- **Write-permission dispatch gating** ([ADR 0054](../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md)). External non-members cannot trigger agent runs by opening issues, opening PRs, or posting slash commands. A maintainer must apply a label or run `/fs-triage`, `/fs-code`, or `/fs-review`. This is a platform-level control every enrolled repo gets. It stops the cheapest form of agentic DOS and injection (untrusted actors forcing inference). It does **not** stop the flood of issues and PRs that still consume human attention, and a maintainer who then asks an agent to "assess this thread" re-opens the injection surface on purpose.
+- **Write-permission dispatch gating** ([ADR 0054](../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md)). External non-members cannot trigger agent runs by opening issues, opening PRs, or posting slash commands. A maintainer must apply a label or run `/fs-triage`, `/fs-code`, or `/fs-review`. On Jira, label additions from Jira Automation or installed apps stay dropped unless the repository lists the actor's account ID, because anyone who can fire an automation rule can make the rule's actor add a label ([ADR 0172](../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)). Two kinds of rule actor fall outside this: the Jira poller's own account, whose labels the poller takes as its own, and an account that the poller's bot rules miss, which the poller treats as a person. Anyone who can fire a rule that runs as either can start agents, depending on the repository's `labels:` mode (see [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)). Write-permission dispatch gating is a platform-level control every enrolled repo gets. It stops the cheapest form of agentic DOS and injection (untrusted actors forcing inference). It does **not** stop the flood of issues and PRs that still consume human attention, and a maintainer who then asks an agent to "assess this thread" re-opens the injection surface on purpose.
 - **First-contributor attestation and allowlists** (project-level, not a product default). Some projects refuse PRs from accounts a maintainer has not attested — a username allowlist, a cryptographic contributor attestation system such as [vouch](https://github.com/mitchellh/vouch), or an explicit collaborator list. Ghostty discussed [LOC gating by prior merge count](https://github.com/ghostty-org/ghostty/discussions/10550) and adopted an allowlist. These raise the cost of a recognition land-grab on *one* repo. They do not detect coordinated clusters across repos, feature-cloning promotion, or confident nonsense from an account that has already been attested. The allowlist itself becomes a target: a claw's goal is to get onto it.
 
 Content sanitization, input-size limits, and per-actor rate limits remain necessary. They do not catch promotional intent, fabricated citations, or a dozen accounts each filing one modest PR.

@@ -57,7 +57,8 @@ github:
 gitlab:
   url: https://gitlab.example.com
   config:
-    keep_history: false
+    roles:
+      - review
     allowed_remote_resources:
       - https://gitlab-layer.example.com/
   repos:
@@ -99,7 +100,7 @@ func TestResolveConfig_PlatformConfigPrecedence(t *testing.T) {
 		assert.Equal(t, "https://github-layer.example.com/", arr[0], "list: the more specific layer comes first")
 		assert.Contains(t, arr, "https://defaults.example.com/", "allowed_remote_resources keeps its union merge rule")
 		assert.NotContains(t, arr, "https://gitlab-layer.example.com/", "gitlab.config never affects GitHub repos")
-		assert.True(t, w.ConfigKeepHistory(), "gitlab.config keep_history does not leak into GitHub repos")
+		assert.Equal(t, []string{"triage"}, w.ConfigRoles(), "gitlab.config roles do not leak into GitHub repos")
 	})
 
 	t.Run("github repo config wins over every layer", func(t *testing.T) {
@@ -135,7 +136,7 @@ func TestResolveConfig_PlatformConfigPrecedence(t *testing.T) {
 		w := rc.Managed
 		assert.Equal(t, "pi", rc.Runtime, "github.config runtime never affects GitLab repos")
 		assert.Equal(t, "pi", w.ConfigRuntime())
-		assert.False(t, w.ConfigKeepHistory())
+		assert.Equal(t, []string{"review"}, w.ConfigRoles())
 		assert.Equal(t, "fleet-proj", w.ConfigInferenceProject(), "github.config inference never affects GitLab repos")
 		assert.NotContains(t, w.ConfigModelAliases(), "opus")
 		arr := w.AllowedResources()
@@ -161,7 +162,7 @@ func TestRenderManagedConfig_PlatformConfigSparse(t *testing.T) {
 	require.True(t, ok)
 	text := string(body)
 	assert.Contains(t, text, "runtime: pi")
-	assert.Contains(t, text, "keep_history: false")
+	assert.Contains(t, text, "- review")
 	assert.Contains(t, text, "https://gitlab-layer.example.com/")
 	assert.Contains(t, text, "https://defaults.example.com/")
 	assert.NotContains(t, text, "codex", "the other forge's config is not rendered")
@@ -191,12 +192,11 @@ func TestRenderManagedConfig_PlatformConfigSparse(t *testing.T) {
 
 func TestLayeredConfig_PlatformConfigAbovePreset(t *testing.T) {
 	m := loadLayeredPrecedenceManifest(t)
-	base := []byte("runtime: dummy\nkeep_history: false\nmint_url: https://preset-mint.example.com\n")
+	base := []byte("runtime: dummy\nmint_url: https://preset-mint.example.com\n")
 
 	effective, err := m.LayeredConfig(ForgeGitHub, m.GitHub.Repos[0], base)
 	require.NoError(t, err)
 	assert.Equal(t, "codex", effective.ConfigRuntime(), "github.config beats the preset")
-	assert.False(t, effective.ConfigKeepHistory(), "omitted in every manifest layer: preset value applies")
 	assert.Equal(t, "https://preset-mint.example.com", effective.ConfigMintURL())
 
 	bare := &Manifest{Version: 1, GitHub: &PlatformConfig{Repos: []RepoEntry{{Name: "acme/bare"}}}}

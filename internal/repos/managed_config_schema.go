@@ -63,7 +63,7 @@ func (s managedConfigSchema) unknownError() error {
 // known schema renders and reads the configuration identically, and the
 // binary's schema is used without upstream lookups.
 func selectManagedConfigSchema(ctx context.Context, resolved ResolvedConfig, existing []byte, upstreamRef, upstreamTag string, resolver *RefResolver) managedConfigSchema {
-	if !resolved.ConfigManaged || !pinnedFullsendRef(resolved.FullsendRef, upstreamRef, upstreamTag) {
+	if !resolved.ConfigManaged || !pinnedFullsendRef(resolved.FullsendRepo, resolved.FullsendRef, upstreamRef, upstreamTag) {
 		return managedConfigSchema{}
 	}
 	body, err := marshalManagedConfig(resolved.Managed)
@@ -74,9 +74,10 @@ func selectManagedConfigSchema(ctx context.Context, resolved ResolvedConfig, exi
 }
 
 // pinnedFullsendRef reports whether fullsendRef is an explicit pin rather
-// than the running release (see resolveTargetRef).
-func pinnedFullsendRef(fullsendRef, upstreamRef, upstreamTag string) bool {
-	return fullsendRef != "" && fullsendRef != upstreamRef && fullsendRef != upstreamTag
+// than the running release (see resolveTargetRef). Any ref on a configured
+// fork of the workflow repository workflowRepo is a pin.
+func pinnedFullsendRef(workflowRepo, fullsendRef, upstreamRef, upstreamTag string) bool {
+	return fullsendRef != "" && !matchesRunningRelease(workflowRepo, fullsendRef, upstreamRef, upstreamTag)
 }
 
 // resolveManagedConfigSchema selects the configuration schema for a
@@ -90,7 +91,7 @@ func pinnedFullsendRef(fullsendRef, upstreamRef, upstreamTag string) bool {
 // cannot be determined, including a ref that does not exist, is reported as
 // unknown, never guessed.
 func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) managedConfigSchema {
-	if !pinnedFullsendRef(fullsendRef, upstreamRef, upstreamTag) {
+	if !pinnedFullsendRef(resolver.workflowRepo(), fullsendRef, upstreamRef, upstreamTag) {
 		return managedConfigSchema{}
 	}
 	s := managedConfigSchema{Ref: fullsendRef}
@@ -99,7 +100,7 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 		return s
 	}
 	commit := resolver.Resolve(ctx, fullsendRef)
-	data, err := resolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, config.ManagedConfigSchemaDeclarationPath, commit)
+	data, err := resolver.getFileAtRef(ctx, config.ManagedConfigSchemaDeclarationPath, commit)
 	switch {
 	case err == nil:
 		v, parseErr := config.ParseManagedConfigSchemaDeclaration(data)
@@ -122,7 +123,7 @@ func resolveManagedConfigSchema(ctx context.Context, fullsendRef, upstreamRef, u
 	// not exist, which the comparison reports as an error.
 	hasMapping, err := resolver.IsAncestor(ctx, trackerMappingCommit, commit)
 	if err != nil {
-		s.Unknown = fmt.Sprintf("the ref cannot be resolved or compared on %s/%s: %v", shimOwner, shimRepo, err)
+		s.Unknown = fmt.Sprintf("the ref cannot be resolved or compared on %s: %v", resolver.Repo(), err)
 		return s
 	}
 	if hasMapping {

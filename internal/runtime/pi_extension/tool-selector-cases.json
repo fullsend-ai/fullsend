@@ -1,0 +1,78 @@
+[
+  {
+    "name": "inspect_record",
+    "mcp": false
+  },
+  {
+    "name": "bash",
+    "mcp": false
+  },
+  {
+    "name": "mcp__docs",
+    "mcp": true
+  },
+  {
+    "name": "mcp__docs__fetch",
+    "mcp": true
+  },
+  {
+    "name": "mcp__docs__*",
+    "mcp": true
+  },
+  {
+    "name": "mcp__*",
+    "mcp": true
+  },
+  {
+    "name": "mcp__",
+    "mcp": false
+  },
+  {
+    "name": "mcp__docs/name",
+    "mcp": false
+  },
+  {
+    "name": "mcp__docs?",
+    "mcp": false
+  },
+  {
+    "name": "mcp__docs space",
+    "mcp": false
+  },
+  {
+    "name": "list_mcp_resources",
+    "mcp": true
+  },
+  {
+    "name": "list_mcp_resource_templates",
+    "mcp": true
+  },
+  {
+    "name": "read_mcp_resource",
+    "mcp": true
+  },
+  {
+    "name": "list_mcp_*",
+    "mcp": true
+  },
+  {
+    "name": "read_mcp_*",
+    "mcp": true
+  },
+  {
+    "name": "list_mcp_unknown",
+    "mcp": false
+  },
+  {
+    "name": "read_mcp_unknown",
+    "mcp": false
+  },
+  {
+    "name": "list_mcp_",
+    "mcp": false
+  },
+  {
+    "name": "list_mcp_?",
+    "mcp": false
+  }
+]

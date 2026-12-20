@@ -1017,10 +1017,13 @@ installer-owned and use the Poller route. On GitLab Free, individual Developer
 merge grants are unavailable, so a Maintainers-only merge rule uses this
 fallback without widening access. The gate also
 reads the committed CI files and defers when a job or include other than
-the managed ones would run in a trigger, an agent child (`source=pipeline`) or
-a scheduled (`source=schedule`) pipeline, or when a managed template's job-level
-or inherited global execution configuration (`after_script`, `services`,
-`hooks`) cannot be ruled out. The `source=schedule` check matters because the
+the managed ones would run in a trigger, an agent child (`source=pipeline`), an
+API-dispatched agent (`source=api`) or a scheduled (`source=schedule`)
+pipeline, or when a managed template's job-level or inherited global execution
+configuration (`after_script`, `services`, `hooks`) cannot be ruled out. The
+`source=api` check matters because the Poller-credential pipelines API route
+dispatches every agent while the child-pipeline route is not selected, and the
+wrapper admits the agent include there too. The `source=schedule` check matters because the
 managed polling schedules move to the trigger-only account, so a user job
 restricted to schedules would otherwise run as that account with its
 `CI_JOB_TOKEN`. `repos install` rechecks it whenever
@@ -1555,6 +1558,15 @@ That function selects the Analyst credential in a subshell for a single
 `FULLSEND_JOB_TOKEN` and is still blanked before `fullsend poll` runs. An
 inherited value is discarded first. A failed lookup only warns and leaves
 the variable unset, and the poller then retains no marker.
+
+The same jobs export the registered Coder identity's numeric user ID the
+same way (#7421): `fullsend_resolve_gitlab_coder_user_id` selects the
+Coder credential in a subshell for one `GET /user`, and only the
+job-local `FULLSEND_GITLAB_CODER_USER_ID` outlives the step. The poller
+matches MR authors against it to classify the fullsend coder — the one
+author class exempt from the `fullsend-fix` opt-in gate on bot-triggered
+changes-requested markers. A failed or absent lookup fails closed: no
+author classifies as the coder, so every such marker requires the label.
 
 The `STAGE=fix` review-body pre-fetch is a separate case: it looks up
 the prior review note, which is always authored by the Analyst identity

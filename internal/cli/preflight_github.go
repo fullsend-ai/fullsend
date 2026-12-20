@@ -68,7 +68,8 @@ type preflightGitHubResult struct {
 // single low-cost API call.
 //
 // Transient proxy 403s, connection-refused, connect permission-denied,
-// timeout, connection-level EOF, and connection-reset failures are retried
+// timeout, connection-level EOF, connection-reset, and gh's DNS lookup
+// failures ("error connecting to <host>") are retried
 // with backoff (see preflightGitHubRetryDelays). Auth and config failures
 // (HTTP 401/404) fail immediately. printer, when non-nil, logs each retry so self-resolving
 // transients remain visible in the run log.
@@ -151,10 +152,11 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 				"Check the OpenShell gateway network policy and proxy allowlist configuration",
 			output)
 	}
-	if strings.Contains(output, "Could not resolve host") || strings.Contains(output, "Name or service not known") {
+	if strings.Contains(output, "Could not resolve host") || strings.Contains(output, "Name or service not known") ||
+		isPreflightGhDNSError(output) {
 		return fmt.Errorf(
 			"GitHub API unreachable from sandbox (DNS resolution failed):\n%s\n\n"+
-				"The sandbox cannot resolve api.github.com. "+
+				"The sandbox cannot resolve the GitHub API host. "+
 				"Check DNS configuration and network policies",
 			output)
 	}
@@ -187,10 +189,11 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 
 // isRetryablePreflightGitHubFailure reports whether a failed connectivity
 // check should be retried. HTTP 403 and network-level errors (connection
-// refused, timeout, connection-level EOF, connection reset, and a connect
-// denied before OpenShell publishes the policy DNS mapping) are transient
-// proxy/gateway issues. HTTP 401/404 indicate real auth or config problems
-// and must not be retried. See #6855, #7862.
+// refused, timeout, connection-level EOF, connection reset, gh's DNS
+// lookup failure, and a connect denied before OpenShell publishes the
+// policy DNS mapping) are transient proxy/gateway issues. HTTP 401/404
+// indicate real auth or config problems and must not be retried. See #6855,
+// #7862, #10206.
 func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) bool {
 	combined := output
 	if err != nil {
@@ -228,7 +231,26 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 	if isPreflightConnClosed(combined) {
 		return true
 	}
+	// gh's DNS lookup failure. In the sandbox it has failed runs that
+	// passed when run again later. The retry assumes it is transient, like
+	// the policy DNS window above; a lasting failure costs the bounded
+	// retry budget before the DNS diagnosis. See #10206.
+	if isPreflightGhDNSError(combined) {
+		return true
+	}
 	return false
+}
+
+// isPreflightGhDNSError reports whether output is gh's report of a failed
+// DNS lookup. gh prints "error connecting to <host>" followed by "check
+// your internet connection or https://githubstatus.com" only when the
+// request failed with a *net.DNSError (printError in cli/cli
+// internal/ghcmd/cmd.go); every other error is printed as Go's own text.
+// Both lines are matched, so a GH_HOST other than api.github.com is covered.
+func isPreflightGhDNSError(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "error connecting to ") &&
+		strings.Contains(lower, "check your internet connection or https://githubstatus.com")
 }
 
 // preflightConnEOFPattern matches a connection-level EOF as the HTTP client
@@ -271,6 +293,8 @@ func preflightGitHubRetryReason(exitCode int, err error, output string) string {
 		return "EOF"
 	case strings.Contains(strings.ToLower(combined), "connection reset by peer"):
 		return "connection reset"
+	case isPreflightGhDNSError(combined):
+		return "DNS lookup failed"
 	default:
 		return "transient network error"
 	}

@@ -139,7 +139,7 @@ func TestPiExtractTranscripts_QuietCountsWhenFindFails(t *testing.T) {
 if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
-    if\ \[\ -s*) echo /sandbox/usage.jsonl.read; exit 0 ;;
+    if\ \[\ -f\ *) echo /sandbox/usage.jsonl.read; exit 0 ;;
     find\ *) exit 124 ;;
   esac
   exit 0
