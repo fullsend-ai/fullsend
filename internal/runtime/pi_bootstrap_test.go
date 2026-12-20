@@ -532,6 +532,9 @@ func TestPiRuntimeRun_FoldsSubagentUsageOnStall(t *testing.T) {
 // a fake that is slow to start on a loaded machine is not killed before it
 // has written agent_end.
 func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real stall timeout (slowStartStallTimeout)")
+	}
 	t.Setenv("FULLSEND_PI_MODEL", "")
 	t.Setenv(piProviderEnv, "")
 	t.Setenv(piAgentThinkingEnv, "")
@@ -568,6 +571,9 @@ func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
 // slow to start on a loaded machine, is not killed before it has answered
 // for the primary.
 func TestPiRuntimeRun_StalledFallbackAttemptRecordsItsModel(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real stall timeout (slowStartStallTimeout)")
+	}
 	t.Setenv("FULLSEND_PI_MODEL", "")
 	t.Setenv(piProviderEnv, "")
 	t.Setenv(piAgentThinkingEnv, "")

@@ -1093,6 +1093,9 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 // timeout is seconds so that a fake that is slow to start on a loaded machine
 // is not killed before it has written the stream.
 func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real stall timeout (slowStartStallTimeout)")
+	}
 	t.Setenv("FULLSEND_TEST_CODEX_EXIT", "stall")
 	// codexChildrenRunParams is shared by the run-level tests of this
 	// package. Changing it is safe only while this test is not parallel;

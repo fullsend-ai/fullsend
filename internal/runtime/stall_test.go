@@ -646,6 +646,9 @@ const slowStartStallTimeout = 5 * time.Second
 // not the 300ms of the test above, because here a fake that is slow to start
 // on a loaded machine would be killed before its first line.
 func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real stall timeout (slowStartStallTimeout)")
+	}
 	binDir := t.TempDir()
 	sweepLog := filepath.Join(binDir, "sweeps.log")
 	script := "#!/bin/sh\n" +
@@ -686,6 +689,9 @@ func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
 // timeout. The stall timeout is seconds so that a fake that is slow to
 // start on a loaded machine is not killed before the primary has answered.
 func TestClaudeRuntime_Run_FallbackAttemptHasItsOwnWatchdog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out a real stall timeout (slowStartStallTimeout)")
+	}
 	binDir := t.TempDir()
 	sweepLog := filepath.Join(binDir, "sweeps.log")
 	notServed := filepath.Join(binDir, "not-served.ndjson")
