@@ -242,21 +242,7 @@ jobs:
           umask 077
           pem_dir=$(mktemp -d "${RUNNER_TEMP}/mint-pems.XXXXXX")
           lookup_token=""
-          cleanup() {
-            local result=$?
-            trap - EXIT
-            if [[ -n "$lookup_token" ]]; then
-              if GH_TOKEN="$lookup_token" gh api --method DELETE /installation/token >/dev/null; then
-                echo "Revoked the short-lived deployment lookup token"
-              else
-                echo "::error::Failed to revoke the short-lived deployment lookup token"
-                result=1
-              fi
-            fi
-            rm -rf -- "$pem_dir"
-            exit "$result"
-          }
-          trap cleanup EXIT
+          trap 'rm -rf -- "$pem_dir"' EXIT
           chmod 0700 "$pem_dir"
 
           write_pem() {
@@ -284,7 +270,7 @@ jobs:
 
           # The Actions token cannot read GitHub App metadata. Bootstrap a narrowly
           # scoped lookup token from the live production mint; use only the fullsend
-          # app at read level for this repository, then revoke it on exit.
+          # app at read level for this repository. It expires within an hour.
           lookup_token=$(go run ./cmd/fullsend mint token \
             --role fullsend \
             --repos fullsend \
