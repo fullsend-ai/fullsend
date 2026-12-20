@@ -152,7 +152,7 @@ func (f *fakeGitLabAPI) GetProjectPath(ctx context.Context, projectID int) (stri
 	return "", forge.ErrNotFound
 }
 
-func (f *fakeGitLabAPI) CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+func (f *fakeGitLabAPI) CreatePipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
 	stage := pipelineInputString(inputs, "stage")
 	rk := pipelineInputString(inputs, "resource_key")
 	f.w.JiraTransport.Pipelines = append(f.w.JiraTransport.Pipelines, world.JiraTransportPipeline{
@@ -176,8 +176,8 @@ func pipelineInputString(inputs map[string]forge.PipelineInputValue, name string
 	return s
 }
 
-func (f *fakeGitLabAPI) CreateChildPipelineWithInputs(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
-	return f.CreatePipelineWithInputs(ctx, owner, repo, ref, inputs)
+func (f *fakeGitLabAPI) CreateChildPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+	return f.CreatePipelineWithInputs(ctx, deadline, owner, repo, ref, inputs)
 }
 
 func registerJiraTransportSteps(sc *godog.ScenarioContext) {

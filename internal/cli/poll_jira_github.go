@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -70,10 +69,8 @@ func defaultJiraPollClients() jiraPollClients {
 // the client would otherwise send the records and the token to
 // api.github.com in its place.
 func newDispatchClient() (jiradispatch.WorkflowDispatcher, error) {
-	if server := strings.TrimSpace(os.Getenv("GITHUB_SERVER_URL")); server != "" && configuredGitHubAPIURL() == "" {
-		if u, err := url.Parse(server); err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
-			return nil, fmt.Errorf("GITHUB_SERVER_URL %q names a GitHub instance whose API this CLI cannot use (it needs https and GITHUB_API_URL set to that instance's API), so the records are not sent to api.github.com instead", server)
-		}
+	if err := checkGitHubServerUsable(); err != nil {
+		return nil, fmt.Errorf("%w, so the records are not sent to api.github.com instead", err)
 	}
 	token, err := resolveToken()
 	if err != nil {

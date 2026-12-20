@@ -61,7 +61,7 @@ type Poller struct {
 	rosters             map[string]*projectRoster       // project key → role roster loaded this cycle
 	userGroups          map[string][]jira.UserGroupInfo // accountID → GetUserGroups result, cached per cycle
 	statusCategoryCache map[string]string               // status name → statusCategory key, reset each cycle
-	selfAccountID       string                          // authenticated Jira account from GetMyself; used to classify self-authored events as bot
+	selfAccountID       string                          // authenticated Jira account from GetMyself; its events are bot events, and its label additions reach the gate (ADR 0172)
 	eventsSeen          int                             // events converted this cycle
 	eventsInvalid       int                             // events skipped this cycle because they failed validation
 	eventsMatchErrors   int                             // events dropped this cycle because matcher.Match errored
@@ -150,7 +150,9 @@ func (p *Poller) Run(ctx context.Context) error {
 	// changelog events classify as bot. A regular Atlassian service
 	// account (accountType: atlassian, ordinary display name) is not
 	// otherwise distinguishable from a human, and treating its mutations
-	// as human follow-up re-dispatches the same agent in a loop.
+	// as human follow-up re-dispatches the same agent in a loop. Only its
+	// label additions go on to the dispatch gate, as one agent's hand-off
+	// to another (ADR 0172).
 	p.selfAccountID = userID(*myself)
 
 	// Step 1: Search for the issues that changed within the backfill
@@ -980,8 +982,11 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 	events := deduplicate(result.events)
 
 	// Filter bot events (app accounts, automation display names, and
-	// the authenticated poller account).
+	// the authenticated poller account), except the label additions that
+	// ADR 0172 admits, and hold those to the per-issue limit before the
+	// event cap and the role lookups below.
 	events = p.filterBotEvents(events)
+	events = p.limitBotLabelAdds(events, result.botAdds)
 
 	// Drop comments. On Jira a person asks for an agent by adding a label
 	// (ADR 0096), so a comment starts nothing; dropping it here keeps it
@@ -1081,8 +1086,8 @@ func (p *Poller) processIssue(ctx context.Context, issue jira.Issue) (pendingChe
 				pc.eventsMatchErrors++
 				continue
 			}
-			// Only an event that looks like a request (a label add)
-			// feeds the no-match warning.
+			// Only an event that looks like a request (a person's label
+			// add) feeds the no-match warning.
 			if len(matched) == 0 && looksLikeRequest(&ne) {
 				pc.unmatched = append(pc.unmatched, unmatchedEvent{issueKey: event.IssueKey, event: describeEvent(&ne)})
 				if lastChange[event.ChangedLabel] == event.ChangelogID {
@@ -1184,12 +1189,13 @@ func preferRecord(a, b issueRecord) bool {
 }
 
 // filterBotEvents removes events from bot accounts, including the
-// authenticated poller account so a mutation performed by fullsend cannot
-// trigger the same agent again.
+// authenticated poller account, so that fullsend's own comments, edits and
+// label removals cannot start an agent again (#6835). It keeps the label
+// additions that admitsBotEvent admits (ADR 0172).
 func (p *Poller) filterBotEvents(events []JiraEvent) []JiraEvent {
 	var filtered []JiraEvent
 	for _, event := range events {
-		if p.actorKind(event) == "bot" {
+		if p.actorKind(event) == "bot" && !p.admitsBotEvent(event) {
 			continue
 		}
 		filtered = append(filtered, event)

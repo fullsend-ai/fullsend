@@ -223,7 +223,7 @@ func (c *LiveClient) branchHoldsChanges(ctx context.Context, owner, repo, branch
 		} `json:"object"`
 	}
 	if err := c.getRepoObjectWithRetry(ctx, "get branch ref", "decode ref",
-		fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch), &ref); err != nil {
+		fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)), &ref); err != nil {
 		return "", err
 	}
 	treeSHA, err := c.getCommitTreeSHA(ctx, owner, repo, ref.Object.SHA)

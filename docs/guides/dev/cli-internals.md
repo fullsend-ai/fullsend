@@ -65,6 +65,7 @@ fullsend
 │   ├── install      [repos...]              # Converge declared repos to repos.yaml (provision, repair drift, upgrade); positional args only filter declared entries
 │   │   ├── -f, --manifest <path>            #   Path or URL to repos.yaml (default: repos.yaml; must exist)
 │   │   ├── --dry-run                        #   Preview without making changes
+│   │   ├── --json                           #   Write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
 │   │   ├── --direct                         #   Push scaffold to default branch (skip PR)
 │   │   ├── --force                          #   Allow scaffold ref downgrades
@@ -118,6 +119,7 @@ fullsend
 │   │   └── --dry-run                        #   Validate and print, writing nothing
 │   ├── add          <url-or-path>            # Register an agent (URL auto-pinned)
 │   ├── list                                  # List registered agents
+│   │   └── --json                           #   Emit JSON output instead of table
 │   ├── set          <name>                   # Set an agent's runtime, model or effort (per-repo)
 │   │   ├── --runtime <claude|pi|codex|opencode> # Runtime for this agent
 │   │   ├── --model <alias|id|provider/id>   #   Model for this agent
@@ -154,6 +156,7 @@ fullsend
 │   ├── --no-post-script                     #   Skip post-script execution
 │   ├── --debug [filter]                     #   Enable agent runtime debug logging
 │   ├── --offline                            #   Reject network fetches
+│   ├── --check-default-branch-kill-switch   #   Also stop on kill_switch at the head of the default branch (GitHub)
 │   ├── --max-depth <int>                    #   Max transitive dependency depth (0 disables)
 │   ├── --max-resources <int>                #   Max total remote resources per harness
 │   ├── --run-url <url>                      #   CI/CD run URL for status comments

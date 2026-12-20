@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -203,7 +204,7 @@ type fakeEventPipelineDispatcher struct {
 	err   error
 }
 
-func (f *fakeEventPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage string, event *normevent.Event) error {
+func (f *fakeEventPipelineDispatcher) DispatchJiraEvent(_ context.Context, _ time.Time, stage string, event *normevent.Event) error {
 	f.stage = stage
 	f.event = event
 	return f.err
@@ -265,8 +266,7 @@ type limitedPipelines struct {
 	deadlines   []time.Time
 }
 
-func (l *limitedPipelines) DispatchJiraEvent(ctx context.Context, _ string, _ *normevent.Event) error {
-	deadline, _ := ctx.Deadline()
+func (l *limitedPipelines) DispatchJiraEvent(_ context.Context, deadline time.Time, _ string, _ *normevent.Event) error {
 	l.deadlines = append(l.deadlines, deadline)
 	if l.window > 0 && time.Since(l.windowStart) >= l.window {
 		l.windowStart, l.inWindow = time.Now(), 0
@@ -285,20 +285,22 @@ func (l *limitedPipelines) DispatchJiraEvent(ctx context.Context, _ string, _ *n
 // tried again after the window resets, and every record's pipeline is
 // created exactly once.
 func TestGitLabDispatcher_WaitsOutPipelineCreationLimit(t *testing.T) {
-	const window = 100 * time.Millisecond
-	pipelines := &limitedPipelines{perWindow: 25, window: window, windowStart: time.Now()}
-	d := GitLabDispatcher{Poller: pipelines, CreationLimitWait: window}
 	record := dispatchRecord(t, "triage")
-	deadline := time.Now().Add(30 * time.Second)
-
-	for i := range 30 {
-		require.NoError(t, d.DispatchBy(context.Background(), deadline, record), "record %d", i+1)
-	}
-	assert.Equal(t, 30, pipelines.created, "pipelines created")
-	assert.Equal(t, 1, pipelines.refused, "creates refused by the limit: record 26, once")
-	for i, got := range pipelines.deadlines {
-		assert.True(t, got.Equal(deadline), "create %d had deadline %s, want %s", i+1, got, deadline)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		pipelines := &limitedPipelines{perWindow: 25, window: time.Minute, windowStart: start}
+		d := GitLabDispatcher{Poller: pipelines}
+		deadline := start.Add(2 * time.Minute)
+		for i := range 30 {
+			require.NoError(t, d.DispatchBy(t.Context(), deadline, record), "record %d", i+1)
+		}
+		assert.Equal(t, time.Minute, time.Since(start), "one retry wait")
+		assert.Equal(t, 30, pipelines.created, "pipelines created")
+		assert.Equal(t, 1, pipelines.refused, "creates refused by the limit: record 26, once")
+		for i, got := range pipelines.deadlines {
+			assert.True(t, got.Equal(deadline), "create %d had deadline %s, want %s", i+1, got, deadline)
+		}
+	})
 }
 
 // When GitLab's pipeline creation limit would not reset before the
