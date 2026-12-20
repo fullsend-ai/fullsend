@@ -516,7 +516,7 @@ func TestCommitBranchAndPR_CrossForkRenamedFork(t *testing.T) {
 
 	_, err := commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "contributor", "widget-fork", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.NoError(t, err)
 
 	require.Len(t, client.CreatedProposals, 1)
@@ -535,7 +535,7 @@ func TestCommitBranchAndPR_SameRepoUsesCreateChangeProposal(t *testing.T) {
 
 	_, err := commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.NoError(t, err)
 
 	require.Len(t, client.CreatedProposals, 1)
@@ -1972,7 +1972,7 @@ func TestRecreateStaleScaffoldBranch_ListErrorLeavesBranch(t *testing.T) {
 	// exit 0 with nothing delivered.
 	_, err = commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.Error(t, err, "unverifiable ownership must abort delivery, not silently succeed")
 	assert.Empty(t, client.CommittedFilesToBranch, "cannot verify ownership from a list error, so must not commit either")
 }
@@ -1999,7 +1999,7 @@ func TestRecreateStaleScaffoldBranch_EmptyUserLeavesBranch(t *testing.T) {
 	// exit 0 with nothing delivered.
 	_, err = commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.Error(t, err, "unverifiable ownership must abort delivery, not silently succeed")
 	assert.Empty(t, client.CommittedFilesToBranch, "cannot verify ownership without an authenticated user, so must not commit either")
 }

@@ -35,6 +35,15 @@ func CommitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.P
 	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
 	files []forge.TreeFile, direct bool, in io.Reader) (bool, error) {
 
+	return commitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in, nil)
+}
+
+// commitScaffoldFiles implements CommitScaffoldFiles. A non-nil report
+// receives the proposal the delivery path created or found.
+func commitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.Printer,
+	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
+	files []forge.TreeFile, direct bool, in io.Reader, report func(proposalOutcome)) (bool, error) {
+
 	commitMsg := adaptCommitMsg(ctx, client, printer, owner, repo, meta.CommitMsg)
 
 	scaffoldBranch := meta.Branch
@@ -44,10 +53,10 @@ func CommitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.P
 
 	if direct {
 		return commitScaffoldDirect(ctx, client, printer,
-			owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in)
+			owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in, report)
 	}
 	return commitScaffoldViaPR(ctx, client, printer,
-		owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in)
+		owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in, report)
 }
 
 // CommitResult is the outcome of CommitScaffoldFilesResult.
@@ -71,57 +80,66 @@ func CommitScaffoldFilesResult(ctx context.Context, client forge.Client, printer
 	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
 	files []forge.TreeFile, direct bool, in io.Reader) (CommitResult, error) {
 
-	var url string
-	ctx = context.WithValue(ctx, proposalURLKey{}, &url)
-	committed, err := CommitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in)
-	return CommitResult{Direct: committed, ProposalURL: url}, err
-}
-
-// proposalURLKey carries the destination of CommitScaffoldFilesResult's
-// proposal URL through the delivery paths, so that they keep their
-// signatures and CommitScaffoldFiles makes no extra forge reads.
-type proposalURLKey struct{}
-
-// proposalURLSink returns the proposal URL destination, or nil when the
-// caller did not ask for the URL.
-func proposalURLSink(ctx context.Context) *string {
-	sink, _ := ctx.Value(proposalURLKey{}).(*string)
-	return sink
-}
-
-// recordExistingProposalURL stores the URL of the open proposal from
-// headOwner/headRepo's headBranch into baseBranch of baseOwner/baseRepo,
-// when the caller asked for it. The URL is left empty when no single
-// proposal matches. A failed lookup is a warning: delivery succeeded.
-func recordExistingProposalURL(ctx context.Context, client forge.Client, printer *ui.Printer,
-	baseOwner, baseRepo, headOwner, headRepo, headBranch, baseBranch string) {
-
-	sink := proposalURLSink(ctx)
-	if sink == nil {
-		return
+	var outcome proposalOutcome
+	committed, err := commitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in,
+		func(o proposalOutcome) { outcome = o })
+	res := CommitResult{Direct: committed}
+	if err != nil {
+		return res, err
 	}
-	prs, err := client.ListRepoPullRequests(ctx, baseOwner, baseRepo)
+	if outcome.existing != nil {
+		res.ProposalURL = findExistingProposalURL(ctx, client, printer, *outcome.existing)
+	} else {
+		res.ProposalURL = outcome.url
+	}
+	return res, nil
+}
+
+// proposalOutcome describes the proposal a delivery path produced. The
+// delivery helpers hand it to an optional report callback, which is nil for
+// CommitScaffoldFiles so that it makes no extra forge reads.
+type proposalOutcome struct {
+	// url is the URL of the proposal the call created.
+	url string
+	// existing identifies an already-open proposal that the call updated or
+	// found up to date, whose URL the forge did not return.
+	existing *existingProposal
+}
+
+// existingProposal identifies an open proposal from headOwner/headRepo's
+// headBranch into baseBranch of baseOwner/baseRepo.
+type existingProposal struct {
+	baseOwner, baseRepo, headOwner, headRepo, headBranch, baseBranch string
+}
+
+// findExistingProposalURL looks up the URL of the open proposal that p
+// identifies. It returns an empty string when no single proposal matches.
+// A failed lookup is a warning: delivery succeeded.
+func findExistingProposalURL(ctx context.Context, client forge.Client, printer *ui.Printer,
+	p existingProposal) string {
+
+	prs, err := client.ListRepoPullRequests(ctx, p.baseOwner, p.baseRepo)
 	if err != nil {
 		printer.StepWarn(fmt.Sprintf("Could not look up the existing scaffold PR: %v", err))
-		return
+		return ""
 	}
-	headFullName := headOwner + "/" + headRepo
+	headFullName := p.headOwner + "/" + p.headRepo
 	found := ""
 	for _, pr := range prs {
 		// Head is a bare branch name, so the head repository must match
 		// too: a same-named branch of an unrelated fork is another PR.
-		if pr.Head != headBranch || !strings.EqualFold(pr.HeadRepo, headFullName) {
+		if pr.Head != p.headBranch || !strings.EqualFold(pr.HeadRepo, headFullName) {
 			continue
 		}
-		if pr.Base != "" && pr.Base != baseBranch {
+		if pr.Base != "" && pr.Base != p.baseBranch {
 			continue
 		}
 		if found != "" {
-			return
+			return ""
 		}
 		found = pr.URL
 	}
-	*sink = found
+	return found
 }
 
 // CommitFilesViaPR delivers files via a pull request on the given branch.
@@ -158,7 +176,7 @@ var knownScaffoldBranches = []string{
 // installation tokens always deliver from a branch in the upstream repository.
 func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, in io.Reader) (bool, error) {
+	files []forge.TreeFile, in io.Reader, report func(proposalOutcome)) (bool, error) {
 
 	user, err := client.GetAuthenticatedUser(ctx)
 	if err != nil {
@@ -169,7 +187,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	if strings.EqualFold(user, owner) {
 		return commitBranchAndPR(ctx, client, printer,
 			owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// Non-owner with write access can push directly — avoids fork trust
@@ -178,7 +196,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 		printer.StepInfo(fmt.Sprintf("User %s has write access — pushing directly to %s/%s", user, owner, repo))
 		return commitBranchAndPR(ctx, client, printer,
 			owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// GitHub App installation tokens: the collaborator endpoint does not
@@ -193,7 +211,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	} else if isInstallation {
 		printer.StepInfo(fmt.Sprintf("GitHub App installation token detected — pushing to %s/%s", owner, repo))
 		return commitInstallationUpstream(ctx, client, printer,
-			owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files)
+			owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, report)
 	}
 
 	// Non-owner: check for existing fork first.
@@ -206,7 +224,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 		printer.StepDone(fmt.Sprintf("Using existing fork %s/%s", forkOwner, forkRepo))
 		return commitViaFork(ctx, client, printer,
 			owner, repo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// No existing fork — decide whether to create one.
@@ -244,13 +262,13 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	if useFork {
 		return forkAndCommit(ctx, client, printer,
 			owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files, realClock{}, forkWaitTimeout)
+			commitMsg, prTitle, prBody, files, realClock{}, forkWaitTimeout, report)
 	}
 
 	// Upstream path: try to push directly, fail clearly on 403.
 	return commitBranchAndPR(ctx, client, printer,
 		owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files)
+		commitMsg, prTitle, prBody, files, report)
 }
 
 // commitInstallationUpstream delivers scaffold files from a branch in the
@@ -262,11 +280,11 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 // Workflows permission.
 func commitInstallationUpstream(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile) (bool, error) {
+	files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	committed, err := deliverBranchAndPR(ctx, client, printer,
 		owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files, false)
+		commitMsg, prTitle, prBody, files, false, report)
 	if err != nil && forge.IsForbidden(err) {
 		perms := `"Contents: Read and write" and "Pull requests: Read and write"`
 		for _, f := range files {
@@ -290,7 +308,7 @@ func commitInstallationUpstream(ctx context.Context, client forge.Client, printe
 // deadline without wall-clock delays.
 func forkAndCommit(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, clk clock, timeout time.Duration) (bool, error) {
+	files []forge.TreeFile, clk clock, timeout time.Duration, report func(proposalOutcome)) (bool, error) {
 
 	printer.StepStart("Creating fork")
 	forkOwner, forkRepo, err := client.CreateFork(ctx, owner, repo)
@@ -306,17 +324,17 @@ func forkAndCommit(ctx context.Context, client forge.Client, printer *ui.Printer
 
 	return commitViaFork(ctx, client, printer,
 		owner, repo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files)
+		commitMsg, prTitle, prBody, files, report)
 }
 
 // commitViaFork pushes to a fork and opens a cross-fork PR.
 func commitViaFork(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-	commitMsg, prTitle, prBody string, files []forge.TreeFile) (bool, error) {
+	commitMsg, prTitle, prBody string, files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	return commitBranchAndPR(ctx, client, printer,
 		upstreamOwner, upstreamRepo, forkOwner, forkRepo,
-		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files)
+		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, report)
 }
 
 // closeStaleScaffoldPRs finds and closes open scaffold PRs delivered on a
@@ -394,11 +412,11 @@ func isKnownScaffoldBranch(branch string) bool {
 func commitBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, targetOwner, targetRepo,
 	scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile) (bool, error) {
+	files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	return deliverBranchAndPR(ctx, client, printer,
 		upstreamOwner, upstreamRepo, targetOwner, targetRepo,
-		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, true)
+		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, true, report)
 }
 
 // deliverBranchAndPR implements commitBranchAndPR. When forkHint is false, a
@@ -407,7 +425,7 @@ func commitBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pri
 func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, targetOwner, targetRepo,
 	scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, forkHint bool) (bool, error) {
+	files []forge.TreeFile, forkHint bool, report func(proposalOutcome)) (bool, error) {
 
 	isCrossRepo := !strings.EqualFold(targetOwner, upstreamOwner) || !strings.EqualFold(targetRepo, upstreamRepo)
 
@@ -552,13 +570,18 @@ func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pr
 		} else {
 			printer.StepDone("Scaffold branch and PR up to date")
 		}
-		recordExistingProposalURL(ctx, client, printer,
-			upstreamOwner, upstreamRepo, targetOwner, targetRepo, scaffoldBranch, defaultBranch)
+		if report != nil {
+			report(proposalOutcome{existing: &existingProposal{
+				baseOwner: upstreamOwner, baseRepo: upstreamRepo,
+				headOwner: targetOwner, headRepo: targetRepo,
+				headBranch: scaffoldBranch, baseBranch: defaultBranch,
+			}})
+		}
 	} else {
 		printer.StepDone(fmt.Sprintf("Created PR #%d: %s", proposal.Number, proposal.URL))
 		printer.StepInfo("Merge the PR to apply these changes")
-		if sink := proposalURLSink(ctx); sink != nil {
-			*sink = proposal.URL
+		if report != nil {
+			report(proposalOutcome{url: proposal.URL})
 		}
 	}
 	return false, nil
@@ -931,7 +954,7 @@ func promptUpstreamOnly(printer *ui.Printer, in io.Reader, owner, repo string) (
 // back to a PR when branch protection blocks the push.
 func commitScaffoldDirect(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, in io.Reader) (bool, error) {
+	files []forge.TreeFile, in io.Reader, report func(proposalOutcome)) (bool, error) {
 
 	committed, err := client.CommitFiles(ctx, owner, repo, commitMsg, files)
 	if err != nil && forge.IsNonFastForward(err) {
@@ -948,7 +971,7 @@ func commitScaffoldDirect(ctx context.Context, client forge.Client, printer *ui.
 		fallbackBody := fmt.Sprintf("The default branch (%s) has branch protection rules that prevent direct pushes.\n\n%s",
 			defaultBranch, prBody)
 		return commitScaffoldViaPR(ctx, client, printer,
-			owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, fallbackBody, files, in)
+			owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, fallbackBody, files, in, report)
 	} else if err != nil {
 		printer.StepFail("Failed to commit scaffold files")
 		return false, fmt.Errorf("committing scaffold files: %w", err)
