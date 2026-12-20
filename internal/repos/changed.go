@@ -119,7 +119,20 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		owner, repo, _ := strings.Cut(name, "/")
 		rr, ok := lookupManifestEntry(after, owner, repo)
 		if !ok {
-			return nil, fmt.Errorf("%s is not declared in the manifest", name)
+			// Install accepts a selector's spelling case-insensitively and
+			// takes the canonical name from the forge listing, while glob
+			// entries match that name case-sensitively. When only the
+			// selector's casing keeps a covering glob from matching, resolve
+			// the canonical repository through the same listing.
+			var err error
+			rr, ok, err = canonicalSelectorRepo(ctx, clients, after, owner, repo)
+			if err != nil {
+				listErrs = append(listErrs, err)
+				continue
+			}
+			if !ok {
+				return nil, fmt.Errorf("%s is not declared in the manifest", name)
+			}
 		}
 		add(rr)
 	}
@@ -198,6 +211,49 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		return changed, &ChangedListingError{Err: errors.Join(listErrs...)}
 	}
 	return changed, nil
+}
+
+// canonicalSelectorRepo resolves a concrete selector that no entry matches
+// with its own spelling. It lists the organization of each glob entry that
+// covers owner/repo when case is ignored, and returns the listed repository
+// whose name equals the selector ignoring case, resolved with the same glob
+// precedence install uses. It makes no forge call when no glob can cover the
+// selector.
+func canonicalSelectorRepo(ctx context.Context, clients ForgeClientFactory, m *Manifest, owner, repo string) (ResolvedRepo, bool, error) {
+	fullName := owner + "/" + repo
+	var errs []error
+	for _, p := range []struct {
+		name string
+		cfg  *PlatformConfig
+	}{{ForgeGitHub, m.GitHub}, {ForgeGitLab, m.GitLab}} {
+		if p.cfg == nil {
+			continue
+		}
+		covered := false
+		for _, e := range p.cfg.Repos {
+			if !isGlob(e.Name) {
+				continue
+			}
+			if ok, _ := matchesPattern(e.Name, fullName); ok {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			continue
+		}
+		listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, owner)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, rr := range listed {
+			if strings.EqualFold(rr.Owner+"/"+rr.Repo, fullName) {
+				return rr, true, nil
+			}
+		}
+	}
+	return ResolvedRepo{}, false, errors.Join(errs...)
 }
 
 // repoInputsDiffer reports whether rr, resolved in after, has install

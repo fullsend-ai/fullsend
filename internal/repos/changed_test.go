@@ -367,6 +367,75 @@ func TestChangedRepoSelectors_Globs(t *testing.T) {
 	}
 }
 
+// Install accepts a concrete selector in any casing and takes the canonical
+// name from the forge. A declared tools/a* glob covers the actual tools/api
+// repository, so the explicit tools/API selector must resolve to it. The glob
+// still matches case-sensitively against the canonical name.
+func TestChangedRepoSelectors_ConcreteSelectorCase(t *testing.T) {
+	const manifestText = `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  repos:
+    - name: tools/a*
+`
+	newClient := func() *forge.FakeClient {
+		fc := forge.NewFakeClient()
+		fc.OrgRepos = map[string][]forge.Repository{
+			"tools": {
+				{FullName: "tools/api", Name: "api"},
+				{FullName: "tools/Alpha", Name: "Alpha"},
+			},
+		}
+		return fc
+	}
+	before := parseTestManifest(t, manifestText)
+	after := parseTestManifest(t, strings.Replace(manifestText, "    - name: tools/a*\n", "    - name: tools/a*\n      vendor: true\n", 1))
+
+	t.Run("mixed-case selector resolves the canonical repository", func(t *testing.T) {
+		clients := &changedCountingFactory{client: newClient()}
+		got, err := ChangedRepoSelectors(context.Background(), before, after, clients, []string{"tools/API"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tools/api"}, got)
+		assert.Equal(t, []string{"tools"}, clients.listings)
+	})
+	t.Run("canonical spelling needs no listing", func(t *testing.T) {
+		clients := &changedCountingFactory{client: newClient()}
+		got, err := ChangedRepoSelectors(context.Background(), before, after, clients, []string{"tools/api"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tools/api"}, got)
+		assert.Empty(t, clients.listings)
+	})
+	t.Run("unchanged mixed-case selector selects nothing", func(t *testing.T) {
+		clients := &changedCountingFactory{client: newClient()}
+		got, err := ChangedRepoSelectors(context.Background(), before, before, clients, []string{"tools/API"})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+	t.Run("glob still matches the canonical name case-sensitively", func(t *testing.T) {
+		clients := &changedCountingFactory{client: newClient()}
+		_, err := ChangedRepoSelectors(context.Background(), before, after, clients, []string{"tools/ALPHA"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "tools/ALPHA is not declared in the manifest")
+	})
+	t.Run("selector no glob covers makes no forge call", func(t *testing.T) {
+		clients := &changedCountingFactory{client: newClient()}
+		_, err := ChangedRepoSelectors(context.Background(), before, after, clients, []string{"other/API"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "other/API is not declared in the manifest")
+		assert.Zero(t, clients.configs)
+	})
+	t.Run("listing error surfaces", func(t *testing.T) {
+		fc := newClient()
+		fc.Errors["ListOrgRepos"] = errors.New("listing unavailable")
+		_, err := ChangedRepoSelectors(context.Background(), before, after, &changedCountingFactory{client: fc}, []string{"tools/API"})
+		var listErr *ChangedListingError
+		require.ErrorAs(t, err, &listErr)
+		assert.Contains(t, err.Error(), "listing unavailable")
+	})
+}
+
 func TestChangedRepoSelectors_GlobListingErrorFails(t *testing.T) {
 	before := parseTestManifest(t, changedGlobManifest)
 	after := parseTestManifest(t, strings.Replace(changedGlobManifest, "    - name: tools/*\n", "    - name: tools/*\n      vendor: true\n", 1))
