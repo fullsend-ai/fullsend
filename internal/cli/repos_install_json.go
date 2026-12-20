@@ -210,6 +210,12 @@ func (rep *installJSONReport) flushPending(runErr error) {
 	rep.addInstallResults(rep.manifest, nil, nil, nil)
 	reported := make(map[string]bool, len(rep.Repos))
 	for _, r := range rep.Repos {
+		// Repos.yaml edits belong to GitHub and GitLab repositories. A
+		// Forgejo entry with the same owner and name is a distinct
+		// repository and must not hide them.
+		if r.Forge == repos.ForgeForgejo {
+			continue
+		}
 		reported[r.Owner+"/"+r.Name] = true
 	}
 	keys := make([]string, 0, len(rep.manifestEdits))

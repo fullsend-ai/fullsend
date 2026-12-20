@@ -277,6 +277,36 @@ func TestRunReposInstallJSON_ConvergeErrorKeepsPersistedManifestEdits(t *testing
 	checkInstallDocumentSchema(t, doc)
 }
 
+// A Forgejo repository with the same owner and name as a GitHub repository is
+// a distinct repository: its result does not cover the GitHub repository's
+// persisted manifest edits after a command-level error.
+func TestInstallJSONReport_ForgejoResultDoesNotHidePersistedEditsOfSameName(t *testing.T) {
+	manifestPath := writeTestManifest(t, testManifestYAML)
+	m, err := repos.LoadManifest(t.Context(), manifestPath)
+	require.NoError(t, err)
+
+	rep := newInstallJSONReport(false)
+	rep.setManifest(m)
+	rep.setManifestEdits([]repos.ManifestEdit{{Owner: "acme", Repo: "api", Path: `github.repos["acme/api"].config.tracker`, Value: "v"}})
+	rep.addForgejo([]repos.ForgejoRepoResult{
+		{Selector: "home:acme/api", Alias: "home", Repo: "acme/api", State: repos.ForgejoStateInstalled},
+	})
+
+	var buf bytes.Buffer
+	require.NoError(t, rep.write(&buf, errors.New("converge failed")))
+
+	got := decodeInstallReport(t, buf.Bytes())
+	require.Len(t, got.Repos, 2, "repos: %+v", got.Repos)
+	assert.Equal(t, repos.ForgeForgejo, got.Repos[0].Forge)
+	assert.Equal(t, installOutcomeInstalled, got.Repos[0].Outcome)
+	assert.Empty(t, got.Repos[0].ManifestEdits)
+	assert.Equal(t, repos.ForgeGitHub, got.Repos[1].Forge)
+	assert.Equal(t, installOutcomeFailed, got.Repos[1].Outcome)
+	assert.Contains(t, got.Repos[1].Error, "converge failed")
+	require.Len(t, got.Repos[1].ManifestEdits, 1)
+	checkInstallDocumentSchema(t, buf.Bytes())
+}
+
 // A run that stops after planning its manifest edits but before writing
 // repos.yaml reports no edit: the manifest does not hold them.
 func TestRunReposInstallJSON_UnwrittenManifestEditsAreNotReported(t *testing.T) {
