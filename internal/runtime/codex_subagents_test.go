@@ -1098,7 +1098,7 @@ func TestCodexRun_StallStillFoldsChildUsageAndChecksAdmissions(t *testing.T) {
 	// package. Changing it is safe only while this test is not parallel;
 	// the t.Setenv above panics if it becomes one.
 	orig := codexChildrenRunParams.StallTimeout
-	codexChildrenRunParams.StallTimeout = 2 * time.Second
+	codexChildrenRunParams.StallTimeout = slowStartStallTimeout
 	t.Cleanup(func() { codexChildrenRunParams.StallTimeout = orig })
 
 	for admitted, unadmitted := range map[int]bool{4: false, 2: true} {

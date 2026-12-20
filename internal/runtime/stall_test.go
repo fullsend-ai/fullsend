@@ -606,6 +606,12 @@ func TestClaudeRuntime_Run_StallSweepsTheSandboxOnce(t *testing.T) {
 	assert.Equal(t, 1, countLines(string(logged), "sweep"), "the sandbox must be swept exactly once")
 }
 
+// slowStartStallTimeout is the stall timeout of the real-time tests whose fake
+// must write a line before the watchdog fires: the watchdog arms when the
+// fake starts, and a loaded machine can take seconds to start it. At 2s one
+// run in five failed under load.
+const slowStartStallTimeout = 5 * time.Second
+
 // TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall: after its turn
 // Claude Code keeps a `claude -p` run open, writing nothing, while a
 // background command the conversation started is still running. The same
@@ -627,7 +633,7 @@ func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
 		"esac\n" +
 		"printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}\\n'\n" +
 		"printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"result\":\"done\"}\\n'\n" +
-		"sleep 3\n"
+		fmt.Sprintf("sleep %d\n", int((slowStartStallTimeout+time.Second).Seconds()))
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
@@ -637,7 +643,7 @@ func TestClaudeRuntime_Run_SilenceAfterTheResultIsNotAStall(t *testing.T) {
 		AgentBaseName: "test-agent",
 		RepoDir:       "/sandbox/workspace/repo",
 		Timeout:       60 * time.Second,
-		StallTimeout:  2 * time.Second,
+		StallTimeout:  slowStartStallTimeout,
 	}, ui.New(io.Discard), time.Now(), &metrics)
 
 	require.NoError(t, err, "silence after the result is the background wait, not a stall")
@@ -681,7 +687,7 @@ func TestClaudeRuntime_Run_FallbackAttemptHasItsOwnWatchdog(t *testing.T) {
 		RepoDir:       "/sandbox/workspace/repo",
 		Model:         "opus",
 		Timeout:       20 * time.Second,
-		StallTimeout:  2 * time.Second,
+		StallTimeout:  slowStartStallTimeout,
 		OnEvent:       func(AgentEvent) {},
 	}, ui.New(io.Discard), time.Now(), &metrics)
 

@@ -551,7 +551,7 @@ func TestPiRuntimeRun_KeepsTheParentResultOnStall(t *testing.T) {
 	_, err = PiRuntime{}.Run(context.Background(), RunParams{
 		SandboxName: "sb", AgentBaseName: "review", RepoDir: "/sandbox/workspace/repo",
 		Timeout:      60 * time.Second,
-		StallTimeout: 2 * time.Second,
+		StallTimeout: slowStartStallTimeout,
 		OnEvent:      func(AgentEvent) {},
 	}, ui.New(os.Stderr), time.Now(), &metrics)
 
@@ -589,7 +589,7 @@ func TestPiRuntimeRun_StalledFallbackAttemptRecordsItsModel(t *testing.T) {
 	_, err = PiRuntime{}.Run(context.Background(), RunParams{
 		SandboxName: "sb", AgentBaseName: "triage", RepoDir: "/sandbox/workspace/repo", Model: "opus",
 		Timeout:      60 * time.Second,
-		StallTimeout: 2 * time.Second,
+		StallTimeout: slowStartStallTimeout,
 		OnEvent:      func(AgentEvent) {},
 	}, ui.New(os.Stderr), time.Now(), &metrics)
 
