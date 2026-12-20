@@ -84,6 +84,7 @@ type issuesComponentConfig struct {
 	trackerName string
 	project     string
 	number      int
+	fromURL     string
 	component   string
 	token       string
 	fullsendDir string
@@ -137,7 +138,7 @@ read of the issue that the component change is resolved from, before any
 update is sent. A move between that read and the update cannot be
 guarded, so restrict the credential's writable projects as well. A
 denied project, whether refused by allowed_targets or by Jira with HTTP
-403, exits with status 12. Other failures exit with status 1.`,
+403, exits with status 12. Other failures exit with status 1.` + fromURLHelp(false),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesComponent(cmd.Context(), &cfg, op)
 		},
@@ -145,11 +146,11 @@ denied project, whether refused by allowed_targets or by Jira with HTTP
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: jira (github and gitlab exit with status 14; required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", "Jira project key (default: tracker.jira.project, or the one project of the Jira sources on connections.jira)")
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
 	cmd.Flags().StringVar(&cfg.component, "component", "", "component name, matched exactly (required)")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
 	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", fullsendDirFlagUsage)
-	_ = cmd.MarkFlagRequired("number")
+	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("component")
 
 	return cmd
@@ -161,6 +162,13 @@ func runIssuesComponent(ctx context.Context, cfg *issuesComponentConfig, op comp
 		printer = ui.New(os.Stdout)
 	}
 
+	if err := applyIssueFromURLFlags(issueURLOptions{
+		command:     op.use,
+		fullsendDir: cfg.fullsendDir,
+		reader:      cfg.testConfigReader,
+	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+		return err
+	}
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}

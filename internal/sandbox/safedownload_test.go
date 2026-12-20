@@ -4407,6 +4407,45 @@ func TestCleanupStagingDir_MissingPath(t *testing.T) {
 	require.NoError(t, cleanupStagingDir(filepath.Join(t.TempDir(), "missing")))
 }
 
+// RemoveTree removes read-only and unreadable directories inside the tree,
+// leaves the tree's parent mode alone (also for a missing path), and removes
+// a symlink without following it.
+func TestRemoveTree(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	parent := t.TempDir()
+	require.NoError(t, os.Chmod(parent, 0o751))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	tree := filepath.Join(parent, "tree")
+	for _, sub := range []string{"ro/inner", "locked"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(tree, sub), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tree, sub, "f"), []byte("x"), 0o644))
+	}
+	require.NoError(t, os.Chmod(filepath.Join(tree, "ro", "inner"), 0o555))
+	require.NoError(t, os.Chmod(filepath.Join(tree, "ro"), 0o555))
+	require.NoError(t, os.Chmod(filepath.Join(tree, "locked"), 0o000))
+	require.NoError(t, RemoveTree(tree))
+	assert.NoDirExists(t, tree)
+
+	require.NoError(t, RemoveTree(filepath.Join(parent, "missing")))
+	info, err := os.Stat(parent)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o751), info.Mode().Perm(), "the parent's mode is unchanged")
+
+	outside := t.TempDir()
+	require.NoError(t, os.Chmod(outside, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(outside, 0o755) })
+	link := filepath.Join(parent, "link")
+	require.NoError(t, os.Symlink(outside, link))
+	require.NoError(t, RemoveTree(link))
+	assert.NoFileExists(t, link)
+	info, err = os.Stat(outside)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o555), info.Mode().Perm(), "a symlinked target is not changed")
+}
+
 func TestSanitizeDownload_RemovesAppleDoubleInGitDir(t *testing.T) {
 	dir := t.TempDir()
 

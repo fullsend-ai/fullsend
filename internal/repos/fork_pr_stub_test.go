@@ -35,7 +35,7 @@ func TestFetchRemoteScaffold_GitHub_ForkPRStub(t *testing.T) {
 			t.Fatal(err)
 		}
 		fc.FileContentsRef[shimOwner+"/"+shimRepo+"/"+scaffoldGitHubForkPRStubPath+"@"+ref] = raw
-		files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, false)
+		files, err := FetchRemoteScaffold(context.Background(), fc, ref, sha, ForgeGitHub, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("FetchRemoteScaffold() error: %v", err)
 		}
@@ -49,7 +49,7 @@ func TestFetchRemoteScaffold_GitHub_ForkPRStub(t *testing.T) {
 	})
 
 	t.Run("absent at an older ref", func(t *testing.T) {
-		files, err := FetchRemoteScaffold(context.Background(), newFake(), ref, sha, ForgeGitHub, nil, nil, false)
+		files, err := FetchRemoteScaffold(context.Background(), newFake(), ref, sha, ForgeGitHub, nil, nil, nil, false)
 		if err != nil {
 			t.Fatalf("FetchRemoteScaffold() error: %v", err)
 		}

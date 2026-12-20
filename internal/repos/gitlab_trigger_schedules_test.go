@@ -61,7 +61,7 @@ const (
 
 func trigSpec(t *testing.T, desc string) ScheduleSpec {
 	t.Helper()
-	for _, s := range PipelineScheduleSpecs() {
+	for _, s := range PipelineScheduleSpecsFor(trigOwner, trigRepo) {
 		if s.Description == desc {
 			return s
 		}
@@ -458,7 +458,7 @@ func TestConvergeGitLabTriggerSchedules_RejectsMalformedActivation(t *testing.T)
 func TestConvergeGitLabTriggerSchedules_QualifiedRefIsInSync(t *testing.T) {
 	e := newTrigEnv()
 	acct := e.readyActive(t)
-	for _, spec := range PipelineScheduleSpecs() {
+	for _, spec := range PipelineScheduleSpecsFor(trigOwner, trigRepo) {
 		e.accountSchedule(t, acct, spec.Description, "refs/heads/"+trigBranch, spec.Cron, nil)
 	}
 	res, err := ConvergeGitLabTriggerSchedules(context.Background(), e.opts())

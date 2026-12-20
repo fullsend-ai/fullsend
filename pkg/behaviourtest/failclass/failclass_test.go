@@ -277,19 +277,18 @@ func TestClassifyNotRetriedWriteTimeout(t *testing.T) {
 // TestClassifyNotRetriedProvisioningWrite covers the NotRetriedError
 // rule's scope (PR #9339 review): the rule matches the type, whoever
 // set forge.WithoutAmbiguousRetry, so an install-path write that times
-// out ambiguously — the shared-lock init commit, wrapped the way
-// orglock wraps it after abandonInit — classifies as infrastructure
-// like the 5xx not-retried path, not as a step-time-only rule.
+// out ambiguously — a slot delete, wrapped the way the slot allocator
+// wraps it — classifies as infrastructure like the 5xx not-retried
+// path, not as a step-time-only rule.
 func TestClassifyNotRetriedProvisioningWrite(t *testing.T) {
 	t.Parallel()
 
-	giveUp := fmt.Errorf("http PUT /repos/org/e2e-lock: %w (not retried: the request may have been applied)",
+	giveUp := fmt.Errorf("http DELETE /repos/org/test-repo-01: %w (not retried: the request may have been applied)",
 		context.DeadlineExceeded)
 	notRetried := &gh.NotRetriedError{Err: giveUp}
 
-	// Wrapped the way the install path surfaces its init-commit error
-	// (orglock.go: fmt.Errorf("initialising shared lock %s/%s: %w", …)),
-	// the class survives the chain.
+	// Wrapped the way the install path surfaces a failed slot delete, the
+	// class survives the chain.
 	assert.Equal(t, behaviourfail.Infrastructure,
-		Classify(fmt.Errorf("initialising shared lock %s/%s: %w", "org", "e2e-lock", notRetried)))
+		Classify(fmt.Errorf("releasing pool slot %s: %w", "org/test-repo-01", notRetried)))
 }

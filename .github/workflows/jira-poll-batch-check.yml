@@ -68,9 +68,15 @@ jobs:
           CASE: ${{ inputs.case }}
           EXPECTED: ${{ needs.poll.outputs.count }}
           BYTES: ${{ needs.poll.outputs.bytes }}
+          POLL_RESULT: ${{ needs.poll.result }}
           DISPATCH_RESULT: ${{ needs.dispatch.result }}
         run: |
           set -euo pipefail
+          # A batch rejected at "Build dispatch matrix" also fails the poll, but keeps its count.
+          if [[ -z "${EXPECTED}" && "${POLL_RESULT}" != "success" ]]; then
+            echo "::error::the poll ended as '${POLL_RESULT}' without a record count: see the 'Poll a fake Jira' job"
+            exit 1
+          fi
           echo "Case ${CASE}: ${EXPECTED} records in ${BYTES} bytes of UTF-8, which GitHub counts as $((2 * BYTES)) of the 1048576 a job's outputs may hold."
           if [[ -z "${EXPECTED}" || "${EXPECTED}" -eq 0 ]]; then
             echo "::error::the batch holds no records"

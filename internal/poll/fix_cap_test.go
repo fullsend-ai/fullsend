@@ -35,6 +35,17 @@ func TestFixBudgetFromLabels(t *testing.T) {
 		{name: "leading zero", labels: []string{"fullsend-fix-budget/02"}, want: 0},
 		{name: "not a number", labels: []string{"fullsend-fix-budget/x", "fullsend-fix-budget/-1", "fullsend-fix-budget/"}, want: 0},
 		{name: "oversized", labels: []string{"fullsend-fix-budget/1234567890"}, want: 0},
+		// ADR 0103 canonical spelling: same grammar, same gate.
+		{name: "canonical valid budget", labels: []string{"fs:fix:budget/2"}, want: 2},
+		{name: "canonical smallest wins", labels: []string{"fs:fix:budget/3", "fs:fix:budget/1"}, want: 1},
+		{name: "canonical not lower than cap", labels: []string{"fs:fix:budget/5", "fs:fix:budget/9"}, want: 0},
+		{name: "canonical zero", labels: []string{"fs:fix:budget/0"}, want: 0},
+		{name: "canonical leading zero", labels: []string{"fs:fix:budget/02"}, want: 0},
+		{name: "canonical not a number", labels: []string{"fs:fix:budget/x", "fs:fix:budget/-1", "fs:fix:budget/"}, want: 0},
+		{name: "canonical oversized", labels: []string{"fs:fix:budget/1234567890"}, want: 0},
+		{name: "smallest wins across spellings, canonical lower", labels: []string{"fullsend-fix-budget/4", "fs:fix:budget/1"}, want: 1},
+		{name: "smallest wins across spellings, legacy lower", labels: []string{"fs:fix:budget/4", "fullsend-fix-budget/1"}, want: 1},
+		{name: "unrelated fs namespace is not a budget", labels: []string{"fs:fix:no-fix", "fs:other:budget/1"}, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -204,8 +215,13 @@ func testRunFixBotIterationCap(t *testing.T, analyst UserRef) {
 	mc := newMockClient()
 	mc.setPollState(persistedPollState{LastPollAtFull: now.Add(-20 * time.Minute).Format(time.RFC3339)})
 	mc.projectPaths[7] = "group/project"
+	// fullsend-fix is the bot-fix opt-in label: without it the #7421 gate
+	// stops the Analyst marker before the cap is consulted, so the MR opts
+	// in to keep this test about the cap. The MR author (alice) is a
+	// Developer so the gate's access half passes too.
+	mc.memberLevel[alice.ID] = 30
 	mc.mrs = []MergeRequest{{
-		IID: 3, State: "opened", Labels: []string{"bug"},
+		IID: 3, State: "opened", Labels: []string{"bug", "fullsend-fix"},
 		SourceProjectID: 7, TargetProjectID: 7,
 		SourceBranch: "feat", TargetBranch: "main",
 		Author:    alice,
@@ -242,8 +258,14 @@ func TestRunWebhook_FixBotIterationCapSkipsDispatch(t *testing.T) {
 func testRunWebhookFixBotIterationCap(t *testing.T, analyst UserRef) {
 	t.Helper()
 	mc := newMockClient()
-	mc.mr[3] = sameProjectMR(3, "opened")
+	// The fullsend-fix opt-in label lets the Analyst marker through the
+	// #7421 gate so this test still reaches the cap check, and the MR
+	// author (alice) is a Developer so the access half passes too.
+	mr := sameProjectMR(3, "opened")
+	mr.Labels = append(mr.Labels, "fullsend-fix")
+	mc.mr[3] = mr
 	mc.projectPaths[7] = "group/project"
+	mc.memberLevel[alice.ID] = 30
 	mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: analyst, CreatedAt: recent}}
 	mc.mrCommits = map[int][]Commit{3: fixCommits(5)}
 

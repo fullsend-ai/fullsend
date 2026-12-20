@@ -104,6 +104,12 @@ type Issue struct {
 	// latter carries the key exactly as Jira returned it), and
 	// JiraClient.SearchIssuesByTitle; it is empty for other trackers.
 	Key string
+	// IsPullRequest is true when GitHub's issues API returned a pull
+	// request for this number. False for GitLab and Jira.
+	IsPullRequest bool
+	// Confidential is GitLab's per-issue restriction. False for GitHub
+	// and Jira, which have no equivalent field.
+	Confidential bool
 
 	// State is IssueStateOpen or IssueStateClosed: GitHub and GitLab
 	// report it directly, Jira derives it from the status category
@@ -438,8 +444,7 @@ type LabelCatalog interface {
 	// LabelExists reports whether the tracker knows label for project:
 	// a repository label on GitHub (matched without regard to case), a
 	// project or inherited group label on GitLab (matched exactly), or,
-	// on Jira, a label in the site's label catalog (labels already used
-	// in the site; matched exactly).
+	// on Jira, a label already used on the site (matched exactly).
 	LabelExists(ctx context.Context, project, label string) (bool, error)
 	// EnsureLabel creates label for project with spec's metadata when the
 	// tracker does not know it yet. An existing label is left unchanged,
@@ -517,8 +522,10 @@ type MoveResult struct {
 // location pointing at the new one, by redirect or by cross-link, so
 // callers generally need not care which ran.
 //
-// Implementations are currently stubs that return ErrNotSupported; the
-// per-tracker move operations land separately.
+// ForgeClient implements close-and-recreate through forge.Client (create
+// in the destination, provenance comments, close the source). JiraClient
+// implements the same mechanism, storing provenance in entity properties
+// instead of HTML comments. Native transfer is not wired yet.
 type Mover interface {
 	// MoveIssue relocates the issue (sourceProject, number) into
 	// targetProject and reports where it landed.

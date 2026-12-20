@@ -37,7 +37,6 @@ func newLookupCountingAllocator(t *testing.T, layout PoolLayout, p *fakePool) (*
 	lc := &lookupCountingClient{orgClient: p.clients["halfsend"]}
 	a, err := newSlotAllocator(layout, func(context.Context, string) (forge.Client, error) { return lc, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
 	a.gc = nil
 	a.shuffle = func([]Slot) {}
 	return a, lc
@@ -200,7 +199,6 @@ func TestSlotAllocator_LiveClientRateLimitAfterLandedCreate(t *testing.T) {
 			})
 			a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 			require.NoError(t, err)
-			a.orgLock = nil
 			a.gc = nil
 			now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 			a.now = func() time.Time { return now }
@@ -245,7 +243,6 @@ func TestSlotAllocator_LiveClientUnprocessableCreateBacksOff(t *testing.T) {
 	client := gh.New("test-token").WithBaseURL(srv.URL)
 	a, err := newSlotAllocator(StagePoolLayout(2), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
 	a.gc = nil
 
 	_, _, err = a.Claim(context.Background())
@@ -310,7 +307,6 @@ func TestSlotAllocator_LiveClientUnprocessableAfterLandedCreate(t *testing.T) {
 	})
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
 	a.gc = nil
 	now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
@@ -387,7 +383,6 @@ func TestSlotAllocator_LiveClientCreateDeadlineCutsRateLimitWait(t *testing.T) {
 	})
 	a, err := newSlotAllocator(StagePoolLayout(1), func(context.Context, string) (forge.Client, error) { return client, nil }, t.Logf)
 	require.NoError(t, err)
-	a.orgLock = nil
 	a.gc = nil
 	now := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }

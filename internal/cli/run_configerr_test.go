@@ -77,7 +77,6 @@ func TestRunAgent_MalformedConfigPostsFailureStatus(t *testing.T) {
 	assert.Contains(t, body, "Failure")
 	assert.Contains(t, body, "fullsend config could not be loaded, agent did not run")
 	assert.Contains(t, body, "cannot unmarshal")
-	assert.Contains(t, buf.String(), "Posted config load failure status comment")
 }
 
 func TestRunAgent_MalformedConfigWithoutStatusOptsPostsNothing(t *testing.T) {

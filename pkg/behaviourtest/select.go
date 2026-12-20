@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/e2etest"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -78,13 +79,15 @@ func poolConfigFor(environment string, e2eCfg e2etest.EnvConfig, binary string, 
 
 // orgDriversFor returns the World.OrgDrivers hook: it builds the SCM and
 // CI drivers for one leased org from that org's client and token.
-func orgDriversFor(scmName, ciName string) func(forge.Client, string) (scm.Driver, ci.Driver, error) {
+// suiteDeadline is the go test deadline (zero for none) the GitHub Actions
+// driver caps its waits by.
+func orgDriversFor(scmName, ciName string, suiteDeadline time.Time) func(forge.Client, string) (scm.Driver, ci.Driver, error) {
 	return func(client forge.Client, token string) (scm.Driver, ci.Driver, error) {
 		scmDriver, err := newSCMDriver(scmName, client)
 		if err != nil {
 			return nil, nil, err
 		}
-		ciDriver, err := newCIDriver(ciName, client, token)
+		ciDriver, err := newCIDriver(ciName, client, token, suiteDeadline)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -109,10 +112,10 @@ func newSCMDriver(name string, client forge.Client) (scm.Driver, error) {
 	}
 }
 
-func newCIDriver(name string, client forge.Client, token string) (ci.Driver, error) {
+func newCIDriver(name string, client forge.Client, token string, suiteDeadline time.Time) (ci.Driver, error) {
 	switch name {
 	case "githubactions":
-		return gaci.New(client, token), nil
+		return gaci.NewWithSuiteDeadline(client, token, suiteDeadline), nil
 	case "gitlabci":
 		// TODO: client is a GitHub forge.Client (from e2etest.NewLiveClient).
 		// When BEHAVIOUR_CI=gitlabci is used in CI, this must be replaced with

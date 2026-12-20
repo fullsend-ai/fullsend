@@ -465,6 +465,34 @@ func TestIssueSourceRepository_GitLabInstance(t *testing.T) {
 	assert.Empty(t, issueSourceRepository(trackerJira, config.ResolvedConnection{}))
 }
 
+func TestNormalizeInstanceURL_DefaultPorts(t *testing.T) {
+	cases := map[string]string{
+		"https://ghe.example.com:443":        "https://ghe.example.com",
+		"https://GHE.example.com:443/":       "https://ghe.example.com",
+		"http://ghe.example.com:80":          "http://ghe.example.com",
+		"https://ghe.example.com:443/api/v3": "https://ghe.example.com/api/v3",
+		"https://ghe.example.com:8443":       "https://ghe.example.com:8443",
+		"http://ghe.example.com:443":         "http://ghe.example.com:443",
+		"https://ghe.example.com:80":         "https://ghe.example.com:80",
+		"https://[::1]:443":                  "https://[::1]",
+		"https://ghe.example.com":            "https://ghe.example.com",
+		"not a url":                          "not a url",
+	}
+	for in, want := range cases {
+		assert.Equal(t, want, normalizeInstanceURL(in), in)
+	}
+}
+
+func TestGitHubClientTargetsServer_ExplicitDefaultPort(t *testing.T) {
+	assert.True(t, githubClientTargetsServer("https://ghe.example.com:443", "https://ghe.example.com"))
+	assert.True(t, githubClientTargetsServer("https://ghe.example.com", "https://ghe.example.com:443"))
+	assert.True(t, githubClientTargetsServer("http://ghe.example.com:80", "http://ghe.example.com"))
+	assert.False(t, githubClientTargetsServer("https://ghe.example.com:8443", "https://ghe.example.com"))
+
+	t.Setenv("GITHUB_API_URL", "https://ghe.example.com:443/api/v3")
+	assert.True(t, githubClientTargetsServer("", "https://ghe.example.com"))
+}
+
 func TestIssueSourceRepository_EmptyBaseURLEnvFallbacks(t *testing.T) {
 	setIssueSourceEnv(t, "src/repo", "grp/proj")
 	empty := config.ResolvedConnection{}

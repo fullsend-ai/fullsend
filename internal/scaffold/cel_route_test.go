@@ -86,6 +86,91 @@ func requireYQ(t *testing.T) {
 	}
 }
 
+func TestDetermineStageQueueAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	for stage, labels := range map[string][]string{
+		"triage": {"ready-for-triage", "fs:triage:ready"},
+		"code":   {"ready-to-code", "fs:code:ready"},
+		"review": {"ready-for-review", "fs:review:ready"},
+	} {
+		for _, label := range labels {
+			for _, tc := range []struct {
+				name, sender, role, isPR string
+			}{
+				{"writer", "writer", "write", "false"},
+				{"triager", "triager", "triage", "false"},
+				{"reader", "reader", "read", "false"},
+				{"bot", "handoff[bot]", "read", "false"},
+				{"PR", "reader", "read", "true"},
+			} {
+				t.Run(label+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "issues", "EVENT_ACTION": "labeled",
+						"TRIGGERING_LABEL": label, "EVENT_SENDER_LOGIN": tc.sender,
+						"ISSUE_IS_PR": tc.isPR, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if stage == "triage" || (stage == "code" && (tc.role == "write" || tc.name == "bot")) || (stage == "review" && tc.isPR == "true") {
+						want = stage
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+}
+
+func TestDetermineStageFixControlAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	for _, optIn := range []string{"fullsend-fix", "fs:fix:opt-in"} {
+		for _, stop := range []string{"", "fullsend-no-fix", "fs:fix:no-fix"} {
+			for _, tc := range []struct {
+				name, author, role, head string
+				allowed                  bool
+			}{
+				{"human writer", "writer", "write", "acme/widgets", true},
+				{"human triager", "triager", "triage", "acme/widgets", false},
+				{"human reader", "reader", "read", "acme/widgets", false},
+				{"bot", "coder[bot]", "read", "acme/widgets", true},
+				{"fork", "writer", "write", "fork/widgets", false},
+				{"unknown origin", "writer", "write", "", false},
+			} {
+				t.Run(optIn+"/"+stop+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "pull_request_review", "EVENT_ACTION": "submitted",
+						"REVIEW_STATE": "changes_requested", "REVIEW_USER_LOGIN": "fullsend-ai-review[bot]",
+						"ORG_NAME": "acme", "PR_USER_LOGIN": tc.author,
+						"PR_HEAD_REPO": tc.head, "PR_BASE_REPO": "acme/widgets",
+						"PR_LABELS": optIn + "," + stop, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if tc.allowed && stop == "" {
+						want = "fix"
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run("human manual/"+stop, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY": "/fs-fix", "COMMENT_USER_TYPE": "User",
+				"COMMENT_USER_LOGIN": "writer", "ISSUE_IS_PR": "true",
+				"ISSUE_LABELS": stop, "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/usr/bin/env bash\nprintf '%s\\n' write\n"})
+			assert.Equal(t, "fix", got.outputs["stage"])
+		})
+	}
+}
+
 // Events the bash router decides without calling the GitHub API.
 var (
 	celRouteReviewLabel = map[string]string{
@@ -202,6 +287,80 @@ func TestRouteJob_NoReviewEntryIsByteIdentical(t *testing.T) {
 				assert.Empty(t, got.summary)
 			})
 		}
+	}
+}
+
+// TestDraftPRStillRoutesThroughCELTrigger pins the documented contract that
+// a `trigger` on the review entry runs in place of the default rules and can
+// still select a review for a draft PR (#1715). The draft gate and the CEL
+// override each have their own tests; this composed case is where they meet:
+// the real bash router routes no stage for a draft push by an authorized
+// author, the real opt-in step opts the review entry in over that empty
+// stage, and the real Finalize stage must not resurrect the draft gate.
+func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    trigger: \"true\"\n"}
+	for _, tc := range []struct {
+		name    string
+		bashEnv map[string]string
+	}{
+		{
+			name: "same-repo pull_request",
+			bashEnv: map[string]string{
+				"EVENT_NAME": "pull_request", "EVENT_ACTION": "synchronize",
+				"TRIGGERING_LABEL": "", "PR_USER_LOGIN": "writer",
+				"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+				"EVENT_ACTOR": "writer", "EVENT_SENDER_LOGIN": "closer",
+				"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
+				"ORG_NAME": "acme", "PR_DRAFT": "true",
+			},
+		},
+		{
+			name: "fork workflow_run",
+			bashEnv: func() map[string]string {
+				env := forkRouteEnv("open", "synchronize", "writer", "", "")
+				env["FORK_PR_DRAFT"] = "true"
+				return env
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default bash rules route no stage for a draft push.
+			bash := runRouteStep(t, "Determine stage", tc.bashEnv, map[string]string{"bin/gh": permissionGHStub})
+			assert.Empty(t, bash.outputs["stage"])
+			assert.Contains(t, bash.stdout, "::notice::Draft pull request: default routing does not start a review")
+			eventName := tc.bashEnv["EVENT_NAME"]
+			if eventName == "workflow_run" {
+				// The real workflow only runs the opt-in step for a
+				// workflow_run event whose action the bash router mapped
+				// back to a pull_request action, so a draft branch that
+				// stopped emitting event_action would fail here, not in
+				// production.
+				require.Equal(t, "synchronize", bash.outputs["event_action"])
+			}
+
+			// The review-entry trigger opts in over that empty stage. The
+			// routed action and agent are forwarded from the real steps, and
+			// a valid fixture must not print the yq-error fallback warning
+			// that also sets opt_in=true. "Evaluate CEL route" is covered by
+			// TestEvaluateCELRouteWorkflowRun; it is draft-blind, like
+			// Finalize stage.
+			env := optInEnv(eventName, "false", bash.outputs["stage"])
+			env["EVENT_ACTION"] = tc.bashEnv["EVENT_ACTION"]
+			env["ROUTED_ACTION"] = bash.outputs["event_action"]
+			optIn := runRouteStep(t, "Detect CEL route opt-in", env, files)
+			assert.Equal(t, "review", optIn.outputs["agent"])
+			assert.Equal(t, "true", optIn.outputs["opt_in"])
+			assert.Empty(t, optIn.stdout, "the valid fixture must not fall back to the yq-error opt-in")
+
+			// Finalize stage must not resurrect the draft gate: the CEL
+			// decision wins.
+			finalize := finalizeEnv(bash.outputs["stage"], "success", "success", "run")
+			finalize["ROUTE_AGENT"] = optIn.outputs["agent"]
+			got := runRouteStep(t, "Finalize stage", finalize, nil)
+			assert.Equal(t, "review", got.outputs["stage"])
+		})
 	}
 }
 

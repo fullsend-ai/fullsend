@@ -1,0 +1,87 @@
+# Containerfile — slim control-job image for the GitLab poll and webhook
+# dispatcher jobs (#9527).
+#
+# The GitLab control jobs (.gitlab/ci/fullsend-poll.yml and
+# .gitlab/ci/fullsend-dispatcher.yml) only call APIs: they run
+# install-fullsend-cli.sh and run-poll-job.sh / run-dispatcher-job.sh
+# (fullsend poll, curl, jq, shell), and GitLab's helper does the checkout.
+# Before this image they ran the full runner image (images/runner/,
+# ~950 MiB compressed, most of it the ONNX model), and shared runners pull
+# it fresh for every job: about two thirds of each poll job was the pull.
+#
+# This image carries only:
+#   - fullsend        (copied from the runner image, so it is the same
+#                      CGO_ENABLED=1 -tags ORT binary at the same version)
+#   - bash, curl, jq, CA certificates (the control job scripts)
+#   - git             (harness composition can fetch directory resources
+#                      with git sparse checkout, internal/gitfetch)
+#   - tar, gzip       (install-fullsend-cli.sh downloads a release CLI when
+#                      the image's CLI does not report the pinned release)
+#   - libstdc++       (runtime dependency of the cgo fullsend binary)
+#
+# NOT included: the ONNX Runtime library and the DeBERTa model (only
+# `fullsend scan` loads them, and the control jobs never run it), the Go
+# toolchain, gcloud, the OpenShell CLI, gh, gitleaks, pre-commit, gitlint,
+# and Python. The scaffold renders the full runner image for the control
+# jobs instead (scaffold.ControlImageRef) when a branch or commit SHA
+# fullsend_ref builds the CLI from source, which needs Go, and when the
+# control jobs can land on the sandbox runners (hack/gitlab-runner-vm),
+# whose executor reads the OpenShell version from every job image.
+#
+# RUNNER_IMAGE selects the runner image to take the binary from. CI passes
+# the runner image each platform leg just built: the locally loaded image
+# for the smoke test, and the pushed single-platform digest for the push.
+# The build context is
+# unused, so any directory works:
+#
+#   podman build -t fullsend-control:local \
+#     --build-arg RUNNER_IMAGE=fullsend-runner:local \
+#     -f images/control/Containerfile images/control/
+#
+# Check a built image with images/control/smoke-test.sh.
+#
+# Published to: ghcr.io/fullsend-ai/fullsend-control
+
+ARG RUNNER_IMAGE=ghcr.io/fullsend-ai/fullsend-runner:dev
+
+# The runner image is used only as the source of the fullsend binary.
+FROM ${RUNNER_IMAGE} AS runner
+
+# ---------------------------------------------------------------------------
+# UBI 10 minimal (anonymous pull from registry.access.redhat.com, no
+# subscription). It ships microdnf, bash and coreutils, and nothing else
+# this image does not need.
+#
+# No USER directive: like the runner image, the image runs as root, so
+# install-fullsend-cli.sh can replace /usr/local/bin/fullsend when it
+# downloads a release CLI.
+# registry.access.redhat.com/ubi10/ubi-minimal:latest
+FROM registry.access.redhat.com/ubi10/ubi-minimal@sha256:029db6a61c7389158b92b24fd06664a8e3915bdf347bfcaf5603da12aad503e0
+
+# NOTE: no SHELL directive — podman's default OCI image format ignores it,
+# so all RUN steps below stay POSIX-sh compatible for docker AND podman.
+
+# Every tool the control job scripts call is listed explicitly, including
+# those the base image already has, so the dependency surface is reviewable
+# here. curl-minimal is the base image's curl; it covers the HTTPS calls the
+# scripts make.
+RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 \
+      bash \
+      ca-certificates \
+      curl-minimal \
+      git-core \
+      grep \
+      gzip \
+      jq \
+      libstdc++ \
+      sed \
+      tar \
+    && microdnf clean all \
+    && rm -rf /var/cache/yum /var/lib/dnf/history*
+
+COPY --from=runner /usr/local/bin/fullsend /usr/local/bin/fullsend
+
+# Fail the build, not the first poll job, if the binary cannot start here.
+RUN fullsend --version
+
+WORKDIR /work

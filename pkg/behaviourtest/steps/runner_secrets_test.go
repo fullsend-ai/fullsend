@@ -36,7 +36,7 @@ func TestRunnerSecretsBundle(t *testing.T) {
 func TestGivenRepositoryRunnerSecret(t *testing.T) {
 	fc := forge.NewFakeClient()
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc)}
-	require.NoError(t, givenRepositoryRunnerSecret(w, "PROBE_TOKEN"))
+	require.NoError(t, givenRepositoryRunnerSecret(context.Background(), w, "PROBE_TOKEN"))
 	require.Len(t, fc.CreatedSecrets, 1)
 	rec := fc.CreatedSecrets[0]
 	assert.Equal(t, "org", rec.Owner)
@@ -47,18 +47,18 @@ func TestGivenRepositoryRunnerSecret(t *testing.T) {
 	assert.Contains(t, got, "PROBE_TOKEN")
 	assert.True(t, w.RunnerSecretsSecretSet)
 
-	require.NoError(t, deleteRunnerSecretsSecret(w))
+	require.NoError(t, deleteRunnerSecretsSecret(context.Background(), w))
 	assert.Equal(t, []forge.SecretRecord{{Owner: "org", Repo: "repo", Name: forge.SecretGitHubRunnerSecrets}},
 		stripSecretValues(fc.DeletedSecrets), "cleanup deletes the secret")
 	assert.False(t, w.RunnerSecretsSecretSet)
-	require.NoError(t, deleteRunnerSecretsSecret(w), "a second cleanup is a no-op")
+	require.NoError(t, deleteRunnerSecretsSecret(context.Background(), w), "a second cleanup is a no-op")
 	assert.Len(t, fc.DeletedSecrets, 1)
 }
 
 func TestGivenRepositoryRunnerSecret_RedactsEveryFormOfTheBundle(t *testing.T) {
 	fc := forge.NewFakeClient()
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc)}
-	require.NoError(t, givenRepositoryRunnerSecret(w, "PROBE_TOKEN"))
+	require.NoError(t, givenRepositoryRunnerSecret(context.Background(), w, "PROBE_TOKEN"))
 	require.Len(t, fc.CreatedSecrets, 1)
 	bundle := fc.CreatedSecrets[0].Value
 	var got map[string]string
@@ -79,10 +79,10 @@ func TestGivenRepositoryRunnerSecret_FailedCreateStillCleansUp(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"CreateRepoSecret": errors.New("boom")}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc)}
-	require.ErrorContains(t, givenRepositoryRunnerSecret(w, "PROBE_TOKEN"), "boom")
+	require.ErrorContains(t, givenRepositoryRunnerSecret(context.Background(), w, "PROBE_TOKEN"), "boom")
 	assert.True(t, w.RunnerSecretsSecretSet, "the flag is set before the create, so a partly failed create is still deleted")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.Equal(t, []forge.SecretRecord{{Owner: "org", Repo: "repo", Name: forge.SecretGitHubRunnerSecrets}},
 		stripSecretValues(fc.DeletedSecrets), "CleanupScenario deletes the secret")
 	assert.False(t, w.RunnerSecretsSecretSet)
@@ -91,8 +91,8 @@ func TestGivenRepositoryRunnerSecret_FailedCreateStillCleansUp(t *testing.T) {
 func TestGivenRepositoryRunnerSecret_SecondCallIsRefused(t *testing.T) {
 	fc := forge.NewFakeClient()
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc)}
-	require.NoError(t, givenRepositoryRunnerSecret(w, "FIRST_TOKEN"))
-	require.ErrorContains(t, givenRepositoryRunnerSecret(w, "SECOND_TOKEN"), "already set")
+	require.NoError(t, givenRepositoryRunnerSecret(context.Background(), w, "FIRST_TOKEN"))
+	require.ErrorContains(t, givenRepositoryRunnerSecret(context.Background(), w, "SECOND_TOKEN"), "already set")
 	require.Len(t, fc.CreatedSecrets, 1, "the second call writes nothing")
 	var got map[string]string
 	require.NoError(t, json.Unmarshal([]byte(fc.CreatedSecrets[0].Value), &got))
@@ -124,24 +124,24 @@ func TestGivenRepositoryRunnerSecret_LostLeaseStopsTheWrite(t *testing.T) {
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(client)}
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
-	err := givenRepositoryRunnerSecret(w, "PROBE_TOKEN")
+	err := givenRepositoryRunnerSecret(context.Background(), w, "PROBE_TOKEN")
 	require.ErrorIs(t, err, errLeaseLost)
 	assert.Zero(t, client.writes, "no secret is written to a slot this scenario no longer holds")
 }
 
 func TestGivenRepositoryRunnerSecret_RequiresGitHub(t *testing.T) {
 	w := &world.World{Org: "org", RepoName: "repo", SCM: &fakeCleanupSCM{}}
-	assert.ErrorContains(t, givenRepositoryRunnerSecret(w, "PROBE_TOKEN"), "require the GitHub SCM driver")
+	assert.ErrorContains(t, givenRepositoryRunnerSecret(context.Background(), w, "PROBE_TOKEN"), "require the GitHub SCM driver")
 	assert.False(t, w.RunnerSecretsSecretSet)
 
-	assert.ErrorContains(t, givenRepositoryRunnerSecret(&world.World{}, "PROBE_TOKEN"), "no repo configured")
+	assert.ErrorContains(t, givenRepositoryRunnerSecret(context.Background(), &world.World{}, "PROBE_TOKEN"), "no repo configured")
 }
 
 func TestDeleteRunnerSecretsSecret_NotFoundIsFine(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"DeleteRepoSecret": fmt.Errorf("%w: secret", forge.ErrNotFound)}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc), RunnerSecretsSecretSet: true}
-	require.NoError(t, deleteRunnerSecretsSecret(w), "an already-deleted secret is not an error")
+	require.NoError(t, deleteRunnerSecretsSecret(context.Background(), w), "an already-deleted secret is not an error")
 	assert.False(t, w.RunnerSecretsSecretSet)
 }
 
@@ -149,7 +149,7 @@ func TestDeleteRunnerSecretsSecret_ErrorKeepsFlagForRetry(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"DeleteRepoSecret": errors.New("boom")}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc), RunnerSecretsSecretSet: true}
-	require.ErrorContains(t, deleteRunnerSecretsSecret(w), "boom")
+	require.ErrorContains(t, deleteRunnerSecretsSecret(context.Background(), w), "boom")
 	assert.True(t, w.RunnerSecretsSecretSet, "a failed delete is retried by cleanupRetry")
 }
 

@@ -83,8 +83,8 @@ repo (harness, scripts, skills, agent definitions), contribute there. If the
 agent definition or harness lives in
 [fullsend-ai/agents](https://github.com/fullsend-ai/agents), contribute to
 that repo instead. First-time contributors must be
-[vouched](../../../CONTRIBUTING.md) by a maintainer before opening a PR —
-unvouched PRs are auto-closed.
+[vouched](../../../CONTRIBUTING.md) by a writer or a maintainer before
+opening a PR — unvouched PRs are auto-closed.
 
 **Evidence to escalate:** show that the improvement you need is specific to
 your team's workflow and would not benefit other users. Concrete evidence

@@ -403,6 +403,20 @@ test("childArgs mirrors the runner's pi command line, extensions in manifest ord
   assert.ok(!empty.includes("--no-builtin-tools"));
 });
 
+test("childArgs passes callable and active tools to the strict selector", () => {
+  const { manifest } = fixture();
+  const selector = "/sandbox/pi-config/fullsend-tools.js";
+  const tools = ["read", "codemode"];
+  const activeTools = ["read"];
+  const args = childArgs({ ...manifest.agent, toolSelector: selector }, {
+    seq: 1, modelSpec: "m", tools, activeTools,
+  });
+  const index = args.indexOf("--fullsend-selected-tools");
+  assert.ok(index >= 2);
+  assert.deepEqual(args.slice(index - 2, index), ["-e", selector]);
+  assert.deepEqual(JSON.parse(args[index + 1]), { tools, activeTools });
+});
+
 test("childArgs denies MCP registrations for non-MCP selections only", () => {
   const { manifest } = fixture();
   for (const tools of [["codemode"], ["read"], [], ["codemode", "mcp__docs__search"]]) {

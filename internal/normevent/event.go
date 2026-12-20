@@ -183,7 +183,32 @@ type ChangeProposal struct {
 	BaseRef  string `json:"base_ref"`
 	HeadSHA  string `json:"head_sha,omitempty"`
 	AuthorID string `json:"author_id"`
-	IsFork   bool   `json:"is_fork"`
+	// AuthorKind classifies the change proposal's author as the poller
+	// resolved it (#7421): "coder" — the configured fullsend coder
+	// identity, "bot" — any other identity the poller's bot detection
+	// classifies as a bot (the MR author's flag, the registered Poller
+	// or Analyst identity, or the project access token username
+	// pattern), "human" — everything else. The GitLab cron-poll and webhook
+	// adapters set it; empty means the author's identity could not be
+	// resolved (or a producer that never resolved it), and consumers
+	// MUST treat that as unknown and fail closed for author-sensitive
+	// gates, the same way nil change_proposal fails fork-sensitive gates.
+	AuthorKind string `json:"author_kind,omitempty"`
+	// AuthorRole is the change proposal author's project membership role
+	// as the adapter resolved it (#7421), in Actor.Role's normalized
+	// vocabulary (GitLab access levels map through it: Developer →
+	// write). The GitLab cron-poll and webhook adapters are the only
+	// adapters that populate it today, for every author they could
+	// classify except the configured coder identity (exempt from the fix
+	// gate's role check, matching GitHub's bot path); a confirmed
+	// non-member resolves to none, and a lookup failure fails the
+	// change-proposal state instead of emitting an unresolved value.
+	// Empty/absent means a producer that did not resolve it, and
+	// consumers treat the fullsend-fix label as that author's explicit
+	// consent, the fail-closed default for unclassifiable authors. It is
+	// a resolved routing fact, not authorization.
+	AuthorRole string `json:"author_role,omitempty"`
+	IsFork     bool   `json:"is_fork"`
 }
 
 // SourceSystem identifies event provenance.

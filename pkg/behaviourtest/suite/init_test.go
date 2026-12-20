@@ -203,8 +203,10 @@ func TestResetScenarioWorld_ClearsSharedState(t *testing.T) {
 		JiraPollerLog:              "WARNING: skipping event x for issue PROJ-1",
 		MintProbe:                  &world.MintProbe{Forge: "github"},
 		BotRoleProbe:               &world.BotRoleProbe{Forge: "github"},
+		SandboxDNSPreflightFailed:  true,
 	}
 	resetScenarioWorld(w)
+	assert.False(t, w.SandboxDNSPreflightFailed)
 	assert.Nil(t, w.MintProbe)
 	assert.Nil(t, w.BotRoleProbe)
 	assert.Equal(t, "", w.JiraPollCLIOutput)

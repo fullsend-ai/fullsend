@@ -82,6 +82,15 @@ type GitLabClient interface {
 	// CreateMergeRequestNote posts a note on a merge request. The
 	// /fs-fix-stop control action uses it to confirm the label was applied.
 	CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error
+	// CreateIssueNote posts a note on an issue. The poller uses it to
+	// report an issue-targeted agent pipeline that failed before its job
+	// script ran (see reconcileAgentRuns).
+	CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error
+	// ListPipelineJobs returns every job of the given pipeline (the latest
+	// attempt of each, as the pipeline jobs API reports by default),
+	// exhausting pagination. The poller reads it to tell an agent pipeline
+	// that failed before its job script ran from one whose script ran.
+	ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]PipelineJob, error)
 	GetIssue(ctx context.Context, owner, repo string, issueIID int) (*Issue, error)
 	GetMergeRequest(ctx context.Context, owner, repo string, mrIID int) (*MergeRequest, error)
 	// GetMemberAccessLevel returns the access level for a project member.
@@ -103,8 +112,9 @@ type GitLabClient interface {
 	// not govern pipeline inputs (#7850). dispatch() uses it only for a
 	// target repository whose committed wrapper declares the typed
 	// contract (see usesTypedDispatch); there is no variable-based
-	// fallback.
-	CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
+	// fallback. A nonzero deadline bounds retry waits and the start of
+	// each attempt. Only ctx and the HTTP timeout limit an in-flight POST.
+	CreatePipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
 	// CreateChildPipelineWithInputs starts a downstream pipeline on ref
 	// through the pipeline trigger API, authenticated by the running
 	// job's CI_JOB_TOKEN rather than the client's PAT (#8438). GitLab
@@ -113,8 +123,8 @@ type GitLabClient interface {
 	// user may, independently of the Poller credential's protected-ref
 	// access. Implementations MUST NOT retry: an ambiguous outcome could
 	// otherwise start a duplicate agent pipeline. Returns the pipeline ID
-	// and web URL.
-	CreateChildPipelineWithInputs(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
+	// and web URL. The deadline has the same meaning as for CreatePipelineWithInputs.
+	CreateChildPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
 }
 
 // Issue represents a GitLab issue as returned by the API.
@@ -178,6 +188,17 @@ type MergeRequestDiffVersion struct {
 type Commit struct {
 	ID         string `json:"id"`
 	AuthorName string `json:"author_name"`
+}
+
+// PipelineJob is a pipeline job as returned by the pipeline jobs API.
+// Only the fields the agent-run retry check reads are kept. StartedAt is
+// nil for a job no runner ever started.
+type PipelineJob struct {
+	ID            int64      `json:"id"`
+	Name          string     `json:"name"`
+	Status        string     `json:"status"`
+	FailureReason string     `json:"failure_reason"`
+	StartedAt     *time.Time `json:"started_at"`
 }
 
 // UserRef is a minimal user reference from the GitLab API.
