@@ -137,13 +137,7 @@ type stallWatchdog struct {
 func stallKill(execFn sandboxExecFunc, sandboxName string, w io.Writer, cancel func()) func() {
 	return func() {
 		defer cancel()
-		n, err := killStrayProcesses(execFn, sandboxName)
-		switch {
-		case err != nil:
-			fmt.Fprintf(w, "  Warning: could not terminate the stalled agent inside the sandbox: %v\n", sanitizeOutput(err.Error()))
-		case n > 0:
-			fmt.Fprintf(w, "  Terminated %d stalled sandbox process(es)\n", n)
-		}
+		clearStrayProcesses(execFn, sandboxName, w, "the stalled iteration")
 	}
 }
 

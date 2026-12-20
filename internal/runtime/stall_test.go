@@ -470,7 +470,7 @@ func TestStallWatchdog_StalledErrWaitsForTheSweep(t *testing.T) {
 	<-sweeping
 	require.Equal(t, int32(watchdogFired), w.state.Load())
 	require.ErrorIs(t, w.stalledErr(), ErrStalled)
-	assert.Contains(t, out.String(), "Terminated 1 stalled sandbox process(es)",
+	assert.Contains(t, out.String(), "Terminated 1 stray process(es) left running by the stalled iteration",
 		"ErrStalled must not be reported before the sweep has finished and said so")
 }
 
@@ -505,7 +505,7 @@ func TestStallKill_TerminatesTheAgentThenReleasesTheClient(t *testing.T) {
 	assert.Equal(t, []string{"sweep", "cancel"}, order,
 		"the in-sandbox agent must be killed before the client is released")
 	assert.Equal(t, "sb-1", sandboxName)
-	assert.Contains(t, out.String(), "Terminated 2 stalled sandbox process(es)")
+	assert.Contains(t, out.String(), "Terminated 2 stray process(es) left running by the stalled iteration")
 }
 
 // TestStallKill_ReleasesTheClientWhenTheSweepFails: a broken exec channel
@@ -523,7 +523,7 @@ func TestStallKill_ReleasesTheClientWhenTheSweepFails(t *testing.T) {
 	stallKill(execFn, "sb-2", &out, func() { cancelled = true })()
 
 	assert.True(t, cancelled, "cancel must run even when the sandbox sweep fails")
-	assert.Contains(t, out.String(), "could not terminate the stalled agent inside the sandbox")
+	assert.Contains(t, out.String(), "could not terminate stray sandbox processes from the stalled iteration")
 	assert.Contains(t, out.String(), "gateway unreachable")
 }
 
@@ -543,7 +543,7 @@ func TestStallKill_SanitizesTheSweepError(t *testing.T) {
 	stallKill(execFn, "sb-4", &out, func() {})()
 
 	got := out.String()
-	assert.Contains(t, got, "could not terminate the stalled agent inside the sandbox")
+	assert.Contains(t, got, "could not terminate stray sandbox processes from the stalled iteration")
 	assert.Contains(t, got, "forged", "the sweep's own message must still be reported")
 	assert.NotContains(t, got, "::", "a workflow command marker must be broken up")
 	assert.NotContains(t, got, "\x1b", "an escape sequence must be removed")
