@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
@@ -54,6 +55,15 @@ type installJSONReport struct {
 	pendingFailed  []repos.ConvergeResult
 	pendingSkipped []repos.ConvergeResult
 	installAdded   bool
+
+	// pullRequestURLs and manifestEdits are keyed "owner/repo". Convergence
+	// commits repositories concurrently, so mu guards pullRequestURLs.
+	mu              sync.Mutex
+	pullRequestURLs map[string]string
+	manifestEdits   map[string][]installJSONManifestEdit
+	// manifestEditRepos holds the owner and name of each manifestEdits key,
+	// so a name that contains "/" (a GitLab subgroup) is never re-split.
+	manifestEditRepos map[string][2]string
 }
 
 type installJSONSummary struct {
@@ -75,6 +85,16 @@ type installJSONRepo struct {
 	Outcome  string              `json:"outcome"`
 	Error    string              `json:"error,omitempty"`
 	Actions  []installJSONAction `json:"actions,omitempty"`
+	// PullRequestURL is the pull or merge request carrying the run's
+	// scaffold commit. GitHub and GitLab only.
+	PullRequestURL string `json:"pull_request_url,omitempty"`
+	// ManifestEdits are the repos.yaml edits of the repository's entry.
+	ManifestEdits []installJSONManifestEdit `json:"manifest_edits,omitempty"`
+}
+
+type installJSONManifestEdit struct {
+	Path  string `json:"path"`
+	Value any    `json:"value"`
 }
 
 type installJSONAction struct {
@@ -121,6 +141,45 @@ func runReposInstallJSON(ctx context.Context, opts *reposInstallConfig, stdout, 
 	return runErr
 }
 
+// notePullRequest records the pull or merge request carrying the scaffold
+// commit of owner/repo. Text mode passes a nil report.
+func (rep *installJSONReport) notePullRequest(owner, repo, url string) {
+	if rep == nil || url == "" {
+		return
+	}
+	rep.mu.Lock()
+	defer rep.mu.Unlock()
+	if rep.pullRequestURLs == nil {
+		rep.pullRequestURLs = make(map[string]string)
+	}
+	rep.pullRequestURLs[owner+"/"+repo] = url
+}
+
+// setManifestEdits records the repos.yaml edits of the run. Call it only
+// once the manifest holds them, or with --dry-run would hold them, so a run
+// that stops before the manifest write reports none.
+func (rep *installJSONReport) setManifestEdits(edits []repos.ManifestEdit) {
+	if rep == nil {
+		return
+	}
+	rep.manifestEdits = make(map[string][]installJSONManifestEdit)
+	rep.manifestEditRepos = make(map[string][2]string)
+	for _, e := range edits {
+		key := e.Owner + "/" + e.Repo
+		rep.manifestEditRepos[key] = [2]string{e.Owner, e.Repo}
+		rep.manifestEdits[key] = append(rep.manifestEdits[key], installJSONManifestEdit{Path: e.Path, Value: e.Value})
+	}
+}
+
+// addDeliveryData sets the pull request URL and manifest edits of entry.
+func (rep *installJSONReport) addDeliveryData(entry *installJSONRepo) {
+	key := entry.Owner + "/" + entry.Name
+	rep.mu.Lock()
+	entry.PullRequestURL = rep.pullRequestURLs[key]
+	rep.mu.Unlock()
+	entry.ManifestEdits = rep.manifestEdits[key]
+}
+
 // setManifest records the loaded manifest, which resolves each repository's
 // forge when pending outcomes are flushed.
 func (rep *installJSONReport) setManifest(m *repos.Manifest) { rep.manifest = m }
@@ -139,13 +198,47 @@ func (rep *installJSONReport) noteSkipped(r repos.ConvergeResult) {
 }
 
 // flushPending adds the pending failures and skips when the run returned
-// before convergence results were added. It is a no-op before the manifest
-// is loaded and after addInstallResults ran.
-func (rep *installJSONReport) flushPending() {
+// before convergence results were added. A repository with recorded
+// repos.yaml edits that no outcome covers is reported as failed with
+// runErr, so a command-level error after the manifest write does not lose
+// the edits the run made. It is a no-op before the manifest is loaded and
+// after addInstallResults ran.
+func (rep *installJSONReport) flushPending(runErr error) {
 	if rep.installAdded || rep.manifest == nil {
 		return
 	}
 	rep.addInstallResults(rep.manifest, nil, nil, nil)
+	reported := make(map[string]bool, len(rep.Repos))
+	for _, r := range rep.Repos {
+		// Repos.yaml edits belong to GitHub and GitLab repositories. A
+		// Forgejo entry with the same owner and name is a distinct
+		// repository and must not hide them.
+		if r.Forge == repos.ForgeForgejo {
+			continue
+		}
+		reported[r.Owner+"/"+r.Name] = true
+	}
+	keys := make([]string, 0, len(rep.manifestEdits))
+	for key := range rep.manifestEdits {
+		if !reported[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		owner, name := rep.manifestEditRepos[key][0], rep.manifestEditRepos[key][1]
+		forgeName := ""
+		if rc, ok := rep.manifest.ResolveConfigWithGlobs(owner, name); ok {
+			forgeName = rc.Forge
+		}
+		errText := installErrorText(runErr)
+		if errText == "" {
+			errText = "install stopped before convergence"
+		}
+		entry := installJSONRepo{Forge: forgeName, Owner: owner, Name: name, Outcome: installOutcomeFailed, Error: errText}
+		rep.addDeliveryData(&entry)
+		rep.Repos = append(rep.Repos, entry)
+	}
 }
 
 var installJSONActions = []string{
@@ -160,7 +253,7 @@ func validInstallAction(action string) bool {
 
 // write finishes the report with the run's error and writes it to w.
 func (rep *installJSONReport) write(w io.Writer, runErr error) error {
-	rep.flushPending()
+	rep.flushPending(runErr)
 	// Fail closed without emitting an unknown (possibly sensitive) value
 	// or losing the rest of the report.
 	var contractErr error
@@ -238,6 +331,12 @@ func (rep *installJSONReport) scrubStrings() {
 		r.Owner = scrub(r.Owner)
 		r.Name = scrub(r.Name)
 		r.Error = scrub(r.Error)
+		r.PullRequestURL = scrub(r.PullRequestURL)
+		for j := range r.ManifestEdits {
+			e := &r.ManifestEdits[j]
+			e.Path = scrub(e.Path)
+			e.Value = scrubValue(scrub, e.Value)
+		}
 		for j := range r.Actions {
 			a := &r.Actions[j]
 			a.Component = scrub(a.Component)
@@ -245,6 +344,29 @@ func (rep *installJSONReport) scrubStrings() {
 			a.Current = scrubPtr(a.Current)
 			a.New = scrubPtr(a.New)
 		}
+	}
+}
+
+// scrubValue returns v with scrub applied to every string in it, including
+// map keys. v holds what YAML decodes to: maps, lists and scalars.
+func scrubValue(scrub func(string) string, v any) any {
+	switch t := v.(type) {
+	case string:
+		return scrub(t)
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = scrubValue(scrub, e)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[scrub(k)] = scrubValue(scrub, e)
+		}
+		return out
+	default:
+		return v
 	}
 }
 
@@ -320,6 +442,7 @@ func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, result
 	for _, r := range order {
 		key := r.Owner + "/" + r.Repo
 		entry := installJSONRepo{Forge: forgeOf(r.Owner, r.Repo), Owner: r.Owner, Name: r.Repo, Actions: rep.actions(r.Actions)}
+		rep.addDeliveryData(&entry)
 		switch err, isFailed := failed[key]; {
 		case isFailed:
 			entry.Outcome = installOutcomeFailed
@@ -348,13 +471,15 @@ func (rep *installJSONReport) addInstallResults(manifest *repos.Manifest, result
 			continue
 		}
 		seen[key] = true
-		rep.Repos = append(rep.Repos, installJSONRepo{
+		entry := installJSONRepo{
 			Forge:   forgeOf(r.Owner, r.Repo),
 			Owner:   r.Owner,
 			Name:    r.Repo,
 			Outcome: installOutcomeSkipped,
 			Error:   installErrorText(r.Error),
-		})
+		}
+		rep.addDeliveryData(&entry)
+		rep.Repos = append(rep.Repos, entry)
 	}
 }
 

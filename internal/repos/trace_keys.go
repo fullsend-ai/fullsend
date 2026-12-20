@@ -30,6 +30,10 @@ type TraceKeysConfig struct {
 	// when the installed one is healthy. On an existing install without a
 	// trace_context block the first rotation provisions the keys.
 	Rotate bool
+	// RecordEdit, when set, receives each trace_context edit of a
+	// repository's manifest entry, or the new entry copied from a glob.
+	// The edits name public keys and the secret's name, never the seed.
+	RecordEdit ManifestEditFunc
 }
 
 // TraceKeyPlan.Reason values.
@@ -240,6 +244,7 @@ func EnsureTraceSigningKeys(ctx context.Context, cfg TraceKeysConfig, clients Fo
 		}
 		plans[t.name()] = p
 		entry := findExplicitEntry(m, t.name())
+		newEntry := entry == nil
 		if entry == nil {
 			carved, glob, err := carveOutForForge(m, t.name(), t.rr.Forge, t.rr.glob)
 			if err != nil {
@@ -250,7 +255,11 @@ func EnsureTraceSigningKeys(ctx context.Context, cfg TraceKeysConfig, clients Fo
 			}
 			entry, t.carvedFrom = carved, glob
 		}
+		before := *entry
 		entry.Config = entry.Config.WithTraceContext(t.next)
+		if err := recordEntryEdits(cfg.RecordEdit, t.rr.Forge, t.rr.Owner, t.rr.Repo, newEntry, before, *entry); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := validateManifestManaged(m); err != nil {
 		return nil, nil, fmt.Errorf("validating manifest after recording trace keys: %w", err)

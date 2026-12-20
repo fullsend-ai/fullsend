@@ -65,16 +65,14 @@ func runInstallJSONCaptured(t *testing.T, opts *reposInstallConfig, secrets ...s
 	return buf.Bytes(), progress.String(), err
 }
 
-func decodeInstallReport(t *testing.T, doc []byte) installJSONReport {
+func decodeInstallReport(t *testing.T, doc []byte) *installJSONReport {
 	t.Helper()
-	assert.NotContains(t, string(doc), `"manifest_edits"`)
-	assert.NotContains(t, string(doc), `"pull_request_url"`)
 	var rep installJSONReport
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	dec.DisallowUnknownFields()
 	require.NoError(t, dec.Decode(&rep))
 	require.ErrorIs(t, dec.Decode(new(any)), io.EOF, "stdout must hold exactly one JSON document")
-	return rep
+	return &rep
 }
 
 func TestReposInstallJSONSchema_VersionConstMatchesFile(t *testing.T) {
@@ -238,6 +236,15 @@ func TestRunReposInstallJSON_DryRun(t *testing.T) {
 	assert.Equal(t, r.Name, example.Repos[0].Name)
 	assert.Equal(t, r.Outcome, example.Repos[0].Outcome)
 	assert.Subset(t, r.Actions, example.Repos[0].Actions)
+	editPaths := func(r installJSONRepo) []string {
+		var paths []string
+		for _, e := range r.ManifestEdits {
+			paths = append(paths, e.Path)
+		}
+		return paths
+	}
+	assert.Equal(t, editPaths(r), editPaths(example.Repos[0]))
+	assert.Equal(t, r.ManifestEdits[1], example.Repos[0].ManifestEdits[1], "the tracker default is shown as install writes it")
 
 	checkInstallDocumentSchema(t, doc)
 }

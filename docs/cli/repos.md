@@ -1103,7 +1103,8 @@ document is written also when the run fails; `success` is then `false` and
 `error` holds the command's error. Exit codes and what install does are
 unchanged. Without `--json`, the output is unchanged.
 
-Here is a dry-run preview of a new installation with a shortened action list.
+Here is a dry-run preview of a new installation with a shortened action list
+and shortened key values.
 
 ```json
 {
@@ -1134,11 +1135,39 @@ Here is a dry-run preview of a new installation with a shortened action list.
           "action": "add",
           "detail": "would write managed configuration as .fullsend/config.yaml"
         }
+      ],
+      "manifest_edits": [
+        {
+          "path": "github.repos[\"acme/api\"].config.trace_context",
+          "value": {
+            "installation_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "signing_key": {
+              "secret": "FULLSEND_TRACE_SIGNING_KEY"
+            },
+            "verification_keys": {
+              "active": "n56WnfOwn6kx..."
+            }
+          }
+        },
+        {
+          "path": "github.repos[\"acme/api\"].config.tracker",
+          "value": {
+            "github": {
+              "allowed_targets": {
+                "repos": ["fullsend-ai/fullsend", "fullsend-ai/agents"]
+              }
+            }
+          }
+        }
       ]
     }
   ]
 }
 ```
+
+Without `--dry-run`, the same installation also reports
+`"pull_request_url": "https://github.com/acme/api/pull/12"` for the pull
+request that carries the scaffold commit.
 
 | Field | Meaning |
 |-------|---------|
@@ -1157,6 +1186,8 @@ Here is a dry-run preview of a new installation with a shortened action list.
 | `repos[].actions[].component` | For example `workflow`, `ref`, `var:<name>`, `secret:<name>`, `schedule:<name>`, or a file path. Not an enum |
 | `repos[].actions[].detail` | Human-readable text. Its wording may change; do not parse it |
 | `repos[].actions[].current`, `.new` | The value before and after the action. Only visible repository variables (`var:<name>`) include values. Both fields are omitted for masked or file-delivered variables and `FULLSEND_GCP_SERVICE_ACCOUNT`. New variables omit `current` |
+| `repos[].pull_request_url` | The pull or merge request that carries the scaffold commit: the one install opened, or the open one it updated or found up to date. Omitted for a dry run, a direct commit (`--direct`), a repository with nothing to commit, and an existing request install cannot identify, for example when its listing fails |
+| `repos[].manifest_edits[]` | The edits to this repository's `repos.yaml` entry that install made, or with `--dry-run` would make, in order: `path`, in the syntax [`repos set`](#repos-set) accepts, and the `value` set there. Install records a new installation's `trace_context` and a first install's tracker default. A repository that only a glob entry covered gets its own entry, reported as one edit of the whole entry. Omitted when there are none, and when the run stopped before it wrote `repos.yaml` |
 
 For example, a change to a visible variable can include
 `"component": "var:FULLSEND_APP_SET"`, `"action": "update"`,
@@ -1179,6 +1210,8 @@ For example, a change to a visible variable can include
 | `safety-rejected` | The managed configuration would relax a safety setting and was not written |
 
 Install reports secrets by name and never prints the trace signing seed.
+A `trace_context` edit holds the installation ID, the public verification
+keys and the name of the signing key secret.
 It masks known credentials from `--openai-api-key`, `--jira-token`,
 `--jira-client-secret`, `--gitlab-role-token` and `--gitlab-token`. It also
 masks `GH_TOKEN`, `GITHUB_TOKEN`, `FORGEJO_TOKEN`, `GITLAB_TOKEN`,
@@ -1193,13 +1226,13 @@ data that install does not know about. Review errors before sharing a report.
 GitHub, GitLab and Forgejo entries have the same shape. Some fields are not
 filled yet:
 
-- Forgejo install does not report per-component actions, so Forgejo entries
-  have no `actions`.
-- `pull_request_url` (the pull or merge request install opened or updated) and
-  `manifest_edits` (the `repos.yaml` edits install made or would make, as
-  `path` and `value`) are defined in the schema but not emitted yet by any
-  forge. Until they are, read the PR URL and the `repos.yaml` edits from the
-  progress on stderr.
+- Forgejo install does not report per-component actions, pull requests or
+  manifest edits, so Forgejo entries have no `actions`, `pull_request_url`
+  or `manifest_edits`.
+- `manifest_edits` lists only edits to a repository's own entry. Edits to
+  the whole manifest appear only on stderr: converting the legacy tracker
+  configuration, and writing `fullsend_ref` to the `github` or `gitlab`
+  section after a first install.
 
 The document matches [`repos-install.schema.json`](repos-install.schema.json).
 Consumers can validate stdout against that file. The schema sets
