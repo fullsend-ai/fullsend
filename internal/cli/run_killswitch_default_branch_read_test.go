@@ -154,3 +154,49 @@ func TestRunAgent_DefaultBranchKillSwitchReadFailurePostsJiraStatus(t *testing.T
 	assert.Contains(t, terminal[0], "Failure (could not read kill_")
 	assert.Contains(t, terminal[0], "switch from the default branch: neither .fullsend/config.yaml")
 }
+
+// TestReadDefaultBranchKillSwitch_OneFileUnreadable: a config file whose read
+// fails other than with 404 (a 403, or a 502 the client's retries do not
+// clear) fails the whole read, even when the other file can be read. Taking
+// the file as absent would read the switch as off here, though it is on in
+// that file.
+func TestReadDefaultBranchKillSwitch_OneFileUnreadable(t *testing.T) {
+	const agents = "agents:\n  - harness/code.yaml\n"
+	for _, tt := range []struct {
+		name              string
+		unreadable, other string
+		status            int
+	}{
+		{name: "403 on config.yaml", unreadable: defaultBranchOverlay, other: defaultBranchBase, status: http.StatusForbidden},
+		{name: "403 on config.base.yaml", unreadable: defaultBranchBase, other: defaultBranchOverlay, status: http.StatusForbidden},
+		{name: "502 on config.yaml after retries", unreadable: defaultBranchOverlay, other: defaultBranchBase, status: http.StatusBadGateway},
+		{name: "502 on config.base.yaml after retries", unreadable: defaultBranchBase, other: defaultBranchOverlay, status: http.StatusBadGateway},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &defaultBranchAPI{files: map[string]string{
+				tt.unreadable: "kill_switch: true\n",
+				tt.other:      agents,
+			}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/repos/"+defaultBranchTestRepo+"/contents/"+tt.unreadable {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tt.status)
+					_, _ = io.WriteString(w, `{"message":"`+http.StatusText(tt.status)+`"}`)
+					return
+				}
+				api.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			t.Setenv("GITHUB_REPOSITORY", defaultBranchTestRepo)
+			t.Setenv("GITHUB_SERVER_URL", "")
+			t.Setenv("GITHUB_API_URL", "")
+
+			// noWaitAfter skips the client's backoff between retries.
+			active, err := readDefaultBranchKillSwitch(context.Background(), defaultBranchJobToken,
+				func(token string) forge.Client { return gh.New(token).WithBaseURL(srv.URL).WithAfterFunc(noWaitAfter) })
+			require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
+			assert.Contains(t, err.Error(), "read "+tt.unreadable)
+			assert.False(t, active)
+		})
+	}
+}
