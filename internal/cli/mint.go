@@ -128,8 +128,8 @@ func parseMintAppIDFlags(values []string) (map[string]int, error) {
 	return appIDs, nil
 }
 
-// validateMintAppIDsForRoles requires explicit IDs to cover exactly the roles
-// being bootstrapped; no lookup fallback occurs when --app-id is used.
+// validateMintAppIDsForRoles requires each supplied ID to belong to a role
+// being bootstrapped. Roles without supplied IDs use the existing slug lookup.
 func validateMintAppIDsForRoles(appIDs map[string]int, roles []string) error {
 	if len(appIDs) == 0 {
 		return nil
@@ -154,12 +154,6 @@ func validateMintAppIDsForRoles(appIDs map[string]int, roles []string) error {
 		}
 		if _, ok := roleSet[role]; !ok {
 			return fmt.Errorf("--app-id role %q is not included in the PEM bootstrap roles", role)
-		}
-	}
-	for _, role := range roles {
-		role = resolveRole(role)
-		if _, ok := appIDs[role]; !ok {
-			return fmt.Errorf("--app-id was provided but no ID was supplied for role %q; provide an ID for every PEM role or omit --app-id to discover IDs", role)
 		}
 	}
 	return nil
@@ -833,9 +827,9 @@ Cloudflare mode (--platform=cloudflare):
   Each PEM is verified against the GitHub App API, then stored as a Worker
   secret (e.g. CODER_APP_PEM). ROLE_APP_IDS is set as a Worker variable
   mapping roles to their numeric GitHub App IDs. By default, the CLI looks
-  up app IDs by slug. Repeat --app-id role=id once per role to provide IDs
-  directly and skip slug lookup; the CLI still verifies each ID against its
-  PEM and expected app slug.
+  up app IDs by slug. Repeat --app-id role=id for roles with known IDs to
+  skip their slug lookup; roles without an explicit ID use automatic lookup.
+  The CLI still verifies each supplied ID against its PEM and expected slug.
   Use --app-set to target a non-default app set (default: fullsend-ai).
 
   By default, --pem-dir bootstraps exactly the default agent roles
@@ -989,7 +983,7 @@ Tracing (GCP and Cloudflare):
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without making them")
 	cmd.Flags().StringVar(&pemDir, "pem-dir", "", "optional: directory containing {role}.pem files for PEM bootstrap")
 	cmd.Flags().StringVar(&appSet, "app-set", "", "app set name for PEM bootstrap (default: fullsend-ai)")
-	cmd.Flags().StringArrayVar(&appIDFlags, "app-id", nil, "known GitHub App ID as role=id (repeat for every PEM role; skips slug lookup)")
+	cmd.Flags().StringArrayVar(&appIDFlags, "app-id", nil, "known GitHub App ID as role=id (repeat for roles to skip slug lookup)")
 	cmd.Flags().StringVar(&rolesFlag, "roles", "", `comma-separated role names to bootstrap with --pem-dir
 Overrides the default set (fullsend,triage,coder,review,retro,prioritize).
 Example: --roles=fullsend,triage,coder,review,retro,prioritize,e2e`)

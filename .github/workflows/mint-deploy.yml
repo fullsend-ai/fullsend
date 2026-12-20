@@ -268,6 +268,8 @@ jobs:
 
           # ADR 0059 uses upstream repository provenance in public mode; the wildcard
           # workflow-file allowlist is intentional and avoids basename restrictions.
+          # App IDs are stable, non-secret identifiers. Passing them avoids the
+          # slug lookup denied to this workflow token; the CLI still verifies each PEM.
           go run ./cmd/fullsend mint deploy \
             --platform cloudflare \
             --worker-name "$WORKER_NAME" \
@@ -275,6 +277,14 @@ jobs:
             --pem-dir "$pem_dir" \
             --app-set fullsend-ai \
             --roles fullsend,triage,coder,review,retro,prioritize,e2e,scribe \
+            --app-id fullsend=3478487 \
+            --app-id triage=3478490 \
+            --app-id coder=3478495 \
+            --app-id review=3478501 \
+            --app-id retro=3689659 \
+            --app-id prioritize=3689657 \
+            --app-id e2e=4107647 \
+            --app-id scribe=4713047 \
             --public \
             --workflow-host-repos fullsend-ai/fullsend \
             --allowed-workflow-files '*'

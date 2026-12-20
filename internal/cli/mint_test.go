@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1963,7 +1965,7 @@ func TestParseMintAppIDFlags(t *testing.T) {
 func TestValidateMintAppIDsForRoles(t *testing.T) {
 	assert.NoError(t, validateMintAppIDsForRoles(nil, nil), "no explicit IDs preserves lookup behavior")
 	assert.NoError(t, validateMintAppIDsForRoles(map[string]int{"coder": 123, "fullsend": 456}, []string{"fullsend", "coder"}))
-	assert.ErrorContains(t, validateMintAppIDsForRoles(map[string]int{"coder": 123}, []string{"fullsend", "coder"}), "no ID was supplied for role")
+	assert.NoError(t, validateMintAppIDsForRoles(map[string]int{"coder": 123}, []string{"fullsend", "coder"}), "roles without supplied IDs retain lookup behavior")
 	assert.ErrorContains(t, validateMintAppIDsForRoles(map[string]int{"scribe": 123}, []string{"fullsend", "coder"}), "not included in the PEM bootstrap roles")
 	assert.ErrorContains(t, validateMintAppIDsForRoles(map[string]int{"coder": 0}, []string{"coder"}), "positive integer")
 }
@@ -3128,26 +3130,56 @@ func TestLoadAppSetPEMs_Success(t *testing.T) {
 	}
 }
 
-func TestLoadAppSetPEMs_ExplicitAppIDSkipsSlugLookup(t *testing.T) {
+func TestLoadAppSetPEMs_PartialAppIDsSkipLookupOnlyForProvidedRoles(t *testing.T) {
 	pemDir := t.TempDir()
-	role := "fullsend"
+	roles := []string{"fullsend", "coder"}
 	testPEM := generateTestPEM(t)
-	require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
+	for _, role := range roles {
+		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
+	}
 
-	var appRequests, slugLookups int
+	const suppliedAppID = 12345
+	const lookedUpAppID = 23456
+	lookupCount := 0
+	idToSlug := map[int]string{suppliedAppID: "fullsend-ai-fullsend"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/app":
-			appRequests++
-			assert.Contains(t, r.Header.Get("Authorization"), "Bearer ")
-			fmt.Fprintln(w, `{"id": 12345, "slug": "fullsend-ai-fullsend"}`)
-		case "/apps/fullsend-ai-fullsend":
-			slugLookups++
-			http.Error(w, "slug lookup must be skipped", http.StatusInternalServerError)
-		default:
-			http.NotFound(w, r)
+		if r.URL.Path == "/app" {
+			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			parts := strings.Split(auth, ".")
+			if len(parts) != 3 {
+				http.Error(w, "invalid app JWT", http.StatusUnauthorized)
+				return
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+			if err != nil {
+				http.Error(w, "invalid app JWT payload", http.StatusUnauthorized)
+				return
+			}
+			var claims struct {
+				Issuer string `json:"iss"`
+			}
+			if err := json.Unmarshal(payload, &claims); err != nil {
+				http.Error(w, "invalid app JWT claims", http.StatusUnauthorized)
+				return
+			}
+			appID, err := strconv.Atoi(claims.Issuer)
+			if err != nil {
+				http.Error(w, "invalid app ID", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprintf(w, `{"id": %d, "slug": %q}`, appID, idToSlug[appID])
+			return
 		}
+
+		const lookupSlug = "fullsend-ai-coder"
+		if r.URL.Path != "/apps/"+lookupSlug {
+			http.Error(w, "unexpected slug lookup", http.StatusInternalServerError)
+			return
+		}
+		lookupCount++
+		idToSlug[lookedUpAppID] = lookupSlug
+		fmt.Fprintf(w, `{"id": %d, "slug": %q}`, lookedUpAppID, lookupSlug)
 	}))
 	defer srv.Close()
 
@@ -3155,12 +3187,13 @@ func TestLoadAppSetPEMs_ExplicitAppIDSkipsSlugLookup(t *testing.T) {
 	githubAPIBaseURL = srv.URL
 	defer func() { githubAPIBaseURL = orig }()
 
-	pems, appIDs, err := loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", []string{role}, map[string]int{role: 12345})
+	pems, appIDs, err := loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", roles, map[string]int{"fullsend": suppliedAppID})
 	require.NoError(t, err)
-	assert.Equal(t, testPEM, pems[role])
-	assert.Equal(t, "12345", appIDs[role])
-	assert.Equal(t, 1, appRequests, "explicit IDs still verify the PEM via GET /app")
-	assert.Zero(t, slugLookups, "explicit IDs skip GET /apps/{slug}")
+	assert.Equal(t, testPEM, pems["fullsend"])
+	assert.Equal(t, testPEM, pems["coder"])
+	assert.Equal(t, strconv.Itoa(suppliedAppID), appIDs["fullsend"])
+	assert.Equal(t, strconv.Itoa(lookedUpAppID), appIDs["coder"])
+	assert.Equal(t, 1, lookupCount, "only the role without a supplied ID uses GET /apps/{slug}")
 }
 
 func TestLoadAppSetPEMs_MissingPEM(t *testing.T) {
