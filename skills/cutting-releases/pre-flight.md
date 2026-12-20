@@ -6,11 +6,28 @@ Run this audit **before** tagging. The goal is to verify that moving
 the `v0` reusable-workflow tag will not break downstream consumers,
 and to identify what needs post-flight verification.
 
+Complete the tool check (SKILL.md step 0) first: this audit runs `git`
+and `gh`.
+
 Start by fetching the latest remote state:
 
 ```
 git fetch origin --tags --force
 ```
+
+You loaded this skill from the local checkout, which may be behind
+`main`. Compare the skill's files with `origin/main`:
+
+```
+git diff --stat HEAD origin/main -- skills/cutting-releases/
+```
+
+If the output is not empty, your copy of the skill is stale. Update the
+checkout as in step 1 of [SKILL.md](SKILL.md)
+(`git checkout main && git pull --tags --force`). Then stop, re-read
+SKILL.md, this file and [post-flight.md](post-flight.md), and start
+the skill again from the top. Do nothing else first. If the output is
+empty, continue.
 
 ## A. Audit reusable workflow changes
 
