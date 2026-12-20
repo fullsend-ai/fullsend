@@ -205,31 +205,11 @@ func TestHarnessJobsSkipForkPullRequest(t *testing.T) {
 	}
 }
 
-// TestReviewDedupStepsSkipForkPullRequest checks that the route job's
-// synchronize review-dedup steps, which run before "Determine stage", do no
-// work for a fork or Dependabot PR on pull_request.
+// TestReviewDedupStepsSkipForkPullRequest checks that the shared dedup guard
+// does no work for a fork or Dependabot PR on pull_request.
 func TestReviewDedupStepsSkipForkPullRequest(t *testing.T) {
-	content := loadRepoFile(".github/workflows/reusable-dispatch.yml")(t)
-	var wf struct {
-		Jobs map[string]struct {
-			Steps []struct {
-				Name string `yaml:"name"`
-				If   string `yaml:"if"`
-			} `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal(content, &wf))
-	var checked int
-	for _, step := range wf.Jobs["route"].Steps {
-		// Steps gated on the routed stage already exclude these PRs.
-		if !strings.Contains(step.If, "inputs.event_action == 'synchronize'") ||
-			strings.Contains(step.If, "steps.route.outputs.stage") {
-			continue
-		}
-		checked++
-		assert.Contains(t, step.If, prDispatchGuard, "route step %q must skip fork and Dependabot PRs on pull_request", step.Name)
-	}
-	assert.NotZero(t, checked, "route job synchronize steps")
+	guard := extractWorkflowStep(t, "reusable-dispatch.yml", "route", "Check review deduplication guards")
+	assert.Contains(t, guard.If, prDispatchGuard, "the review dedup guard must skip fork and Dependabot PRs on pull_request")
 }
 
 // TestPullRequestTargetBranchesCoverPullRequest fails on any line in the
@@ -268,8 +248,9 @@ func TestPullRequestTargetBranchesCoverPullRequest(t *testing.T) {
 }
 
 // TestDetermineStagePullRequest runs "Determine stage" on pull_request events:
-// same-repo PRs route like pull_request_target, fork PRs never route, and
-// only pull_request_target prints the upgrade warning.
+// same-repo PRs route like pull_request_target, fork PRs never route,
+// opening or pushing to a draft PR does not route review, and only
+// pull_request_target prints the upgrade warning.
 func TestDetermineStagePullRequest(t *testing.T) {
 	requireBash4(t)
 	requireYQ(t)
@@ -283,6 +264,7 @@ func TestDetermineStagePullRequest(t *testing.T) {
 			"PR_HEAD_REPO": headRepo, "PR_BASE_REPO": "acme/widgets",
 			"EVENT_ACTOR": "someone", "EVENT_SENDER_LOGIN": "closer",
 			"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
+			"ORG_NAME": "acme",
 		}
 	}
 	privateRepo := pr("pull_request_target", "labeled", "ready-for-review", "acme/widgets")
@@ -300,6 +282,29 @@ func TestDetermineStagePullRequest(t *testing.T) {
 	botOpened := pr("pull_request", "opened", "", "acme/widgets")
 	botOpened["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
 	botOpened["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	// A draft PR is reviewed only once its author asks for it, or the fix
+	// agent pushes to continue a forced loop (#1715).
+	draft := func(event, action, label string) map[string]string {
+		env := pr(event, action, label, "acme/widgets")
+		env["PR_DRAFT"] = "true"
+		return env
+	}
+	botDraft := draft("pull_request", "opened", "")
+	botDraft["PR_USER_LOGIN"] = "fullsend-ai-coder[bot]"
+	botDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	// The fix role reuses the coder app (docs/contributing/bot-identities.md):
+	// a fix loop's push arrives as *-coder[bot], never as *-fix[bot]. Its
+	// synchronize is exempt from the draft skip under every coder identity.
+	fixPushDraft := draft("pull_request", "synchronize", "")
+	fixPushDraft["EVENT_ACTOR"] = "acme-coder[bot]"
+	sharedFixPushDraft := draft("pull_request", "synchronize", "")
+	sharedFixPushDraft["EVENT_ACTOR"] = "fullsend-ai-coder[bot]"
+	appSetFixPushDraft := draft("pull_request", "synchronize", "")
+	appSetFixPushDraft["EVENT_ACTOR"] = "acme-apps-coder[bot]"
+	appSetFixPushDraft["FULLSEND_APP_SET"] = "acme-apps"
+	// An empty actor with an unset app set must never count as exempt.
+	emptyActorDraft := draft("pull_request", "synchronize", "")
+	emptyActorDraft["EVENT_ACTOR"] = ""
 	cases := []struct {
 		name      string
 		env       map[string]string
@@ -325,6 +330,30 @@ func TestDetermineStagePullRequest(t *testing.T) {
 		{"pull_request_target dependabot opened", dependabot("pull_request_target", "opened"), "review", true},
 		// GitHub blocks pull_request_target only in public repositories.
 		{"pull_request_target in a private repository does not warn", privateRepo, "review", false},
+		{"same-repo opened", pr("pull_request", "opened", "", "acme/widgets"), "review", false},
+		{"same-repo synchronize", pr("pull_request", "synchronize", "", "acme/widgets"), "review", false},
+		{"same-repo ready_for_review", pr("pull_request", "ready_for_review", "", "acme/widgets"), "review", false},
+		{"draft opened", draft("pull_request", "opened", ""), "", false},
+		{"draft synchronize", draft("pull_request", "synchronize", ""), "", false},
+		{"draft opened by a bot", botDraft, "", false},
+		{"pull_request_target draft synchronize", draft("pull_request_target", "synchronize", ""), "", true},
+		// The fix agent's push is exempt from the draft skip: a fix loop
+		// that a forced review started on a draft runs to completion. The
+		// push arrives as the coder bot under every identity.
+		{"fix push to a draft (org coder bot)", fixPushDraft, "review", false},
+		{"fix push to a draft (shared coder bot)", sharedFixPushDraft, "review", false},
+		{"fix push to a draft (app-set coder bot)", appSetFixPushDraft, "review", false},
+		// Scoped to synchronize: a coder opened on a draft (the row above)
+		// is not part of a fix loop, and an empty actor with an unset app
+		// set never counts as exempt.
+		{"empty actor on a draft synchronize", emptyActorDraft, "", false},
+		{"draft marked ready for review", draft("pull_request", "ready_for_review", ""), "review", false},
+		{"draft ready-for-review label", draft("pull_request", "labeled", "ready-for-review"), "review", false},
+		// A non-routing label on a draft routes nothing: the labeled arm has
+		// no draft check of its own, so only the ready-for-review label can
+		// route a draft.
+		{"draft with a non-routing label", draft("pull_request", "labeled", "documentation"), "", false},
+		{"draft closed", draft("pull_request", "closed", ""), "retro", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -340,6 +369,16 @@ func TestDetermineStagePullRequest(t *testing.T) {
 			}
 			if tc.env["EVENT_NAME"] == "pull_request" && tc.env["EVENT_ACTOR"] == "dependabot[bot]" {
 				assert.Contains(t, got.stdout, "::notice::Dependabot pull request on pull_request: not routed")
+			}
+			// The draft notice comes from the opened/synchronize arm: the
+			// labeled arm has no draft check of its own (the review-ready
+			// label and its legacy alias route even a draft; other labels
+			// route nothing). The full tail, offering the label, is the
+			// same-repo wording.
+			if tc.env["PR_DRAFT"] == "true" && tc.wantStage == "" && tc.env["EVENT_ACTION"] != "labeled" {
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review, add the fs:review:ready label or comment /fs-review to review it.")
+			} else {
+				assert.NotContains(t, got.stdout, "Draft pull request")
 			}
 		})
 	}

@@ -103,13 +103,15 @@ func givenKillSwitchActive(w *world.World) error {
 
 // DeactivateKillSwitch sets kill_switch: false in the enrolled repo's
 // config.yaml. Exported so CleanupScenario (in package steps) can call
-// it during scenario teardown.
+// it during scenario teardown. The preparatory config read runs on
+// ctx — cleanup's own bounded context — so a hung forge read is cut
+// at the cleanup ceiling instead of holding the After hook.
 func DeactivateKillSwitch(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -169,13 +171,15 @@ func givenKillSwitchActiveViaConfigBase(w *world.World) error {
 // steps) can call it during scenario teardown. The SCM driver has no
 // delete-file operation, so this resets the key to false rather than
 // removing the file — matching DeactivateKillSwitch's approach for
-// config.yaml.
+// config.yaml. The preparatory config read runs on ctx — cleanup's
+// own bounded context — so a hung forge read is cut at the cleanup
+// ceiling instead of holding the After hook.
 func DeactivateKillSwitchBase(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before kill-switch operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.base.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		if !forge.IsNotFound(err) {
 			return fmt.Errorf("reading base config: %w", err)

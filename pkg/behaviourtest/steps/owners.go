@@ -264,9 +264,13 @@ func waitForDispatchRun(w *world.World) (*forge.WorkflowRun, error) {
 	return nil, fmt.Errorf("waiting for dispatch workflow (issue_comment): %w", retryErr)
 }
 
+// disableOwnersAuth turns the OWNERS-file authorization off in the
+// enrolled repo's config.yaml. Its preparatory config read runs on
+// ctx — cleanup's own bounded context — so a hung forge read is cut
+// at the cleanup ceiling instead of holding the After hook.
 func disableOwnersAuth(ctx context.Context, w *world.World) error {
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(),
+	cfgData, err := w.SCM.GetFileContent(ctx,
 		w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)

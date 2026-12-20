@@ -138,4 +138,9 @@ drain in-flight poll jobs or pin every poller to one version.
 
 Both GitLab drivers dispatch the fix stage only for a changes-requested marker
 note authored by the registered Analyst, whose numeric user ID the scaffold
-exports as the job-local `FULLSEND_GITLAB_ANALYST_USER_ID`.
+exports as the job-local `FULLSEND_GITLAB_ANALYST_USER_ID`. The marker then
+dispatches fix only when the MR author is the registered Coder identity —
+exported the same way as the job-local `FULLSEND_GITLAB_CODER_USER_ID` — or the
+MR carries the `fullsend-fix` opt-in label and its author still holds at least
+Developer (write) access (#7421, mirroring GitHub's eligibility gate), while
+`fullsend-no-fix` always wins.

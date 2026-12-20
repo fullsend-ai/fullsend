@@ -759,7 +759,7 @@ func TestExtractPlainText_MultiParagraphADF(t *testing.T) {
 	}
 }
 
-func TestExtractCommand(t *testing.T) {
+func TestExtractCommand_CommandAndInstruction(t *testing.T) {
 	tests := []struct {
 		name            string
 		body            string
@@ -902,7 +902,7 @@ func TestToNormalizedEvent_JSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestMapJiraRole(t *testing.T) {
+func TestMapJiraRole_ByName(t *testing.T) {
 	tests := []struct {
 		roleName string
 		want     string

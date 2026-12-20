@@ -509,31 +509,6 @@ func TestRunAuth_NoEventsSkipsProjectRoles(t *testing.T) {
 	}
 }
 
-func TestRunAuth_SelfAuthoredEventsFilteredWithLists(t *testing.T) {
-	now := time.Now().Truncate(time.Second)
-	mc := newMockClient()
-	mc.searchResult = []jira.Issue{authTestIssue("PROJ-1", now)}
-	mc.comments["PROJ-1"] = []jira.Comment{
-		authTestComment("1", "poller-service-account", "/fs-code", now.Add(-20*time.Minute)),
-	}
-	mc.changelog["PROJ-1"] = []jira.ChangelogEntry{
-		authTestLabelAdded("100", "poller-service-account", "ready-to-code", now.Add(-10*time.Minute)),
-	}
-
-	m := newGateMatcher(harnessdispatch.AuthOptions{})
-	// Even if the poller account is listed, its own events never dispatch.
-	p := authTestPoller(mc, m, Authorization{Configured: true, Write: ActorList{Accounts: []string{"poller-service-account"}}})
-	if err := p.Run(context.Background()); err != nil {
-		t.Fatalf("Run() error: %v", err)
-	}
-	if got := m.roleOf("poller-service-account"); got != "" {
-		t.Errorf("a self-authored event reached the matcher with actor.role %q", got)
-	}
-	if got := dispatchedBy(p, "poller-service-account"); len(got) != 0 {
-		t.Errorf("self-authored events dispatched %v", got)
-	}
-}
-
 func TestRunAuth_EntryWithoutListsSkipsProjectRoles(t *testing.T) {
 	// With a jira entry that sets no lists, no event consults the roster:
 	// an issue opened (first poll) is not resolved and does not pass a
@@ -653,7 +628,7 @@ func TestResolveRole_ListsApplyToNonCommandEvents(t *testing.T) {
 	}
 }
 
-func TestRoleSourceFor(t *testing.T) {
+func TestRoleSourceFor_ModesAndEvents(t *testing.T) {
 	label := JiraEvent{Type: "label_changed", LabelAction: "added"}
 	comment := JiraEvent{Type: "comment_added", CommentBody: "/fs-code now"}
 	plain := JiraEvent{Type: "comment_added", CommentBody: "looks good"}
@@ -732,7 +707,7 @@ func TestEnsureRoleStructure_LoadsOncePerProject(t *testing.T) {
 	}
 }
 
-func TestRoleLoadError(t *testing.T) {
+func TestRoleLoadError_WrapsCause(t *testing.T) {
 	err := &roleLoadError{project: "PROJ", err: errAdminOnly}
 	if err.Error() != errAdminOnly.Error() {
 		t.Errorf("Error() = %q", err.Error())

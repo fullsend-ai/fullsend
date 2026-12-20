@@ -147,6 +147,11 @@ with a trigger that matches any added label, or any name that starts with a
 prefix, each label the trigger matches comes off. Name each label exactly, as
 this example does.
 
+On Jira, a label that fullsend's own account adds can start agents too, so a
+trigger must not match a label that its own agent adds. To accept only a
+person's label, add `&& event.actor.kind == "human"`. See
+[Labels that bots add](jira-integration.md#labels-that-bots-add).
+
 **Run on a slash command (issues and non-fork PRs):**
 ```yaml
 trigger: >
@@ -312,13 +317,17 @@ agent, see
 
 ### Choosing when review runs
 
-By default, the dispatch workflow decides when the review agent runs: when a
-same-repository pull request is opened, pushed to, marked ready or labeled
-`fs:review:ready`, and on a `/fs-review` comment. To decide it
-yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
-[CEL expression](#writing-cel-triggers) over the event. The review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+By default, the dispatch workflow starts review when a same-repository pull
+request is opened or pushed to outside draft state, marked ready, or labeled
+`fs:review:ready`, and on a `/fs-review` comment. The fix agent's pushes can
+also trigger review on a draft. To decide when review runs, give the
+`review` entry in `.fullsend/config.yaml` a `trigger`: a
+[CEL expression](#writing-cel-triggers) over the event. The trigger runs in
+place of the default rules, so it does not inherit the draft gate: it
+reviews only the events its expression matches, but the event a trigger
+evaluates has no draft field, so a trigger matching `opened` or
+`synchronize` cannot exclude drafts. Review still runs in the same `Review`
+job; the trigger only decides whether that job starts.
 
 #### Example: review only on `/fs-review`
 
