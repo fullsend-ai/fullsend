@@ -2811,8 +2811,10 @@ func (c *LiveClient) DeleteFile(ctx context.Context, owner, repo, path, message 
 }
 
 // GetRef returns the commit SHA for the given ref path (e.g., "heads/main", "tags/v0").
+// Each segment of refPath is escaped: git allows "#" and "%" in a ref name,
+// and unescaped they would cut or break the request path.
 func (c *LiveClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, refPath))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, escapePathSegments(refPath)))
 	if err != nil {
 		return "", fmt.Errorf("get ref %s/%s@%s: %w", owner, repo, refPath, err)
 	}
