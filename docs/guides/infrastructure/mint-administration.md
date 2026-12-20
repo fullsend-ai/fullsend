@@ -135,6 +135,7 @@ Redeploying or upgrading an existing mint must use the same mode: `--public` for
 | `--pem-dir` | | Path to directory containing `{role}.pem` files for PEM bootstrap (GCP and Cloudflare) |
 | `--app-set` | `fullsend-ai` | App set name for PEM bootstrap (used with `--pem-dir`) |
 | `--roles` | _(default roles)_ | Comma-separated role names to bootstrap with `--pem-dir` |
+| `--app-id` | | Known GitHub App ID as `role=id`. Repeat once for every role in the PEM bootstrap to skip app-slug lookup. Requires `--pem-dir`; each ID is still verified against its PEM and expected app slug |
 | `--public` | `false` | Deploy public mint (`PER_REPO_WIF_REPOS=*`); required to redeploy an existing public mint |
 | `--source-dir` | | Path to local mint source directory (default: checkout path when present, embedded otherwise) |
 | `--skip-deploy` | `false` | Skip code upload, reuse existing function (only update WIF/config). Cannot be combined with an OTLP endpoint on GCP |
@@ -158,7 +159,17 @@ fullsend mint deploy --project="$GCP_PROJECT" --pem-dir=/path/to/pems
 fullsend mint deploy --platform=cloudflare --pem-dir=/path/to/pems --per-repo-wif-repos=acme/widget
 ```
 
-The `--pem-dir` directory must contain one `{role}.pem` file per agent role (e.g., `fullsend.pem`, `triage.pem`, `coder.pem`, `review.pem`, `retro.pem`, `prioritize.pem`). The CLI auto-discovers each app's numeric ID from the GitHub API by looking up the public app slug (`fullsend-ai-{role}`).
+The `--pem-dir` directory must contain one `{role}.pem` file per agent role (e.g., `fullsend.pem`, `triage.pem`, `coder.pem`, `review.pem`, `retro.pem`, `prioritize.pem`). By default, the CLI discovers each app's numeric ID from the GitHub API by looking up its public app slug (`fullsend-ai-{role}`).
+
+You can skip slug lookup by passing a known numeric ID for every bootstrapped role. App IDs are not secrets. The CLI still signs a GitHub App JWT with each PEM, calls `GET /app`, and checks that the returned ID and slug match the supplied role and app set.
+
+```bash
+fullsend mint deploy --platform=cloudflare --pem-dir=/path/to/pems \\
+  --roles=fullsend,coder \\
+  --app-id=fullsend=12345 --app-id=coder=67890
+```
+
+When you pass `--app-id`, supply an ID for every role in `--roles` (or every default role when `--roles` is omitted). Partial ID lists are rejected; omit the flag to keep automatic lookup behavior.
 
 Use `--app-set` to target a non-default app set (default: `fullsend-ai`). Use `--roles` to override the default role list — for example, to include the `e2e` role:
 

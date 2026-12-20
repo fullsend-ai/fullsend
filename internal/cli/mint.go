@@ -100,6 +100,71 @@ func parseRolesFlag(rolesStr string) ([]string, error) {
 	return roles, nil
 }
 
+// parseMintAppIDFlags parses repeatable --app-id role=id values. Role aliases
+// are resolved so explicit IDs use the same canonical keys as PEM files.
+func parseMintAppIDFlags(values []string) (map[string]int, error) {
+	appIDs := make(map[string]int, len(values))
+	for _, value := range values {
+		role, rawID, ok := strings.Cut(value, "=")
+		role = strings.TrimSpace(role)
+		rawID = strings.TrimSpace(rawID)
+		if !ok || role == "" || rawID == "" {
+			return nil, fmt.Errorf("invalid --app-id %q: expected role=id", value)
+		}
+
+		role = resolveRole(role)
+		if err := mintcore.ValidateRoleName(role); err != nil {
+			return nil, fmt.Errorf("invalid role in --app-id %q: %w", value, err)
+		}
+		if _, exists := appIDs[role]; exists {
+			return nil, fmt.Errorf("duplicate --app-id for role %q", role)
+		}
+		appID, err := strconv.Atoi(rawID)
+		if err != nil || appID <= 0 {
+			return nil, fmt.Errorf("invalid app ID %q for role %q: expected a positive integer", rawID, role)
+		}
+		appIDs[role] = appID
+	}
+	return appIDs, nil
+}
+
+// validateMintAppIDsForRoles requires explicit IDs to cover exactly the roles
+// being bootstrapped; no lookup fallback occurs when --app-id is used.
+func validateMintAppIDsForRoles(appIDs map[string]int, roles []string) error {
+	if len(appIDs) == 0 {
+		return nil
+	}
+	if len(roles) == 0 {
+		roles = defaultMintRoles()
+	}
+
+	roleSet := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		roleSet[resolveRole(role)] = struct{}{}
+	}
+	appIDRoles := make([]string, 0, len(appIDs))
+	for role := range appIDs {
+		appIDRoles = append(appIDRoles, role)
+	}
+	sort.Strings(appIDRoles)
+	for _, role := range appIDRoles {
+		appID := appIDs[role]
+		if appID <= 0 {
+			return fmt.Errorf("app ID for role %q must be a positive integer", role)
+		}
+		if _, ok := roleSet[role]; !ok {
+			return fmt.Errorf("--app-id role %q is not included in the PEM bootstrap roles", role)
+		}
+	}
+	for _, role := range roles {
+		role = resolveRole(role)
+		if _, ok := appIDs[role]; !ok {
+			return fmt.Errorf("--app-id was provided but no ID was supplied for role %q; provide an ID for every PEM role or omit --app-id to discover IDs", role)
+		}
+	}
+	return nil
+}
+
 // rolesFromAppIDs returns unique role names from role-only ROLE_APP_IDS keys.
 func rolesFromAppIDs(roleAppIDs map[string]string) []string {
 	roleOnly := mintcore.RoleOnlyAppIDs(roleAppIDs)
@@ -449,6 +514,13 @@ func lookupAppIDOnce(ctx context.Context, slug, token string) (int, *appIDRateLi
 // verifyPEMMatchesApp confirms a PEM private key belongs to the given GitHub
 // App by generating a JWT and calling GET /app with it. Returns nil on success.
 func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug, false)
+}
+
+// verifyPEMMatchesAppWithExpectedSlug verifies the PEM's GitHub App identity.
+// Directly supplied IDs also require the response slug to match the role's
+// expected slug because they bypass the preceding GET /apps/{slug} lookup.
+func verifyPEMMatchesAppWithExpectedSlug(ctx context.Context, pemData []byte, appID int, slug string, checkSlug bool) error {
 	block, _ := pem.Decode(pemData)
 	if block == nil {
 		return fmt.Errorf("failed to decode PEM block")
@@ -507,13 +579,17 @@ func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug st
 	}
 
 	var respApp struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		Slug string `json:"slug"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&respApp); err != nil {
 		return fmt.Errorf("decoding verify response for app %s: %w", slug, err)
 	}
 	if respApp.ID != appID {
 		return fmt.Errorf("PEM authenticated as app %d but expected app %d (%s)", respApp.ID, appID, slug)
+	}
+	if checkSlug && respApp.Slug != slug {
+		return fmt.Errorf("PEM authenticated as app %q (ID %d) but expected app %q", respApp.Slug, respApp.ID, slug)
 	}
 	return nil
 }
@@ -578,12 +654,16 @@ func validatePEMDir(pemDir string, roles []string) (map[string][]byte, error) {
 	return pemsByRole, nil
 }
 
-// loadAppSetPEMs reads PEM files from pemDir and discovers app IDs from the
-// GitHub API, returning maps ready for gcf.Config. When roles is non-empty,
-// only those roles are loaded; otherwise defaultMintRoles() is used.
-func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) (map[string][]byte, map[string]string, error) {
+// loadAppSetPEMs reads PEM files from pemDir and resolves their app IDs,
+// returning maps ready for gcf.Config. Explicit IDs skip slug discovery but
+// are still verified against each PEM using the GitHub App API. When roles is
+// non-empty, only those roles are loaded; otherwise defaultMintRoles() is used.
+func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string, explicitAppIDs map[string]int) (map[string][]byte, map[string]string, error) {
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return nil, nil, fmt.Errorf("invalid app set: %w", err)
+	}
+	if err := validateMintAppIDsForRoles(explicitAppIDs, roles); err != nil {
+		return nil, nil, err
 	}
 
 	pemsByRole, err := validatePEMDir(pemDir, roles)
@@ -596,12 +676,15 @@ func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) 
 
 	for role, pemData := range pemsByRole {
 		slug := appsetup.AppSlug(appSet, role)
-		appID, err := lookupAppID(ctx, slug)
-		if err != nil {
-			return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+		appID, ok := explicitAppIDs[role]
+		if !ok {
+			appID, err = lookupAppID(ctx, slug)
+			if err != nil {
+				return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+			}
 		}
 
-		if err := verifyPEMMatchesApp(ctx, pemData, appID, slug); err != nil {
+		if err := verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug, ok); err != nil {
 			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, err)
 		}
 
@@ -647,6 +730,7 @@ func newMintDeployCmd() *cobra.Command {
 	var pemDir string
 	var appSet string
 	var rolesFlag string
+	var appIDFlags []string
 	var public bool
 
 	// Status auth flags (shared between platforms).
@@ -681,7 +765,7 @@ GCP mode (--platform=gcp):
 
   Required flags: --project
   Optional: --region, --source-dir, --skip-deploy, --pem-dir, --app-set,
-            --roles, --public
+            --roles, --app-id, --public
 
   Required GCP APIs (gcloud services enable):
     - iam.googleapis.com
@@ -708,7 +792,7 @@ Cloudflare mode (--platform=cloudflare):
 
   Required flags: none (Worker name defaults to "fullsend-mint")
   Optional: --worker-name, --preview=<alias>, --source-dir, --pem-dir,
-            --app-set, --roles, --per-repo-wif-repos,
+            --app-set, --roles, --app-id, --per-repo-wif-repos,
             --workflow-host-repos, --public, --custom-domain
 
   Authentication (one of):
@@ -748,7 +832,10 @@ Cloudflare mode (--platform=cloudflare):
   must contain {role}.pem files (e.g. coder.pem, triage.pem, review.pem).
   Each PEM is verified against the GitHub App API, then stored as a Worker
   secret (e.g. CODER_APP_PEM). ROLE_APP_IDS is set as a Worker variable
-  mapping roles to their numeric GitHub App IDs.
+  mapping roles to their numeric GitHub App IDs. By default, the CLI looks
+  up app IDs by slug. Repeat --app-id role=id once per role to provide IDs
+  directly and skip slug lookup; the CLI still verifies each ID against its
+  PEM and expected app slug.
   Use --app-set to target a non-default app set (default: fullsend-ai).
 
   By default, --pem-dir bootstraps exactly the default agent roles
@@ -825,6 +912,16 @@ Tracing (GCP and Cloudflare):
 					return err
 				}
 			}
+			appIDs, err := parseMintAppIDFlags(appIDFlags)
+			if err != nil {
+				return err
+			}
+			if len(appIDs) > 0 && pemDir == "" {
+				return fmt.Errorf("--app-id requires --pem-dir")
+			}
+			if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+				return err
+			}
 
 			// Parse --status-auth modes and validate co-requisite flags.
 			statusGitHubEnabled := false
@@ -868,7 +965,7 @@ Tracing (GCP and Cloudflare):
 
 			switch platform {
 			case "gcp":
-				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, pemDir, appSet, roles, public, statusGitHub, tracing)
+				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, pemDir, appSet, roles, appIDs, public, statusGitHub, tracing)
 			case "cloudflare":
 				// Reject conflicting flags: --public widens auth to all repos,
 				// so combining it with an explicit --per-repo-wif-repos list
@@ -879,7 +976,7 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, pemDir, appSet, roles, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, pemDir, appSet, roles, appIDs, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -892,6 +989,7 @@ Tracing (GCP and Cloudflare):
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without making them")
 	cmd.Flags().StringVar(&pemDir, "pem-dir", "", "optional: directory containing {role}.pem files for PEM bootstrap")
 	cmd.Flags().StringVar(&appSet, "app-set", "", "app set name for PEM bootstrap (default: fullsend-ai)")
+	cmd.Flags().StringArrayVar(&appIDFlags, "app-id", nil, "known GitHub App ID as role=id (repeat for every PEM role; skips slug lookup)")
 	cmd.Flags().StringVar(&rolesFlag, "roles", "", `comma-separated role names to bootstrap with --pem-dir
 Overrides the default set (fullsend,triage,coder,review,retro,prioritize).
 Example: --roles=fullsend,triage,coder,review,retro,prioritize,e2e`)
@@ -974,7 +1072,10 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 	}
 }
 
-func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemDir, appSet string, roles []string, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemDir, appSet string, roles []string, appIDs map[string]int, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
@@ -1041,7 +1142,11 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
@@ -1068,8 +1173,12 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	}
 
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
-		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
+		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemDir, appSet, roles, appIDs)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -1129,7 +1238,10 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemDir, appSet string, roles []string, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemDir, appSet string, roles []string, appIDs map[string]int, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
@@ -1302,20 +1414,28 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
 
 	deployCommit := resolveAndReportMintDeployCommit(printer, commitSHA, sourceDir)
 
-	// Load PEMs and discover app IDs before building config so
-	// ROLE_APP_IDS can be passed as a Worker env var during deploy.
+	// Load PEMs and resolve app IDs before building config so ROLE_APP_IDS
+	// can be passed as a Worker env var during deploy.
 	var agentPEMs map[string][]byte
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
 		var agentAppIDs map[string]string
-		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemDir, appSet, roles, appIDs)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
