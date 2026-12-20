@@ -300,6 +300,11 @@ run records `"stalled": true` in `metrics.json`. When no iteration validates,
 or the harness has no `validation_loop`, the run fails with `agent stalled`
 instead of the timeout error (see [How a run ends](#how-a-run-ends)).
 
+A runtime can report a failed check together with the stall: codex does when
+its config or hooks were tampered with or a spawn check fails. That run still
+gets its output files and transcripts extracted, then fails with both errors;
+the repository is not extracted and nothing is validated.
+
 The between-iteration sweep waits for a host-side credential refresher to
 finish its write; the stall sweep does not. A sandbox kept with
 `--keep-sandbox` after a stall kill may hold a truncated `.gcp-oidc-token` on

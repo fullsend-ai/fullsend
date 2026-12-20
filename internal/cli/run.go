@@ -309,6 +309,24 @@ func noteStalledRun(runErr error, stallTimeout time.Duration, agg *aggregateMetr
 		"Agent produced no events for %s and was terminated as stalled (FULLSEND_STALL_TIMEOUT, 0 disables)", stallTimeout))
 }
 
+// isPlainStall reports whether err is a stall and nothing else: ErrStalled,
+// wrapped or not, or a join whose every part is one. errors.Is alone would
+// also match a failed check that a runtime joined to the stall, which must
+// stay fatal.
+func isPlainStall(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		parts := joined.Unwrap()
+		for _, part := range parts {
+			if !isPlainStall(part) {
+				return false
+			}
+		}
+		return len(parts) > 0
+	}
+	return errors.Is(err, agentruntime.ErrStalled)
+}
+
 var (
 	errParsingConfigRuntime = errors.New("parsing config for runtime selection")
 	errResolvingRuntime     = errors.New("resolving runtime")
@@ -3422,6 +3440,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			return cancelledErr
 		}
 
+		var fatalStallErr error
 		if runErr != nil {
 			attachIterationContent("error")
 			finalizeAgentSpan(agentSpan, runErr, iteration, exitCode, genAISystem, rt.Name(), &metrics, "", toolSpans)
@@ -3446,6 +3465,13 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			// the budget-end sweep below is skipped.
 			lastIterTimedOut = true
 			lastIterStallErr = fmt.Errorf("running agent (iteration %d): %w", iteration, runErr)
+			// A runtime can join a failed check to the stall (codex does, so a
+			// guard bypass does not read as a plain hang). That check stays
+			// fatal: the artifacts below are pulled as evidence, but the repo
+			// is not extracted and nothing is validated.
+			if !isPlainStall(runErr) {
+				fatalStallErr = lastIterStallErr
+			}
 		} else {
 			lastExitCode = exitCode
 
@@ -3562,6 +3588,10 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 				printer.StepInfo("Extracted " + debugLogName)
 			}
 			sweepDownloadLeftovers()
+		}
+
+		if fatalStallErr != nil {
+			return fatalStallErr
 		}
 
 		// 9d. Extract target repo back to host. SafeDownload sanitizes the

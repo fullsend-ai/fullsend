@@ -344,6 +344,31 @@ func TestNoteStalledRun(t *testing.T) {
 	})
 }
 
+// TestIsPlainStall: runAgent validates a stalled iteration's output like a
+// timed-out one, but codex joins a failed tamper or admission check to the
+// stall, and that must still fail the run whatever validation says.
+func TestIsPlainStall(t *testing.T) {
+	t.Parallel()
+
+	stall := fmt.Errorf("%w: no output for 15m0s", agentruntime.ErrStalled)
+	check := errors.New("codex config.toml in /tmp/x no longer pins the run-scoped provider endpoint; refusing to run")
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"the sentinel":                    {agentruntime.ErrStalled, true},
+		"a wrapped stall":                 {fmt.Errorf("running agent (iteration 1): %w", stall), true},
+		"a join of stalls":                {errors.Join(stall, stall), true},
+		"a check joined to the stall":     {errors.Join(check, stall), false},
+		"the same, wrapped by runAgent":   {fmt.Errorf("running agent (iteration 1): %w", errors.Join(check, stall)), false},
+		"two %w, one of them not a stall": {fmt.Errorf("%w; %w", stall, check), false},
+		"any other failure":               {errors.New("exit status 1"), false},
+		"no error":                        {nil, false},
+	} {
+		assert.Equal(t, tc.want, isPlainStall(tc.err), name)
+	}
+}
+
 func TestAggregateMetrics_StalledOmittedWhenFalse(t *testing.T) {
 	t.Parallel()
 	clean, err := json.Marshal(aggregateMetrics{})
