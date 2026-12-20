@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -202,8 +203,109 @@ func TestJiraClient_MoveIssue_AuthenticatedUserError(t *testing.T) {
 	f.MyselfError = errors.New("401")
 
 	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
-	if err == nil || !strings.Contains(err.Error(), "401") {
-		t.Fatalf("error = %v", err)
+	if err == nil || !strings.Contains(err.Error(), "identifying authenticated user: 401") {
+		t.Fatalf("error = %v, want wrapped identity failure", err)
+	}
+	if !errors.Is(err, f.MyselfError) {
+		t.Fatalf("error = %v, want GetMyself error in the chain", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created without provenance identity")
+	}
+}
+
+// TestJiraClient_MoveIssue_SourceReadErrors covers the source reads that
+// run before any write: the raw issue read after the tracker read, and the
+// source comment listing that looks for a recorded destination. A
+// not-found read stays tracker.IsNotFound; any other error is passed
+// through unchanged.
+func TestJiraClient_MoveIssue_SourceReadErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		setup    func(f *FakeJiraClient, err error)
+		wantMsg  string
+		err      error
+		notFound bool
+	}{
+		{
+			name:     "raw issue read not found",
+			setup:    func(f *FakeJiraClient, err error) { f.GetIssueError, f.GetIssueErrorAfter = err, 1 },
+			wantMsg:  "getting source issue PROJ-42",
+			err:      fmt.Errorf("get issue PROJ-42: %w", forge.ErrNotFound),
+			notFound: true,
+		},
+		{
+			name:    "raw issue read forbidden",
+			setup:   func(f *FakeJiraClient, err error) { f.GetIssueError, f.GetIssueErrorAfter = err, 1 },
+			wantMsg: "getting source issue PROJ-42",
+			err:     fmt.Errorf("get issue PROJ-42: %w", forge.ErrForbidden),
+		},
+		{
+			name:     "source comments not found",
+			setup:    func(f *FakeJiraClient, err error) { f.ListCommentsError = err },
+			wantMsg:  "listing source comments",
+			err:      fmt.Errorf("list comments for PROJ-42: %w", forge.ErrNotFound),
+			notFound: true,
+		},
+		{
+			name:    "source comments forbidden",
+			setup:   func(f *FakeJiraClient, err error) { f.ListCommentsError = err },
+			wantMsg: "listing source comments",
+			err:     fmt.Errorf("list comments for PROJ-42: %w", forge.ErrForbidden),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, f := newJiraMoveClient(t)
+			tt.setup(f, tt.err)
+
+			_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+			if err == nil || !strings.Contains(err.Error(), tt.wantMsg) {
+				t.Fatalf("error = %v, want %q", err, tt.wantMsg)
+			}
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("error = %v, want read error in the chain", err)
+			}
+			if IsNotFound(err) != tt.notFound {
+				t.Fatalf("IsNotFound(%v) = %t, want %t", err, IsNotFound(err), tt.notFound)
+			}
+			if len(f.CreatedIssues) != 0 {
+				t.Fatalf("created dest after a failed source read")
+			}
+			if got := f.Issues["PROJ-42"].Fields.Status.StatusCategory.Key; got != "new" {
+				t.Fatalf("source status category = %q, want new", got)
+			}
+			if len(f.Comments["PROJ-42"]) != 0 || len(f.CommentProperties) != 0 || len(f.fields().Properties) != 0 {
+				t.Fatalf("wrote comments or properties after a failed source read")
+			}
+		})
+	}
+}
+
+func TestFakeJiraClient_ReadErrors(t *testing.T) {
+	ctx := context.Background()
+	f := &FakeJiraClient{}
+	seedOpenJiraIssue(t, f, "PROJ-42", "Widget is broken", "", "")
+	f.GetIssueError, f.GetIssueErrorAfter = forge.ErrForbidden, 1
+
+	if _, err := f.GetIssue(ctx, "PROJ-42"); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	if _, err := f.GetIssue(ctx, "PROJ-42"); !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("second read error = %v, want GetIssueError", err)
+	}
+	if f.GetIssueReads != 1 {
+		t.Fatalf("GetIssueReads = %d, want 1", f.GetIssueReads)
+	}
+
+	f.ListCommentsError = forge.ErrForbidden
+	if _, err := f.ListComments(ctx, "PROJ-42"); !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("ListComments error = %v", err)
+	}
+	if _, _, err := f.ListCommentsWithCompleteness(ctx, "PROJ-42"); !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("ListCommentsWithCompleteness error = %v", err)
+	}
+	if _, _, err := f.ListNewestComments(ctx, "PROJ-42", 1); !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("ListNewestComments error = %v", err)
 	}
 }
 
