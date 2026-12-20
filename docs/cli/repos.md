@@ -450,10 +450,12 @@ fullsend repos install --changed-from /tmp/repos.before.yaml
   before any preflight or write.
 - **Glob entries.** Repositories that a glob entry covers are compared
   without forge calls when that organization's glob entries are unchanged in
-  both files (same patterns, same order, same resolved settings), and when a
-  positional argument names the repository. Otherwise install lists the
-  organization's repositories, as it does to expand globs, to find the
-  repositories whose settings changed. It also lists the organization when
+  both files (same patterns, same order, same resolved settings). A concrete
+  selector can also avoid a listing when it resolves unambiguously. If
+  casing could change which glob wins, install uses the repository name
+  returned by the forge. To expand changed globs, install lists the
+  organization's repositories and compares their settings. It also lists
+  the organization when
   an explicit entry was removed and a glob now covers that repository. A
   listing error fails the run.
 - **Limits.** Only the two manifests are compared. A local `config_base`

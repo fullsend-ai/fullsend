@@ -107,10 +107,13 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		return false, nil
 	}
 
-	// A concrete selector resolves through its explicit or covering glob
-	// entry, as install resolves it, so it needs no listing.
+	// Explicit entries and unambiguous concrete selectors need no listing.
+	// For competing globs, use the same canonical names and first-match
+	// order as install, and only list organizations whose inputs changed.
 	var listErrs []error
+	explicitAfter := explicitEntryNames(after)
 	hasGlobSelector := len(filter) == 0
+	canonicalOrgs := make(map[string]bool)
 	for _, name := range filter {
 		if isGlob(name) {
 			hasGlobSelector = true
@@ -118,6 +121,10 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		}
 		owner, repo, _ := strings.Cut(name, "/")
 		rr, ok := lookupManifestEntry(after, owner, repo)
+		if ok && !explicitAfter[strings.ToLower(name)] && competingSelectorGlobs(before, after, name) {
+			canonicalOrgs[strings.ToLower(owner)] = true
+			continue
+		}
 		if !ok {
 			// Install accepts a selector's spelling case-insensitively and
 			// takes the canonical name from the forge listing, while glob
@@ -137,8 +144,7 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		add(rr)
 	}
 
-	if hasGlobSelector {
-		explicitAfter := explicitEntryNames(after)
+	if hasGlobSelector || len(canonicalOrgs) > 0 {
 		for _, p := range []struct {
 			name string
 			cfg  *PlatformConfig
@@ -179,6 +185,9 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 			// A failed organization must not discard another organization's
 			// resolved GitLab targets from the containment pass.
 			for _, org := range slices.Sorted(maps.Keys(orgs)) {
+				if !hasGlobSelector && !canonicalOrgs[org] {
+					continue
+				}
 				listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, org)
 				if err != nil {
 					listErrs = append(listErrs, err)
@@ -211,6 +220,27 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		return changed, &ChangedListingError{Err: errors.Join(listErrs...)}
 	}
 	return changed, nil
+}
+
+// competingSelectorGlobs reports whether more than one pattern can
+// cover the selector across the two manifests. A caller's spelling can
+// pick a different winner in either one (tools/API under a* then *).
+func competingSelectorGlobs(before, after *Manifest, selector string) bool {
+	var first string
+	for _, m := range []*Manifest{after, before} {
+		for _, e := range m.AllRepos() {
+			if !isGlob(e.Name) {
+				continue
+			}
+			if matches, _ := matchesPattern(e.Name, selector); matches {
+				if first != "" && first != e.Name {
+					return true
+				}
+				first = e.Name
+			}
+		}
+	}
+	return false
 }
 
 // canonicalSelectorRepo resolves a concrete selector that no entry matches

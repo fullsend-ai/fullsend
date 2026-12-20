@@ -400,6 +400,39 @@ github:
 		assert.Equal(t, []string{"tools/api"}, got)
 		assert.Equal(t, []string{"tools"}, clients.listings)
 	})
+	t.Run("canonical name decides between overlapping globs", func(t *testing.T) {
+		const fallback = "    - name: tools/*\n"
+		// Changing another organization must not trigger a listing there.
+		old := parseTestManifest(t, manifestText+fallback+"    - name: other/*\n")
+		changedFirst := parseTestManifest(t, manifestText+"      vendor: true\n"+fallback+"    - name: other/*\n")
+		changedFallback := parseTestManifest(t, manifestText+fallback+"      vendor: true\n    - name: other/*\n      vendor: true\n")
+
+		for _, tc := range []struct {
+			selector string
+			after    *Manifest
+			want     []string
+		}{
+			{"tools/API", changedFirst, []string{"tools/api"}},
+			{"tools/API", changedFallback, []string{}},
+			{"tools/alpha", changedFirst, []string{}},
+			{"tools/alpha", changedFallback, []string{"tools/Alpha"}},
+		} {
+			clients := &changedCountingFactory{client: newClient()}
+			got, err := ChangedRepoSelectors(context.Background(), old, tc.after, clients, []string{tc.selector})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got, tc.selector)
+			assert.Equal(t, []string{"tools"}, clients.listings)
+		}
+	})
+
+	t.Run("unchanged overlapping globs need no listing", func(t *testing.T) {
+		both := parseTestManifest(t, manifestText+"    - name: tools/*\n")
+		clients := &changedCountingFactory{client: newClient()}
+		got, err := ChangedRepoSelectors(context.Background(), both, both, clients, []string{"tools/API"})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Zero(t, clients.configs)
+	})
 	t.Run("canonical spelling needs no listing", func(t *testing.T) {
 		clients := &changedCountingFactory{client: newClient()}
 		got, err := ChangedRepoSelectors(context.Background(), before, after, clients, []string{"tools/api"})
