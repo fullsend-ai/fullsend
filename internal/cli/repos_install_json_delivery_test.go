@@ -240,6 +240,43 @@ func TestRunReposInstallJSON_FailedRepoKeepsManifestEdits(t *testing.T) {
 	checkInstallDocumentSchema(t, doc)
 }
 
+// A command-level convergence error after the manifest write returns no
+// repository results, yet the report still carries the repos.yaml edits the
+// run persisted, on a failed entry.
+func TestRunReposInstallJSON_ConvergeErrorKeepsPersistedManifestEdits(t *testing.T) {
+	manifestPath := writeTestManifest(t, testManifestYAML)
+	fc := newInstallFakeClient("acme/api")
+
+	doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+		manifest:               manifestPath,
+		concurrency:            4,
+		inferenceProject:       "inf-proj",
+		inferenceProjectNumber: "123456789",
+		// Converge rejects a credential that no selected repository uses,
+		// before it returns any repository result.
+		openAIAPIKey: "sk-unused",
+		testClient:   fc,
+	})
+	require.ErrorContains(t, err, "--openai-api-key was supplied")
+
+	data, readErr := os.ReadFile(manifestPath)
+	require.NoError(t, readErr)
+	assert.NotEqual(t, testManifestYAML, string(data), "the manifest write happened before the error")
+
+	rep := decodeInstallReport(t, doc)
+	assert.False(t, rep.Success)
+	require.Len(t, rep.Repos, 1, "repos: %+v", rep.Repos)
+	r := rep.Repos[0]
+	assert.Equal(t, "acme", r.Owner)
+	assert.Equal(t, "api", r.Name)
+	assert.Equal(t, "github", r.Forge)
+	assert.Equal(t, installOutcomeFailed, r.Outcome)
+	assert.Contains(t, r.Error, "--openai-api-key was supplied")
+	assert.Equal(t, installJSONSummary{Failed: 1}, rep.Summary)
+	requireInstallManifestEdits(t, r)
+	checkInstallDocumentSchema(t, doc)
+}
+
 // A run that stops after planning its manifest edits but before writing
 // repos.yaml reports no edit: the manifest does not hold them.
 func TestRunReposInstallJSON_UnwrittenManifestEditsAreNotReported(t *testing.T) {

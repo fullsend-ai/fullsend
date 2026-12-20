@@ -67,6 +67,10 @@ func TestRunReposInstallJSON_EarlyReturnsKeepKnownOutcomes(t *testing.T) {
 		// skipped reports whether the adoption skip of acme/api is
 		// recorded before this exit.
 		skipped bool
+		// edited reports whether the exit follows the repos.yaml write, so
+		// that acme/web, which has no other outcome, is reported as failed
+		// with the edits the run persisted for it.
+		edited bool
 		// setup adjusts the fake and the options; path is the manifest.
 		setup func(t *testing.T, path string, fc *forge.FakeClient, opts *reposInstallConfig)
 	}{
@@ -135,6 +139,7 @@ func TestRunReposInstallJSON_EarlyReturnsKeepKnownOutcomes(t *testing.T) {
 			name:    "converge error",
 			wantErr: "--openai-api-key was supplied",
 			skipped: true,
+			edited:  true,
 			setup: func(_ *testing.T, _ string, _ *forge.FakeClient, opts *reposInstallConfig) {
 				// Converge rejects a credential input that no selected
 				// repository consumes, before any repository result.
@@ -187,8 +192,19 @@ func TestRunReposInstallJSON_EarlyReturnsKeepKnownOutcomes(t *testing.T) {
 				assert.Equal(t, installOutcomeSkipped, adoption.Outcome)
 				assert.Contains(t, adoption.Error, "adoption required")
 			}
+			wantFailed := 1
+			if tc.edited {
+				wantRepos++
+				wantFailed++
+				web, ok := byName["acme/web"]
+				require.True(t, ok, "the persisted edits are reported: %+v", rep.Repos)
+				assert.Equal(t, "github", web.Forge)
+				assert.Equal(t, installOutcomeFailed, web.Outcome)
+				assert.Contains(t, web.Error, tc.wantErr)
+				assert.NotEmpty(t, web.ManifestEdits)
+			}
 			assert.Len(t, rep.Repos, wantRepos, "repos: %+v", rep.Repos)
-			assert.Equal(t, installJSONSummary{Failed: 1, Skipped: wantSkipped}, rep.Summary)
+			assert.Equal(t, installJSONSummary{Failed: wantFailed, Skipped: wantSkipped}, rep.Summary)
 		})
 	}
 }

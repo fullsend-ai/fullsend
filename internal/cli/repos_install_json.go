@@ -61,6 +61,9 @@ type installJSONReport struct {
 	mu              sync.Mutex
 	pullRequestURLs map[string]string
 	manifestEdits   map[string][]installJSONManifestEdit
+	// manifestEditRepos holds the owner and name of each manifestEdits key,
+	// so a name that contains "/" (a GitLab subgroup) is never re-split.
+	manifestEditRepos map[string][2]string
 }
 
 type installJSONSummary struct {
@@ -160,8 +163,10 @@ func (rep *installJSONReport) setManifestEdits(edits []repos.ManifestEdit) {
 		return
 	}
 	rep.manifestEdits = make(map[string][]installJSONManifestEdit)
+	rep.manifestEditRepos = make(map[string][2]string)
 	for _, e := range edits {
 		key := e.Owner + "/" + e.Repo
+		rep.manifestEditRepos[key] = [2]string{e.Owner, e.Repo}
 		rep.manifestEdits[key] = append(rep.manifestEdits[key], installJSONManifestEdit{Path: e.Path, Value: e.Value})
 	}
 }
@@ -193,13 +198,41 @@ func (rep *installJSONReport) noteSkipped(r repos.ConvergeResult) {
 }
 
 // flushPending adds the pending failures and skips when the run returned
-// before convergence results were added. It is a no-op before the manifest
-// is loaded and after addInstallResults ran.
-func (rep *installJSONReport) flushPending() {
+// before convergence results were added. A repository with recorded
+// repos.yaml edits that no outcome covers is reported as failed with
+// runErr, so a command-level error after the manifest write does not lose
+// the edits the run made. It is a no-op before the manifest is loaded and
+// after addInstallResults ran.
+func (rep *installJSONReport) flushPending(runErr error) {
 	if rep.installAdded || rep.manifest == nil {
 		return
 	}
 	rep.addInstallResults(rep.manifest, nil, nil, nil)
+	reported := make(map[string]bool, len(rep.Repos))
+	for _, r := range rep.Repos {
+		reported[r.Owner+"/"+r.Name] = true
+	}
+	keys := make([]string, 0, len(rep.manifestEdits))
+	for key := range rep.manifestEdits {
+		if !reported[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		owner, name := rep.manifestEditRepos[key][0], rep.manifestEditRepos[key][1]
+		forgeName := ""
+		if rc, ok := rep.manifest.ResolveConfigWithGlobs(owner, name); ok {
+			forgeName = rc.Forge
+		}
+		errText := installErrorText(runErr)
+		if errText == "" {
+			errText = "install stopped before convergence"
+		}
+		entry := installJSONRepo{Forge: forgeName, Owner: owner, Name: name, Outcome: installOutcomeFailed, Error: errText}
+		rep.addDeliveryData(&entry)
+		rep.Repos = append(rep.Repos, entry)
+	}
 }
 
 var installJSONActions = []string{
@@ -214,7 +247,7 @@ func validInstallAction(action string) bool {
 
 // write finishes the report with the run's error and writes it to w.
 func (rep *installJSONReport) write(w io.Writer, runErr error) error {
-	rep.flushPending()
+	rep.flushPending(runErr)
 	// Fail closed without emitting an unknown (possibly sensitive) value
 	// or losing the rest of the report.
 	var contractErr error
