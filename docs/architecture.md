@@ -459,7 +459,8 @@ flowchart TB
   matrix required when adding a new backend.
 - Harness `overlays:` ([ADR 0088](ADRs/0088-cel-guarded-overlays.md)) will be
   able to set any harness field except `base`, `trigger`, `overlays`, `slug`,
-  `role`, and `forge`. An overlay that sets a guarded field (any field except
+  `role`, `forge`, and the run cost cap `max_cost_usd`
+  ([ADR 0097](ADRs/0097-harness-max-cost-usd-budget-cap.md)). An overlay that sets a guarded field (any field except
   `model`, `effort`, `description`, and `doc`) may read only trusted event and
   entity fields, `runtime.forge`, and `config`; every run will record an
   overlay resolution trace in the plan output and a dedicated span

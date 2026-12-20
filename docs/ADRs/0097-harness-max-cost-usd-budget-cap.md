@@ -18,6 +18,12 @@ Date: 2026-09-02
 
 Accepted
 
+This decision carves `max_cost_usd` out of decision 1 of
+[ADR 0112](0112-overlays-may-set-any-harness-field.md), under which an
+overlay may set any harness field, including fields added later: like
+`base`, `trigger`, `overlays`, `slug` and `role`, the cap stays top level.
+ADR 0112's other overlay rules remain current.
+
 ## Context
 
 The harness schema ([ADR 0024](0024-harness-definitions.md)) caps a run's
@@ -58,7 +64,9 @@ in USD for one run, checked between iterations against the aggregated
 `total_cost_usd` across `validation_loop` retries. The run loop refuses to
 start another iteration once the cap is reached; in-flight work is never
 interrupted, and `metrics.json` records `over_budget: true` when the cap
-suppressed a retry. The field-level contract — validation, `base:`
+suppressed a retry. The field is top level only: neither an `overlays:`
+entry nor a `forge.<platform>` block can set or change it, so the cap a
+harness declares holds whatever event starts the run. The field-level contract — validation, `base:`
 inheritance, the enforcement boundary, and `over_budget` semantics — is
 normative in
 [`docs/normative/harness-budget/v1`](../normative/harness-budget/v1/README.md),
