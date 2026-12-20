@@ -975,6 +975,13 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	var deferredOutput []func()
 	deferOutput := func(f func()) { deferredOutput = append(deferredOutput, f) }
 	manifestChanged := false
+	// The JSON report lists the per-repository manifest edits planned
+	// below once the manifest holds them.
+	var manifestEdits []repos.ManifestEdit
+	var recordEdit repos.ManifestEditFunc
+	if report != nil {
+		recordEdit = func(e repos.ManifestEdit) { manifestEdits = append(manifestEdits, e) }
+	}
 
 	// Plan trace signing key writes (ADR 0154) and record their public keys
 	// in the manifest entries, under the same deferred-persist contract. It
@@ -991,6 +998,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		RepoFilter:   opts.repoFilter,
 		ExcludeRepos: append(containFailedKeys(containFailedRepos), adoptionSkip...),
 		Rotate:       opts.rotateTraceSigningKey,
+		RecordEdit:   recordEdit,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
@@ -1027,6 +1035,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		Deferred:     !opts.dryRun,
 		RepoFilter:   opts.repoFilter,
 		ExcludeRepos: skipped,
+		RecordEdit:   recordEdit,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
@@ -1116,6 +1125,10 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			return fmt.Errorf("writing manifest: %w", err)
 		}
 	}
+	// The manifest now holds the planned edits, or with --dry-run would.
+	if opts.manifest != "" {
+		report.setManifestEdits(manifestEdits)
+	}
 	for _, flush := range deferredOutput {
 		flush()
 	}
@@ -1178,8 +1191,14 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			}
 			meta.CommitMsg += "\n\n" + trailer
 		}
-		_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
+		if report == nil {
+			_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
+				targetRepo.DefaultBranch, meta, files, direct, nil)
+			return commitErr
+		}
+		res, commitErr := layers.CommitScaffoldFilesResult(ctx, fc.Client, printer, owner, repo,
 			targetRepo.DefaultBranch, meta, files, direct, nil)
+		report.notePullRequest(owner, repo, res.ProposalURL)
 		return commitErr
 	}
 

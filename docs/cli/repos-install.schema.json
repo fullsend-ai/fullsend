@@ -89,11 +89,11 @@
         "pull_request_url": {
           "type": "string",
           "format": "uri",
-          "description": "Reserved: URL of the pull or merge request the run opened or updated. Not emitted yet by any forge."
+          "description": "URL of the pull or merge request that carries the run's scaffold commit: the one it opened, or the open one it updated or found up to date. GitHub and GitLab only. Omitted for a dry run, a direct commit, a repository with nothing to commit, and an existing request the run could not identify."
         },
         "manifest_edits": {
           "type": "array",
-          "description": "Reserved: repos.yaml edits the run made or would make for this repository. Not emitted yet.",
+          "description": "repos.yaml edits of this repository's entry that the run made, or with --dry-run would make, in the order it made them: its trace_context and its first-install tracker default. Omitted when there are none, when the run stopped before writing repos.yaml, and always for Forgejo. Manifest-wide edits, such as the legacy tracker conversion and the forge-level fullsend_ref writeback, are not listed.",
           "items": { "$ref": "#/$defs/manifest_edit" }
         }
       }
@@ -135,10 +135,10 @@
         "path": {
           "type": "string",
           "minLength": 1,
-          "description": "repos.yaml path of the edit, in the syntax `fullsend repos set` accepts."
+          "description": "repos.yaml path of the edit, in the syntax `fullsend repos set` accepts: a config key of the entry, or the entry itself when the run created it from a glob entry."
         },
         "value": {
-          "description": "Value written at path."
+          "description": "Value written at path, as JSON. Never a secret value: trace_context holds public keys and names its secret."
         }
       }
     }

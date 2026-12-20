@@ -50,6 +50,80 @@ func CommitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.P
 		owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in)
 }
 
+// CommitResult is the outcome of CommitScaffoldFilesResult.
+type CommitResult struct {
+	// Direct is true when the files were committed directly to the default
+	// branch, as CommitScaffoldFiles reports.
+	Direct bool
+	// ProposalURL is the web URL of the pull or merge request that carries
+	// the files: the one the call opened, or the open one it updated or
+	// found up to date. It is empty for a direct commit, when the branch has
+	// no changes to propose, and when the open proposal could not be
+	// identified.
+	ProposalURL string
+}
+
+// CommitScaffoldFilesResult is CommitScaffoldFiles that also returns the
+// URL of the pull or merge request carrying the files. When a proposal
+// already exists, it lists the open proposals of the repository to find
+// it, a read CommitScaffoldFiles does not make.
+func CommitScaffoldFilesResult(ctx context.Context, client forge.Client, printer *ui.Printer,
+	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
+	files []forge.TreeFile, direct bool, in io.Reader) (CommitResult, error) {
+
+	var url string
+	ctx = context.WithValue(ctx, proposalURLKey{}, &url)
+	committed, err := CommitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in)
+	return CommitResult{Direct: committed, ProposalURL: url}, err
+}
+
+// proposalURLKey carries the destination of CommitScaffoldFilesResult's
+// proposal URL through the delivery paths, so that they keep their
+// signatures and CommitScaffoldFiles makes no extra forge reads.
+type proposalURLKey struct{}
+
+// proposalURLSink returns the proposal URL destination, or nil when the
+// caller did not ask for the URL.
+func proposalURLSink(ctx context.Context) *string {
+	sink, _ := ctx.Value(proposalURLKey{}).(*string)
+	return sink
+}
+
+// recordExistingProposalURL stores the URL of the open proposal from
+// headOwner/headRepo's headBranch into baseBranch of baseOwner/baseRepo,
+// when the caller asked for it. The URL is left empty when no single
+// proposal matches. A failed lookup is a warning: delivery succeeded.
+func recordExistingProposalURL(ctx context.Context, client forge.Client, printer *ui.Printer,
+	baseOwner, baseRepo, headOwner, headRepo, headBranch, baseBranch string) {
+
+	sink := proposalURLSink(ctx)
+	if sink == nil {
+		return
+	}
+	prs, err := client.ListRepoPullRequests(ctx, baseOwner, baseRepo)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("Could not look up the existing scaffold PR: %v", err))
+		return
+	}
+	headFullName := headOwner + "/" + headRepo
+	found := ""
+	for _, pr := range prs {
+		// Head is a bare branch name, so the head repository must match
+		// too: a same-named branch of an unrelated fork is another PR.
+		if pr.Head != headBranch || !strings.EqualFold(pr.HeadRepo, headFullName) {
+			continue
+		}
+		if pr.Base != "" && pr.Base != baseBranch {
+			continue
+		}
+		if found != "" {
+			return
+		}
+		found = pr.URL
+	}
+	*sink = found
+}
+
 // CommitFilesViaPR delivers files via a pull request on the given branch.
 // Uses a fixed branch name so re-runs update the same PR.
 func CommitFilesViaPR(ctx context.Context, client forge.Client, printer *ui.Printer,
@@ -478,9 +552,14 @@ func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pr
 		} else {
 			printer.StepDone("Scaffold branch and PR up to date")
 		}
+		recordExistingProposalURL(ctx, client, printer,
+			upstreamOwner, upstreamRepo, targetOwner, targetRepo, scaffoldBranch, defaultBranch)
 	} else {
 		printer.StepDone(fmt.Sprintf("Created PR #%d: %s", proposal.Number, proposal.URL))
 		printer.StepInfo("Merge the PR to apply these changes")
+		if sink := proposalURLSink(ctx); sink != nil {
+			*sink = proposal.URL
+		}
 	}
 	return false, nil
 }
