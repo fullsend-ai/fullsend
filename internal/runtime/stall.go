@@ -120,21 +120,22 @@ type stallWatchdog struct {
 // runs first so the stream reaches EOF on its own; cancel then releases the
 // client whatever the sweep did.
 //
-// The global-timeout path already sweeps too: run.go runs the same sweep as
+// The global-timeout path sweeps too: run.go runs the same sweep as
 // TerminateStrayProcesses when an iteration ends at its budget, before
 // extraction and regardless of --keep-sandbox (see docs/contributing/
-// runtime-implementation.md). What is unique to the stall path is that it
-// sweeps from the runtime layer, because run.go's runErr != nil branch
-// returns before that loop-level sweep would ever run.
+// runtime-implementation.md). The stall path sweeps here, at the kill, so the
+// agent stops spending at once and a runtime that reads the sandbox after
+// Wait (codex's child rollouts) reads it swept. run.go treats a stalled
+// iteration as timed out but skips its own sweep, since this one ran.
 //
 // Unlike ClearIterationArtifacts' sweep this one is not serialized against
 // the credential refreshers' writes (internal/cli/run.go's sandboxMu is not
 // reachable from here, and a kill path must not wait on a lock a wedged
 // upload may hold). The one writer a kill can truncate is refreshOIDCToken's
 // tar (reseedOpenAIAuth writes atomically), and that token lives five
-// minutes with no refresher left running once the run fails — so the file
-// is dead either way, under --keep-sandbox too. docs/cli/run.md tells
-// operators to re-seed credentials before reusing a kept sandbox.
+// minutes with no refresher left running once the run ends — so a kept
+// sandbox's file is dead either way. docs/cli/run.md tells operators to
+// re-seed credentials before reusing a kept sandbox.
 func stallKill(execFn sandboxExecFunc, sandboxName string, w io.Writer, cancel func()) func() {
 	return func() {
 		defer cancel()

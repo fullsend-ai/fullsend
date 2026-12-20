@@ -284,26 +284,27 @@ A silent stretch longer than `FULLSEND_STALL_TIMEOUT` is killed as stalled.
 
 After half of `FULLSEND_STALL_TIMEOUT` of stream silence the watchdog warns
 once. At `15m` the warning is `::warning::no agent events for 7m30s` in CI.
-After the full duration it kills the run in two steps:
+After the full duration it kills the agent in two steps:
 
 1. It ends the agent inside the sandbox with the TERM-then-KILL sweep that
    clears stray processes between iterations.
 2. It ends the local `openshell sandbox exec` client. That step alone
    signals nothing inside the sandbox.
 
-The budget-end path sweeps the sandbox too: the run loop runs the same sweep
-when an iteration ends at its budget, before extraction and regardless of
-`--keep-sandbox`. The stall path sweeps from the runtime layer instead,
-because the run loop's failure branch returns before that sweep runs. The run
-then fails with `agent stalled` and records `"stalled": true` in
-`metrics.json`.
+The run then treats the iteration as one that ran out of its budget (see
+[Budget and deadline](#budget-and-deadline)), except that it does not sweep
+the sandbox again. It extracts the output files, the transcripts and the
+repository, and runs `validation_loop` on them, so a result the agent wrote
+before it went silent can still pass. It does not retry the iteration. The
+run records `"stalled": true` in `metrics.json`. When no iteration validates,
+or the harness has no `validation_loop`, the run fails with `agent stalled`
+instead of the timeout error (see [How a run ends](#how-a-run-ends)).
 
 The between-iteration sweep waits for a host-side credential refresher to
 finish its write; the stall sweep does not. A sandbox kept with
 `--keep-sandbox` after a stall kill may hold a truncated `.gcp-oidc-token` on
-top of an expired one.
-The refreshers stop with the run and the token lives five minutes, so re-seed
-credentials before you reuse that sandbox.
+top of an expired one. The refreshers stop with the run and the token lives
+five minutes, so re-seed credentials before you reuse that sandbox.
 
 ### Choosing a value
 
@@ -379,7 +380,7 @@ depend on the process cwd.
 | `per_model_usage` | Per-model breakdown, present only when a runtime reports one (today: `pi` with the `Agent` tool enabled, `claude` when Claude Code's result carries `modelUsage`, and `codex` for an agent with registered sub-agent roles or a spawn in its stream). See below |
 | `fallback_from` | Models the run moved off, in the order tried, before `model` took over: models the Vertex project did not serve, and on `claude` any model Claude Code's own `--fallback-model` handling left, for example on overload (`claude` and `pi`; see [Claude Code](../runtimes/claude.md#models)). Absent when the first model ran |
 | `fallback_reasons` | Why the run moved off each `fallback_from` entry, at the same index: `not_served` when the runner retried because the Vertex project does not serve the model, `claude_code:<trigger>` when Claude Code switched models itself (its `model_fallback` trigger, for example `claude_code:last_resort`). Absent when the first model ran |
-| `stalled` | Present (`true`) only when the run was killed by the stall watchdog |
+| `stalled` | Present (`true`) only when the stall watchdog killed an iteration. The run still passes when that iteration's output validates |
 
 #### Per-model usage
 
@@ -646,8 +647,10 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 
 | Harness | Run fails when | Error |
 |---|---|---|
+| With `validation_loop` | No iteration validated and the last one stalled ([Stall watchdog](#stall-watchdog)) | `running agent (iteration <n>): agent stalled: no runtime events for <stall timeout> (FULLSEND_STALL_TIMEOUT)` |
 | With `validation_loop` | No iteration validated and the last one was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
 | With `validation_loop` | No iteration validated | `validation failed after N iteration(s)` |
+| Without `validation_loop` | The iteration stalled | `running agent (iteration <n>): agent stalled: no runtime events for <stall timeout> (FULLSEND_STALL_TIMEOUT)` |
 | Without `validation_loop` | The iteration was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
 | Without `validation_loop` | The agent exited non-zero, or exited 0 with an error reported in its transcript | `agent failed with exit code <code>` |
 

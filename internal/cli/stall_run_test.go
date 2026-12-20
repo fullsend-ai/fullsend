@@ -73,6 +73,52 @@ func useStallRunStub(t *testing.T) {
 	t.Cleanup(func() { sandbox.RetrySleepFn = orig })
 }
 
+// runStalledAgent drives a run that stalls through runAgent, with a 300ms
+// stall timeout. harness is appended to the harness file and files are
+// written under the fullsend dir, a .sh file as executable. It returns the
+// console output and the run directory with the run's error.
+func runStalledAgent(t *testing.T, harness string, files map[string]string) (string, string, error) {
+	t.Helper()
+	useStallRunStub(t)
+	// minStallTimeout and sandbox.RetrySleepFn (in the stub) are package
+	// state that the caller's test changes and its cleanups restore. That is
+	// safe only while the test is not parallel: Go finishes the sequential
+	// tests, cleanups included, before it resumes the parallel ones, so
+	// TestRunStallTimeout reads the restored floor. Do not add t.Parallel():
+	// the t.Setenv calls here and in the stub panic if anyone does.
+	origFloor := minStallTimeout
+	minStallTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { minStallTimeout = origFloor })
+	t.Setenv(envStallTimeout, "300ms")
+
+	dir := t.TempDir()
+	writePolicyFixture(t, dir)
+	all := map[string]string{
+		"agents/code.md":    "You are a coding agent.",
+		"config.yaml":       "agents:\n  - harness/code.yaml\n",
+		"harness/code.yaml": "agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\n" + harness,
+	}
+	for path, content := range files {
+		all[path] = content
+	}
+	for path, content := range all {
+		file := filepath.Join(dir, path)
+		mode := os.FileMode(0o644)
+		if strings.HasSuffix(path, ".sh") {
+			mode = 0o755
+		}
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
+		require.NoError(t, os.WriteFile(file, []byte(content), mode))
+	}
+	outputBase := t.TempDir()
+
+	var out strings.Builder
+	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), fakeSandboxBinary(t),
+		nil, false, "", "", "", resolveFlags{maxDepth: 10, maxResources: 50},
+		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+	return out.String(), filepath.Join(outputBase, mustRunDir(t, outputBase)), err
+}
+
 // TestRunAgent_StalledRunKeepsItsArtifactsAndIsMarked drives a stalled run
 // through runAgent. The watchdog, the stalled metric and the extraction have
 // unit tests of their own; this is the one that shows runAgent wires them
@@ -83,40 +129,11 @@ func TestRunAgent_StalledRunKeepsItsArtifactsAndIsMarked(t *testing.T) {
 	if testing.Short() {
 		t.Skip("drives the whole runAgent loop through a subprocess stub")
 	}
-	useStallRunStub(t)
-	// minStallTimeout and sandbox.RetrySleepFn (in the stub) are package
-	// state that this test changes and its cleanups restore. That is safe
-	// only while the test is not parallel: Go finishes the sequential tests,
-	// cleanups included, before it resumes the parallel ones, so
-	// TestRunStallTimeout reads the restored floor. Do not add t.Parallel():
-	// the t.Setenv calls here and in the stub panic if anyone does.
-	origFloor := minStallTimeout
-	minStallTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { minStallTimeout = origFloor })
-	t.Setenv(envStallTimeout, "300ms")
+	out, runDir, err := runStalledAgent(t, "", nil)
 
-	dir := t.TempDir()
-	writePolicyFixture(t, dir)
-	for path, content := range map[string]string{
-		"agents/code.md":    "You are a coding agent.",
-		"config.yaml":       "agents:\n  - harness/code.yaml\n",
-		"harness/code.yaml": "agent: agents/code.md\nrole: test\npolicy: policies/base.yaml\n",
-	} {
-		file := filepath.Join(dir, path)
-		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o755))
-		require.NoError(t, os.WriteFile(file, []byte(content), 0o644))
-	}
-	outputBase := t.TempDir()
+	require.ErrorIs(t, err, agentruntime.ErrStalled, "run output:\n%s", out)
+	assert.Contains(t, out, "terminated as stalled (FULLSEND_STALL_TIMEOUT, 0 disables)")
 
-	var out strings.Builder
-	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), fakeSandboxBinary(t),
-		nil, false, "", "", "", resolveFlags{maxDepth: 10, maxResources: 50},
-		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
-
-	require.ErrorIs(t, err, agentruntime.ErrStalled, "run output:\n%s", out.String())
-	assert.Contains(t, out.String(), "terminated as stalled (FULLSEND_STALL_TIMEOUT, 0 disables)")
-
-	runDir := filepath.Join(outputBase, mustRunDir(t, outputBase))
 	raw, readErr := os.ReadFile(filepath.Join(runDir, metricsFile))
 	require.NoError(t, readErr)
 	var metrics aggregateMetrics
@@ -124,6 +141,33 @@ func TestRunAgent_StalledRunKeepsItsArtifactsAndIsMarked(t *testing.T) {
 	assert.True(t, metrics.Stalled, "metrics.json must record the stall: %s", raw)
 
 	extracted, readErr := os.ReadFile(filepath.Join(runDir, "iteration-1", "output", "result.json"))
-	require.NoError(t, readErr, "a stalled iteration's output files must be extracted; run output:\n%s", out.String())
+	require.NoError(t, readErr, "a stalled iteration's output files must be extracted; run output:\n%s", out)
 	assert.Equal(t, "partial\n", string(extracted))
+}
+
+// TestRunAgent_StalledIterationIsValidated: a stall ends the iteration the
+// way its budget does. The repository is extracted and the validation script
+// runs on what the agent left, so a result written before the agent went
+// silent can still pass; the iteration is not retried, and output that fails
+// validation leaves the run failing as stalled, not as timed out.
+func TestRunAgent_StalledIterationIsValidated(t *testing.T) {
+	if testing.Short() {
+		t.Skip("drives the whole runAgent loop through a subprocess stub")
+	}
+	marker := filepath.Join(t.TempDir(), "validated")
+	out, _, err := runStalledAgent(t,
+		"validation_loop:\n  script: scripts/validate.sh\n  max_iterations: 2\n",
+		map[string]string{"scripts/validate.sh": "#!/bin/sh\necho \"$TARGET_REPO_DIR\" >> " + shellQuoteForTest(marker) + "\nexit 1\n"})
+
+	require.ErrorIs(t, err, agentruntime.ErrStalled, "run output:\n%s", out)
+	assert.Contains(t, out, "Target repo extracted")
+	assert.Contains(t, out, "Validation failed")
+	assert.Contains(t, out, "Agent stalled — not retrying")
+	assert.NotContains(t, out, "Iteration 2 of 2", "a stalled iteration is not retried")
+	assert.NotContains(t, out, "Agent timed out")
+
+	ran, readErr := os.ReadFile(marker)
+	require.NoError(t, readErr, "the validation script must have run; run output:\n%s", out)
+	assert.NotEqual(t, "\n", strings.SplitAfter(string(ran), "\n")[0],
+		"the inline validation must get the extracted repository")
 }
