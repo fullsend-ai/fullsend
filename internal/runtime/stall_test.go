@@ -703,12 +703,13 @@ func TestClaudeRuntime_Run_FallbackAttemptHasItsOwnWatchdog(t *testing.T) {
 // TestParseCodexStream_ProgressLinesResetTheSilenceClock: codex item.started
 // and item.updated lines map to no AgentEvent, but they are well-formed
 // stream lines, so they must feed the watchdog — the same rule as pi and
-// Claude, that any stream activity is liveness. (These lines bracket or
-// annotate work rather than stream a command's output: codex writes nothing
-// between a command's item.started and item.completed, and its polls of a
-// running command are invisible, so a codex command is one silent stretch
-// and one longer than the stall timeout is killed. The runner's codex floor
-// keeps that timeout above one poll — see parseCodexStreamLines.)
+// Claude, that any stream activity is liveness. (Neither streams a command's
+// output: item.updated carries a plan update, a todo_list item, and codex
+// writes nothing between a command's item.started and item.completed. Its
+// polls of a running command are invisible too, so a codex command is one
+// silent stretch and one longer than the stall timeout is killed. The
+// runner's codex floor keeps that timeout above one poll — see
+// parseCodexStreamLines.)
 func TestParseCodexStream_ProgressLinesResetTheSilenceClock(t *testing.T) {
 	w := startStallWatchdogTo(io.Discard, time.Hour, ui.New(io.Discard), func() {})
 	require.NotNil(t, w)
@@ -719,8 +720,8 @@ func TestParseCodexStream_ProgressLinesResetTheSilenceClock(t *testing.T) {
 	onLine := func() { lines++; w.note() }
 
 	time.Sleep(2 * time.Millisecond)
-	input := `{"type":"item.started","item":{"type":"command_execution"}}` + "\n" +
-		`{"type":"item.updated","item":{"type":"command_execution"}}` + "\n" +
+	input := `{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"make test","status":"in_progress"}}` + "\n" +
+		`{"type":"item.updated","item":{"id":"item_2","type":"todo_list","items":[{"text":"run tests","completed":false}]}}` + "\n" +
 		"not json\n" +
 		"\n"
 	_, err := parseCodexStreamLines(strings.NewReader(input),

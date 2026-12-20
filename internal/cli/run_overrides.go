@@ -140,10 +140,11 @@ func resolveRunOverrides(flags runOverrideFlags, getenv func(string) string, run
 // a healthy run. Streaming tool output counts as liveness (every well-formed
 // stream line resets the clock), so only genuinely silent stretches matter.
 // On Claude a quiet foreground command is bounded by Claude Code's bash
-// ceiling: BASH_MAX_TIMEOUT_MS defaults to 600000ms and the model routinely
-// requests the full ceiling for test suites, so a value above 10m clears it.
-// Claude without --include-partial-messages has other silent stretches (a
-// long thinking block, a large Write tool_use) that are not measured.
+// ceiling: BASH_MAX_TIMEOUT_MS defaults to 600000ms and the model can request
+// the whole ceiling for a test suite, so a value above 10m clears it. That
+// ceiling does not bound Claude's own silent stretches: without
+// --include-partial-messages a long thinking block or a large Write tool_use
+// arrives as one line once generated, and those are not measured.
 // Nothing bounds the other runtimes the same way: pi's bash tool has no
 // default timeout and writes a tool_execution_update only when output
 // arrives, codex writes nothing while a command runs (parseCodexStreamLines),
