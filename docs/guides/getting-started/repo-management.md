@@ -175,6 +175,12 @@ rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
 
+For automatic re-review after a fix push to a same-repo draft, use the
+`{app-set}-coder` slug for your custom app set's coder App. If a standalone
+mint serves the coder role under a different login, the push starts a
+review only if the login matches another
+[recognized coder identity](../../agents/review.md#commands).
+
 #### Reusable workflow source
 
 `github.fullsend_repo` names the GitHub repository (`owner/repo`) that
@@ -556,6 +562,19 @@ blocks, the `# Source manifest:` comment line, adoption details, the pre-write
 safety gate and read-only manifests, see
 [`fullsend repos` — Managed configuration](../../cli/repos.md#managed-configuration).
 
+### Migrating legacy `tracker` settings
+
+If a managed `config:` layer in `repos.yaml` still sets the legacy `tracker`
+block, `fullsend repos migrate-tracker` previews its replacement by
+`connections` and `entity_sources`, and `--write` applies it. Deploy the
+compatible Fullsend and agent versions listed under
+[Prerequisites](../../cli/repos.md#prerequisites) before you use `--write`. See
+[`fullsend repos migrate-tracker`](../../cli/repos.md#repos-migrate-tracker).
+Until you migrate, each `fullsend` command that loads such a layer, a preset,
+or a repository's `.fullsend/config.yaml` warns on stderr. The warning names
+the layer and the next step. See
+[Deprecation warnings](../../reference/config-reference.md#legacy-tracker-translation).
+
 ### Editing the manifest from the command line
 
 `fullsend repos set <path> <value>` edits any field in `repos.yaml`
@@ -650,7 +669,8 @@ Install runs in two phases:
 > **Note:** When your token does not have direct push access to a target
 > repository, the install command creates a fork and submits the scaffold
 > PR from the fork. To avoid fork-based delivery, ensure you have write
-> (or admin) access to the target repositories before running install.
+> (or admin) access to the target repositories before running install
+> (on GitLab, Developer access or higher on the project).
 > GitHub App installation tokens never fork: they push a branch and open the
 > scaffold PR in the target repository. Install the App on each target
 > repository with Contents, Pull requests and Workflows read and write
@@ -832,6 +852,11 @@ Status also warns when every `gitlab.control_runner_tags` entry is also in
 `gitlab.agent_runner_tags`. The warning appears in `warnings` in `--json`
 output and adds no drift. See
 [GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
+Status also warns when `gitlab.agent_runner_tags` is set but
+`gitlab.control_runner_tags` is not and a project has no runner that accepts
+untagged jobs, because control-plane jobs then render untagged and never
+start. See
+[GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset).
 
 Use `--json` for machine-readable output:
 
@@ -1090,6 +1115,13 @@ Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
 
+The reusable dispatch workflow controls draft review for both `pull_request`
+and legacy `pull_request_target` events. Once the workflow pin includes the
+draft gate, opening or pushing to a same-repo draft does not start a review
+by default, even if the shim still uses `pull_request_target`. To start a
+review, mark the PR ready, add `fs:review:ready`, or comment `/fs-review`.
+The fix agent's pushes can still trigger re-review on a draft.
+
 ### Fork pull requests
 
 On GitHub, `fullsend repos install` adds a second managed workflow,
@@ -1112,11 +1144,11 @@ What it does:
 
    | Event | Runs | Who must be authorized |
    |---|---|---|
-   | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
+   | Opened, pushed to, marked ready | Review (not when the PR is a draft when the shim looks it up) | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
 For any other fork PR, such as an outside contributor's, someone with
-triage access or higher comments `/fs-review`. The `ready-for-review`
+triage access or higher comments `/fs-review`. The `fs:review:ready`
 label does not start a fork PR review: nothing GitHub records ties a
 label to the commit it was added on.
 

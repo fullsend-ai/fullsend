@@ -11,7 +11,8 @@ put `RUNNER_TAG` (default `fullsend-gitlab-runner`) in
 dispatcher) only call APIs, but the executor's prepare stage runs the full
 sandbox setup for every job it receives: Podman storage prune, secret store
 probe, runner image pull, and a per-job OpenShell gateway with image
-provenance checks, including unauthenticated GitHub API lookups (#10196).
+provenance checks, which can need unauthenticated GitHub API lookups (cached
+after the first successful check; see "When version resolution fails" below).
 Control jobs on these runners therefore run slower, can fail, and hold job
 slots that agent jobs from other projects wait for. Send control jobs to a
 general-purpose shared runner or a separate lightweight control fleet. See
@@ -36,8 +37,8 @@ Each runner VM runs:
   cannot fill with superseded job layers (#7663). In-flight `runner-*` /
   `openshell-*` containers are never stopped; the warm-cache runner and
   supervisor images listed in `~/.config/fullsend-gitlab-runner/keep-images`
-  are never removed, and recently used runner images are kept for the next
-  job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
+  are never removed, and recently used runner and sandbox images are kept
+  for the next job unless the disk is low (see [Disk / image prune](#disk--image-prune)).
 - **OpenShell gateway** — started per job in `prepare.sh`, torn down in
   `cleanup.sh`. The VM does **not** keep a long-lived `systemd --user`
   gateway: that accumulated a stale profile registry, a baked-in OpenShell
@@ -402,7 +403,10 @@ the checked-out ref and keeps its registration:
   the value to `os-update.sh` and warns. Release
   the runner first (see
   [Daily Fedora package updates](#daily-fedora-package-updates)), then
-  re-run.
+  re-run;
+- the SELinux labels on `~/builds` and `~/cache`, set once instead of `:z`
+  per job (see [SELinux labels on the builds and cache
+  trees](#selinux-labels-on-the-builds-and-cache-trees)).
 
 Upgrade one VM at a time so the rest of the fleet keeps taking jobs:
 
@@ -524,7 +528,11 @@ pre-pulls a warm cache; it does not choose the job image.
    Git tag `vX.Y.Z` must resolve to the same commit; for any other
    reference, the commit must be on `main` (fork commits are served under
    the parent repository's URLs, so this check is what ties the commit to
-   Fullsend).
+   Fullsend). Successful checks are cached under
+   `~/.local/state/fullsend/` (release tags per version and commit for
+   24 hours, commits on `main` indefinitely), so later jobs with the same
+   image skip the unauthenticated, rate-limited GitHub API call. A tag that
+   resolves to another commit is never cached.
 3. Verifies that the pulled image is one Fullsend published for that
    commit: at least one of the digests podman recorded for the pulled image
    must be held by `ghcr.io/fullsend-ai/fullsend-runner` (only Fullsend's
@@ -534,7 +542,11 @@ pre-pulls a warm cache; it does not choose the job image.
    another build. Without this check, an image could name any real commit,
    including one with an older OpenShell pin, and so steer the host to an
    older version. This check needs `ghcr.io` (token and manifest
-   endpoints) during job preparation, and runs on every job.
+   endpoints) during job preparation. A success is cached by the image's
+   content digest (see "When version resolution fails" below), so only the
+   first job that uses an image asks the registry; the commit checks in step 2
+   still run on every job. A registry lookup that fails is reported as
+   retryable, not as an untrusted image, and is never cached.
 4. Reads `OPENSHELL_VERSION` and `OPENSHELL_SHA` from
    `.github/scripts/openshell-version.sh` at that exact commit.
 5. Requires the image's own `openshell --version` (run hardened like the job
@@ -571,13 +583,24 @@ keeps its current OpenShell version and gateway config.
   `main`. Use the release-tagged image, or an image built from `main`
   (a `:latest` image tagged from a commit outside `main` fails here too;
   use its `X.Y.Z` tag).
-- `could not resolve`, `could not compare`, `could not fetch`, `could not get
+- `a lookup on GitHub or ghcr.io failed ... retry the job`, together with
+  `could not resolve`, `could not compare`, `could not fetch`, `could not get
   a GHCR pull token`, `GHCR returned no pull token`, or `could not verify
   that job image`: the VM could not reach `api.github.com`,
   `raw.githubusercontent.com`, or `ghcr.io`
-  (outage, rate limit, or egress policy). Retry the job; no VM change is
-  needed. Commits on `main` that were verified once are cached under
+  (outage, rate limit, or egress policy). The preceding `GitHub request ...
+  failed:` line gives the cause: curl's network error, the HTTP status, or
+  `GitHub API rate limit exceeded` with `x-ratelimit-remaining` and the reset
+  time. Network errors, HTTP 408/5xx answers, and rate limits that reset
+  within 60 seconds, are retried before the job fails; the waits between
+  attempts add up to at most 60 seconds. Retry the job; no VM change is needed.
+  Verified release tags and commits on `main` are cached under
+  `~/.local/state/fullsend/verified-release-tags` and
   `~/.local/state/fullsend/verified-revisions` to avoid repeat API calls.
+  Images verified once (the GHCR digest lookup and the pin fetched at their
+  commit) are cached by content digest under
+  `~/.local/state/fullsend/verified-image-pins`, so a job that reuses an
+  image skips those requests. Only successes are cached.
 - `reports OpenShell X, but the Fullsend commit it was built from pins Y`:
   the image's CLI does not match its source commit. Rebuild the image.
 - `pins OpenShell X, but this runner supports OpenShell 0.1.0 or newer`: the
@@ -644,27 +667,36 @@ No VM resume is needed when Fullsend publishes a release or bumps OpenShell.
 
 - `create-openshift-vm.sh` — end-to-end VM creation on OpenShift + runner registration + setup
 - `delete-openshift-vm.sh` — drain in-flight jobs, then OpenShift VM teardown + runner deregistration
+- `virtctl-check-runner-vms-drained.sh` — print `✓` or `x` for each
+  OpenShift runner VM
+- `virtctl-diagnose-podman-secret-store.sh` — gather a diagnostic bundle for
+  drained OpenShift runner VMs
+- `virtctl-repair-podman-secret-store.sh` — repair one confirmed-broken
+  Podman secret store on an OpenShift runner VM
 - `create-gcp-vm.sh` — end-to-end VM creation on GCE + runner registration + setup
 - `delete-gcp-vm.sh` — drain in-flight jobs, then GCE VM teardown + runner deregistration
 - `setup.sh` — standalone VM configuration (called by create-openshift-vm.sh / create-gcp-vm.sh). Idempotent and safe to re-run in place as a debug convenience; recreation is the compliance path (see #7257). Re-running it on an already-provisioned VM also installs/refreshes the Podman prune timer and the daily package update timer, and converges the executor timeouts and a leftover drain `shutdown_timeout` (see [Upgrading an existing fleet](#upgrading-an-existing-fleet)).
 - `setup_test.sh` — unit tests for setup.sh idempotency hygiene (backup, executor path and timeout reconciliation and verification, executor version marker, gateway seed skip, Fedora repo repair)
 - `create-openshift-vm_test.sh` — end-to-end tests for create-openshift-vm.sh against stubbed `oc`/`virtctl`/GitLab API (shared-token path, cloud-init package repair, `--resume`)
 - `create-gcp-vm_test.sh` — end-to-end tests for create-gcp-vm.sh against stubbed `gcloud`/GitLab API (fresh create, `--resume` disk growth, service-user detection, both registration modes)
-- `podman-prune.sh` — reclaims unused rootless Podman containers and images; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
-- `podman-prune_test.sh` — unit tests for the prune script and timer install
+- `podman-prune.sh` — reclaims unused rootless Podman containers and images, and abandoned image-pull staging directories; installed as a user systemd timer by setup.sh and invoked from prepare/cleanup
+- `podman-prune_test.sh` — unit tests for the prune script (including abandoned-pull removal) and timer install
 - `os-update.sh` — applies Fedora package updates within the installed
   release without interrupting jobs; installed as a daily system timer by
   setup.sh (see [Daily Fedora package updates](#daily-fedora-package-updates))
 - `os-update_test.sh` — unit tests for the update script and timer install, and setup.sh's restore of a leftover drain `shutdown_timeout`
 - `grow-root-fs.sh` — grows the root partition and Btrfs filesystem to fill the disk and verifies capacity; run by create-gcp-vm.sh and used to repair existing GCE runners (see [GCE boot disk size and repair](#gce-boot-disk-size-and-repair))
 - `grow-root-fs_test.sh` — unit tests for grow-root-fs.sh (unexpanded, already-expanded, failed growth, unsupported layouts)
+- `health-check.sh` — read-only health check for every OpenShift runner VM: VM state, the on-VM probe and, with a GitLab token, runner status and recent runner system failures (see [Monitoring runner health](#monitoring-runner-health))
+- `health-probe.sh` — the read-only probe `health-check.sh` streams to each VM and runs with sudo
+- `health-check_test.sh` / `health-probe_test.sh` — unit tests for both against stubbed `oc`/`virtctl`/GitLab API and stubbed system commands
 - `gitlab-runner-version.sh` — central pin for the gitlab-runner version
 - `vm.yaml` — KubeVirt VirtualMachine template (OpenShift only)
 - `vm_test.sh` — tests that vm.yaml's `bootcmd` leaves Fedora repo files usable (HTTPS `baseurl=`) before cloud-init installs packages
 - `executor/job_id.sh` — shared helper resolving the trusted job ID
-- `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version)
+- `executor/prepare.sh` — custom executor prepare stage (logs the recorded fullsend executor version, reaps leftover OpenShell containers, prunes unused images, starts a per-job gateway matched to the job image's OpenShell version, records per-phase timings)
 - `executor/run.sh` — custom executor run stage
-- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, and records a complete teardown so the next prepare can skip its reap)
+- `executor/cleanup.sh` — custom executor cleanup stage (stops the gateway, wipes `~/.local/state/openshell/{gateway,tls}`, reaps sandboxes, records a complete teardown so the next prepare can skip its reap, and logs the job's [phase timings](#executor-phase-timings))
 - `executor/gateway.sh` — shared per-job gateway helpers sourced by prepare/cleanup
 
 ## Executor script layout
@@ -735,6 +767,187 @@ the scripts under `~/gitlab-runner-executor/`. The configured scripts must
 be executable and the build/cache directories writable by the runner user,
 or setup exits non-zero.
 
+## Monitoring runner health
+
+`health-check.sh` checks every runner VM without changing anything, so you
+can run it on a schedule and fix a runner before users hit it. It supports
+runners on OpenShift Virtualization. Run it from the repo root, with the
+same `oc` login you use for the other scripts. It also needs GNU `timeout` and `base64` (coreutils) on
+the machine that runs it, and stops with a configuration error if either is
+missing:
+
+```bash
+NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
+
+# Add GitLab's view of the runner. RUNNER_IDS is the shared runner's ID; leave
+# it out when each VM has its own registration.
+GL_TOKEN=glpat-xxx GITLAB_URL=https://gitlab.example.com RUNNER_IDS=42 \
+  NAMESPACE=my-ns hack/gitlab-runner-vm/health-check.sh
+```
+
+GCE runners are not supported yet, and `GCP_PROJECT` is refused with a
+configuration error. Connecting with `gcloud compute ssh` can add SSH keys to
+project or instance metadata, which a scheduled read-only check must not do;
+GCE support needs a connection that uses an existing key and a known host
+key instead.
+
+It prints one tab-separated line per check (`<target> <check> <status>
+<detail>`), a summary on stderr, and exits `1` when any check is `FAIL`
+(`WARN` and `SKIP` do not fail; `2` means a usage error). Alert on the exit
+code; the `FAIL` lines say which VM and what to do.
+
+| Check | Fails or warns when | Fix |
+|---|---|---|
+| `vm` | the VM is not running | start or recreate the VM |
+| `probe` | the probe could not run over SSH | check `virtctl ssh` to the VM |
+| `runner_user` | `gitlab-runner.service` has no `User=`, or names a user that does not exist (FAIL; the probe's other checks then skip) | re-run `setup.sh` |
+| `gitlab_runner` | gitlab-runner is not active (FAIL), or is drained by an OS update that is no longer running or has held it longer than `FULLSEND_HEALTH_HOLD_MAX_SEC` (FAIL); a drain stalled because gitlab-runner restarted after it began, which an `os-update.sh` from before the restart fix allows, warns, as does an update in progress | [Daily Fedora package updates](#daily-fedora-package-updates) |
+| `os_update` | an update unit failed or the timer is inactive (FAIL); the timer is not installed (WARN) | [Daily Fedora package updates](#daily-fedora-package-updates) |
+| `podman_prune` | the prune timer is inactive or its last run failed (WARN) | [Disk / image prune](#disk--image-prune) |
+| `disk` | free space on `/` is below `FULLSEND_HEALTH_DISK_WARN_GIB` (12, WARN) or `FULLSEND_HEALTH_DISK_FAIL_GIB` (5, FAIL) | [Disk / image prune](#disk--image-prune) |
+| `podman` | rootless Podman does not work as the runner user | re-run `setup.sh` |
+| `secret_store` | `secrets.json` or `filedriver/secretsdata.json` is empty, not valid JSON, not a JSON object, or not readable by the runner user (a bad read is retried twice first) | [Repairing the Podman secret store](#repairing-the-podman-secret-store) |
+| `executor_paths` | `config.toml` is missing, has more than one runner, is not a custom executor, or points at scripts the runner user cannot execute | [Repairing stale executor paths](#repairing-stale-executor-paths) |
+| `pull_tmp` | the runner user's abandoned Podman image pulls in `/var/tmp` (no file changed for an hour) use at least `FULLSEND_HEALTH_PULL_TMP_WARN_GIB` (2, WARN) | see [Abandoned image pulls](#abandoned-image-pulls) |
+| `leftovers` | `runner-*`, `openshell-*` or `fs-*` containers exist while no job runs, or are older than `FULLSEND_HEALTH_LEFTOVER_MAX_SEC` (a day) while one does (WARN) | `systemctl --user start fullsend-podman-prune.service` as the runner user |
+| `gitlab_verify` | `gitlab-runner verify` does not report the runner valid | check the registration in GitLab; recreate the VM if it was removed |
+| `gitlab_status` | GitLab reports the runner offline or stale (FAIL), or paused or never contacted (WARN) | unpause it after maintenance, or check the VMs |
+| `system_failures` | a job failed with `runner_system_failure` in the last `FULLSEND_HEALTH_JOB_WINDOW_MIN` minutes (60) | look at the linked job, then at that runner's `secret_store` and `executor_paths` |
+| `control_jobs` | at least `FULLSEND_HEALTH_CONTROL_WARN` (1) jobs outside the `agent` stage (polls, the dispatcher and other control jobs) ran on the runner in the last `FULLSEND_HEALTH_CONTROL_WINDOW_MIN` minutes (60, WARN); the detail lists each project with its job count and kinds, busiest first. GitLab lists only jobs from projects `GL_TOKEN`'s user can see, so use a token that can see every project using the runner | ask the project to set `gitlab.control_runner_tags` to a general-purpose runner tag in `repos.yaml`, keep `gitlab.agent_runner_tags` on this runner, and re-run `fullsend repos install`; see [GitLab runner tag overlap](../../docs/cli/repos.md#gitlab-runner-tag-overlap) |
+
+The probe never writes a Podman secret: it parses the two secret files
+instead of running the create/rm probe `prepare.sh` uses, so it is safe to
+run while jobs are running. It reads `config.toml` to find the executor
+paths but never prints the runner token. `GL_TOKEN` needs the
+`manage_runner` scope, which GitLab requires to read a runner (the
+`api` + `manage_runner` token the create and delete scripts use works), and
+access to the runner's projects: GitLab's runner jobs list does not include
+a job's failure reason, so `health-check.sh` reads it from each recent failed
+job (at most 20) and warns when it cannot. **Known limitation:** it reads
+failed jobs back to those created `FULLSEND_HEALTH_JOB_MAX_RUN_MIN` (360)
+minutes plus a day before the window. GitLab's one-day stuck timeout bounds
+only the `pending` state, so a job that starts long after it was created
+(held in `created` waiting on earlier stages, in `waiting_for_resource`, or a
+manual or delayed job) can fail unseen; a broken runner also fails the jobs
+created since, which the check does see. See the header of
+[`health-check.sh`](health-check.sh) for every variable.
+
+### Abandoned image pulls
+
+Podman stages each image pull in a `container_images*` directory under
+`/var/tmp`. When a pull is killed part-way, for example because the job
+was cancelled during prepare, the directory stays behind: about 2 GiB for
+the runner image. `podman-prune.sh` removes them once no file in them has
+changed for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes (see
+[Disk / image prune](#disk--image-prune)); Fedora's tmpfiles rule for them
+(`R! /var/tmp/container_images*`) runs only at boot. So if `pull_tmp` finds
+them, the prune is not removing them: the VM's `setup.sh` predates that
+step (re-run it per [Upgrading an existing fleet](#upgrading-an-existing-fleet)),
+or the prune timer is failing (see `podman_prune`).
+
+`pull_tmp` looks in the directory the runner user's Podman reports as its
+`ImageCopyTmpDir` (`/var/tmp` unless configured otherwise). It counts a
+directory as abandoned when it belongs to the runner user, is a real
+directory (not a symlink), and no file in it changed for an hour. The newest file decides, not the directory's own timestamp, because a
+long download of one layer adds no new files but keeps writing the one it
+downloads. To reclaim the space, run this as the runner user on the VM; it
+applies the same test, and leaves alone any directory it cannot fully check:
+
+```bash
+for d in /var/tmp/container_images*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
+  if ! recent=$(find "$d" -mmin -60 -print -quit); then
+    echo "skipping $d: could not check it" >&2
+    continue
+  fi
+  [ -z "$recent" ] && rm -rf -- "$d"
+done
+```
+
+## SELinux labels on the builds and cache trees
+
+`prepare.sh` bind-mounts `~/builds` and `~/cache` into the job container
+without `:z`. With `:z`, podman walked and relabelled the whole tree on every
+container start, about 2.2 s per job on a large builds tree (#10225).
+SELinux stays enforcing. Instead, `setup.sh` labels both trees
+`container_file_t:s0` once:
+
+- `label_job_dirs` in [`setup.sh`](setup.sh) resolves each root with
+  `realpath -m`, as `prepare.sh` does, so a `HOME` that is a symlink still
+  labels the paths the container mounts. When `semanage` is installed
+  (`policycoreutils-python-utils`), it adds a persistent file-context rule
+  for the resolved path at level `s0` and runs `restorecon -RF`. Without `semanage`, it
+  falls back to `chcon`. A full filesystem relabel undoes `chcon` labels, so
+  re-run `setup.sh` after one.
+- Job containers run with `--security-opt=label=level:s0`. Files they create
+  inherit `container_file_t` at level `s0`, so the next job can read them.
+  With the default per-container MCS level, they would carry that
+  job's categories instead.
+- The credentials mount (`:ro,z`) keeps `:z`. It is a small staging
+  directory, so relabelling it per job is cheap.
+
+Existing VMs converge when `setup.sh` is re-run per
+[Upgrading an existing fleet](#upgrading-an-existing-fleet). That re-run
+labels the trees and installs the `prepare.sh` without `:z`. The recursive
+relabel resets files left by earlier jobs. To check a VM:
+
+```bash
+ls -dZ ~/builds ~/cache   # expect ...:container_file_t:s0
+```
+
+## Executor phase timings
+
+GitLab reports everything from job pickup to cleanup as "running", so time
+the executor spends on its own work looks like a slow job or a long queue
+(#10220). The executor therefore logs how long each of its phases took.
+
+`cleanup.sh` prints one summary line per job, and writes the same line to the
+VM journal under the tag `fullsend-executor-timing`:
+
+```text
+fullsend-executor-timing job=4242 prune=0.4 pull=67.2 provenance=1.7 gateway=0.9 start=2.5 cleanup=13.1 image=ghcr.io/fullsend-ai/fullsend-runner:v1.2.3 cached=no
+```
+
+| Field | Meaning |
+|---|---|
+| `job` | GitLab job ID |
+| `prune` | `prepare.sh`: Podman storage prune before the pull |
+| `pull` | `prepare.sh`: `podman pull` of the job image, including a pull that failed or timed out |
+| `provenance` | `prepare.sh`: reading the job image's OpenShell version and verifying the image's Fullsend source commit and pin (see [OpenShell version per job](#openshell-version-per-job)) |
+| `gateway` | `prepare.sh`: installing OpenShell if the version differs, and starting the per-job gateway |
+| `start` | `prepare.sh`: creating and starting the job container |
+| `cleanup` | all of `cleanup.sh`, including the wait for the prune lock and the final prune |
+| `image` | the job image (characters outside an image reference are replaced with `_`) |
+| `cached` | `yes` if the job image was already in local storage before the pull. A moved tag can still fetch new layers. |
+
+Durations are wall-clock seconds to one decimal. A phase that did not run,
+because `prepare.sh` failed before it, is `-`. A failed provenance check counts
+its whole duration as `provenance`.
+
+`prepare.sh` saves its durations in
+`~/.local/state/gitlab-runner/timing-<job id>`, and `cleanup.sh` reads them
+back and removes the file. GitLab Runner shows `cleanup.sh` output only in
+its own log (at debug level), not in the job log. So `prepare.sh` also prints
+its phases to the job log as one `fullsend-executor-timing-prepare` line,
+also when the pull or a later phase fails.
+
+Both are best effort: a failed journal write or a missing timing file never
+fails a job stage.
+
+To read the lines on a VM, and to average each phase:
+
+```bash
+sudo journalctl -t fullsend-executor-timing --since today -o cat
+
+sudo journalctl -t fullsend-executor-timing --since today -o cat \
+  | awk '{ for (i = 2; i <= NF; i++) { split($i, kv, "=");
+             if (kv[1] != "job" && kv[2] ~ /^[0-9.]+$/) { sum[kv[1]] += kv[2]; n[kv[1]]++ } } }
+         END { for (k in sum) printf "%-10s avg=%.1fs n=%d\n", k, sum[k] / n[k], n[k] }'
+```
+
+To compare VMs in a hub, run the same command on each VM, or forward the
+`fullsend-executor-timing` tag to your log collector.
+
 ## Disk / image prune
 
 These VMs are long-lived. Without periodic reclaim, unused Podman images
@@ -745,29 +958,44 @@ accumulate until `podman pull` fails with `no space left on device`.
    pre-pulled `RUNNER_IMAGE` and OpenShell supervisor tag.
 2. Installs `~/.local/lib/fullsend/podman-prune.sh` and a user systemd
    timer (`fullsend-podman-prune.timer`, hourly, Nice=19) that skips
-   the run when a `runner-*`, `openshell-*`, or `openshell.managed` agent sandbox
-   container (`fs-*`) is in-flight.
+   container and image pruning when a `runner-*`, `openshell-*`, or
+   `openshell.managed` agent sandbox container (`fs-*`) is in-flight.
+   Abandoned image pulls are still removed (see below).
 3. Invokes the same helper from `prepare.sh` (before the job image pull)
    and `cleanup.sh` (after the job container is gone) so a busy runner
    still reclaims space between jobs. Both calls protect the job's own
    image (`CUSTOM_ENV_CI_JOB_IMAGE`) for that run.
 
-### Recently used runner images
+### Recently used Fullsend images
 
-Each runner image is about 2 GB. Projects usually pin a release image
-(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), which is not in the
-keep-file. If the prune removed it after every job, the next job on the
-VM would pull it again (#10202). So the prune keeps recently used runner
-images:
+Each runner image is about 2 GB and each sandbox image about 5 GB. Projects
+usually pin a release runner image
+(`ghcr.io/fullsend-ai/fullsend-runner:<version>`), and the OpenShell gateway
+pulls the matching sandbox image by digest
+(`ghcr.io/fullsend-ai/fullsend-sandbox@sha256:...` or
+`ghcr.io/fullsend-ai/fullsend-code@sha256:...`). Neither is in the
+keep-file. If the prune removed them after every job, the next job on the
+VM would pull them again (#10202), and a sandbox image pull alone can take
+longer than the sandbox ready timeout. So the prune keeps recently used
+images from these three repositories:
 
 - After the job image is pulled and its provenance is verified,
   `prepare.sh` records its last use in
-  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`. Only
-  images named `ghcr.io/fullsend-ai/fullsend-runner:<tag>` or
-  `ghcr.io/fullsend-ai/fullsend-runner@<digest>` are recorded and kept.
+  `~/.local/state/fullsend-gitlab-runner/image-last-used/<image ID>`.
+- `cleanup.sh` records the last use of the job's sandbox images the same
+  way. `fullsend run` has normally deleted its sandbox by then, so it reads
+  them from Podman's event log: the create events, since the job started,
+  of containers labeled `openshell.managed=true`. Any sandbox container
+  still present is included too.
+- Only images named `ghcr.io/fullsend-ai/fullsend-runner`,
+  `ghcr.io/fullsend-ai/fullsend-sandbox` or `ghcr.io/fullsend-ai/fullsend-code`
+  (by tag or digest) are recorded and kept. Only Fullsend's release
+  workflows push to these repositories. You can add repositories you trust
+  with `FULLSEND_PODMAN_RETAIN_EXTRA_REPOS` (see below).
 - The prune keeps the `FULLSEND_PODMAN_RETAIN_MAX` most recently used of
-  these images, as long as their last use is within
-  `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use records are deleted.
+  these images, runner and sandbox images counted together, as long as
+  their last use is within `FULLSEND_PODMAN_RETAIN_HOURS`. Older last-use
+  records are deleted.
 - If free space on `/` is still below `FULLSEND_PODMAN_LOW_DISK_KIB` after
   the other images are removed, the prune removes kept images least
   recently used first. It checks free space again after each removal and
@@ -780,6 +1008,36 @@ For such hubs, either pre-pull the releases in use and add them to the
 keep-file, or put a pull-through registry mirror in front of `ghcr.io`.
 Images pulled through a mirror under another name are not kept by the
 retention rule. List them in the keep-file instead.
+
+Some projects run their agents in their own sandbox image, for example a
+`fullsend-code` derivative with extra toolchains published to a private
+registry. By default the prune removes these after every job (#10364). To
+keep them like Fullsend's own images, list their repositories in
+`FULLSEND_PODMAN_RETAIN_EXTRA_REPOS`:
+
+- The value is a whitespace- or comma-separated list of exact image
+  repositories, such as `registry.example.com/team/image`. Each needs a
+  registry host (with a dot or a port, or `localhost`) and a path, with no
+  tag, digest or wildcard.
+- The executor scripts record, and the prune keeps, `<repo>:<tag>` and
+  `<repo>@<digest>` images from each listed repository.
+  Matching is exact: `registry.example.com/team/image` does not match
+  `registry.example.com/team/image-other` or `registry.example.com/team`.
+- Listed repositories share `FULLSEND_PODMAN_RETAIN_MAX` and
+  `FULLSEND_PODMAN_RETAIN_HOURS` with Fullsend's images, most recently used
+  first, and low-disk eviction still removes the least recently used image
+  first. The setting cannot raise disk use above those limits.
+- If any entry is malformed, a warning is logged and the whole setting is
+  ignored, so only Fullsend's images are kept. The job and the prune do not
+  fail.
+- An image referenced by a moving tag such as `:latest` is still checked
+  against its registry when the gateway pulls it, but unchanged layers are
+  not downloaded again.
+
+Listing a repository is a trust decision. The executor does not check the
+provenance of these images, so list only repositories you control or
+trust. Set the same value for the timer and the `gitlab-runner` service
+(see the table below).
 
 `prepare.sh` also bounds the job image pull with
 `FULLSEND_PODMAN_PULL_TIMEOUT_SECONDS`, 900 (15 minutes) by default. A pull
@@ -804,19 +1062,39 @@ that already uses the custom executor, `setup.sh` raises a
 non-integer value alone. Restart the `gitlab-runner` service afterwards so
 the runner reads the new value.
 
+Each run also removes abandoned image-pull staging directories,
+`container_images*` under Podman's image copy tmp dir (`/var/tmp` by
+default). A pull killed part-way, for example when a job is cancelled
+during prepare, leaves its directory behind: about 2 GiB for the runner
+image. Fedora's tmpfiles rule for them (`R! /var/tmp/container_images*`)
+runs only at boot, so on a VM that rarely reboots they fill the disk. The
+prune removes only the runner user's directories in which no file changed
+for `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` minutes, so a pull still
+downloading is kept. Values below 30 are raised to 30, longer than both the
+`prepare.sh` and the gateway pull timeouts, so a pull that has stalled
+without writing is not mistaken for an abandoned one. This step runs even when a job is in flight, since the
+age test, not the container state, is what keeps it safe.
+
 ### Configuration environment variables
 
-`podman-prune.sh` supports the following configuration environment variables:
+`podman-prune.sh` supports the following configuration environment variables.
+It runs in two environments: the hourly `fullsend-podman-prune.service` user
+unit, and `prepare.sh` and `cleanup.sh` under the `gitlab-runner` service. To
+apply an override to every run, set it in both, for example with a drop-in
+for the user unit and in the `gitlab-runner` service's environment.
 
 | Variable | Default | Description |
 |---|---|---|
 | `FULLSEND_PODMAN_LOW_DISK_KIB` | `10485760` (10 GiB) | Available disk space threshold on `/` in KiB. When free space drops below this threshold, the script bypasses the grace window and prunes stopped containers immediately with `until=0s`. Setting this to `0` or empty (`""`) disables low-disk checking; non-numeric values fall back cleanly to disabled. |
 | `FULLSEND_PODMAN_PRUNE_UNTIL` | `30m` | Grace period duration filter passed to `podman container prune --filter until=<val>`. Reclaims containers stopped for longer than this duration during normal runs. |
 | `FULLSEND_PODMAN_KEEP_IMAGES` | `~/.config/fullsend-gitlab-runner/keep-images` | Path to the file containing image references and digests protected from being removed during prune runs. |
+| `FULLSEND_PODMAN_PULL_TMP_MAX_AGE_MIN` | `60` | Minutes without a change to any file in a `container_images*` pull staging directory before the prune removes it as abandoned. Values below 30 are raised to 30. Must be a positive integer; any other value skips abandoned-pull removal for that run. |
+| `FULLSEND_PODMAN_PULL_TMP_DIR` | (from `podman info`) | Directory that holds the pull staging directories. Defaults to Podman's `ImageCopyTmpDir`, then `/var/tmp`. Resolved with `realpath` before it is scanned. |
 | `FULLSEND_PODMAN_PRUNE_EXTRA_KEEP` | (empty) | Space- or newline-separated list of additional image references or digests to protect from pruning for the current run (e.g. injected dynamically by `prepare.sh`). |
-| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner images used within this many hours (see [Recently used runner images](#recently-used-runner-images)). `0` disables retention, and so does a non-numeric value. |
-| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner images, the most recently used first. `0` disables retention, and so does a non-numeric value. |
-| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
+| `FULLSEND_PODMAN_RETAIN_HOURS` | `24` | Keep official runner and sandbox images used within this many hours (see [Recently used Fullsend images](#recently-used-fullsend-images)). `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_MAX` | `4` | Keep at most this many recently used runner and sandbox images together, the most recently used first. `0` disables retention, and so does a non-numeric value. |
+| `FULLSEND_PODMAN_RETAIN_EXTRA_REPOS` | (empty) | Whitespace- or comma-separated list of exact image repositories (for example `registry.example.com/team/image`) whose recently used images are recorded and kept like Fullsend's, within the same `FULLSEND_PODMAN_RETAIN_MAX` and `FULLSEND_PODMAN_RETAIN_HOURS`. A malformed entry makes the whole setting ignored, with a warning. These images are not provenance-checked, so list only repositories you control or trust (see [Recently used Fullsend images](#recently-used-fullsend-images)). Set the same value for the timer and the executor scripts. |
+| `FULLSEND_PODMAN_IMAGE_LAST_USED_DIR` | `~/.local/state/fullsend-gitlab-runner/image-last-used` | Directory of last-use records, one file per image ID. `prepare.sh` writes them for runner images and `cleanup.sh` for the job's sandbox images; the prune reads and deletes them. Set the same value for the timer and the executor scripts. |
 
 The pull timeout applies to `prepare.sh` only:
 
@@ -842,95 +1120,126 @@ systemctl --user start fullsend-podman-prune.service
 
 ## Repairing the Podman secret store
 
-OpenShell creates a Podman secret for every sandbox. Podman keeps its
-secret index in `secrets/secrets.json` and the secret data in
-`secrets/filedriver/secretsdata.json`, both under the storage root. If either
-file is empty or otherwise unreadable, secret commands fail with
-`unexpected end of JSON input`. An unreadable `secrets.json` breaks every
-`podman secret` command, including `podman secret ls`. An unreadable
-`secretsdata.json` breaks only `podman secret create` (the error is prefixed
-`creating secret <name>:`) while `podman secret ls` still succeeds. Either
-way every sandbox creation fails with
-`creating secret openshell-resolver-<uuid>: unexpected end of JSON input`,
-while jobs that never create a sandbox still pass (#9675).
+OpenShell stores sandbox secrets in `secrets/secrets.json` and
+`secrets/filedriver/secretsdata.json` under the Podman storage root.
+`prepare.sh` tests the store before pulling the job image. An empty or invalid
+file causes sandbox jobs to fail during prepare with
+`unexpected end of JSON input`; jobs that do not create a sandbox may still
+pass. A broken `secrets.json` also breaks `podman secret ls`, while a broken
+`secretsdata.json` can leave listing functional but prevent secret creation
+(#9675).
 
-`prepare.sh` creates and removes a throwaway Podman secret before pulling the
-job image. If either step fails, the prepare stage exits with GitLab's
-system-failure code and logs
-`ERROR: Podman secret store is unusable on this runner VM`. GitLab then
-reports a runner system failure rather than a job script failure. The VM
-stays broken until it is repaired by hand:
+### OpenShift
 
-1. Drain the VM so no job is using Podman. First pause the runner in GitLab
-   (the runner's **Pause** toggle in the Admin or group/project CI/CD
-   settings, or `PUT /runners/:id` with `paused=true`) so it is not offered
-   new jobs. Pausing alone does not stop a job already assigned or running.
-   Then wait until both of these hold, checking again after a minute to
-   catch a job that was assigned just before the pause:
+Before either repair path, let an active `fullsend-os-update.service` finish;
+it can reboot the VM while the runner is held. If a failed update leaves the
+runner held, follow the `--resume` instructions in
+[Daily Fedora package updates](#daily-fedora-package-updates).
 
-   - No executor stage is running under gitlab-runner. A job still in its
-     prepare stage (image pull, gateway setup) has no container yet, so
-     this is the check that covers it:
+The `virtctl` scripts accept new VM host keys and store them separately from
+your regular SSH keys at `$XDG_CACHE_HOME/fullsend/virtctl-runner-vm/known_hosts`
+(or `$HOME/.cache/fullsend/virtctl-runner-vm/known_hosts` if
+`XDG_CACHE_HOME` is unset). Each key is pinned per VM with
+`HostKeyAlias=vm.<vm-name>.<namespace>`, not per forwarded address. If you
+recreate a VM with the same name, remove that alias's old key before
+connecting again:
 
-     ```bash
-     main_pid="$(systemctl show -p MainPID --value gitlab-runner)"
-     pgrep -P "${main_pid}" || echo "no executor stage running"
-     ```
+```bash
+VM_NAME=fullsend-gitlab-runner-01
+NAMESPACE=my-namespace
+known_hosts="${XDG_CACHE_HOME:-${HOME}/.cache}/fullsend/virtctl-runner-vm/known_hosts"
+ssh-keygen -R "vm.${VM_NAME}.${NAMESPACE}" -f "${known_hosts}"
+```
 
-   - As the runner user (`systemctl show -p User gitlab-runner`),
-     `podman ps --format '{{.Names}}'` lists no `runner-*` or `openshell-*`
-     container.
+Pause the shared runner in GitLab and wait for assigned jobs to finish. Check
+the pool, repeating after a minute until affected VMs show `✓`:
 
-   Then stop the runner with `sudo systemctl stop gitlab-runner`. This is a
-   stop of an idle, paused runner. To drain a busy runner gracefully instead
-   (SIGQUIT, raised `shutdown_timeout`, hold file), see
-   [Daily Fedora package updates](#daily-fedora-package-updates).
+```bash
+NAMESPACE=my-namespace ./virtctl-check-runner-vms-drained.sh
+```
 
-2. As the runner user, confirm the fault and find the files. Use the create
-   probe: `podman secret ls` alone passes when only `secretsdata.json` is
-   broken. Also check that the root disk is not full, since a write on a
-   full disk is one possible cause:
+`✓` means the VM has no executor process or `runner-*` / `openshell-*`
+container. `x` means it is busy or the remote check could not confirm it is
+drained. `? (unexpected SSH response)` means SSH returned output without a
+recognized drain marker. `? (host key changed ...)` means the VM's SSH host key
+no longer matches the saved one; if the VM was recreated, run the printed
+`ssh-keygen -R` command and check again. `? (SSH failed)` means the SSH command
+failed before returning a drain result.
 
-   ```bash
-   podman secret ls
-   printf x | podman secret create fullsend-secret-probe -
-   podman secret rm fullsend-secret-probe
-   secrets_dir="$(podman info --format '{{.Store.GraphRoot}}')/secrets"
-   ls -l "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"
-   df -h /
-   ```
+For an agent-review bundle, stop the target VM's runner service, then run:
 
-   If the create fails with `unexpected end of JSON input`, the secret store
-   is broken; a zero-byte file in the `ls -l` output is the likely culprit.
-   If the disk is full, free space first (see
-   [Disk / image prune](#disk--image-prune)).
+```bash
+NAMESPACE=my-namespace \
+  ./virtctl-diagnose-podman-secret-store.sh fullsend-gitlab-runner-01
+```
 
-3. Move the broken files aside. Podman creates new, empty ones on the next
-   secret command. Move both files so the index and the data stay
-   consistent. This discards every existing secret. The secrets OpenShell
-   creates are per sandbox, so nothing is needed from them once the VM is
-   drained.
+The bundle is written under `/tmp`; it includes file metadata and JSON status,
+never secret-store contents. This collector leaves the service stopped.
 
-   ```bash
-   stamp="$(date +%Y%m%d%H%M%S)"
-   for f in "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"; do
-     [ -e "${f}" ] && mv "${f}" "${f}.broken-${stamp}"
-   done
-   ```
+Each VM gets a `FINDING` classification: `CORRUPT`, `DISK_FULL`,
+`NOT_DRAINED`, `HEALTHY`, `SSH_FAILED`, or `REVIEW`. `DISK_FULL` is
+`yes` when a root or GraphRoot space or inode check is full, `unknown` when a
+check could not complete, and `no` only when every check succeeded. A store
+is reported `HEALTHY` only when `DISK_FULL=no` and the probe passes; if any
+capacity check is `unknown`, the finding is `REVIEW`.
 
-4. Check that secrets can be listed, created, and removed again, then
-   restart the runner:
+Repair one affected VM with:
 
-   ```bash
-   podman secret ls
-   printf x | podman secret create fullsend-secret-probe -
-   podman secret rm fullsend-secret-probe
-   sudo systemctl start gitlab-runner
-   ```
+```bash
+CONFIRM_RUNNER_PAUSED=yes \
+  NAMESPACE=my-namespace \
+  ./virtctl-repair-podman-secret-store.sh fullsend-gitlab-runner-01
+```
 
-   Then unpause the runner in GitLab.
+The VM name may instead be set in `VM_NAME`; the argument takes precedence.
 
-Keep the `.broken-*` copies until you know why the files were emptied.
+The script checks drain and disk state, stops `gitlab-runner`, and confirms
+corruption before moving the files to timestamped `.broken-*` backups. It
+tests the rebuilt store and restarts the service. Existing Podman secrets are
+not available from the rebuilt store. A healthy store is left in place; a
+failed post-repair check leaves the runner stopped.
+
+Set `CONFIRM_RUNNER_PAUSED=yes` only after pausing the runner in GitLab; the
+script cannot verify the pause state.
+
+### GCE
+
+The scripts above use `virtctl` and only target OpenShift VMs. For GCE, connect
+as the runner service user after pausing the shared runner and waiting for
+jobs to finish. Proceed only when `pgrep` finds no executor and Podman lists
+no `runner-*` / `openshell-*` containers. Recheck after a minute, then stop
+the service and check disk space. If the disk is full, free space first:
+
+```bash
+main_pid="$(systemctl show -p MainPID --value gitlab-runner)"
+pgrep -P "${main_pid}" || echo "no executor stage running"
+podman ps --format '{{.Names}}'
+sudo systemctl stop gitlab-runner
+df -h /
+podman secret ls
+printf x | podman secret create fullsend-secret-probe -
+podman secret rm fullsend-secret-probe
+```
+
+If the probe succeeds, run `sudo systemctl start gitlab-runner` and stop here.
+If it fails with `unexpected end of JSON input`, move both store files to
+timestamped `.broken-*` backups, then verify the store and start the service:
+
+```bash
+secrets_dir="$(podman info --format '{{.Store.GraphRoot}}')/secrets"
+stamp="$(date +%Y%m%d%H%M%S)"
+for f in "${secrets_dir}/secrets.json" "${secrets_dir}/filedriver/secretsdata.json"; do
+  [ -e "${f}" ] && mv "${f}" "${f}.broken-${stamp}"
+done
+podman secret ls
+printf x | podman secret create fullsend-secret-probe -
+podman secret rm fullsend-secret-probe
+sudo systemctl start gitlab-runner
+```
+
+Keep the `.broken-*` backups on the VM until you know why they were emptied.
+
+After all affected VMs are active, unpause the shared runner in GitLab.
 
 ## Daily Fedora package updates
 

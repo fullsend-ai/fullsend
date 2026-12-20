@@ -122,6 +122,7 @@ const (
 // Compile-time interface checks.
 var _ forge.Client = (*LiveClient)(nil)
 var _ forge.GitHubExtensions = (*LiveClient)(nil)
+var _ forge.IssueCloseReasoner = (*LiveClient)(nil)
 var _ forge.RateLimitReporter = (*LiveClient)(nil)
 var _ forge.APICallReporter = (*LiveClient)(nil)
 var _ forge.APIQuotaReporter = (*LiveClient)(nil)
@@ -337,8 +338,10 @@ type APIError struct {
 	Message    string
 	Errors     []APIErrorDetail
 	// RetryAfter is the wait the final response's Retry-After header
-	// asked for, uncapped. Zero when the header was absent or not a
-	// positive number of seconds.
+	// asked for, uncapped. Under WithoutRateLimitWait, when that header
+	// is absent and the primary quota is exhausted, it is instead the
+	// wait until the quota resets, capped at maxPrimaryResetWait. Zero
+	// otherwise, including on the give-up path after waited retries.
 	RetryAfter time.Duration
 	// cause is the context error that cut a rate-limit backoff short; it
 	// keeps errors.Is(err, context.DeadlineExceeded) working for callers
@@ -346,8 +349,9 @@ type APIError struct {
 	cause error
 }
 
-// RetryAfterFromError returns the Retry-After wait carried by an
-// APIError in err's chain. ok is false when err carries none.
+// RetryAfterFromError returns the RetryAfter wait carried by an
+// APIError in err's chain (see APIError.RetryAfter for where it comes
+// from). ok is false when err carries none.
 func RetryAfterFromError(err error) (d time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
@@ -709,6 +713,26 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 
 		delay := retryDelay(resp, attempt)
 		retryAfter := resp.Header.Get("Retry-After")
+
+		// The caller asked not to wait out rate limits: report the
+		// rejection now, whatever its Retry-After or reset time. An
+		// exhausted primary quota sends no Retry-After, so its reset
+		// wait goes in RetryAfter instead: a caller that paces its own
+		// retries must not send another request before the reset.
+		if forge.RateLimitWaitDisabled(ctx) &&
+			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			apiErr := &APIError{
+				StatusCode: resp.StatusCode,
+				Message: fmt.Sprintf("rate limit: not waiting to retry %s %s (Retry-After: %q)", method, path, retryAfter) +
+					c.rateBudgetSuffix(resp),
+			}
+			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			} else if resetWait, exhausted := primaryResetWait(resp, time.Now()); exhausted {
+				apiErr.RetryAfter = resetWait
+			}
+			return nil, apiErr
+		}
 
 		// An exhausted primary quota only recovers at X-RateLimit-Reset,
 		// so wait for that instead of spending the retries on short
@@ -1320,6 +1344,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1335,6 +1360,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
@@ -1563,7 +1589,7 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 
 	return c.retryOnRepoRace(ctx, path, func() error {
 		// Try to get existing file on the branch for its SHA.
-		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+branch, nil)
+		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+url.QueryEscape(branch), nil)
 		if err != nil {
 			return fmt.Errorf("check existing file on branch: %w", err)
 		}
@@ -1882,7 +1908,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	// the ref may not be materialized yet (async auto_init).
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2089,7 +2115,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	refPayload := map[string]string{
 		"sha": newCommit.SHA,
 	}
-	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, branch), refPayload)
+	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, escapePathSegments(branch)), refPayload)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
@@ -2137,7 +2163,7 @@ func (c *LiveClient) DeleteFiles(ctx context.Context, owner, repo, message strin
 func (c *LiveClient) deleteFilesOnce(ctx context.Context, owner, repo, branch, message string, paths []string) (int, error) {
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2695,7 +2721,7 @@ func (c *LiveClient) ListRepositoryFiles(ctx context.Context, owner, repo string
 	// 2. Get branch ref → commit SHA.
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2785,8 +2811,10 @@ func (c *LiveClient) DeleteFile(ctx context.Context, owner, repo, path, message 
 }
 
 // GetRef returns the commit SHA for the given ref path (e.g., "heads/main", "tags/v0").
+// Each segment of refPath is escaped: git allows "#" and "%" in a ref name,
+// and unescaped they would cut or break the request path.
 func (c *LiveClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, refPath))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, escapePathSegments(refPath)))
 	if err != nil {
 		return "", fmt.Errorf("get ref %s/%s@%s: %w", owner, repo, refPath, err)
 	}
@@ -2825,7 +2853,7 @@ func (c *LiveClient) GetBranchRef(ctx context.Context, owner, repo, branch strin
 // CompareCommits compares two commits and returns their relationship status:
 // "ahead" (head is ahead of base), "behind", "identical", or "diverged".
 func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head string) (string, error) {
-	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, base, head))
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, escapePathSegments(base), escapePathSegments(head)))
 	if err != nil {
 		return "", fmt.Errorf("compare commits %s/%s %s...%s: %w", owner, repo, base, head, err)
 	}
@@ -2867,7 +2895,7 @@ func (c *LiveClient) CreateBranch(ctx context.Context, owner, repo, branchName s
 	}
 
 	// Step 2: Get the SHA of the default branch.
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 	if err != nil {
 		return fmt.Errorf("get ref for default branch: %w", wrapForbidden(err))
 	}
@@ -2922,7 +2950,7 @@ func (c *LiveClient) DeleteBranch(ctx context.Context, owner, repo, branchName s
 // than 404, so that response is mapped to forge.ErrNotFound here; the
 // generic APIError.Unwrap 422 handling is deliberately left unchanged.
 func (c *LiveClient) DeleteRef(ctx context.Context, owner, repo, refPath string) error {
-	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, refPath)); err != nil {
+	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, escapePathSegments(refPath))); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity &&
 			strings.Contains(lowerAPIErrorText(apiErr), "reference does not exist") {
@@ -3407,11 +3435,17 @@ func (c *LiveClient) GetTokenScopes(ctx context.Context) ([]string, error) {
 
 // CreateRepoSecret creates or updates an encrypted repository secret.
 func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, value string) error {
+	_, err := c.CreateOrUpdateRepoSecret(ctx, owner, repo, name, value)
+	return err
+}
+
+// CreateOrUpdateRepoSecret reports whether GitHub created a repository secret.
+func (c *LiveClient) CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (bool, error) {
 	value = strings.TrimSpace(value)
 	// Step 1: Get the repo's public key for secret encryption.
 	keyResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo))
 	if err != nil {
-		return fmt.Errorf("get public key: %w", err)
+		return false, fmt.Errorf("get public key: %w", err)
 	}
 
 	var pubKey struct {
@@ -3419,13 +3453,13 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		Key   string `json:"key"`
 	}
 	if err := decodeJSON(keyResp, &pubKey); err != nil {
-		return fmt.Errorf("decode public key: %w", err)
+		return false, fmt.Errorf("decode public key: %w", err)
 	}
 
 	// Step 2: Decode the public key and encrypt the secret value.
 	keyBytes, err := base64.StdEncoding.DecodeString(pubKey.Key)
 	if err != nil {
-		return fmt.Errorf("decode public key base64: %w", err)
+		return false, fmt.Errorf("decode public key base64: %w", err)
 	}
 
 	var recipientKey [32]byte
@@ -3433,7 +3467,7 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 
 	encrypted, err := box.SealAnonymous(nil, []byte(value), &recipientKey, nil)
 	if err != nil {
-		return fmt.Errorf("encrypt secret: %w", err)
+		return false, fmt.Errorf("encrypt secret: %w", err)
 	}
 
 	// Step 3: Upload the encrypted secret. The key lookup above was a
@@ -3443,15 +3477,15 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		"key_id":          pubKey.KeyID,
 	}
 	if err := checkMutationGuard(ctx, fmt.Sprintf("create secret %s on %s/%s", name, owner, repo)); err != nil {
-		return err
+		return false, err
 	}
 
 	resp, err := c.put(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name), payload)
 	if err != nil {
-		return fmt.Errorf("create secret %s: %w", name, err)
+		return false, fmt.Errorf("create secret %s: %w", name, err)
 	}
 	resp.Body.Close()
-	return nil
+	return resp.StatusCode == http.StatusCreated, nil
 }
 
 // RepoSecretExists checks if a secret exists in a repository.
@@ -3475,11 +3509,24 @@ func (c *LiveClient) RepoSecretExists(ctx context.Context, owner, repo, name str
 // exists. GitHub encrypts secrets and masks them in logs, and they have no
 // branch-protection scoping, so an existing secret reports both controls.
 func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, name string) (forge.SecretProtection, error) {
-	exists, err := c.RepoSecretExists(ctx, owner, repo, name)
-	if err != nil || !exists {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name))
+	if isNotFound(err) {
+		return forge.SecretProtection{}, nil
+	}
+	if err != nil {
 		return forge.SecretProtection{}, err
 	}
-	return forge.SecretProtection{Exists: true, Masked: true, Protected: true}, nil
+	var metadata struct {
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return forge.SecretProtection{}, err
+	}
+	return forge.SecretProtection{
+		Exists: true, Masked: true, Protected: true,
+		CreatedAt: metadata.CreatedAt, UpdatedAt: metadata.UpdatedAt,
+	}, nil
 }
 
 // CreateOrUpdateRepoVariable creates or updates a repository Actions variable.
@@ -3738,7 +3785,8 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 }
 
 // DispatchWorkflow triggers a workflow_dispatch event on a workflow file.
-// GitHub returns 204 No Content on success (not 200 or 201).
+// GitHub answers 204 No Content, or 200 with the new run's details; both
+// mean it accepted the event.
 func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
 	dispatchInputs := make(map[string]string)
 	for k, v := range inputs {
@@ -3748,11 +3796,11 @@ func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflow
 		"ref":    ref,
 		"inputs": dispatchInputs,
 	}
-	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", owner, repo, workflowFile), payload)
+	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(workflowFile)), payload)
 	if err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
-	if err := checkStatus(resp, http.StatusNoContent); err != nil {
+	if err := checkStatus(resp, http.StatusNoContent, http.StatusOK); err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
 	resp.Body.Close()
@@ -3908,6 +3956,30 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
 	if err != nil {
 		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// CloseIssueWithReason closes an issue and sets its state_reason. An
+// unsupported reason is rejected before any request.
+func (c *LiveClient) CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error {
+	if !forge.ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed", "state_reason": reason})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil

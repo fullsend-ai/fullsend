@@ -358,11 +358,12 @@ func applyStaleVendoredPlan(files []forge.TreeFile, plan *staleVendoredPlan, dry
 // staleVendoredDriftConfig is the DriftConfig convergence renders callers with.
 func staleVendoredDriftConfig(d convergeDiscovery, cfg ConvergeConfig) DriftConfig {
 	return DriftConfig{
-		UpstreamRef:       cfg.UpstreamRef,
-		UpstreamTag:       cfg.UpstreamTag,
-		ReviewAppClientID: d.reviewClientID,
-		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
+		UpstreamRef:            cfg.UpstreamRef,
+		UpstreamTag:            cfg.UpstreamTag,
+		ReviewAppClientID:      d.reviewClientID,
+		AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
 	}
 }
 

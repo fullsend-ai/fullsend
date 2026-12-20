@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 func TestToNormalizedEvent_IssueNote(t *testing.T) {
@@ -945,6 +947,65 @@ func TestBuildChangeProposalState_ZeroProjectIDs(t *testing.T) {
 	_, err := p.buildChangeProposalState(context.Background(), event)
 	if err == nil {
 		t.Fatal("expected error for zero MRSource project ID")
+	}
+}
+
+// TestBuildChangeProposalState_UnreadableForkSource: a fork source project
+// the poller cannot read (404 or 403) still yields a fork state with an
+// empty head repo, while any other failure, a same-project MR, or a zero
+// project ID fails closed (#10539).
+func TestBuildChangeProposalState_UnreadableForkSource(t *testing.T) {
+	tests := []struct {
+		name      string
+		source    int
+		target    int
+		sourceErr error
+		wantFork  bool
+		wantErr   bool
+	}{
+		{name: "not found", source: 10, target: 20, sourceErr: fmt.Errorf("get project path for ID 10: %w", forge.ErrNotFound), wantFork: true},
+		{name: "forbidden", source: 10, target: 20, sourceErr: fmt.Errorf("get project path for ID 10: %w", forge.ErrForbidden), wantFork: true},
+		{name: "server error", source: 10, target: 20, sourceErr: errors.New("gitlab api: 502 Bad Gateway"), wantErr: true},
+		{name: "same project not found", source: 20, target: 20, sourceErr: forge.ErrNotFound, wantErr: true},
+		{name: "zero source", source: 0, target: 20, sourceErr: forge.ErrNotFound, wantErr: true},
+		{name: "zero target", source: 10, target: 0, sourceErr: forge.ErrNotFound, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mc := newMockClient()
+			mc.projectPaths[20] = "upstream/repo"
+			mc.projectPathErr[tt.source] = tt.sourceErr
+			p := newEventsPoller(mc)
+
+			cps, err := p.buildChangeProposalState(context.Background(), RoutableEvent{
+				Type:          "mr_note",
+				IID:           5,
+				MRSource:      tt.source,
+				MRTarget:      tt.target,
+				SourceBranch:  "feature-branch",
+				TargetBranch:  "main",
+				MRAuthorLogin: "dev-user",
+				HeadSHA:       "0123456789abcdef0123456789abcdef01234567",
+			})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("buildChangeProposalState = %+v, want error", cps)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cps.IsFork != tt.wantFork {
+				t.Errorf("IsFork = %v, want %v", cps.IsFork, tt.wantFork)
+			}
+			if cps.HeadRepo != "" {
+				t.Errorf("HeadRepo = %q, want empty for an unreadable source", cps.HeadRepo)
+			}
+			if cps.BaseRepo != "upstream/repo" || cps.HeadRef != "feature-branch" || cps.BaseRef != "main" || cps.AuthorID != "dev-user" {
+				t.Errorf("state = %+v, want the MR's base repo, refs and author", cps)
+			}
+		})
 	}
 }
 

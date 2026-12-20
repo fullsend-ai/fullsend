@@ -1,0 +1,419 @@
+# Deploys the public mint Worker only after the live STAGE behaviour suite
+# passes. Automatic runs use the default hostname; manual runs select a hostname.
+name: Deploy Mint
+
+on:
+  workflow_run:
+    workflows: [E2E Tests]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: Transitional hostname input; trusted code currently allows only the two supported mint domains.
+        required: true
+        type: string
+        default: pre-prod-mint.fullsend.sh
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_run' && 'pre-prod-mint.fullsend.sh' || inputs.domain }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy tested mint to Cloudflare
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.repository.full_name == github.repository &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Use prod for both hostnames. The pre-prod hostname is a temporary target
+    # for validating the GCP-to-Cloudflare migration, not a separate environment.
+    environment: prod
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      deploy: ${{ steps.resolve_domain.outputs.deploy }}
+      domain: ${{ steps.resolve_domain.outputs.domain }}
+      deploy_sha: ${{ steps.resolve_domain.outputs.deploy_sha }}
+      mint_url: ${{ steps.resolve_domain.outputs.mint_url }}
+
+    steps:
+      - name: Validate event and resolve deployment hostname
+        id: resolve_domain
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          DOMAIN: ${{ github.event_name == 'workflow_run' && 'pre-prod-mint.fullsend.sh' || inputs.domain }}
+          DEPLOY_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_REPOSITORY: ${{ github.event.workflow_run.repository.full_name }}
+          RUN_HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+        run: |
+          set -euo pipefail
+
+          gh_api_retry() {
+            local attempt=1 delay=2
+            while :; do
+              if gh api "$@"; then
+                return 0
+              fi
+              if (( attempt >= 3 )); then
+                return 1
+              fi
+              echo "::warning::GitHub API request failed; retrying in ${delay}s (${attempt}/3)" >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ "$RUN_EVENT" != "push" || "$RUN_CONCLUSION" != "success" || \
+              "$RUN_HEAD_BRANCH" != "main" || "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" || \
+              "$RUN_HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" || "$DOMAIN" != "pre-prod-mint.fullsend.sh" ]]; then
+              echo "::error::Refusing an E2E run that is not a successful same-repository push to main"
+              exit 1
+            fi
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+              echo "::error::Manual mint deployment must use the main branch"
+              exit 1
+            fi
+          else
+            echo "::error::Unsupported deployment event"
+            exit 1
+          fi
+
+          if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Refusing an invalid deployment SHA"
+            exit 1
+          fi
+
+          case "$DOMAIN" in
+            pre-prod-mint.fullsend.sh)
+              worker_name="pre-prod-mint"
+              ;;
+            mint.fullsend.sh)
+              if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+                echo "::error::The production hostname is available only through manual dispatch"
+                exit 1
+              fi
+              worker_name="fullsend-mint"
+              ;;
+            *)
+              echo "::error::Unsupported mint deployment hostname"
+              exit 1
+              ;;
+          esac
+
+          current_main_sha=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha') || {
+            echo "::error::GitHub API lookup for the current main SHA failed after retries"
+            exit 1
+          }
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ ! "$RUN_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Refusing an invalid E2E run number"
+              exit 1
+            fi
+
+            ancestry=$(gh_api_retry "repos/${GITHUB_REPOSITORY}/compare/${DEPLOY_SHA}...${current_main_sha}" --jq '.status') || {
+              echo "::error::GitHub API lookup for the E2E commit ancestry failed after retries"
+              exit 1
+            }
+            if [[ "$ancestry" != "ahead" && "$ancestry" != "identical" ]]; then
+              echo "::notice::Skipping an E2E-tested commit that is no longer on main"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            successful_main_e2e_runs=$(gh_api_retry \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?branch=main&event=push&status=success&per_page=100") || {
+              echo "::error::GitHub API lookup for the latest successful main E2E run failed after retries"
+              exit 1
+            }
+            latest_successful_run=$(jq --exit-status --arg repo "$GITHUB_REPOSITORY" \
+              '[.workflow_runs[] | select(.name == "E2E Tests" and .event == "push" and .head_branch == "main" and .conclusion == "success" and .head_repository.full_name == $repo) | .run_number] | max // 0' \
+              <<< "$successful_main_e2e_runs") || {
+              echo "::error::GitHub returned invalid data for the latest successful main E2E run"
+              exit 1
+            }
+            if (( latest_successful_run > RUN_NUMBER )); then
+              echo "::notice::Skipping this run because a newer successful main E2E run exists"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [[ "$DEPLOY_SHA" != "$current_main_sha" ]]; then
+            echo "::error::Manual deployment must use the current main commit"
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            manual_e2e_runs=$(gh_api_retry \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/e2e.yml/runs?head_sha=${DEPLOY_SHA}&event=push&status=success&per_page=100") || {
+              echo "::error::Could not verify the successful E2E run because the GitHub API lookup failed"
+              exit 1
+            }
+            if ! jq --exit-status '(.workflow_runs | type) == "array"' <<< "$manual_e2e_runs" >/dev/null; then
+              echo "::error::GitHub returned an invalid E2E runs response"
+              exit 1
+            fi
+            if ! jq --exit-status --arg repo "$GITHUB_REPOSITORY" --arg sha "$DEPLOY_SHA" \
+              'any(.workflow_runs[]; .name == "E2E Tests" and .head_sha == $sha and .head_branch == "main" and .event == "push" and .conclusion == "success" and .head_repository.full_name == $repo)' \
+              <<< "$manual_e2e_runs" >/dev/null; then
+              echo "::error::Manual deployment requires a successful same-repository E2E Tests push run for this commit"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "deploy=true"
+            echo "domain=$DOMAIN"
+            echo "deploy_sha=$DEPLOY_SHA"
+            echo "worker_name=$worker_name"
+            echo "mint_url=https://$DOMAIN"
+          } >> "$GITHUB_OUTPUT"
+
+      # The workflow_run payload's head SHA is the exact commit that passed
+      # STAGE; manual runs are constrained to main above. Never check out PR code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.resolve_domain.outputs.deploy == 'true'
+        with:
+          ref: ${{ steps.resolve_domain.outputs.deploy_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: steps.resolve_domain.outputs.deploy == 'true'
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.resolve_domain.outputs.deploy == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: internal/dispatch/cf/workersrc/package-lock.json
+
+      - name: Install locked Wrangler
+        if: steps.resolve_domain.outputs.deploy == 'true'
+        working-directory: internal/dispatch/cf/workersrc
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund --ignore-scripts
+          locked_version=$(node -p "require('./package-lock.json').packages['node_modules/wrangler'].version")
+          installed_version=$(node -p "require('./node_modules/wrangler/package.json').version")
+          if [[ -z "$locked_version" || "$installed_version" != "$locked_version" ]]; then
+            echo "::error::Installed Wrangler does not match package-lock.json"
+            exit 1
+          fi
+          echo "Using the lockfile-pinned Wrangler version"
+
+      - name: Deploy public mint Worker with production App keys
+        if: steps.resolve_domain.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULLSEND_WRANGLER_BIN: ${{ github.workspace }}/internal/dispatch/cf/workersrc/node_modules/.bin/wrangler
+          WORKER_NAME: ${{ steps.resolve_domain.outputs.worker_name }}
+          CUSTOM_DOMAIN: ${{ steps.resolve_domain.outputs.domain }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FULLSEND_FULLSEND_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_FULLSEND_APP_PRIVATE_KEY }}
+          FULLSEND_TRIAGE_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_TRIAGE_APP_PRIVATE_KEY }}
+          FULLSEND_CODER_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_CODER_APP_PRIVATE_KEY }}
+          FULLSEND_REVIEW_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_REVIEW_APP_PRIVATE_KEY }}
+          FULLSEND_RETRO_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_RETRO_APP_PRIVATE_KEY }}
+          FULLSEND_PRIORITIZE_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_PRIORITIZE_APP_PRIVATE_KEY }}
+          FULLSEND_E2E_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_E2E_APP_PRIVATE_KEY }}
+          FULLSEND_SCRIBE_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_SCRIBE_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          pem_dir=$(mktemp -d "${RUNNER_TEMP}/mint-pems.XXXXXX")
+          trap 'rm -rf -- "$pem_dir"' EXIT
+          chmod 0700 "$pem_dir"
+
+          write_pem() {
+            local secret_name="$1" role="$2" value="$3"
+            if [[ -z "$value" ]]; then
+              echo "::error::Required environment secret ${secret_name} is empty"
+              return 1
+            fi
+            printf '%s' "$value" > "${pem_dir}/${role}.pem"
+            chmod 0600 "${pem_dir}/${role}.pem"
+          }
+
+          write_pem FULLSEND_FULLSEND_APP_PRIVATE_KEY fullsend "$FULLSEND_FULLSEND_APP_PRIVATE_KEY"
+          write_pem FULLSEND_TRIAGE_APP_PRIVATE_KEY triage "$FULLSEND_TRIAGE_APP_PRIVATE_KEY"
+          write_pem FULLSEND_CODER_APP_PRIVATE_KEY coder "$FULLSEND_CODER_APP_PRIVATE_KEY"
+          write_pem FULLSEND_REVIEW_APP_PRIVATE_KEY review "$FULLSEND_REVIEW_APP_PRIVATE_KEY"
+          write_pem FULLSEND_RETRO_APP_PRIVATE_KEY retro "$FULLSEND_RETRO_APP_PRIVATE_KEY"
+          write_pem FULLSEND_PRIORITIZE_APP_PRIVATE_KEY prioritize "$FULLSEND_PRIORITIZE_APP_PRIVATE_KEY"
+          write_pem FULLSEND_E2E_APP_PRIVATE_KEY e2e "$FULLSEND_E2E_APP_PRIVATE_KEY"
+          write_pem FULLSEND_SCRIBE_APP_PRIVATE_KEY scribe "$FULLSEND_SCRIBE_APP_PRIVATE_KEY"
+          unset FULLSEND_FULLSEND_APP_PRIVATE_KEY FULLSEND_TRIAGE_APP_PRIVATE_KEY \
+            FULLSEND_CODER_APP_PRIVATE_KEY FULLSEND_REVIEW_APP_PRIVATE_KEY \
+            FULLSEND_RETRO_APP_PRIVATE_KEY FULLSEND_PRIORITIZE_APP_PRIVATE_KEY \
+            FULLSEND_E2E_APP_PRIVATE_KEY FULLSEND_SCRIBE_APP_PRIVATE_KEY
+
+          # ADR 0059 uses upstream repository provenance in public mode; the wildcard
+          # workflow-file allowlist is intentional and avoids basename restrictions.
+          go run ./cmd/fullsend mint deploy \
+            --platform cloudflare \
+            --worker-name "$WORKER_NAME" \
+            --custom-domain "$CUSTOM_DOMAIN" \
+            --pem-dir "$pem_dir" \
+            --app-set fullsend-ai \
+            --roles fullsend,triage,coder,review,retro,prioritize,e2e,scribe \
+            --public \
+            --workflow-host-repos fullsend-ai/fullsend \
+            --allowed-workflow-files '*'
+
+  smoke:
+    name: Smoke-test the deployed mint against the workflow repository
+    needs: deploy
+    if: needs.deploy.outputs.deploy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      # The caller and target are the same repository, so this smoke needs no
+      # cross-org foreign grant. The Actions API call proves token usability.
+      - name: Mint, verify scope and read permissions, use, and revoke a test token
+        env:
+          EXPECTED_COMMIT: ${{ needs.deploy.outputs.deploy_sha }}
+          MINT_URL: ${{ needs.deploy.outputs.mint_url }}
+          TARGET_ORG: fullsend-ai
+          TARGET_REPO: fullsend
+        run: |
+          set -euo pipefail
+          umask 077
+          health_file=$(mktemp "${RUNNER_TEMP}/mint-health.XXXXXX")
+          response_file=$(mktemp "${RUNNER_TEMP}/mint-response.XXXXXX")
+          app_token=""
+
+          add_mask() {
+            local escaped="$1"
+            if [[ "$escaped" =~ [[:cntrl:]] || "$escaped" == *"::"* ]]; then
+              echo "::error::Refusing an unsafe value for the workflow mask command"
+              return 1
+            fi
+            escaped="${escaped//'%'/'%25'}"
+            escaped="${escaped//$'\r'/'%0D'}"
+            escaped="${escaped//$'\n'/'%0A'}"
+            printf '::add-mask::%s\n' "$escaped"
+          }
+
+          cleanup() {
+            local result=$?
+            trap - EXIT
+            if [[ -n "$app_token" ]]; then
+              if GH_TOKEN="$app_token" gh api --method DELETE /installation/token >/dev/null; then
+                echo "Revoked the short-lived smoke token"
+              else
+                echo "::error::Failed to revoke the short-lived smoke token"
+                result=1
+              fi
+            fi
+            rm -f -- "$health_file" "$response_file"
+            exit "$result"
+          }
+          trap cleanup EXIT
+
+          ready=false
+          for delay in 1 2 4 8 12 15 15 15 15 15 15 15; do
+            health_code=$(curl --silent --show-error --max-time 10 \
+              --output "$health_file" --write-out '%{http_code}' \
+              "${MINT_URL}/health" || true)
+            if [[ "$health_code" == "200" ]] && jq --exit-status --arg expected "$EXPECTED_COMMIT" \
+              '.status == "ok" and .commit == $expected' "$health_file" >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep "$delay"
+          done
+          if [[ "$ready" != "true" ]]; then
+            echo "::error::The mint did not report the deployed commit before the readiness deadline. Check deployment health and hostname propagation; if healthy, verify this SHA is still current main with a successful push E2E run before manually re-dispatching on main for the intended hostname."
+            exit 1
+          fi
+
+          oidc_token=$(curl --silent --show-error --fail-with-body \
+            --connect-timeout 5 --max-time 30 \
+            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fullsend-mint" | jq --exit-status --raw-output '.value')
+          if [[ -z "$oidc_token" || "$oidc_token" == "null" || \
+            "$oidc_token" =~ [[:cntrl:]] || "$oidc_token" == *"::"* ]]; then
+            echo "::error::GitHub did not return a valid single-line OIDC token"
+            exit 1
+          fi
+          add_mask "$oidc_token"
+
+          request_body=$(jq --null-input --compact-output \
+            --arg role fullsend \
+            --arg level read \
+            --arg target_org "$TARGET_ORG" \
+            --arg repo "$TARGET_REPO" \
+            '{role:$role, level:$level, target_org:$target_org, repos:[$repo]}')
+          http_code=$(curl --silent --show-error --connect-timeout 5 --max-time 30 \
+            --output "$response_file" \
+            --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer ${oidc_token}" \
+            --header 'Content-Type: application/json' \
+            --data "$request_body" \
+            "${MINT_URL}/v1/token" || true)
+          if [[ "$http_code" != "200" ]]; then
+            echo "::error::Mint token request failed (HTTP ${http_code:-unknown})"
+            exit 1
+          fi
+
+          app_token=$(jq --exit-status --raw-output '.token // empty' "$response_file")
+          if [[ -z "$app_token" || "$app_token" == "null" || \
+            "$app_token" =~ [[:cntrl:]] || "$app_token" == *"::"* ]]; then
+            echo "::error::Mint response did not contain a valid single-line installation token"
+            exit 1
+          fi
+          add_mask "$app_token"
+
+          expected_repo="${TARGET_ORG}/${TARGET_REPO}"
+          if ! jq --exit-status --arg expected "$expected_repo" \
+            '.repository_selection == "selected" and .granted_repos == [$expected]' \
+            "$response_file" >/dev/null; then
+            echo "::error::Mint did not grant exactly the expected repository"
+            exit 1
+          fi
+
+          if ! jq --exit-status '
+            (.granted_permissions // {}) as $permissions |
+            ($permissions | type == "object") and
+            ($permissions | all(.[]; . == "read")) and
+            (($permissions | del(.metadata)) == {
+              "actions": "read",
+              "actions_variables": "read",
+              "contents": "read",
+              "pull_requests": "read"
+            }) and
+            (($permissions.metadata // "read") == "read")
+          ' "$response_file" >/dev/null; then
+            echo "::error::Mint did not grant exactly the read-level fullsend permissions"
+            exit 1
+          fi
+
+          workflow_count=$(GH_TOKEN="$app_token" gh api \
+            "repos/${TARGET_ORG}/${TARGET_REPO}/actions/workflows" --jq '.total_count')
+          if [[ ! "$workflow_count" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::The minted token could not read workflows in the controlled repository"
+            exit 1
+          fi
+          echo "The mint issued a repo-scoped read token for the workflow repository; its permissions and Actions API access were verified"

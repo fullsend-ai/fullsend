@@ -154,6 +154,39 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 	assert.True(t, repo.CreatedAt.IsZero(), "created_at absent from the response")
 }
 
+func TestGetRepo_Visibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		visibility any
+		private    bool
+		want       string
+	}{
+		{"private", "private", true, "private"},
+		{"internal", "internal", true, "internal"},
+		{"public", "public", false, "public"},
+		{"not reported", nil, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/myorg/slot", r.URL.Path)
+				json.NewEncoder(w).Encode(map[string]any{
+					"id":         int64(99),
+					"name":       "slot",
+					"full_name":  "myorg/slot",
+					"private":    tc.private,
+					"visibility": tc.visibility,
+				})
+			}))
+			defer srv.Close()
+
+			repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, repo.Visibility)
+			assert.Equal(t, tc.private, repo.Private)
+		})
+	}
+}
+
 func TestRepoCreatedAt(t *testing.T) {
 	created := time.Date(2026, 10, 20, 11, 0, 0, 0, time.UTC)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -872,6 +905,29 @@ func TestGetBranchRef_DelegatesToGetRef(t *testing.T) {
 	sha, err := client.GetBranchRef(context.Background(), "owner", "repo", "main")
 	require.NoError(t, err)
 	assert.Equal(t, "branch-sha-456", sha)
+}
+
+// TestGetBranchRef_EscapesBranchName: git allows "#" and "%" in a branch
+// name. Unescaped, "#" would end the request path (feature/#123 would be
+// looked up as heads/feature/), a "%" would fail to parse as a URL, and a
+// "%" before two hex digits would be decoded into another name (rel%41x
+// would be looked up as heads/relAx).
+func TestGetBranchRef_EscapesBranchName(t *testing.T) {
+	for _, branch := range []string{"feature/#123", "fix/100%", "rel%41x"} {
+		t.Run(branch, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/owner/repo/git/ref/heads/"+branch, r.URL.Path)
+				json.NewEncoder(w).Encode(map[string]any{
+					"object": map[string]any{"sha": "branch-sha-789", "type": "commit"},
+				})
+			}))
+			defer srv.Close()
+
+			sha, err := newTestClient(t, srv).GetBranchRef(context.Background(), "owner", "repo", branch)
+			require.NoError(t, err)
+			assert.Equal(t, "branch-sha-789", sha)
+		})
+	}
 }
 
 func TestCompareCommits(t *testing.T) {
@@ -1916,6 +1972,54 @@ func TestCreateRepoSecret(t *testing.T) {
 	client := newTestClient(t, srv)
 	err := client.CreateRepoSecret(context.Background(), "owner", "repo", "MY_SECRET", "super-secret-value")
 	require.NoError(t, err)
+}
+
+func TestRepoSecretCreationAndMetadata(t *testing.T) {
+	for _, status := range []int{http.StatusCreated, http.StatusNoContent} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/public-key"):
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"key_id": "test-key", "key": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", 32))),
+					})
+				case r.Method == http.MethodPut:
+					w.WriteHeader(status)
+				default:
+					_, _ = io.WriteString(w, `{"created_at":"2026-12-14T13:11:02Z","updated_at":"2026-12-14T13:11:02Z"}`)
+				}
+			}))
+			defer srv.Close()
+			client := newTestClient(t, srv)
+			ctx := context.Background()
+			created, err := client.CreateOrUpdateRepoSecret(ctx, "owner", "repo", "KEY", "fixture")
+			require.NoError(t, err)
+			assert.Equal(t, status == http.StatusCreated, created)
+			info, err := client.GetRepoSecretProtection(ctx, "owner", "repo", "KEY")
+			require.NoError(t, err)
+			assert.True(t, info.Exists)
+			assert.Equal(t, time.Date(2026, 12, 14, 13, 11, 2, 0, time.UTC), info.CreatedAt)
+			assert.Equal(t, info.CreatedAt, info.UpdatedAt)
+		})
+	}
+}
+
+func TestRepoSecretMetadataErrors(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			info, err := newTestClient(t, srv).GetRepoSecretProtection(context.Background(), "owner", "repo", "KEY")
+			assert.False(t, info.Exists)
+			if status == http.StatusNotFound {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }
 
 func TestRepoSecretExists(t *testing.T) {
@@ -8444,6 +8548,7 @@ func TestGetRepoVariableInfo(t *testing.T) {
 			defer srv.Close()
 			v, exists, err := newTestClient(t, srv).GetRepoVariableInfo(context.Background(), "acme", "api", "IDENTIFIER")
 			assert.False(t, v.FileType)
+			assert.False(t, v.Masked)
 			if status == http.StatusForbidden {
 				require.Error(t, err)
 				assert.False(t, exists)

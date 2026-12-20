@@ -42,6 +42,8 @@ func newPollCmd() *cobra.Command {
 		targetForge string
 		modeFlag    string
 
+		dispatchWorkflow string
+
 		printDispatchRoutes bool
 	)
 
@@ -59,6 +61,12 @@ func newPollCmd() *cobra.Command {
 				}
 				return nil
 			}
+			if dispatchWorkflow != "" && (inputDriver != "jira-poll" || targetForge != jirapoll.TargetForgeGitHub) {
+				return fmt.Errorf("--dispatch-workflow works only with --input-driver jira-poll --target-forge %s", jirapoll.TargetForgeGitHub)
+			}
+			if inputDriver == "jira-record" {
+				return runJiraRecord(outputPath, os.Getenv)
+			}
 			if inputDriver == "jira-poll" {
 				if targetForge == jirapoll.TargetForgeGitLab {
 					return runJiraPollGitLab(cmd, jiraPollGitLabFlags{
@@ -75,7 +83,7 @@ func newPollCmd() *cobra.Command {
 				if targetForge != jirapoll.TargetForgeGitHub {
 					return fmt.Errorf("--target-forge must be %q or %q (got %q)", jirapoll.TargetForgeGitHub, jirapoll.TargetForgeGitLab, targetForge)
 				}
-				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir)
+				return runJiraPoll(cmd, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow, defaultJiraPollClients())
 			}
 
 			if inputDriver == "gitlab-webhook" {
@@ -83,7 +91,7 @@ func newPollCmd() *cobra.Command {
 			}
 
 			if forgeFlag != "gitlab" {
-				return fmt.Errorf("poll command supports --forge gitlab, --input-driver jira-poll, or --input-driver gitlab-webhook (got forge=%q, input-driver=%q)", forgeFlag, inputDriver)
+				return fmt.Errorf("poll command supports --forge gitlab, --input-driver jira-poll, --input-driver jira-record, or --input-driver gitlab-webhook (got forge=%q, input-driver=%q)", forgeFlag, inputDriver)
 			}
 
 			sel, forgeToken, err := resolveGitLabPollerCredential(os.Getenv)
@@ -122,6 +130,10 @@ func newPollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			coderUserID, err := gitlabCoderUserID(os.Getenv)
+			if err != nil {
+				return err
+			}
 
 			// Build the event router from config + agents-repo known agents.
 			router, err := buildRouter(fullsendDir)
@@ -145,6 +157,7 @@ func newPollCmd() *cobra.Command {
 			opts := poll.Options{
 				BotUserID:             botUserID,
 				AnalystUserID:         analystUserID,
+				CoderUserID:           coderUserID,
 				GitLabURL:             gitlabURL,
 				PipelineRef:           pipelineRef,
 				PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -161,10 +174,10 @@ func newPollCmd() *cobra.Command {
 
 	cmd.Flags().BoolVar(&printDispatchRoutes, "print-dispatch-routes", false, "Print the GitLab agent dispatch routes this CLI supports (one per line) and exit; used by the job scripts to detect an older CLI before selecting a route")
 	cmd.Flags().StringVar(&forgeFlag, "forge", "", "Forge platform (gitlab)")
-	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Poll input driver (jira-poll or gitlab-webhook)")
+	cmd.Flags().StringVar(&inputDriver, "input-driver", "", "Poll input driver (jira-poll, jira-record or gitlab-webhook)")
 	cmd.Flags().StringVar(&projectPath, "project", "", "GitLab project path (default: $CI_PROJECT_PATH for --forge gitlab and for --input-driver jira-poll --target-forge gitlab; required for --input-driver gitlab-webhook)")
 	cmd.Flags().StringVar(&gitlabURL, "gitlab-url", "https://gitlab.com", "GitLab instance URL")
-	cmd.Flags().StringVar(&outputPath, "output", "", "Path to write dispatches JSON (jira-poll only; required for --target-forge github, optional for --target-forge gitlab; ignored by --forge gitlab)")
+	cmd.Flags().StringVar(&outputPath, "output", "", "Path to write dispatches JSON (jira-poll and jira-record only; required for jira-record and for --target-forge github without --dispatch-workflow, optional for --target-forge gitlab; ignored by --forge gitlab)")
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", "", "path to the .fullsend configuration directory")
 	_ = cmd.MarkFlagRequired("fullsend-dir")
 	// --jira-url, --jira-project, and --jql are no longer supported: the
@@ -180,26 +193,36 @@ func newPollCmd() *cobra.Command {
 	cmd.Flags().StringVar(&targetRepo, "target-repo", "", "GitHub owner/repo slug where agents run, without '..' (default: $GITHUB_REPOSITORY; jira-poll with --target-forge github only)")
 	cmd.Flags().StringVar(&targetForge, "target-forge", jirapoll.TargetForgeGitHub, "Forge the jira-poll driver dispatches agents to: 'github' (write --output for reusable-dispatch.yml) or 'gitlab' (start the project's protected agent pipelines; uses --project and --gitlab-url)")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Poll mode: 'slash' (slash commands only) or 'events' (labels, merges, non-slash notes)")
+	// A workflow passes its github.workflow_ref here; each record run it
+	// starts reads its record with --input-driver jira-record.
+	cmd.Flags().StringVar(&dispatchWorkflow, "dispatch-workflow", "", "Send each dispatch record, signed with FULLSEND_DISPATCH_SECRET, to this workflow (github.workflow_ref) as a workflow_dispatch event instead of writing --output (jira-poll with --target-forge github only)")
+	_ = cmd.Flags().MarkHidden("dispatch-workflow")
 	cmd.MarkFlagsOneRequired("forge", "input-driver")
 
 	cmd.Hidden = true
 	return cmd
 }
 
-func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir string) error {
+func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRepo, outputPath, fullsendDir, dispatchWorkflow string, clients jiraPollClients) error {
 	settings, err := loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jqlOverride)
 	if err != nil {
 		return err
 	}
-	args, err := validateJiraPollArgs(settings, targetRepo, outputPath, fullsendDir)
+	args, err := validateJiraPollArgs(settings, targetRepo, outputPath, fullsendDir, dispatchWorkflow)
 	if err != nil {
 		return err
 	}
 	if !settings.enabled {
 		return skipDisabledJiraPoll(cmd, args.outputPath)
 	}
+	var dispatcher jirapoll.RecordDispatcher
+	if args.workflow != (workflowRef{}) {
+		if dispatcher, err = newGitHubRecordDispatcher(args.workflow, os.Getenv, clients.dispatch); err != nil {
+			return err
+		}
+	}
 
-	jiraClient, err := buildJiraClient(args.jira, os.Getenv)
+	jiraClient, err := clients.jira(args.jira)
 	if err != nil {
 		return fmt.Errorf("create Jira client: %w", err)
 	}
@@ -209,7 +232,7 @@ func runJiraPoll(cmd *cobra.Command, jiraURL, jiraProject, jqlOverride, targetRe
 		return fmt.Errorf("build CEL matcher: %w", err)
 	}
 
-	poller := jirapoll.New(jiraClient, matcher, jiraPollOptions(args, matcher, os.Getenv))
+	poller := jirapoll.New(jiraClient, matcher, jiraPollGitHubOptions(args, matcher, dispatcher, os.Getenv))
 	return poller.Run(cmd.Context())
 }
 
@@ -265,6 +288,10 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	if err != nil {
 		return err
 	}
+	coderUserID, err := gitlabCoderUserID(os.Getenv)
+	if err != nil {
+		return err
+	}
 
 	router, err := buildRouter(fullsendDir)
 	if err != nil {
@@ -279,6 +306,7 @@ func runGitLabWebhook(cmd *cobra.Command, projectPath, gitlabURL, fullsendDir st
 	opts := poll.Options{
 		BotUserID:             botUserID,
 		AnalystUserID:         analystUserID,
+		CoderUserID:           coderUserID,
 		GitLabURL:             gitlabURL,
 		PipelineRef:           pipelineRef,
 		PollJobURL:            os.Getenv("CI_JOB_URL"),
@@ -298,24 +326,55 @@ var supportedGitLabDispatchRoutes = []string{
 	forge.GitLabDispatchRouteChildPipeline,
 }
 
-// gitlabAnalystUserID reads the registered Analyst identity's numeric GitLab
-// user ID that the poll and dispatcher job scripts export (#8807). The poller
-// retains a changes-requested marker note only when the Analyst authored it,
-// because in distinct-role installations the Analyst is not the Poller whose
-// credential this command holds. Unset returns 0, which matches no author, so
-// an older job script that does not export the ID keeps the marker filtered.
-// A malformed value is an error rather than a silent 0, since the scripts
-// only export a validated positive integer.
-func gitlabAnalystUserID(getenv func(string) string) (int, error) {
-	raw := getenv(forge.VarGitLabAnalystUserID)
+// gitlabRoleUserID is the shared parameterized resolver behind the
+// Analyst (#8807) and Coder (#7421) role-ID readers: it reads a
+// registered role identity's numeric GitLab user ID from envVar, which
+// the poll and dispatcher job scripts export. Unset returns 0, which
+// matches no author; when unsetWarning is non-empty it is logged once
+// before that (pass "" for a silent unset). A malformed value is an
+// error rather than a silent 0, since the scripts only export a
+// validated positive integer.
+func gitlabRoleUserID(getenv func(string) string, envVar, unsetWarning string) (int, error) {
+	raw := getenv(envVar)
 	if raw == "" {
+		if unsetWarning != "" {
+			log.Printf("WARNING: %s", unsetWarning)
+		}
 		return 0, nil
 	}
 	id, err := strconv.Atoi(raw)
 	if err != nil || id <= 0 {
-		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", forge.VarGitLabAnalystUserID, raw)
+		return 0, fmt.Errorf("%s=%q is not a positive GitLab user ID", envVar, raw)
 	}
 	return id, nil
+}
+
+// gitlabAnalystUserID reads the registered Analyst identity's numeric GitLab
+// user ID that the poll and dispatcher job scripts export (#8807). The poller
+// retains a changes-requested marker note only when the Analyst authored it,
+// because in distinct-role installations the Analyst is not the Poller whose
+// credential this command holds. Unset returns 0 silently, which matches no
+// author, so an older job script that does not export the ID keeps the
+// marker filtered: an installation that never had the role simply sees no
+// marker, which needs no rollout guidance.
+func gitlabAnalystUserID(getenv func(string) string) (int, error) {
+	return gitlabRoleUserID(getenv, forge.VarGitLabAnalystUserID, "")
+}
+
+// gitlabCoderUserID reads the registered Coder identity's numeric GitLab
+// user ID that the poll and dispatcher job scripts export (#7421). The
+// poller classifies an MR author as the coder identity — the one author
+// exempt from the fullsend-fix opt-in gate on bot-triggered
+// changes-requested markers — only when the author's ID matches it.
+// Unset returns 0, which matches no author, so an older job script that
+// does not export the ID keeps every MR author subject to the label
+// gate (fail closed for the coder rather than fail open for everyone),
+// and warns once: without the warning the coder's label-free review→fix
+// loop silently pausing would read like policy rather than rollout
+// skew.
+func gitlabCoderUserID(getenv func(string) string) (int, error) {
+	return gitlabRoleUserID(getenv, forge.VarGitLabCoderUserID,
+		forge.VarGitLabCoderUserID+" is unset, so no MR author classifies as the coder: every bot-triggered changes-requested marker requires the fullsend-fix label until the poll job scripts export the Coder ID (re-run fullsend repos install)")
 }
 
 // gitlabChildDispatchJobToken resolves the agent dispatch route the GitLab
@@ -354,11 +413,11 @@ type jiraPollSettings struct {
 	query    string   // the selected sources' query; for tracker.jira, poll.query or the default
 	enabled  bool     // a selected source permits discovery (discovery: true, or tracker.jira.poll.enabled: true)
 	sources  []string // the selected entity source names, for diagnostics
-	// maxDispatches is tracker.jira.poll.max_dispatches_per_cycle, or its
-	// default. It is a setting of the poller, not of a source.
+	// maxDispatches is the Jira connection's poll.max_dispatches_per_cycle,
+	// or its default. It is a setting of the poller, not of a source.
 	maxDispatches int
-	// backfillWindow is tracker.jira.poll.backfill_window_hours, or its
-	// default, as a duration. It is a setting of the poller too.
+	// backfillWindow is the Jira connection's poll.backfill_window_hours, or
+	// its default, as a duration. It is a setting of the poller too.
 	backfillWindow time.Duration
 }
 
@@ -407,14 +466,11 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 			return jiraPollSettings{}, err
 		}
 	}
-	// The per-cycle limit and the backfill window are read from
-	// tracker.jira.poll only when tracker selects Jira alone. Only that block
-	// is translated and validated, and JiraDiscoveryScope above returns its
-	// error. Any other config gets the defaults.
-	var tracker *config.JiraTrackingConfig
-	if tracking := cfg.IssueTracking(); tracking.Provider() == config.TrackingProviderJira {
-		tracker = tracking.Jira
-	}
+	// The per-cycle limit and the backfill window are the scope connection's.
+	// ResolveEntityConfig rejects out-of-range values on an explicit
+	// connection, and JiraDiscoveryScope above returns the error of a
+	// tracker.jira block with out-of-range values.
+	maxDispatches, backfillHours := scope.Connection.JiraPollLimits()
 	return jiraPollSettings{
 		baseURL:  scope.Connection.BaseURL,
 		apiURL:   scope.Connection.EffectiveAPIURL(),
@@ -423,8 +479,8 @@ func loadJiraPollSettings(fullsendDir, jiraURL, jiraProject, jql string) (jiraPo
 		enabled:  scope.Enabled,
 		sources:  scope.Sources,
 
-		maxDispatches:  tracker.PollMaxDispatchesPerCycle(),
-		backfillWindow: time.Duration(tracker.PollBackfillWindowHours()) * time.Hour,
+		maxDispatches:  maxDispatches,
+		backfillWindow: time.Duration(backfillHours) * time.Hour,
 	}, nil
 }
 
@@ -463,7 +519,7 @@ func skipDisabledJiraPoll(cmd *cobra.Command, outputPath string) error {
 	if outputPath == "" {
 		return nil
 	}
-	if err := os.WriteFile(outputPath, []byte("[]\n"), 0o644); err != nil {
+	if err := jirapoll.WriteDispatchFile(outputPath, nil); err != nil {
 		return fmt.Errorf("write dispatches: %w", err)
 	}
 	return nil
@@ -475,6 +531,7 @@ type jiraPollArgs struct {
 	targetRepo  string
 	outputPath  string
 	fullsendDir string
+	workflow    workflowRef // --dispatch-workflow; zero without it
 }
 
 // validTargetRepo matches "owner/repo" slugs (subgroup segments allowed,
@@ -486,7 +543,7 @@ var validTargetRepo = regexp.MustCompile(`^[^/\s]+(/[^/\s]+)+$`)
 // validateJiraPollArgs resolves the GITHUB_REPOSITORY fallback and
 // validates the operational arguments of the jira-poll input driver for a
 // GitHub target. It returns the resolved args or a validation error.
-func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, fullsendDir string) (jiraPollArgs, error) {
+func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, fullsendDir, dispatchWorkflow string) (jiraPollArgs, error) {
 	if targetRepo == "" {
 		targetRepo = os.Getenv("GITHUB_REPOSITORY")
 	}
@@ -503,7 +560,18 @@ func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, ful
 		return jiraPollArgs{}, fmt.Errorf("--target-repo %q must not contain '..'", targetRepo)
 	}
 
-	if outputPath == "" {
+	var workflow workflowRef
+	switch {
+	case dispatchWorkflow != "" && outputPath != "":
+		// The poll workflow sends the dispatch file itself, so both
+		// would start every agent twice.
+		return jiraPollArgs{}, fmt.Errorf("--output and --dispatch-workflow cannot be used together: the records go to the dispatch file or to the workflow, not both")
+	case dispatchWorkflow != "":
+		var err error
+		if workflow, err = parseWorkflowRef(dispatchWorkflow); err != nil {
+			return jiraPollArgs{}, err
+		}
+	case outputPath == "":
 		return jiraPollArgs{}, fmt.Errorf("--output is required: without it, a full poll cycle runs and checkpoints advance in Jira, but every dispatch is silently discarded")
 	}
 
@@ -512,6 +580,7 @@ func validateJiraPollArgs(settings jiraPollSettings, targetRepo, outputPath, ful
 		targetRepo:  targetRepo,
 		outputPath:  outputPath,
 		fullsendDir: fullsendDir,
+		workflow:    workflow,
 	}, nil
 }
 
@@ -539,27 +608,7 @@ func buildRouter(fullsendDir string) (*dispatch.HarnessRouter, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	seen := make(map[string]bool)
-	var names []string
-
-	entries := cfg.AgentEntries()
-	for i := len(entries) - 1; i >= 0; i-- {
-		name := entries[i].DerivedName()
-		lower := strings.ToLower(name)
-		if !seen[lower] {
-			seen[lower] = true
-			if entries[i].IsEnabled() {
-				names = append(names, name)
-			}
-		}
-	}
-
-	for name := range defaultAgentsRepoKnownAgents {
-		if !seen[name] && !config.IsAgentExplicitlyDisabled(entries, name) {
-			seen[name] = true
-			names = append(names, name)
-		}
-	}
+	names := config.RoutedAgentNames(cfg.AgentEntries())
 
 	return dispatch.NewHarnessRouter(names), nil
 }
@@ -616,6 +665,9 @@ type celMatcher struct {
 	// kill switch is active, rather than because no agent is dispatchable.
 	killSwitch bool
 }
+
+// celMatcher reports refused label requests through the embedded matcher.
+var _ jirapoll.RefusalReporter = (*celMatcher)(nil)
 
 // Match applies the dispatch gate policy the configured jira
 // authorization provider implies and delegates to the shared

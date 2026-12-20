@@ -218,6 +218,10 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 		}
 	}
 
+	// Runner lookup runs after selection so it covers exactly the projects
+	// status reports on.
+	warnings = append(warnings, GitLabControlRunnerTagsUnsetWarnings(ctx, manifest, clients, resolved)...)
+
 	if maxConcurrency < 1 {
 		maxConcurrency = 8
 	}
@@ -236,10 +240,12 @@ func Status(ctx context.Context, manifest *Manifest, clients ForgeClientFactory,
 	// by repos install, not repos status. The mint URL and GCP region come
 	// from each repository's effective configuration, exactly as install
 	// resolves them (applyEffectiveInfrastructure). Agent/control runner
-	// tags come from the manifest's GitLab platform section.
+	// tags and control runner variables come from the manifest's GitLab
+	// platform section.
 	dcfg := DriftConfig{
-		AgentRunnerTags:   gitlabAgentRunnerTags(manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(manifest),
+		AgentRunnerTags:        gitlabAgentRunnerTags(manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(manifest),
 	}
 	if len(release) > 0 {
 		dcfg.UpstreamRef = release[0].UpstreamRef

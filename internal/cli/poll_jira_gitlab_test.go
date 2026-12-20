@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,14 +186,17 @@ type fakeJiraPipelineDispatcher struct {
 	err   error
 }
 
-func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage string, event *normevent.Event) error {
+func (f *fakeJiraPipelineDispatcher) DispatchJiraEvent(_ context.Context, _ time.Time, stage string, event *normevent.Event) error {
 	f.stage = stage
 	f.event = event
 	return f.err
 }
 
 // jiraDispatchRecord builds a dispatch record the way the jira-poll CEL
-// matcher does, from the normative Jira example retargeted at projectPath.
+// matcher does, from the normative Jira comment example retargeted at
+// projectPath. The matcher itself returns no record for a Jira comment
+// (ADR 0096); these tests need only a valid record for the GitLab record
+// dispatcher.
 func jiraDispatchRecord(t *testing.T, projectPath string) jirapoll.DispatchRecord {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))

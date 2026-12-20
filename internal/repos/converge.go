@@ -141,6 +141,12 @@ type ComponentAction struct {
 	Component string // e.g., "workflow", "thin-caller:<path>", "var:MINT_URL", "schedule:<name>", "ref"
 	Action    string // "none", "add", "update", "upgrade", "delete", "orphan", "error", ActionAdoptionRequired, ActionSafetyRejected
 	Detail    string // human-readable detail
+
+	// Current and New are the component's value before and after the
+	// action for visible repository variables. Current is nil on add.
+	// Neither field is set for sensitive variables or cloud identities.
+	Current *string
+	New     *string
 }
 
 // ActionAdoptionRequired marks a ComponentAction reporting that an existing
@@ -1630,10 +1636,12 @@ func convergeRepo(ctx context.Context,
 		cr.Error = err
 		return cr
 	}
-	if err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver); err != nil {
+	direct, err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver)
+	if err != nil {
 		cr.Error = err
 		return cr
 	}
+	d.jira.directDispatch = direct
 	if err := checkGitLabJiraOAuthSupport(ctx, d, cfg, refResolver); err != nil {
 		cr.Error = err
 		return cr
@@ -1749,7 +1757,7 @@ func convergeRepo(ctx context.Context,
 			// established-path gate, status and preflight do: the safety
 			// comparison does not check decoded values such as runtime.
 			if found {
-				if valErr := validateExistingOverlay(existing, resolved.Forge); valErr != nil {
+				if valErr := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); valErr != nil {
 					cr.Error = fmt.Errorf("convergence errors: %w", valErr)
 					return cr
 				}
@@ -1817,24 +1825,25 @@ func convergeRepo(ctx context.Context,
 		}
 
 		installCfg := InstallConfig{
-			Owner:             rr.Owner,
-			Repo:              rr.Repo,
-			Forge:             resolved.Forge,
-			Roles:             installRoles,
-			MintURL:           resolved.MintURL,
-			InferenceAuth:     auth,
-			InferenceRegion:   installRegion,
-			UpstreamRef:       ref,
-			UpstreamTag:       tag,
-			UpstreamRepo:      resolved.FullsendRepo,
-			Pinned:            manifestRef != "",
-			WIFProvider:       wifProvider,
-			ReviewAppClientID: d.reviewClientID,
-			AppSet:            d.appSet,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-			Runtime:           resolved.Runtime,
-			Direct:            cfg.Direct,
+			Owner:                  rr.Owner,
+			Repo:                   rr.Repo,
+			Forge:                  resolved.Forge,
+			Roles:                  installRoles,
+			MintURL:                resolved.MintURL,
+			InferenceAuth:          auth,
+			InferenceRegion:        installRegion,
+			UpstreamRef:            ref,
+			UpstreamTag:            tag,
+			UpstreamRepo:           resolved.FullsendRepo,
+			Pinned:                 manifestRef != "",
+			WIFProvider:            wifProvider,
+			ReviewAppClientID:      d.reviewClientID,
+			AppSet:                 d.appSet,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+			Runtime:                resolved.Runtime,
+			Direct:                 cfg.Direct,
 			// GitLab existing-provider options (validated by
 			// applyEffectiveInfrastructure and vertexCredentialInputs).
 			InferenceWIFAudience:    resolved.DeclaredWIFAudience,
@@ -1855,25 +1864,9 @@ func convergeRepo(ctx context.Context,
 			installCfg.InferenceProject = cfg.InferenceProject
 		}
 
-		// When vendored, the running binary's embedded templates match the
-		// binary being committed to the repo — no version-skew concern, so
-		// skip the remote fetch to avoid unnecessary API calls.
-		if manifestRef != "" && refResolver != nil && !vendor {
-			scaffoldFiles, fetchErr := refResolver.fetchScaffold(
-				ctx,
-				manifestRef, ref, resolved.Forge,
-				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-				vendor,
-			)
-			if fetchErr == nil {
-				installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-			} else {
-				if resolved.Forge == ForgeGitLab {
-					cr.Error = fmt.Errorf("fetching pinned GitLab scaffold: %w", fetchErr)
-					return cr
-				}
-				progress(repoFullName, "install", fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
-			}
+		if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+			cr.Error = err
+			return cr
 		}
 
 		// Stale vendored assets from an earlier vendored install are
@@ -2066,7 +2059,10 @@ func convergeRepo(ctx context.Context,
 	// actions for the same path in one commit (#7645, #7651).
 	if len(allScaffoldFiles) > 0 && !cfg.DryRun {
 		allScaffoldFiles = uniqueScaffoldFiles(allScaffoldFiles)
-		if err := commitScaffold(ctx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
+		// The actions so far (variables and secrets already written, among
+		// others) let the commit callback describe the change (#10528).
+		commitCtx := withScaffoldActions(ctx, slices.Clone(cr.Actions))
+		if err := commitScaffold(commitCtx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
 			cr.Actions = append(cr.Actions, ComponentAction{
 				Component: "scaffold",
 				Action:    "error",
@@ -2236,14 +2232,10 @@ func checkPinnedOpenAICredentialContract(ctx context.Context, resolved ResolvedC
 	}
 	files, err := refResolver.fetchScaffold(ctx,
 		rref.manifestRef, rref.ref, resolved.Forge,
-		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 	if err != nil {
-		// Fail closed on both forges. The embedded-template fallback used by
-		// other mutation paths renders against the pinned upstream ref, not
-		// the running binary's version, so it cannot prove that the pinned
-		// reusable workflow declares FULLSEND_OPENAI_API_KEY. Without that
-		// proof, credentials could be written (and the previous ones
-		// deleted) for a workflow that never receives the key.
+		// Verify the pinned workflow declares FULLSEND_OPENAI_API_KEY
+		// before changing any credentials.
 		return fmt.Errorf("fetching pinned %s scaffold to verify %s support (existing credentials were left unchanged): %w",
 			resolved.Forge, InferenceAuthOpenAIAPIKey, err)
 	}
@@ -2457,17 +2449,32 @@ func convergeVariables(ctx context.Context,
 			continue
 		}
 
-		if dryRun {
-			action := "update"
-			if !c.Present {
-				action = "add"
+		// Apply the same disclosure rules to structured output as to the
+		// progress message. Omit both fields when values must stay private.
+		action := "update"
+		if !c.Present {
+			action = "add"
+		}
+		change := ComponentAction{Component: c.Name, Action: action}
+		if varName != forge.VarGCPServiceAccount && !c.ActualSensitive {
+			if c.Present {
+				change.Current = &c.Actual
 			}
-			actions = append(actions, ComponentAction{
-				Component: c.Name,
-				Action:    action,
-				Detail:    fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected),
-			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would %s variable %s", action, varName))
+			change.New = &expected
+		}
+
+		if dryRun {
+			current, next := c.Actual, expected
+			if c.ActualSensitive {
+				current, next = redactedVariableValue, redactedVariableValue
+			}
+			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, current, next)
+			if varName == forge.VarGCPServiceAccount {
+				detail = fmt.Sprintf("would %s %s", action, varName)
+			}
+			change.Detail = detail
+			actions = append(actions, change)
+			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.ActualSensitive, c.Actual, expected))
 			continue
 		}
 
@@ -2480,19 +2487,51 @@ func convergeVariables(ctx context.Context,
 			})
 			continue
 		}
-		action := "update"
-		if !c.Present {
-			action = "add"
+		detail := fmt.Sprintf("set %s = %s", varName, expected)
+		if varName == forge.VarGCPServiceAccount || c.ActualSensitive {
+			detail = fmt.Sprintf("set %s", varName)
 		}
-		actions = append(actions, ComponentAction{
-			Component: c.Name,
-			Action:    action,
-			Detail:    fmt.Sprintf("set %s = %s", varName, expected),
-		})
+		change.Detail = detail
+		actions = append(actions, change)
 		progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", varName))
 	}
 
 	return actions
+}
+
+// redactedVariableValue replaces a variable's current and new value in
+// dry-run output when the forge reports the stored value as masked or
+// file-delivered. The raw value still drives drift comparison; only the
+// display is redacted.
+const redactedVariableValue = "(redacted)"
+
+// dryRunVariableMessage returns the dry-run progress line for a managed
+// repository variable that would change, naming its current and new value
+// so a reviewer can see the effect before it is applied. Only variables
+// use it: managed variables hold configuration (mint URL, region, review
+// client ID, app set) that is already readable on the forge and declared in
+// the reviewed configuration. FULLSEND_GCP_SERVICE_ACCOUNT names a cloud
+// identity, which dry-run output posted to a PR comment should not expose,
+// so it is reported by name only. A stored value the forge reports as
+// masked or file-delivered hides both values: an administrator who masked
+// the variable expects its value to stay out of logs and PR comments, even
+// though the new value also appears in the reviewed configuration.
+// Secrets are reported by name only and must never go through this helper.
+func dryRunVariableMessage(name string, present bool, currentSensitive bool, current, next string) string {
+	action := "update"
+	if !present {
+		action = "add"
+	}
+	if name == forge.VarGCPServiceAccount {
+		return fmt.Sprintf("Would %s variable %s", action, name)
+	}
+	if !present {
+		return fmt.Sprintf("Would add variable %s: %s", name, next)
+	}
+	if currentSensitive {
+		current, next = redactedVariableValue, redactedVariableValue
+	}
+	return fmt.Sprintf("Would update variable %s: %s → %s", name, current, next)
 }
 
 // convergeSecrets converges the inference secrets for the repo's
@@ -2535,13 +2574,10 @@ func convergeSecrets(ctx context.Context,
 	// using the effective configuration's region.
 	region := inferenceRegionForAuth(auth, resolved.InferenceRegion)
 	if region != "" && !d.gcpRegionExists && d.vertexSupplied {
+		change := ComponentAction{Component: "var:" + forge.VarGCPRegion, Action: "add", New: &region}
 		if cfg.DryRun {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
-			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would add variable %s", forge.VarGCPRegion))
+			change.Detail = fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region)
+			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, false, "", region))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
 			actions = append(actions, ComponentAction{
 				Component: "var:" + forge.VarGCPRegion,
@@ -2550,13 +2586,10 @@ func convergeSecrets(ctx context.Context,
 			})
 			return actions
 		} else {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region),
-			})
+			change.Detail = fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region)
 			progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", forge.VarGCPRegion))
 		}
+		actions = append(actions, change)
 	}
 
 	if cfg.DryRun {
@@ -2830,7 +2863,7 @@ func convergeSchedules(ctx context.Context,
 		}
 
 		_, createErr := client.CreatePipelineSchedule(
-			ctx, owner, repo, defaultBranch, spec.Description, spec.Cron, spec.Variables)
+			ctx, owner, repo, defaultBranch, spec.Description, spec.ForRepo(owner, repo).Cron, spec.Variables)
 		if createErr != nil {
 			actions = append(actions, ComponentAction{
 				Component: name,
@@ -3341,11 +3374,11 @@ func convergeRefFiles(ctx context.Context,
 		// abort an upgrade that the embedded templates already satisfy.
 		templateRef, templateTag := newRef, newTag
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, templateTag,
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, templateTag,
 		)
 		if resolver != nil && !resolved.Vendor && isExplicitPin {
 			remote, remoteErr := FetchRemoteScaffold(ctx, resolver.client, targetRef, newRef, ForgeGitLab,
-				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 			if remoteErr != nil {
 				return nil, []ComponentAction{{Component: "ref", Action: "error",
 					Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", remoteErr)}}
@@ -3461,38 +3494,23 @@ func convergeScaffoldFiles(ctx context.Context,
 	repairVendor := resolved.Vendor
 
 	installCfg := InstallConfig{
-		Owner:             resolved.Owner,
-		Repo:              resolved.Repo,
-		Forge:             resolved.Forge,
-		Roles:             config.PerRepoDefaultRoles(),
-		MintURL:           resolved.MintURL,
-		UpstreamRef:       ref,
-		UpstreamTag:       tag,
-		UpstreamRepo:      resolved.FullsendRepo,
-		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-		Runtime:           resolved.Runtime,
-		VendorBinary:      repairVendor,
+		Owner:                  resolved.Owner,
+		Repo:                   resolved.Repo,
+		Forge:                  resolved.Forge,
+		Roles:                  config.PerRepoDefaultRoles(),
+		MintURL:                resolved.MintURL,
+		UpstreamRef:            ref,
+		UpstreamTag:            tag,
+		UpstreamRepo:           resolved.FullsendRepo,
+		AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+		Runtime:                resolved.Runtime,
+		VendorBinary:           repairVendor,
 	}
 
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && refResolver != nil && !repairVendor {
-		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
-			ctx,
-			manifestRef, ref, resolved.Forge,
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-			repairVendor,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else {
-			if resolved.Forge == ForgeGitLab {
-				return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", fetchErr)}}
-			}
-			progress(repoFullName, "repair", fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
-		}
+	if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+		return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: err.Error()}}
 	}
 
 	allFiles, buildErr := BuildScaffoldFiles(installCfg)
@@ -3537,7 +3555,7 @@ func convergeScaffoldFiles(ctx context.Context,
 			templateRef = rref.ref
 		}
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, "",
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, "",
 		)
 		if tplErr == nil {
 			templateFiles, tplErr = applyGitLabExistingWIFTemplates(templateFiles, resolved.DeclaredWIFAudience, resolved.DeclaredServiceAccount)
@@ -3586,11 +3604,8 @@ func convergeScaffoldFiles(ctx context.Context,
 // available, the expected content is then still rendered, at
 // config.DefaultUpstreamRef, exactly as that install rendered it.
 //
-// targetTemplates reports whether the expected files were rendered from
-// templates that match the target ref: the remote fetch at the pinned ref
-// succeeded, the install is vendored, or no explicit pin was set. It is
-// false when a GitHub fetch failed and the running binary's embedded
-// templates were used instead.
+// On a GitHub ref upgrade a failed fetch leaves the installed template
+// intact and the caller can still deliver its queued pin-only rewrite.
 func convergeContentDriftFiles(ctx context.Context,
 	resolved ResolvedConfig,
 	cfg ConvergeConfig,
@@ -3598,10 +3613,10 @@ func convergeContentDriftFiles(ctx context.Context,
 	coveredPaths map[string]bool,
 	dcfg DriftConfig,
 	unstampedInstall bool,
-	progress ProgressFunc) (files []forge.TreeFile, actions []ComponentAction, targetTemplates bool) {
+	pinUpgrade bool,
+	progress ProgressFunc) (files []forge.TreeFile, actions []ComponentAction) {
 
 	repoFullName := resolved.Owner + "/" + resolved.Repo
-	targetTemplates = true
 
 	targetRef := resolved.FullsendRef
 	if targetRef == "" && cfg.UpstreamRef == "" && !unstampedInstall {
@@ -3612,7 +3627,7 @@ func convergeContentDriftFiles(ctx context.Context,
 		progress(repoFullName, "content-drift",
 			fmt.Sprintf("scaffold content drift not checked: %s.fullsend_ref is not set and this build has no release ref; "+
 				"set %s.fullsend_ref to converge template changes such as runner tags", resolved.Forge, resolved.Forge))
-		return nil, actions, targetTemplates
+		return nil, actions
 	}
 
 	rref := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
@@ -3625,34 +3640,12 @@ func convergeContentDriftFiles(ctx context.Context,
 	installCfg.UpstreamRef = ref
 	installCfg.UpstreamTag = tag
 
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && refResolver != nil && !installCfg.VendorBinary {
-		scaffoldFiles, fetchErr := refResolver.fetchScaffold(
-			ctx,
-			manifestRef, ref, resolved.Forge,
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-			installCfg.VendorBinary,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else {
-			if resolved.Forge == ForgeGitLab {
-				return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", fetchErr)}}, false
-			}
-			targetTemplates = false
-			progress(repoFullName, "content-drift",
-				fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
+	if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+		if pinUpgrade && resolved.Forge == ForgeGitHub {
+			progress(repoFullName, "content-drift", fmt.Sprintf("%v: delivering the pin upgrade only; run install again to deliver template changes", err))
+			return nil, nil
 		}
-	}
-
-	// An explicit pin renders the target ref's templates only when they
-	// were fetched (or the install is vendored). Without a resolver the
-	// fetch never ran and the embedded templates are used, as after a
-	// failed fetch.
-	if manifestRef != "" && !installCfg.VendorBinary && installCfg.PrebuiltScaffoldFiles == nil {
-		targetTemplates = false
+		return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: err.Error()}}
 	}
 
 	expectedFiles, buildErr := BuildScaffoldFiles(installCfg)
@@ -3662,7 +3655,7 @@ func convergeContentDriftFiles(ctx context.Context,
 			Action:    "error",
 			Detail:    fmt.Sprintf("failed to build expected scaffold for content drift check: %v", buildErr),
 		})
-		return nil, actions, targetTemplates
+		return nil, actions
 	}
 
 	// Content drift detection — shared between dry-run and live paths.
@@ -3678,7 +3671,7 @@ func convergeContentDriftFiles(ctx context.Context,
 			Action:    "error",
 			Detail:    fmt.Sprintf("content drift check failed: %v", driftErr),
 		})
-		return nil, actions, targetTemplates
+		return nil, actions
 	}
 
 	var repairFiles []forge.TreeFile
@@ -3729,7 +3722,7 @@ func convergeContentDriftFiles(ctx context.Context,
 			Action:    "error",
 			Detail:    fmt.Sprintf("orphan file check failed: %v", orphanErr),
 		})
-		return repairFiles, actions, targetTemplates
+		return repairFiles, actions
 	}
 	for _, o := range orphanFiles {
 		if coveredPaths[o.Path] {
@@ -3758,7 +3751,7 @@ func convergeContentDriftFiles(ctx context.Context,
 			Action:    "error",
 			Detail:    fmt.Sprintf("orphan variable check failed: %v", orphanVarErr),
 		})
-		return repairFiles, actions, targetTemplates
+		return repairFiles, actions
 	}
 	for _, o := range orphanVars {
 		actions = append(actions, ComponentAction{
@@ -3770,7 +3763,7 @@ func convergeContentDriftFiles(ctx context.Context,
 			fmt.Sprintf("Orphan variable %s (not in managed set)", o.Name))
 	}
 
-	return repairFiles, actions, targetTemplates
+	return repairFiles, actions
 }
 
 // resolvedRef holds the result of resolving a manifest's fullsend_ref
@@ -3961,14 +3954,6 @@ func countUpdates(actions []ComponentAction) int {
 	return n
 }
 
-// withoutRefPathRepairs drops the content-drift repairs, and their update
-// actions, for the paths skip selects.
-func withoutRefPathRepairs(files []forge.TreeFile, actions []ComponentAction, skip func(string) bool) ([]forge.TreeFile, []ComponentAction) {
-	files = slices.DeleteFunc(files, func(f forge.TreeFile) bool { return skip(f.Path) })
-	actions = slices.DeleteFunc(actions, func(a ComponentAction) bool { return a.Action == "update" && skip(a.Component) })
-	return files, actions
-}
-
 // withQueuedPin returns full with every fullsend workflow pin replaced by
 // the pin in queued, the pin-only rewrite convergeRefFiles produced. The
 // content-drift template always renders a semver target as "<sha>  # tag",
@@ -4085,43 +4070,21 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 			}
 		}
 	}
-	contentDriftFiles, contentDriftActions, targetTemplates := convergeContentDriftFiles(
+	pinUpgrade := slices.ContainsFunc(refActions, func(a ComponentAction) bool {
+		return a.Component == "ref" && a.Action == "upgrade"
+	})
+	contentDriftFiles, contentDriftActions := convergeContentDriftFiles(
 		ctx, resolved, cfg, refResolver, driftCoveredPaths,
 		DriftConfig{
-			ReviewAppClientID: d.reviewClientID,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
+			ReviewAppClientID:      d.reviewClientID,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
 		},
 		unstampedWorkflow(resolved.Forge, d.components),
+		pinUpgrade,
 		progress,
 	)
-	// The drift templates replace the shim and thin callers on a ref
-	// upgrade only when they match the target ref. After a failed remote
-	// fetch they are the running binary's embedded templates, which can
-	// call inputs the target release lacks: keep the pin-only rewrite and
-	// leave the template change to the next run. Filtering here, before
-	// the actions are recorded, keeps the dry run and the live run in step.
-	if !targetTemplates && resolved.Forge != ForgeGitLab && slices.ContainsFunc(refActions, func(a ComponentAction) bool {
-		return a.Component == "ref" && a.Action == "upgrade"
-	}) {
-		// Both runs drop the repairs for every ref-upgrade path: the shim
-		// at either workflow extension (the template always renders
-		// fullsend.yaml, even for an installed fullsend.yml) and the thin
-		// callers. A legacy shim that withoutLegacyOpenAIConsumer took out
-		// of the queue also waits for a run whose fetch succeeds, rather
-		// than taking another release's template now. Using one rule in
-		// both runs keeps the dry run and the live run in step.
-		skip := func(p string) bool {
-			return slices.Contains(resolved.ForgeConfig.WorkflowPaths, p) || slices.Contains(scaffold.PerRepoThinCallerPaths(), p) ||
-				p == scaffold.ForkPRStubPath
-		}
-		before := len(contentDriftActions)
-		contentDriftFiles, contentDriftActions = withoutRefPathRepairs(contentDriftFiles, contentDriftActions, skip)
-		if len(contentDriftActions) < before {
-			progress(resolved.Owner+"/"+resolved.Repo, "content-drift",
-				"template fetch at the target ref failed: delivering the pin upgrade only; run install again to deliver template changes")
-		}
-	}
 	if n := countUpdates(contentDriftActions); n > 0 {
 		if cfg.DryRun {
 			progress(resolved.Owner+"/"+resolved.Repo, "dry-run", fmt.Sprintf("Would repair %d files with content drift", n))

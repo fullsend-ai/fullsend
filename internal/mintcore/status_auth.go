@@ -45,7 +45,7 @@ func (h *Handler) authenticateStatus(ctx context.Context, r *http.Request) (*sta
 		// OIDC token is valid but not authorized — policy denial,
 		// do NOT fall through to other validators.
 		log.Printf("OIDC authorization failed for /v1/status: %v", oidcErr)
-		return nil, errors.New("authentication failed")
+		return nil, withAuthReason(authFailureReason(oidcErr), errors.New("authentication failed"))
 	}
 	log.Printf("OIDC verification failed for /v1/status: %v", oidcErr)
 
@@ -57,9 +57,11 @@ func (h *Handler) authenticateStatus(ctx context.Context, r *http.Request) (*sta
 	if !errors.Is(ghErr, errStatusAuthSkip) {
 		// Real rejection — 401 immediately, no fall-through.
 		log.Printf("GitHub status validator rejected request: %v", ghErr)
+		return nil, withAuthReason(authReasonStatusValidator, errors.New("authentication failed"))
 	}
 
-	return nil, errors.New("authentication failed")
+	// No validator applied: the OIDC failure is the reason.
+	return nil, withAuthReason(authFailureReason(oidcErr), errors.New("authentication failed"))
 }
 
 // handleStatusWithAuth serves the /v1/status response using the

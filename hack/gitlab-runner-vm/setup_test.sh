@@ -3,10 +3,12 @@
 # and stale custom-executor path and timeout reconciliation, the executor
 # version marker, configured executor path
 # verification, configure_per_job_gateway seed-start skip, setup_runner_user
-# UID drop-in),
+# UID drop-in), systemd unit modes under umask 077 (setup_runner_user,
+# install_gitlab_runner),
 # the OpenShell 0.1 upgrade path (configure_gateway, install_openshell),
-# CA hook permissions for rootless Podman (install_ca_hook), and the Fedora
-# repo repair (fix_fedora_repos).
+# CA hook permissions for rootless Podman (install_ca_hook), the Fedora
+# repo repair (fix_fedora_repos), and SELinux labelling of the builds and
+# cache trees (label_job_dirs).
 #
 # Run from the repo root:
 #   bash hack/gitlab-runner-vm/setup_test.sh
@@ -39,6 +41,7 @@ run_setup() {
   local test_ca_hook_script="${CA_HOOK_SCRIPT}"
   local test_oci_hooks_dir="${OCI_HOOKS_DIR}"
   local test_yum_repos_dir="${YUM_REPOS_DIR}"
+  local test_systemd_system_dir="${SYSTEMD_SYSTEM_DIR}"
   # Not an && / || list: bash ignores errexit inside one, so a failing
   # command in setup.sh (e.g. the installer) would not stop the function.
   set +e
@@ -56,6 +59,7 @@ run_setup() {
     CA_HOOK_SCRIPT="${test_ca_hook_script}"
     OCI_HOOKS_DIR="${test_oci_hooks_dir}"
     YUM_REPOS_DIR="${test_yum_repos_dir}"
+    SYSTEMD_SYSTEM_DIR="${test_systemd_system_dir}"
     export RUNNER_USER="testuser"
     "${fn}"
   )
@@ -78,6 +82,7 @@ HOST_CA_BUNDLE="${CA_ROOT}/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
 CA_HOOK_SCRIPT="${CA_ROOT}/usr/local/bin/inject-ca-certs.sh"
 OCI_HOOKS_DIR="${CA_ROOT}/etc/containers/oci/hooks.d"
 YUM_REPOS_DIR="${WORK_DIR}/yum.repos.d"
+SYSTEMD_SYSTEM_DIR="${WORK_DIR}/systemd-system"
 SYSTEMCTL_LOG="${SHIM_DIR}/systemctl.log"
 OPENSHELL_LOG="${SHIM_DIR}/openshell.log"
 SUDO_LOG="${SHIM_DIR}/sudo.log"
@@ -139,7 +144,7 @@ STUB
   : > "${SUDO_LOG}"
 }
 
-# sudo that actually mkdir/tee so setup_runner_user can write a drop-in.
+# sudo that actually mkdir/tee/chmod so setup_runner_user can write a drop-in.
 write_sudo_passthrough_stub() {
   cat > "${SHIM_DIR}/sudo" <<STUB
 #!/bin/sh
@@ -149,6 +154,7 @@ shift
 case "\$cmd" in
   mkdir) mkdir "\$@" ;;
   tee) cat > "\$1" ;;
+  chmod) chmod "\$@" ;;
   *) exit 0 ;;
 esac
 STUB
@@ -1518,6 +1524,154 @@ fi
 rm -rf "${CA_ROOT}"
 printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SUDO_LOG}" > "${SHIM_DIR}/sudo"
 
+echo "== setup_runner_user: drop-in readable under umask 077 (#10437) =="
+# create-*-vm.sh run setup.sh under umask 077 and sudo keeps it, so a drop-in
+# written without an explicit mode comes out 0600 and a non-root
+# `systemctl cat gitlab-runner` fails. The passthrough sudo inherits the
+# umask set here, as root's commands do on the VM.
+write_id_stub
+write_sudo_passthrough_stub
+write_systemctl_stub seeded
+setup_runner_user_umask077() {
+  umask 077
+  setup_runner_user
+}
+override_file="${GITLAB_RUNNER_OVERRIDE_DIR}/user.conf"
+
+rm -rf "${GITLAB_RUNNER_OVERRIDE_DIR}"
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "setup_runner_user under umask 077 should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif [ "$(file_mode "${override_file}")" != "644" ] \
+  || [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" != "755" ]; then
+  fail "setup_runner_user under umask 077 left drop-in $(file_mode "${override_file}"), dir $(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}") (want 644, 755)"
+else
+  pass "setup_runner_user under umask 077 writes a 0644 drop-in in a 0755 dir"
+fi
+
+# Current content but root-only modes: the skip path must still repair them.
+chmod 0600 "${override_file}"
+chmod 0700 "${GITLAB_RUNNER_OVERRIDE_DIR}"
+cp "${override_file}" "${WORK_DIR}/user.conf.before"
+: > "${SUDO_LOG}"
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "setup_runner_user mode repair should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif ! printf '%s' "${RUN_SETUP_OUT}" | grep -Fq 'already in place' \
+  || grep -q '^tee ' "${SUDO_LOG}"; then
+  fail "setup_runner_user rewrote a current drop-in instead of skipping: ${RUN_SETUP_OUT}"
+elif [ "$(file_mode "${override_file}")" != "644" ] \
+  || [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" != "755" ]; then
+  fail "setup_runner_user skip path did not repair drop-in $(file_mode "${override_file}"), dir $(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}") (want 644, 755)"
+else
+  pass "setup_runner_user skip path repairs a root-only current drop-in"
+fi
+
+# Idempotent: a third run changes neither content nor modes.
+run_setup setup_runner_user_umask077
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "$(file_mode "${override_file}")" = "644" ] \
+  && [ "$(file_mode "${GITLAB_RUNNER_OVERRIDE_DIR}")" = "755" ] \
+  && cmp -s "${WORK_DIR}/user.conf.before" "${override_file}"; then
+  pass "setup_runner_user re-run is idempotent"
+else
+  fail "setup_runner_user re-run changed the drop-in or its mode (rc=${RUN_SETUP_RC}): $(file_mode "${override_file}")"
+fi
+rm -rf "${GITLAB_RUNNER_OVERRIDE_DIR}"
+
+echo "== install_gitlab_runner: unit readable under umask 077 (#10437) =="
+# gitlab-runner shim: --version reports RUNNER_SHIM_VERSION; install writes
+# the unit under the caller's umask. sudo runs chmod and gitlab-runner, and
+# turns every other command (the binary install, /etc/gitlab-runner) into a
+# no-op so nothing outside the temp dirs is touched.
+PIN_RUNNER_VERSION=$(bash -c 'source "$1"; printf "%s" "${GITLAB_RUNNER_VERSION}"' \
+  _ "${SCRIPT_DIR}/gitlab-runner-version.sh")
+RUNNER_UNIT="${SYSTEMD_SYSTEM_DIR}/gitlab-runner.service"
+cat > "${SHIM_DIR}/gitlab-runner" <<STUB
+#!/bin/sh
+case "\$1" in
+  --version) echo "Version:      \${RUNNER_SHIM_VERSION}" ;;
+  install) echo "[Unit]" > "${RUNNER_UNIT}" ;;
+esac
+exit 0
+STUB
+cat > "${SHIM_DIR}/sudo" <<STUB
+#!/bin/sh
+echo "\$@" >> "${SUDO_LOG}"
+case "\$1" in
+  chmod|gitlab-runner) exec "\$@" ;;
+  *) exit 0 ;;
+esac
+STUB
+# curl shim: -o writes the fake binary; otherwise print its release checksum.
+printf 'fake-binary\n' > "${WORK_DIR}/fake-binary"
+fake_sum=$(sha256sum "${WORK_DIR}/fake-binary" | awk '{print $1}')
+cat > "${SHIM_DIR}/curl" <<STUB
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "-o" ]; then out="\$2"; shift; fi
+  shift
+done
+if [ -n "\${out}" ]; then
+  cp "${WORK_DIR}/fake-binary" "\${out}"
+else
+  echo "${fake_sum}  ./binaries/gitlab-runner-linux-amd64"
+  echo "${fake_sum}  ./binaries/gitlab-runner-linux-arm64"
+fi
+STUB
+chmod +x "${SHIM_DIR}/gitlab-runner" "${SHIM_DIR}/sudo" "${SHIM_DIR}/curl"
+: > "${SUDO_LOG}"
+install_gitlab_runner_umask077() {
+  umask 077
+  install_gitlab_runner
+}
+rm -rf "${SYSTEMD_SYSTEM_DIR}"
+mkdir -p "${SYSTEMD_SYSTEM_DIR}"
+
+# Fresh install (no unit yet, older binary): gitlab-runner install writes the
+# unit 0600 under the umask; setup.sh must make it 0644.
+export RUNNER_SHIM_VERSION="0.0.1"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "install_gitlab_runner under umask 077 should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif ! grep -q '^gitlab-runner install ' "${SUDO_LOG}"; then
+  fail "install_gitlab_runner did not run gitlab-runner install: $(tr '\n' '|' < "${SUDO_LOG}")"
+elif [ "$(file_mode "${RUNNER_UNIT}")" != "644" ]; then
+  fail "install_gitlab_runner left the unit $(file_mode "${RUNNER_UNIT}") under umask 077 (want 644)"
+else
+  pass "install_gitlab_runner under umask 077 leaves gitlab-runner.service 0644"
+fi
+
+# Current binary, root-only unit: the version-match early return must still
+# repair the unit's mode.
+export RUNNER_SHIM_VERSION="${PIN_RUNNER_VERSION}"
+chmod 0600 "${RUNNER_UNIT}"
+: > "${SUDO_LOG}"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -ne 0 ]; then
+  fail "install_gitlab_runner skip should succeed (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
+elif grep -q '^gitlab-runner install \|^install ' "${SUDO_LOG}"; then
+  fail "install_gitlab_runner reinstalled a current binary: $(tr '\n' '|' < "${SUDO_LOG}")"
+elif [ "$(file_mode "${RUNNER_UNIT}")" != "644" ]; then
+  fail "install_gitlab_runner skip path left the unit $(file_mode "${RUNNER_UNIT}") (want 644)"
+else
+  pass "install_gitlab_runner skip path repairs a root-only gitlab-runner.service"
+fi
+
+# Idempotent: a third run leaves the unit content and mode unchanged.
+cp "${RUNNER_UNIT}" "${WORK_DIR}/runner-unit.before"
+run_setup install_gitlab_runner_umask077
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ "$(file_mode "${RUNNER_UNIT}")" = "644" ] \
+  && cmp -s "${WORK_DIR}/runner-unit.before" "${RUNNER_UNIT}"; then
+  pass "install_gitlab_runner re-run is idempotent"
+else
+  fail "install_gitlab_runner re-run changed the unit or its mode (rc=${RUN_SETUP_RC}): $(file_mode "${RUNNER_UNIT}")"
+fi
+unset RUNNER_SHIM_VERSION
+rm -rf "${SYSTEMD_SYSTEM_DIR}"
+rm -f "${SHIM_DIR}/gitlab-runner" "${SHIM_DIR}/curl"
+printf '#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' "${SUDO_LOG}" > "${SHIM_DIR}/sudo"
+
 echo "== check_registration =="
 # gitlab-runner shim: logs its args. `verify` exits with the code in
 # GITLAB_RUNNER_VERIFY_RC (0 = GitLab did not reject the token) after printing
@@ -1871,6 +2025,189 @@ if [ "${RUN_SETUP_RC}" -eq 0 ] && cmp -s "${WORK_DIR}/repos.before" "${WORK_DIR}
 else
   fail "second fix_fedora_repos run was not a no-op (rc=${RUN_SETUP_RC}): ${RUN_SETUP_OUT}"
 fi
+
+echo "== label_job_dirs: SELinux labels at provisioning (#10225) =="
+# prepare.sh mounts the builds and cache trees without :z, so setup.sh must
+# label them. sudo logs every call. `semanage fcontext -a` fails for a rule
+# already in FCONTEXT_RULES, and -m succeeds only for one that is there, as
+# the real tool does.
+FCONTEXT_RULES="${WORK_DIR}/fcontext.rules"
+: > "${FCONTEXT_RULES}"
+# The level each rule carries, one "<range> <spec>" line per rule.
+FCONTEXT_RANGES="${WORK_DIR}/fcontext.ranges"
+: > "${FCONTEXT_RANGES}"
+# The expected rule path: regex metacharacters escaped, as label_job_dirs does.
+# The mktemp dirs carry a dot, so every rule below needs the escaping.
+fcontext_path() {
+  printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+cat > "${SHIM_DIR}/sudo" <<STUB
+#!/bin/sh
+echo "\$@" >> "${SUDO_LOG}"
+spec=""; rng=""; prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "-r" ]; then rng="\$a"; fi
+  prev="\$a"; spec="\$a"
+done
+case "\$1 \$2 \$3" in
+  "semanage fcontext -a")
+    if grep -qxF "\${spec}" "${FCONTEXT_RULES}"; then exit 1; fi
+    echo "\${spec}" >> "${FCONTEXT_RULES}"
+    echo "\${rng:-s0} \${spec}" >> "${FCONTEXT_RANGES}" ;;
+  "semanage fcontext -m")
+    grep -qxF "\${spec}" "${FCONTEXT_RULES}" || exit 1
+    # -m without -r keeps the rule's existing range, as the real tool does.
+    if [ -n "\${rng}" ]; then
+      grep -vF -- " \${spec}" "${FCONTEXT_RANGES}" > "${FCONTEXT_RANGES}.new"
+      echo "\${rng} \${spec}" >> "${FCONTEXT_RANGES}.new"
+      mv "${FCONTEXT_RANGES}.new" "${FCONTEXT_RANGES}"
+    fi ;;
+esac
+exit 0
+STUB
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/semanage"
+chmod +x "${SHIM_DIR}/sudo" "${SHIM_DIR}/semanage"
+
+if grep -A2 '^patch_config$' "${SETUP}" | grep -qx 'label_job_dirs'; then
+  pass "setup.sh main runs label_job_dirs after patch_config on every run"
+else
+  fail "setup.sh main does not run label_job_dirs after patch_config"
+fi
+
+printf '#!/bin/sh\nexit 1\n' > "${SHIM_DIR}/selinuxenabled"
+chmod +x "${SHIM_DIR}/selinuxenabled"
+rm -rf "${BUILDS_DIR}" "${CACHE_DIR}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+if [ "${RUN_SETUP_RC}" -eq 0 ] && [ ! -s "${SUDO_LOG}" ] \
+  && [ -d "${BUILDS_DIR}" ] && [ -d "${CACHE_DIR}" ]; then
+  pass "SELinux disabled: dirs created, nothing relabelled"
+else
+  fail "SELinux disabled: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+
+printf '#!/bin/sh\nexit 0\n' > "${SHIM_DIR}/selinuxenabled"
+for run in first second; do
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${run}" = first ]; then want_op="-a"; else want_op="-m"; fi
+  problem=""
+  [ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT}"
+  for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+    grep -qxF "semanage fcontext ${want_op} -t container_file_t -r s0 $(fcontext_path "${dir}")(/.*)?" "${SUDO_LOG}" \
+      || problem="${problem} no semanage ${want_op} for ${dir};"
+    grep -qxF "restorecon -RF ${dir}" "${SUDO_LOG}" \
+      || problem="${problem} no restorecon -RF for ${dir};"
+  done
+  if [ "$(wc -l < "${FCONTEXT_RULES}" | tr -d ' ')" -ne 2 ]; then
+    problem="${problem} want 2 fcontext rules, got $(tr '\n' '|' < "${FCONTEXT_RULES}");"
+  fi
+  if grep -q '^chcon' "${SUDO_LOG}"; then
+    problem="${problem} chcon used although semanage is present;"
+  fi
+  if [ -z "${problem}" ]; then
+    pass "semanage present, ${run} run: persistent rule (${want_op}) and restorecon -RF on both dirs"
+  else
+    fail "semanage present, ${run} run:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+done
+
+# A hand-made rule with another level must be converged to s0: -m alone keeps
+# the old range, and restorecon would then apply it to the whole tree.
+: > "${FCONTEXT_RANGES}"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  echo "s0:c1,c2 $(fcontext_path "${dir}")(/.*)?" >> "${FCONTEXT_RANGES}"
+done
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for dir in "${BUILDS_DIR}" "${CACHE_DIR}"; do
+  grep -qxF "s0 $(fcontext_path "${dir}")(/.*)?" "${FCONTEXT_RANGES}" \
+    || problem="${problem} rule for ${dir} not converged to s0;"
+done
+if [ "$(wc -l < "${FCONTEXT_RANGES}" | tr -d ' ')" -ne 2 ]; then
+  problem="${problem} want 2 range entries, got $(tr '\n' '|' < "${FCONTEXT_RANGES}");"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, existing rule at another level: converged to s0"
+else
+  fail "existing rule level:${problem} ranges: $(tr '\n' '|' < "${FCONTEXT_RANGES}")"
+fi
+
+# A home path with regex metacharacters must be escaped in the fcontext rule,
+# so it matches only that literal tree.
+ORIG_BUILDS_DIR="${BUILDS_DIR}"
+ORIG_CACHE_DIR="${CACHE_DIR}"
+DOT_HOME="${WORK_DIR}/ci.runner+1"
+BUILDS_DIR="${DOT_HOME}/builds"
+CACHE_DIR="${DOT_HOME}/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+ESC_HOME="$(fcontext_path "${WORK_DIR}")/ci\\.runner\\+1"
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 ${ESC_HOME}/${name}(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no escaped rule for ${name};"
+  grep -qxF "restorecon -RF ${DOT_HOME}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the literal ${name} path;"
+done
+if [ -z "${problem}" ]; then
+  pass "semanage present, home with regex metacharacters: fcontext rules are escaped"
+else
+  fail "regex metacharacters:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+# prepare.sh mounts the realpath -m paths. With HOME a symlink, the rule and
+# the relabel must use the resolved paths, or the rule misses the mounted tree
+# and a later relabel resets it.
+REAL_HOME_DIR="$(realpath -m -- "${WORK_DIR}")/real"
+mkdir -p "${REAL_HOME_DIR}"
+ln -s "${REAL_HOME_DIR}" "${WORK_DIR}/linkhome"
+BUILDS_DIR="${WORK_DIR}/linkhome/builds"
+CACHE_DIR="${WORK_DIR}/linkhome/cache"
+: > "${FCONTEXT_RULES}"
+: > "${SUDO_LOG}"
+run_setup label_job_dirs
+problem=""
+[ "${RUN_SETUP_RC}" -eq 0 ] || problem="rc=${RUN_SETUP_RC}: ${RUN_SETUP_OUT};"
+for name in builds cache; do
+  grep -qxF "semanage fcontext -a -t container_file_t -r s0 $(fcontext_path "${REAL_HOME_DIR}/${name}")(/.*)?" "${SUDO_LOG}" \
+    || problem="${problem} no rule for the resolved ${name} path;"
+  grep -qxF "restorecon -RF ${REAL_HOME_DIR}/${name}" "${SUDO_LOG}" \
+    || problem="${problem} restorecon not run on the resolved ${name} path;"
+done
+if grep -q "linkhome" "${SUDO_LOG}"; then
+  problem="${problem} the symlinked path reached sudo;"
+fi
+if [ -z "${problem}" ]; then
+  pass "semanage present, symlinked HOME: rule and restorecon use the resolved paths"
+else
+  fail "symlinked HOME:${problem} sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+fi
+BUILDS_DIR="${ORIG_BUILDS_DIR}"
+CACHE_DIR="${ORIG_CACHE_DIR}"
+
+rm -f "${SHIM_DIR}/semanage"
+if command -v semanage >/dev/null 2>&1; then
+  echo "skip     semanage absent: a semanage outside the test shims is on PATH"
+else
+  : > "${SUDO_LOG}"
+  run_setup label_job_dirs
+  if [ "${RUN_SETUP_RC}" -eq 0 ] \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${BUILDS_DIR}" "${SUDO_LOG}" \
+    && grep -qxF "chcon -R -h -t container_file_t -l s0 ${CACHE_DIR}" "${SUDO_LOG}" \
+    && ! grep -q '^semanage\|^restorecon' "${SUDO_LOG}"; then
+    pass "semanage absent: chcon labels both dirs container_file_t:s0"
+  else
+    fail "semanage absent: rc=${RUN_SETUP_RC}, sudo calls: $(tr '\n' '|' < "${SUDO_LOG}")"
+  fi
+fi
+rm -f "${SHIM_DIR}/selinuxenabled"
 
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} case(s) failed" >&2

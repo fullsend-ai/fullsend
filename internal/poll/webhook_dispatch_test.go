@@ -938,7 +938,7 @@ func TestRunWebhook_FixCommandCarriesRefetchedBodyAtCanonicalPath(t *testing.T) 
 
 // TestRunWebhook_FixStopAppliesNoFixLabel is the end-to-end case for the
 // GitLab /fs-fix-stop command: a webhook-delivered note applies
-// fullsend-no-fix to the MR, launches no pipeline, acknowledges the
+// fs:fix:no-fix to the MR, launches no pipeline, acknowledges the
 // command with an eyes reaction, and a replayed delivery applies nothing
 // further.
 func TestRunWebhook_FixStopAppliesNoFixLabel(t *testing.T) {
@@ -1010,7 +1010,7 @@ func TestRun_SlashPollFixStopAppliesNoFixLabel(t *testing.T) {
 }
 
 // TestFixStopSuppressesLaterBotFixRun is the end-to-end #9968 regression:
-// /fs-fix-stop applies fullsend-no-fix on one cycle, and a later cycle
+// /fs-fix-stop applies fs:fix:no-fix on one cycle, and a later cycle
 // must not dispatch fix for the Analyst's changes-requested marker. The
 // control case proves the marker path dispatches fix without the label.
 func TestFixStopSuppressesLaterBotFixRun(t *testing.T) {
@@ -1026,6 +1026,10 @@ func TestFixStopSuppressesLaterBotFixRun(t *testing.T) {
 	// events-mode cycle, with the MR itself opened long before the cycle.
 	seedMarker := func(mc *mockClient) {
 		mc.mrs = []MergeRequest{*mc.mr[3]}
+		// The seeded MR is authored by the registered Coder identity, so
+		// the control case proves the #7421 opt-in gate lets the coder
+		// re-enter fix with no fullsend-fix label.
+		mc.mrs[0].Author = distinctCoder
 		mc.mrs[0].CreatedAt = recent.Add(-time.Hour)
 		mc.mrNotes[3] = []Note{{
 			ID:        99,
@@ -1039,7 +1043,7 @@ func TestFixStopSuppressesLaterBotFixRun(t *testing.T) {
 	runEvents := func(t *testing.T, mc *mockClient, router *dispatch.HarnessRouter) {
 		t.Helper()
 		p := New(mc, router, "group/project", withTestSecret(Options{
-			Mode: "events", BotUserID: 100, AnalystUserID: 100,
+			Mode: "events", BotUserID: 100, AnalystUserID: 100, CoderUserID: distinctCoder.ID,
 			PipelineRef: "main", GitLabURL: "https://gitlab.example.com",
 		}))
 		if err := p.Run(context.Background()); err != nil {

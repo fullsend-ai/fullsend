@@ -135,6 +135,25 @@ func TestSTSVerifier_STSFailure(t *testing.T) {
 	token := makeUnsignedJWT(t, validClaims())
 	_, err := v.Verify(t.Context(), token)
 	assert.ErrorContains(t, err, "STS returned status 403")
+	assert.Equal(t, authReasonSTSExchange, authFailureReason(err))
+}
+
+func TestSTSVerifier_AuthFailureReasons(t *testing.T) {
+	v := newTestSTSVerifier(t, newTestSTSServer(t).URL)
+	for claim, tc := range map[string]struct {
+		value  interface{}
+		reason string
+	}{
+		"iss": {"https://evil.example", authReasonIssuerMismatch},
+		"aud": {"other", authReasonAudienceMismatch},
+		"exp": {time.Now().Add(-time.Hour).Unix(), authReasonTokenExpired},
+		"iat": {time.Now().Add(time.Hour).Unix(), authReasonTokenNotYetValid},
+	} {
+		c := validClaims()
+		c[claim] = tc.value
+		_, err := v.Verify(t.Context(), makeUnsignedJWT(t, c))
+		assert.Equal(t, tc.reason, authFailureReason(err), claim)
+	}
 }
 
 func TestSTSVerifier_STSEmptyToken(t *testing.T) {

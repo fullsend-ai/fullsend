@@ -20,16 +20,17 @@ const (
 	// roleFromLists resolves the actor against the jira authorization
 	// provider's write and triage lists.
 	roleFromLists
-	// roleNotResolved leaves the role unresolved. It applies only when a
-	// jira provider entry is present (and does not select labels:
-	// project_roles with no lists, which resolves every event through the
-	// roster): to label-added events under the
+	// roleNotResolved leaves the role unresolved. It applies to every
+	// comment: a comment, typed command or not, starts no agent on Jira
+	// (ADR 0096), so it needs no role. To other events it applies only
+	// when a jira provider entry is present (and does not select labels:
+	// project_roles with no lists, which resolves every other event
+	// through the roster): to label-added events under the
 	// jira_editors rule, which the dispatch gate authorizes by Jira's Edit
 	// Issues permission, not by actor.role; and, when the entry sets no
-	// lists, to events that are neither slash commands nor label
-	// additions, so that they never require the admin-only project role
-	// roster. With no jira entry the roster resolves every event, so
-	// nothing is left unresolved.
+	// lists, to every event that is not a label addition, so that none
+	// requires the admin-only project role roster. With no jira entry the
+	// roster resolves every event but a comment.
 	roleNotResolved
 )
 
@@ -41,21 +42,25 @@ const unresolvedRole = "none"
 // roleSourceFor picks the role source for event per the jira
 // authorization provider:
 //
-//   - with no jira entry (Authorization.Configured false), every event
-//     uses the project role roster;
-//   - with labels: project_roles and no lists, every event uses the
+//   - a comment is not resolved, whatever the provider says;
+//   - with no jira entry (Authorization.Configured false), every other
+//     event uses the project role roster;
+//   - with labels: project_roles and no lists, every other event uses the
 //     project role roster, exactly as with no jira entry (the explicit
 //     way to keep that behaviour);
 //   - otherwise a label-added event follows the labels: rule (jira_editors: not
 //     resolved; allowlist: the lists; project_roles: the roster);
 //   - any other event uses the lists when any are configured;
-//   - otherwise a slash-command comment uses the project role roster,
-//     and every remaining event is not resolved.
+//   - otherwise the event is not resolved.
 //
-// Only roleFromProjectRoles events make the poller load the roster, so a
-// setup whose jira entry uses the lists without labels: project_roles, or
-// only label triggers under jira_editors, never calls GET /project/{key}/role.
+// Only roleFromProjectRoles events make the poller load the roster, and
+// only they and roleFromLists events can make it look up an actor's
+// groups, so a comment makes neither call, and a setup whose jira entry
+// does not select labels: project_roles never calls GET /project/{key}/role.
 func (p *Poller) roleSourceFor(event JiraEvent) roleSource {
+	if event.Type == "comment_added" {
+		return roleNotResolved
+	}
 	if !p.opts.Authorization.Configured {
 		return roleFromProjectRoles
 	}
@@ -75,11 +80,6 @@ func (p *Poller) roleSourceFor(event JiraEvent) roleSource {
 	}
 	if auth.HasLists() {
 		return roleFromLists
-	}
-	if event.Type == "comment_added" {
-		if cmd, _ := extractCommand(event.CommentBody); cmd != "" {
-			return roleFromProjectRoles
-		}
 	}
 	return roleNotResolved
 }
@@ -146,7 +146,9 @@ func (p *Poller) resolveEventRoles(ctx context.Context, events []JiraEvent) erro
 		aid := actorID(event)
 		switch p.roleSourceFor(event) {
 		case roleFromLists:
-			if p.listsNeedGroups(aid) && !slices.Contains(listActors, aid) {
+			// A bot's role comes from the account entries alone (see
+			// listRole), so it needs no group lookup.
+			if p.actorKind(event) != "bot" && p.listsNeedGroups(aid) && !slices.Contains(listActors, aid) {
 				listActors = append(listActors, aid)
 			}
 		case roleFromProjectRoles:
@@ -192,7 +194,8 @@ func (p *Poller) resolveEventRoles(ctx context.Context, events []JiraEvent) erro
 
 // listsNeedGroups reports whether resolving aid against the jira lists
 // needs the actor's group memberships: some list names a group that could
-// raise the role the account entries alone give.
+// raise the role the account entries alone give. resolveEventRoles does not
+// ask it for a bot, whose role comes from the account entries alone.
 func (p *Poller) listsNeedGroups(aid string) bool {
 	auth := p.opts.Authorization
 	if slices.Contains(auth.Write.Accounts, aid) {
@@ -240,14 +243,20 @@ func (p *Poller) userGroupsFor(ctx context.Context, aid string) ([]jira.UserGrou
 	return groups, nil
 }
 
-// listRole resolves aid against the jira lists: write if a write entry
-// names the account or one of its groups, else triage if a triage entry
-// does, else unresolvedRole (denied by every threshold). Group membership
-// comes from the cycle cache filled by resolveEventRoles; an actor with no
-// cached groups matches no group entry (fail closed).
-func (p *Poller) listRole(aid string) string {
+// listRole resolves event's actor against the jira lists: write if a write
+// entry names the account or one of its groups, else triage if a triage
+// entry does, else unresolvedRole (denied by every threshold). Group
+// membership comes from the cycle cache filled by resolveEventRoles; an
+// actor with no cached groups matches no group entry (fail closed). A bot
+// matches account entries alone, even when the cache holds its groups: a
+// group entry gives no bot a role, the poller's own account included.
+func (p *Poller) listRole(event JiraEvent) string {
 	auth := p.opts.Authorization
-	groups := p.userGroups[aid]
+	aid := actorID(event)
+	var groups []jira.UserGroupInfo
+	if p.actorKind(event) != "bot" {
+		groups = p.userGroups[aid]
+	}
 	if listMatches(auth.Write, aid, groups) {
 		return "write"
 	}

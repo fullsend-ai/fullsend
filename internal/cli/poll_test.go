@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,6 +38,7 @@ func clearPollEnv(t *testing.T) {
 		forge.VarGitLabRoleRegistry,
 		forge.VarGitLabDispatchRoute, "CI_JOB_TOKEN",
 		forge.VarGitLabAnalystUserID,
+		forge.VarGitLabCoderUserID,
 		forge.SecretGitLabPollerToken, forge.SecretGitLabAnalystToken,
 		forge.SecretGitLabCoderToken,
 		"JIRA_BASE_URL", "GITHUB_REPOSITORY",
@@ -44,6 +46,7 @@ func clearPollEnv(t *testing.T) {
 		"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL",
 		"FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET",
 		"TRIGGER_PAYLOAD", "FULLSEND_DISPATCH_SECRET",
+		"GITHUB_SERVER_URL", "GITHUB_API_URL",
 	} {
 		t.Setenv(v, "")
 	}
@@ -133,7 +136,7 @@ model: opus
 image: ghcr.io/fullsend-ai/fullsend-sandbox:latest
 trigger: |
   event.source.system == "jira"
-  && event.transition.kind == "comment_added"
+  && event.transition.kind == "label_changed"
 `), 0o644))
 	cfg := config.NewPerRepoConfig(nil, "acme/platform")
 	cfg.SetAgents([]config.AgentEntry{{Name: "code", Source: "harness/code.yaml"}})
@@ -141,17 +144,11 @@ trigger: |
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), data, 0o644))
 
-	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "normative", "normalized-event", "v1", "examples", "jira-fs-triage-comment.json"))
-	require.NoError(t, err)
-	ev, err := normevent.ParseJSON(raw)
-	require.NoError(t, err)
-	require.Equal(t, normevent.SystemJira, ev.Source.System)
-
 	// The other built-ins resolve with no trigger, so only code matches.
 	stubJiraBuiltins(t, map[string]string{})
 	m, err := newCELMatcher(context.Background(), dir)
 	require.NoError(t, err)
-	records, err := m.Match(context.Background(), ev)
+	records, err := m.Match(context.Background(), jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite))
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	assert.Equal(t, "code", records[0].Agent)
@@ -236,7 +233,7 @@ func TestValidateJiraPollArgs(t *testing.T) {
 			if outputPath == "" && tc.wantOK {
 				outputPath = "dispatches.json"
 			}
-			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir)
+			args, err := validateJiraPollArgs(settings, tc.targetRepo, outputPath, fullsendDir, "")
 
 			if tc.wantOK {
 				require.NoError(t, err)
@@ -603,6 +600,82 @@ func TestGitLabAnalystUserID(t *testing.T) {
 	}
 }
 
+// TestGitLabCoderUserID pins the Coder-ID reader (#7421): unset matches no
+// author, a valid ID parses, and a malformed value errors. The unset case
+// must log the one-time rollout warning — the signal operators watch for a
+// job script that predates the Coder ID export — and the set and malformed
+// cases must not.
+func TestGitLabCoderUserID(t *testing.T) {
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	env := func(v string) func(string) string {
+		return func(key string) string {
+			if key == forge.VarGitLabCoderUserID {
+				return v
+			}
+			return ""
+		}
+	}
+
+	id, err := gitlabCoderUserID(env(""))
+	require.NoError(t, err)
+	assert.Zero(t, id, "unset must match no author")
+	assert.Contains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"an unset value must warn that no MR author classifies as the coder")
+
+	buf.Reset()
+	id, err = gitlabCoderUserID(env("66"))
+	require.NoError(t, err)
+	assert.Equal(t, 66, id)
+	assert.NotContains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"a set value must not warn")
+
+	buf.Reset()
+	for _, bad := range []string{"0", "-3", "abc", "6 "} {
+		_, err := gitlabCoderUserID(env(bad))
+		require.ErrorContains(t, err, forge.VarGitLabCoderUserID, "value %q", bad)
+	}
+	assert.NotContains(t, buf.String(), forge.VarGitLabCoderUserID+" is unset",
+		"a malformed value must not warn")
+}
+
+// TestPollCmd_GitLabMalformedCoderUserID covers both GitLab entry paths
+// wiring the Coder ID (#7421): a malformed value fails before any event
+// is routed instead of silently disabling the coder's label-free
+// exemption.
+func TestPollCmd_GitLabMalformedCoderUserID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/user" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":100,"username":"fullsend-poller"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	t.Run("cron poll", func(t *testing.T) {
+		clearPollEnv(t)
+		t.Setenv(forge.SecretGitLabPollerToken, "poller-tok")
+		t.Setenv("CI_COMMIT_REF_NAME", "main")
+		t.Setenv(forge.VarGitLabCoderUserID, "not-a-number")
+		cmd := newPollCmd()
+		cmd.SetArgs([]string{"--forge", "gitlab", "--project", "group/project", "--gitlab-url", srv.URL, "--fullsend-dir", t.TempDir()})
+		require.ErrorContains(t, cmd.Execute(), forge.VarGitLabCoderUserID)
+	})
+
+	t.Run("webhook", func(t *testing.T) {
+		clearPollEnv(t)
+		t.Setenv(forge.SecretGitLabPollerToken, "poller-tok")
+		t.Setenv("CI_COMMIT_REF_NAME", "main")
+		t.Setenv(forge.VarGitLabCoderUserID, "not-a-number")
+		webhookPayloadFile(t, `{}`)
+		require.ErrorContains(t, runWebhookCmd(t, "--project", "group/project", "--gitlab-url", srv.URL), forge.VarGitLabCoderUserID)
+	})
+}
+
 // TestPollCmd_GitLabMalformedAnalystUserID covers both GitLab entry paths
 // wiring the Analyst ID (#8807): a malformed value fails before any event
 // is routed instead of silently disabling the Analyst marker.
@@ -673,16 +746,29 @@ func TestCELMatcher_PerHarnessRoleThreshold(t *testing.T) {
 	}
 }
 
-func jiraLabelAddedEvent(role normevent.ActorRole) *normevent.Event {
-	return &normevent.Event{
-		Repo:   "acme/platform",
-		Source: normevent.Source{System: normevent.SystemJira, RawType: "changelog", RawAction: "updated"},
-		Entity: normevent.Entity{Kind: normevent.EntityWorkItem, ID: 10042, Key: "PROJ-123"},
-		Transition: normevent.Transition{
-			Kind:  normevent.TransitionLabelChanged,
-			Label: &normevent.LabelChange{Name: "ready-to-code", Action: "added"},
-		},
-		Actor: normevent.Actor{ID: "557058:abc", Kind: normevent.ActorHuman, Role: role},
+// jiraLabelAddedEvent returns the Jira poll adapter's label-added example
+// (jira-label-added.json) with label as the added label, both in the
+// transition and in the work item's labels, and role as the actor's role.
+func jiraLabelAddedEvent(t *testing.T, label string, role normevent.ActorRole) *normevent.Event {
+	t.Helper()
+	ev := loadExampleEvent(t, "jira-label-added.json")
+	i := slices.Index(ev.State.Labels, ev.Transition.Label.Name)
+	require.GreaterOrEqual(t, i, 0, "the example's labels include the added label")
+	ev.State.Labels[i] = label
+	ev.Transition.Label.Name = label
+	ev.Actor.Role = role
+	return ev
+}
+
+func TestJiraLabelAddedEvent_IsValid(t *testing.T) {
+	// The poller skips an event that fails validation before the matcher
+	// sees it, so the label-added events these tests match must be valid.
+	for _, role := range []normevent.ActorRole{normevent.RoleNone, normevent.RoleTriage, normevent.RoleWrite} {
+		ev := jiraLabelAddedEvent(t, "ready-to-code", role)
+		require.NoError(t, ev.Validate(), role)
+		assert.Equal(t, role, ev.Actor.Role)
+		assert.Equal(t, "ready-to-code", ev.Transition.Label.Name)
+		assert.Contains(t, ev.State.Labels, "ready-to-code")
 	}
 }
 
@@ -703,19 +789,19 @@ func TestCELMatcher_JiraLabelRule(t *testing.T) {
 	}
 
 	noEntry := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}}
-	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Empty(t, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"no jira entry: the role threshold applies")
-	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleTriage)))
-	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(normevent.RoleWrite)))
+	assert.Equal(t, []string{"triage"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)))
+	assert.Equal(t, []string{"triage", "code"}, agents(noEntry, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleWrite)))
 
 	editors := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira}}
-	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(normevent.RoleNone)),
+	assert.Equal(t, []string{"triage", "code"}, agents(editors, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)),
 		"jira entry with labels: jira_editors (default): any label author dispatches")
 
 	for _, labels := range []string{config.JiraLabelsAllowlist, config.JiraLabelsProjectRoles} {
 		m := &celMatcher{Matcher: &jiradispatch.Matcher{Candidates: candidates}, jiraAuth: &config.AuthorizationProvider{Provider: config.AuthProviderJira, Labels: labels}}
-		assert.Empty(t, agents(m, jiraLabelAddedEvent(normevent.RoleNone)), labels)
-		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(normevent.RoleTriage)), labels)
+		assert.Empty(t, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleNone)), labels)
+		assert.Equal(t, []string{"triage"}, agents(m, jiraLabelAddedEvent(t, "ready-to-code", normevent.RoleTriage)), labels)
 	}
 }
 
@@ -841,7 +927,7 @@ authorization:
 	assert.Contains(t, logs.String(), "triage.accounts_from: TRIAGE_ACCOUNTS is unset or empty")
 
 	// With no jira entry both forges get the zero value: project roles for
-	// every event, as before the provider existed.
+	// every event but a comment.
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
 `), 0o644))
 	m, err = newCELMatcher(context.Background(), dir)

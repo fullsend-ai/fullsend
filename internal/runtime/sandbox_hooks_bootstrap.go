@@ -2,7 +2,8 @@ package runtime
 
 import (
 	"fmt"
-	"os"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,38 +22,35 @@ type SandboxHooksBootstrap interface {
 	SandboxHookConfig() security.SandboxHookConfig
 }
 
+// hookScriptMode is the mode each hook script was left with when it was
+// staged in a temp file, uploaded and then chmod +x'd one at a time.
+const hookScriptMode = sandbox.StagedFileMode | 0o111
+
 // installHookScripts creates hooksDir inside the sandbox, uploads every
 // enabled hook script into it and marks each executable. It is
 // runtime-neutral: callers pass the directory their runtime will invoke the
-// scripts from.
+// scripts from. All scripts go up in one archive with their executable mode
+// already set (see sandbox.UploadFiles), so the cost does not grow with the
+// number of enabled hooks.
 func installHookScripts(sandboxName, hooksDir string, hooks security.SandboxHookConfig) error {
-	mkdirCmd := "mkdir -p " + shellQuote(hooksDir)
-	if _, _, _, err := sandbox.Exec(sandboxName, mkdirCmd, 10*time.Second); err != nil {
-		return fmt.Errorf("creating hooks dir %s: %w", hooksDir, err)
+	files := security.HookFiles(hooks)
+	if len(files) == 0 {
+		mkdirCmd := "mkdir -p " + shellQuote(hooksDir)
+		if _, _, _, err := sandbox.Exec(sandboxName, mkdirCmd, 10*time.Second); err != nil {
+			return fmt.Errorf("creating hooks dir %s: %w", hooksDir, err)
+		}
+		return nil
 	}
-	for name, content := range security.HookFiles(hooks) {
-		tmpFile, err := os.CreateTemp("", "fullsend-hook-*")
-		if err != nil {
-			return fmt.Errorf("creating temp file for hook %s: %w", name, err)
-		}
-		if _, err := tmpFile.Write(content); err != nil {
-			tmpFile.Close()
-			os.Remove(tmpFile.Name())
-			return fmt.Errorf("writing hook %s: %w", name, err)
-		}
-		tmpFile.Close()
-
-		remotePath := hooksDir + "/" + name
-		if err := sandbox.Upload(sandboxName, tmpFile.Name(), remotePath); err != nil {
-			os.Remove(tmpFile.Name())
-			return fmt.Errorf("copying hook %s to sandbox: %w", name, err)
-		}
-		os.Remove(tmpFile.Name())
-
-		chmodCmd := "chmod +x " + shellQuote(remotePath)
-		if _, _, _, err := sandbox.Exec(sandboxName, chmodCmd, 10*time.Second); err != nil {
-			return fmt.Errorf("chmod hook %s: %w", name, err)
-		}
+	uploads := make([]sandbox.FileUpload, 0, len(files))
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		uploads = append(uploads, sandbox.FileUpload{
+			Data:       files[name],
+			RemotePath: hooksDir + "/" + name,
+			Mode:       hookScriptMode,
+		})
+	}
+	if err := sandbox.UploadFiles(sandboxName, uploads); err != nil {
+		return fmt.Errorf("copying hook scripts to sandbox %s: %w", hooksDir, err)
 	}
 	return nil
 }

@@ -63,6 +63,8 @@ func canonicalForgeEnvVars() map[string]struct{} {
 		forge.VarGitLabBotToken,
 		forge.VarGitLabDispatchRoute,
 		forge.VarGitLabAnalystUserID,
+		forge.VarGitLabBotUserIDs,
+		forge.VarGitLabCoderUserID,
 		forge.VarGitLabTriggerAccount,
 		forge.VarGitLabDispatchActivation,
 		forge.VarGitLabRoleRegistry,

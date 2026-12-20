@@ -182,3 +182,135 @@ func TestEnsureGitLabWebhookFastPath_UnsafeTokenRevokedBeforeReplacement(t *test
 		assert.Len(t, c.triggers(), 2, "routine rotation keeps the old token until the new one is wired in")
 	})
 }
+
+// mrOnlyJob is the shape reported in #10625: a merge-request-only job that
+// skips the checkout. Its rules exclude trigger, pipeline, api and schedule
+// pipelines.
+const mrOnlyJob = `
+mr-other-target:
+  stage: test
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - echo "no-op"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME !~ /^(main|preprod|prod)$/
+`
+
+// A job's own variables: apply only to that job, so an override in a job the
+// scanned source never runs does not defer the fast path (#10625). Overrides
+// that can reach a job the source runs, or whose reach the scan cannot
+// establish, still do.
+func TestTriggerExtraWork_ExcludedJobVariables(t *testing.T) {
+	const override = "predefined-variable override prevents trigger isolation: "
+	rejectTrigger := "  rules:\n    - if: '$CI_PIPELINE_SOURCE == \"trigger\"'\n      when: never\n"
+	cases := map[string]struct {
+		ci       string
+		allowJob func(string) bool
+		shared   func(string) bool
+		want     string
+	}{
+		"merge-request-only job": {
+			ci: mrOnlyJob,
+		},
+		"job that sets when: never": {
+			ci: "job:\n  script: [x]\n  when: never\n  variables:\n    HOME: /tmp\n",
+		},
+		"job excluded through an extends template": {
+			ci: ".reject:\n" + rejectTrigger + "job:\n  extends: .reject\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n",
+		},
+		"top-level variables": {
+			ci:   "variables:\n  GIT_STRATEGY: none\n" + mrOnlyJob,
+			want: override + "GIT_STRATEGY",
+		},
+		"job the source admits": {
+			ci:   "job:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n  rules:\n    - when: on_success\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"job without rules": {
+			ci:   "job:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"job whose rules cannot be evaluated": {
+			ci:   "job:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n  rules:\n    - changes: [src/**]\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"job whose extends cannot be resolved": {
+			ci:   "job:\n  extends: .elsewhere\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"override of a variable the exclusion is evaluated with": {
+			ci:   "job:\n  script: [x]\n  variables:\n    CI_PIPELINE_SOURCE: merge_request_event\n" + rejectTrigger,
+			want: override + "CI_PIPELINE_SOURCE",
+		},
+		"merge key in excluded job variables": {
+			ci:   ".vars: &vars\n  FOO: bar\njob:\n  script: [x]\n  variables:\n    <<: *vars\n" + rejectTrigger,
+			want: override + "<<",
+		},
+		"rules:variables in an excluded job": {
+			ci:   "job:\n  script: [x]\n  rules:\n    - if: '$CI_PIPELINE_SOURCE == \"trigger\"'\n      when: never\n    - if: '$CI_PIPELINE_SOURCE == \"push\"'\n      variables:\n        GIT_STRATEGY: none\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"hidden template extended by an excluded job": {
+			ci:   ".no-clone:\n  variables:\n    GIT_STRATEGY: none\njob:\n  extends: .no-clone\n  script: [x]\n" + rejectTrigger,
+			want: override + "GIT_STRATEGY",
+		},
+		"excluded job extended by another job": {
+			ci:   "base:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n" + rejectTrigger + "job:\n  extends: base\n" + rejectTrigger,
+			want: override + "GIT_STRATEGY",
+		},
+		"excluded job named in a !reference": {
+			ci:   "base:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n" + rejectTrigger + "job:\n  script: [x]\n  variables:\n    FOO: !reference [base, variables, GIT_STRATEGY]\n" + rejectTrigger,
+			want: override + "GIT_STRATEGY",
+		},
+		"non-literal extends elsewhere in the file": {
+			ci:   ".tpl:\n  extends: '$[[ inputs.base ]]'\n" + mrOnlyJob,
+			want: override + "GIT_STRATEGY",
+		},
+		"anchored excluded job merged into another job": {
+			ci:   "base: &base\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n" + rejectTrigger + "job:\n  <<: *base\n",
+			want: override + "GIT_STRATEGY",
+		},
+		"anchored variables reused by another job": {
+			ci:   "base:\n  script: [x]\n  variables: &vars\n    GIT_STRATEGY: none\n" + rejectTrigger + "job:\n  script: [x]\n  variables: *vars\n" + rejectTrigger,
+			want: override + "GIT_STRATEGY",
+		},
+		"excluded job another file also defines": {
+			ci:     mrOnlyJob,
+			shared: func(n string) bool { return n == "mr-other-target" },
+			want:   override + "GIT_STRATEGY",
+		},
+		"allowed Fullsend job": {
+			ci:       mrOnlyJob,
+			allowJob: func(n string) bool { return n == "mr-other-target" },
+			want:     override + "GIT_STRATEGY",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := triggerExtraWorkProblemForSource([]byte(tc.ci), "the committed .gitlab-ci.yml", "main", "trigger", nil, tc.allowJob, nil, tc.shared)
+			if tc.want == "" {
+				assert.Empty(t, got)
+				return
+			}
+			assert.Equal(t, "the committed .gitlab-ci.yml: "+tc.want, got)
+		})
+	}
+}
+
+// The exemption is decided per scanned source: a job's variables are exempt
+// only for the sources whose pipelines its rules exclude it from.
+func TestTriggerExtraWork_ExcludedJobVariablesPerSource(t *testing.T) {
+	t.Run("excluded from every scanned source", func(t *testing.T) {
+		assert.Empty(t, triggerExtraWorkProblems([]byte(mrOnlyJob), "the committed .gitlab-ci.yml", "main", true, nil, nil, nil))
+	})
+
+	t.Run("excluded from trigger pipelines only", func(t *testing.T) {
+		ci := "job:\n  script: [x]\n  variables:\n    GIT_STRATEGY: none\n  rules:\n    - if: '$CI_PIPELINE_SOURCE == \"trigger\"'\n      when: never\n    - when: on_success\n"
+
+		assert.Empty(t, triggerExtraWorkProblems([]byte(ci), "the committed .gitlab-ci.yml", "main", false, nil, nil, nil))
+		assert.Equal(t,
+			[]string{"the committed .gitlab-ci.yml: predefined-variable override prevents trigger isolation: GIT_STRATEGY"},
+			triggerExtraWorkProblems([]byte(ci), "the committed .gitlab-ci.yml", "main", true, nil, nil, nil))
+	})
+}

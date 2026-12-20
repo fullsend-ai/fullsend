@@ -10,12 +10,12 @@ Feature: Runner secrets resolved from Vault through the job's workload identity
   at job cleanup. Each scenario stores synthetic secrets under its own
   prefix and selects them in the leased repository's config.base.yaml.
 
-  A host-side pre-script prints a fingerprint of each secret it
-  received, never the value, so the steps can check which value reached
-  which consumer. The scenarios are skipped outside GitHub Actions or
-  without Podman (BEHAVIOUR_OPENBAO). When a scenario fails, the OpenBao
-  audit log under BEHAVIOUR_ARTIFACT_DIR/openbao records each request
-  with the run's traceparent.
+  A host-side pre-script prints a fingerprint of each secret it received,
+  never the value, so the steps can check which value reached which consumer.
+  With BEHAVIOUR_OPENBAO unset, the scenarios are skipped outside GitHub
+  Actions, without Podman, or, as a stopgap until a named tunnel (#10376),
+  while the Cloudflare quick-tunnel service is unavailable from the runner.
+  When a scenario fails, the OpenBao audit log under BEHAVIOUR_ARTIFACT_DIR/openbao records each request with the run's traceparent.
 
   Background:
     Given the Vault test server is running

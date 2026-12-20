@@ -1077,7 +1077,7 @@ func TestPollClient_CreatePipelineWithInputs(t *testing.T) {
 		})
 	})
 
-	id, webURL, err := pc.CreatePipelineWithInputs(ctx, "myorg", "myrepo", "main", map[string]forge.PipelineInputValue{
+	id, webURL, err := pc.CreatePipelineWithInputs(ctx, time.Time{}, "myorg", "myrepo", "main", map[string]forge.PipelineInputValue{
 		"stage":   forge.StringInput("triage"),
 		"is_fork": forge.BoolInput(true),
 	})
@@ -1097,7 +1097,7 @@ func TestPollClient_CreatePipelineWithInputs_Error(t *testing.T) {
 		writeJSON(t, w, http.StatusForbidden, map[string]string{"message": "403 Forbidden"})
 	})
 
-	_, _, err := pc.CreatePipelineWithInputs(ctx, "myorg", "myrepo", "main", nil)
+	_, _, err := pc.CreatePipelineWithInputs(ctx, time.Time{}, "myorg", "myrepo", "main", nil)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "403")
 	assert.True(t, handlerCalled, "pipeline handler must be called")
@@ -1130,7 +1130,7 @@ func TestPollClient_CreateChildPipelineWithInputs(t *testing.T) {
 		})
 	})
 
-	id, webURL, err := pc.CreateChildPipelineWithInputs(ctx, "myorg", "myrepo", "main", "job-token-value", map[string]forge.PipelineInputValue{
+	id, webURL, err := pc.CreateChildPipelineWithInputs(ctx, time.Time{}, "myorg", "myrepo", "main", "job-token-value", map[string]forge.PipelineInputValue{
 		"stage": forge.StringInput("triage"),
 	})
 	require.NoError(t, err)
@@ -1152,7 +1152,7 @@ func TestPollClient_CreateChildPipelineWithInputs_NilInputsSendsEmptyObject(t *t
 		writeJSON(t, w, http.StatusOK, map[string]any{"id": 45, "web_url": "u"})
 	})
 
-	id, _, err := pc.CreateChildPipelineWithInputs(ctx, "myorg", "myrepo", "main", "job-token-value", nil)
+	id, _, err := pc.CreateChildPipelineWithInputs(ctx, time.Time{}, "myorg", "myrepo", "main", "job-token-value", nil)
 	require.NoError(t, err)
 	assert.Equal(t, int64(45), id)
 	assert.Equal(t, 1, calls, "the trigger handler must be called")
@@ -1164,7 +1164,7 @@ func TestPollClient_CreateChildPipelineWithInputs_Errors(t *testing.T) {
 		mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/trigger/pipeline", func(w http.ResponseWriter, r *http.Request) {
 			t.Fatal("no request may be sent without a job token")
 		})
-		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), "myorg", "myrepo", "main", "", nil)
+		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), time.Time{}, "myorg", "myrepo", "main", "", nil)
 		require.ErrorContains(t, err, "CI job token is empty")
 	})
 
@@ -1175,7 +1175,7 @@ func TestPollClient_CreateChildPipelineWithInputs_Errors(t *testing.T) {
 			calls++
 			writeJSON(t, w, http.StatusBadGateway, map[string]string{"message": "502 Bad Gateway"})
 		})
-		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), "myorg", "myrepo", "main", "job-token-value", nil)
+		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), time.Time{}, "myorg", "myrepo", "main", "job-token-value", nil)
 		require.ErrorContains(t, err, "502")
 		assert.NotContains(t, err.Error(), "job-token-value")
 		assert.Equal(t, 1, calls, "a job-token trigger must never be retried")
@@ -1198,7 +1198,7 @@ func TestPollClient_CreateChildPipelineWithInputs_Errors(t *testing.T) {
 				calls++
 				http.Redirect(w, r, target.URL+"/capture", code)
 			})
-			_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), "myorg", "myrepo", "main", "job-token-value", nil)
+			_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), time.Time{}, "myorg", "myrepo", "main", "job-token-value", nil)
 			require.ErrorContains(t, err, strconv.Itoa(code))
 			assert.NotContains(t, err.Error(), "job-token-value")
 			assert.Equal(t, 1, calls)
@@ -1214,7 +1214,7 @@ func TestPollClient_CreateChildPipelineWithInputs_Errors(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte("not json"))
 		})
-		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), "myorg", "myrepo", "main", "job-token-value", nil)
+		_, _, err := pc.CreateChildPipelineWithInputs(context.Background(), time.Time{}, "myorg", "myrepo", "main", "job-token-value", nil)
 		require.ErrorContains(t, err, "decode triggered pipeline response")
 		assert.Equal(t, 1, calls, "the trigger handler must be called")
 	})
@@ -1223,7 +1223,7 @@ func TestPollClient_CreateChildPipelineWithInputs_Errors(t *testing.T) {
 		pc, _ := setupPollTest(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, _, err := pc.CreateChildPipelineWithInputs(ctx, "myorg", "myrepo", "main", "job-token-value", nil)
+		_, _, err := pc.CreateChildPipelineWithInputs(ctx, time.Time{}, "myorg", "myrepo", "main", "job-token-value", nil)
 		require.ErrorContains(t, err, "trigger pipeline with job token")
 	})
 }
@@ -1287,4 +1287,106 @@ func TestListMergeRequestCommits_Error(t *testing.T) {
 	_, err := pc.ListMergeRequestCommits(ctx, "myorg", "myrepo", 10)
 	require.Error(t, err)
 	assert.True(t, handlerCalled)
+}
+
+func TestPollCreateIssueNote(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "agent did not start", body["body"])
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": 99, "body": body["body"]})
+	})
+
+	require.NoError(t, pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "agent did not start"))
+	assert.True(t, handlerCalled)
+}
+
+func TestPollCreateIssueNote_APIError(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		writeJSON(t, w, http.StatusForbidden, map[string]any{"message": "403 Forbidden"})
+	})
+
+	err := pc.CreateIssueNote(ctx, "myorg", "myrepo", 7, "agent did not start")
+	require.Error(t, err)
+	assert.True(t, handlerCalled)
+	assert.Contains(t, err.Error(), "create note on issue #7")
+}
+
+func TestListPipelineJobs(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "100", r.URL.Query().Get("per_page"))
+		page := r.URL.Query().Get("page")
+		if page == "1" {
+			full := make([]map[string]any, 100)
+			for i := range full {
+				full[i] = map[string]any{"id": i + 1, "name": "job", "status": "success", "started_at": "2026-12-01T10:00:00Z"}
+			}
+			full[0] = map[string]any{"id": 1, "name": "fullsend fix agent", "status": "failed", "failure_reason": "runner_system_failure", "started_at": nil}
+			writeJSON(t, w, http.StatusOK, full)
+			return
+		}
+		assert.Equal(t, "2", page)
+		writeJSON(t, w, http.StatusOK, []map[string]any{{"id": 101, "name": "last", "status": "running", "started_at": "2026-12-01T10:05:00Z"}})
+	})
+
+	jobs, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
+	require.NoError(t, err)
+	assert.True(t, handlerCalled)
+	require.Len(t, jobs, 101)
+	assert.Equal(t, "failed", jobs[0].Status)
+	assert.Equal(t, "runner_system_failure", jobs[0].FailureReason)
+	assert.Nil(t, jobs[0].StartedAt)
+	require.NotNil(t, jobs[100].StartedAt)
+	assert.Equal(t, "running", jobs[100].Status)
+	assert.Equal(t, int64(101), jobs[100].ID)
+}
+
+func TestListPipelineJobs_Error(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		writeJSON(t, w, http.StatusNotFound, map[string]any{"message": "404 Not Found"})
+	})
+
+	_, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
+	require.Error(t, err)
+	assert.True(t, handlerCalled)
+	assert.Contains(t, err.Error(), "list pipeline 55 jobs page 1")
+}
+
+func TestListPipelineJobs_DecodeError(t *testing.T) {
+	pc, mux := setupPollTest(t)
+	ctx := context.Background()
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/pipelines/55/jobs", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{not json"))
+	})
+
+	_, err := pc.ListPipelineJobs(ctx, "myorg", "myrepo", 55)
+	require.Error(t, err)
+	assert.True(t, handlerCalled)
+	assert.Contains(t, err.Error(), "decode pipeline 55 jobs page 1")
 }

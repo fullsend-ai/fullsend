@@ -258,8 +258,11 @@ func extractCommand(body string) (command, instruction string) {
 
 // resolveRole maps the event actor to an ADR 0054 role from the source
 // roleSourceFor picks: the jira authorization lists (write, triage, or
-// "none"), no resolution ("none", for label-added events the dispatch gate
-// authorizes by Jira's Edit Issues permission), or the Jira project role.
+// "none", from account entries alone for a bot), no resolution ("none":
+// every comment, a label-added event the dispatch gate authorizes by Jira's
+// Edit Issues permission, and any event other than a label addition under a
+// jira entry that sets no lists and does not select labels: project_roles),
+// or the Jira project role.
 //
 // A project role comes only from the roster of the event's own issue
 // project (the project part of its key), loaded once per cycle for each
@@ -278,7 +281,7 @@ func (p *Poller) resolveRole(event JiraEvent) string {
 	case roleNotResolved:
 		return unresolvedRole
 	case roleFromLists:
-		return p.listRole(aid)
+		return p.listRole(event)
 	}
 	roster, ok := p.rosters[issueProjectKey(event.IssueKey)]
 	if !ok || roster == nil {

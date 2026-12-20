@@ -1308,10 +1308,18 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 
 	// These entries are applied before the failing one: the agent is
 	// rewritten, the transitive skill appended and the override planned.
+	// The provider and profile URL entries are locked so replay's list-entry
+	// check passes and they are consumed via the resolved lists.
+	providerContent := []byte("name: my-provider\ntype: anthropic\n")
+	providerHash := fetch.ComputeSHA256(providerContent)
+	profileContent := []byte("id: anthropic\nname: Anthropic\n")
+	profileHash := fetch.ComputeSHA256(profileContent)
 	commonDeps := []lock.DependencyEntry{
 		{Field: "agent", URL: agentURL, SHA256: agentHash},
 		{Field: "skills[https://example.com/parent:dep0]", URL: sharedURL, SHA256: sharedHash},
 		{Field: "skills[0].overrides[x.md]", URL: overrideURL, SHA256: overrideHash},
+		{Field: "providers[0]", URL: "https://example.com/providers/p.yaml", SHA256: providerHash},
+		{Field: "openshell.profiles[0]", URL: "https://example.com/profiles/p.yaml", SHA256: profileHash},
 	}
 	scriptDep := func(field string) lock.DependencyEntry {
 		return lock.DependencyEntry{Field: field, URL: scriptURL, SHA256: scriptHash, Type: "directory"}
@@ -1378,6 +1386,8 @@ func TestResolveFromLock_ErrorAfterMutationLeavesHarnessUnchanged(t *testing.T) 
 			require.NoError(t, fetch.CachePut(root, agentURL, agentContent))
 			require.NoError(t, fetch.CachePut(root, sharedURL, sharedContent))
 			require.NoError(t, fetch.CachePut(root, overrideURL, overrideContent))
+			require.NoError(t, fetch.CachePut(root, "https://example.com/providers/p.yaml", providerContent))
+			require.NoError(t, fetch.CachePut(root, "https://example.com/profiles/p.yaml", profileContent))
 			_, err := fetch.CachePutDir(root, scriptsURL, scriptFiles)
 			require.NoError(t, err)
 			_, err = fetch.CachePutDir(root, pluginURL, pluginFiles)

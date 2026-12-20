@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -164,7 +163,9 @@ func resolveJiraRunEnv(ctx context.Context, trackerSource string, jc jiraConn, o
 
 // jiraGatewayDiscoveryTimeout bounds the cloud-ID lookup a Jira-sourced run
 // makes before the sandbox starts, so an unreachable site can't stall it.
-const jiraGatewayDiscoveryTimeout = 10 * time.Second
+// It is the shared client's discovery budget, which leaves room for every
+// retry attempt, so one dropped connection does not end the run.
+const jiraGatewayDiscoveryTimeout = jira.CloudIDDiscoveryTimeout
 
 // issueNumberFlagEnv returns the ISSUE_NUMBER value run exports and whether
 // to export it at all.

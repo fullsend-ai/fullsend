@@ -284,7 +284,7 @@ Overlay `when` expressions are evaluated with:
 
 | Variable | Type | Source |
 |---|---|---|
-| `event` | `map[string]any` | The triggering event (the serialized `normevent.Event`) — fields like `source.system`, `entity.kind`, `transition.kind`. The ADR 0107 fields `actor.bot_role` and `actor.role_verified` are present only when an adapter performed a bot-role lookup; guard them with `has()`. Optional `state.issue_type` carries the current Jira type (`id`, `name`, `is_subtask`); guard with `has(event.state.issue_type)`. It is preserved in `_normalized_event` without a separate legacy payload field |
+| `event` | `map[string]any` | The triggering event (the serialized `normevent.Event`) — fields like `source.system`, `entity.kind`, `transition.kind`. The ADR 0107 fields `actor.bot_role` and `actor.role_verified` are present only when an adapter performed a bot-role lookup; guard them with `has()`. Optional `state.issue_type` carries the current Jira type (`id`, `name`, `is_subtask`); guard with `has(event.state.issue_type)`. Optional `state.change_proposal.author_kind` carries the MR author's classification the GitLab adapters resolved (#7421) — `coder` (the registered Coder identity), `bot`, or `human`; guard with `has(event.state.change_proposal.author_kind)`, and treat absence as unknown, failing closed the way the dispatch router's fix-eligibility gate does. Optional `state.change_proposal.author_role` carries the MR author's project membership role the same adapters resolved (#7421), in `actor.role`'s vocabulary (GitLab `Developer` maps to `write`); guard with `has(event.state.change_proposal.author_role)`. Both are resolved routing facts, not authorization. All three fields are preserved in `_normalized_event` without a separate legacy payload field (see the [normative projection row](../normative/normalized-event/v1/README.md#author-identity-statechange_proposalauthor_kind)); the pre-existing `state.change_proposal.is_fork` and `state.change_proposal.author_id` have never been listed in this table and remain undocumented here |
 | `runtime.forge` | `string` | Effective forge platform (precedence: CLI flag > config.forge > CI env vars) |
 | `config` | `map[string]any` | Full per-repo config from `config.yaml`, with `allowed_remote_resources` as the effective list the command families that run or edit agents resolve — run/lint/lock, harness dispatch, `dispatch --route`, the Jira poll and the agent-editing commands (the layered chain with fullsend's default prefixes ensured on a non-empty result); the key is omitted when the resolved list is empty, so an explicit `[]` stays deny-all |
 
@@ -333,9 +333,13 @@ same way for a non-command note (see
 complete event does not fit the budget fails the dispatch closed instead of
 falling back.
 In the complete form the
-event's `state.labels` is bounded to a 1024-byte JSON prefix; entries past
-the bound are dropped, except fullsend's own control labels (`fullsend-fix`,
-`fullsend-no-fix`), which the bound keeps so the fix kill switch survives it.
+event's `state.labels` is bounded to 1024 JSON bytes. Fitting lists stay
+unchanged. Overflow reserves the exact fix stop/opt-in and triage-skip
+controls, including legacy aliases, plus the smallest valid fix budget;
+other valid budgets and then an ordinary-label prefix fill remaining space,
+keeping retained labels in input order. Arbitrary `fs:*` labels
+get no reservation. The [dispatch payload contract](../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)
+defines the finite control set and budget grammar.
 A non-command comment body is bounded to 270 runes.
 Each other attacker-shaped single string (branch refs, the
 head_repo/base_repo paths, logins, the label name) is bounded to a 258-byte

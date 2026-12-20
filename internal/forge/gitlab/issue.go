@@ -65,16 +65,17 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 	}
 
 	var result struct {
-		ID        int64        `json:"id"`
-		IID       int          `json:"iid"`
-		Title     string       `json:"title"`
-		Desc      string       `json:"description"`
-		WebURL    string       `json:"web_url"`
-		Labels    gitlabLabels `json:"labels"`
-		State     string       `json:"state"`
-		CreatedAt string       `json:"created_at"`
-		UpdatedAt string       `json:"updated_at"`
-		Author    *struct {
+		ID           int64        `json:"id"`
+		IID          int          `json:"iid"`
+		Title        string       `json:"title"`
+		Desc         string       `json:"description"`
+		WebURL       string       `json:"web_url"`
+		Labels       gitlabLabels `json:"labels"`
+		State        string       `json:"state"`
+		Confidential bool         `json:"confidential"`
+		CreatedAt    string       `json:"created_at"`
+		UpdatedAt    string       `json:"updated_at"`
+		Author       *struct {
 			Username string `json:"username"`
 		} `json:"author"`
 		Assignees []struct {
@@ -94,17 +95,18 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		assignees = append(assignees, a.Username)
 	}
 	return &forge.Issue{
-		ID:        result.ID,
-		Number:    result.IID,
-		Title:     result.Title,
-		Body:      result.Desc,
-		URL:       result.WebURL,
-		Labels:    result.Labels.strings(),
-		State:     normalizeIssueState(result.State),
-		CreatedAt: result.CreatedAt,
-		UpdatedAt: result.UpdatedAt,
-		Author:    author,
-		Assignees: assignees,
+		ID:           result.ID,
+		Number:       result.IID,
+		Title:        result.Title,
+		Body:         result.Desc,
+		URL:          result.WebURL,
+		Labels:       result.Labels.strings(),
+		State:        normalizeIssueState(result.State),
+		Confidential: result.Confidential,
+		CreatedAt:    result.CreatedAt,
+		UpdatedAt:    result.UpdatedAt,
+		Author:       author,
+		Assignees:    assignees,
 	}, nil
 }
 
@@ -254,6 +256,17 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.put(ctx, path, map[string]string{"state_event": "close"})
 	if err != nil {
 		return fmt.Errorf("close issue #%d: %w", number, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces an issue's description.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	resp, err := c.put(ctx, path, map[string]string{"description": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d description: %w", number, err)
 	}
 	resp.Body.Close()
 	return nil

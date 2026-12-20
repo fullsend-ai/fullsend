@@ -3,6 +3,7 @@ package jira
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 )
 
@@ -41,6 +42,9 @@ type IssueFields struct {
 	// Project is the issue's project. Its ID is the immutable Jira
 	// container identity for trace binding; the key is display-only.
 	Project *ProjectRef `json:"project,omitempty"`
+	// Security is the issue's security level. Nil when the issue is
+	// unrestricted (Jira omits or nulls the field).
+	Security *SecurityLevel `json:"security,omitempty"`
 	// Parent is the issue's parent (an epic, or the parent of a
 	// sub-task); nil when it has none. GetIssue returns it; SearchIssues
 	// does not request it.
@@ -65,6 +69,13 @@ const customFieldPrefix = "customfield_"
 type ProjectRef struct {
 	ID  string `json:"id"`
 	Key string `json:"key"`
+}
+
+// SecurityLevel is a Jira issue security level. ID is stable; Name is
+// the label shown in the UI.
+type SecurityLevel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // UnmarshalJSON decodes the standard fields and additionally collects
@@ -146,6 +157,9 @@ type IssueType struct {
 
 // Status represents the status of a Jira issue.
 type Status struct {
+	// ID is the status ID. Unlike the name, it does not change when an
+	// administrator renames the status.
+	ID             string         `json:"id,omitempty"`
 	Name           string         `json:"name"`
 	StatusCategory StatusCategory `json:"statusCategory"`
 }
@@ -281,6 +295,36 @@ type UserGroupInfo struct {
 type ProjectRoleActors struct {
 	DirectUsers map[string]bool // accountIDs directly assigned to this role
 	GroupIDs    []string        // group IDs assigned to this role
+}
+
+// ProjectRoleMembership is what one role-detail lookup found for an
+// account: whether it is a direct user actor of the role, and the
+// role's group actors, which may grant the account the role
+// indirectly. Whether the account belongs to any of the groups is not
+// resolved — that needs a separate per-user lookup these commands'
+// callers cannot rely on — so a caller reporting on a non-direct
+// member with groups present must say the account may still hold the
+// role, not that it does not.
+type ProjectRoleMembership struct {
+	// Direct reports whether the account is an actor listed as a user.
+	Direct bool
+	// Groups are the role's group actors, in response order.
+	Groups []RoleActorGroup
+}
+
+// GroupNames names the membership's group actors — each group's name,
+// or its ID where the name is absent — sorted, for reporting.
+func (m ProjectRoleMembership) GroupNames() []string {
+	names := make([]string, 0, len(m.Groups))
+	for _, g := range m.Groups {
+		if g.Name != "" {
+			names = append(names, g.Name)
+		} else {
+			names = append(names, g.GroupID)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // changelogPage is the paginated response from the changelog API.

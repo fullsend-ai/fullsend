@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 )
 
@@ -34,16 +35,35 @@ var preferredStatuses = map[string][]string{
 	StateClosed:  {"Done", "Closed", "Resolved"},
 }
 
+// Close reasons accepted by TransitionOptions.CloseReason. They apply only
+// to State "closed" on GitHub.
+const (
+	CloseReasonCompleted  = "completed"
+	CloseReasonNotPlanned = "not-planned"
+	CloseReasonDuplicate  = "duplicate"
+)
+
+// closeReasons maps each accepted close reason to GitHub's state_reason.
+var closeReasons = map[string]string{
+	CloseReasonCompleted:  forge.IssueCloseReasonCompleted,
+	CloseReasonNotPlanned: forge.IssueCloseReasonNotPlanned,
+	CloseReasonDuplicate:  forge.IssueCloseReasonDuplicate,
+}
+
 // TransitionOptions selects exactly one semantic State ("started" or
 // "closed"), exact Jira transition Name, or exact Jira target Status.
 // Resolution is an optional Jira resolution ID/name; Comment explains the
-// action in Markdown.
+// action in Markdown. AllowedIssueTypes is a Jira-only allowlist
+// of issue type names or IDs. CloseReason is an optional GitHub close
+// reason (completed, not-planned or duplicate) for State "closed".
 type TransitionOptions struct {
-	State      string
-	Name       string
-	Status     string
-	Resolution string
-	Comment    Body
+	State             string
+	Name              string
+	Status            string
+	Resolution        string
+	CloseReason       string
+	AllowedIssueTypes []string
+	Comment           Body
 }
 
 // Validate rejects conflicting or missing selectors before any write.
@@ -62,6 +82,14 @@ func (o TransitionOptions) Validate() error {
 	}
 	if o.State == StateStarted && o.Resolution != "" {
 		return fmt.Errorf("a resolution cannot be applied with lifecycle state %q", o.State)
+	}
+	if o.CloseReason != "" {
+		if o.State != StateClosed {
+			return fmt.Errorf("a close reason requires lifecycle state %q", StateClosed)
+		}
+		if closeReasons[o.CloseReason] == "" {
+			return fmt.Errorf("unsupported close reason %q: use %s, %s or %s", o.CloseReason, CloseReasonCompleted, CloseReasonNotPlanned, CloseReasonDuplicate)
+		}
 	}
 	return nil
 }
@@ -110,15 +138,28 @@ var _ Transitioner = (*JiraClient)(nil)
 
 // TransitionIssue delegates portable closure to the forge. The optional comment
 // is a second request; its failure explicitly reports the completed transition.
+// A CloseReason needs a forge with close reasons (GitHub); on any other forge
+// it fails before any request. An issue that is already closed is not
+// written, so its existing close reason is kept.
 func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, number int, opts TransitionOptions) (*TransitionResult, error) {
 	if err := opts.Validate(); err != nil {
 		return nil, err
+	}
+	if len(opts.AllowedIssueTypes) > 0 {
+		return nil, fmt.Errorf("--if-issue-type: %w (Jira only)", ErrNotSupported)
 	}
 	if opts.State == StateStarted {
 		return nil, fmt.Errorf("lifecycle state %q: %w (Jira only)", opts.State, ErrNotSupported)
 	}
 	if opts.State != StateClosed || opts.Resolution != "" {
 		return nil, fmt.Errorf("named transitions, target statuses and resolutions: %w (Jira only)", ErrNotSupported)
+	}
+	var reasoner forge.IssueCloseReasoner
+	if opts.CloseReason != "" {
+		var ok bool
+		if reasoner, ok = c.forge.(forge.IssueCloseReasoner); !ok {
+			return nil, fmt.Errorf("close reasons: %w (GitHub only)", ErrNotSupported)
+		}
 	}
 	owner, repo, err := splitProject(project)
 	if err != nil {
@@ -133,7 +174,12 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 	}
 	changed := !strings.EqualFold(issue.State, "closed")
 	if changed {
-		if err := c.forge.CloseIssue(ctx, owner, repo, number); err != nil {
+		if reasoner != nil {
+			err = reasoner.CloseIssueWithReason(ctx, owner, repo, number, closeReasons[opts.CloseReason])
+		} else {
+			err = c.forge.CloseIssue(ctx, owner, repo, number)
+		}
+		if err != nil {
 			return nil, wrapNotFound(err)
 		}
 	}
@@ -147,7 +193,7 @@ func (c *ForgeClient) TransitionIssue(ctx context.Context, project string, numbe
 
 type jiraTransitions interface {
 	ListTransitions(ctx context.Context, issueIDOrKey string) ([]jira.Transition, error)
-	ApplyTransition(ctx context.Context, issueIDOrKey, id string, fields map[string]any, comment string) error
+	ApplyTransition(ctx context.Context, issueIDOrKey string, tr jira.Transition, fields map[string]any, comment string) error
 }
 
 // jiraResolutions is the optional lookup of the site default resolution,
@@ -166,6 +212,9 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	if opts.CloseReason != "" {
+		return nil, fmt.Errorf("close reasons: %w (GitHub only; use --resolution on Jira)", ErrNotSupported)
+	}
 	api, ok := c.jira.(jiraTransitions)
 	if !ok {
 		return nil, ErrNotSupported
@@ -173,7 +222,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	key := issueKey(project, number)
 	var issueType string
 	var hierarchyLevel *int
-	if opts.State != "" {
+	if opts.State != "" || len(opts.AllowedIssueTypes) > 0 {
 		issue, err := c.jira.GetIssue(ctx, key)
 		if err != nil {
 			return nil, wrapNotFound(err)
@@ -181,10 +230,16 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 		if it := issue.Fields.IssueType; it != nil {
 			issueType, hierarchyLevel = it.Name, it.HierarchyLevel
 		}
+		if len(opts.AllowedIssueTypes) > 0 && !matchesIssueType(issue.Fields.IssueType, opts.AllowedIssueTypes) {
+			return &TransitionResult{
+				Skipped: true, Reason: "Jira issue type does not match --if-issue-type",
+				Status: issue.Fields.Status.Name, IssueType: issueType, HierarchyLevel: hierarchyLevel,
+			}, nil
+		}
 		// A start is satisfied by an in-progress or done issue, so a re-run is
 		// safe and a start never reopens a closed issue.
 		category := issue.Fields.Status.StatusCategory.Key
-		if category == "done" || (opts.State == StateStarted && category == "indeterminate") {
+		if (opts.State != "" && category == "done") || (opts.State == StateStarted && category == "indeterminate") {
 			if opts.Resolution != "" {
 				return nil, fmt.Errorf("issue %q is already closed; applying a resolution requires an explicit transition name or target status", key)
 			}
@@ -248,7 +303,7 @@ func (c *JiraClient) TransitionIssue(ctx context.Context, project string, number
 	if err != nil {
 		return nil, err
 	}
-	if err := api.ApplyTransition(ctx, key, tr.ID, fields, string(opts.Comment)); err != nil {
+	if err := api.ApplyTransition(ctx, key, tr, fields, string(opts.Comment)); err != nil {
 		return nil, wrapNotFound(err)
 	}
 	return &TransitionResult{Changed: true, Transition: tr.Name, Status: tr.To.Name, IssueType: issueType, HierarchyLevel: hierarchyLevel}, nil
@@ -341,4 +396,17 @@ func automaticResolution(transition string, field jira.TransitionField, siteDefa
 		}
 	}
 	return "", fmt.Errorf("transition %q requires a resolution (an allowed resolution ID or name)", transition)
+}
+
+// matchesIssueType reports whether a known Jira issue type has a name or ID in the allowlist.
+func matchesIssueType(issueType *jira.IssueType, allowlist []string) bool {
+	if issueType == nil {
+		return false
+	}
+	for _, entry := range allowlist {
+		if entry == issueType.Name || entry == issueType.ID {
+			return true
+		}
+	}
+	return false
 }

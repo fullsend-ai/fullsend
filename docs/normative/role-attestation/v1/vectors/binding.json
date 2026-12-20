@@ -1,0 +1,200 @@
+{
+  "description": "Role attestation v1 binding and kind vectors for verification steps 10 and 11. event is the platform event as a receiver classifies it. resolved is the identity that the receiver resolves through a trusted adapter in step 9; ids are decimal database IDs. statement lists only the predicate members that steps 10 and 11 read. expected.outcome is pass when both steps pass, or reject with the reason of the first failing step. Signature, workflow, digest, and freshness checks are outside these vectors.",
+  "cases": [
+    {
+      "name": "comment-create-matches",
+      "event": { "source_system": "github", "type": "comment.created" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.create", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" }
+        }
+      },
+      "expected": { "outcome": "pass" }
+    },
+    {
+      "name": "comment-update-matches",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "comment", "id": "7001" }
+        }
+      },
+      "expected": { "outcome": "pass" }
+    },
+    {
+      "name": "review-update-matches",
+      "event": { "source_system": "github", "type": "review.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "review", "id": "5001" }
+      },
+      "statement": {
+        "contribution": { "kind": "review.update", "profile": "github.pull_request_review.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "review", "id": "5001" }
+        }
+      },
+      "expected": { "outcome": "pass" }
+    },
+    {
+      "name": "comment-update-copied-to-another-comment",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7002" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "comment", "id": "7001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "binding-mismatch" }
+    },
+    {
+      "name": "comment-update-moved-to-another-entity",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "work_item", "id": "1357924680" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "comment", "id": "7001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "binding-mismatch" }
+    },
+    {
+      "name": "comment-update-object-kind-differs",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "5001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "review", "id": "5001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "binding-mismatch" }
+    },
+    {
+      "name": "comment-update-without-object",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "binding-mismatch" }
+    },
+    {
+      "name": "comment-create-with-object",
+      "event": { "source_system": "github", "type": "comment.created" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.create", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "comment", "id": "7001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "binding-mismatch" }
+    },
+    {
+      "name": "comment-create-attestation-on-edit-event",
+      "event": { "source_system": "github", "type": "comment.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.create", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "kind-mismatch" }
+    },
+    {
+      "name": "comment-update-attestation-on-create-event",
+      "event": { "source_system": "github", "type": "comment.created" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "comment", "id": "7001" }
+      },
+      "statement": {
+        "contribution": { "kind": "comment.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "comment", "id": "7001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "kind-mismatch" }
+    },
+    {
+      "name": "review-update-with-comment-profile",
+      "event": { "source_system": "github", "type": "review.edited" },
+      "resolved": {
+        "container": "274390431",
+        "entity": { "kind": "change_proposal", "id": "2468913570" },
+        "object": { "kind": "review", "id": "5001" }
+      },
+      "statement": {
+        "contribution": { "kind": "review.update", "profile": "github.issue_comment.v1" },
+        "target": {
+          "container": "274390431",
+          "entity": { "kind": "change_proposal", "id": "2468913570" },
+          "object": { "kind": "review", "id": "5001" }
+        }
+      },
+      "expected": { "outcome": "reject", "reason": "kind-mismatch" }
+    }
+  ]
+}

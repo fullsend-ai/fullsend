@@ -198,6 +198,24 @@ func TestShimStopFixAuthorization(t *testing.T) {
 	}
 }
 
+func stopFixScript(t *testing.T, content []byte) string {
+	t.Helper()
+	var doc struct {
+		Jobs struct {
+			StopFix struct {
+				Steps []struct {
+					Run string `yaml:"run"`
+				} `yaml:"steps"`
+			} `yaml:"stop-fix"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(content, &doc))
+	require.NotEmpty(t, doc.Jobs.StopFix.Steps, "stop-fix must have a step")
+	run := doc.Jobs.StopFix.Steps[0].Run
+	require.NotEmpty(t, run, "stop-fix step must have a run script")
+	return run
+}
+
 // TestShimStopFixAuthorizationRuntime executes the stop-fix job's embedded
 // bash against a stubbed `gh` binary to verify the authorization logic at
 // runtime (not just by static string matching): the PR-author escape hatch,
@@ -209,26 +227,6 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 	}
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not available")
-	}
-
-	extractRun := func(t *testing.T, tmpl string) string {
-		t.Helper()
-		content, err := FullsendRepoFile(tmpl)
-		require.NoError(t, err)
-		var doc struct {
-			Jobs struct {
-				StopFix struct {
-					Steps []struct {
-						Run string `yaml:"run"`
-					} `yaml:"steps"`
-				} `yaml:"stop-fix"`
-			} `yaml:"jobs"`
-		}
-		require.NoError(t, yaml.Unmarshal(content, &doc))
-		require.NotEmpty(t, doc.Jobs.StopFix.Steps, "stop-fix must have a step")
-		run := doc.Jobs.StopFix.Steps[0].Run
-		require.NotEmpty(t, run, "stop-fix step must have a run script")
-		return run
 	}
 
 	// runScenario runs the script with a stub gh that logs its invocations and
@@ -274,13 +272,21 @@ func TestShimStopFixAuthorizationRuntime(t *testing.T) {
 		"templates/shim-per-repo.yaml",
 	} {
 		t.Run(tmpl, func(t *testing.T) {
-			script := extractRun(t, tmpl)
+			content, err := FullsendRepoFile(tmpl)
+			require.NoError(t, err)
+			script := stopFixScript(t, content)
 
 			t.Run("pr author escape hatch", func(t *testing.T) {
 				// Author with only read access can still stop on their own PR,
 				// and the permission API is never consulted.
 				out, labeled := runScenario(t, script, "alice", "alice", `{"role_name":"read"}`)
 				assert.True(t, labeled, "PR author must be able to stop the fix agent")
+				assert.Contains(t, out, "label create fs:fix:no-fix")
+				assert.Contains(t, out, "--add-label fs:fix:no-fix")
+				assert.NotContains(t, out, "--add-label fullsend-no-fix")
+				assert.Contains(t, out, "any legacy `fullsend-no-fix` label to resume automatic fixes",
+					"resume guidance must account for a legacy stop label")
+				assert.Contains(t, out, "use `/fs-fix` for a manual run")
 				assert.NotContains(t, out, "api repos/", "author hatch must skip the permission API")
 			})
 
@@ -382,19 +388,7 @@ func TestCollaboratorPermissionJQ(t *testing.T) {
 func TestShimStopFixShellCheck(t *testing.T) {
 	content, err := FullsendRepoFile("templates/shim-per-repo.yaml")
 	require.NoError(t, err)
-	var doc struct {
-		Jobs struct {
-			StopFix struct {
-				Steps []struct {
-					Run string `yaml:"run"`
-				} `yaml:"steps"`
-			} `yaml:"stop-fix"`
-		} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal(content, &doc))
-	require.NotEmpty(t, doc.Jobs.StopFix.Steps, "stop-fix must have a step")
-	run := doc.Jobs.StopFix.Steps[0].Run
-	require.NotEmpty(t, run, "stop-fix step must have a run script")
+	run := stopFixScript(t, content)
 
 	// ShellCheck applies a directive to the next command only, so the
 	// directive must sit on the line directly above the gh api call.
@@ -446,6 +440,11 @@ func TestManagedShimStopFixNotStale(t *testing.T) {
 
 	content, err := os.ReadFile(managedPath)
 	require.NoError(t, err)
+	template, err := PerRepoShimTemplate()
+	require.NoError(t, err)
+	assert.Equal(t, stopFixScript(t, template), stopFixScript(t, content),
+		"managed stop-fix script must match the template, including label writes and resume instructions")
+
 	s := string(content)
 
 	assert.NotContains(t, s, "CONTRIBUTOR",

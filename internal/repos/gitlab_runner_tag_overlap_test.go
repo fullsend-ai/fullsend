@@ -82,8 +82,10 @@ func TestStatus_GitLabRunnerTagOverlapWarning(t *testing.T) {
 		assert.Empty(t, result.Warnings)
 	})
 
-	t.Run("unset control tags are not reported", func(t *testing.T) {
+	t.Run("unset control tags are not reported as overlap", func(t *testing.T) {
 		result := statusFor(t, nil)
-		assert.Empty(t, result.Warnings)
+		for _, w := range result.Warnings {
+			assert.NotContains(t, w, "is also in gitlab.agent_runner_tags")
+		}
 	})
 }

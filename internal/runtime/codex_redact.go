@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/fullsend-ai/fullsend/internal/sandbox"
 )
 
 // Artifact-side redaction for codex runs.
@@ -139,7 +142,7 @@ func codexRedactValue(v any) any {
 // same raw tool output the stream does. A file it cannot rewrite is dropped by
 // the caller rather than shipped.
 func codexRedactFile(path string) error {
-	data, err := codexReadBounded(path)
+	data, mode, err := codexReadRegular(path)
 	if err != nil {
 		return err
 	}
@@ -155,41 +158,225 @@ func codexRedactFile(path string) error {
 		out.WriteByte('\n')
 		rest = rest[i+1:]
 	}
-	info, err := os.Stat(path)
-	mode := os.FileMode(0o644)
-	if err == nil {
-		mode = info.Mode().Perm()
-	}
-	return os.WriteFile(path, out.Bytes(), mode)
+	return codexReplaceFile(path, out.Bytes(), mode)
 }
 
 // codexRedactTextFile rewrites a plain-text artifact in place with the shared
-// secret patterns applied. Used on the debug log, which is not JSONL.
+// secret patterns and the debug-output ones applied (redactDebugOutput). Used
+// on the debug log, which is not JSONL. The rewritten file is mode 0600,
+// whatever mode the download had, as for any file that may hold credentials.
 func codexRedactTextFile(path string) error {
-	data, err := codexReadBounded(path)
+	data, _, err := codexReadRegular(path)
 	if err != nil {
 		return err
 	}
-	info, statErr := os.Stat(path)
-	mode := os.FileMode(0o644)
-	if statErr == nil {
-		mode = info.Mode().Perm()
-	}
-	return os.WriteFile(path, []byte(redactSummary(string(data))), mode)
+	return codexReplaceFile(path, []byte(redactDebugOutput(string(data))), 0o600)
 }
 
-// codexReadBounded reads a file the sandbox produced, refusing one larger than
-// codexMaxArtifactBytes rather than reading it into the runner in full.
-func codexReadBounded(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+// downloadRedactedDebugLog downloads a runtime's debug log to localPath and
+// redacts it (codexRedactTextFile) before it gets there. Every runtime's debug
+// log can carry what its stderr does, credentials included, and it is uploaded
+// as a run artifact. A log that cannot be redacted is not kept: better no
+// debug log than an unredacted one, since the run does not depend on it.
+func downloadRedactedDebugLog(sandboxName, remotePath, localPath string) error {
+	return downloadRedactedDebugLogWith(sandbox.DownloadFile, sandboxName, remotePath, localPath)
+}
+
+// downloadRedactedDebugLogWith is downloadRedactedDebugLog with the download
+// step passed in, so a test can stand in for the sandbox.
+func downloadRedactedDebugLogWith(download downloadFunc, sandboxName, remotePath, localPath string) error {
+	return downloadSingleRegularFile(download, sandboxName, remotePath, localPath, func(path string) error {
+		if err := codexRedactTextFile(path); err != nil {
+			return fmt.Errorf("redacting %s: %w", filepath.Base(remotePath), err)
+		}
+		return nil
+	})
+}
+
+// downloadFunc has sandbox.DownloadFile's shape: the directory of localPath is
+// the destination the sandbox CLI extracts into, and the file named after the
+// remote basename there is renamed to localPath.
+type downloadFunc func(sandboxName, remotePath, localPath string) error
+
+// downloadSingleRegularFile downloads remotePath into a fresh temporary
+// directory next to localPath and moves it to localPath only if it arrived as
+// one regular file named after the remote basename, with nothing else beside
+// it. prepare, when set, runs on the file inside the temporary directory
+// before the move (the redaction step). The temporary directory is always
+// removed, so on any failure nothing new is left next to localPath.
+//
+// The sandbox CLI resolves a remote symlink and, when the remote path is a
+// directory, unpacks that directory's contents straight into the destination
+// rather than into a subdirectory. Downloading into a temporary directory
+// keeps such contents away from localPath and its neighbours: they are
+// detected there and discarded with the directory.
+func downloadSingleRegularFile(download downloadFunc, sandboxName, remotePath, localPath string,
+	prepare func(path string) error,
+) (err error) {
+	base := filepath.Base(remotePath)
+	if base == "." || base == ".." || base == string(filepath.Separator) {
+		return fmt.Errorf("remote path %q does not name a file", remotePath)
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(localPath), ".fullsend-download-*")
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("creating a download directory: %w", err)
+	}
+	defer func() { err = errors.Join(err, removeDownloadLeftover(tmp)) }()
+
+	got := filepath.Join(tmp, base)
+	if err := download(sandboxName, remotePath, got); err != nil {
+		return fmt.Errorf("downloading %s: %w", sanitizeOutput(remotePath), err)
+	}
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 1 || entries[0].Name() != base {
+		return fmt.Errorf("%s did not arrive as a single file (%d entries)", sanitizeOutput(base), len(entries))
+	}
+	info, err := os.Lstat(got)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (mode %s)", sanitizeOutput(base), info.Mode().Type())
+	}
+	if prepare != nil {
+		if err := prepare(got); err != nil {
+			return err
+		}
+	}
+	return os.Rename(got, localPath)
+}
+
+// downloadLeftoverPatterns name the working files the downloads above create
+// next to an artifact before it is final: the temporary download directory,
+// codex's rollout staging file and codexReplaceFile's rewrite. Each holds
+// bytes that have not been redacted (or not yet checked).
+var downloadLeftoverPatterns = []string{".fullsend-download-*", ".*.fullsend-staging", ".*.redact-*"}
+
+// SweepDownloadLeftovers removes, from each of dirs, the working files a
+// download left behind (downloadLeftoverPatterns), without descending into
+// anything else. The runner calls this before and after each extraction to
+// remove working files an earlier extraction in the same process could not.
+// A killed process never reaches it; the artifact copy both forges upload
+// (artifacts.Prepare) leaves out any name IsDownloadLeftover matches, so
+// what such a run leaves is not uploaded either. A directory that does not
+// exist is skipped. A leftover that is a symlink is removed itself, never
+// followed. A failure names the path escaped for a log line.
+func SweepDownloadLeftovers(dirs ...string) error {
+	var errs []error
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		for _, e := range entries {
+			if !isDownloadLeftover(e.Name()) {
+				continue
+			}
+			if err := removeDownloadLeftover(filepath.Join(dir, e.Name())); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeDownloadLeftover removes a download working file or directory with
+// sandbox.RemoveTree, so a subdirectory that arrived without write permission
+// does not keep the tree in place. A failure's text names a path from the
+// sandbox's file tree, so it is returned escaped for a log line
+// (logSafeError).
+func removeDownloadLeftover(path string) error {
+	if err := sandbox.RemoveTree(path); err != nil {
+		return logSafeError{err}
+	}
+	return nil
+}
+
+// IsDownloadLeftover reports whether name is one of the working file names
+// the downloads use (downloadLeftoverPatterns).
+func IsDownloadLeftover(name string) bool {
+	return isDownloadLeftover(name)
+}
+
+func isDownloadLeftover(name string) bool {
+	for _, pattern := range downloadLeftoverPatterns {
+		if ok, _ := filepath.Match(pattern, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// codexReadRegular reads a file the sandbox produced and returns it with its
+// permission bits. It refuses anything that is not a regular file — a symlink
+// (which could point at a host file on the runner), a directory, a device —
+// and one larger than codexMaxArtifactBytes rather than reading it into the
+// runner in full. The opened file is checked to be the one Lstat saw, so a
+// path swapped for a symlink in between is refused too.
+func codexReadRegular(path string) ([]byte, os.FileMode, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("%s is not a regular file (mode %s)", filepath.Base(path), info.Mode().Type())
 	}
 	if info.Size() > codexMaxArtifactBytes {
-		return nil, fmt.Errorf("%s is %d bytes, past the %d-byte artifact limit",
+		return nil, 0, fmt.Errorf("%s is %d bytes, past the %d-byte artifact limit",
 			filepath.Base(path), info.Size(), codexMaxArtifactBytes)
 	}
-	return os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, 0, fmt.Errorf("%s changed while it was being opened", filepath.Base(path))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, codexMaxArtifactBytes+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(data) > codexMaxArtifactBytes {
+		return nil, 0, fmt.Errorf("%s grew past the %d-byte artifact limit",
+			filepath.Base(path), codexMaxArtifactBytes)
+	}
+	return data, info.Mode().Perm(), nil
+}
+
+// codexReplaceFile writes data to a new file in path's directory and renames
+// it over path. The rename replaces whatever entry sits at path — a symlink
+// included — instead of writing through it, as os.WriteFile would.
+func codexReplaceFile(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".redact-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmpName, path)
+	}
+	if err != nil {
+		os.Remove(tmpName)
+	}
+	return err
 }
 
 // codexRolloutEnvelopes are the top-level `type` values a codex rollout line

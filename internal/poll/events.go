@@ -14,7 +14,9 @@ import (
 
 var routableLabels = map[string]bool{
 	"ready-to-code":    true,
+	"fs:code:ready":    true,
 	"ready-for-review": true,
+	"fs:review:ready":  true,
 }
 
 func filterRoutableLabels(labels []string) []string {
@@ -297,6 +299,7 @@ func (p *Poller) discoverAllEvents(ctx context.Context, owner, repo string, sinc
 				TargetBranch:    mr.TargetBranch,
 				MRAuthorID:      mr.Author.ID,
 				MRAuthorLogin:   mr.Author.Username,
+				MRAuthorBot:     mr.Author.Bot,
 				MRAssigneeIDs:   userIDs(mr.Assignees),
 			})
 		}
@@ -318,6 +321,7 @@ func (p *Poller) discoverAllEvents(ctx context.Context, owner, repo string, sinc
 				TargetBranch:    mr.TargetBranch,
 				MRAuthorID:      mr.Author.ID,
 				MRAuthorLogin:   mr.Author.Username,
+				MRAuthorBot:     mr.Author.Bot,
 				MRAssigneeIDs:   userIDs(mr.Assignees),
 				MergedByLogin:   mergedBy.Username,
 			})
@@ -360,6 +364,7 @@ func (p *Poller) discoverAllEvents(ctx context.Context, owner, repo string, sinc
 				TargetBranch:    mr.TargetBranch,
 				MRAuthorID:      mr.Author.ID,
 				MRAuthorLogin:   mr.Author.Username,
+				MRAuthorBot:     mr.Author.Bot,
 				MRAssigneeIDs:   userIDs(mr.Assignees),
 			})
 		}
@@ -400,6 +405,7 @@ func (p *Poller) discoverAllEvents(ctx context.Context, owner, repo string, sinc
 					TargetBranch:    mr.TargetBranch,
 					MRAuthorID:      mr.Author.ID,
 					MRAuthorLogin:   mr.Author.Username,
+					MRAuthorBot:     mr.Author.Bot,
 					MRAssigneeIDs:   userIDs(mr.Assignees),
 				})
 			}
@@ -439,6 +445,7 @@ func (p *Poller) discoverAllEvents(ctx context.Context, owner, repo string, sinc
 				TargetBranch:    mr.TargetBranch,
 				MRAuthorID:      mr.Author.ID,
 				MRAuthorLogin:   mr.Author.Username,
+				MRAuthorBot:     mr.Author.Bot,
 				MRAssigneeIDs:   userIDs(mr.Assignees),
 			})
 		}
@@ -502,6 +509,7 @@ func (p *Poller) discoverSlashCommands(ctx context.Context, owner, repo string, 
 			re.TargetBranch = mr.TargetBranch
 			re.MRAuthorID = mr.Author.ID
 			re.MRAuthorLogin = mr.Author.Username
+			re.MRAuthorBot = mr.Author.Bot
 			re.MRAssigneeIDs = userIDs(mr.Assignees)
 			re.Labels = mr.Labels
 			re.HeadSHA = mr.SHA

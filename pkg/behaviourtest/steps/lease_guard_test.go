@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
@@ -66,7 +69,7 @@ func TestVerifyLeaseLostIsInfrastructure(t *testing.T) {
 	w := &world.World{LeaseOwned: holder.leaseOwnedBy("scenario")}
 	holder.replaceWith("another holder")
 
-	err := verifyLease(w)
+	err := verifyLease(context.Background(), w)
 	require.ErrorIs(t, err, errLeaseLost)
 	assert.True(t, behaviourfail.Is(err), "a lost lease is an environment condition")
 	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
@@ -79,7 +82,7 @@ func TestVerifyLeaseLostIsInfrastructure(t *testing.T) {
 		failclass.Classify(fmt.Errorf("create repo secret: %w", err)))
 
 	holder.err = errors.New("api down")
-	unverifiable := verifyLease(w)
+	unverifiable := verifyLease(context.Background(), w)
 	assert.False(t, behaviourfail.Is(unverifiable), "an unverifiable lease is not marked")
 	assert.Equal(t, behaviourfail.Scenario, failclass.Classify(unverifiable))
 }
@@ -136,7 +139,7 @@ func TestCleanupScenario_ReplacementHolderBeforeAfterHook_NothingMutated(t *test
 	// Another holder replaces the slot before the After hook runs.
 	holder.replaceWith("replacement")
 	jiraDir := w.JiraConfigDir
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assertNoMutations(t, scm)
 	assert.True(t, w.GatewayConfigOverridden, "the gateway restore was skipped, not recorded as done")
@@ -153,7 +156,7 @@ func TestCleanupScenario_OwnedLease_CleansEverything(t *testing.T) {
 	holder := newSlotHolder("scenario")
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.NotEmpty(t, scm.closedIssues)
 	assert.NotEmpty(t, scm.deletedBranches)
@@ -171,7 +174,7 @@ func TestCleanupScenario_ReplacementDuringCleanup_StopsAtTheNextMutation(t *test
 	w.GatewayConfigOverridden = false
 	w.GatewayConfigOriginal = nil
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Len(t, scm.closedIssues, 1, "only the close issued while the lease was still owned")
 	assert.Empty(t, scm.deletedBranches)
@@ -199,7 +202,7 @@ func TestCleanupScenario_UnverifiableLease_FailsClosed(t *testing.T) {
 	holder.err = errors.New("lookup unavailable")
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assertNoMutations(t, scm)
 	assert.Contains(t, *logs, "behaviour cleanup: close issue #7: cannot verify the leased slot is still this scenario's; refusing to mutate by name: lookup unavailable")
@@ -218,7 +221,7 @@ func TestCleanupScenario_TransientVerificationFailureIsRetried(t *testing.T) {
 		return true, nil
 	}
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scm.closedIssues, 1, "the retry verified the lease and closed the issue")
 	assert.GreaterOrEqual(t, checks, 2, "the failed verification was retried")
@@ -238,7 +241,7 @@ func TestCleanupScenario_RetryAfterTransientErrorReverifiesLease(t *testing.T) {
 	w := &world.World{Org: "org", RepoOwner: "org", RepoName: "test-repo-01", IssueNumber: 7, SCM: scm}
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Equal(t, 1, closes, "the retry must not be sent once the lease is lost")
 }
@@ -247,10 +250,10 @@ func TestCleanupScenario_NoLeaseTracking_Unguarded(t *testing.T) {
 	scm := &fakeCleanupSCM{}
 	w, _ := leaseGuardWorld(t, scm)
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.NotEmpty(t, scm.closedIssues, "a world without a lease check cleans as before")
-	assert.NoError(t, verifyLease(w))
+	assert.NoError(t, verifyLease(context.Background(), w))
 }
 
 // rateLimitedDeleteSCM models a forge client whose DELETE is rate-limited
@@ -295,7 +298,7 @@ func TestCleanupScenario_RetryGuardStopsRateLimitedDeleteForReplacedSlot(t *test
 	var logs []string
 	w.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Equal(t, int32(1), scm.deletes.Load(), "the DELETE sent while the lease was owned is not resent after the wait")
 	assert.True(t, scm.ambiguousRetryOn.Load(), "the DELETE must not be replayed after an ambiguous failure")
@@ -312,13 +315,67 @@ func TestCleanupScenario_ReactionNotificationsNotDisabledOnReplacedSlot(t *testi
 		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
 		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
 	}
-	require.True(t, reactionsEnabledInConfig(w), "precondition: the config enables reactions")
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.NoError(t, probeErr, "precondition: the probe config read succeeds")
+	require.True(t, reactionsEnabled, "precondition: the config enables reactions")
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits)
 	assert.Contains(t, logs, "behaviour cleanup: disable reaction notifications: "+markedLeaseLost())
+}
+
+// TestCleanupScenario_ReactionNotificationsDisabledOnOwnedSlot pins the
+// reaction cleanup's success path: when the probe finds reactions
+// enabled and the scenario still owns its leased slot, cleanup strips
+// status_notifications and commits the config. The lost-lease and
+// probe-cut variants are pinned beside and above; this is the branch
+// that actually mutates, the one none of them reach.
+func TestCleanupScenario_ReactionNotificationsDisabledOnOwnedSlot(t *testing.T) {
+	cfg := []byte("version: \"1\"\nstatus_notifications:\n  reaction:\n    start: eyes\n")
+	scm := &fakeCleanupSCM{fileContent: cfg}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.NoError(t, probeErr, "precondition: the probe config read succeeds")
+	require.True(t, reactionsEnabled, "precondition: the config enables reactions")
+	w.LeaseOwned = func(context.Context) (bool, error) { return true, nil }
+
+	CleanupScenario(context.Background(), w)
+
+	require.Len(t, scm.commits, 1, "the reaction disable is committed on an owned slot")
+	rec := scm.commits[0]
+	assert.Equal(t, filepath.Join(".fullsend", "config.yaml"), rec.path)
+	parsed, err := config.ParsePerRepoConfigWriter(rec.content)
+	require.NoError(t, err)
+	assert.Nil(t, parsed.StatusNotifications(), "the committed config no longer carries status_notifications")
+	assert.NotContains(t, strings.Join(logs, "\n"), "disable reaction notifications", "the successful disable is not a logged cleanup failure")
+}
+
+// TestCleanupScenario_ReactionProbeParseFailureSkipsDisableWithLog pins
+// the probe's malformed-config fallback: a config.yaml that fails to
+// parse reads as no reactions, the disable is skipped (fail-closed,
+// nothing committed), and the skip is logged with the parse error
+// instead of passing silently.
+func TestCleanupScenario_ReactionProbeParseFailureSkipsDisableWithLog(t *testing.T) {
+	scm := &fakeCleanupSCM{fileContent: []byte("version: \"1\"\nstatus_notifications:\n  reaction: [unterminated\n")}
+	var logs []string
+	w := &world.World{
+		Org: "org", RepoOwner: "org", RepoName: "test-repo-01", SCM: scm,
+		Logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	}
+	reactionsEnabled, probeErr := reactionsEnabledInConfig(context.Background(), w)
+	require.Error(t, probeErr, "precondition: the probe's config fails to parse")
+	require.False(t, reactionsEnabled, "a malformed config reads as no reactions")
+
+	CleanupScenario(context.Background(), w)
+
+	assert.Empty(t, scm.commits, "a malformed config skips the disable; nothing is committed")
+	assert.Contains(t, strings.Join(logs, "\n"), "behaviour cleanup: probe reaction notifications: parsing config")
 }
 
 func TestCleanupScenario_OwnersAuthCleanupGuarded(t *testing.T) {
@@ -329,7 +386,7 @@ func TestCleanupScenario_OwnersAuthCleanupGuarded(t *testing.T) {
 	}
 	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits, "OWNERS files of a replacement holder's repo are not cleared")
 }
@@ -359,7 +416,7 @@ func TestCleanupScenario_LeaseLostDuringConfigRead_NoCommit(t *testing.T) {
 	w.SCM = &replaceDuringRead{fakeCleanupSCM: scm, holder: holder}
 	w.LeaseOwned = holder.leaseOwnedBy("scenario")
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scm.commits, "ownership is re-verified after the read, before the first commit")
 	assert.False(t, scm.commitFileCalled)

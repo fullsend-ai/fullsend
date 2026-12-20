@@ -336,7 +336,8 @@ const (
 	// This is the default when labels: is omitted.
 	JiraLabelsEditors = "jira_editors"
 	// JiraLabelsAllowlist checks the label author against the jira
-	// provider's write and triage lists, like a slash command.
+	// provider's write and triage lists, like an issue being opened or
+	// edited. A bot's role comes from the account entries alone (ADR 0172).
 	JiraLabelsAllowlist = "allowlist"
 	// JiraLabelsProjectRoles resolves the label author's role from the
 	// Jira project role roster (needs the Administer Projects permission).
@@ -364,7 +365,9 @@ type AuthorizationProvider struct {
 
 // JiraActorList names the Jira actors granted one Fullsend role by the
 // jira authorization provider. Groups are Jira group names (or group IDs);
-// accounts are Jira account IDs.
+// accounts are Jira account IDs. Listing a bot's account ID, not a group that
+// holds it, also lets the label additions it makes reach the dispatch gate
+// (ADR 0172).
 //
 // GroupsFrom and AccountsFrom name an environment variable that holds the
 // list instead, as comma-separated values, so the list stays out of a
@@ -445,9 +448,10 @@ func (p *AuthorizationProvider) JiraEnvNames() []string {
 var validJiraEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // HasJiraLists reports whether the jira provider sets a write: or triage:
-// list, even an empty one. When it does, the lists are authoritative for
-// Jira actors (an actor they do not name is denied) and the Jira project
-// role roster is not consulted for them.
+// list, even an empty one. When it does, the lists decide every Jira event
+// that is not a comment and does not follow the labels: rule (an actor they
+// do not name is denied), and the Jira project role roster is not consulted
+// for those events.
 func (p *AuthorizationProvider) HasJiraLists() bool {
 	return p != nil && (p.Write != nil || p.Triage != nil)
 }
@@ -663,11 +667,8 @@ func ValidProviders() []string {
 // repo, per agent, or as a repos.yaml default; "dummy" and "dummy-playback"
 // are for behaviour tests only.
 //
-// NOTE: opencode does not yet provide sandbox hooks for write-capable agents
-// (code, fix). The exit-97 guard is keyed on security.enabled, not agent role:
-// with security enabled it requires the adapter, while disabling security does
-// not block write-capable roles. Role-aware enforcement is deferred to
-// unbound-force#515 with the hook adapter.
+// OpenCode's native plugin implements the shared sandbox hooks. fullsend run
+// requires security.enabled for every OpenCode role, including custom roles.
 func ValidRuntimes() []string {
 	return []string{"claude", "pi", "codex", "opencode", "dummy", "dummy-playback"}
 }
