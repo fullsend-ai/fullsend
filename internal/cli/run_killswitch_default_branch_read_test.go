@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
@@ -86,4 +90,67 @@ func TestReadDefaultBranchKillSwitch_BranchNameNeedsEscaping(t *testing.T) {
 			assert.True(t, active)
 		})
 	}
+}
+
+// TestRunAgent_DefaultBranchKillSwitchReadFailurePostsJiraStatus: a
+// Jira-sourced run whose default-branch read fails posts the failure on the
+// Jira work item, as the active-switch stop does
+// (TestRunAgent_KillSwitchPostsJiraStatus), and nothing on GitHub.
+func TestRunAgent_DefaultBranchKillSwitchReadFailurePostsJiraStatus(t *testing.T) {
+	useFakeOpenshell(t)
+	unsetWorkItemEnv(t)
+	fc, mintCalls := stubConfigErrStatus(t, nil)
+	for _, key := range []string{jira.TokenEnvVar, jira.EmailEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar, "JIRA_TOKEN"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv(jira.TokenEnvVar, "test-token")
+
+	var (
+		mu     sync.Mutex
+		writes []string
+	)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_edge/tenant_info":
+			_, _ = io.WriteString(w, `{"cloudId":"`+testJiraCloudID+`"}`)
+		case r.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{"comments":[],"total":0,"maxResults":100,"startAt":0}`)
+		default:
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			writes = append(writes, r.Method+" "+r.URL.Path+" "+string(body))
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"id":"10001"}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	useJiraScopedTestClient(t, srv)
+
+	api := &defaultBranchAPI{} // neither config file on the default branch
+	f := newDefaultBranchFixture(t, api)
+	dir := writeKillSwitchFixture(t, "tracker:\n  jira:\n    base_url: "+srv.URL+"\n    api_url: "+srv.URL+"\n    project: PROJ\n", "")
+	writeDispatchPayload(t, dir, jiraCodeDispatchPayload)
+
+	var buf bytes.Buffer
+	err := f.run(t, context.Background(), dir, repos.ForgeGitHub, true, configErrStatusOpts, &buf)
+	require.ErrorIs(t, err, errDefaultBranchKillSwitchUnreadable)
+	assert.NotZero(t, api.requestCount(), "the default branch is read")
+	assert.Zero(t, *mintCalls, "a Jira-sourced run posts its status to Jira, not to GitHub")
+	assert.Empty(t, fc.IssueComments)
+
+	mu.Lock()
+	got := append([]string(nil), writes...)
+	mu.Unlock()
+	var terminal []string
+	for _, w := range got {
+		if strings.Contains(w, `"terminal":true`) {
+			terminal = append(terminal, w)
+		}
+	}
+	require.Len(t, terminal, 1, "Jira writes: %v", got)
+	assert.Contains(t, terminal[0], "/rest/api/3/issue/PROJ-1/comment")
+	// The Jira body splits the text after the underscore, so the reason is
+	// matched in two parts.
+	assert.Contains(t, terminal[0], "Failure (could not read kill_")
+	assert.Contains(t, terminal[0], "switch from the default branch: neither .fullsend/config.yaml")
 }
