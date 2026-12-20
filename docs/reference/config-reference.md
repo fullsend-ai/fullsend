@@ -691,7 +691,22 @@ credential types, or only one of the client ID and secret, is an error. The
 client exchanges the credential with the `client_credentials` grant at
 `https://auth.atlassian.com/oauth/token`. It sends the resulting Bearer
 access token to the same `api_url` gateway and refreshes it before it
-expires. Other unknown keys under
+expires. The OAuth app needs a scope for each call fullsend makes. Grant the
+classic scope. Use a granular scope only when the app cannot take the classic
+one. `write:issue.property:jira` passes the poller's property check and does
+not authorize the label edit. See
+[Required OAuth 2.0 scopes](../guides/user/jira-integration.md#required-oauth-20-scopes).
+
+| Call | Classic scope | Granular scope |
+|---|---|---|
+| Poller preflight, `GET /rest/api/3/myself` | `read:jira-user` | `read:user:jira`, `read:application-role:jira`, `read:group:jira`, `read:avatar:jira` |
+| Issue search and read | `read:jira-work` | Use the classic scope |
+| Add a comment | `write:jira-work` | Use the classic scope |
+| Transition an issue | `write:jira-work` | `write:issue:jira`, `write:issue.property:jira` |
+| `GET /rest/api/3/issue/{issueIdOrKey}` before a label change | `read:jira-work` | `read:issue:jira`, plus the other read scopes [Atlassian lists for this call](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get) |
+| `PUT /rest/api/3/issue/{issueIdOrKey}` to add or remove a label | `write:jira-work` | `write:issue:jira` |
+
+Other unknown keys under
 `tracker.jira`, `tracker.jira.poll`, and `tracker.jira.allowed_targets` are
 rejected too.
 

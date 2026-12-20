@@ -518,9 +518,9 @@ The poller, `fullsend issues` commands, run-status notifications, and
 `fullsend reconcile-status` use that shared client. They accept either
 `FULLSEND_JIRA_TOKEN` and optional `FULLSEND_JIRA_EMAIL`, or
 `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. The built-in
-triage and code agents use `FULLSEND_JIRA_TOKEN` and optional
-`FULLSEND_JIRA_EMAIL` too, both to write agent results and for the sandbox's
-read-only Jira access. For how the repository secrets reach Jira-consuming
+triage and code agents accept the same two credential sets, both to write
+agent results and for the sandbox's read-only Jira access. For how the
+repository secrets reach Jira-consuming
 agent runs, see [Jira repository secrets in agent
 runs](#jira-repository-secrets-in-agent-runs).
 The Jira-aware harness integration is tracked in
@@ -553,13 +553,39 @@ Jira poller and Jira-originated status updates (see
 [Jira polling](../../cli/repos.md#jira-polling)). GitLab requires the client
 secret to meet its masking rules.
 
-The built-in triage and code agents cannot use client credentials yet. Their
-sandbox `jira-ro` provider and result-write scripts need `FULLSEND_JIRA_TOKEN`,
-which cannot be set together with the client credentials. The sandbox
-[`jira` provider](#read-only-jira-access-from-the-sandbox-jira-provider) can
-mint tokens now. Switching the built-in agents to this provider, and their
-skills to read the token file, is tracked in
-[fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
+The built-in triage and code agents accept these client credentials. Their
+harnesses map `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`, and
+`fullsend run` mints the sandbox token for the `jira` provider
+([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)).
+Grant the scopes below on the OAuth app. An app that can search issues and
+still gets 401 from `GET /myself` is missing `read:jira-user`.
+
+#### Required OAuth 2.0 scopes
+
+Grant the classic scope. Use a granular scope only when the app cannot take
+the classic one. Jira project permissions still apply: Browse Projects and
+Edit Issues are [required separately](#minimum-jira-permissions).
+
+| Call | Classic scope | Granular scope |
+|---|---|---|
+| Poller preflight, `GET /rest/api/3/myself` | `read:jira-user` | `read:user:jira`, `read:application-role:jira`, `read:group:jira`, `read:avatar:jira` |
+| Issue search and read | `read:jira-work` | Use the classic scope |
+| Add a comment | `write:jira-work` | Use the classic scope |
+| Transition an issue | `write:jira-work` | `write:issue:jira`, `write:issue.property:jira` |
+| `GET /rest/api/3/issue/{issueIdOrKey}` before a label change | `read:jira-work` | `read:issue:jira`, plus the other read scopes [Atlassian lists for this call](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get) |
+| `PUT /rest/api/3/issue/{issueIdOrKey}` to add or remove a label | `write:jira-work` | `write:issue:jira` |
+
+When a run starts, fullsend reads the issue and then edits it, to add the run
+label and remove the request label. The poller sends the same two requests to
+remove the label of a refused request. The poller's write-access check writes
+an issue property, which `write:issue.property:jira` allows. Changing the
+label needs `write:issue:jira`. A credential whose only write scope is
+`write:issue.property:jira` passes the property check, leaves the refused
+request's label in place, and the poll log shows a WARNING.
+
+Scope lists: [Get current user](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-myself/#api-rest-api-3-myself-get),
+[Get issue](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get),
+[Edit issue](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-put).
 
 Use the same Jira account for the poller, status notifications, and agent
 result writes. A different account can trigger agents unless the poller
@@ -935,9 +961,10 @@ explicit `FULLSEND_TRACKER` or `ISSUE_URL` points somewhere else. Code stops if
   [Labels that bots add](#labels-that-bots-add).
 - **Credentials:** the triage and code harnesses map `JIRA_TOKEN` and
   `JIRA_USER_EMAIL` in `env.runner` for runner-side scripts only, expanding
-  from `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`.
-  The `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` on the host, and the
-  sandbox gets the provider's placeholder, not the real token.
+  from `FULLSEND_JIRA_TOKEN` and `FULLSEND_JIRA_EMAIL`. They also map
+  `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. The sandbox
+  uses the built-in `jira` provider, which gives it a placeholder, not the
+  real credential.
 
 When the code agent makes no PR or MR, or the run fails, no code-stage result
 is written to Jira. Run-status updates and a configured run label may already
@@ -974,7 +1001,7 @@ implementation
 |---|---|
 | `FULLSEND_JIRA_TOKEN` | Scoped Jira API token for the poller and agent run-status updates; use instead of the client credentials below |
 | `FULLSEND_JIRA_EMAIL` | Bot account's email. Set it when the token belongs to a bot account; omit it for a service account's token. It selects Basic auth (email set) or Bearer auth (unset) everywhere, including the agents' sandbox Jira reads |
-| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Alternative to `FULLSEND_JIRA_TOKEN`: a service account's OAuth 2.0 credential (see [Use OAuth 2.0 client credentials](#use-oauth-20-client-credentials-for-a-service-account)). The sandbox `jira` provider supports it; the built-in triage and code agents do not yet ([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)) |
+| `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Alternative to `FULLSEND_JIRA_TOKEN`: a service account's OAuth 2.0 credential (see [Use OAuth 2.0 client credentials](#use-oauth-20-client-credentials-for-a-service-account)). The poller, the sandbox `jira` provider, and the built-in triage and code agents accept it ([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)). Grant the [required OAuth scopes](#required-oauth-20-scopes) |
 | `JIRA_BASE_URL` | Jira site URL used by built-in agent result-write scripts. For Jira-sourced runs, `fullsend run` replaces it with `connections.jira.base_url` (or `tracker.jira.base_url`) and also sets `JIRA_API_URL` (see [Jira connection variables in agent runs](#jira-connection-variables-in-agent-runs)) |
 
 > **Upgrading:** Fullsend and the built-in agents no longer read the
@@ -1001,11 +1028,11 @@ implementation
 > - **After you upgrade:** once a Jira-sourced run succeeds, delete the
 >   `JIRA_TOKEN` and `JIRA_USER_EMAIL` secrets.
 > - **OAuth repositories:** if your repository uses `FULLSEND_JIRA_CLIENT_ID`
->   and `FULLSEND_JIRA_CLIENT_SECRET`, keep them for the poller and do not add
->   `FULLSEND_JIRA_TOKEN`: the two cannot be set together. The sandbox `jira`
->   provider works with them now, but the built-in Jira agents still use
->   `jira-ro` and cannot run on such a repository until
->   [fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
+>   and `FULLSEND_JIRA_CLIENT_SECRET`, keep them and do not add
+>   `FULLSEND_JIRA_TOKEN`: the two cannot be set together. The poller, the
+>   sandbox `jira` provider, and the built-in triage and code agents accept
+>   this pair
+>   ([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)).
 
 The poller and Jira-originated agent workflows use either the token and
 optional email or the OAuth client ID and secret. They take the Jira site and
@@ -1041,7 +1068,7 @@ every `FULLSEND_*` name. The runtime mapping is:
 | `fullsend run` process environment | `FULLSEND_JIRA_TOKEN`, optional `FULLSEND_JIRA_EMAIL` | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` |
 | Host-side scripts (pre, post, validation) | Only when the harness declares the variables in `env.runner` | Only when the harness declares both variables in `env.runner` |
 | Provider credential values | `${FULLSEND_JIRA_TOKEN}` expands, so the provider proxy holds the token; `${FULLSEND_JIRA_EMAIL}` resolves empty | References resolve empty |
-| Sandbox-bound sites and provider config values | Not inherited; references resolve empty. The sandbox gets the token through the `jira-ro` provider, not a reference. For the email on Jira-sourced runs, reference `${JIRA_USER_EMAIL}` (see [Jira connection variables in agent runs](#jira-connection-variables-in-agent-runs)) | Not inherited; references resolve empty |
+| Sandbox-bound sites and provider config values | Not inherited; references resolve empty. The sandbox gets the token through the built-in `jira` provider, not a reference. For the email on Jira-sourced runs, reference `${JIRA_USER_EMAIL}` (see [Jira connection variables in agent runs](#jira-connection-variables-in-agent-runs)) | Not inherited; references resolve empty |
 
 OAuth 2.0 client credentials follow the same path. The action inputs
 `jira-client-id` and `jira-client-secret` reach `fullsend run` as
@@ -1144,8 +1171,9 @@ Host-side scripts receive them only when the harness declares them in
 
 In their Jira overlays, the built-in triage and code harnesses set
 `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"` and
-`JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"` under `env.runner`, because their
-post-scripts read the `JIRA_*` names. Their `jira-ro` provider reads `FULLSEND_JIRA_TOKEN` for the sandbox
+`JIRA_USER_EMAIL: "${FULLSEND_JIRA_EMAIL}"` under `env.runner`, and also map
+`FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. Their
+post-scripts read those names. The sandbox uses the built-in `jira` provider
 (see [Sandbox credentials and network access](#sandbox-credentials-and-network-access)).
 
 ### Retro proposals in Jira
@@ -2803,6 +2831,7 @@ However, more pollers against the same Jira project means more API calls per cyc
 |---|---|---|
 | 401 on Jira API calls | Invalid Jira credential | Regenerate the API token and update `FULLSEND_JIRA_TOKEN`, or create a new OAuth credential and update `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`. The Jira API calls use `tracker.jira.api_url`; set `FULLSEND_JIRA_EMAIL` only for a bot user's token |
 | `jira: OAuth token request to "https://auth.atlassian.com/oauth/token" with FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET: unexpected status 401 (invalid_client)` | The service account's OAuth 2.0 client ID or secret is wrong, expired, or revoked | Create a new OAuth 2.0 credential for the service account and update `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET` with `repos install --jira-client-id --jira-client-secret` |
+| `authentication preflight failed: get myself: jira api: 401 Unauthorized` | The access token is missing `read:jira-user`, or the client secret is wrong. A 401 from the token endpoint is the row above | Add `read:jira-user` to the OAuth app. See [Required OAuth 2.0 scopes](#required-oauth-20-scopes) |
 | `jira: set either FULLSEND_JIRA_TOKEN or FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET, not both` | Both credential types are set | Keep one. `repos install` removes the other set when you supply new credentials |
 | 200 on `/myself` but 403 on issue search | Org restricts personal API tokens for project data | Ask your Atlassian org admin to allow API token access for project data |
 | `::warning::jira-poll: served N issue(s) but no agent matched any of their events` | The poller evaluated labels that people added to the served issues, but no agent matched them. Only labels that people add count toward this warning: it leaves out label removals, labels that bots add and comments, typed commands included. Comments start no agent on Jira. The warning lists each issue key and event, for example `PROJ-1 (label_changed fs:code:ready added)`, and the agents considered | If the agent is missing from the list, check that it is not disabled under `agents:`. Otherwise, compare the event with the agent's harness `trigger:`, and check that the actor has the role the agent requires. See [Actor role resolution](#actor-role-resolution) |
