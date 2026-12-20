@@ -64,6 +64,39 @@ func TestLint_NoWarningWithoutRunnerEnv(t *testing.T) {
 	assert.Empty(t, diags)
 }
 
+// A cap is checked only before a retry, so it warns when the harness can
+// run just one iteration.
+func TestLint_MaxCostUSDWithoutRetries(t *testing.T) {
+	ptr := func(v float64) *float64 { return &v }
+	cases := []struct {
+		name  string
+		cap   *float64
+		loop  *ValidationLoop
+		warns bool
+	}{
+		{name: "cap, no validation_loop", cap: ptr(5), warns: true},
+		{name: "cap, max_iterations unset", cap: ptr(5), loop: &ValidationLoop{Script: "v.sh"}, warns: true},
+		{name: "cap, max_iterations 1", cap: ptr(5), loop: &ValidationLoop{Script: "v.sh", MaxIterations: 1}, warns: true},
+		{name: "cap, max_iterations 2", cap: ptr(5), loop: &ValidationLoop{Script: "v.sh", MaxIterations: 2}},
+		{name: "explicit 0 is unlimited", cap: ptr(0)},
+		{name: "no cap", loop: &ValidationLoop{Script: "v.sh", MaxIterations: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Harness{Agent: "agents/test.md", Role: "test", MaxCostUSD: tc.cap, ValidationLoop: tc.loop}
+			diags := h.Lint()
+			if !tc.warns {
+				assert.Empty(t, diags)
+				return
+			}
+			require.Len(t, diags, 1)
+			assert.Equal(t, CodeMaxCostUSDWithoutRetries, diags[0].Code)
+			assert.Equal(t, SeverityWarning, diags[0].Severity)
+			assert.Equal(t, "max_cost_usd", diags[0].Field)
+		})
+	}
+}
+
 func TestLint_EnvSandboxWithHostFilesEnvOverlap(t *testing.T) {
 	h := &Harness{
 		Agent: "agents/test.md",
@@ -1136,6 +1169,7 @@ func TestDiagnosticCodeConstantsMatchPattern(t *testing.T) {
 		CodeBlockDropsCIVariableCred,
 		CodeBlockTriggerIgnored,
 		CodeFieldTypeViolation,
+		CodeMaxCostUSDWithoutRetries,
 	}
 	seen := map[string]struct{}{}
 	for _, c := range codes {

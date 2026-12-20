@@ -55,6 +55,10 @@ below). Claude Code's native per-invocation
 `--max-budget-usd` flag is not used today; it could complement this cap as a
 tighter in-flight bound for that runtime.
 
+A harness with no `validation_loop`, or with `max_iterations` of `1` or less,
+runs one iteration and has no retry to stop, so the cap has no effect there;
+`fullsend lint` and `fullsend run` warn about it (`max-cost-usd-without-retries`).
+
 The `>=` comparison carries a relative tolerance of one part per billion — the
 cap counts as reached once the aggregate is at least `cap × (1 − 1e-9)` —
 because the aggregate is a float64 running sum, and costs that add up to

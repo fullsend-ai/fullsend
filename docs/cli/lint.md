@@ -220,6 +220,7 @@ Codes appear only in `--format json`.
 | `block-drops-runtime-fetch` | an `agents:` entry's `harness:` block leaves out a runtime fetch field that a layer below it sets, unless the block sets `allow_runtime_fetch: false` |
 | `block-drops-ci-variable-credential` | an `agents:` entry's `harness:` block leaves out `allow_ci_variable_credential` when a layer below it sets it to `true`, unless the block sets it to `false`; not reported when the forge is known and is not GitLab |
 | `block-trigger-ignored` | an `agents:` entry's `harness:` block sets `trigger` on a built-in agent |
+| `max-cost-usd-without-retries` | `max_cost_usd` is above `0` but `validation_loop.max_iterations` is not above `1`, so the cap can never stop a retry |
 | `reserved-sandbox-env` | `env.sandbox` keys the sandbox will drop |
 | `config-invalid` | `config.yaml` semantic validation failed, including an invalid `forge:` |
 | `agents-siblings-invalid` | scoped lint: other agents' `agents[]` entries are invalid |

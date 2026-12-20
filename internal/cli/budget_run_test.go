@@ -265,6 +265,8 @@ func TestRunAgent_BudgetCrossedOnFinalIterationIsNotMarked(t *testing.T) {
 		"nothing was suppressed, so the log must not say retries were skipped")
 	assert.NotContains(t, out.String(), "no further iterations will start",
 		"the warning must not claim a halt while over_budget stays false")
+	assert.Contains(t, out.String(), "max_cost_usd has no effect",
+		"a cap on a one-iteration harness can stop nothing; the run must say so up front")
 }
 
 // Under the cap, the loop must keep retrying: the budget guard must not eat
