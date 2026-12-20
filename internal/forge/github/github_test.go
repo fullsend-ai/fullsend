@@ -907,6 +907,29 @@ func TestGetBranchRef_DelegatesToGetRef(t *testing.T) {
 	assert.Equal(t, "branch-sha-456", sha)
 }
 
+// TestGetBranchRef_EscapesBranchName: git allows "#" and "%" in a branch
+// name. Unescaped, "#" would end the request path (feature/#123 would be
+// looked up as heads/feature/), a "%" would fail to parse as a URL, and a
+// "%" before two hex digits would be decoded into another name (rel%41x
+// would be looked up as heads/relAx).
+func TestGetBranchRef_EscapesBranchName(t *testing.T) {
+	for _, branch := range []string{"feature/#123", "fix/100%", "rel%41x"} {
+		t.Run(branch, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/owner/repo/git/ref/heads/"+branch, r.URL.Path)
+				json.NewEncoder(w).Encode(map[string]any{
+					"object": map[string]any{"sha": "branch-sha-789", "type": "commit"},
+				})
+			}))
+			defer srv.Close()
+
+			sha, err := newTestClient(t, srv).GetBranchRef(context.Background(), "owner", "repo", branch)
+			require.NoError(t, err)
+			assert.Equal(t, "branch-sha-789", sha)
+		})
+	}
+}
+
 func TestCompareCommits(t *testing.T) {
 	t.Run("returns status from response", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -8525,6 +8548,7 @@ func TestGetRepoVariableInfo(t *testing.T) {
 			defer srv.Close()
 			v, exists, err := newTestClient(t, srv).GetRepoVariableInfo(context.Background(), "acme", "api", "IDENTIFIER")
 			assert.False(t, v.FileType)
+			assert.False(t, v.Masked)
 			if status == http.StatusForbidden {
 				require.Error(t, err)
 				assert.False(t, exists)

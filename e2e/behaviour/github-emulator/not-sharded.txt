@@ -2,7 +2,7 @@
 # shards_test.go fails when a scenario is in neither shards.txt nor this
 # file, so a scenario that cannot run on the emulator in a pull request is
 # listed here with the reason.
-features/runtime/agent-settings.feature:57 # @requires:capability:runtime-pi
+features/runtime/agent-settings.feature:58 # @requires:capability:runtime-pi
 features/runtime/claude-gateway.feature:24 # @requires:capability:runtime-claude-gateway
 features/runtime/codex-gateway.feature:27 # @requires:capability:runtime-codex-gateway
 features/runtime/codex-openai.feature:26 # @requires:capability:runtime-codex-openai

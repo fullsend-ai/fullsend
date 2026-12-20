@@ -4997,7 +4997,17 @@ func TestCreatePullRequestReview_RequestChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "Please fix")
-	assert.Contains(t, notes[0], requestChangesMarker)
+	// The marker must lead the note body — marker, blank line, then the
+	// review body — which the empty-body test below pins as the marker
+	// alone. The router reads only the leading 4096-rune truncated comment
+	// body (internal/poll/convert.go) and recognizes the changes-requested
+	// marker there, so a construction that moved the marker into the
+	// truncated tail of a long body would let a note whose body leads with
+	// a /fs- command token route as a command instead of a marker. A
+	// Contains check stays green through that regression; the prefix check
+	// does not.
+	assert.True(t, strings.HasPrefix(notes[0], requestChangesMarker+"\n\n"),
+		"note must start with the marker: %q", notes[0])
 	assert.Equal(t, forge.ChangesRequestedMarker, requestChangesMarker)
 }
 
@@ -6259,8 +6269,8 @@ func TestListProtectedBranches_IncludesWildcardRules(t *testing.T) {
 		handlerCalls++
 		assert.Equal(t, http.MethodGet, r.Method)
 		writeJSON(t, w, http.StatusOK, []map[string]any{
-			{"name": "main", "push_access_levels": []map[string]int{{"access_level": 40}}, "merge_access_levels": []map[string]int{{"access_level": 30}}},
-			{"name": "release/*", "unprotect_access_levels": []map[string]int{{"access_level": 40}}, "push_access_levels": []map[string]int{{"access_level": 0}}, "merge_access_levels": []map[string]int{{"access_level": 40}}},
+			{"name": "main", "push_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}, "merge_access_levels": []map[string]any{{"access_level": 30, "access_level_description": "Developers + Maintainers"}}},
+			{"name": "release/*", "unprotect_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}, "push_access_levels": []map[string]any{{"access_level": 0, "access_level_description": "No one"}}, "merge_access_levels": []map[string]any{{"access_level": 40, "access_level_description": "Maintainers"}}},
 		})
 	})
 
@@ -6391,12 +6401,13 @@ func TestOpenAIWIFFileVariablePresence(t *testing.T) {
 			client, mux := setupTest(t)
 			handleTracked(t, mux, "/api/v4/projects/myorg%2Fmyrepo/variables/FULLSEND_OPENAI_AUDIENCE", func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, "*", r.URL.Query().Get("filter[environment_scope]"))
-				writeJSON(t, w, http.StatusOK, map[string]string{"value": value, "variable_type": "file"})
+				writeJSON(t, w, http.StatusOK, map[string]any{"value": value, "variable_type": "file", "masked": true})
 			})
 			variable, exists, err := client.GetRepoVariableInfo(context.Background(), "myorg", "myrepo", forge.VarOpenAIAudience)
 			require.NoError(t, err)
 			assert.True(t, exists)
 			assert.True(t, variable.FileType)
+			assert.True(t, variable.Masked)
 			assert.Equal(t, value, variable.Value)
 			for _, scope := range []string{"group", "instance"} {
 				path := "/api/v4/groups/myorg/variables"

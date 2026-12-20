@@ -905,39 +905,58 @@ func (c *LiveClient) RemoveIssueLabel(ctx context.Context, issueIDOrKey, label s
 	return nil
 }
 
-// labelPageSize is the page size LabelExists asks for; Jira caps the
-// label listing at 1000 per page.
-const labelPageSize = 1000
-
-// labelPage is one page of GET /rest/api/3/label.
-type labelPage struct {
-	Values []string `json:"values"`
-	IsLast bool     `json:"isLast"`
+// labelSuggestions is the response of GET
+// /rest/api/3/jql/autocompletedata/suggestions.
+type labelSuggestions struct {
+	Results []struct {
+		Value string `json:"value"`
+	} `json:"results"`
 }
 
-// LabelExists reports whether label is in the site's label catalog (the
-// labels already used on the site, which Jira suggests), matched exactly.
-// Jira labels need no definition, so this catalog is the only record of
-// which labels Jira knows. A catalog longer than the pagination cap is
-// reported as an error wrapping forge.ErrPaginationLimit rather than as
-// absent.
+// labelSearchLimit bounds the issues LabelExists reads from its JQL
+// fallback. JQL may match labels without regard to case, so the issues it
+// returns are checked for an exact match.
+const labelSearchLimit = 50
+
+// LabelExists reports whether Jira knows label (labels already used on the
+// site), matched exactly. Jira labels need no definition, so the labels in
+// use are the only record of which labels Jira knows.
+//
+// The site's full label list (GET /rest/api/3/label) cannot be filtered
+// and can hold more labels than a client may page through, so it is not
+// read. Instead Jira's JQL value suggestions for the labels field, which
+// are filtered by prefix on the server, are checked for an exact match.
+// Suggestions are capped, so a label with many longer labels sharing its
+// prefix can be missing from them; when it is, a JQL search for at most
+// labelSearchLimit issues carrying the label decides. That search only
+// sees issues the caller can browse and may lag a label applied moments
+// ago. When the search is cut short without an exact match, the answer
+// is unknown, so an error wrapping forge.ErrPaginationLimit is returned
+// rather than reporting the label absent.
 func (c *LiveClient) LabelExists(ctx context.Context, label string) (bool, error) {
-	startAt := 0
-	for page := 0; page < maxListPages; page++ {
-		path := fmt.Sprintf("/label?startAt=%d&maxResults=%d", startAt, labelPageSize)
-		var result labelPage
-		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return false, fmt.Errorf("list labels (startAt=%d): %w", startAt, err)
-		}
-		if slices.Contains(result.Values, label) {
+	query := url.Values{"fieldName": {"labels"}, "fieldValue": {label}}
+	var suggestions labelSuggestions
+	if err := c.do(ctx, http.MethodGet, "/jql/autocompletedata/suggestions?"+query.Encode(), nil, &suggestions); err != nil {
+		return false, fmt.Errorf("suggest labels: %w", err)
+	}
+	for _, s := range suggestions.Results {
+		if s.Value == label {
 			return true, nil
 		}
-		if result.IsLast || len(result.Values) == 0 {
-			return false, nil
-		}
-		startAt += len(result.Values)
 	}
-	return false, fmt.Errorf("list labels: %w", forge.ErrPaginationLimit)
+	issues, complete, err := c.SearchIssuesBounded(ctx, "labels = "+jqlQuote(label), []string{"labels"}, labelSearchLimit)
+	if err != nil {
+		return false, fmt.Errorf("search issues labelled %q: %w", label, err)
+	}
+	for _, issue := range issues {
+		if slices.Contains(issue.Fields.Labels, label) {
+			return true, nil
+		}
+	}
+	if !complete {
+		return false, fmt.Errorf("search issues labelled %q: no exact match in the first %d issues: %w", label, labelSearchLimit, forge.ErrPaginationLimit)
+	}
+	return false, nil
 }
 
 // CreateIssueInput describes a new Jira issue for CreateIssue.
@@ -1329,27 +1348,36 @@ func (c *LiveClient) LinkIssues(ctx context.Context, inwardIssueKey, outwardIssu
 // ListChangelog fetches all changelog entries for an issue, exhausting
 // pagination up to maxListPages pages.
 func (c *LiveClient) ListChangelog(ctx context.Context, issueIDOrKey string) ([]ChangelogEntry, error) {
-	var all []ChangelogEntry
+	all, complete, err := c.ListChangelogWithCompleteness(ctx, issueIDOrKey)
+	if err != nil {
+		return nil, err
+	}
+	if !complete {
+		log.Printf("WARNING: changelog listing for %s truncated at %d pages; newer entries beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
+	}
+	return all, nil
+}
+
+// ListChangelogWithCompleteness fetches an issue's changelog entries,
+// oldest first, like ListChangelog, and reports whether the listing is
+// complete. complete is false when the maxListPages cap stopped the
+// listing with newer entries left unread.
+func (c *LiveClient) ListChangelogWithCompleteness(ctx context.Context, issueIDOrKey string) (entries []ChangelogEntry, complete bool, err error) {
 	startAt := 0
-	truncated := true
-	for page := 0; page < maxListPages; page++ {
+	for range maxListPages {
 		path := fmt.Sprintf("/issue/%s/changelog?maxResults=100&startAt=%d",
 			url.PathEscape(issueIDOrKey), startAt)
 		var result changelogPage
 		if err := c.do(ctx, http.MethodGet, path, nil, &result); err != nil {
-			return nil, fmt.Errorf("list changelog for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
+			return nil, false, fmt.Errorf("list changelog for %s (startAt=%d): %w", issueIDOrKey, startAt, err)
 		}
-		all = append(all, result.Values...)
+		entries = append(entries, result.Values...)
 		if result.IsLast || len(result.Values) == 0 {
-			truncated = false
-			break
+			return entries, true, nil
 		}
 		startAt += len(result.Values)
 	}
-	if truncated {
-		log.Printf("WARNING: changelog listing for %s truncated at %d pages; newer entries beyond the cap are invisible to the poller", issueIDOrKey, maxListPages)
-	}
-	return all, nil
+	return entries, false, nil
 }
 
 // GetEntityProperty retrieves the value of an entity property on an issue.

@@ -146,7 +146,9 @@ func (p *Poller) resolveEventRoles(ctx context.Context, events []JiraEvent) erro
 		aid := actorID(event)
 		switch p.roleSourceFor(event) {
 		case roleFromLists:
-			if p.listsNeedGroups(aid) && !slices.Contains(listActors, aid) {
+			// A bot's role comes from the account entries alone (see
+			// listRole), so it needs no group lookup.
+			if p.actorKind(event) != "bot" && p.listsNeedGroups(aid) && !slices.Contains(listActors, aid) {
 				listActors = append(listActors, aid)
 			}
 		case roleFromProjectRoles:
@@ -192,7 +194,8 @@ func (p *Poller) resolveEventRoles(ctx context.Context, events []JiraEvent) erro
 
 // listsNeedGroups reports whether resolving aid against the jira lists
 // needs the actor's group memberships: some list names a group that could
-// raise the role the account entries alone give.
+// raise the role the account entries alone give. resolveEventRoles does not
+// ask it for a bot, whose role comes from the account entries alone.
 func (p *Poller) listsNeedGroups(aid string) bool {
 	auth := p.opts.Authorization
 	if slices.Contains(auth.Write.Accounts, aid) {
@@ -240,14 +243,20 @@ func (p *Poller) userGroupsFor(ctx context.Context, aid string) ([]jira.UserGrou
 	return groups, nil
 }
 
-// listRole resolves aid against the jira lists: write if a write entry
-// names the account or one of its groups, else triage if a triage entry
-// does, else unresolvedRole (denied by every threshold). Group membership
-// comes from the cycle cache filled by resolveEventRoles; an actor with no
-// cached groups matches no group entry (fail closed).
-func (p *Poller) listRole(aid string) string {
+// listRole resolves event's actor against the jira lists: write if a write
+// entry names the account or one of its groups, else triage if a triage
+// entry does, else unresolvedRole (denied by every threshold). Group
+// membership comes from the cycle cache filled by resolveEventRoles; an
+// actor with no cached groups matches no group entry (fail closed). A bot
+// matches account entries alone, even when the cache holds its groups: a
+// group entry gives no bot a role, the poller's own account included.
+func (p *Poller) listRole(event JiraEvent) string {
 	auth := p.opts.Authorization
-	groups := p.userGroups[aid]
+	aid := actorID(event)
+	var groups []jira.UserGroupInfo
+	if p.actorKind(event) != "bot" {
+		groups = p.userGroups[aid]
+	}
 	if listMatches(auth.Write, aid, groups) {
 		return "write"
 	}

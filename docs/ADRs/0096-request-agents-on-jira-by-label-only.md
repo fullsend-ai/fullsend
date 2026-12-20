@@ -18,6 +18,10 @@ Date: 2026-11-24
 
 Accepted
 
+[ADR 0172](0172-let-bot-added-labels-start-agents-on-jira.md) lets a label
+start agents when the poller's own account, or an account that the `jira`
+entry lists by account ID, adds it.
+
 Narrows [ADR 0061](0061-harness-cel-dispatch.md) for Jira: an agent's trigger
 rule cannot start it from a comment there. The rest of that ADR stands.
 

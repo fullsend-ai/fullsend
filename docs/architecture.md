@@ -56,7 +56,7 @@ sole supported installation model
 - Installation model: the CLI installs per repository only (`fullsend github setup <owner/repo>`, `fullsend admin install <owner/repo>` (deprecated), `fullsend repos install`); per-org CLI installation was removed ([ADR 0044](ADRs/0044-deprecate-per-org-installation-mode.md)). The concrete layers of the ordered layer stack (vendor-binary, secrets, inference, and the per-org workflows layer) were removed along with per-org mode; `internal/layers` keeps only the `Layer` interface and shared helpers, and the CLI no longer orchestrates a layer stack ([ADR 0006](ADRs/0006-ordered-layer-model.md)).
 - Dispatch: each repository's `.github/workflows/fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` via `workflow_call`; that workflow mints OIDC tokens exchanged at a central token mint (GCP Cloud Function or Cloudflare Worker) for scoped GitHub App installation tokens per agent role. App PEM secrets are stored in Secret Manager (GCF mint), Worker secrets (CF mint), or the local filesystem (standalone mint), not the config repo ([ADR 0008](ADRs/0008-workflow-dispatch-for-cross-repo-dispatch.md)).
 - Shim workflow security: the shim's PR events run on `pull_request`, so the shim runs from the PR's own copy and forwards the repository's secrets. Its dispatch job therefore runs only for same-repo PRs (head repository id equals the base repository id), whose authors already have write access; Dependabot PRs get no automatic run, and someone authorized for `/fs-review` (triage access or higher, or an OWNERS approver or reviewer) comments it. `reusable-dispatch.yml` refuses fork and Dependabot PRs on `pull_request` again (a fork cannot edit the upstream copy; a vendored copy runs from the PR, so vendored installs rely on GitHub not sending secrets to fork PR runs), takes the base side for every checkout (base SHA, or the default branch where a checkout used the event default), runs no PR code, and still accepts `pull_request_target` from shims that have not upgraded, with a warning. The mint accepts only OIDC tokens whose `job_workflow_ref` names an allowed workflow host repository ([ADR 0164](ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md), superseding the `pull_request_target` shim of [ADR 0009](ADRs/0009-pull-request-target-in-shim-workflows.md)).
-- Fork PRs (GitHub): a fork PR's events run the managed `fullsend-fork-pr.yaml` workflow, which has no permissions and does nothing. Its completed run starts the shim through `workflow_run` from the default branch, with the repository's secrets. The fields of that run (head repository, branch, SHA, path, creation time) are only used to look the PR up through the API; the dispatch re-checks the PR's head repository id and head SHA, then authorizes the PR author (triage access or higher) for review or the closer (write access) for retro. The `ready-for-review` label does not start a fork PR review; for other fork PRs a maintainer comments `/fs-review`. It never reads the fork run's output or runs PR code.
+- Fork PRs (GitHub): a fork PR's events run the managed `fullsend-fork-pr.yaml` workflow, which has no permissions and does nothing. Its completed run starts the shim through `workflow_run` from the default branch, with the repository's secrets. The fields of that run (head repository, branch, SHA, path, creation time) are only used to look the PR up through the API; the dispatch re-checks the PR's head repository id and head SHA, then authorizes the PR author (triage access or higher) for review or the closer (write access) for retro. The `fs:review:ready` label does not start a fork PR review; for other fork PRs a maintainer comments `/fs-review`. It never reads the fork run's output or runs PR code.
 - Installer scaffold: per-repo installs deploy content from an embedded scaffold (`internal/scaffold/`), keeping deployable files as real files under version control rather than Go string constants. The per-org dispatch, repo-maintenance, and enrollment-reconciliation scaffolds were removed with the rest of per-org mode ([ADR 0044](ADRs/0044-deprecate-per-org-installation-mode.md)).
 - Reusable workflows: each repository's `fullsend.yaml` shim calls the upstream `reusable-dispatch.yml` (`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml`), which runs every agent stage as an inline job; the only standalone stage workflow is `reusable-prioritize.yml`, called by the explicit prioritize thin caller. The per-org thin stage callers and `reusable-{code,fix,review,retro,triage}.yml` were removed with per-org mode (the per-org architecture described in the linked ADRs is historical and deprecated). Infrastructure patches ship once upstream and propagate to all repositories without re-install ([ADR 0031](ADRs/0031-reusable-workflows-for-action-installed-distribution.md)). **Vendoring** (`vendor: true` in `repos.yaml` for `repos install`, `--vendor` for `github setup`; [ADR 0047](ADRs/0047-vendored-installs-with-vendor-flag.md)) commits workflows and agent content at install time; layered installs (default) fetch upstream at runtime.
 - Event-driven stage dispatch: eliminate `workflow_dispatch` + `gh workflow run` fan-out from the (now removed per-org) `dispatch.yml` in favor of synchronous `workflow_call` so the dispatched run stays linked to the caller ([ADR 0041](ADRs/0041-synchronous-workflow-call-event-dispatch.md)).
@@ -629,9 +629,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
 - On Jira, a person asks for an agent by label only: comments, typed
   commands such as `/fs-code` included, do not start agents there for now.
   Triage still starts by itself when a person opens or edits an issue.
-  Fullsend removes the label when it starts the run, so asking again is
-  adding the label again; in the target state it also removes the label when
-  it refuses the request
+  Fullsend removes the label when it starts the run or refuses the request,
+  so asking again is adding the label again
   ([ADR 0096](ADRs/0096-request-agents-on-jira-by-label-only.md)).
 - Jira poll actor authorization does not require the poller to administer the
   Jira project once a repository adds a `jira` provider under
@@ -650,12 +649,13 @@ The existing design principle is that [the repo is the coordinator](problems/age
   ([ADR 0157](ADRs/0157-require-jira-authorization-entry-for-jira-poll.md),
   rollout in [#9005](https://github.com/fullsend-ai/fullsend/issues/9005)
   and [#9006](https://github.com/fullsend-ai/fullsend/issues/9006)).
-- Jira bot label hand-off (target state): the Jira poller stops dropping
-  label-added events from its own account and from accounts the `jira` entry
-  lists by account ID. They are ADR 0107's bot label grant under the
-  repository's `labels:` rule. Label additions from other bot accounts, such as Jira Automation,
-  and all other bot events stay dropped. Harness authors keep hand-off chains
-  acyclic, and a Jira-only per-issue limit backstops them
+- Jira bot label hand-off: the Jira poller does not drop label-added events
+  from its own account or from accounts the `jira` entry lists by account ID.
+  They are ADR 0107's bot label grant under the repository's `labels:` rule.
+  Label additions from other bot accounts, such as Jira Automation, and all
+  other bot events stay dropped. Harness authors keep hand-off chains
+  acyclic, and a Jira-only limit of 10 such additions per issue in 24 hours
+  backstops them
   ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
@@ -770,13 +770,19 @@ The existing design principle is that [the repo is the coordinator](problems/age
   fields and how each source transitions to signed identity. During migration,
   provider lookup remains a fallback for legacy objects and sources without a
   carrier; a present but invalid attestation fails closed. Under this target
-  behavior, a create event whose stable object identity is not yet attested
-  does not dispatch under ADR 0107; the writer must attach the finalized
-  signature and cause a follow-up dispatch. The target protocol's initial
-  carriers cover comments, reviews, and issue or pull-request content across
-  forges and Jira where the platform OIDC issuer and metadata carrier are
-  supported. Signatures bind role and run context to source content, but do not
-  make that content trustworthy or grant platform permissions.
+  behavior, the writer signs the original create request and binds it to the
+  parent entity or container that exists before the platform assigns the new
+  object's ID; it makes no extra platform write solely to attach that ID, and
+  the protocol accepts the documented replay limits. The target protocol's
+  initial carriers cover comments, reviews, and issue or pull-request content
+  across forges and Jira where the platform OIDC issuer and metadata carrier
+  are supported
+  ([ADR 0180](ADRs/0180-bind-role-attestations-to-the-parent-identity-on-create.md)
+  decides the create-event binding). Signatures bind role and run context to
+  source content, but do not make that content trustworthy or grant platform
+  permissions.
+  The [role attestation v1 specification](normative/role-attestation/v1/README.md)
+  defines the protocol for this target state.
   Cross-repo verification remains open ([ADR 0168](ADRs/0168-authenticate-fullsend-contributions-with-role-signatures.md)).
   A verified human label addition separately grants `triage`-equivalent
   authority for its exact accepted transition and proven projection without
@@ -785,8 +791,8 @@ The existing design principle is that [the repo is the coordinator](problems/age
   handoffs use a separate grant for the exact transition and its proven
   projection; label-to-agent mapping remains harness/CEL routing. At the time
   of ADR 0107, GitHub is the only production implementation; Jira is the
-  second for the label grant (target state,
-  [ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)). CEL may
+  second for the label grant
+  ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)). CEL may
   further restrict recognized bot roles but cannot authorize an unknown bot on
   non-label paths ([ADR 0107](ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md);
   [Authorization Contract v1](normative/authorization/v1/) for current dispatch;
@@ -896,7 +902,7 @@ The existing design principle is that [the repo is the coordinator](problems/age
   each workload is to own its own discovery query (decided; the caller
   supplies it today)
   ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
-- Default-agent label naming convention (target state): default-agent-owned
+- Default-agent label naming convention: default-agent-owned
   labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
   parameter, up to 50 characters, no whitespace, commas, or `::`) with one
   semantic owner per label and consumer-owned queue triggers
@@ -1086,12 +1092,12 @@ ADR 0002: [Building block 2](ADRs/0002-initial-fullsend-design.md#2-slash-comman
 
 ### 3. Label state machine guard
 
-Validates legal label transitions and enforces mutual exclusion and run-start reset semantics (triage start clears **`duplicate`** and downstream labels; **`blocked`** is cleared by the post-script when a non-blocked outcome is reached; PR/review strips per ADR).
+Validates legal label transitions and enforces mutual exclusion and run-start reset semantics (triage start clears **`fs:triage:duplicate`** and downstream labels; **`fs:triage:blocked`** is cleared by the post-script when a non-blocked outcome is reached; PR/review strips per ADR).
 ADR 0002: [Building block 3](ADRs/0002-initial-fullsend-design.md#3-label-state-machine-guard).
 
 ### 4. triage agent runtime
 
-Runs triage from issue `title`/`body` + GitHub-native attachments only; each run starts with **`duplicate`** and other reset labels cleared; duplicate detection, prerequisite detection (cross-repo), readiness, reproducibility, test handoff; can close as duplicate again if still a match, label **`blocked`** when progress depends on another open issue or PR, or create upstream prerequisite issues when no tracking issue exists (controlled by the `tracker.<provider>.allowed_targets` config).
+Runs triage from issue `title`/`body` + GitHub-native attachments only; each run starts with **`fs:triage:duplicate`** and other reset labels cleared; duplicate detection, prerequisite detection (cross-repo), readiness, reproducibility, test handoff; can close as duplicate again if still a match, label **`fs:triage:blocked`** when progress depends on another open issue or PR, or create upstream prerequisite issues when no tracking issue exists (controlled by the `tracker.<provider>.allowed_targets` config).
 ADR 0002: [Building block 4](ADRs/0002-initial-fullsend-design.md#4-triage-agent-runtime).
 
 ### 5. Duplicate / similarity search
@@ -1139,10 +1145,10 @@ ADR 0002: [Building block 11](ADRs/0002-initial-fullsend-design.md#11-review-age
 
 Aggregates review verdicts and applies labels:
 
-- unanimous approve-merge → `ready-for-merge` (for the **current** PR head at the end of that round only)
+- unanimous approve-merge → `fs:review:ready-for-merge` (for the **current** PR head at the end of that round only)
 - unanimous rework → triggers [fix agent](agents/fix.md)
-- split/conflicting (including conflicting security severities) → `requires-manual-review`
-- each **review run start** (including push-triggered re-review) clears **`ready-for-merge`** together with **`ready-for-review`** so merge approval is never stale after new commits
+- split/conflicting (including conflicting security severities) → `fs:review:manual-review`
+- each **review run start** (including push-triggered re-review) clears **`fs:review:ready-for-merge`** and its legacy alias so merge approval is never stale after new commits; the request label `fs:review:ready` is a distinct queue signal
 ADR 0002: [Building block 12](ADRs/0002-initial-fullsend-design.md#12-coordinator-merge-algorithm).
 
 ### 13. Observability
@@ -1487,7 +1493,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │   3. gitleaks secret scan                                 │ ║
                  ║ │   4. pre-commit hooks                                     │ ║
                  ║ │   5. git push --force-with-lease                          │ ║
-                 ║ │   6. Create/update PR with ready-for-review label         │ ║
+                 ║ │   6. Create/update PR with fs:review:ready label         │ ║
                  ║ │                                                           │ ║
                  ║ └───────────────────────────────────────────────────────────┘ ║
                  ║                                                               ║
@@ -1495,7 +1501,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ╚═══════════════════════════════════════════════════════════════╝
                        │
                        ▼
-                 Branch pushed, PR created with ready-for-review label
+                 Branch pushed, PR created with fs:review:ready label
 ```
 
 **Layer mapping (abstract → MVP):**

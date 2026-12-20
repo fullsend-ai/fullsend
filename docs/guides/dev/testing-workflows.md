@@ -16,11 +16,13 @@ and building from source at that ref (see the `install-method=source` path).
 
 The standalone prioritize workflow normally leaves inference credential preparation
 to the CLI. With an explicit `fullsend_version` override and both GCP credentials
-supplied, it also runs GCP preparation for compatibility with older Vertex CLIs.
-OpenAI-only callers without GCP credentials skip this step.
+supplied, it also runs GCP preparation. OpenAI-only callers without GCP
+credentials skip this step.
 
 If `uses:` and `fullsend_version` diverge, the workflows/agents and
-CLI diverge, potentially causing mismatch in behavior and failures.
+CLI diverge, potentially causing mismatch in behavior and failures. For
+example, every shipped agent job passes `--check-default-branch-kill-switch`,
+which first ships in the release after v0.59.0; an older CLI rejects it.
 
 ## Vendored installs (recommended for PR testing)
 
@@ -110,7 +112,7 @@ shows how to run one from your fork.
 
 | Case | Batch |
 |------|-------|
-| `records` | 250 records, the record limit, with comments as long as still fit in 768 KB |
+| `records` | 250 records, the record limit, with labels as long as still fit in 768 KB |
 | `size` | The largest plain-text records, up to 768 KB |
 | `wide` | The largest records of three-byte characters, up to 768 KB |
 

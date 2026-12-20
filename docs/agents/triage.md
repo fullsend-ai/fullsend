@@ -34,10 +34,10 @@ The `/fs-triage` command does not accept arguments — it re-evaluates the issue
 using current content, comments, and any prior triage analysis.
 
 Triage also runs automatically when a new issue is opened or edited by a
-user with triage-level permission or higher, and when the `ready-for-triage`
+user with triage-level permission or higher, and when the `fs:triage:ready`
 label is applied to an issue (used by the [retro agent](retro.md) to
 route proposal issues into the triage pipeline). To re-trigger triage
-after providing clarification on a `needs-info` issue, use the
+after providing clarification on a `fs:triage:needs-info` issue, use the
 `/fs-triage` command.
 
 On GitLab, the triage-level rule above does not apply. The GitLab agent
@@ -54,8 +54,9 @@ without running triage. A Developer-or-higher member can then comment
 `/fs-triage` on the issue to start triage.
 
 On Jira, comments start no agent, so `/fs-triage` starts nothing there. To
-run triage on a Jira issue, add the `ready-for-triage` label, removing it
-first if the issue still has it. See
+run triage on a Jira issue, add `fs:triage:ready`. The legacy
+`ready-for-triage` label also works. To repeat a request, remove and
+re-add the label you used. See
 [Ask for an agent with a label](../guides/user/jira-integration.md#ask-for-an-agent-with-a-label).
 
 ## Control labels
@@ -65,12 +66,19 @@ outcome and the post-script applies the corresponding label.
 
 | Label | Meaning |
 |-------|---------|
-| `needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
-| `ready-to-code` | The issue is fully specified and low-risk (bug, documentation, performance). Triggers the [code agent](code.md). |
-| `triaged` | The issue is fully specified but is a feature or other category that requires human prioritization before coding. |
-| `duplicate` | The issue duplicates an existing one. The agent identified the original and the post-script closes the issue. |
-| `blocked` | The issue depends on prerequisites — existing issues/PRs or newly created upstream issues. The agent identified or created the blockers. |
-| `question` | The issue is a support request or question, not an actionable bug or feature. The agent attempted to answer it. |
+| `fs:triage:needs-info` | The issue lacks sufficient information. The agent posted clarifying questions. |
+| `fs:code:ready` | The issue is fully specified and low-risk (bug, documentation, performance). Triggers the [code agent](code.md). |
+| `fs:triage:triaged` | The issue is fully specified but is a feature or other category that requires human prioritization before coding. |
+| `fs:triage:duplicate` | The issue duplicates an existing one. The agent identified the original and the post-script closes the issue. |
+| `fs:triage:blocked` | The issue depends on prerequisites — existing issues/PRs or newly created upstream issues. The agent identified or created the blockers. |
+| `fs:triage:question` | The issue is a support request or question, not an actionable bug or feature. The agent attempted to answer it. |
+
+Triage also applies deterministic `fs:triage:category/bug`,
+`fs:triage:category/documentation`, or `fs:triage:category/feature` labels.
+The structured category values and automatic Code promotion rules are unchanged.
+Agent transitions clear canonical labels in their existing reset sets, while leaving bare
+`bug`, `documentation`, `feature`, `question`, and `duplicate` labels for the
+operator to classify and clean up. See [Migrating agent labels](../guides/user/migrating-agent-labels.md).
 
 The `issue-labels` skill may also apply contextual labels (e.g., `area/api`,
 `kind/bug`) but these are informational — they do not control agent behavior.
@@ -152,8 +160,10 @@ invent labels or apply labels not listed here.
 
 ## Control labels (never recommend these)
 
-These are managed by the triage pipeline. Never include them in `label_actions`:
-`needs-info`, `ready-to-code`, `duplicate`, `blocked`, `triaged`, `question`.
+Never include `fs:*` labels or legacy agent-owned labels in `label_actions`.
+The host rejects both additions and removals, including case variants of the
+`fs:` prefix. During migration, bare `bug`, `documentation`, `feature`,
+`question`, and `duplicate` remain protected from discretionary changes.
 
 ## Area labels
 
@@ -178,7 +188,7 @@ These are managed by the triage pipeline. Never include them in `label_actions`:
 ## Special labels
 
 - `needs/design` — the issue describes a desired outcome but the approach is
-  unclear. When applying this label, do NOT also label `ready-to-code`.
+  unclear. When applying this label, do NOT also label `fs:code:ready`.
 
 ## Output
 

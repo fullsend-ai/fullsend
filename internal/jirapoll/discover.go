@@ -39,6 +39,10 @@ func parseJiraTimestamp(s string) (time.Time, error) {
 type changeResult struct {
 	events  []JiraEvent
 	maxSeen time.Time
+	// botAdds holds the time of each label addition in the whole
+	// changelog that admitsBotEvent admits from a bot, for
+	// limitBotLabelAdds.
+	botAdds []time.Time
 }
 
 // detectChanges finds all changes on an issue since lastCheck.
@@ -194,12 +198,17 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 	if err != nil {
 		return changeResult{}, fmt.Errorf("list changelog for %s: %w", issue.Key, err)
 	}
+	var botAdds []time.Time
 	for _, entry := range changelog {
 		createdAt, err := parseJiraTimestamp(entry.Created)
 		if err != nil {
 			log.Printf("WARNING: skipping changelog entry %s of %s: %v", entry.ID, issue.Key, err)
 			continue
 		}
+		// The per-issue limit on bot label additions counts them in the
+		// whole changelog, before the lastCheck and backfill filters
+		// below (ADR 0172, Decision 5).
+		botAdds = append(botAdds, p.admittedBotAdds(entry, createdAt)...)
 		if !firstPoll && !createdAt.After(lastCheck) {
 			continue
 		}
@@ -239,7 +248,7 @@ func (p *Poller) detectChanges(ctx context.Context, issue jira.Issue, lastCheck 
 		maxSeen = safeCeiling
 	}
 
-	return changeResult{events: events, maxSeen: maxSeen}, nil
+	return changeResult{events: events, maxSeen: maxSeen, botAdds: botAdds}, nil
 }
 
 // mapChangelogItem maps a single changelog item to zero or more JiraEvents.
@@ -257,6 +266,7 @@ func (p *Poller) mapChangelogItem(ctx context.Context, item jira.ChangeItem, iss
 		Labels:       issue.Fields.Labels,
 		IssueType:    issue.Fields.IssueType,
 		ChangeAuthor: entry.Author,
+		ChangelogID:  entry.ID,
 		Reporter:     issue.Fields.Reporter,
 		Assignee:     issue.Fields.Assignee,
 	}

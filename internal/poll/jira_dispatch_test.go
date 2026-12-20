@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -103,6 +105,27 @@ func TestEncodeJiraEventPayload_ControlAliasesSurviveOverflow(t *testing.T) {
 	}
 }
 
+type stalledWrapperClient struct{ *mockClient }
+
+func (c stalledWrapperClient) GetFileContentAtRef(ctx context.Context, _, _, _, _ string) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDispatchJiraEvent_PreflightDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := stalledWrapperClient{newMockClient()}
+		p := New(client, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
+		caller, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		deadline := time.Now().Add(time.Second)
+		err := p.DispatchJiraEvent(caller, deadline, "triage", jiraTestEvent("group/project"))
+		if !errors.Is(err, context.DeadlineExceeded) || !time.Now().Equal(deadline) || caller.Err() != nil || len(client.pipelineCalls) != 0 {
+			t.Fatalf("preflight ended at %s (deadline %s), error %v, caller %v, creates %d", time.Now(), deadline, err, caller.Err(), len(client.pipelineCalls))
+		}
+	})
+}
+
 func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, "group/sub/project", withTestSecret(Options{
@@ -113,7 +136,7 @@ func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {
 
 	event := jiraTestEvent("group/sub/project")
 	event.State.IssueType = &normevent.IssueType{ID: "10002", Name: "Subtask", IsSubtask: true}
-	if err := p.DispatchJiraEvent(context.Background(), "triage", event); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "triage", event); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	if len(mc.pipelineCalls) != 1 {
@@ -176,7 +199,7 @@ func TestDispatchJiraEvent_ChildPipelineRoute(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main", ChildDispatchJobToken: "job-token"}))
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", jiraTestEvent("group/project")); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", jiraTestEvent("group/project")); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	if len(mc.pipelineCalls) != 1 || mc.pipelineCalls[0].JobToken != "job-token" {
@@ -246,7 +269,7 @@ func TestDispatchJiraEvent_FailsClosed(t *testing.T) {
 					tt.mutate(ev)
 				}
 			}
-			err := p.DispatchJiraEvent(context.Background(), stage, ev)
+			err := p.DispatchJiraEvent(context.Background(), time.Time{}, stage, ev)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
@@ -269,7 +292,7 @@ func TestDispatchJiraEvent_TruncatesLongCommentToFitBudget(t *testing.T) {
 	long := "please review " + strings.Repeat("<", 4081)
 	ev.Transition.Comment.Body = long
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", ev); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	encoded := mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"]
@@ -303,7 +326,7 @@ func TestDispatchJiraEvent_TruncationLadderSecondStepPinned(t *testing.T) {
 	long := "please review " + strings.Repeat("<", 900)
 	ev.Transition.Comment.Body = long
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", ev); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	encoded := mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"]
@@ -336,7 +359,7 @@ func TestDispatchJiraEvent_CommentWithinFirstLimitArrivesWhole(t *testing.T) {
 	body := "please review " + strings.Repeat("x", 687) // 700 runes
 	ev.Transition.Comment.Body = body
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", ev); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	_, got := decodeJiraPayload(t, mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"])
@@ -365,7 +388,7 @@ func TestDispatchJiraEvent_CommandBodyOverBudgetFailsClosed(t *testing.T) {
 	ev.Transition.Comment.Command = "/fs-code"
 	ev.Transition.Comment.Instruction = strings.Repeat("<", 4087)
 
-	err := p.DispatchJiraEvent(context.Background(), "code", ev)
+	err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev)
 	if err == nil || !strings.Contains(err.Error(), "dispatch budget") {
 		t.Fatalf("err = %v, want the dispatch-budget error", err)
 	}

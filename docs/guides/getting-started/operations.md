@@ -193,18 +193,19 @@ reported as drift and reactivated only when `--reactivate-schedules` is
 passed; the GitLab webhook fast path — a trigger token, webhook secret, and
 project webhook, provisioned only once the dispatcher template defines a
 runnable dispatcher job that admits trigger pipelines and its scripts are on
-the default branch, the default branch is protected and is the project's only
-protected-branch rule (the trigger token is project-wide, so other protected
-refs are not isolated), no other root job or include is admitted to trigger
-pipelines (user-owned jobs are never rewritten: add rules that reject
-`$CI_PIPELINE_SOURCE == "trigger"` to them), and `no_one_allowed` is verified
-— if default-branch protection disappears, or any of the last three stops
-holding or cannot be verified, converge revokes the fullsend-managed trigger
-tokens and deletes the fullsend-owned webhook instead of leaving the
-credential live, with credential-variable protection drift and pending
-superseded-token revocations repaired and hooks fullsend does not own left
-untouched; GitLab pipeline-variable override-role inspection — typed
-pipeline-input dispatch activation fails closed unless the project already has
+the default branch, the default branch is protected, no other
+protected-branch rule may admit the trigger token's owner (the trigger token
+is project-wide, so other protected refs are not isolated), no other root
+job or include is admitted to trigger pipelines (user-owned jobs are never
+rewritten: add rules that reject `$CI_PIPELINE_SOURCE == "trigger"` to them),
+and `no_one_allowed` is verified — if default-branch protection disappears,
+or any of the last three stops holding or cannot be verified, converge
+revokes the fullsend-managed trigger tokens and deletes the fullsend-owned
+webhook instead of leaving the credential live, with credential-variable
+protection drift and pending superseded-token revocations repaired and
+hooks fullsend does not own left untouched; GitLab pipeline-variable
+override-role inspection — typed pipeline-input dispatch activation fails
+closed unless the project already has
 `ci_pipeline_variables_minimum_override_role=no_one_allowed`; runnable typed
 templates are never delivered before that setting is verified, even with
 `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced`; a legacy variable-based
@@ -433,8 +434,8 @@ this path. It is independent of `status_notifications`; after it posts
 successfully, orphaned status reconciliation is skipped to avoid a duplicate
 notification.
 
-The composite action accepts optional inputs for status notifications and
-review reconciliation:
+The composite action accepts optional inputs for status notifications,
+review reconciliation and the default-branch kill switch:
 
 | Input | Description |
 |-------|-------------|
@@ -449,6 +450,7 @@ review reconciliation:
 | `status-comment-id` | ID of the comment that triggered a slash-command run; when set, reactions target that comment instead of the issue/PR |
 | `mint-url` | URL of the token mint service used to obtain fresh tokens for posting comments |
 | `role` | Mint role selected by dispatch, used to reconcile an interrupted run before the agent reports its resolved role (default: empty) |
+| `check-default-branch-kill-switch` | `'true'` passes `--check-default-branch-kill-switch` to `fullsend run`, which then also reads `kill_switch` at the head of the default branch and stops when it is on or cannot be read; fullsend's reusable workflows set it on every agent job (default: `'false'`). Any value other than `'true'`, `'false'` or empty fails the step. With `'true'`, the CLI must have the flag, which first ships in the release after v0.59.0. See [Kill switch](../../cli/run.md#kill-switch) |
 | `pr-head-sha` | PR head commit SHA for per-repo workflows whose event payload does not include it; takes precedence over native PR and workflow dispatch event extraction (default: empty) |
 | `jira-token` | Scoped Jira API token for status notifications on Jira-originated runs, and for the retro stage so it can file proposals in Jira when the repository opts in; forwarded only when the secret is set |
 | `jira-email` | Optional account email for a scoped user token; leave empty for a service-account token. Forwarded to the same runs as `jira-token` |
