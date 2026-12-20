@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -421,6 +422,7 @@ type reposInstallConfig struct {
 	force               bool
 	reactivateSchedules bool
 	gitlabToken         string
+	jsonOutput          bool
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -629,6 +631,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 			secrets := append([]string{opts.gitlabToken, opts.openAIAPIKey, opts.jiraToken, opts.jiraClientSecret}, roleTokenValues(opts.gitlabRoleTokens)...)
 			ctx, restore := reposVerboseContext(cmd, secrets...)
 			defer restore()
+			if opts.jsonOutput {
+				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), cmd.ErrOrStderr(), secrets...)
+			}
 			return runReposInstall(ctx, opts)
 		},
 	}
@@ -636,6 +641,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -693,6 +699,12 @@ func removedReposInstallFlagError(_ *cobra.Command, err error) error {
 }
 
 func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
+	return runReposInstallWithReport(ctx, opts, nil, os.Stdout)
+}
+
+// runReposInstallWithReport keeps the optional JSON recorder local to this
+// run. Text-mode callers pass nil and keep the usual progress stream.
+func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -708,7 +720,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return err
 	}
 
-	printer := ui.New(os.Stdout)
+	printer := ui.New(progress)
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -737,6 +749,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if err := manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
+	// Record the manifest immediately after validation. Early failures can
+	// then report any known outcomes, including containment failures.
+	if report != nil {
+		report.setManifest(manifest)
+	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
@@ -761,8 +778,21 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return nil
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
-		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(os.Stdout, results)
+		lc := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo)
+		if report != nil {
+			// Capture the selected instance's token, whether from its
+			// configured environment variable or the OAuth fallback.
+			newClient := lc.NewClient
+			lc.NewClient = func(baseURL, token string) (repos.ForgejoFileClient, error) {
+				report.noteCredential(token)
+				return newClient(baseURL, token)
+			}
+		}
+		results, err := lc.Install(ctx, sel.Targets)
+		printForgejoResults(progress, results)
+		if report != nil {
+			report.addForgejo(results)
+		}
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)
 		}
@@ -792,7 +822,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	case opts.testClient != nil:
 		clients = newSingleClientFactory(opts.testClient)
 	default:
-		clients = newForgeClientFactory(opts.gitlabToken, manifest)
+		clients = newForgeClientFactoryWithRedaction(opts.gitlabToken, manifest, report.noteCredential)
 	}
 
 	// Every selector must also match a declared repository once glob
@@ -864,6 +894,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 				Owner: gr.Owner, Repo: gr.Repo,
 				Error: fmt.Errorf("GitLab trigger account recovery: %w", cErr),
 			})
+			if report != nil {
+				report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
+			}
 			continue
 		}
 	}
@@ -914,6 +947,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			Owner: a.Owner, Repo: a.Repo,
 			Error: fmt.Errorf("adoption required: %s exists without the managed-configuration ownership marker (ADR-0122); see the guidance above; nothing was written", preset.OverlayPath),
 		})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 
 	// The token-scope check only reads, so it runs before install plans any
@@ -953,7 +989,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		ManifestPath: opts.manifest,
 		Deferred:     !opts.dryRun,
 		RepoFilter:   opts.repoFilter,
-		ExcludeRepos: adoptionSkip,
+		ExcludeRepos: append(containFailedKeys(containFailedRepos), adoptionSkip...),
 		Rotate:       opts.rotateTraceSigningKey,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
@@ -971,6 +1007,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Err))
 		skipped = append(skipped, name)
 		skippedRepos = append(skippedRepos, repos.ConvergeResult{Owner: r.Owner, Repo: r.Repo, Error: r.Err})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 	if len(traceKeyPlans) > 0 {
 		manifestChanged = true
@@ -1093,6 +1132,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fcErr
 		}
 
+		// The update PR body lists the scaffold files and only counts the
+		// vendored assets appended below.
+		scaffoldFiles := files
+
 		// When the manifest enables vendor for this repo, append vendored
 		// binary and content files to the scaffold commit so they are
 		// delivered atomically.
@@ -1113,7 +1156,15 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
+			repos.ScaffoldMetadataOpts{
+				GuardInstalled: &installed,
+				DeliveredFiles: files,
+				Changes: &repos.ScaffoldChanges{
+					Files:         scaffoldFiles,
+					VendoredFiles: len(files) - len(scaffoldFiles),
+					Actions:       repos.ScaffoldActionsFromContext(ctx),
+				},
+			})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"
@@ -1594,6 +1645,12 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// preserved.
 	reconcileFailedGitLabWebhookSafety(ctx, opts, clients, manifest, printer, webhookSafetyDone,
 		failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos)
+
+	if report != nil {
+		report.addInstallResults(manifest, result.Results,
+			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos},
+			nil)
+	}
 
 	printer.Blank()
 	installedCount := len(installed) - installedPostFail - roleFailInstalledCount

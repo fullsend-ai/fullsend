@@ -131,7 +131,7 @@ or Forgejo route support.
 | `rejected` | `fs:review:rejected` | review | review | review |
 | `risk/{low,moderate,elevated,high,critical}` | `fs:review:risk/{low,moderate,elevated,high,critical}` | review | review | review |
 | `fullsend-no-fix` | `fs:fix:no-fix` | fix | `/fs-fix-stop`, operators | dispatch, fix, nextwork |
-| `fullsend-fix` | `fs:fix:opt-in` | fix | operators | GitHub dispatch and fix eligibility, fix harness, bounded event transport |
+| `fullsend-fix` | `fs:fix:opt-in` | fix | operators | GitHub and GitLab dispatch and fix eligibility, fix harness, bounded event transport |
 | `fullsend-fix-budget/<N>` | `fs:fix:budget/<N>` | fix | operators | fix scripts and bounded event transport |
 | `needs-human` | `fs:fix:needs-human` | fix | fix | nextwork, operators |
 | `fix-agent-failed` | `fs:fix:failed` | fix | fix | operators (failure visibility; no dispatch effect) |

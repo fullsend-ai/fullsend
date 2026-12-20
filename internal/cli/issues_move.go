@@ -136,7 +136,8 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 	var number int
 	if trackerName == trackerJira {
 		if cfg.token != "" {
-			return fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable instead", jira.TokenEnvVar)
+			return fmt.Errorf("--token is not supported with --tracker jira: set the %s environment variable, or %s and %s, instead",
+				jira.TokenEnvVar, jira.ClientIDEnvVar, jira.ClientSecretEnvVar)
 		}
 		sourceProject, number, err = parseJiraIssueRef(cfg.source)
 		if err != nil {
@@ -224,7 +225,7 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 		// source project can address an issue that now lives in a project
 		// that is not allowed. Authorize the canonical project before any write.
 		ref := issueRef(trackerName, sourceProject, number)
-		if err := checkJiraIssueCurrentProject(ctx, tc, ref, sourceProject, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		if _, err := checkJiraIssueCurrentProject(ctx, tc, ref, sourceProject, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			if forge.IsForbidden(err) {
 				return jiraReadRefused("read issue "+ref, err)
 			}

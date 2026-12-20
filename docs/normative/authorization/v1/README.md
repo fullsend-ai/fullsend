@@ -143,8 +143,8 @@ the role source by event type.
   `jira_editors`, the default once the entry is present, the
   role is not resolved. The event is authorized by the
   [label exception](#label-application) instead. Under `allowlist` the role
-  comes from the provider's lists, and under `project_roles` from the
-  project role roster.
+  comes from the provider's lists, from account entries only for a bot, and
+  under `project_roles` from the project role roster.
 - **Other events** take their roles from the provider's `write` and
   `triage` lists when the provider sets either list
   (an empty list counts as set). The lists are then authoritative: the project role roster is not
@@ -329,9 +329,16 @@ It is often broader than Jira's Developers role. A repository with no `jira`
 entry, or one that sets `labels: allowlist` or `labels: project_roles`, does
 not get the exception: those label events take the ordinary per-harness
 threshold against the role resolved from the project role roster or the
-lists. The poller's own
-account's events are classified as bot events and dropped before
-authorization.
+lists. The poller drops bot events before authorization, except a
+label-added event from its own account or from an account that the `jira`
+entry's `write` or `triage` list names by account ID
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+Such an event takes the repository's `labels` rule like a person's, with its
+role from account entries only under `labels: allowlist`. The poller passes
+at most 10 such additions in any 24 hours of an issue's changelog. An
+addition that the poller reads again can reach authorization again: for
+example, when the poller keeps an issue's `lastCheck` for another cycle, or
+when someone rewinds `lastCheck` or makes it invalid.
 
 ### `/fs-fix-stop` control command (GitLab)
 

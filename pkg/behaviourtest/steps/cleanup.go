@@ -103,13 +103,23 @@ func ValidateSlotClean(w *world.World) error {
 	return nil
 }
 
-// cleanupContextTimeout bounds the guarded cleanup mutations and gates
-// each ownership check at entry (a check is refused before it starts
-// once the cleanup context is done); the cleanup-time preparatory reads
-// — the reaction notifications probe, the owners-auth and dispatch
-// config reads — still run unbounded, a declared follow-up. Cleanup
-// detaches from the scenario's context (see CleanupScenario), so it
-// needs its own ceiling: a normal scenario's cleanup finishes in
+// cleanupContextTimeout bounds the whole cleanup: the guarded cleanup
+// mutations, each ownership check at entry (a check is refused before
+// it starts once the cleanup context is done; a check already in
+// flight is the one exception — once started it runs detached on
+// leaseVerifyTimeout, which replaces the caller's deadline, so a
+// check begun just under this ceiling can finish past it, see
+// verifyLeaseCtx), and the cleanup-time
+// preparatory forge reads the mutations prepare — the reaction
+// notifications probe, the owners-auth, dispatch (kill-switch) and
+// runtime / allowed-resources / agents config reads — which run on
+// the cleanup context, so a hanging forge read is cut at the same
+// ceiling instead of holding the After hook past its bound (a read
+// cut there fails its guarded step, logged, fail-closed; the reaction
+// probe, cut there, reads as no reactions and skips the disable with
+// the cut logged).
+// Cleanup detaches from the scenario's context (see CleanupScenario),
+// so it needs its own ceiling: a normal scenario's cleanup finishes in
 // seconds, and the bound — well under the behaviour suite's per-attempt
 // go test timeout — is a hang ceiling that exists so detached cleanup
 // cannot run forever when a forge hangs, not an above-worst-case
@@ -120,7 +130,12 @@ func ValidateSlotClean(w *world.World) error {
 // (a sibling repo the sweep did not reach — the harness-hosting repo —
 // stays; the next scenario adopts it as-is).
 // A value, not a const, so the truncation test can shrink the bound and
-// observe the cut (cleanup_truncation_test.go).
+// observe the cut (cleanup_truncation_test.go). Tests that shrink this
+// value or cleanupBaseDelay mutate those globals without
+// synchronization and restore them through t.Cleanup, so a test
+// holding a shrunk value must not use t.Parallel: the shrinking tests
+// stay sequential, and a parallel test in this package could read
+// either global mid-shrink.
 var cleanupContextTimeout = 10 * time.Minute
 
 // CleanupScenario undoes the scenario's changes to the leased repository
@@ -429,11 +444,28 @@ func CleanupScenario(ctx context.Context, w *world.World) {
 
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
-	// is not affected by sticky config state.
-	if reactionsEnabledInConfig(w) {
-		if err := verifyLease(ctx, w); err != nil {
-			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
-		} else if err := DisableReactionNotifications(ctx, w); err != nil {
+	// is not affected by sticky config state. The probe is a read, so
+	// it takes no lease check of its own and runs through cleanupRetry;
+	// the disable runs through guardedCleanupRetry like the other
+	// config restores, verifying the lease on every attempt. One
+	// transient forge error on the probe's read or the disable's
+	// read-modify-commit is retried instead of skipping the reset, and
+	// the skip stays fail-closed and is logged once, after the retries
+	// run out (a read cut at the cleanup ceiling is not transient, so
+	// the bound still fails fast).
+	var reactionsEnabled bool
+	probeErr := cleanupRetry(w.Logf, "probe reaction notifications", func() error {
+		var err error
+		reactionsEnabled, err = reactionsEnabledInConfig(ctx, w)
+		return err
+	})
+	if probeErr != nil {
+		worldLogf(w, "behaviour cleanup: probe reaction notifications: %v", probeErr)
+	}
+	if reactionsEnabled {
+		if err := guardedCleanupRetry(ctx, w, "disable reaction notifications", func() error {
+			return DisableReactionNotifications(ctx, w)
+		}); err != nil {
 			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
 		}
 	}

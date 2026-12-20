@@ -41,7 +41,7 @@ func counted(s string) int {
 }
 
 // Every case reaches a real poller's batch boundary using valid Jira labels.
-func TestRunFillsABatchToTheLimits(t *testing.T) {
+func TestRun_FillsABatchToTheLimits(t *testing.T) {
 	for _, name := range []string{"records", "size", "wide"} {
 		t.Run(name, func(t *testing.T) {
 			out := filepath.Join(t.TempDir(), "dispatches.json")
@@ -87,7 +87,7 @@ func TestRunFillsABatchToTheLimits(t *testing.T) {
 	}
 }
 
-func TestRunRejectsAnUnknownCaseOrFlag(t *testing.T) {
+func TestRun_RejectsAnUnknownCaseOrFlag(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "dispatches.json")
 
 	var stderr strings.Builder

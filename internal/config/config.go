@@ -337,7 +337,7 @@ const (
 	JiraLabelsEditors = "jira_editors"
 	// JiraLabelsAllowlist checks the label author against the jira
 	// provider's write and triage lists, like an issue being opened or
-	// edited.
+	// edited. A bot's role comes from the account entries alone (ADR 0172).
 	JiraLabelsAllowlist = "allowlist"
 	// JiraLabelsProjectRoles resolves the label author's role from the
 	// Jira project role roster (needs the Administer Projects permission).
@@ -365,7 +365,9 @@ type AuthorizationProvider struct {
 
 // JiraActorList names the Jira actors granted one Fullsend role by the
 // jira authorization provider. Groups are Jira group names (or group IDs);
-// accounts are Jira account IDs.
+// accounts are Jira account IDs. Listing a bot's account ID, not a group that
+// holds it, also lets the label additions it makes reach the dispatch gate
+// (ADR 0172).
 //
 // GroupsFrom and AccountsFrom name an environment variable that holds the
 // list instead, as comma-separated values, so the list stays out of a

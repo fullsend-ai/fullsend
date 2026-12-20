@@ -229,7 +229,7 @@ func TestJiraTransport_FakeGitLabAPISurface(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, bot)
 
-	id, url, err := f.CreateChildPipelineWithInputs(ctx, "group", "project", "main", "job-token", map[string]forge.PipelineInputValue{
+	id, url, err := f.CreateChildPipelineWithInputs(ctx, time.Time{}, "group", "project", "main", "job-token", map[string]forge.PipelineInputValue{
 		"stage":        forge.StringInput("triage"),
 		"resource_key": forge.StringInput("jira-PROJ-1"),
 	})
@@ -265,7 +265,7 @@ type recordingJiraDoor struct {
 	called bool
 }
 
-func (r *recordingJiraDoor) DispatchJiraEvent(_ context.Context, _ string, _ *normevent.Event) error {
+func (r *recordingJiraDoor) DispatchJiraEvent(_ context.Context, _ time.Time, _ string, _ *normevent.Event) error {
 	r.called = true
 	return nil
 }

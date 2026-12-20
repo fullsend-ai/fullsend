@@ -57,7 +57,7 @@ func givenRepositoryAllowsRemoteResources(w *world.World, prefix string) error {
 		return fmt.Errorf("snapshotting allowed_remote_resources: %w", err)
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfg, err := readPerRepoConfig(w, cfgPath)
+	cfg, err := readPerRepoConfig(context.Background(), w, cfgPath)
 	if err != nil {
 		return err
 	}
@@ -143,13 +143,16 @@ func snapshotAgents(w *world.World) error {
 
 // RestoreAllowedResources sets allowed_remote_resources back to the
 // pre-scenario value captured by snapshotAllowedResources. Exported so
-// CleanupScenario can call it during scenario teardown.
+// CleanupScenario can call it during scenario teardown. Its
+// preparatory config read runs on ctx — cleanup's own bounded
+// context — so a hung forge read is cut at the cleanup ceiling
+// instead of holding the After hook.
 func RestoreAllowedResources(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before allowlist operations")
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}
@@ -170,13 +173,15 @@ func RestoreAllowedResources(ctx context.Context, w *world.World) error {
 
 // RestoreAgents sets the agents list back to the pre-scenario value
 // captured by snapshotAgents. Exported so CleanupScenario can call it
-// during scenario teardown.
+// during scenario teardown. Its preparatory config read runs on ctx —
+// cleanup's own bounded context — so a hung forge read is cut at the
+// cleanup ceiling instead of holding the After hook.
 func RestoreAgents(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before agent operations")
 	}
 	cfgPath := path.Join(".fullsend", "config.yaml")
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return fmt.Errorf("reading config: %w", err)
 	}

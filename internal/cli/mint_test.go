@@ -2404,8 +2404,10 @@ func TestLookupAppID_RateLimit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withNoToken(t)
+			withAppIDLookupRetryStubs(t)
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", "0")
 				w.WriteHeader(tc.code)
 			}))
 			defer srv.Close()
@@ -2488,6 +2490,7 @@ func TestLookupAppID_GHTokenTakesPrecedence(t *testing.T) {
 func TestLookupAppID_RateLimitAuthenticated(t *testing.T) {
 	t.Setenv("GH_TOKEN", "ghp_some_token")
 	t.Setenv("GITHUB_TOKEN", "")
+	withAppIDLookupRetryStubs(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -2528,6 +2531,253 @@ func TestLookupAppID_UsesResolveTokenFallback(t *testing.T) {
 	appID, err := lookupAppID(context.Background(), "test-app")
 	require.NoError(t, err)
 	assert.Equal(t, 88, appID)
+}
+
+// --- lookupAppID rate-limit retry tests ---
+
+// withAppIDLookupRetryStubs pins the retry clock to a fixed time and
+// replaces the retry sleep with one that records each wait and returns at
+// once. It returns the fixed time and a pointer to the recorded waits.
+func withAppIDLookupRetryStubs(t *testing.T) (time.Time, *[]time.Duration) {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	var waits []time.Duration
+	origNow, origSleep := appIDLookupNowFn, appIDLookupSleepFn
+	appIDLookupNowFn = func() time.Time { return now }
+	appIDLookupSleepFn = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	t.Cleanup(func() {
+		appIDLookupNowFn, appIDLookupSleepFn = origNow, origSleep
+	})
+	return now, &waits
+}
+
+// appIDLookupServer serves GET /apps/{slug}: the first len(failures)
+// requests get the corresponding failure response and later ones succeed
+// with app ID 4242. It returns a pointer to the request count.
+func appIDLookupServer(t *testing.T, failures ...func(http.ResponseWriter)) *int {
+	t.Helper()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls <= len(failures) {
+			failures[calls-1](w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id": 4242}`)
+	}))
+	t.Cleanup(srv.Close)
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	t.Cleanup(func() { githubAPIBaseURL = orig })
+	return &calls
+}
+
+// rateLimitResponse writes status with the given headers and body.
+func rateLimitResponse(status int, headers map[string]string, body string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}
+}
+
+func TestLookupAppID_Retries429ThenSucceeds(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusTooManyRequests, nil, ""))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{appIDLookupBackoffBase}, *waits,
+		"a 429 without rate-limit headers waits the base backoff")
+}
+
+func TestLookupAppID_HonorsRetryAfter(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "7"}, ""))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{7 * time.Second}, *waits)
+}
+
+func TestLookupAppID_RateLimit403WaitsForReset(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	reset := now.Add(10 * time.Second)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, map[string]string{
+		"X-RateLimit-Remaining": "0",
+		"X-RateLimit-Reset":     fmt.Sprint(reset.Unix()),
+	}, `{"message":"API rate limit exceeded"}`))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{11 * time.Second}, *waits,
+		"an exhausted primary quota waits until its reset plus one second")
+}
+
+func TestLookupAppID_RateLimit403Message(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, nil,
+		`{"message":"You have exceeded a secondary rate limit."}`))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Len(t, *waits, 1)
+}
+
+func TestLookupAppID_Plain403NotRetried(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusForbidden, nil, `{"message":"Resource not accessible"}`))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+	assert.NotContains(t, err.Error(), "rate limit")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+func TestLookupAppID_NotFoundNotRetried(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusNotFound, nil, ""))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+func TestLookupAppID_GivesUpAfterMaxAttempts(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	failures := make([]func(http.ResponseWriter), appIDLookupMaxAttempts+1)
+	for i := range failures {
+		failures[i] = rateLimitResponse(http.StatusTooManyRequests, nil, "")
+	}
+	calls := appIDLookupServer(t, failures...)
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Contains(t, err.Error(), fmt.Sprintf("gave up after %d attempts", appIDLookupMaxAttempts))
+	assert.Equal(t, appIDLookupMaxAttempts, *calls)
+	assert.Equal(t, []time.Duration{
+		appIDLookupBackoffBase, 2 * appIDLookupBackoffBase, 4 * appIDLookupBackoffBase,
+	}, *waits, "the backoff doubles between attempts")
+}
+
+func TestLookupAppID_WaitBeyondBudgetNotTaken(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, map[string]string{
+		"X-RateLimit-Remaining": "0",
+		"X-RateLimit-Reset":     fmt.Sprint(now.Add(30 * time.Minute).Unix()),
+	}, ""))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Contains(t, err.Error(), "exceeds the 2m0s retry budget")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits, "a wait beyond the budget must not be slept")
+}
+
+func TestLookupAppID_CumulativeWaitBudget(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	retry50 := rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "50"}, "")
+	calls := appIDLookupServer(t, retry50, retry50, retry50)
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "retry budget")
+	assert.Equal(t, 3, *calls)
+	assert.Equal(t, []time.Duration{50 * time.Second, 50 * time.Second}, *waits,
+		"a third 50s wait would exceed the 2m total budget")
+}
+
+func TestLookupAppID_WaitBeyondDeadlineNotTaken(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "90"}, ""))
+	ctx, cancel := context.WithDeadline(context.Background(), now.Add(time.Minute))
+	defer cancel()
+
+	_, err := lookupAppID(ctx, "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds the context deadline")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+func TestLookupAppID_ContextCancelledDuringWait(t *testing.T) {
+	withNoToken(t)
+	// Real sleep: cancellation must interrupt it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := appIDLookupServer(t, func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+	})
+
+	start := time.Now()
+	_, err := lookupAppID(ctx, "some-app")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Less(t, time.Since(start), 10*time.Second, "cancellation must interrupt the wait")
+	assert.Equal(t, 1, *calls)
+}
+
+func TestClassifyAppIDRateLimit(t *testing.T) {
+	newResp := func(status int, headers map[string]string, body string) *http.Response {
+		h := http.Header{}
+		for k, v := range headers {
+			h.Set(k, v)
+		}
+		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}
+	}
+
+	assert.Nil(t, classifyAppIDRateLimit(newResp(http.StatusOK, nil, "")))
+	assert.Nil(t, classifyAppIDRateLimit(newResp(http.StatusInternalServerError, nil, "")))
+	assert.Nil(t, classifyAppIDRateLimit(newResp(http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "12"}, "")))
+	assert.NotNil(t, classifyAppIDRateLimit(newResp(http.StatusForbidden, map[string]string{"Retry-After": "3"}, "")))
+
+	rl := classifyAppIDRateLimit(newResp(http.StatusTooManyRequests, map[string]string{
+		"Retry-After": "not-a-number", "X-RateLimit-Reset": "garbage",
+	}, ""))
+	require.NotNil(t, rl)
+	assert.Zero(t, rl.retryAfter, "an unusable Retry-After is ignored")
+	assert.True(t, rl.resetAt.IsZero(), "an unusable X-RateLimit-Reset is ignored")
+	assert.Equal(t, appIDLookupBackoffBase, rl.wait(time.Now(), 1),
+		"unusable headers fall back to the bounded backoff")
 }
 
 // --- verifyPEMMatchesApp tests ---

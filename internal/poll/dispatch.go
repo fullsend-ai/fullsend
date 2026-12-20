@@ -162,7 +162,7 @@ func (p *Poller) dispatch(ctx context.Context, owner, repo, stage string, event 
 		return fmt.Errorf("dispatch for %s/%s requires the typed pipeline-input contract in %s at ref %q; the legacy pipeline-variable dispatch path is no longer supported, so pin the repository's fullsend_ref to %s or later (or remove the pin) and rerun repos install", stage, rk, fullsendPipelineIncludePath, p.opts.PipelineRef, firstTypedDispatchRelease)
 	}
 
-	pipelineID, webURL, err := p.createAgentPipeline(ctx, owner, repo, stage, rk, variables)
+	pipelineID, webURL, err := p.createAgentPipeline(ctx, time.Time{}, owner, repo, stage, rk, variables)
 	if err != nil {
 		return err
 	}
@@ -225,7 +225,7 @@ func (p *Poller) applyFixStop(ctx context.Context, owner, repo string, event Rou
 // ChildDispatchJobToken is set, otherwise the Poller API route. It returns
 // the created pipeline's ID and web URL. Callers sign variables and confirm
 // the typed pipeline-input contract first.
-func (p *Poller) createAgentPipeline(ctx context.Context, owner, repo, stage, rk string, variables map[string]string) (int64, string, error) {
+func (p *Poller) createAgentPipeline(ctx context.Context, deadline time.Time, owner, repo, stage, rk string, variables map[string]string) (int64, string, error) {
 	inputs, err := dispatchInputs(variables)
 	if err != nil {
 		return 0, "", fmt.Errorf("build dispatch inputs for %s/%s: %w", stage, rk, err)
@@ -233,9 +233,9 @@ func (p *Poller) createAgentPipeline(ctx context.Context, owner, repo, stage, rk
 	var pipelineID int64
 	var webURL string
 	if p.opts.ChildDispatchJobToken != "" {
-		pipelineID, webURL, err = p.client.CreateChildPipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, p.opts.ChildDispatchJobToken, inputs)
+		pipelineID, webURL, err = p.client.CreateChildPipelineWithInputs(ctx, deadline, owner, repo, p.opts.PipelineRef, p.opts.ChildDispatchJobToken, inputs)
 	} else {
-		pipelineID, webURL, err = p.client.CreatePipelineWithInputs(ctx, owner, repo, p.opts.PipelineRef, inputs)
+		pipelineID, webURL, err = p.client.CreatePipelineWithInputs(ctx, deadline, owner, repo, p.opts.PipelineRef, inputs)
 	}
 	if err != nil {
 		return 0, "", fmt.Errorf("create pipeline for %s/%s: %w", stage, rk, err)

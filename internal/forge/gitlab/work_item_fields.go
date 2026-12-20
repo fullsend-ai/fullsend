@@ -97,7 +97,7 @@ type graphQLResponse struct {
 // errors in the response yield a *GraphQLError.
 func (c *LiveClient) graphQL(ctx context.Context, query string, variables map[string]any, out any) error {
 	resp, err := c.send(ctx, http.MethodPost, c.baseURL+graphQLPath, "", graphQLPath,
-		graphQLRequest{Query: query, Variables: variables}, maxRetries)
+		graphQLRequest{Query: query, Variables: variables}, sendOptions{attempts: maxRetries})
 	if err != nil {
 		return err
 	}
