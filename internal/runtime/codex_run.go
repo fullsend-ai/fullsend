@@ -699,7 +699,7 @@ func (r CodexRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pri
 	// run as on any other exit. A check that fails on a stalled run is
 	// returned joined with the stall, so a guard bypass does not read as a
 	// plain hang and the caller still matches ErrStalled.
-	stallErr := stall.stalledErr()
+	stallErr := stall.stalledErr(ctx)
 	withStall := func(err error) error {
 		if stallErr == nil {
 			return err

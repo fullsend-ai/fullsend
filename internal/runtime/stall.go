@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -195,13 +196,15 @@ func (w *stallWatchdog) stop() {
 // stream reaches EOF while its KILL pass may still be running, and both the
 // caller's "the sandbox is swept, the artifacts are final" premise and the
 // sweep's own warning, which an operator reusing a --keep-sandbox sandbox
-// needs, depend on it having ended.
-func (w *stallWatchdog) stalledErr() error {
+// needs, depend on it having ended. A cancelled ctx ends the wait early: the
+// runner is tearing the run down and extracts nothing from the sandbox.
+func (w *stallWatchdog) stalledErr(ctx context.Context) error {
 	if w == nil || w.state.Load() != watchdogFired {
 		return nil
 	}
 	select {
 	case <-w.killed:
+	case <-ctx.Done():
 	case <-time.After(stallKillWait):
 	}
 	return fmt.Errorf("%w: no runtime events for %s (FULLSEND_STALL_TIMEOUT)", ErrStalled, w.timeout)

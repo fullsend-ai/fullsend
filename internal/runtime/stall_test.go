@@ -74,7 +74,7 @@ func TestStallWatchdog_EventsKeepItQuiet(t *testing.T) {
 		synctest.Wait()
 
 		assert.Zero(t, kills.Load(), "a stream that keeps emitting events must not be killed")
-		assert.NoError(t, w.stalledErr())
+		assert.NoError(t, w.stalledErr(context.Background()))
 	})
 }
 
@@ -93,7 +93,7 @@ func TestStallWatchdog_SilenceKills(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, int32(1), kills.Load(), "watchdog did not invoke the kill path after the stall timeout")
 
-		err := w.stalledErr()
+		err := w.stalledErr(context.Background())
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrStalled)
 		assert.Contains(t, err.Error(), "no runtime events for 100ms")
@@ -103,7 +103,7 @@ func TestStallWatchdog_SilenceKills(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, int32(1), kills.Load(), "the watchdog must kill once, then stand down")
 		w.stop()
-		assert.ErrorIs(t, w.stalledErr(), ErrStalled)
+		assert.ErrorIs(t, w.stalledErr(context.Background()), ErrStalled)
 	})
 }
 
@@ -116,7 +116,7 @@ func TestStallWatchdog_ZeroDisables(t *testing.T) {
 
 	w.note()
 	w.stop()
-	assert.NoError(t, w.stalledErr())
+	assert.NoError(t, w.stalledErr(context.Background()))
 
 	time.Sleep(50 * time.Millisecond)
 	assert.Zero(t, kills.Load())
@@ -236,13 +236,13 @@ func TestStallWatchdog_LateEventSuppressesTheKill(t *testing.T) {
 	w.note()
 	assert.False(t, w.fireIfStillSilent(0), "the watchdog must keep watching after a late event")
 	assert.Zero(t, kills, "an event arriving after the silence calculation must suppress the kill")
-	assert.NoError(t, w.stalledErr())
+	assert.NoError(t, w.stalledErr(context.Background()))
 
 	// The same call with the current lastEvent kills, proving the lastEvent
 	// guard is what suppressed it above.
 	assert.True(t, w.fireIfStillSilent(w.lastEvent.Load()))
 	assert.Equal(t, 1, kills)
-	assert.ErrorIs(t, w.stalledErr(), ErrStalled)
+	assert.ErrorIs(t, w.stalledErr(context.Background()), ErrStalled)
 }
 
 // TestParsePiStream_DiscardedLinesResetTheSilenceClock: pi lines with no
@@ -443,7 +443,7 @@ func TestStreamingRuntimesArmTheWatchdog(t *testing.T) {
 		s := string(src)
 		assert.Contains(t, s, "startStallWatchdog(params.StallTimeout, printer,", "%s must arm the watchdog", file)
 		assert.Contains(t, s, ", stall.note)", "%s must feed the watchdog per stream line", file)
-		assert.Contains(t, s, "stall.stalledErr()", "%s must report ErrStalled ahead of the Wait error", file)
+		assert.Contains(t, s, "stall.stalledErr(ctx)", "%s must report ErrStalled ahead of the Wait error", file)
 	}
 }
 
@@ -469,9 +469,34 @@ func TestStallWatchdog_StalledErrWaitsForTheSweep(t *testing.T) {
 
 	<-sweeping
 	require.Equal(t, int32(watchdogFired), w.state.Load())
-	require.ErrorIs(t, w.stalledErr(), ErrStalled)
+	require.ErrorIs(t, w.stalledErr(context.Background()), ErrStalled)
 	assert.Contains(t, out.String(), "Terminated 1 stray process(es) left running by the stalled iteration",
 		"ErrStalled must not be reported before the sweep has finished and said so")
+}
+
+// TestStallWatchdog_StalledErrStopsWaitingOnCancel: a cancelled run is torn
+// down without extraction, so stalledErr must not hold it for up to
+// stallKillWait on a sweep that has not returned. On the fake clock any wait
+// on the timer would show as elapsed time.
+func TestStallWatchdog_StalledErrStopsWaitingOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		release := make(chan struct{})
+		w := startStallWatchdogTo(io.Discard, timeout, ui.New(io.Discard), func() { <-release })
+		require.NotNil(t, w)
+		defer w.stop()
+
+		time.Sleep(timeout + StallDetectionLatency(timeout))
+		synctest.Wait()
+		require.Equal(t, int32(watchdogFired), w.state.Load(), "the kill must be running")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		start := time.Now()
+		assert.ErrorIs(t, w.stalledErr(ctx), ErrStalled, "a cancelled run still reports the stall")
+		assert.Zero(t, time.Since(start), "stalledErr must not wait for the kill once ctx is done")
+		close(release)
+	})
 }
 
 // TestStallKillWait_OutlastsTheSweepExec: the sweep exec can run for its own

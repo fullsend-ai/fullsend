@@ -616,7 +616,7 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 
 	// A stall is the cause of whatever Wait reports, so it is checked first.
 	// It travels as execErr, which claudeShouldFallBack never retries.
-	if stallErr := stall.stalledErr(); stallErr != nil {
+	if stallErr := stall.stalledErr(ctx); stallErr != nil {
 		return claudeAttemptResult{exitCode: exitCode, execErr: stallErr, lastResult: lastResult, sessionID: sessionID}
 	}
 

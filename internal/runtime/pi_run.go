@@ -1143,7 +1143,7 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	// lastResult travels with it: the parent's tokens and cost come only from
 	// agent_end, and a pi that hangs after it (a lingering child or open
 	// handle) would otherwise lose the parent's whole spend from metrics.json.
-	if stallErr := stall.stalledErr(); stallErr != nil {
+	if stallErr := stall.stalledErr(ctx); stallErr != nil {
 		return piRunResult{exitCode: exitCode, stallErr: stallErr, lastResult: lastResult, modelSpec: modelSpec}
 	}
 	if waitErr != nil && execCmd.ProcessState == nil {

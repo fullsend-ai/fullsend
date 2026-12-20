@@ -636,7 +636,7 @@ func (r OpenCodeRuntime) Run(ctx context.Context, params RunParams, printer *ui.
 		exitCode = execCmd.ProcessState.ExitCode()
 	}
 	// A stall is the cause of whatever Wait reports, so it is checked first.
-	if stallErr := stall.stalledErr(); stallErr != nil {
+	if stallErr := stall.stalledErr(ctx); stallErr != nil {
 		return exitCode, stallErr
 	}
 	if waitErr != nil && execCmd.ProcessState == nil {
