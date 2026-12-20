@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -32,6 +33,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/dispatch/gcf"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -207,15 +209,15 @@ type appIDRateLimit struct {
 	resetAt time.Time
 }
 
-// classifyAppIDRateLimit returns the rate-limit signals of resp, or nil when
-// resp is not a rate-limit response. A 429 always is; a 403 is only when it
-// carries Retry-After, an exhausted X-RateLimit-Remaining, or a "rate limit"
-// message — any other 403 is a permanent error.
-func classifyAppIDRateLimit(resp *http.Response) *appIDRateLimit {
+// classifyAppIDRateLimit returns the rate-limit signals of resp, whose body
+// is body, or nil when resp is not a rate-limit response. A 429 always is; a
+// 403 is only when it carries Retry-After, an exhausted
+// X-RateLimit-Remaining, or a "rate limit" message — any other 403 is a
+// permanent error.
+func classifyAppIDRateLimit(resp *http.Response, body []byte) *appIDRateLimit {
 	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
 		return nil
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	rl := &appIDRateLimit{
 		exhausted: strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0",
 	}
@@ -248,13 +250,90 @@ func (rl *appIDRateLimit) wait(now time.Time, attempt int) time.Duration {
 	}
 }
 
+// appIDLookupStatusError is a GET /apps/{slug} failure that is neither a
+// 404 nor a recognized rate limit. diagnostics holds only safe context (see
+// appIDLookupDiagnostics).
+type appIDLookupStatusError struct {
+	slug          string
+	status        int
+	authenticated bool
+	diagnostics   string
+}
+
+func (e *appIDLookupStatusError) Error() string {
+	return fmt.Sprintf("GitHub API returned %d for app %s (%s)", e.status, e.slug, e.diagnostics)
+}
+
+// appIDLookupDiagHeaders are the response headers worth reporting when an
+// app ID lookup fails: they tell a rate limit from an authorization denial
+// and identify the request to GitHub support.
+var appIDLookupDiagHeaders = []string{
+	"X-RateLimit-Limit",
+	"X-RateLimit-Remaining",
+	"X-RateLimit-Used",
+	"X-RateLimit-Reset",
+	"X-RateLimit-Resource",
+	"Retry-After",
+	"X-GitHub-Request-Id",
+}
+
+// appIDLookupDiagnostics describes a failed GET /apps/{slug} response:
+// whether the request was authenticated, GitHub's error message, and the
+// rate-limit and request-ID headers that are present. The token never
+// appears: the message and header values are bounded, stripped of control
+// characters, and have the token and any recognizable credential redacted.
+func appIDLookupDiagnostics(resp *http.Response, body []byte, token string) string {
+	parts := []string{"unauthenticated request"}
+	if token != "" {
+		parts[0] = "authenticated request"
+	}
+	var payload struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &payload) == nil && strings.TrimSpace(payload.Message) != "" {
+		parts = append(parts, fmt.Sprintf("message %q", appIDLookupSafeText(payload.Message, token, 200)))
+	} else {
+		parts = append(parts, "no error message")
+	}
+	for _, h := range appIDLookupDiagHeaders {
+		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
+			parts = append(parts, h+"="+appIDLookupSafeText(v, token, 64))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// appIDLookupSafeText makes untrusted response text safe to log: the token
+// and recognizable credentials are redacted, non-printable characters become
+// spaces, and the result is cut to maxRunes runes.
+func appIDLookupSafeText(s, token string, maxRunes int) string {
+	if token != "" {
+		s = strings.ReplaceAll(s, token, "[REDACTED]")
+	}
+	if res := security.NewSecretRedactor().Scan(s); res.Sanitized != "" {
+		s = res.Sanitized
+	}
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, s)
+	if r := []rune(s); len(r) > maxRunes {
+		s = string(r[:maxRunes]) + "..."
+	}
+	return s
+}
+
 // lookupAppID fetches the numeric app ID for a public GitHub App by slug.
 // When a GitHub token is available (via GH_TOKEN, GITHUB_TOKEN, or
 // gh auth token), the request is authenticated (5,000 requests/hour).
 // Otherwise it falls back to an unauthenticated request (60 requests/hour,
 // shared by source IP). Recognized rate-limit responses are retried within
-// a bounded budget (see appIDLookupMaxAttempts); other errors fail at once.
-func lookupAppID(ctx context.Context, slug string) (int, error) {
+// a bounded budget (see appIDLookupMaxAttempts). An authenticated request
+// refused with a 403 that is not a rate limit is retried once without the
+// token, since the endpoint is public. Other errors fail at once.
+func lookupAppID(ctx context.Context, slug string) (_ int, err error) {
 	// Authenticate if a token is available, lifting the rate limit from
 	// 60/hour (unauthenticated, shared by IP) to 5,000/hour.
 	// Uses the standard token resolution chain: GH_TOKEN, GITHUB_TOKEN,
@@ -262,10 +341,30 @@ func lookupAppID(ctx context.Context, slug string) (int, error) {
 	// resolution error is not fatal — proceed unauthenticated.
 	token, _ := lookupTokenFn()
 
+	// authErr is the refused authenticated request when the lookup fell
+	// back to an unauthenticated one; a later failure reports both.
+	var authErr error
+	defer func() {
+		if err != nil && authErr != nil {
+			err = fmt.Errorf("%w; retried without a token after the authenticated request failed: %w", err, authErr)
+		}
+	}()
+
 	var waited time.Duration
 	for attempt := 1; ; attempt++ {
 		appID, rl, err := lookupAppIDOnce(ctx, slug, token)
 		if rl == nil {
+			var statusErr *appIDLookupStatusError
+			if errors.As(err, &statusErr) && statusErr.authenticated &&
+				statusErr.status == http.StatusForbidden && attempt < appIDLookupMaxAttempts {
+				// A token can be refused on this public endpoint (for
+				// example by token or organization policy). Retry once
+				// without it; token is then empty, so this happens once.
+				fmt.Fprintf(os.Stderr, "%v; retrying once without a token\n", err)
+				authErr = err
+				token = ""
+				continue
+			}
 			return appID, err
 		}
 		if attempt >= appIDLookupMaxAttempts {
@@ -316,14 +415,23 @@ func lookupAppIDOnce(ctx context.Context, slug, token string) (int, *appIDRateLi
 	if resp.StatusCode == http.StatusNotFound {
 		return 0, nil, fmt.Errorf("GitHub App %q not found — ensure the app exists and is publicly visible", slug)
 	}
-	if rl := classifyAppIDRateLimit(resp); rl != nil {
+	var body []byte
+	if resp.StatusCode != http.StatusOK {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+	}
+	if rl := classifyAppIDRateLimit(resp, body); rl != nil {
 		if token != "" {
 			return 0, rl, fmt.Errorf("GitHub API rate limit exceeded for app %s — try again later", slug)
 		}
 		return 0, rl, fmt.Errorf("GitHub API rate limit exceeded for app %s — unauthenticated requests are limited to 60/hour; set GH_TOKEN or GITHUB_TOKEN, or run 'gh auth login', and try again", slug)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, nil, fmt.Errorf("GitHub API returned %d for app %s", resp.StatusCode, slug)
+		return 0, nil, &appIDLookupStatusError{
+			slug:          slug,
+			status:        resp.StatusCode,
+			authenticated: token != "",
+			diagnostics:   appIDLookupDiagnostics(resp, body, token),
+		}
 	}
 
 	var app struct {
