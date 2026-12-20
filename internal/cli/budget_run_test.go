@@ -195,7 +195,7 @@ func TestRunAgent_BudgetHaltsValidationRetries(t *testing.T) {
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
 	// Validation never passes, so the run reports failure.
-	require.ErrorContains(t, err, "validation failed after 1 iteration(s)")
+	require.EqualError(t, err, "validation failed after 1 iteration(s) (retries stopped by max_cost_usd)")
 
 	assert.Equal(t, 1, countStubRuns(t, logPath),
 		"a second iteration started even though iteration 1 exhausted max_cost_usd")
@@ -226,7 +226,7 @@ func TestRunAgent_BudgetTripsWhenFloatSumLandsUnderTheCap(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
-	require.ErrorContains(t, err, "validation failed after 3 iteration(s)")
+	require.EqualError(t, err, "validation failed after 3 iteration(s) (retries stopped by max_cost_usd)")
 
 	assert.Equal(t, 3, countStubRuns(t, logPath),
 		"iteration 4 started even though three 0.7 iterations spent the 2.1 cap exactly")
@@ -252,7 +252,7 @@ func TestRunAgent_BudgetCrossedOnFinalIterationIsNotMarked(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
-	require.ErrorContains(t, err, "validation failed after 1 iteration(s)")
+	require.EqualError(t, err, "validation failed after 1 iteration(s)")
 
 	assert.Equal(t, 1, countStubRuns(t, logPath))
 	m := readRunMetrics(t, outputBase)
@@ -281,7 +281,7 @@ func TestRunAgent_UnderBudgetStillRetries(t *testing.T) {
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
 	wall := time.Since(start).Seconds()
-	require.ErrorContains(t, err, "validation failed after 3 iteration(s)")
+	require.EqualError(t, err, "validation failed after 3 iteration(s)")
 
 	assert.Equal(t, 3, countStubRuns(t, logPath), "all iterations should run while under budget")
 	m := readRunMetrics(t, outputBase)
@@ -307,7 +307,7 @@ func TestRunAgent_BudgetHaltsExtractionFailureRetries(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, outputBase, t.TempDir(), "", nil, false, "", "", "", rFlags,
 		statusOpts{}, ui.New(&out), false, runOverrideFlags{})
-	require.ErrorContains(t, err, "validation failed after 1 iteration(s)")
+	require.EqualError(t, err, "validation failed after 1 iteration(s) (retries stopped by max_cost_usd)")
 
 	assert.Equal(t, 1, countStubRuns(t, logPath),
 		"a second iteration started even though the budget was exhausted before the extraction-failure retry")

@@ -3845,7 +3845,7 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 	}
 	printer.Blank()
 
-	return runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	return runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, aggMetrics.OverBudget, lastIterElapsed, timeout)
 }
 
 func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) error {
@@ -5024,11 +5024,15 @@ func timeoutNoRetryMessage(elapsed, timeout time.Duration) string {
 // already 1 for an exit 0 with a transcript-reported error (#2786). A
 // behavioral limit exit (exitReason, #6877) does not fail a run without a
 // loop, so the post-script still runs and can report the interruption.
-func runTerminalError(hasLoop, validationPassed, timedOut bool, exitCode int, exitReason string, runCount int, elapsed, timeout time.Duration) error {
+// overBudget is the over_budget marker: max_cost_usd suppressed a retry, so
+// the validation failure says why the run stopped short of max_iterations.
+func runTerminalError(hasLoop, validationPassed, timedOut bool, exitCode int, exitReason string, runCount int, overBudget bool, elapsed, timeout time.Duration) error {
 	timeoutErr := fmt.Errorf("agent timed out after %s without completing (timeout: %s)", elapsed.Round(time.Second), timeout)
 	switch {
 	case hasLoop && !validationPassed && timedOut:
 		return timeoutErr
+	case hasLoop && !validationPassed && overBudget:
+		return fmt.Errorf("validation failed after %d iteration(s) (retries stopped by max_cost_usd)", runCount)
 	case hasLoop && !validationPassed:
 		return fmt.Errorf("validation failed after %d iteration(s)", runCount)
 	case !hasLoop && timedOut:

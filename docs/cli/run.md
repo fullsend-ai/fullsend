@@ -545,6 +545,7 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 | Harness | Run fails when | Error |
 |---|---|---|
 | With `validation_loop` | No iteration validated and the last one was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
+| With `validation_loop` | No iteration validated and `max_cost_usd` suppressed a retry (`over_budget`) | `validation failed after N iteration(s) (retries stopped by max_cost_usd)` |
 | With `validation_loop` | No iteration validated | `validation failed after N iteration(s)` |
 | Without `validation_loop` | The iteration was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
 | Without `validation_loop` | The agent exited non-zero, or exited 0 with an error reported in its transcript | `agent failed with exit code <code>` |

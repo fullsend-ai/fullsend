@@ -6032,8 +6032,8 @@ func TestIterationTimedOutUnlessBehavioral(t *testing.T) {
 	// With the behavioral exit not counted as a timeout, the run ends
 	// without a terminal error, so the post-script (guarded on runErr) runs.
 	timedOut := iterationTimedOutUnlessBehavioral(2, late, timeout, "error_max_turns")
-	assert.NoError(t, runTerminalError(false, false, timedOut, 2, "error_max_turns", 1, late, timeout))
-	assert.NoError(t, runTerminalError(true, true, timedOut, 2, "error_max_turns", 1, late, timeout))
+	assert.NoError(t, runTerminalError(false, false, timedOut, 2, "error_max_turns", 1, false, late, timeout))
+	assert.NoError(t, runTerminalError(true, true, timedOut, 2, "error_max_turns", 1, false, late, timeout))
 }
 
 // TestIterationEnvSourceLine pins the last line of .env: sourcing an absent
@@ -6167,12 +6167,15 @@ func TestRunTerminalError(t *testing.T) {
 		exitCode        int
 		exitReason      string
 		runCount        int
+		overBudget      bool
 		elapsed         time.Duration
 		wantErrMsg      string // empty = no error
 	}{
 		{name: "loop, killed at budget, nothing valid", hasLoop: true, timedOut: true, exitCode: -1, runCount: 1, elapsed: timeout, wantErrMsg: "agent timed out after 20m0s without completing (timeout: 20m0s)"},
 		{name: "loop, killed at budget, output validated", hasLoop: true, passed: true, timedOut: true, exitCode: -1, runCount: 1, elapsed: timeout},
 		{name: "loop, early exit with invalid output", hasLoop: true, exitCode: 1, runCount: 2, elapsed: 3 * time.Minute, wantErrMsg: "validation failed after 2 iteration(s)"},
+		{name: "loop, retries stopped by max_cost_usd", hasLoop: true, runCount: 1, overBudget: true, elapsed: 3 * time.Minute, wantErrMsg: "validation failed after 1 iteration(s) (retries stopped by max_cost_usd)"},
+		{name: "loop, stopped by max_cost_usd, earlier iteration validated", hasLoop: true, passed: true, runCount: 1, overBudget: true, elapsed: 3 * time.Minute},
 		{name: "loop, validation passed", hasLoop: true, passed: true, runCount: 1, elapsed: 3 * time.Minute},
 		{name: "loop, validation passed after non-zero exit", hasLoop: true, passed: true, exitCode: 1, runCount: 1, elapsed: 3 * time.Minute},
 		{name: "no loop, killed at budget", timedOut: true, exitCode: 1, runCount: 1, elapsed: 19 * time.Minute, wantErrMsg: "agent timed out after 19m0s without completing (timeout: 20m0s)"},
@@ -6188,7 +6191,7 @@ func TestRunTerminalError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := runTerminalError(tc.hasLoop, tc.passed, tc.timedOut, tc.exitCode, tc.exitReason, tc.runCount, tc.elapsed, timeout)
+			err := runTerminalError(tc.hasLoop, tc.passed, tc.timedOut, tc.exitCode, tc.exitReason, tc.runCount, tc.overBudget, tc.elapsed, timeout)
 			if tc.wantErrMsg == "" {
 				assert.NoError(t, err)
 				return
@@ -6211,7 +6214,7 @@ func TestPostScriptGate(t *testing.T) {
 	}
 	noLoop := &harness.Harness{}
 	withLoop := &harness.Harness{ValidationLoop: &harness.ValidationLoop{Script: "validate.sh"}}
-	agentFailed := runTerminalError(false, false, false, 1, "", 1, time.Minute, time.Hour)
+	agentFailed := runTerminalError(false, false, false, 1, "", 1, false, time.Minute, time.Hour)
 
 	t.Run("no loop, failed agent, valid result", func(t *testing.T) {
 		t.Parallel()
@@ -6264,7 +6267,7 @@ func TestPostScriptGate(t *testing.T) {
 	})
 	t.Run("no loop, other run error", func(t *testing.T) {
 		t.Parallel()
-		timedOut := runTerminalError(false, false, true, -1, "", 1, time.Hour, time.Hour)
+		timedOut := runTerminalError(false, false, true, -1, "", 1, false, time.Hour, time.Hour)
 		got := postScriptGate(noLoop, false, false, timedOut, writeResult(t, "agent-result.json", `{}`))
 		assert.False(t, got.run)
 	})
@@ -6274,7 +6277,7 @@ func TestPostScriptGate(t *testing.T) {
 	})
 	t.Run("loop, validation failed with a result present", func(t *testing.T) {
 		t.Parallel()
-		runErr := runTerminalError(true, false, false, 1, "", 2, time.Minute, time.Hour)
+		runErr := runTerminalError(true, false, false, 1, "", 2, false, time.Minute, time.Hour)
 		got := postScriptGate(withLoop, false, false, runErr, writeResult(t, "agent-result.json", `{}`))
 		assert.False(t, got.run)
 		assert.Equal(t, "Skipping post-script: validation did not pass", got.message)
