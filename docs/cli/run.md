@@ -342,7 +342,7 @@ The value must clear the harness `timeout_minutes` by more than the
 watchdog's polling interval: a twentieth of the stall timeout, capped at 30s.
 Any closer and the run timeout wins the race, so the watchdog is not armed
 and the run logs that stall protection is inactive. For example, a `15m`
-stall timeout protects only harnesses whose `timeout_minutes` is above 15,
+stall timeout protects only harnesses whose `timeout_minutes` is 16 or more,
 since 15m plus its 30s interval is 15m30s. For shorter harnesses, set a lower
 `FULLSEND_STALL_TIMEOUT`, or accept the run timeout as the only bound.
 
