@@ -153,3 +153,8 @@ func TestRequiredParentRejectsInvalidJSON(t *testing.T) {
 	b := &requiredBackend{requirement: Requirement{ID: "parent", Binding: "binding", DataDigest: dataHash(json.RawMessage(`{}`))}}
 	require.ErrorIs(t, b.validateMutation(Document{Records: map[string]Record{"parent": {ID: "parent", Binding: "binding", Data: json.RawMessage(`{`)}}}), ErrBinding)
 }
+
+func TestRecordDataDigestRejectsInvalidJSON(t *testing.T) {
+	_, err := RecordDataDigest(json.RawMessage(`{`))
+	require.ErrorIs(t, err, ErrBinding)
+}

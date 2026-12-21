@@ -215,3 +215,32 @@ func TestJournalCLIMissingStorageGuidance(t *testing.T) {
 	_, err = runJournal(t, opener, "", "initialize")
 	require.EqualError(t, err, "journal control branch missing; provision the protected branch before initialization")
 }
+
+func TestJournalCLIReadMetadata(t *testing.T) {
+	e, b, opener := journalCommandFixture(t)
+	ctx := context.Background()
+	require.NoError(t, b.Initialize(ctx))
+	for i, data := range []string{`{ "z":1e+03,"a":-0,"html":"<&>","escaped":"\u003c" }`, `[1.00,1E-2,null]`} {
+		id := fmt.Sprintf("parent-%d", i)
+		_, err := e.Admit(ctx, id, "manifest", json.RawMessage(data))
+		require.NoError(t, err)
+		ordinary, err := runJournal(t, opener, "", "read", "--id", id)
+		require.NoError(t, err)
+		output, err := runJournal(t, opener, "", "read", "--id", id, "--with-metadata")
+		require.NoError(t, err)
+		var envelope struct {
+			Record     json.RawMessage `json:"record"`
+			DataDigest string          `json:"data_digest"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(output), &envelope))
+		require.JSONEq(t, ordinary, string(envelope.Record))
+		var record journal.Record
+		require.NoError(t, json.Unmarshal(envelope.Record, &record))
+		sum := sha256.Sum256(record.Data)
+		require.Equal(t, hex.EncodeToString(sum[:]), envelope.DataDigest)
+		_, err = runJournal(t, opener, `{}`, "admit", "--id", fmt.Sprintf("child-%d", i), "--binding", "plan", "--require-record", id, "--require-binding", "manifest", "--require-data-digest", envelope.DataDigest)
+		require.NoError(t, err)
+	}
+	_, err := runJournal(t, opener, "", "initialize", "--with-metadata")
+	require.Error(t, err)
+}

@@ -24,6 +24,7 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 	var id, binding, owner, kind, effectID, status, counter string
 	var generation, limit uint64
 	var ttl time.Duration
+	var withMetadata bool
 	var required journal.Requirement
 	cmd := &cobra.Command{Use: "journal <initialize|read|admit|claim|renew|release|update|rebind|intent|effect|spend>", Short: "Checkpoint a saga in the protected GitLab control repository", Args: cobra.ExactArgs(1)}
 	cmd.Long = "Read and conditionally update the journal selected by protected FULLSEND_JOURNAL_PROFILE installation state. JSON payloads and leases use standard input/output; journal credentials remain host-side. No model is invoked."
@@ -40,6 +41,7 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 	cmd.Flags().StringVar(&required.ID, "require-record", "", "parent record required in the same conditional journal write")
 	cmd.Flags().StringVar(&required.Binding, "require-binding", "", "required parent input binding")
 	cmd.Flags().StringVar(&required.DataDigest, "require-data-digest", "", "SHA256 of compact parent data JSON emitted by read")
+	cmd.Flags().BoolVar(&withMetadata, "with-metadata", false, "return record and parent data digest (read only)")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
 		action := args[0]
 		allowed := map[string]bool{"initialize": true, "read": true, "admit": true, "claim": true, "renew": true, "release": true, "update": true, "rebind": true, "intent": true, "effect": true, "spend": true}
@@ -48,6 +50,9 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 		}
 		if action != "initialize" && id == "" {
 			return errors.New("--id required")
+		}
+		if cmd.Flags().Changed("with-metadata") && action != "read" {
+			return errors.New("--with-metadata requires read")
 		}
 		engine, backend, err := openHost(os.Getenv)
 		if err != nil {
@@ -79,7 +84,18 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 				err := backend.Initialize(ctx)
 				return map[string]bool{"initialized": err == nil}, err
 			case "read":
-				return engine.Read(ctx, id)
+				record, err := engine.Read(ctx, id)
+				if err != nil || !withMetadata {
+					return record, err
+				}
+				digest, err := journal.RecordDataDigest(record.Data)
+				if err != nil {
+					return nil, err
+				}
+				return struct {
+					Record     *journal.Record `json:"record"`
+					DataDigest string          `json:"data_digest"`
+				}{record, digest}, nil
 			case "admit":
 				return engine.Admit(ctx, id, binding, data)
 			case "claim":
