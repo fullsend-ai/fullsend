@@ -9,6 +9,7 @@ PR stub and the shim's workflow_run trigger. The check reads the `on:` keys,
 so a workflow that only compares github.event_name strings (reusable-dispatch.yml) passes.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,31 @@ FILES = sorted(
 @pytest.mark.parametrize("path", FILES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_no_pull_request_target_trigger(path: Path) -> None:
     assert "pull_request_target" not in triggers(path)
+
+
+def test_mint_deploy_app_ids_match_roles() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "mint-deploy.yml").read_text())
+    deploy_step = next(
+        step
+        for step in workflow["jobs"]["deploy"]["steps"]
+        if step.get("name") == "Deploy public mint Worker with production App keys"
+    )
+    run = deploy_step["run"]
+    roles_match = re.search(r"^\s*--roles\s+([^\s\\]+)", run, re.MULTILINE)
+    assert roles_match, "mint deploy step must declare its --roles list"
+    roles = roles_match.group(1).split(",")
+
+    pairs = re.findall(r'--app-id\s+"([^=]+)=\$\{([A-Z0-9_]+)\}"', run)
+    assert [role for role, _ in pairs] == roles
+    expected_vars = [f"FULLSEND_{role.upper()}_APP_ID" for role in roles]
+    assert [env_var for _, env_var in pairs] == expected_vars
+    for env_var in expected_vars:
+        assert deploy_step["env"][env_var] == f"${{{{ vars.{env_var} }}}}"
+
+    guard_start = run.index("for app_id_var in")
+    guard_end = run.index("; do", guard_start)
+    guard_block = run[guard_start:guard_end]
+    assert re.findall(r"FULLSEND_[A-Z0-9_]+_APP_ID", guard_block) == expected_vars
 
 
 def test_trigger_parser_reads_on_keys(tmp_path: Path) -> None:

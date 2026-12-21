@@ -511,15 +511,12 @@ func (p *Provisioner) DiscoverMint(ctx context.Context) (*MintDiscovery, error) 
 	if cfErr == nil && fn != nil && fn.URI != "" {
 		// Cloud Run serves the function and may have env vars updated directly
 		// without updating Cloud Functions metadata. Treat the traffic-serving
-		// revision as authoritative for discovery and enrollment.
-		envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
-		if err == nil {
-			return mintDiscoveryFromEnvVars(fn.URI, envVars), nil
+		// revision as authoritative; stale metadata is unsafe for discovery.
+		envVars, err := p.readTrafficServingEnvVars(ctx, nil)
+		if err != nil {
+			return nil, err
 		}
-		// Discovery can still provide the function URL and metadata if the
-		// traffic read is unavailable. Operations that depend on current
-		// runtime configuration read traffic env vars separately and fail closed.
-		return mintDiscoveryFromEnvVars(fn.URI, fn.EnvVars), nil
+		return mintDiscoveryFromEnvVars(fn.URI, envVars), nil
 	}
 	if cfErr != nil && !isCloudFunctionsPermissionDenied(cfErr) {
 		return nil, fmt.Errorf("checking mint function: %w", cfErr)
@@ -546,11 +543,32 @@ func (p *Provisioner) discoverMintFromCloudRun(ctx context.Context) (*MintDiscov
 			ErrFunctionNotFound, functionName, p.cfg.ProjectID, p.cfg.Region)
 	}
 
-	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	envVars, err := p.readTrafficServingEnvVars(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("reading mint Cloud Run env vars: %w", err)
 	}
 	return mintDiscoveryFromEnvVars(uri, envVars), nil
+}
+
+// readTrafficServingEnvVars centralizes the authority and recovery rules for
+// existing mint configuration. Cloud Functions metadata is only a recovery
+// source when the function is non-ACTIVE and Cloud Run confirms the service is
+// absent; all other read failures and empty results fail closed.
+func (p *Provisioner) readTrafficServingEnvVars(ctx context.Context, fallback map[string]string) (map[string]string, error) {
+	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		if !errors.Is(err, ErrCloudRunServiceNotFound) {
+			return nil, fmt.Errorf("reading traffic-serving env vars: %w", err)
+		}
+		if len(fallback) == 0 {
+			return nil, fmt.Errorf("reading traffic-serving env vars: Cloud Run service is absent and no last-known environment is available: %w", err)
+		}
+		envVars = fallback
+	}
+	if len(envVars) == 0 {
+		return nil, fmt.Errorf("reading traffic-serving env vars: empty environment")
+	}
+	return envVars, nil
 }
 
 func mintDiscoveryFromEnvVars(uri string, envVars map[string]string) *MintDiscovery {
@@ -602,19 +620,7 @@ func (p *Provisioner) GetExistingRoleAppIDs(ctx context.Context) (map[string]str
 
 // validateMintDeployMode rejects deploy runs that would convert a mint between
 // public and tight mode. Same-mode redeploys are allowed.
-func (p *Provisioner) validateMintDeployMode(ctx context.Context, fallbackEnvVars map[string]string) error {
-	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
-	if err != nil {
-		if !errors.Is(err, ErrCloudRunServiceNotFound) {
-			return fmt.Errorf("reading traffic-serving env vars: %w", err)
-		}
-		if len(fallbackEnvVars) == 0 {
-			return fmt.Errorf("reading traffic-serving env vars: Cloud Run service is absent and no last-known environment is available")
-		}
-		envVars = fallbackEnvVars
-	} else if len(envVars) == 0 {
-		return fmt.Errorf("reading traffic-serving env vars: empty environment cannot validate mint mode")
-	}
+func (p *Provisioner) validateMintDeployMode(envVars map[string]string) error {
 	existingPublic := isPublicMintEnv(envVars)
 	switch {
 	case p.cfg.PublicMint && !existingPublic:
@@ -921,17 +927,31 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		return nil, fmt.Errorf("checking existing function: %w", err)
 	}
 
-	// Early guard: --skip-mint-deploy requires an existing function.
+	// --skip-mint-deploy requires an existing active function with a usable
+	// URL. Check this before infrastructure changes or source preparation.
 	if existing == nil && p.cfg.DeployMode == DeploySkip {
 		return nil, fmt.Errorf("function %s not found — cannot use --skip-mint-deploy without an existing deployment", functionName)
 	}
+	if existing != nil && p.cfg.DeployMode == DeploySkip {
+		if existing.State != "ACTIVE" {
+			return nil, fmt.Errorf("mint function exists but is in %s state; cannot proceed with --skip-mint-deploy", existing.State)
+		}
+		if existing.URI == "" {
+			return nil, fmt.Errorf("mint function exists but has no URI; cannot proceed with --skip-mint-deploy")
+		}
+	}
 
+	var existingTrafficEnvVars map[string]string
 	if existing != nil {
 		var fallbackEnvVars map[string]string
 		if existing.State != "ACTIVE" {
 			fallbackEnvVars = existing.EnvVars
 		}
-		if err := p.validateMintDeployMode(ctx, fallbackEnvVars); err != nil {
+		existingTrafficEnvVars, err = p.readTrafficServingEnvVars(ctx, fallbackEnvVars)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.validateMintDeployMode(existingTrafficEnvVars); err != nil {
 			return nil, err
 		}
 	}
@@ -969,29 +989,8 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	// regardless.
 	needsDeploy := true
 	var earlySourceZip []byte
-	var existingTrafficEnvVars map[string]string
-
-	if existing != nil {
-		// Prefer Cloud Run's serving revision for every existing function. Only
-		// fall back to Cloud Functions metadata when Cloud Run confirms that the
-		// service itself is absent; permission and transport errors fail closed.
-		trafficEnvVars, trafficErr := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
-		switch {
-		case trafficErr == nil && len(trafficEnvVars) > 0:
-			existingTrafficEnvVars = trafficEnvVars
-		case trafficErr == nil:
-			return nil, fmt.Errorf("reading traffic-serving env vars: empty environment for existing mint")
-		case existing.State != "ACTIVE" && errors.Is(trafficErr, ErrCloudRunServiceNotFound) && len(existing.EnvVars) > 0:
-			existingTrafficEnvVars = existing.EnvVars
-		default:
-			return nil, fmt.Errorf("reading traffic-serving env vars: %w", trafficErr)
-		}
-	}
 
 	if existing != nil && existing.URI != "" {
-		if existing.State != "ACTIVE" && p.cfg.DeployMode == DeploySkip {
-			return nil, fmt.Errorf("mint function exists but is in %s state; cannot proceed with --skip-mint-deploy", existing.State)
-		}
 
 		if existing.State == "ACTIVE" {
 			// Cloud Run is the serving source of truth. Cloud Functions metadata

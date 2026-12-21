@@ -648,19 +648,26 @@ func validatePEMDir(pemDir string, roles []string) (map[string][]byte, error) {
 	return pemsByRole, nil
 }
 
-// loadAppSetPEMs reads PEM files from pemDir and resolves their app IDs,
-// returning maps ready for gcf.Config. Explicit IDs skip slug discovery but
-// are still verified against each PEM using the GitHub App API. When roles is
-// non-empty, only those roles are loaded; otherwise defaultMintRoles() is used.
-func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string, explicitAppIDs map[string]int) (map[string][]byte, map[string]string, error) {
-	if err := appsetup.ValidateAppSet(appSet); err != nil {
+// mintPEMOptions groups the inputs for PEM bootstrap across platform runners.
+type mintPEMOptions struct {
+	Dir    string
+	AppSet string
+	Roles  []string
+	AppIDs map[string]int
+}
+
+// loadAppSetPEMs reads PEM files and resolves their app IDs, returning maps
+// ready for platform configuration. Explicit IDs skip slug discovery but are
+// still verified against each PEM using the GitHub App API.
+func loadAppSetPEMs(ctx context.Context, options mintPEMOptions) (map[string][]byte, map[string]string, error) {
+	if err := appsetup.ValidateAppSet(options.AppSet); err != nil {
 		return nil, nil, fmt.Errorf("invalid app set: %w", err)
 	}
-	if err := validateMintAppIDsForRoles(explicitAppIDs, roles); err != nil {
+	if err := validateMintAppIDsForRoles(options.AppIDs, options.Roles); err != nil {
 		return nil, nil, err
 	}
 
-	pemsByRole, err := validatePEMDir(pemDir, roles)
+	pemsByRole, err := validatePEMDir(options.Dir, options.Roles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -669,8 +676,8 @@ func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string, 
 	agentAppIDs := make(map[string]string, len(pemsByRole))
 
 	for role, pemData := range pemsByRole {
-		slug := appsetup.AppSlug(appSet, role)
-		appID, ok := explicitAppIDs[role]
+		slug := appsetup.AppSlug(options.AppSet, role)
+		appID, ok := options.AppIDs[role]
 		if !ok {
 			appID, err = lookupAppID(ctx, slug)
 			if err != nil {
@@ -959,7 +966,7 @@ Tracing (GCP and Cloudflare):
 
 			switch platform {
 			case "gcp":
-				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, pemDir, appSet, roles, appIDs, public, statusGitHub, tracing)
+				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, public, statusGitHub, tracing)
 			case "cloudflare":
 				// Reject conflicting flags: --public widens auth to all repos,
 				// so combining it with an explicit --per-repo-wif-repos list
@@ -970,7 +977,7 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, pemDir, appSet, roles, appIDs, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -1066,7 +1073,8 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 	}
 }
 
-func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemDir, appSet string, roles []string, appIDs map[string]int, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemOptions mintPEMOptions, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
 	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
 		return err
 	}
@@ -1076,6 +1084,7 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 	if tracing.enabled() {
 		if skipDeploy {
 			return fmt.Errorf("--skip-deploy cannot be combined with an OTLP endpoint: the endpoint is stamped into the function source, which --skip-deploy does not redeploy")
@@ -1172,7 +1181,7 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 			appIDSource = "using supplied app IDs"
 		}
 		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
-		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemDir, appSet, roles, appIDs)
+		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -1232,7 +1241,8 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemDir, appSet string, roles []string, appIDs map[string]int, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
 	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
 		return err
 	}
@@ -1242,6 +1252,7 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 
 	// A durable deploy must state its collector authentication choice
 	// explicitly: headers are stored under a per-deploy secret name, so a
@@ -1429,7 +1440,7 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		}
 		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
 		var agentAppIDs map[string]string
-		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemDir, appSet, roles, appIDs)
+		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)

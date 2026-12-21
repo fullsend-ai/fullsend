@@ -605,6 +605,43 @@ func TestProvisioner_Provision_SkipDeployNoExistingFunction(t *testing.T) {
 	assert.Contains(t, err.Error(), "skip-mint-deploy")
 }
 
+func TestProvisioner_Provision_SkipDeployRequiresActiveFunctionURI(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state string
+		uri   string
+	}{
+		{name: "failed without URI", state: "FAILED"},
+		{name: "active without URI", state: "ACTIVE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := newFakeGCFClient()
+			fake.functionInfo = &FunctionInfo{
+				State: tt.state,
+				URI:   tt.uri,
+				EnvVars: map[string]string{
+					"ALLOWED_ORGS": "test-org",
+				},
+			}
+			p := newTestProvisioner(Config{
+				ProjectID:         "my-project",
+				GitHubOrgs:        []string{"test-org"},
+				AgentPEMs:         singleRolePEMs(),
+				AgentAppIDs:       singleRoleAppIDs(),
+				FunctionSourceDir: fakeFunctionSourceDir(t),
+				DeployMode:        DeploySkip,
+			}, fake)
+
+			_, err := p.Provision(context.Background())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "skip-mint-deploy")
+			assert.NotContains(t, fake.calls, "UploadFunctionSource")
+			assert.NotContains(t, fake.calls, "UpdateFunction")
+			assert.NotContains(t, fake.calls, "CreateServiceAccount")
+		})
+	}
+}
+
 func TestProvisioner_Provision_CodeChanged_UpdatesFunction(t *testing.T) {
 	srcDir := fakeFunctionSourceDir(t)
 	sourceZip, err := bundleFunctionSource(srcDir, "", "", StatusGitHubAuth{}, TracingStamp{})
@@ -3014,8 +3051,9 @@ func TestGetExistingRoleAppIDs_EmptyEnvVars(t *testing.T) {
 
 	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
 	m, err := p.GetExistingRoleAppIDs(context.Background())
-	require.NoError(t, err)
+	require.Error(t, err)
 	assert.Nil(t, m)
+	assert.Contains(t, err.Error(), "empty environment")
 }
 
 func TestGetExistingRoleAppIDs_MalformedJSON(t *testing.T) {
@@ -3051,6 +3089,9 @@ func TestGetFunctionURL_ReturnsURL(t *testing.T) {
 	fake.functionInfo = &FunctionInfo{
 		URI:   "https://fullsend-mint-abc123.run.app",
 		State: "ACTIVE",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS": `{"coder":"100"}`,
+		},
 	}
 
 	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
@@ -3214,7 +3255,10 @@ func TestVerifyMintURL_Matches(t *testing.T) {
 
 func TestVerifyMintURL_Mismatch(t *testing.T) {
 	fake := newFakeGCFClient()
-	fake.functionInfo = &FunctionInfo{URI: "https://different-mint.example.com"}
+	fake.functionInfo = &FunctionInfo{
+		URI:     "https://different-mint.example.com",
+		EnvVars: map[string]string{"ROLE_APP_IDS": `{"coder":"100"}`},
+	}
 
 	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
 	err := p.verifyMintURL(context.Background(), "https://mint.example.com")
@@ -3245,7 +3289,10 @@ func TestVerifyMintURL_NotFound(t *testing.T) {
 func TestProvisioner_Provision_BundledMode_MintURLMismatch(t *testing.T) {
 	fake := newFakeGCFClient()
 	fake.errs["GetSecret"] = ErrSecretNotFound
-	fake.functionInfo = &FunctionInfo{URI: "https://other-mint.run.app"}
+	fake.functionInfo = &FunctionInfo{
+		URI:     "https://other-mint.run.app",
+		EnvVars: map[string]string{"ROLE_APP_IDS": `{"coder":"100"}`},
+	}
 
 	p := newTestProvisioner(Config{
 		ProjectID:  "my-project",
@@ -3966,6 +4013,40 @@ func TestDiscoverMint_PrefersTrafficServingEnvVars(t *testing.T) {
 	assert.Equal(t, map[string]string{"coder": "current-id"}, d.RoleAppIDs)
 	assert.Equal(t, []string{"current-org/repo"}, d.PerRepoWIFRepos)
 	assert.Contains(t, fake.calls, "GetServiceTrafficEnvVars")
+}
+
+func TestDiscoverMint_TrafficReadFailureDoesNotUseStaleMetadata(t *testing.T) {
+	fake := newFakeGCFClient()
+	fake.functionInfo = &FunctionInfo{
+		URI: "https://mint.example.com",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS": `{"coder":"stale-id"}`,
+		},
+	}
+	fake.errs["GetServiceTrafficEnvVars"] = fmt.Errorf("permission denied")
+
+	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
+	d, err := p.DiscoverMint(context.Background())
+	require.Error(t, err)
+	assert.Nil(t, d)
+	assert.Contains(t, err.Error(), "permission denied")
+}
+
+func TestDiscoverMint_EmptyTrafficEnvFailsClosed(t *testing.T) {
+	fake := newFakeGCFClient()
+	fake.functionInfo = &FunctionInfo{
+		URI: "https://mint.example.com",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS": `{"coder":"stale-id"}`,
+		},
+	}
+	fake.trafficEnvVars = map[string]string{}
+
+	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
+	d, err := p.DiscoverMint(context.Background())
+	require.Error(t, err)
+	assert.Nil(t, d)
+	assert.Contains(t, err.Error(), "empty environment")
 }
 
 func TestDiscoverMint_FallsBackToCloudRunOnCFForbidden(t *testing.T) {
