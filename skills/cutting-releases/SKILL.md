@@ -107,17 +107,23 @@ RC/alpha/beta tags sort above their final, so exclude anything with a
 git tag --sort=-v:refname | grep -v -e '-'
 ```
 
-Decide the next **target final version** following semver. Every release is
-cut as a release candidate first (step 6) and promoted to this final version
-only after the RC gate passes and the fleet images are repinned (step 8) —
-so what you pick here is the version the release will end up as, not the
-first tag you push:
+Decide the next **target final version** by applying the
+[version-bump rules in COMMITS.md](../../COMMITS.md#version-bumps) to the
+commit subjects since the last final. They are the single source of truth;
+do not apply a different mapping here. Every release is cut as a release
+candidate first (step 6) and promoted to this final version only after the
+RC gate passes and the fleet images are repinned (step 8) — so what you pick
+here is the version the release will end up as, not the first tag you push.
 
-| Change type | Example target version |
+While the major version is 0, those rules give these results from `v0.X.Y`:
+
+| Commits since the last final | Target version |
 |---|---|
-| Breaking / major milestone | `v1.0.0` |
-| New functionality (MVP, feature set) | `v0.X.0` |
-| Bug fixes only | `v0.0.X` |
+| Any breaking (`!`) or `feat` commit | `v0.(X+1).0` |
+| `fix`, `refactor` or `perf`, with no `feat` and no `!` | `v0.X.(Y+1)` |
+| Only `docs`, `test`, `chore`, `ci`, `build` or `style` | No release needed; tell the user |
+
+Moving to `v1.0.0` is a maintainer decision, not a commit-driven bump.
 
 ### 3. Confirm the version with the user
 
