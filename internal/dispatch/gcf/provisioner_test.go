@@ -3077,7 +3077,7 @@ func TestProvisioner_Provision_NonActiveFunction_TriggersDeploy(t *testing.T) {
 			"ALLOWED_ORGS":           "test-org",
 			"ALLOWED_ROLES":          "coder,review",
 			"ROLE_APP_IDS":           `{"coder":"old-coder-id","review":"review-id"}`,
-			"PER_REPO_WIF_REPOS":     "acme/widget",
+			"PER_REPO_WIF_REPOS":     "*",
 			"ALLOWED_WORKFLOW_FILES": "*",
 			"FULLSEND_SOURCE_HASH":   "different-hash",
 		},
@@ -3088,6 +3088,7 @@ func TestProvisioner_Provision_NonActiveFunction_TriggersDeploy(t *testing.T) {
 	p := newTestProvisioner(Config{
 		ProjectID:         "my-project",
 		GitHubOrgs:        []string{"test-org"},
+		PublicMint:        true,
 		AgentPEMs:         singleRolePEMs(),
 		AgentAppIDs:       singleRoleAppIDs(),
 		FunctionSourceDir: fakeFunctionSourceDir(t),
@@ -3102,7 +3103,7 @@ func TestProvisioner_Provision_NonActiveFunction_TriggersDeploy(t *testing.T) {
 	assert.Contains(t, fake.calls, "UpdateFunction")
 	require.NotNil(t, fake.lastCreateFunctionEnvVars)
 	assert.Equal(t, "test-org", fake.lastCreateFunctionEnvVars["ALLOWED_ORGS"])
-	assert.Equal(t, "acme/widget", fake.lastCreateFunctionEnvVars["PER_REPO_WIF_REPOS"])
+	assert.Equal(t, "*", fake.lastCreateFunctionEnvVars["PER_REPO_WIF_REPOS"])
 	assert.JSONEq(t, `{"coder":"12345","review":"review-id"}`, fake.lastCreateFunctionEnvVars["ROLE_APP_IDS"])
 	assert.Equal(t, "coder,review", fake.lastCreateFunctionEnvVars["ALLOWED_ROLES"])
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
