@@ -125,6 +125,10 @@ type ServiceRevisionInfo struct {
 	RecentRevisions []RevisionSummary
 	// TrafficEnvVars holds the env vars from the traffic-serving revision.
 	TrafficEnvVars map[string]string
+	// TemplateImage and TrafficImage identify the images configured for the
+	// service template and traffic-serving revision, respectively.
+	TemplateImage string
+	TrafficImage  string
 	// TrafficEnvVarsFromTemplate is true when TrafficEnvVars were taken from
 	// the service template because the traffic-serving revision could not be
 	// read. Such values may not reflect what the mint is actually serving.
@@ -1887,7 +1891,8 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 		Template struct {
 			Revision   string `json:"revision"`
 			Containers []struct {
-				Env []struct {
+				Image string `json:"image"`
+				Env   []struct {
 					Name  string `json:"name"`
 					Value string `json:"value"`
 				} `json:"env"`
@@ -1910,6 +1915,9 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 
 	info := &ServiceRevisionInfo{
 		TemplateRevision: service.Template.Revision,
+	}
+	if len(service.Template.Containers) > 0 {
+		info.TemplateImage = service.Template.Containers[0].Image
 	}
 
 	// Find the revision currently serving the most traffic. Uses
@@ -2021,7 +2029,8 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 			if revResp.StatusCode == http.StatusOK {
 				var revision struct {
 					Containers []struct {
-						Env []struct {
+						Image string `json:"image"`
+						Env   []struct {
 							Name  string `json:"name"`
 							Value string `json:"value"`
 						} `json:"env"`
@@ -2031,6 +2040,7 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 				if err := json.Unmarshal(revBody, &revision); err == nil {
 					envVars := make(map[string]string)
 					if len(revision.Containers) > 0 {
+						info.TrafficImage = revision.Containers[0].Image
 						for _, e := range revision.Containers[0].Env {
 							envVars[e.Name] = e.Value
 						}

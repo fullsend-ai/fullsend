@@ -566,6 +566,34 @@ func TestProvisioner_ReconcileExistingMintRoleAppIDs(t *testing.T) {
 		assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
 	})
 
+	t.Run("template image differs from traffic-serving image", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.revisionInfo = &ServiceRevisionInfo{
+			TemplateImage: "image-b",
+			TrafficImage:  "image-a",
+		}
+		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": `{"coder":"old-id"}`}
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "template image differs from traffic-serving image")
+		assert.Contains(t, fake.calls, "GetServiceTrafficEnvVars")
+		assert.Contains(t, fake.calls, "GetServiceRevisionInfo")
+		assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
+	})
+
+	t.Run("missing image details fails closed", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.revisionInfo = &ServiceRevisionInfo{TemplateImage: "image-a"}
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not confirm template and traffic-serving images")
+		assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
+	})
+
 	t.Run("malformed existing App IDs", func(t *testing.T) {
 		fake := newFakeGCFClient()
 		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": "not-json"}

@@ -2543,8 +2543,10 @@ func TestLiveGCFClient_GetServiceRevisionInfo_ShortRevisionName(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				json.NewEncoder(w).Encode(map[string]interface{}{
 					"template": map[string]interface{}{
-						"revision":   "my-svc-00042-abc",
-						"containers": []interface{}{map[string]interface{}{}},
+						"revision": "my-svc-00042-abc",
+						"containers": []interface{}{map[string]interface{}{
+							"image": "image-a",
+						}},
 					},
 					"trafficStatuses": []interface{}{
 						map[string]interface{}{
@@ -2571,6 +2573,7 @@ func TestLiveGCFClient_GetServiceRevisionInfo_ShortRevisionName(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]interface{}{
 					"containers": []interface{}{
 						map[string]interface{}{
+							"image": "image-a",
 							"env": []interface{}{
 								map[string]string{"name": "ALLOWED_ORGS", "value": "org-x"},
 							},
@@ -2585,6 +2588,8 @@ func TestLiveGCFClient_GetServiceRevisionInfo_ShortRevisionName(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, info)
 		assert.Equal(t, "my-svc-00042-abc", info.TrafficRevisionShort)
+		assert.Equal(t, "image-a", info.TemplateImage)
+		assert.Equal(t, "image-a", info.TrafficImage)
 		assert.Equal(t, "org-x", info.TrafficEnvVars["ALLOWED_ORGS"])
 		assert.Equal(t, 3, callCount)
 	})

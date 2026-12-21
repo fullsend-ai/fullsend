@@ -873,6 +873,17 @@ func (p *Provisioner) reconcileExistingMintRoleAppIDs(ctx context.Context) error
 		return nil
 	}
 
+	revisionInfo, err := p.gcpAPI.GetServiceRevisionInfo(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		return fmt.Errorf("reading service revisions for App ID reconciliation: %w", err)
+	}
+	if revisionInfo == nil || revisionInfo.TemplateImage == "" || revisionInfo.TrafficImage == "" {
+		return fmt.Errorf("refusing App ID reconciliation: could not confirm template and traffic-serving images")
+	}
+	if revisionInfo.TemplateImage != revisionInfo.TrafficImage {
+		return fmt.Errorf("refusing App ID reconciliation: template image differs from traffic-serving image")
+	}
+
 	revision, err := p.gcpAPI.UpdateServiceEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName, updated)
 	if err != nil {
 		if revision != "" {
