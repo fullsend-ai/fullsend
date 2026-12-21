@@ -294,7 +294,7 @@ exists](#changing-direction-after-a-pull-request-exists) before you ask for
 the code agent again.
 
 The built-in triage and code agents read the Jira issue and its comments
-through the read-only Jira provider (`jira-ro`) when they run. So every
+through the read-only [`jira` provider](#read-only-jira-access-from-the-sandbox-jira-provider) when they run. So every
 comment on the issue reaches them as part of the issue context, even though
 no comment starts a run.
 
@@ -557,8 +557,9 @@ The built-in triage and code agents accept these client credentials. Their
 harnesses map `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`, and
 `fullsend run` mints the sandbox token for the `jira` provider
 ([fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926)).
-Grant the scopes below on the OAuth app. An app that can search issues and
-still gets 401 from `GET /myself` is missing `read:jira-user`.
+Grant the scopes below on the OAuth app. If issue search works but
+`GET /myself` returns 401, check that the app has `read:jira-user`
+or the corresponding granular scopes listed below.
 
 #### Required OAuth 2.0 scopes
 
@@ -899,7 +900,7 @@ A Jira-sourced run fails closed. It stops before the sandbox starts, rather than
 
 Reference these variables only in a harness overlay that applies to Jira runs (`when: 'has(event.source) && event.source.system == "jira"'`). The one exception is a forge-originated overlay that files results in Jira, such as the [retro overlay](#retro-proposals-in-jira): it may reference `${JIRA_BASE_URL}`, which dispatch supplies from the repository variable or the `jira_base_url` input when either holds a non-empty value (see [Retro proposals in Jira](#retro-proposals-in-jira) for the resolve step), and may map `JIRA_USER_EMAIL` from `FULLSEND_JIRA_EMAIL` for a bot user. On that run fullsend does not set `JIRA_API_URL` or `JIRA_USER_EMAIL` itself, so an unmapped `${JIRA_API_URL}` or `${JIRA_USER_EMAIL}` stays unset. On a GitHub- or GitLab-sourced run, fullsend leaves these variables as they are, and an unset reference fails the run. The URLs and the email identify the site and the account; they are not authentication secrets. A [runner secret](../../cli/run.md#runner-secrets) (a key in `FULLSEND_GITHUB_RUNNER_SECRETS`) cannot override `JIRA_API_URL`, `JIRA_BASE_URL` or `JIRA_USER_EMAIL`.
 
-For sandboxed use, the network profile must allow the gateway host. The built-in agents' `jira-ro` provider profile allows `api.atlassian.com`. The legacy `atlassian-cloud` profile below allows only `*.atlassian.net`, so it serves bot-user calls to the site URL only.
+For sandboxed use, the network profile must allow the gateway host. The built-in agents' [`jira` provider](#read-only-jira-access-from-the-sandbox-jira-provider) profile allows `api.atlassian.com`. The legacy `atlassian-cloud` profile below allows only `*.atlassian.net`, so it serves bot-user calls to the site URL only.
 
 ### Where built-in agent results appear
 
@@ -1297,13 +1298,12 @@ from Jira.
 
 ### Sandbox credentials and network access
 
-To give a sandbox Jira access, use the built-in agents' `jira-ro` provider
-(`providers/jira-ro.yaml` and `profiles/fullsend-jira-ro.yaml` in
-[fullsend-ai/agents](https://github.com/fullsend-ai/agents)). It reads
-`FULLSEND_JIRA_TOKEN` on the host and gives the sandbox only a placeholder.
-Its profile allows the `api.atlassian.com` gateway, so it works with both a
-bot user's token and a service account's token. The built-in triage and code
-agents use it.
+To give a sandbox Jira access, use the built-in
+[`jira` provider](#read-only-jira-access-from-the-sandbox-jira-provider).
+The built-in triage and code agents use it. It reads `FULLSEND_JIRA_TOKEN`
+on the host, or mints a token from the OAuth client credentials, and gives
+the sandbox only a placeholder. Its profile allows the `api.atlassian.com`
+gateway.
 
 The fullsend binary also ships a legacy OpenShell credential provider (`atlassian-cloud`) and network profile (`fullsend-atlassian-cloud`) that grant sandboxed agents access to Jira Cloud. List the bare name `atlassian-cloud` under a harness's `providers:` and `fullsend run` uses the built-in definition and imports its profile; nothing is written to the `.fullsend` directory:
 

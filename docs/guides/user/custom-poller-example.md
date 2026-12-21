@@ -169,10 +169,10 @@ Your external repository needs these variables and secrets configured:
 - `FULLSEND_JIRA_TOKEN` - Scoped Jira API token for the Jira poller, status
   notifications, and Jira agents. For an Atlassian service account OAuth
   credential, set `FULLSEND_JIRA_CLIENT_ID` and `FULLSEND_JIRA_CLIENT_SECRET`
-  instead; the two cannot be set together. The sandbox `jira` provider can
-  mint tokens from the client credentials now, but the built-in triage and
-  code agents still need the token until
-  [fullsend-ai/agents#1926](https://github.com/fullsend-ai/agents/issues/1926).
+  instead; the two cannot be set together. The poller, the sandbox `jira`
+  provider, and the built-in triage and code agents accept the client
+  credentials. Grant the
+  [required OAuth scopes](jira-integration.md#required-oauth-20-scopes).
 - `FULLSEND_JIRA_EMAIL` - The bot account's email. Set it when the token
   belongs to a bot account (Basic auth); omit it for a service account's token
   (Bearer auth). Without it, a bot account's token fails with 401.
