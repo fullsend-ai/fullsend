@@ -158,6 +158,9 @@ jobs:
             pre-commit --version  || fail "pre-commit missing"
             gitlint --version     || fail "gitlint missing"
             python3 -I -c "import jsonschema; jsonschema.Draft202012Validator" || fail "python3 -I cannot import jsonschema"
+            python3 -I -c "import yaml" || fail "python3 -I cannot import yaml"
+            notroot=$(find /usr/local /opt -xdev ! -user 0 2>/dev/null | head -20 || true)
+            [ -z "$notroot" ] || fail "installed files not owned by root: ${notroot}"
             go version            || fail "go missing"
             gcloud --version      || fail "gcloud missing"
             git --version         || fail "git missing"
