@@ -256,6 +256,30 @@ func TestMarshalPreservingLayout_RemoveFirstPairKeepsDash(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestMarshalPreservingLayout_RemoveFirstPairAndEditNext(t *testing.T) {
+	const header = "# keep this comment\nversion: \"1\"\nagents:\n"
+	const orig = header + "  - runtime: claude\n    model: opus\n    name: review\n"
+
+	for _, tc := range []struct {
+		name  string
+		model string
+		want  string
+	}{
+		{"replace next pair", "sonnet", "  - model: sonnet\n    name: review\n"},
+		{"remove next pair", "", "  - name: review\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, eol := range []string{"\n", "\r\n"} {
+				input := strings.ReplaceAll(orig, "\n", eol)
+				w := parseLayoutFixture(t, input)
+				w.SetAgents(UpsertAgentSettings(w.LocalAgentEntries(), "review", "", tc.model, "", nil))
+				want := strings.ReplaceAll(header+tc.want, "\n", eol)
+				assert.Equal(t, want, marshalLayout(t, input, w))
+			}
+		})
+	}
+}
+
 func TestMarshalPreservingLayout_ScalarEntryGainingSettings(t *testing.T) {
 	w := parseLayoutFixture(t, layoutFixture)
 	w.SetAgents(UpsertAgentSettings(w.LocalAgentEntries(), "triage", "", "haiku", "", nil))

@@ -447,7 +447,9 @@ func (e *layoutEditor) removeFirstPair(m *yaml.Node, idx, start, end int, prefix
 		return errNoSplice
 	}
 	e.replace(start, end, nil)
-	e.replace(next.Line, next.Line, []string{prefix + line[len(prefix):]})
+	// Move the dash in the editor's copy. The next pair may itself be
+	// replaced or removed, so queuing a second edit would overlap it.
+	e.lines[next.Line-1] = prefix + e.lines[next.Line-1][len(prefix):]
 	return nil
 }
 
