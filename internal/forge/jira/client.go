@@ -1520,8 +1520,13 @@ func (c *LiveClient) hintMissingUserScope(err error) error {
 	if !errors.As(err, &apiErr) {
 		return err
 	}
-	if apiErr.StatusCode != http.StatusUnauthorized && apiErr.StatusCode != http.StatusForbidden {
+	switch apiErr.StatusCode {
+	case http.StatusUnauthorized:
+		// A client-credentials 401 is a missing read:jira-user scope or a bad secret.
+		return fmt.Errorf("%w: the OAuth app needs the read:jira-user scope, or the client secret is wrong", err)
+	case http.StatusForbidden:
+		return fmt.Errorf("%w: the OAuth app needs the read:jira-user scope", err)
+	default:
 		return err
 	}
-	return fmt.Errorf("%w: the OAuth app needs the read:jira-user scope", err)
 }

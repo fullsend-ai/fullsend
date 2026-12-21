@@ -281,6 +281,7 @@ func TestOAuth_PersistentUnauthorizedIsNotRetriedAgain(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
 	assert.Contains(t, err.Error(), "read:jira-user")
+	assert.Contains(t, err.Error(), "client secret")
 	// One 401 with the first token, one with the refreshed token, and no
 	// request after that. Only round-trips that got a response count, so a
 	// retry after a transient transport error cannot inflate the count.
