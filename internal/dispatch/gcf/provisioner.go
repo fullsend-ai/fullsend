@@ -602,11 +602,17 @@ func (p *Provisioner) GetExistingRoleAppIDs(ctx context.Context) (map[string]str
 
 // validateMintDeployMode rejects deploy runs that would convert a mint between
 // public and tight mode. Same-mode redeploys are allowed.
-func (p *Provisioner) validateMintDeployMode(ctx context.Context) error {
-	existingPublic, err := p.isTrafficMintPublic(ctx)
+func (p *Provisioner) validateMintDeployMode(ctx context.Context, fallbackEnvVars map[string]string) error {
+	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
 	if err != nil {
-		return err
+		if fallbackEnvVars == nil {
+			return fmt.Errorf("reading traffic-serving env vars: %w", err)
+		}
+		envVars = fallbackEnvVars
+	} else if len(envVars) == 0 && fallbackEnvVars != nil {
+		envVars = fallbackEnvVars
 	}
+	existingPublic := isPublicMintEnv(envVars)
 	switch {
 	case p.cfg.PublicMint && !existingPublic:
 		return fmt.Errorf("cannot deploy public mint: existing mint is in tight mode (PER_REPO_WIF_REPOS does not contain *)")
@@ -918,7 +924,11 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	}
 
 	if existing != nil {
-		if err := p.validateMintDeployMode(ctx); err != nil {
+		var fallbackEnvVars map[string]string
+		if existing.State != "ACTIVE" {
+			fallbackEnvVars = existing.EnvVars
+		}
+		if err := p.validateMintDeployMode(ctx, fallbackEnvVars); err != nil {
 			return nil, err
 		}
 	}
@@ -958,6 +968,22 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	var earlySourceZip []byte
 	var existingTrafficEnvVars map[string]string
 
+	if existing != nil {
+		// Prefer Cloud Run's serving revision for every existing function. A
+		// failed/non-ACTIVE deployment may have no serving revision, in which
+		// case retain the last-known Cloud Functions configuration for recovery.
+		trafficEnvVars, trafficErr := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+		if trafficErr == nil && len(trafficEnvVars) > 0 {
+			existingTrafficEnvVars = trafficEnvVars
+		} else if existing.State != "ACTIVE" || len(existing.EnvVars) == 0 {
+			existingTrafficEnvVars = existing.EnvVars
+		} else if trafficErr != nil {
+			return nil, fmt.Errorf("reading traffic-serving env vars: %w", trafficErr)
+		} else {
+			return nil, fmt.Errorf("reading traffic-serving env vars: no environment variables found for active mint")
+		}
+	}
+
 	if existing != nil && existing.URI != "" {
 		if existing.State != "ACTIVE" && p.cfg.DeployMode == DeploySkip {
 			return nil, fmt.Errorf("mint function exists but is in %s state; cannot proceed with --skip-mint-deploy", existing.State)
@@ -967,11 +993,6 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 			// Cloud Run is the serving source of truth. Cloud Functions metadata
 			// can lag behind direct env-var updates, so use serving env vars for
 			// both source-hash comparison and preserving configuration on redeploy.
-			existingTrafficEnvVars, err = p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
-			if err != nil {
-				return nil, fmt.Errorf("reading traffic-serving env vars: %w", err)
-			}
-
 			switch {
 			case p.cfg.DeployMode == DeploySkip:
 				needsDeploy = false

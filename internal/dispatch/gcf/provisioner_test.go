@@ -3074,9 +3074,17 @@ func TestProvisioner_Provision_NonActiveFunction_TriggersDeploy(t *testing.T) {
 		State: "FAILED",
 		URI:   "https://fullsend-mint-abc123.run.app",
 		EnvVars: map[string]string{
-			"FULLSEND_SOURCE_HASH": "different-hash",
+			"ALLOWED_ORGS":           "test-org",
+			"ALLOWED_ROLES":          "coder,review",
+			"ROLE_APP_IDS":           `{"coder":"old-coder-id","review":"review-id"}`,
+			"PER_REPO_WIF_REPOS":     "acme/widget",
+			"ALLOWED_WORKFLOW_FILES": "*",
+			"FULLSEND_SOURCE_HASH":   "different-hash",
 		},
 	}
+	// No serving revision env is available during recovery; retain the last
+	// known Cloud Functions config rather than deploying with an empty map.
+	fake.errs["GetServiceTrafficEnvVars"] = fmt.Errorf("no traffic-serving revision")
 	p := newTestProvisioner(Config{
 		ProjectID:         "my-project",
 		GitHubOrgs:        []string{"test-org"},
@@ -3088,8 +3096,15 @@ func TestProvisioner_Provision_NonActiveFunction_TriggersDeploy(t *testing.T) {
 	vars, err := p.Provision(context.Background())
 	require.NoError(t, err)
 
-	// Non-ACTIVE function should trigger full deploy path (UpdateFunction).
+	// Non-ACTIVE function should trigger full deploy path (UpdateFunction),
+	// preserving runtime configuration from Cloud Functions metadata when no
+	// serving revision env vars are available.
 	assert.Contains(t, fake.calls, "UpdateFunction")
+	require.NotNil(t, fake.lastCreateFunctionEnvVars)
+	assert.Equal(t, "test-org", fake.lastCreateFunctionEnvVars["ALLOWED_ORGS"])
+	assert.Equal(t, "acme/widget", fake.lastCreateFunctionEnvVars["PER_REPO_WIF_REPOS"])
+	assert.JSONEq(t, `{"coder":"12345","review":"review-id"}`, fake.lastCreateFunctionEnvVars["ROLE_APP_IDS"])
+	assert.Equal(t, "coder,review", fake.lastCreateFunctionEnvVars["ALLOWED_ROLES"])
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
 }
 
