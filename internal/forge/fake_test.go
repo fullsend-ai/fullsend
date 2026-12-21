@@ -15,6 +15,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFakeClient_CommitStatus(t *testing.T) {
+	fc := NewFakeClient()
+	ctx := t.Context()
+	for _, state := range []string{StatusPending, StatusSuccess} {
+		require.NoError(t, fc.SetCommitStatus(ctx, "o", "r", "sha", CommitStatus{Context: "Review", State: state}))
+	}
+	got, err := fc.GetCommitStatus(ctx, "o", "r", "sha", "review")
+	require.NoError(t, err)
+	require.Equal(t, StatusSuccess, got.State)
+	require.NotEmpty(t, got.CreatedAt)
+	got.State = StatusError
+	again, err := fc.GetCommitStatus(ctx, "o", "r", "sha", "Review")
+	require.NoError(t, err)
+	require.Equal(t, StatusSuccess, again.State)
+	for _, alt := range [][3]string{{"other", "sha", "Review"}, {"r", "new", "Review"}, {"r", "sha", "ci"}} {
+		missing, err := fc.GetCommitStatus(ctx, "o", alt[0], alt[1], alt[2])
+		require.NoError(t, err)
+		require.Nil(t, missing)
+	}
+	fc.Errors["GetCommitStatus"], fc.Errors["SetCommitStatus"] = assert.AnError, assert.AnError
+	require.ErrorIs(t, fc.SetCommitStatus(ctx, "o", "r", "sha", *again), assert.AnError)
+	_, err = fc.GetCommitStatus(ctx, "o", "r", "sha", "review")
+	require.ErrorIs(t, err, assert.AnError)
+}
+
 func TestFakeClient_ListPullRequestCommits(t *testing.T) {
 	f := NewFakeClient()
 	f.PRCommits = map[string][]string{"o/r/7": {"a", "b"}}
@@ -994,8 +1019,12 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"GetPullRequestAuthorizationContext": func(fc *FakeClient) []any {
 			return pack(fc.GetPullRequestAuthorizationContext(ctx, "o", "r", 1))
 		},
-		"ListIssueLabelEvents":  func(fc *FakeClient) []any { return pack(fc.ListIssueLabelEvents(ctx, "o", "r", 1)) },
-		"RemoveIssueLabel":      func(fc *FakeClient) []any { return pack(fc.RemoveIssueLabel(ctx, "o", "r", 1, "ok-to-test")) },
+		"ListIssueLabelEvents": func(fc *FakeClient) []any { return pack(fc.ListIssueLabelEvents(ctx, "o", "r", 1)) },
+		"RemoveIssueLabel":     func(fc *FakeClient) []any { return pack(fc.RemoveIssueLabel(ctx, "o", "r", 1, "ok-to-test")) },
+		"SetCommitStatus": func(fc *FakeClient) []any {
+			return pack(fc.SetCommitStatus(ctx, "o", "r", "sha", CommitStatus{Context: "ci"}))
+		},
+		"GetCommitStatus":       func(fc *FakeClient) []any { return pack(fc.GetCommitStatus(ctx, "o", "r", "sha", "ci")) },
 		"GetPullRequestHeadSHA": func(fc *FakeClient) []any { return pack(fc.GetPullRequestHeadSHA(ctx, "o", "r", 1)) },
 		"ListPullRequestFiles":  func(fc *FakeClient) []any { return pack(fc.ListPullRequestFiles(ctx, "o", "r", 1)) },
 		"ListPullRequestCommits": func(fc *FakeClient) []any {

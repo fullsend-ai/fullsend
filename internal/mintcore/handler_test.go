@@ -4560,3 +4560,92 @@ func TestHandler_StrictTransportSecurity(t *testing.T) {
 		}
 	})
 }
+
+func TestHandlerReviewStatusForCallingRepository(t *testing.T) {
+	t.Setenv("ROLE_APP_IDS", `{"review":"200"}`)
+	key, err := generateTestRSAKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := newTestOIDCEnv(t, &fakePEMAccessor{pems: map[string][]byte{"review": key}})
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /repos/test-org/test-repo/installation":
+			io.WriteString(w, `{"id":99,"account":{"login":"test-org"},"permissions":{"metadata":"read","statuses":"write","contents":"write","pull_requests":"write"}}`)
+		case "POST /app/installations/99/access_tokens":
+			var body struct {
+				Repositories []string          `json:"repositories"`
+				Permissions  map[string]string `json:"permissions"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if len(body.Repositories) != 1 || body.Repositories[0] != "test-repo" {
+				t.Errorf("unexpected repositories: %v", body.Repositories)
+			}
+			if len(body.Permissions) != 2 || body.Permissions["metadata"] != "read" || body.Permissions["statuses"] != "write" {
+				t.Errorf("unexpected permissions: %v", body.Permissions)
+			}
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(installationTokenResponse{
+				Token: "ghs_scoped", ExpiresAt: "2099-01-01T00:00:00Z", Permissions: body.Permissions,
+				Repositories: []installationTokenRepository{{FullName: "test-org/test-repo"}}, RepositorySelection: "selected",
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer github.Close()
+	env.handler.githubBaseURL = github.URL
+	req := httptest.NewRequest(http.MethodPost, "/v1/token", strings.NewReader(`{"role":"review","level":"status","repos":["test-repo"]}`))
+	const dispatch = "fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@"
+	for _, ref := range []string{dispatch + "refs/heads/feature", dispatch + "refs/pull/2/merge", dispatch + "refs/heads/main@other", "fullsend-ai/fullsend/.github/workflows/code.yml@refs/heads/main"} {
+		bad := httptest.NewRequest(http.MethodPost, "/v1/token", strings.NewReader(`{"role":"review","level":"status","repos":["test-repo"]}`))
+		bad.Header.Set("Authorization", "Bearer "+env.signToken(t, map[string]interface{}{"job_workflow_ref": ref}))
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, bad)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("unexpected status for %s: %d", ref, rec.Code)
+		}
+	}
+	pin := dispatch + strings.Repeat("a", 40)
+	env.handler.reviewStatusRefs = []string{pin}
+	if !env.handler.reviewStatusWorkflow(pin) || env.handler.reviewStatusWorkflow(dispatch+strings.Repeat("b", 40)) || env.handler.reviewStatusWorkflow("other/repo/.github/workflows/reusable-dispatch.yml@refs/heads/main") {
+		t.Fatal("expected only an explicitly trusted pin on a trusted host")
+	}
+	req.Header.Set("Authorization", "Bearer "+env.signToken(t, map[string]interface{}{"job_workflow_ref": dispatch + "refs/heads/main"}))
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	var resp mintResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.Token != "ghs_scoped" || resp.GrantedPerms["statuses"] != "write" {
+		t.Fatalf("expected status token for test-repo, got HTTP %d", rec.Code)
+	}
+}
+
+func TestHandlerReviewStatusBoundToCaller(t *testing.T) {
+	t.Setenv("ROLE_APP_IDS", "{\"review\":\"200\"}")
+	env := newTestOIDCEnv(t, &fakePEMAccessor{})
+	token := env.signToken(t, nil)
+	for _, target := range []struct {
+		org   string
+		repos []string
+	}{
+		{"other", []string{"test-repo"}},
+		{"test-org", []string{"other"}},
+		{"test-org", []string{"test-repo", "other"}},
+		{"test-org", []string{"*"}},
+	} {
+		body, err := json.Marshal(map[string]any{"role": "review", "level": "status", "repos": target.repos, "target_org": target.org})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/token", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != 403 || !strings.Contains(rec.Body.String(), "calling repository only") {
+			t.Fatalf("target %v returned %d: %s", target, rec.Code, rec.Body.String())
+		}
+	}
+}

@@ -1109,6 +1109,25 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		mintSkipWarning = "config.yaml/config.base.yaml sets mint_url for a local run with no FULLSEND_MINT_URL, but GitHub Actions OIDC is unavailable; skipping token minting for role " + h.Role
 		mintURL = ""
 	}
+	// Register before runtime setup so a failed launch also closes the status.
+	// Later defers run the post-script first, producing the final verdict.
+	var runSkipped bool // the pre-script requested a skip (#4718)
+	reviewCheck := startReviewStatus(ctx, agentName, forgePlatform, mintURL, h, sOpts, printer)
+	if reviewCheck == nil && h.CommitStatus == harness.CommitStatusGate && builtInGitHubReview(agentName, forgePlatform, sOpts.trackerSource) && os.Getenv("GITHUB_ACTIONS") == "true" {
+		return errors.New("missing trusted GitHub review context for fullsend/review gate")
+	}
+	var finishReview func()
+	if reviewCheck != nil {
+		finishReview = sync.OnceFunc(func() {
+			if err := reviewCheck.complete(ctx, runErr != nil, runSkipped, printer); err != nil && reviewCheck.mode == harness.CommitStatusGate {
+				runErr = errors.Join(runErr, fmt.Errorf("finish fullsend/review: %w", err))
+			}
+		})
+		defer finishReview()
+		if reviewCheck.startFailed && reviewCheck.mode == harness.CommitStatusGate {
+			return errors.New("cannot start a gated review without publishing pending fullsend/review")
+		}
+	}
 	runtimeLevel := h.PrivilegeLevelForStage(harness.PrivilegeStageRuntime)
 	var minted bool
 	var mintCleanup func()
@@ -1747,10 +1766,6 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 
-	// runSkipped records that the pre-script requested a skip (issue #4718);
-	// the status-notification defer below reports it as "skipped" rather
-	// than "success", with runSkipReason as the visible explanation.
-	var runSkipped bool
 	var runSkipReason string
 
 	// aggMetrics accumulates behavioral metrics across retry iterations.
@@ -2765,6 +2780,9 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			postCmd.Dir = runDir
 			postEnv := append(postScriptEnv(h, traceparent), botRoleEnv.exports()...)
 			postCmd.Env = withPersonasFile(postEnv, runDir)
+			if reviewCheck != nil && reviewCheck.receipt != "" {
+				postCmd.Env = append(postCmd.Env, reviewReceiptEnv+"="+reviewCheck.receipt)
+			}
 			// Override REPO_DIR from childScriptEnv: the harness value points to a fixed
 			// location, but sandbox output is now extracted to a temp dir. exec uses
 			// last-value-wins so this append takes precedence. TODO(fullsend-ai/agents#191):
@@ -3282,6 +3300,16 @@ bootstrapSandbox:
 		defer func() {
 			if ctx.Err() != nil && builtInGitHubReview(agentName, forgePlatform, sOpts.trackerSource) {
 				statusFinalizerOnce.Do(statusFinalizer)
+			}
+		}()
+	}
+
+	// Close the gate before slower cleanup when Actions cancels the job.
+	// Other outcomes need the verdict and exit status of the post-script.
+	if finishReview != nil {
+		defer func() {
+			if ctx.Err() != nil {
+				finishReview()
 			}
 		}()
 	}
@@ -8382,13 +8410,17 @@ func githubStatusSHA() string {
 
 // newStatusGitHubForgeClient mints a write-scoped token for status updates and returns a GitHub forge client.
 func newStatusGitHubForgeClient(ctx context.Context, mintURL, role, repo string) (forge.Client, error) {
+	return newGitHubRoleClient(ctx, mintURL, role, repo, mintcore.LevelWrite)
+}
+
+func newGitHubRoleClient(ctx context.Context, mintURL, role, repo, level string) (forge.Client, error) {
 	if mintURL == "" {
 		mintURL = os.Getenv("FULLSEND_MINT_URL")
 	}
 	result, err := statusMintToken(ctx, mintclient.MintRequest{
 		MintURL: mintURL,
 		Role:    resolveRole(role),
-		Level:   mintcore.LevelWrite,
+		Level:   level,
 		Repos:   []string{repo},
 	})
 	if err != nil {
@@ -8865,6 +8897,9 @@ func mintAgentTokenAtLevel(ctx context.Context, role, mintURL, forgePlatform, le
 	}
 	if level == "" {
 		level = mintcore.LevelWrite
+	}
+	if role == "review" && level == mintcore.LevelStatus {
+		return false, nil, fmt.Errorf("the review status token is reserved for the host")
 	}
 	if err := mintcore.ValidateLevelName(level); err != nil {
 		return false, nil, fmt.Errorf("invalid privilege level: %w", err)

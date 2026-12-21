@@ -728,3 +728,22 @@ func (c *LiveClient) GetCombinedStatus(ctx context.Context, owner, repo, ref str
 	out.State = combineStatuses(out.Statuses)
 	return out, nil
 }
+
+func (c *LiveClient) SetCommitStatus(ctx context.Context, owner, repo, sha string, status forge.CommitStatus) error {
+	status.ID, status.CreatedAt = 0, ""
+	path := c.repoURL(owner, repo, "/statuses/"+url.PathEscape(sha))
+	return c.do(ctx, http.MethodPost, path, status, nil)
+}
+
+func (c *LiveClient) GetCommitStatus(ctx context.Context, owner, repo, sha, name string) (*forge.CommitStatus, error) {
+	combined, err := c.GetCombinedStatus(ctx, owner, repo, sha)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range combined.Statuses {
+		if strings.EqualFold(s.Context, name) {
+			return &forge.CommitStatus{Context: s.Context, State: s.State, Description: s.Description, TargetURL: s.TargetURL}, nil
+		}
+	}
+	return nil, nil
+}

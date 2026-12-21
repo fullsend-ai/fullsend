@@ -1617,7 +1617,7 @@ jobs:
 // TestRunGitHubSetupPerRepo_Rerun_UpgradesPullRequestTargetShim covers the
 // documented single-repo upgrade (#9715): a bare re-run of github setup on a
 // repo without a manifest, whose shim still triggers on pull_request_target,
-// opens one setup PR whose single commit carries the pull_request shim pinned
+// opens one setup PR whose single commit carries the PR relay and shim pinned
 // to this CLI's release, and leaves .fullsend/config.yaml out. Setup renders
 // the shim from the embedded template and never reads the existing one, so
 // the fixture only models the repository being upgraded; the assertions pin
@@ -1652,7 +1652,17 @@ func TestRunGitHubSetupPerRepo_Rerun_UpgradesPullRequestTargetShim(t *testing.T)
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(shim, &wf))
-	assert.Contains(t, wf.On, "pull_request", "the upgraded shim triggers on pull_request")
+	assert.Contains(t, wf.On, "workflow_run")
+	assert.NotContains(t, wf.On, "pull_request")
+	assert.NotContains(t, wf.On, "pull_request_review")
+	relay, present := committedScaffoldFile(client, ".github/workflows/fullsend-fork-pr.yaml")
+	require.True(t, present, "the setup commit also delivers the PR event workflow")
+	var triggers struct {
+		On map[string]any `yaml:"on"`
+	}
+	require.NoError(t, yaml.Unmarshal(relay, &triggers))
+	assert.Contains(t, triggers.On, "pull_request")
+	assert.Contains(t, triggers.On, "pull_request_review")
 	assert.NotContains(t, wf.On, "pull_request_target", "the upgraded shim no longer triggers on pull_request_target")
 	dispatch, ok := wf.Jobs["dispatch"]
 	require.True(t, ok, "dispatch job not found")

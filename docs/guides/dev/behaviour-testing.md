@@ -1763,7 +1763,13 @@ See [behaviour-drivers.md](behaviour-drivers.md) for driver configuration and [A
 
 ## Fork PR scenarios
 
-Fork dispatch scenarios test harness dispatch on cross-fork pull requests. The shim runs on `pull_request` and skips fork pull requests ([ADR 0164](../../ADRs/0164-run-the-shim-on-pull-request-for-same-repo-prs.md)), so fork pull request events (open, label, push) never dispatch a harness; each scenario dispatches through a maintainer's slash command on the fork pull request (`the <actor> posts "..." on the fork pull request`).
+The GitHub emulator does not send `workflow_run`. Its test runner uses
+a Go build overlay to install the direct PR caller only in the emulator.
+That exercises the same routing rules. Verify event delivery, job placement
+and artifact handling on GitHub. Live suites use the managed PR workflows.
+
+Custom harnesses on forks start through a maintainer's slash command.
+A fork PR opening, label or push cannot start a custom harness directly.
 
 The built-in review and retro reach fork pull requests through the `fullsend-fork-pr.yaml` stub and the shim's `workflow_run` trigger. The GitHub emulator sends no `workflow_run` event, so `fork-bash-routing.feature` keeps one emulator scenario (an outsider's fork PR, reviewed only after the write actor's `/fs-review`, which no automatic review can race) and one live-only scenario tagged `@requires:capability:fork-pr-workflow-run` (an org fork PR opened by the e2e identity, reviewed with no comment). The route job's unit tests (`internal/scaffold/fork_pr_workflow_run_test.go`) cover the guards: stale head SHA, unauthorized author, close window, closer permission.
 
@@ -2018,13 +2024,13 @@ The install driver's internal ensurer always re-vendors the CLI binary (`github 
 | `forge` | `github` (the only supported forge; the feature is tagged `@skip:gitlab`) |
 | `role` | A `fullsend-test` role: `triage`, `coder`, `review`, `retro`, `prioritize`, `fullsend` |
 | `repos` | `shim repo` (the leased repository), `other repo` (another repository of the same org, see below) or `*` |
-| `level` | `read` or `write` |
+| `level` | `read`, `write` or the review host’s `status` level |
 | `workflow host` | `approved` or `unapproved` |
 | `outcome` | `minted`, `scope-denied` or `host-denied` |
 | `target repo` | `shim repo` or `none` |
 | `selection` | The token's `repository_selection` (`selected`), or `none` |
 
-Every role mints at both levels for its own repository. Wildcard and other-repository scopes are denied (`scope-denied`), and an unapproved workflow host is denied (`host-denied`).
+Every role mints at each of its levels for its own repository. Wildcard and other-repository scopes are denied (`scope-denied`), and an unapproved workflow host is denied (`host-denied`).
 
 Every row also checks the mint's `Strict-Transport-Security` header
 against the value in the step (`max-age=31536000`, see
@@ -2064,11 +2070,11 @@ A scope denial must be a 403 with one of the mint's repos-scope messages (`valid
 
 The control rules out an OIDC failure common to both requests, but not one specific to the subject's token. So each probe job also verifies its own OIDC token before it calls the mint: the RS256 signature against GitHub's published signing keys, the issuer, the `fullsend-mint` audience, and `exp`/`nbf`. A token that fails is reported as an OIDC failure and the mint is not called. The result carries `oidc_verified`, and a 401 `authentication failed` counts as a host denial only when it is `true`. The mint's 401 stays generic on purpose, so no mint-side denial reason is needed. The step log prints only the outcome, error class, HTTP status and `oidc_verified`; the mint's message is kept in the artifact alone.
 
-A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read`) may be absent, and ones it may downgrade (`review`'s `contents:write`) may be granted at a lower level. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at both levels.
+A minted token's granted permissions are compared with the role's canonical set at the requested level. Permissions the mint may drop while an installation catches up (`coder`'s `packages:read` and `review`'s `statuses:write`) may be absent, and ones it may downgrade (`review`'s `contents:write`) may be granted at a lower level. Nothing else may differ. The expected sets duplicate `canonicalRolePermissions` and `optionalRolePermissions` in `internal/mintcore/github.go`, because `pkg/behaviourtest` must not import mintcore (see [Version pinning](#version-pinning-for-fullsend-aiagents)). Change both together. `TestMintScopeFeature_RowsMatchSteps` checks that every Examples row matches the step patterns and that every role mints at all its levels.
 
 ### Budget
 
-Each row is a scenario that leases a pool repository, so the 18 rows add 18 leases (about 3–5 minutes of provisioning each) to the [CI timeout budget](#ci-timeout-budgeting-for-lazy-provisioning). Each probe run is short: two parallel jobs that each make one HTTP request. If the suite outgrows the budget, grow the pool through `DefaultPoolSize` (`pkg/behaviourtest/drivers/install/driver.go`). Update the pool-sized infrastructure in the same change, for example `POOL_REPO_COUNT` in the inference gateway setup script, and deploy it before the larger pool is used (see the "Pool change" step in [e2e-testing.md](e2e-testing.md#who-runs-it-and-when)).
+Each row is a scenario that leases a pool repository, so the 19 rows add 19 leases (about 3–5 minutes of provisioning each) to the [CI timeout budget](#ci-timeout-budgeting-for-lazy-provisioning). Each probe run is short: two parallel jobs that each make one HTTP request. If the suite outgrows the budget, grow the pool through `DefaultPoolSize` (`pkg/behaviourtest/drivers/install/driver.go`). Update the pool-sized infrastructure in the same change, for example `POOL_REPO_COUNT` in the inference gateway setup script, and deploy it before the larger pool is used (see the "Pool change" step in [e2e-testing.md](e2e-testing.md#who-runs-it-and-when)).
 
 ## CLI mint status scenarios
 

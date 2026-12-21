@@ -376,7 +376,12 @@ to CEL:
 Neither path routes Dependabot pull request events on `pull_request`; review
 on those pull requests starts from a `/fs-review` comment (see
 [Required upgrade](../getting-started/repo-management.md#required-upgrade-shim-moves-from-pull_request_target-to-pull_request)).
-On GitHub, fork pull request events reach both paths through the managed
+On GitHub, [same-repository PR events](../getting-started/repo-management.md#github-pr-jobs-in-actions)
+retain their original event type, action and actor. Triggers see the labels
+and assignees GitHub returns when the event is verified. A newer push
+supersedes an event for the old head.
+
+Fork pull request events reach both paths through the managed
 `fullsend-fork-pr.yaml` workflow (see
 [Fork pull requests](../getting-started/repo-management.md#fork-pull-requests)).
 The trigger then sees the pull request event rebuilt from the API: the

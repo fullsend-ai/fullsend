@@ -341,10 +341,17 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   A scalar replaces the harness value. A list adds to it. Each `env`
   variable replaces the harness value, and `~` sets it empty.
 
+  Set `agents[].harness.commit_status` on the `review` entry to publish
+  `fullsend/review` on GitHub. The default is `off`. Use `progress` to
+  report completion or `gate` to require an approval for success. An explicit
+  `off` overrides an inherited setting. See [review status setup and merge
+  queue limits](../guides/user/customizing-agents.md#publish-a-review-status-on-github).
+
   ```yaml
   agents:
     - name: review
       harness:
+        commit_status: gate
         env:
           runner: { REVIEW_FINDING_SEVERITY_THRESHOLD: medium }
           sandbox: { REVIEW_FINDING_SEVERITY_THRESHOLD: medium }

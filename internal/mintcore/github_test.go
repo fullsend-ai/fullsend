@@ -417,6 +417,7 @@ func TestIsOptionalRolePermission(t *testing.T) {
 		{"coder", "contents", "", false},
 		{"fix", "packages", "", true},
 		{"fix", "contents", "", false},
+		{"review", "statuses", "", true},
 		{"review", "contents", "read", true},
 		{"review", "contents", "", false},
 		{"review", "contents", "none", false},
@@ -724,6 +725,18 @@ func TestRolePermissionsForLevel_Prioritize(t *testing.T) {
 	assert.Equal(t, "write", perms["organization_projects"])
 	assert.Equal(t, "read", perms["metadata"])
 	assert.Len(t, perms, 4, "prioritize role should have exactly 4 permissions")
+}
+
+func TestReviewStatusToken(t *testing.T) {
+	requested, err := RolePermissionsForLevel("review", LevelStatus)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"metadata": "read", "statuses": "write"}, requested)
+	effective, dropped, err := effectiveInstallationPermissions("review", requested, map[string]string{"metadata": "read"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"metadata": "read"}, effective)
+	assert.Equal(t, []string{"statuses:write"}, dropped)
+	_, err = RolePermissionsForLevel("coder", LevelStatus)
+	require.Error(t, err)
 }
 
 func TestRolePermissionsForLevel_Review(t *testing.T) {

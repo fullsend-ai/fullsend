@@ -215,7 +215,12 @@ glob become a single download of `fullsend-summary-*` and a `jq` filter on
 
 ### 3. Act on the result
 
-Now add the follow-up that needs a write permission. Create
+This write example requires a shim triggered directly by `pull_request`.
+With the [current relay](../getting-started/repo-management.md#github-pr-jobs-in-actions)
+the shim runs on the default branch. Its SHA cannot authorize a PR job
+retry. The example skips those runs. The read-only example above still works.
+
+For a direct caller, create
 `.github/workflows/ci-rerun.yml` on the default branch:
 
 ```yaml
@@ -229,7 +234,7 @@ permissions: {}
 
 jobs:
   rerun:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       actions: write                 # read the run, download, re-run
@@ -342,14 +347,9 @@ What each guard does:
 - **`numbers`** drops any id that is not a number before it reaches a URL.
 - **The API lookup** confirms each id is a failed job in this repository, in
   the workflow named by `CI_WORKFLOW`, with a name listed in `CI_JOBS`.
-- **`HEAD_SHA`** comes from the event, not the agent. A job on any other
-  commit is skipped. For pull request events (`pull_request`, or
-  `pull_request_target` from a shim that has not been upgraded) the shim run's
-  `head_sha` is the pull request head, the same SHA a `pull_request` CI job
-  reports; the job's own `GITHUB_SHA` (the merge commit on `pull_request`, the
-  default branch on `pull_request_target`) is a different value. For comment and issue events it is the default branch, so the
-  follow-up skips those runs rather than guessing. The agent can only choose
-  among failed, allowlisted jobs on the commit it ran on.
+- **`HEAD_SHA`** comes from GitHub. The guard accepts only direct
+  `pull_request` runs, where that value identifies the PR head. Never
+  substitute a SHA supplied by the agent for this check.
 - **`run_attempt`** bounds repeats without any bookkeeping of your own.
 - **`--repo`** is required: the job has no checkout, so `gh` cannot infer the
   repository.
@@ -445,7 +445,7 @@ on:
 permissions: {}
 jobs:
   rerun:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
     permissions:
       actions: write
     uses: OWNER/AGENT-REPO/.github/workflows/rerun.yml@<commit-sha>
@@ -471,7 +471,7 @@ restricts which actions may run, the agent repository must be on the allowlist.
 | `Resource not accessible by integration` on re-run | Job lacks `actions: write` | Add it to the job's `permissions` |
 | `failed to determine base repo` | `gh` run without a checkout | Pass `--repo "$GITHUB_REPOSITORY"` |
 | Re-run refused | The target run is still in progress | Only completed runs can be re-run; wait or skip |
-| Re-run step runs but re-runs nothing | The agent run was triggered by a comment or issue event, so its head SHA is the default branch; or the job name is not in `CI_JOBS` | Expected for those runs; add the job name to `CI_JOBS` if it should be re-run |
+| Re-run step runs but re-runs nothing | The shim used a relay, comment or issue event, or the job name is missing from `CI_JOBS` | Expected for those runs; add the job name to `CI_JOBS` if it should be re-run |
 
 ## See also
 

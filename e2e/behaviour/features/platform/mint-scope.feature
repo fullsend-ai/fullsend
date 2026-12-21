@@ -2,8 +2,8 @@
 Feature: GitHub mint scope and workflow-host authorization
 
   Real GitHub Actions OIDC requests to the suite's mint (the preview
-  mint on dev, the stage mint on stage) for the fullsend-test roles at
-  the read and write levels. The mint must scope a same-repository
+  mint on dev, the stage mint on stage) for each role's read and write
+  levels and review's status level. The mint must scope a same-repository
   token to the calling repository only, refuse wildcard and other
   same-org repository scopes, and accept the request only when the
   workflow that calls it is hosted by an approved workflow host.
@@ -40,22 +40,23 @@ Feature: GitHub mint scope and workflow-host authorization
     And the mint probe responses carry Strict-Transport-Security "max-age=31536000"
 
     Examples:
-      | forge  | role       | repos      | level | workflow host | outcome      | target repo | selection |
-      | github | triage     | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | triage     | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | coder      | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | coder      | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | review     | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | review     | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | retro      | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | retro      | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | prioritize | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | prioritize | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | fullsend   | shim repo  | read  | approved      | minted       | shim repo   | selected  |
-      | github | fullsend   | shim repo  | write | approved      | minted       | shim repo   | selected  |
-      | github | triage     | *          | write | approved      | scope-denied | none        | none      |
-      | github | coder      | *          | read  | approved      | scope-denied | none        | none      |
-      | github | review     | other repo | write | approved      | scope-denied | none        | none      |
-      | github | retro      | other repo | read  | approved      | scope-denied | none        | none      |
-      | github | prioritize | shim repo  | write | unapproved    | host-denied  | none        | none      |
-      | github | fullsend   | shim repo  | read  | unapproved    | host-denied  | none        | none      |
+      | forge  | role       | repos      | level  | workflow host | outcome      | target repo | selection |
+      | github | triage     | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | triage     | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | coder      | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | coder      | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | review     | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | review     | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | review     | shim repo  | status | approved      | minted       | shim repo   | selected  |
+      | github | retro      | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | retro      | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | prioritize | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | prioritize | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | fullsend   | shim repo  | read   | approved      | minted       | shim repo   | selected  |
+      | github | fullsend   | shim repo  | write  | approved      | minted       | shim repo   | selected  |
+      | github | triage     | *          | write  | approved      | scope-denied | none        | none      |
+      | github | coder      | *          | read   | approved      | scope-denied | none        | none      |
+      | github | review     | other repo | write  | approved      | scope-denied | none        | none      |
+      | github | retro      | other repo | read   | approved      | scope-denied | none        | none      |
+      | github | prioritize | shim repo  | write  | unapproved    | host-denied  | none        | none      |
+      | github | fullsend   | shim repo  | read   | unapproved    | host-denied  | none        | none      |

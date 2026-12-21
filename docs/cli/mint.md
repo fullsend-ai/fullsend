@@ -421,3 +421,20 @@ fullsend mint token \
 - [Infrastructure reference](../guides/infrastructure/infrastructure-reference.md) — architecture details
 - [Operations](../guides/getting-started/operations.md) — standalone commands and IAM role breakdown
 - [CLI internals](../guides/dev/cli-internals.md) — command tree and implementation details
+
+## Review status tokens
+
+The review App can issue a `status` token for the calling repository only.
+The token grants metadata read access and commit status write access.
+The mint first applies its normal repository and workflow host checks.
+It then requires `.github/workflows/reusable-dispatch.yml` on
+`refs/heads/main` or at an exact ref the mint operator approved.
+
+For a pinned release, set `REVIEW_STATUS_WORKFLOW_REFS` in the mint
+environment to a comma-separated list of full `job_workflow_ref` values.
+For example, replace `<SHA>` in
+`fullsend-ai/fullsend/.github/workflows/reusable-dispatch.yml@<SHA>`
+with the reviewed commit. Include both pins during a gradual upgrade.
+Wildcards do not grant access. Restrict write access to trusted branches.
+Verify the [review status](../guides/user/customizing-agents.md#publish-a-review-status-on-github)
+on a test PR before changing repository rules.

@@ -1090,8 +1090,8 @@ how the repository was set up:
 
 Private and internal repositories are not blocked, and a shim that is not
 upgraded keeps working there (the warning appears only in public
-repositories). Any upgrade to a fullsend version with the new shim installs
-the same `pull_request` shim, with the effects below. After the upgrade:
+repositories). Current releases install a [PR event workflow](#github-pr-jobs-in-actions)
+alongside the default-branch shim. After the upgrade:
 
 - **Same-repo PRs** are reviewed automatically, as before, except while the
   PR has a merge conflict: GitHub does not run `pull_request` workflows until
@@ -1118,12 +1118,57 @@ Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
 
-The reusable dispatch workflow controls draft review for both `pull_request`
-and legacy `pull_request_target` events. Once the workflow pin includes the
-draft gate, opening or pushing to a same-repo draft does not start a review
-by default, even if the shim still uses `pull_request_target`. To start a
-review, mark the PR ready, add `fs:review:ready`, or comment `/fs-review`.
+By default, opening or pushing to a same-repository draft does not start
+a review. This applies to relayed events and older shims that still use
+`pull_request` or `pull_request_target` directly. To start a review, mark
+the PR ready, add `fs:review:ready`, or comment `/fs-review`.
 The fix agent's pushes can still trigger re-review on a draft.
+
+### GitHub PR jobs in Actions
+
+On a pull request, **Fullsend PR event** reports whether GitHub ran the
+event workflow. It can pass before a review starts. Open **Actions → fullsend**
+for the routing and agent jobs. GitHub attaches those jobs to the default
+branch commit, so several PRs can add runs to the same commit.
+
+Before upgrading a repository that requires an existing Fullsend job, arrange
+a replacement merge rule. The old job name will stop reporting on PRs.
+Keep any independent review requirements in place during the transition.
+
+1. Upgrade the mint, CLI, composite action and reusable dispatch workflow
+   first. Keep direct PR triggers during the trial. [Enable the review
+   status](../user/customizing-agents.md#publish-a-review-status-on-github)
+   and test `gate` with the expected App. The default is `off`. If you switch
+   triggers first, the event job can be the only Fullsend result on a PR.
+   Never require **Fullsend PR event**. Leave the review status optional
+   on repositories with merge queues.
+2. After the trial, upgrade `fullsend.yaml` and `fullsend-fork-pr.yaml`
+   together. Review the upgrade PR explicitly with `/fs-review`. The old
+   default-branch listener only recognizes forks. Allow GitHub-hosted
+   runners, Actions artifacts and the pinned upload and download actions.
+   A missing or expired artifact stops dispatch.
+3. Update follow-up workflows that use the run's `head_sha`. For a relayed
+   event it identifies the default branch commit. Check the PR head separately
+   before acting on a result.
+
+The relay checks out the verified PR base for repository policy, configuration
+and OWNERS. It trusts the default branch. For additional branches, set
+the Actions variable `FULLSEND_TRUSTED_PR_BASES` to their exact names, one
+per line. Only include branches you trust to supply code to a privileged
+workflow. A same-repository relay to an unlisted branch stops before dispatch.
+
+Review concurrency includes the head commit. A delayed event for the old
+head cannot cancel a newer head's review. Both runs can use runner time.
+The old result stays on the old commit.
+
+For same-repository PRs the event job saves the PR number, action and any
+label name or review ID for one day. A read-only job checks these against
+GitHub before dispatch. For a label addition, the latest application must
+match the triggering actor and fall within the minute before GitHub created
+the run. Delayed or ambiguous additions can be skipped. If the PR has moved,
+the old event is ignored.
+Re-run the original **Fullsend PR event** job to regenerate expired data,
+or comment `/fs-review` for a fresh review. Forks use the API-only path below.
 
 ### Fork pull requests
 
@@ -1135,9 +1180,8 @@ same install run; `fullsend repos uninstall` removes it.
 What it does:
 
 1. A fork PR is opened, pushed to, marked ready for review, or closed.
-   GitHub runs `fullsend-fork-pr.yaml` for
-   the event. It has no permissions and no secrets and does nothing. It
-   always runs on a GitHub-hosted runner (`ubuntu-latest`), never on your
+   GitHub runs `fullsend-fork-pr.yaml` without repository permissions or
+   secrets. For forks it sends no data. It always uses a GitHub-hosted runner (`ubuntu-latest`), never on your
    configured runner, because the fork controls the copy that runs. If your
    organization disables GitHub-hosted runners, fork PRs need `/fs-review`.
 2. When that run finishes, GitHub starts the shim (`fullsend.yaml`) from the

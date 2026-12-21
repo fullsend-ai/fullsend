@@ -18,14 +18,7 @@ type shimTriggers struct {
 	} `yaml:"on"`
 }
 
-// sameRepoGuard is the job if: clause, as github/gh-aw compiles it for
-// pull_request, that skips fork PRs (#9221).
-const sameRepoGuard = "github.event.pull_request.head.repo.id == github.repository_id"
-
-// TestShimPullRequestTrigger checks that the per-repo shim (and fullsend's own
-// copy of it) triggers on pull_request, never pull_request_target, which
-// GitHub blocks by default in public repositories from 2026-12-02 (#9221),
-// and that the dispatch job skips fork PRs.
+// Only the permissionless relay can attach a job to a PR.
 func TestShimPullRequestTrigger(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -42,19 +35,11 @@ func TestShimPullRequestTrigger(t *testing.T) {
 			require.NoError(t, yaml.Unmarshal(content, &triggers))
 			assert.NotContains(t, triggers.On, "pull_request_target",
 				"the shim must not trigger on pull_request_target")
-			require.Contains(t, triggers.On, "pull_request")
-			assert.ElementsMatch(t,
-				[]string{"opened", "synchronize", "ready_for_review", "closed", "labeled", "unlabeled"},
-				triggers.On["pull_request"].Types)
-
-			var wf callerWorkflow
-			require.NoError(t, yaml.Unmarshal(content, &wf))
-			dispatch, ok := wf.Jobs["dispatch"]
-			require.True(t, ok, "dispatch job not found")
-			assert.Contains(t, dispatch.If,
-				"(github.event_name != 'pull_request'\n || "+sameRepoGuard+")",
-				"the dispatch job must skip fork PRs on pull_request")
-			assert.NotContains(t, dispatch.If, "pull_request_target")
+			assert.NotContains(t, triggers.On, "pull_request")
+			assert.NotContains(t, triggers.On, "pull_request_review")
+			require.Contains(t, triggers.On, "workflow_run")
+			require.Contains(t, triggers.On, "issue_comment")
+			require.Contains(t, triggers.On, "issues")
 		})
 	}
 }
@@ -119,7 +104,20 @@ func TestEveryCheckoutHasTrustedRef(t *testing.T) {
 						assert.Equal(t, "${{ "+trustedWorkflowSHA+" }}", ref, where)
 					case ref == "${{ steps.context.outputs.head_ref }}":
 						assert.Equal(t, "fix", job, "%s: only the fix job checks out the PR head", where)
+					case job == "pr-relay" && repo == "":
+						assert.Equal(t, "${{ github.sha }}", ref, where)
+						assert.Equal(t, "false", with["persist-credentials"], where)
 					case repo == "":
+						if strings.HasSuffix(file, "reusable-dispatch.yml") {
+							dep := "route"
+							switch job {
+							case "route", "harness-dispatch":
+								dep = "pr-relay"
+							case "harness-run":
+								dep = "harness-dispatch"
+							}
+							assert.True(t, strings.HasPrefix(ref, "${{ needs."+dep+".outputs.base_sha || ("), where)
+						}
 						assert.Regexp(t, `github\.event_name == 'pull_request'[ )]`, ref, where)
 						assert.Contains(t, ref, "github.event_name == 'pull_request_target'", where)
 						assert.True(t, strings.HasSuffix(ref, "&& github.event.pull_request.base.sha || github.sha }}"), "%s: %s", where, ref)

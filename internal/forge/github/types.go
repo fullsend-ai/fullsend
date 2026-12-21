@@ -7,6 +7,7 @@ type AppPermissions struct {
 	Actions                    string `json:"actions,omitempty"`
 	Issues                     string `json:"issues,omitempty"`
 	PullRequests               string `json:"pull_requests,omitempty"`
+	Statuses                   string `json:"statuses,omitempty"`
 	Checks                     string `json:"checks,omitempty"`
 	Contents                   string `json:"contents,omitempty"`
 	Variables                  string `json:"actions_variables,omitempty"`
@@ -107,6 +108,7 @@ func AgentAppConfig(org, role, appSet string) AppConfig {
 		base.Description = fmt.Sprintf("Fullsend review agent for %s", org)
 		base.Permissions = AppPermissions{
 			PullRequests: "write",
+			Statuses:     "write",
 			// write is required to resolve review threads (#9992).
 			Contents: "write",
 			Checks:   "read",

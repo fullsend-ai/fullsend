@@ -38,7 +38,7 @@ A re-run with no flags is the supported way to upgrade a single repository that 
 
 | Change | When it takes effect |
 |---|---|
-| Managed workflow files, including the shim trigger (`pull_request_target` → `pull_request`) and the workflow pins (moved to the CLI's release, or to `--fullsend-ref`) | In one setup PR, when you merge it |
+| Managed workflow files, including the [PR event workflow and default-branch shim](../guides/getting-started/repo-management.md#github-pr-jobs-in-actions) and the workflow pins (moved to the CLI's release, or to `--fullsend-ref`) | In one setup PR, when you merge it |
 | Repository variables and secrets, resolved from the repository's configuration (`.fullsend/config.yaml` over `config.base.yaml` over compiled defaults) | When the command runs, before the PR is merged |
 | Vendored assets, when the re-run has no `--vendor` | Deleted by a separate commit on the default branch when the command runs |
 
@@ -53,7 +53,7 @@ Run with `--dry-run` first: it lists the files it would commit, the variable val
 **When to add flags:**
 - **`--vendor`:** pass it again if the install is vendored, or the re-run deletes the vendored assets.
 - **`--config` (and `--config-hash`):** pass them again to refresh `config.base.yaml` from the preset.
-- **`--fullsend-ref`:** pass it only with a ref at or after the release that installs the `pull_request` shim. An older ref pins the new shim to a reusable workflow that predates it. Without the flag the pins move to the CLI's release.
+- **`--fullsend-ref`:** use a ref that supports `resolve-pr-relay` and same-repository `workflow_run` dispatch. Older reusable workflows cannot receive these PR events. Without the flag the pins move to the CLI's release.
 - **A value set only as a repository variable,** such as `FULLSEND_MINT_URL` or `FULLSEND_GCP_REGION`, goes back to the configuration value or the default. Put it in `config.yaml`, or pass its flag (`--mint-url`, `--inference-region`).
 - **A config flag** (`--runtime`, `--agents`, `--mint-url`, `--inference-*`) changes that key on the existing `config.yaml` and keeps the rest. The file is re-serialized, so its comments are lost.
 

@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -36,19 +37,20 @@ var reconcileNewJiraTrackerClient = newJiraTrackerClientFromConn
 
 func newReconcileStatusCmd() *cobra.Command {
 	var (
-		repo        string
-		number      int
-		runID       string
-		runURL      string
-		sha         string
-		reason      string
-		mintURL     string
-		role        string
-		forgeFlag   string
-		fullsendDir string
-		jobStatus   string
-		wasSkipped  bool
-		reviewRun   bool
+		repo            string
+		number          int
+		runID           string
+		runURL          string
+		sha             string
+		reason          string
+		mintURL         string
+		role            string
+		forgeFlag       string
+		fullsendDir     string
+		jobStatus       string
+		wasSkipped      bool
+		reviewRun       bool
+		reviewStatusSHA string
 	)
 
 	cmd := &cobra.Command{
@@ -153,6 +155,20 @@ finalized, this is a no-op.`,
 						return gitlabErr
 					}
 				} else {
+					// Only the head output from an opted-in run can identify a
+					// pending status. --sha may be a merge or default-branch SHA.
+					if reviewRun && role == "review" && hexSHARe.MatchString(reviewStatusSHA) && runURL != "" {
+						endpoint, _ := resolveMintURL(mintURL, orgCfg, os.Getenv)
+						priorID, _ := strconv.ParseInt(os.Getenv("FULLSEND_REVIEW_PRIOR_SUCCESS_ID"), 10, 64)
+						s := reviewStatus{
+							owner: owner, repo: repoName, sha: reviewStatusSHA, target: reviewStatusTarget(runURL),
+							mintURL: endpoint, startFailed: true, priorSuccessID: priorID,
+							claim: os.Getenv("FULLSEND_REVIEW_CLAIM"),
+						}
+						if err := s.publish(cmd.Context(), s.status(forge.StatusError, "Review interrupted. Check the latest PR head before retrying.")); err != nil {
+							fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: could not reconcile fullsend/review: %v\n", err)
+						}
+					}
 					var githubErr error
 					statusForgeClient, githubErr = reconcileGitHubClient(cmd, mintURL, role, repoName, orgCfg)
 					if githubErr != nil {
@@ -201,6 +217,7 @@ finalized, this is a no-op.`,
 	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", "", "path to fullsend config directory (used to detect completion mode, resolve a layered mint_url, and read normalized event for tracker routing)")
 	cmd.Flags().StringVar(&jobStatus, "job-status", "", "job outcome from the CI runner (e.g. success, failure, cancelled)")
 	cmd.Flags().BoolVar(&wasSkipped, "was-skipped", false, "whether the pre-script decided to skip the run (forces synthesis under on_failure even when --job-status is success)")
+	cmd.Flags().StringVar(&reviewStatusSHA, "review-status-sha", "", "PR head recorded by a run that started a review commit status")
 	cmd.Flags().BoolVar(&reviewRun, "review-run", false, "whether this is the built-in GitHub review agent (enables GitHub-specific cancellation guidance)")
 	_ = cmd.MarkFlagRequired("run-id")
 
