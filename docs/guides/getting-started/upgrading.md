@@ -111,6 +111,16 @@ v0.55.0. On an older CLI, download the release from
 
 ### 4. Preview the change
 
+Choose the route first. `fullsend github setup` updates the main GitHub
+scaffold, such as the shim and the workflow pins. It does not update an
+existing `.github/workflows/fullsend-poll-jira.yml`, so a successful run does
+not show that the Jira polling workflow was upgraded. For a coordinated
+upgrade of managed Jira polling and agent workflows, use the manifest-managed
+`repos install` route. A manifest can declare a single repository. A
+repository that a manifest already manages keeps using that route. To move a
+repository that you set up with `github setup` onto it, follow
+[Migrating to manifest-driven `repos install`](migrating-from-github-setup.md).
+
 Preview before you change anything. Both commands below write nothing.
 
 For a repository declared in a `repos.yaml` manifest, check
@@ -137,6 +147,15 @@ For a single repository set up with `fullsend github setup` and no manifest:
 fullsend github setup "$OWNER/$REPO" --dry-run
 ```
 
+This route does not upgrade `.github/workflows/fullsend-poll-jira.yml`. If the
+repository polls Jira, the preview and the setup pull request leave that file
+as it is. Upgrade the Jira polling workflow through the manifest route, or
+check the file yourself. `repos install` changes the file only when it
+carries the `# fullsend-component: jira-poll` marker. It reports a file
+without the marker and leaves it untouched, and it does not adopt or
+overwrite a Jira workflow that you own or customized. See
+[Jira Integration](../user/jira-integration.md).
+
 Check the files, variables and secrets that the preview lists. The re-run of
 `github setup` writes repository variables and secrets as soon as it runs,
 before you merge its pull request. Read
@@ -156,6 +175,11 @@ Single repository:
 ```bash
 fullsend github setup "$OWNER/$REPO"
 ```
+
+A successful `github setup` does not establish that an existing
+`.github/workflows/fullsend-poll-jira.yml` was upgraded. Check that file's
+`uses:` refs yourself, or move the repository to a manifest and use
+`repos install`.
 
 Both commands open a pull request (a merge request on GitLab) in each
 repository. The repository keeps the old workflows until you merge it.

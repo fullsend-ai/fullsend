@@ -127,6 +127,8 @@ an upgrade.
 
 Use this route for a repository set up with `fullsend github setup` and not declared in a `repos.yaml` manifest. `fullsend repos install` needs a manifest; manifest repositories follow [Upgrading manifest-managed repositories](#upgrading-manifest-managed-repositories) below.
 
+`github setup` updates the main GitHub scaffold, but it does not update an existing `.github/workflows/fullsend-poll-jira.yml`. A successful run does not show that the Jira polling workflow was upgraded. For a coordinated upgrade of managed Jira polling and agent workflows, use [Upgrading manifest-managed repositories](#upgrading-manifest-managed-repositories): a manifest can declare a single repository, and a repository that a manifest already manages keeps using that route. To move a standalone installation onto a manifest, follow [Migrating to manifest-driven `repos install`](migrating-from-github-setup.md). `repos install` does not adopt or overwrite a Jira workflow that you own or customized: it changes the file only when it carries the `# fullsend-component: jira-poll` marker, and it reports and skips a file without one.
+
 **You need:** admin access to the repository, and GitHub CLI authentication (`gh auth login`, or `GH_TOKEN` set) with the `repo` and `workflow` scopes.
 
 1. Upgrade the CLI:
@@ -150,6 +152,8 @@ Use this route for a repository set up with `fullsend github setup` and not decl
    ```
 
 4. Review and merge the setup PR it prints. The default branch keeps the old shim until you merge.
+
+   If the repository polls Jira, this PR does not change `.github/workflows/fullsend-poll-jira.yml`; see the note above this list.
 
 **What success looks like.** Output from upgrading a v0.56.1 install (shortened, repository name replaced):
 
