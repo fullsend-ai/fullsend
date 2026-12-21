@@ -65,9 +65,11 @@ def test_mint_deploy_app_ids_match_roles() -> None:
         assert deploy_step["env"][env_var] == f"${{{{ vars.{env_var} }}}}"
 
     guard_start = run.index("for app_id_var in")
-    guard_end = run.index("; do", guard_start)
+    guard_end = run.index("\ndone", guard_start)
     guard_block = run[guard_start:guard_end]
     assert re.findall(r"FULLSEND_[A-Z0-9_]+_APP_ID", guard_block) == expected_vars
+    assert 'echo "::error::Required environment variable ${app_id_var} is empty"' in guard_block
+    assert "exit 1" in guard_block
 
 
 def test_trigger_parser_reads_on_keys(tmp_path: Path) -> None:

@@ -508,13 +508,17 @@ func lookupAppIDOnce(ctx context.Context, slug, token string) (int, *appIDRateLi
 // verifyPEMMatchesApp confirms a PEM private key belongs to the given GitHub
 // App by generating a JWT and calling GET /app with it. Returns nil on success.
 func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug string) error {
-	return verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug, false)
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, false)
 }
 
 // verifyPEMMatchesAppWithExpectedSlug verifies the PEM's GitHub App identity.
 // Directly supplied IDs also require the response slug to match the role's
 // expected slug because they bypass the preceding GET /apps/{slug} lookup.
-func verifyPEMMatchesAppWithExpectedSlug(ctx context.Context, pemData []byte, appID int, slug string, checkSlug bool) error {
+func verifyPEMMatchesAppWithExpectedSlug(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, true)
+}
+
+func verifyPEMMatchesAppIdentity(ctx context.Context, pemData []byte, appID int, slug string, checkSlug bool) error {
 	block, _ := pem.Decode(pemData)
 	if block == nil {
 		return fmt.Errorf("failed to decode PEM block")
@@ -685,8 +689,14 @@ func loadAppSetPEMs(ctx context.Context, options mintPEMOptions) (map[string][]b
 			}
 		}
 
-		if err := verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug, ok); err != nil {
-			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, err)
+		var verifyErr error
+		if ok {
+			verifyErr = verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug)
+		} else {
+			verifyErr = verifyPEMMatchesApp(ctx, pemData, appID, slug)
+		}
+		if verifyErr != nil {
+			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, verifyErr)
 		}
 
 		agentPEMs[role] = pemData

@@ -554,6 +554,18 @@ func TestProvisioner_ReconcileExistingMintRoleAppIDs(t *testing.T) {
 		assert.Contains(t, err.Error(), "reading traffic-serving env vars")
 	})
 
+	t.Run("unchanged configuration does not update the service", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.trafficEnvVars = map[string]string{
+			"ROLE_APP_IDS":  `{"coder":"12345"}`,
+			"ALLOWED_ROLES": "coder",
+		}
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		require.NoError(t, p.reconcileExistingMintRoleAppIDs(context.Background()))
+		assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
+	})
+
 	t.Run("malformed existing App IDs", func(t *testing.T) {
 		fake := newFakeGCFClient()
 		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": "not-json"}
@@ -4030,6 +4042,18 @@ func TestDiscoverMint_TrafficReadFailureDoesNotUseStaleMetadata(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, d)
 	assert.Contains(t, err.Error(), "permission denied")
+}
+
+func TestReadTrafficServingEnvVars_ConfirmedAbsenceWithoutFallbackFailsClosed(t *testing.T) {
+	fake := newFakeGCFClient()
+	fake.errs["GetServiceTrafficEnvVars"] = ErrCloudRunServiceNotFound
+	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
+
+	envVars, err := p.readTrafficServingEnvVars(context.Background(), nil)
+	require.Error(t, err)
+	assert.Nil(t, envVars)
+	assert.ErrorIs(t, err, ErrCloudRunServiceNotFound)
+	assert.Contains(t, err.Error(), "no last-known environment is available")
 }
 
 func TestDiscoverMint_EmptyTrafficEnvFailsClosed(t *testing.T) {
