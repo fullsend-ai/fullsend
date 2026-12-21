@@ -1179,6 +1179,7 @@ func TestPinAgentURL_UnresolvedSlashRefErrors(t *testing.T) {
 }
 
 func TestResolveBranchAndPath(t *testing.T) {
+	tagSHA := "87a43fcb849546b267a619434ca19dedde8df476"
 	sha := "c9c8c7c6c5c4c3c2c1c0b9b8b7b6b5b4b3b2b1b0"
 
 	tests := []struct {
@@ -1229,7 +1230,7 @@ func TestResolveBranchAndPath(t *testing.T) {
 			tags:       []string{"v1.0.0"},
 			ref:        "v1.0.0",
 			path:       "harness/agent.yaml",
-			wantBranch: "v1.0.0",
+			wantBranch: "tag:v1.0.0",
 			wantPath:   "harness/agent.yaml",
 		},
 		{
@@ -1237,7 +1238,7 @@ func TestResolveBranchAndPath(t *testing.T) {
 			tags:       []string{"release/v1"},
 			ref:        "release",
 			path:       "v1/agent.yaml",
-			wantBranch: "release/v1",
+			wantBranch: "tag:release/v1",
 			wantPath:   "agent.yaml",
 		},
 		{
@@ -1281,7 +1282,7 @@ func TestResolveBranchAndPath(t *testing.T) {
 				client.BranchRefs["org/repo/"+b] = sha
 			}
 			for _, tag := range tt.tags {
-				client.Refs["org/repo/tags/"+tag] = sha
+				client.Refs["org/repo/tags/"+tag] = tagSHA
 			}
 
 			branch, path, gotSHA, err := resolveBranchAndPath(context.Background(), client, "org", "repo", tt.ref, tt.path)
@@ -1293,7 +1294,11 @@ func TestResolveBranchAndPath(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantPath, path)
-			assert.Equal(t, sha, gotSHA)
+			if strings.HasPrefix(tt.wantBranch, "tag:") {
+				assert.Equal(t, tagSHA, gotSHA)
+			} else {
+				assert.Equal(t, sha, gotSHA)
+			}
 		})
 	}
 }
@@ -1332,11 +1337,13 @@ func TestResolveNamedRef(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, branchSHA, got, "branch takes precedence over a tag of the same name")
 
-	got, err = resolveNamedRef(context.Background(), client, "org", "repo", "v1.0.0")
+	got, err = resolveNamedRef(context.Background(), client, "org", "repo", "tag:main")
 	require.NoError(t, err)
 	assert.Equal(t, tagSHA, got)
 
-	_, err = resolveNamedRef(context.Background(), client, "org", "repo", "missing")
+	// A deleted tag must not fall back to the branch that now owns its name.
+	delete(client.Refs, "org/repo/tags/main")
+	_, err = resolveNamedRef(context.Background(), client, "org", "repo", "tag:main")
 	require.Error(t, err)
 	assert.True(t, forge.IsNotFound(err))
 
@@ -1437,14 +1444,14 @@ func TestRunAgentUpdate_UsesStoredTagRef(t *testing.T) {
 	oldHash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	writePerRepoConfig(t, dir, `agents:
   - source: "https://raw.githubusercontent.com/org/repo/`+testCommitSHA+`/harness/triage.yaml#sha256=`+oldHash+`"
-    ref: v1.0.0
+    ref: tag:v1.0.0
 allowed_remote_resources:
   - "https://raw.githubusercontent.com/org/repo/"
 `)
 
 	client := forge.NewFakeClient()
-	// No default branch configured: if the stored tag were ignored or
-	// treated as a missing branch, resolution would fail.
+	// A branch created after adoption must not shadow the stored tag.
+	client.BranchRefs["org/repo/v1.0.0"] = testCommitSHA
 	client.Refs["org/repo/tags/v1.0.0"] = tagSHA
 
 	var buf strings.Builder
@@ -1454,7 +1461,7 @@ allowed_remote_resources:
 	// was resolved to its commit.
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fetching content")
-	assert.Contains(t, buf.String(), "org/repo@v1.0.0")
+	assert.Contains(t, buf.String(), "org/repo@tag:v1.0.0")
 	assert.Contains(t, buf.String(), "Resolved to "+tagSHA[:12])
 }
 
@@ -1469,6 +1476,7 @@ allowed_remote_resources:
 `)
 
 	client := forge.NewFakeClient()
+	client.Refs["org/repo/tags/gone"] = testCommitSHA
 	client.Repos = []forge.Repository{{FullName: "org/repo", DefaultBranch: "main"}}
 	client.BranchRefs["org/repo/main"] = "e1e2e3e4e5e6e7e8e9e0f1f2f3f4f5f6f7f8f9f0"
 
@@ -1476,7 +1484,7 @@ allowed_remote_resources:
 	err := runAgentUpdate(context.Background(), "triage", "", dir, client, printer)
 	require.Error(t, err)
 	assert.True(t, forge.IsNotFound(err), "expected not-found error, got %v", err)
-	assert.Contains(t, err.Error(), "tags/gone")
+	assert.Contains(t, err.Error(), "heads/gone")
 }
 
 func TestRunAgentUpdate_FallsBackToDefaultBranchWhenNoRef(t *testing.T) {
@@ -1718,7 +1726,7 @@ allowed_remote_resources:
 	printer := ui.New(os.Stdout)
 	err := runAgentUpdate(context.Background(), "lint", "", dir, client, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "resolving branch ref")
+	assert.Contains(t, err.Error(), "resolving ref")
 }
 
 func TestRunAgentUpdate_InvalidResolvedSHAUpdate(t *testing.T) {

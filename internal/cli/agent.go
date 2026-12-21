@@ -789,7 +789,7 @@ func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, 
 			newSHA, err = forgeClient.GetBranchRef(ctx, info.Owner, info.Repo, branch)
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("resolving branch ref: %w", err)
+			return "", "", fmt.Errorf("resolving ref %q: %w", branch, err)
 		}
 		if !commitSHAPattern.MatchString(newSHA) {
 			return "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", newSHA)
@@ -1014,8 +1014,8 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 			return "", "", fmt.Errorf("resolving ref %q: %w", ref, resolveErr)
 		}
 		originalRef = ref
-		if ref != info.Ref {
-			printer.StepInfo(fmt.Sprintf("Using ref %q", ref))
+		if name := strings.TrimPrefix(ref, storedTagPrefix); name != info.Ref {
+			printer.StepInfo(fmt.Sprintf("Using ref %q", name))
 			info.Path = refPath
 		}
 		if !commitSHAPattern.MatchString(resolvedSHA) {
@@ -1046,6 +1046,10 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 	return pinnedURL + "#sha256=" + hash, originalRef, nil
 }
 
+// A colon cannot occur in a Git ref. The prefix distinguishes tags from
+// every existing branch name, including branches named "refs/tags/...".
+const storedTagPrefix = "tag:"
+
 // resolveBranchAndPath resolves the branch or tag named by a forge URL to a
 // commit SHA. Ref names may contain "/", which makes URLs such as
 // .../blob/user/feature/dir/agent.yaml ambiguous: URL parsing takes only the
@@ -1059,7 +1063,8 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 // resolve exactly as they would without tag support even when a tag shares
 // a prefix with a slash-containing branch name.
 //
-// It returns the matched ref, the remaining path, and the resolved SHA.
+// It returns the ref to store (a bare branch name or tag:<name>), the
+// remaining path, and the resolved SHA.
 // On error, matched is the last candidate tried.
 func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, repo, ref, repoPath string) (matched, path, sha string, err error) {
 	resolveBranch := func(name string) (string, error) {
@@ -1072,7 +1077,11 @@ func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, 
 	if err == nil || !forge.IsNotFound(err) {
 		return matched, path, sha, err
 	}
-	return probeRefCandidates(resolveTag, ref, repoPath)
+	matched, path, sha, err = probeRefCandidates(resolveTag, ref, repoPath)
+	if err == nil {
+		matched = storedTagPrefix + matched
+	}
+	return matched, path, sha, err
 }
 
 // probeRefCandidates tries ref, then ref extended by successive leading
@@ -1097,17 +1106,13 @@ func probeRefCandidates(resolve func(string) (string, error), ref, repoPath stri
 	}
 }
 
-// resolveNamedRef resolves a ref name that may be either a branch or a tag
-// to a commit SHA. Branches take precedence over tags of the same name.
-// Annotated tags are dereferenced to their commit by forge.Client.GetRef.
-// A not-found error is returned only when the name matches neither a branch
-// nor a tag; any other error stops resolution immediately.
+// resolveNamedRef looks up only the namespace selected by agent add.
+// A new branch must not shadow a stored tag, or vice versa.
 func resolveNamedRef(ctx context.Context, forgeClient forge.Client, owner, repo, ref string) (string, error) {
-	sha, err := forgeClient.GetBranchRef(ctx, owner, repo, ref)
-	if err == nil || !forge.IsNotFound(err) {
-		return sha, err
+	if tag, ok := strings.CutPrefix(ref, storedTagPrefix); ok {
+		return forgeClient.GetRef(ctx, owner, repo, "tags/"+tag)
 	}
-	return forgeClient.GetRef(ctx, owner, repo, "tags/"+ref)
+	return forgeClient.GetBranchRef(ctx, owner, repo, ref)
 }
 
 // parseAgentSourceURL parses an agent source URL. githubURL is the configured

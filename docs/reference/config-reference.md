@@ -286,8 +286,9 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   (e.g., `triage.yaml` → `triage`). Must start with an alphanumeric character
   and contain only `[a-zA-Z0-9_-]`.
 - **`ref`** — Branch or tag resolved when the agent was adopted via
-  `fullsend agent add`. When present, `fullsend agent update` re-resolves
-  against this ref. Empty for SHA-pinned or legacy entries.
+  `fullsend agent add`. A branch uses its name (`ref: main`). A tag uses
+  `tag:<name>` (`ref: tag:v1.0.0`). `fullsend agent update` resolves only
+  that branch or tag. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
   parent-layer agent by name. The Jira poller evaluates the enabled,
