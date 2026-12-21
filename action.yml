@@ -1,7 +1,8 @@
 name: Fullsend
 description: >-
   Install fullsend-cli, create ${GITHUB_WORKSPACE}/output, invoke fullsend run with --output-dir
-  pointing at that directory, then upload it with actions/upload-artifact. The run resolves the
+  pointing at that directory, then upload the copy that config.yaml's artifacts setting allows
+  with actions/upload-artifact. The run resolves the
   selected agent's inference provider and prepares GCP credentials only for Vertex.
 
 branding:
@@ -24,6 +25,13 @@ inputs:
   fullsend-dir:
     description: Path to fullsend config directory (default GITHUB_WORKSPACE).
     default: ""
+  check-default-branch-kill-switch:
+    description: >-
+      Also stop when kill_switch is on in .fullsend/ on the default branch of
+      the workflow's repository (github_token needs contents read). A failed
+      read stops the run too. Takes 'true' or 'false' (empty means 'false');
+      any other value fails the step.
+    default: 'false'
   target-repo:
     description: Path to target repo checkout (default GITHUB_WORKSPACE/target-repo).
     default: ""
@@ -40,6 +48,26 @@ inputs:
   status-number:
     description: Issue/PR number for status comments (optional).
     default: ""
+  failure-repo:
+    description: Repository (owner/repo) for startup-failure comments (optional).
+    default: ""
+  failure-number:
+    description: Issue/PR number for startup-failure comments (optional).
+    default: ""
+  failure-trusted-bots:
+    description: Comma-separated custom app-set prefixes used to derive trusted startup-failure bot identities (optional).
+    default: ""
+  failure-token:
+    description: >-
+      Optional token used only for startup-failure reporting. Keep github_token
+      as the workflow token so installation, cloning, provider credentials, and
+      fullsend run do not receive a reporting-only App token.
+    default: ""
+  source-system:
+    description: >-
+      Originating tracker for the event (github, gitlab, or jira). GitHub
+      startup-failure comments are not posted for non-GitHub-originated events.
+    default: github
   status-comment-id:
     description: >-
       ID of the comment that triggered this run via a slash command
@@ -59,6 +87,13 @@ inputs:
       wrapper. Takes precedence over native pull_request and
       workflow_dispatch event extraction.
     default: ""
+  artifact-name:
+    description: >-
+      Optional exact artifact name. When set, it overrides the default
+      fullsend-<agent> name. Callers that run the same agent more than once
+      in a workflow run (for example a matrix) can use it to give each upload
+      a unique name.
+    default: ""
   gcp_wif_provider:
     description: Workload Identity Federation provider resource name, used only when the selected agent resolves to Vertex inference.
     required: false
@@ -75,6 +110,43 @@ inputs:
       Only the Stage runner secrets step reads it: that step writes it to a
       mode 0600 file, and Run fullsend receives the file path, never the
       value (ADR 0136).
+    required: false
+    default: ""
+  jira-token:
+    description: >-
+      Scoped Jira API token for status notifications and Jira-consuming agent
+      runs. The Run fullsend and orphaned-status finalizer steps receive it as
+      FULLSEND_JIRA_TOKEN. Host-side scripts receive it only when a harness
+      declares it in env.runner; sandbox and provider expansion sites deny it.
+      It is separate from runner_secrets and remains in the fullsend run
+      process environment.
+    required: false
+    default: ""
+  jira-email:
+    description: >-
+      Optional Jira account email. When set, it selects bot-user Basic auth;
+      when absent, the token uses service-account Bearer auth. The Run fullsend
+      and orphaned-status finalizer steps receive it only when set. Host-side
+      scripts receive it only when the harness declares it in env.runner.
+    required: false
+    default: ""
+  jira-client-id:
+    description: >-
+      Optional OAuth 2.0 client ID of an Atlassian service account, used with
+      jira-client-secret instead of jira-token. The Run fullsend and
+      orphaned-status finalizer steps receive it as FULLSEND_JIRA_CLIENT_ID only
+      when set. Host-side scripts receive it only when a harness declares it in
+      env.runner; sandbox and provider expansion sites deny it.
+    required: false
+    default: ""
+  jira-client-secret:
+    description: >-
+      Optional OAuth 2.0 client secret of an Atlassian service account, used
+      with jira-client-id instead of jira-token. fullsend exchanges the client
+      credentials for short-lived access tokens. The Run fullsend and
+      orphaned-status finalizer steps receive it as FULLSEND_JIRA_CLIENT_SECRET
+      only when set. Host-side scripts receive it only when a harness declares
+      it in env.runner; sandbox and provider expansion sites deny it.
     required: false
     default: ""
 
@@ -100,8 +172,13 @@ runs:
       env:
         VERSION: ${{ inputs.version }}
         GH_TOKEN: ${{ inputs.github_token }}
+        # REST API of the host this job runs against (api.github.com on
+        # github.com). github_token is issued by that host, so it must not be
+        # sent anywhere else.
+        API_URL: ${{ github.api_url }}
       run: |
         set -euo pipefail
+        API_URL="${API_URL%/}"
 
         # retry_curl: retry a curl command up to MAX_ATTEMPTS times with exponential backoff.
         # Usage: retry_curl [curl args...]
@@ -149,9 +226,9 @@ runs:
           TAG="$(retry_curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/fullsend-ai/fullsend/releases/latest" | jq -r '.tag_name')"
+            "${API_URL}/repos/fullsend-ai/fullsend/releases/latest" | jq -r '.tag_name')"
           if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
-            echo "::error::Could not resolve latest release tag"
+            echo "::error::Could not resolve latest release tag from ${API_URL}/repos/fullsend-ai/fullsend"
             exit 1
           fi
           VERSION="${TAG}"
@@ -164,7 +241,7 @@ runs:
           commit_sha=$(retry_curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
+            "${API_URL}/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
             | jq -r '.object.sha // empty') || true
           if [[ -n "${commit_sha}" ]]; then
             echo "Dereferenced annotated tag object ${VERSION:0:12} to commit ${commit_sha:0:12}"
@@ -182,7 +259,7 @@ runs:
             resp=$(retry_curl -fsSL \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer ${GH_TOKEN}" \
-              "https://api.github.com/repos/fullsend-ai/fullsend/tags?per_page=100&page=${page}") \
+              "${API_URL}/repos/fullsend-ai/fullsend/tags?per_page=100&page=${page}") \
               || { echo "::warning::Tag lookup failed on page ${page}; skipping SHA-to-tag resolution"; break; }
             match=$(echo "${resp}" | jq -r --arg sha "${VERSION}" \
               '.[] | select(.commit.sha == $sha) | .name' \
@@ -214,7 +291,7 @@ runs:
         HTTP_STATUS="$(retry_curl -sL -o /dev/null -w "%{http_code}" \
           -H "Accept: application/vnd.github+json" \
           -H "Authorization: Bearer ${GH_TOKEN}" \
-          "https://api.github.com/repos/fullsend-ai/fullsend/releases/tags/${VERSION_URL}")"
+          "${API_URL}/repos/fullsend-ai/fullsend/releases/tags/${VERSION_URL}")"
 
         if [[ "${HTTP_STATUS}" == "200" ]]; then
           echo "Found release ${VERSION_URL}; downloading pre-built binary"
@@ -226,11 +303,12 @@ runs:
           echo "install-method=source" >> "${GITHUB_OUTPUT}"
           echo "source-ref=${VERSION}" >> "${GITHUB_OUTPUT}"
         else
-          echo "::error::Unexpected HTTP ${HTTP_STATUS} checking release ${VERSION_URL}; cannot proceed"
+          echo "::error::Unexpected HTTP ${HTTP_STATUS} checking release ${VERSION_URL} at ${API_URL}/repos/fullsend-ai/fullsend; cannot proceed"
           exit 1
         fi
 
     - name: Install vendored binary
+      id: install-vendored
       if: steps.detect.outputs.install-method == 'vendored'
       shell: bash
       env:
@@ -253,8 +331,10 @@ runs:
         RUNNER_OS: ${{ runner.os }}
         RUNNER_ARCH: ${{ runner.arch }}
         GH_TOKEN: ${{ inputs.github_token }}
+        SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
+        SERVER_URL="${SERVER_URL%/}"
 
         # retry_curl: retry a curl command up to MAX_ATTEMPTS times with exponential backoff.
         # Usage: retry_curl [curl args...]
@@ -294,7 +374,7 @@ runs:
         esac
 
         ASSET_NAME="fullsend_${VERSION_ASSET}_${os}_${arch}.tar.gz"
-        URL="https://github.com/fullsend-ai/fullsend/releases/download/${VERSION_URL}/${ASSET_NAME}"
+        URL="${SERVER_URL}/fullsend-ai/fullsend/releases/download/${VERSION_URL}/${ASSET_NAME}"
 
         echo "Downloading from: ${URL}"
         retry_curl -fsSL "${URL}" -o "/tmp/${ASSET_NAME}"
@@ -303,14 +383,19 @@ runs:
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
 
     - name: Clone fullsend at ref for source build
+      id: clone-source
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       shell: bash
       env:
         SOURCE_REF: ${{ steps.detect.outputs.source-ref || steps.detect.outputs.version-url }}
         GH_TOKEN: ${{ inputs.github_token }}
         DOWNLOAD_OUTCOME: ${{ steps.download-release.outcome }}
+        # Clone from the host this job runs against (github.com on github.com),
+        # the only host github_token is valid for.
+        SERVER_URL: ${{ github.server_url }}
       run: |
         set -euo pipefail
+        SERVER_URL="${SERVER_URL%/}"
 
         # retry_git: retry a git command up to max_attempts times with exponential
         # backoff for transient errors (e.g. HTTP 403/5xx). Permanent failures
@@ -350,7 +435,7 @@ runs:
         fi
         echo "::add-mask::${GH_TOKEN}"
         SRC="${RUNNER_TEMP}/fullsend-src"
-        REMOTE="https://x-access-token:${GH_TOKEN}@github.com/fullsend-ai/fullsend.git"
+        REMOTE="${SERVER_URL%%://*}://x-access-token:${GH_TOKEN}@${SERVER_URL#*://}/fullsend-ai/fullsend.git"
         echo "Cloning fullsend at ref: ${SOURCE_REF}"
         git init "${SRC}"
         git -C "${SRC}" remote add origin "${REMOTE}"
@@ -373,6 +458,7 @@ runs:
         cache-dependency-path: ${{ runner.temp }}/fullsend-src/go.sum
 
     - name: Build fullsend from source
+      id: build-source
       if: steps.detect.outputs.install-method == 'source' || steps.download-release.outcome == 'failure'
       shell: bash
       run: |
@@ -384,14 +470,43 @@ runs:
         echo "${RUNNER_TEMP}/fullsend" >> "${GITHUB_PATH}"
 
     - name: Print fullsend version
+      id: print-version
       shell: bash
       run: fullsend --version
 
+    # A runner that sets OPENSHELL_GATEWAY_ENDPOINT uses an OpenShell gateway
+    # that runs elsewhere. Sandboxes are created on that gateway, so the
+    # runner needs no Podman and no local gateway (#9044). This step reads the
+    # runner process environment: the `env` context in an `if:` holds only
+    # workflow, job and step variables, not the runner's own environment.
+    - name: Detect sandbox host
+      id: sandbox-host
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -n "${OPENSHELL_GATEWAY_ENDPOINT:-}" ]]; then
+          echo "OPENSHELL_GATEWAY_ENDPOINT is set: using the existing OpenShell gateway, skipping local Podman and gateway setup"
+          echo "local=false" >> "${GITHUB_OUTPUT}"
+          if command -v openshell >/dev/null 2>&1; then
+            echo "Using the preinstalled OpenShell CLI"
+            echo "install-openshell=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "install-openshell=true" >> "${GITHUB_OUTPUT}"
+          fi
+        else
+          echo "local=true" >> "${GITHUB_OUTPUT}"
+          echo "install-openshell=true" >> "${GITHUB_OUTPUT}"
+        fi
+
     - name: Install Podman
+      if: steps.sandbox-host.outputs.local == 'true'
+      id: install-podman
       shell: bash
       run: "$GITHUB_ACTION_PATH/.github/scripts/install-podman.sh"
 
     - name: Configure rootless Podman
+      if: steps.sandbox-host.outputs.local == 'true'
+      id: configure-podman
       shell: bash
       run: |
         test -f /sys/fs/cgroup/cgroup.controllers || { echo "::error::cgroups v2 required"; exit 1; }
@@ -402,6 +517,7 @@ runs:
         systemctl --user start podman.socket
 
     - name: Configure OpenShell gateway
+      if: steps.sandbox-host.outputs.local == 'true'
       shell: bash
       run: |
         source "$GITHUB_ACTION_PATH/.github/scripts/openshell-version.sh"
@@ -421,13 +537,118 @@ runs:
         health_check_interval_secs = 10
         EOF
 
+    # The upstream installer needs sudo and starts a local gateway service, so
+    # a remote-gateway runner that already has the CLI skips it.
     - name: Install OpenShell CLI
+      if: steps.sandbox-host.outputs.install-openshell == 'true'
+      id: install-openshell
       shell: bash
       run: "$GITHUB_ACTION_PATH/.github/scripts/install-openshell.sh"
 
+    # A container runner image can ship jsonschema already, or ship a Python
+    # that pip refuses to modify (an externally managed environment, PEP 668).
+    # The package must be importable by an isolated interpreter (python3 -I),
+    # which ignores the user site (~/.local) and PYTHON* variables, so it has
+    # to land in the interpreter's own site-packages, not in the user site.
+    # For each interpreter, skip the install when it already imports a
+    # jsonschema that meets the 4.18.0 floor and has Draft202012Validator.
+    # Otherwise install directly when its site-packages is writable (root, or
+    # a user-owned Python such as actions/setup-python), or through
+    # passwordless sudo when it is not (the system Python on GitHub-hosted
+    # runners). Retry with --break-system-packages when the plain install is
+    # refused, then with --ignore-installed as well when pip cannot replace a
+    # distro-installed jsonschema (Ubuntu's python3-jsonschema has no RECORD
+    # file); the new copy goes to /usr/local, ahead of the distro copy.
+    # The python3 on PATH is required. /usr/local/bin/python3 and
+    # /usr/bin/python3, when their site-packages differ from it, are also
+    # prepared, best effort: a failure there is a warning.
     - name: Install validation dependencies
       shell: bash
-      run: pip install --quiet "jsonschema>=4.18.0"
+      run: |
+        set -euo pipefail
+        system_pythons=(/usr/local/bin/python3 /usr/bin/python3)
+        # Succeeds when the isolated interpreter $1 imports jsonschema >=4.18.0
+        # with Draft202012Validator.
+        isolated_ok() {
+          "$1" -I -c 'import importlib.metadata as m, re, sys, jsonschema; jsonschema.Draft202012Validator; v = re.match(r"(\d+)\.(\d+)", m.version("jsonschema")); sys.exit(0 if v and (int(v[1]), int(v[2])) >= (4, 18) else 1)' >/dev/null 2>&1
+        }
+        # Makes jsonschema >=4.18.0 importable by "$1" -I; returns non-zero
+        # when it still is not after the install. pip runs isolated, so the
+        # working directory is not on its path, and with PIP_USER=0, so a pip
+        # config cannot send the install to the user site.
+        ensure_jsonschema() {
+          local py="$1" pip_cmd
+          if isolated_ok "$py"; then
+            echo "jsonschema >=4.18.0 is already importable by $py -I, skipping install"
+            return 0
+          fi
+          pip_cmd=(env PIP_USER=0 "$py" -I -m pip install --quiet)
+          # Root installs directly. Otherwise check the site-packages directory,
+          # or its nearest existing parent when pip has not created it yet.
+          if [ "$(id -u)" -ne 0 ] && ! "$py" -I -c 'import os, sys, sysconfig; p = sysconfig.get_path("purelib")
+        while not os.path.exists(p) and os.path.dirname(p) != p: p = os.path.dirname(p)
+        sys.exit(0 if os.access(p, os.W_OK) else 1)' >/dev/null 2>&1; then
+            if sudo -n true 2>/dev/null; then
+              echo "Installing jsonschema for $py with sudo"
+              pip_cmd=(sudo -n env PIP_USER=0 "$py" -I -m pip install --quiet)
+            else
+              echo "The site-packages of $py is not writable and passwordless sudo is not available, so jsonschema cannot be installed for it"
+              return 1
+            fi
+          fi
+          if ! "${pip_cmd[@]}" "jsonschema>=4.18.0"; then
+            echo "pip install failed, retrying with --break-system-packages (needed for an externally managed Python)"
+            if ! "${pip_cmd[@]}" --break-system-packages "jsonschema>=4.18.0"; then
+              echo "pip install failed again, retrying with --ignore-installed (needed when a distro package cannot be replaced)"
+              # The final check below reports a failure here.
+              "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
+            fi
+          fi
+          if ! isolated_ok "$py"; then
+            # Show the import error behind the failure.
+            "$py" -I -c 'import importlib.metadata as m, jsonschema; jsonschema.Draft202012Validator; print("found jsonschema", m.version("jsonschema"), "at", jsonschema.__file__)' || true
+            return 1
+          fi
+          echo "jsonschema >=4.18.0 is importable by $py -I"
+        }
+        py="$(command -v python3 || true)"
+        if [ -z "$py" ]; then
+          echo "::error::python3 is not on PATH; the runner needs python3 with jsonschema>=4.18.0 to validate agent output."
+          exit 1
+        fi
+        if ! ensure_jsonschema "$py"; then
+          echo "::error::jsonschema>=4.18.0 is not importable by an isolated python3 ($py -I). Install it into the site-packages of the python3 on PATH, or use a runner image that ships it."
+          exit 1
+        fi
+        # Also make the system interpreters importable when they differ from
+        # the python3 on PATH (actions/setup-python, a venv). Interpreters are
+        # told apart by their site-packages, not their binary: a venv's python3
+        # is often a symlink to /usr/bin/python3.
+        site_of() {
+          "$1" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))' 2>/dev/null || true
+        }
+        done_sites=("$(site_of "$py")")
+        for sys_py in "${system_pythons[@]}"; do
+          [ -x "$sys_py" ] || continue
+          site="$(site_of "$sys_py")"
+          if [ -z "$site" ]; then
+            echo "::warning::Cannot read the site-packages of $sys_py; skipping it"
+            continue
+          fi
+          seen=false
+          for d in "${done_sites[@]}"; do
+            if [ "$site" = "$d" ]; then seen=true; fi
+          done
+          "$seen" && continue
+          done_sites+=("$site")
+          if ! "$sys_py" -I -c 'import pip' >/dev/null 2>&1; then
+            echo "$sys_py has no pip; skipping it"
+            continue
+          fi
+          if ! ensure_jsonschema "$sys_py"; then
+            echo "::warning::jsonschema>=4.18.0 is not importable by $sys_py -I; tools that run the system interpreter cannot validate agent output."
+          fi
+        done
 
     - name: Set up Go for target repo pre-commit hooks
       if: hashFiles(format('{0}/go.mod', inputs.target-repo)) != ''
@@ -476,8 +697,30 @@ runs:
         FULLSEND_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
         FULLSEND_GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
         FULLSEND_GITHUB_RUNNER_SECRETS_FILE: ${{ steps.runner-secrets.outputs.path }}
+        FULLSEND_JIRA_TOKEN: ${{ inputs.jira-token }}
+        FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
+        FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
+        FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
+        FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT: ${{ inputs.check-default-branch-kill-switch }}
       run: |
         set -euo pipefail
+        if [[ -z "${FULLSEND_JIRA_TOKEN}" ]]; then
+          unset FULLSEND_JIRA_TOKEN
+        fi
+        if [[ -n "${FULLSEND_JIRA_EMAIL_INPUT}" ]]; then
+          export FULLSEND_JIRA_EMAIL="${FULLSEND_JIRA_EMAIL_INPUT}"
+        else
+          unset FULLSEND_JIRA_EMAIL
+        fi
+        unset FULLSEND_JIRA_EMAIL_INPUT
+        # OAuth 2.0 client credentials replace the token; an unset pair
+        # leaves token auth (or no Jira credential) in effect.
+        if [[ -z "${FULLSEND_JIRA_CLIENT_ID:-}" ]]; then
+          unset FULLSEND_JIRA_CLIENT_ID
+        fi
+        if [[ -z "${FULLSEND_JIRA_CLIENT_SECRET:-}" ]]; then
+          unset FULLSEND_JIRA_CLIENT_SECRET
+        fi
         FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
         TARGET_REPO="${TARGET_REPO:-${GITHUB_WORKSPACE}/target-repo}"
         mkdir -p "${GITHUB_WORKSPACE}/output"
@@ -499,13 +742,25 @@ runs:
         if [[ -n "${MINT_URL}" ]]; then
           MINT_FLAGS+=(--mint-url "${MINT_URL}")
         fi
+        # Any other value fails the step, so a typo cannot turn the read off.
+        KILL_SWITCH_FLAGS=()
+        case "${FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT:-}" in
+          true) KILL_SWITCH_FLAGS+=(--check-default-branch-kill-switch) ;;
+          false | "") ;;
+          *)
+            echo "::error::check-default-branch-kill-switch must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
+        unset FULLSEND_CHECK_DEFAULT_BRANCH_KILL_SWITCH_INPUT
         # Replace this shell so Actions cancellation signals reach the CLI.
         exec fullsend run "${AGENT}" \
           --fullsend-dir "${FULLSEND_DIR}" \
           --output-dir "${GITHUB_WORKSPACE}/output" \
           --target-repo "${TARGET_REPO}" \
           "${STATUS_FLAGS[@]+"${STATUS_FLAGS[@]}"}" \
-          "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}"
+          "${MINT_FLAGS[@]+"${MINT_FLAGS[@]}"}" \
+          "${KILL_SWITCH_FLAGS[@]+"${KILL_SWITCH_FLAGS[@]}"}"
 
     # fullsend run deletes the staged bundle as soon as it reads it; this
     # removes it when the run never started or stopped before reading it.
@@ -570,12 +825,107 @@ runs:
         # at the top of each runDir.
         fullsend eval-measure "${MEASURE_ARGS[@]}"
 
-    - name: Upload fullsend artifacts
+    # Build the copy of output/ that the upload step publishes (ADR 0161).
+    # artifacts.content and artifacts.by_source in config.yaml pick the
+    # level (all, metadata or none) for this run's source; output/ itself
+    # stays untouched, so the steps above read the full run. Fails closed:
+    # when the level cannot be resolved (including a CLI too old to know
+    # the command) the artifact directory is empty and nothing is uploaded —
+    # the raw output/ is never uploaded in its place.
+    - name: Prepare fullsend artifacts
+      id: prepare-artifacts
       if: always() && inputs.agent != '__install_only__'
+      shell: bash
+      env:
+        FULLSEND_DIR: ${{ inputs.fullsend-dir }}
+      run: |
+        set -uo pipefail
+        FULLSEND_DIR="${FULLSEND_DIR:-${GITHUB_WORKSPACE}}"
+        ARTIFACT_DIR="${RUNNER_TEMP}/fullsend-artifact"
+        echo "dir=${ARTIFACT_DIR}" >> "${GITHUB_OUTPUT}"
+        if LEVEL="$(fullsend prepare-artifacts \
+          --output-dir "${GITHUB_WORKSPACE}/output" \
+          --artifact-dir "${ARTIFACT_DIR}" \
+          --fullsend-dir "${FULLSEND_DIR}")"; then
+          echo "Run artifact content level: ${LEVEL}"
+        else
+          LEVEL="unresolved"
+          rm -rf -- "${ARTIFACT_DIR}"
+          mkdir -p -- "${ARTIFACT_DIR}"
+          # Tell apart a missing binary (a failed install), a CLI that
+          # predates the command (cobra exits non-zero for an unknown
+          # subcommand even with --help) and a failed resolution.
+          if ! command -v fullsend >/dev/null 2>&1; then
+            echo "::warning::The fullsend CLI is not installed (check the install step), so no run artifact is uploaded."
+          elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then
+            echo "::warning::The installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded. Set the version input to at least the fullsend release that ships this action."
+          else
+            echo "::warning::Run artifact level could not be resolved; no run artifact is uploaded"
+          fi
+        fi
+        echo "level=${LEVEL}" >> "${GITHUB_OUTPUT}"
+
+    - name: Upload fullsend artifacts
+      if: always() && inputs.agent != '__install_only__' && contains(fromJSON('["all","metadata"]'), steps.prepare-artifacts.outputs.level)
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: fullsend-${{ inputs.agent }}
-        path: ${{ github.workspace }}/output
+        name: ${{ inputs.artifact-name || format('fullsend-{0}', inputs.agent) }}
+        path: ${{ steps.prepare-artifacts.outputs.dir }}
+
+    - name: Report pre-agent startup failure
+      if: >-
+        failure() && !cancelled() && steps.run.outcome == 'skipped' &&
+        inputs.agent != '__install_only__' && inputs.source-system == 'github' &&
+        ((inputs.failure-repo != '' && inputs.failure-number != '') ||
+        (inputs.status-repo != '' && inputs.status-number != ''))
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.failure-token || inputs.github_token }}
+        AGENT: ${{ inputs.agent }}
+        ROLE: ${{ inputs.role || inputs.agent }}
+        FAILURE_REPO: ${{ inputs.failure-repo != '' && inputs.failure-number != '' && inputs.failure-repo || inputs.status-repo }}
+        FAILURE_NUMBER: ${{ inputs.failure-repo != '' && inputs.failure-number != '' && inputs.failure-number || inputs.status-number }}
+        FULLSEND_FAILURE_TRUSTED_BOTS: ${{ inputs.failure-trusted-bots }}
+        RUN_URL: ${{ inputs.run-url }}
+        INSTALL_CLI_OUTCOME: ${{ steps.detect.outcome }}
+        VENDORED_OUTCOME: ${{ steps.install-vendored.outcome }}
+        DOWNLOAD_RELEASE_OUTCOME: ${{ steps.download-release.outcome }}
+        CLONE_SOURCE_OUTCOME: ${{ steps.clone-source.outcome }}
+        BUILD_SOURCE_OUTCOME: ${{ steps.build-source.outcome }}
+        PRINT_VERSION_OUTCOME: ${{ steps.print-version.outcome }}
+        PODMAN_OUTCOME: ${{ steps.install-podman.outcome }}
+        CONFIGURE_PODMAN_OUTCOME: ${{ steps.configure-podman.outcome }}
+        OPENSHELL_OUTCOME: ${{ steps.install-openshell.outcome }}
+      run: |
+        set -euo pipefail
+        FAILURE_CATEGORY="workflow setup"
+        if [[ "${PODMAN_OUTCOME}" == "failure" \
+            || "${CONFIGURE_PODMAN_OUTCOME}" == "failure" \
+            || "${OPENSHELL_OUTCOME}" == "failure" ]]; then
+          FAILURE_CATEGORY="runtime setup"
+        elif [[ "${INSTALL_CLI_OUTCOME}" == "failure" \
+            || "${VENDORED_OUTCOME}" == "failure" \
+            || ("${DOWNLOAD_RELEASE_OUTCOME}" == "failure" && "${BUILD_SOURCE_OUTCOME}" != "success") \
+            || "${CLONE_SOURCE_OUTCOME}" == "failure" \
+            || "${BUILD_SOURCE_OUTCOME}" == "failure" \
+            || "${PRINT_VERSION_OUTCOME}" == "failure" ]]; then
+          FAILURE_CATEGORY="CLI setup"
+        fi
+
+        FULLSEND_FAILURE_REPOSITORY="${FAILURE_REPO}"
+        FULLSEND_FAILURE_NUMBER="${FAILURE_NUMBER}"
+        FULLSEND_FAILURE_AGENT="${AGENT}"
+        FULLSEND_FAILURE_ROLE="${ROLE}"
+        FULLSEND_FAILURE_RUN_URL="${RUN_URL:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}}"
+        FULLSEND_FAILURE_CATEGORY="${FAILURE_CATEGORY}"
+        export FULLSEND_FAILURE_REPOSITORY FULLSEND_FAILURE_NUMBER \
+          FULLSEND_FAILURE_AGENT FULLSEND_FAILURE_ROLE FULLSEND_FAILURE_RUN_URL \
+          FULLSEND_FAILURE_CATEGORY
+        if "$GITHUB_ACTION_PATH/.github/scripts/report-agent-startup-failure.sh"; then
+          echo "FULLSEND_STARTUP_FAILURE_REPORTED=true" >> "${GITHUB_ENV}"
+        else
+          echo "::warning::Could not post pre-agent failure comment"
+        fi
 
     - name: Finalize orphaned status comment
       # Runs last (after all other always() steps) so job.status reflects
@@ -595,12 +945,35 @@ runs:
         WAS_SKIPPED: ${{ steps.run.outputs.skipped }}
         PR_HEAD_SHA_INPUT: ${{ inputs.pr-head-sha }}
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
+        FULLSEND_JIRA_TOKEN: ${{ inputs.jira-token }}
+        FULLSEND_JIRA_EMAIL_INPUT: ${{ inputs.jira-email }}
+        FULLSEND_JIRA_CLIENT_ID: ${{ inputs.jira-client-id }}
+        FULLSEND_JIRA_CLIENT_SECRET: ${{ inputs.jira-client-secret }}
       run: |
         set -euo pipefail
+        if [[ -n "${FULLSEND_JIRA_EMAIL_INPUT}" ]]; then
+          export FULLSEND_JIRA_EMAIL="${FULLSEND_JIRA_EMAIL_INPUT}"
+        else
+          unset FULLSEND_JIRA_EMAIL
+        fi
+        unset FULLSEND_JIRA_EMAIL_INPUT
+        # OAuth 2.0 client credentials replace the token; an unset pair
+        # leaves token auth (or no Jira credential) in effect.
+        if [[ -z "${FULLSEND_JIRA_CLIENT_ID:-}" ]]; then
+          unset FULLSEND_JIRA_CLIENT_ID
+        fi
+        if [[ -z "${FULLSEND_JIRA_CLIENT_SECRET:-}" ]]; then
+          unset FULLSEND_JIRA_CLIENT_SECRET
+        fi
         # When the fullsend process is hard-killed (SIGKILL, OOM, segfault),
         # the deferred PostCompletion call never runs and the status comment
         # remains in "Started" state. This step runs unconditionally (if:
         # always()) to detect and finalize orphaned comments. See #2149.
+
+        if [[ "${FULLSEND_STARTUP_FAILURE_REPORTED:-}" == "true" ]]; then
+          echo "Startup failure was reported; skipping orphaned status reconciliation"
+          exit 0
+        fi
 
         # Resolve the correct commit SHA. Priority order:
         # 1. Explicit pr-head-sha input (per-repo workflow_call callers)

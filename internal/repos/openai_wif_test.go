@@ -1146,6 +1146,22 @@ func TestInstalledOpenAIWIFWorkflowsForward_ResolvesEachCallersTarget(t *testing
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
+	t.Run("caller of the configured fullsend_repo reads the configured repository", func(t *testing.T) {
+		fc, resolved := newFixture(t)
+		fc.FileContents["acme/api/"+prioritize] = []byte("permissions:\n  id-token: write\njobs:\n  prioritize:\n    uses: myorg/fullsend-fork/.github/workflows/reusable-prioritize.yml@v9.9.9\n")
+		for _, path := range openAIWIFReusableWorkflows {
+			fc.FileContentsRef["myorg/fullsend-fork/"+path+"@v9.9.9"] = reusableWorkflowFixture(true, false)
+		}
+		// Without the configuration the fork is an unknown target.
+		ok, err := installedOpenAIWIFWorkflowsForward(ctx, resolved, fc, nil)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		resolved.ForgeConfig = resolved.ForgeConfig.ForUpstreamRepo(ForgeGitHub, "myorg/fullsend-fork")
+		ok, err = installedOpenAIWIFWorkflowsForward(ctx, resolved, fc, nil)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
 	t.Run("unresolvable caller target fails closed", func(t *testing.T) {
 		fc, resolved := newFixture(t)
 		fc.FileContents["acme/api/"+prioritize] = []byte("jobs:\n  prioritize:\n    uses: other-org/other/.github/workflows/reusable-prioritize.yml@main\n")

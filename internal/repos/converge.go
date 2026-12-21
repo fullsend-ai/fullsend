@@ -86,13 +86,30 @@ type ConvergeConfig struct {
 	OpenAIAPIKey string
 
 	// JiraToken and JiraEmail are written as FULLSEND_JIRA_TOKEN and
-	// FULLSEND_JIRA_EMAIL to repositories whose effective
-	// tracker.jira.poll.enabled is true (#9076). The token is required
+	// FULLSEND_JIRA_EMAIL to repositories whose effective Jira discovery is
+	// enabled: a Jira entity source with discovery enabled, including the
+	// one normalized from tracker.jira.poll.enabled: true (#9076). The token is required
 	// when the repository has no FULLSEND_JIRA_TOKEN yet; an omitted value
 	// preserves the existing secret. Command-line input only: never
 	// persisted to the manifest and never logged or reported.
 	JiraToken string
 	JiraEmail string
+	// JiraClientID and JiraClientSecret are written as
+	// FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET instead of
+	// the token, for an Atlassian service account's OAuth 2.0 credential
+	// (#9176). Supplying them removes an existing token and email, and
+	// supplying a token removes existing client credentials. Command-line
+	// input only: never persisted to the manifest
+	// and never logged or reported.
+	JiraClientID     string
+	JiraClientSecret string
+
+	// TraceKeyPlans holds the trace signing key writes planned by
+	// EnsureTraceSigningKeys, keyed "owner/repo" (ADR 0154). A repository
+	// with a plan gets FULLSEND_TRACE_SIGNING_KEY and
+	// FULLSEND_TRACE_SIGNING_KEY_ID before its scaffold or config commit
+	// (convergeTraceSigningKey). Never logged or reported.
+	TraceKeyPlans map[string]*TraceKeyPlan
 
 	// ReviewAppClientID is the OAuth client ID of the review agent's
 	// GitHub App, pre-resolved by the caller for ReviewAppClientIDAppSet.
@@ -124,6 +141,12 @@ type ComponentAction struct {
 	Component string // e.g., "workflow", "thin-caller:<path>", "var:MINT_URL", "schedule:<name>", "ref"
 	Action    string // "none", "add", "update", "upgrade", "delete", "orphan", "error", ActionAdoptionRequired, ActionSafetyRejected
 	Detail    string // human-readable detail
+
+	// Current and New are the component's value before and after the
+	// action for visible repository variables. Current is nil on add.
+	// Neither field is set for sensitive variables or cloud identities.
+	Current *string
+	New     *string
 }
 
 // ActionAdoptionRequired marks a ComponentAction reporting that an existing
@@ -254,6 +277,11 @@ type convergeDiscovery struct {
 	components    []ComponentStatus
 	preset        []byte
 	managedConfig []byte
+	// overlay is the installed .fullsend/config.yaml read once to select
+	// the pinned fullsend_ref's configuration schema (#9292); nil when the
+	// repository follows the running release, in which case the overlay
+	// gates read it themselves.
+	overlay *overlaySnapshot
 	// appSet is the effective FULLSEND_APP_SET value to persist (GitHub
 	// only). When app_set is explicitly configured it is the resolved
 	// value; otherwise it preserves an existing repo variable, falling
@@ -275,12 +303,14 @@ type convergeDiscovery struct {
 	// failed read changes nothing.
 	staleVendored *scaffold.StaleVendoredAssets
 
-	// credsPresent reports that every inference secret for the repo's
-	// inference.auth existed before this run. credsSupplied reports that
-	// the run supplied inputs for that method, so its secrets are
-	// (re)written. Set by the serial validation phase.
-	credsPresent  bool
-	credsSupplied bool
+	// credsSupplied reports that the run supplied inputs for at least one
+	// selected method, so those secrets are (re)written: openAISupplied
+	// for FULLSEND_OPENAI_API_KEY, vertexSupplied for the GCP pair. A mix
+	// may supply one group and reuse the other. Set by the serial
+	// validation phase.
+	credsSupplied  bool
+	openAISupplied bool
+	vertexSupplied bool
 	// unsafeOpenAIKey reports that the existing GitLab
 	// FULLSEND_OPENAI_API_KEY variable, which this run would reuse, is not
 	// both masked and protected. Only set when no replacement key is supplied.
@@ -298,8 +328,8 @@ type convergeDiscovery struct {
 	// records its presence separately.
 	gcpRegionExists bool
 
-	// jira is the repository's Jira polling state: the effective
-	// tracker.jira mapping, whether polling is enabled, and whether the
+	// jira is the repository's Jira polling state: the resolved Jira
+	// discovery scope, whether polling is enabled, and whether the
 	// Jira credential secrets exist (#9076).
 	jira jiraPollState
 }
@@ -328,17 +358,6 @@ func hasComponent(components []ComponentStatus, name string) bool {
 	return false
 }
 
-// secretsPresent returns true when every required inference secret for
-// auth is present (always true for openai-wif, which requires none).
-func secretsPresent(components []ComponentStatus, auth string) bool {
-	for _, name := range requiredInferenceSecretsForAuth(auth) {
-		if !hasComponent(components, "secret:"+name) {
-			return false
-		}
-	}
-	return true
-}
-
 // openAIKeyDefect names why an existing FULLSEND_OPENAI_API_KEY cannot be
 // reused as the agent job's credential, or returns "" when it can. Jobs
 // receive only a masked, protected environment variable that is not
@@ -364,16 +383,36 @@ func openAIKeyDefect(p forge.SecretProtection) string {
 	return ""
 }
 
-// missingSecretNames returns the required inference secrets for auth that
-// are absent.
-func missingSecretNames(components []ComponentStatus, auth string) []string {
-	var missing []string
-	for _, name := range requiredInferenceSecretsForAuth(auth) {
-		if !hasComponent(components, "secret:"+name) {
-			missing = append(missing, name)
+// missingInferenceCredentials returns the required inference secrets for
+// auth that are absent and that this run supplies no inputs for, with the
+// inputs that would supply each missing group. Every selected method is
+// checked on its own, so in a mix supplying one method's inputs does not
+// excuse another method's missing secret. Both results are empty when the
+// repository's credentials are usable.
+func missingInferenceCredentials(components []ComponentStatus, cfg ConvergeConfig, auth string) (missing, inputs []string) {
+	groups := []struct {
+		method   string
+		supplied bool
+	}{
+		{InferenceAuthOpenAIAPIKey, openAIInputsSupplied(cfg, auth)},
+		{InferenceAuthVertexWIF, vertexInputsSupplied(cfg, auth)},
+	}
+	for _, g := range groups {
+		if !inferenceAuthHas(auth, g.method) || g.supplied {
+			continue
+		}
+		var absent []string
+		for _, name := range requiredInferenceSecretsForAuth(g.method) {
+			if !hasComponent(components, "secret:"+name) {
+				absent = append(absent, name)
+			}
+		}
+		if len(absent) > 0 {
+			missing = append(missing, absent...)
+			inputs = append(inputs, inferenceInputFlags(g.method))
 		}
 	}
-	return missing
+	return missing, inputs
 }
 
 // gitlabMaskableRe matches the values GitLab accepts for a masked CI/CD
@@ -381,17 +420,22 @@ func missingSecretNames(components []ComponentStatus, auth string) []string {
 // (including the URL-safe - and _) plus @ : . ~.
 var gitlabMaskableRe = regexp.MustCompile(`^[A-Za-z0-9_+=/@:.~-]{8,}$`)
 
-// inferenceInputsSupplied reports whether this run supplied credential
-// inputs for auth: a GCP project for vertex-wif (--vertex-project or the
-// inference.project the effective configuration declares; cfg carries the
-// repository's effective inputs, see withVertexInputs), --openai-api-key
-// for openai-api-key. For openai-wif, the GCP project supplies the
-// optional GCP pair used by Vertex sub-agents.
-func inferenceInputsSupplied(cfg ConvergeConfig, auth string) bool {
-	if auth == InferenceAuthOpenAIAPIKey {
-		return cfg.OpenAIAPIKey != ""
-	}
-	return cfg.InferenceProject != ""
+// openAIInputsSupplied reports whether this run supplies
+// FULLSEND_OPENAI_API_KEY for auth: the selection includes openai-api-key
+// and --openai-api-key was given.
+func openAIInputsSupplied(cfg ConvergeConfig, auth string) bool {
+	return inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) && cfg.OpenAIAPIKey != ""
+}
+
+// vertexInputsSupplied reports whether this run supplies the GCP pair for
+// auth: the selection includes a Vertex-using method and a GCP project is
+// supplied (--vertex-project or the inference.project the effective
+// configuration declares; cfg carries the repository's effective inputs,
+// see withVertexInputs). For openai-wif, the GCP project supplies the
+// optional GCP pair used by Vertex sub-agents. A gateway-only repository
+// (empty auth) consumes no credential inputs.
+func vertexInputsSupplied(cfg ConvergeConfig, auth string) bool {
+	return usesVertexCredentials(auth) && cfg.InferenceProject != ""
 }
 
 // inferenceInputFlags names the inputs that supply the credentials for
@@ -404,15 +448,33 @@ func inferenceInputFlags(auth string) string {
 }
 
 // inferenceSecretValues returns the secret values to write for auth from
-// the run's inputs. Values are secrets and must never be logged.
+// the run's inputs: only the groups whose inputs were supplied, so a mix
+// that supplies one method's inputs leaves the other method's existing
+// secrets untouched. Values are secrets and must never be logged.
 func inferenceSecretValues(cfg ConvergeConfig, auth, wifProvider string) map[string]string {
-	if auth == InferenceAuthOpenAIAPIKey {
-		return map[string]string{forge.SecretOpenAIAPIKey: cfg.OpenAIAPIKey}
+	values := make(map[string]string)
+	if openAIInputsSupplied(cfg, auth) {
+		values[forge.SecretOpenAIAPIKey] = cfg.OpenAIAPIKey
 	}
-	return map[string]string{
-		forge.SecretGCPProjectID:   cfg.InferenceProject,
-		forge.SecretGCPWIFProvider: wifProvider,
+	if vertexInputsSupplied(cfg, auth) {
+		values[forge.SecretGCPProjectID] = cfg.InferenceProject
+		values[forge.SecretGCPWIFProvider] = wifProvider
 	}
+	return values
+}
+
+// suppliedInferenceSecrets returns, in inferenceSecretsForAuth order, the
+// inference secrets this run writes for the repository: those of the
+// groups whose inputs the validation phase found supplied.
+func (d convergeDiscovery) suppliedInferenceSecrets() []string {
+	var names []string
+	for _, name := range inferenceSecretsForAuth(d.resolved.InferenceAuth) {
+		if name == forge.SecretOpenAIAPIKey && d.openAISupplied ||
+			name != forge.SecretOpenAIAPIKey && d.vertexSupplied {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // scaffoldFilesOnDefaultBranch reports whether every file is already on the
@@ -467,7 +529,7 @@ func githubLegacyOpenAIConsumers(ctx context.Context, resolved ResolvedConfig, c
 }
 
 // selectedCredentialContractLive reports whether the default branch already
-// carries a consumer of the selected method's credential. openai-wif needs
+// carries a consumer of every selected method's credential. openai-wif needs
 // a complete set of OpenAI WIF identifiers live on the default branch and,
 // on GitHub, installed reusable workflows that forward them.
 // openai-api-key needs a consumer: GitLab's agent job script maps
@@ -476,7 +538,7 @@ func githubLegacyOpenAIConsumers(ctx context.Context, resolved ResolvedConfig, c
 // consumer that predates either would leave the job without credentials once
 // the old secrets are deleted.
 func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig, client forge.Client) (bool, error) {
-	if resolved.InferenceAuth == InferenceAuthOpenAIWIF {
+	if inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIWIF) {
 		// The replacement route is usable only once a complete identifier
 		// set is live on the default branch: configuration still in an
 		// unmerged pull request does not count.
@@ -490,9 +552,12 @@ func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig
 		if err != nil {
 			return false, err
 		}
-		return installedOpenAIWIFWorkflowsForward(ctx, resolved, client, gcp)
+		ok, err := installedOpenAIWIFWorkflowsForward(ctx, resolved, client, gcp)
+		if err != nil || !ok {
+			return false, err
+		}
 	}
-	if resolved.InferenceAuth != InferenceAuthOpenAIAPIKey {
+	if !inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIAPIKey) {
 		return true, nil
 	}
 	if resolved.Forge != ForgeGitLab {
@@ -602,7 +667,7 @@ func removeObsoleteInferenceSecrets(ctx context.Context, resolved ResolvedConfig
 				// the selected credential.
 				ready, readyErr = selectedCredentialContractLive(ctx, resolved, client)
 			}
-			if readyErr == nil && ready && resolved.InferenceAuth == InferenceAuthOpenAIAPIKey {
+			if readyErr == nil && ready && usesOpenAIKeyRoute(resolved.InferenceAuth) {
 				// Inherited OpenAI WIF identifiers that cannot be read
 				// would override the API key at runtime, so the effective
 				// auth route is unverified: keep the old credentials.
@@ -761,6 +826,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	if err := validateConcurrency(cfg.MaxConcurrency); err != nil {
 		return nil, err
 	}
+	// ADR 0175: the GitLab restriction checks read the saved
+	// allow_insecure_pipeline_variables opt-in from the context.
+	ctx = WithGitLabPipelineVarOptIns(ctx, cfg.Manifest)
 
 	if progress == nil {
 		progress = func(_, _, _ string) {}
@@ -773,6 +841,8 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	cfg.OpenAIAPIKey = strings.TrimSpace(cfg.OpenAIAPIKey)
 	cfg.JiraToken = strings.TrimSpace(cfg.JiraToken)
 	cfg.JiraEmail = strings.TrimSpace(cfg.JiraEmail)
+	cfg.JiraClientID = strings.TrimSpace(cfg.JiraClientID)
+	cfg.JiraClientSecret = strings.TrimSpace(cfg.JiraClientSecret)
 
 	manifest := cfg.Manifest
 	if err := manifest.Validate(); err != nil {
@@ -809,10 +879,10 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			// selection the credential inputs are validated against, so a
 			// skipped consumer does not fail the run for the others.
 			excludedResolved := manifest.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
-			switch excludedResolved.InferenceAuth {
-			case InferenceAuthOpenAIAPIKey:
+			if inferenceAuthHas(excludedResolved.InferenceAuth, InferenceAuthOpenAIAPIKey) {
 				excludedUsesOpenAI = true
-			case InferenceAuthVertexWIF, InferenceAuthOpenAIWIF:
+			}
+			if usesVertexCredentials(excludedResolved.InferenceAuth) {
 				excludedUsesVertex = true
 			}
 			// Polling can be enabled by the declared preset alone, so the
@@ -827,7 +897,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			}
 			if presetErr != nil {
 				excludedUsesJira = true
-			} else if jira, jiraErr := effectiveJiraTracking(excludedResolved, excludedPreset); jiraErr != nil || jira.PollEnabled() {
+			} else if st, jiraErr := effectiveJiraPollState(excludedResolved, excludedPreset); jiraErr != nil || st.enabled {
 				excludedUsesJira = true
 			}
 		}
@@ -933,18 +1003,11 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			defer func() { <-sem }()
 
 			resolved := manifest.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
-			// A missing inference.auth selection is a configuration error
-			// for this repository only; report it before any forge call so
-			// nothing is probed or written for it.
-			if authErr := resolved.RequireInferenceAuth(); authErr != nil {
-				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, configErr: authErr}
-				return
-			}
 			// Load the declared preset before any forge call so a hash
 			// mismatch or invalid source fails the repo without applying
 			// changes, and so the effective infrastructure values (mint
-			// URL, region, Vertex inputs) come from the same layers that
-			// are committed (#8220).
+			// URL, region, Vertex inputs) and any inference.gateway route
+			// come from the same layers that are committed (#8220).
 			var presetData []byte
 			if resolved.Config != "" {
 				data, loadErr := store.Load(ctx, resolved.Config, resolved.ConfigHash)
@@ -955,6 +1018,14 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				presetData = data
 				resolved.ProposedBase = data
 			}
+			// A missing inference.auth selection (without an
+			// inference.gateway route) is a configuration error for this
+			// repository only; report it before any forge call so nothing
+			// is probed or written for it.
+			if authErr := resolved.RequireInferenceAuth(); authErr != nil {
+				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, configErr: authErr}
+				return
+			}
 			if infraErr := resolved.applyEffectiveInfrastructure(); infraErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, configErr: infraErr}
 				return
@@ -964,12 +1035,11 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, configErr: inputErr}
 				return
 			}
-			jiraTracking, jiraErr := effectiveJiraTracking(resolved, presetData)
+			jiraState, jiraErr := effectiveJiraPollState(resolved, presetData)
 			if jiraErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, configErr: jiraErr}
 				return
 			}
-			jiraState := jiraPollState{jira: jiraTracking, enabled: jiraTracking.PollEnabled()}
 			repoFullName := rr.Owner + "/" + rr.Repo
 			progress(repoFullName, "discover", "Checking installation status")
 
@@ -978,6 +1048,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: fcErr}
 				return
 			}
+			// Read and rewrite refs of callers naming the configured
+			// github.fullsend_repo (see ForgeConfig.ForUpstreamRepo).
+			fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 			resolved.ForgeConfig = fc
 
 			// Resolve the effective FULLSEND_APP_SET value to persist
@@ -1017,7 +1090,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: varValErr}
 				return
 			}
-			probed, probeErr := ProbeComponentsForAuth(ctx, fc.Client, rr.Owner, rr.Repo, resolved.Forge, resolved.InferenceAuth, fc, expectedVars)
+			probed, probeErr := ProbeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars)
 			if probeErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: probeErr}
 				return
@@ -1051,7 +1124,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			// would otherwise bypass those controls. The probe reports an
 			// existing but unusable key as present without a match.
 			unsafeKey := false
-			if resolved.Forge == ForgeGitLab && resolved.InferenceAuth == InferenceAuthOpenAIAPIKey &&
+			if resolved.Forge == ForgeGitLab && inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIAPIKey) &&
 				cfg.OpenAIAPIKey == "" {
 				for _, c := range probed {
 					if c.Name == "secret:"+forge.SecretOpenAIAPIKey {
@@ -1091,10 +1164,11 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	// consumers (they remain selected) but receive no write.
 	usesOpenAI, usesVertex := excludedUsesOpenAI, excludedUsesVertex
 	for _, d := range discoveries {
-		switch d.resolved.InferenceAuth {
-		case InferenceAuthOpenAIAPIKey:
+		// A mix consumes the inputs of every method it selects.
+		if inferenceAuthHas(d.resolved.InferenceAuth, InferenceAuthOpenAIAPIKey) {
 			usesOpenAI = true
-		case InferenceAuthVertexWIF, InferenceAuthOpenAIWIF:
+		}
+		if usesVertexCredentials(d.resolved.InferenceAuth) {
 			// openai-wif consumes the optional GCP pair for Vertex
 			// sub-agents of an OpenAI parent.
 			usesVertex = true
@@ -1119,10 +1193,16 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	if !usesJira {
 		if cfg.JiraToken != "" {
-			return nil, fmt.Errorf("--jira-token was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-token was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 		if cfg.JiraEmail != "" {
-			return nil, fmt.Errorf("--jira-email was supplied but no selected repository sets tracker.jira.poll.enabled: true")
+			return nil, fmt.Errorf("--jira-email was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
+		}
+		if cfg.JiraClientID != "" {
+			return nil, fmt.Errorf("--jira-client-id was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
+		}
+		if cfg.JiraClientSecret != "" {
+			return nil, fmt.Errorf("--jira-client-secret was supplied but no selected repository enables Jira discovery (tracker.jira.poll.enabled: true, or a Jira entity source with discovery enabled)")
 		}
 	}
 
@@ -1206,6 +1286,29 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// Render the managed configuration before any writes so a
 		// validation failure fails the repo without applying changes.
 		if d.resolved.ConfigManaged {
+			// Render in the schema the repository's effective
+			// fullsend_ref reads (#9292).
+			// The installed overlay is read for a pinned ref only, as
+			// status does, so a schema-neutral desired config still
+			// resolves the schema when the overlay is schema-dependent.
+			// A read error fails the repo before any write.
+			// That read is kept as a snapshot the overlay gates reuse, so
+			// it adds no forge read.
+			var installedOverlay []byte
+			if pinnedFullsendRef(d.resolved.FullsendRepo, d.resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag) {
+				data, found, readErr := readManagedConfigOverlayFile(ctx, d.resolved)
+				if readErr != nil {
+					result.Results[i] = ConvergeResult{
+						Owner: d.repo.Owner,
+						Repo:  d.repo.Repo,
+						Error: fmt.Errorf("reading %s: %w", preset.OverlayPath, readErr),
+					}
+					continue
+				}
+				installedOverlay = data
+				d.overlay = &overlaySnapshot{data: data, found: found}
+			}
+			d.resolved.ConfigSchema = selectManagedConfigSchema(ctx, d.resolved, installedOverlay, cfg.UpstreamRef, cfg.UpstreamTag, refResolver.ForRepo(d.resolved.FullsendRepo))
 			body, _, configErr := desiredManagedConfig(d.resolved)
 			if configErr != nil {
 				result.Results[i] = ConvergeResult{
@@ -1222,7 +1325,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			// would fire only after they had changed the repository. A
 			// fresh install is gated before Install in its own path.
 			if workflowPresent(d.components) {
-				if gateErr := checkEstablishedOverlayGate(ctx, d.resolved, body); gateErr != nil {
+				if gateErr := checkEstablishedOverlayGateFrom(ctx, d.resolved, body, d.overlay); gateErr != nil {
 					result.Results[i] = ConvergeResult{
 						Owner: d.repo.Owner,
 						Repo:  d.repo.Repo,
@@ -1236,7 +1339,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// The openai-api-key route is unreachable while WIF identifiers
 		// stay active, because the runtime prefers WIF. Reject before
 		// writes; the identifiers are user-owned and never auto-deleted.
-		if d.resolved.InferenceAuth == InferenceAuthOpenAIAPIKey {
+		// A mix that also selects openai-wif expects the identifiers; the
+		// key is kept but the runtime does not use it while they are set.
+		if usesOpenAIKeyRoute(d.resolved.InferenceAuth) {
 			if residualErr := checkNoResidualOpenAIWIF(ctx, d); residualErr != nil {
 				result.Results[i] = ConvergeResult{
 					Owner: d.repo.Owner,
@@ -1253,7 +1358,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// only when adoption and the safety gate let it be written, the
 		// preset, else what is already committed). Reject a missing or
 		// partial set before writes.
-		if d.resolved.InferenceAuth == InferenceAuthOpenAIWIF {
+		if inferenceAuthHas(d.resolved.InferenceAuth, InferenceAuthOpenAIWIF) {
 			ids, idsErr := effectiveOpenAIWIFIdentifiers(ctx, d)
 			if idsErr == nil && !ids.complete() {
 				idsErr = fmt.Errorf("%s/%s uses inference.auth %s: %s", d.repo.Owner, d.repo.Repo, InferenceAuthOpenAIWIF, ids.problem())
@@ -1269,20 +1374,57 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		}
 
 		// Validate this repo's inference credentials before any writes:
-		// the selected method's secrets must already exist or this run
+		// each selected method's secrets must already exist or this run
 		// must supply inputs for that method (which then replace them).
 		auth := d.resolved.InferenceAuth
 		repoCfg := d.withVertexInputs(cfg)
-		d.credsPresent = secretsPresent(d.components, auth)
-		d.credsSupplied = inferenceInputsSupplied(repoCfg, auth)
-		if !d.credsPresent && !d.credsSupplied {
+		d.openAISupplied = openAIInputsSupplied(repoCfg, auth)
+		d.vertexSupplied = vertexInputsSupplied(repoCfg, auth)
+		d.credsSupplied = d.openAISupplied || d.vertexSupplied
+		if missing, inputs := missingInferenceCredentials(d.components, repoCfg, auth); len(missing) > 0 {
 			result.Results[i] = ConvergeResult{
 				Owner: d.repo.Owner,
 				Repo:  d.repo.Repo,
 				Error: fmt.Errorf("%s/%s uses inference.auth %s: missing %s and no credentials were supplied; supply %s",
 					d.repo.Owner, d.repo.Repo, auth,
-					strings.Join(missingSecretNames(d.components, auth), ", "),
-					inferenceInputFlags(auth)),
+					strings.Join(missing, ", "),
+					strings.Join(inputs, "; and ")),
+			}
+			continue
+		}
+
+		// A gateway-only repository in the api-key mode authenticates with
+		// FULLSEND_INFERENCE_GATEWAY_API_KEY, which no flag supplies and
+		// setup never writes: the repository admin sets it. Runs fail
+		// without it, so report it before any writes.
+		if d.resolved.requiresGatewayAPIKey() && !hasComponent(d.components, "secret:"+forge.SecretInferenceGatewayAPIKey) {
+			result.Results[i] = ConvergeResult{
+				Owner: d.repo.Owner,
+				Repo:  d.repo.Repo,
+				Error: fmt.Errorf("%s/%s routes inference through inference.gateway with auth %s: missing %s; install does not write it, so set it as a repository secret (a masked CI/CD variable on GitLab)",
+					d.repo.Owner, d.repo.Repo, config.GatewayAuthAPIKey, forge.SecretInferenceGatewayAPIKey),
+			}
+			continue
+		}
+
+		// The admin-set gateway key must also be usable by jobs; an
+		// existing but unusable variable (file-type, unmasked, unprotected)
+		// is rejected before any writes, without naming the value.
+		gatewayKeyDefect := ""
+		if d.resolved.requiresGatewayAPIKey() {
+			for _, c := range d.components {
+				if c.Name == "secret:"+forge.SecretInferenceGatewayAPIKey && c.Present && !c.Match {
+					gatewayKeyDefect = c.Actual
+					break
+				}
+			}
+		}
+		if gatewayKeyDefect != "" {
+			result.Results[i] = ConvergeResult{
+				Owner: d.repo.Owner,
+				Repo:  d.repo.Repo,
+				Error: fmt.Errorf("%s/%s: the existing %s variable is not a masked, protected environment variable available to all environments (%s); fix it before installing",
+					d.repo.Owner, d.repo.Repo, forge.SecretInferenceGatewayAPIKey, gatewayKeyDefect),
 			}
 			continue
 		}
@@ -1303,7 +1445,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// GitLab silently stores a CI/CD variable unmasked when masking is
 		// rejected; refuse an OpenAI key that cannot be masked rather than
 		// storing the credential in the clear.
-		if d.credsSupplied && auth == InferenceAuthOpenAIAPIKey && d.resolved.Forge == ForgeGitLab && !gitlabMaskableRe.MatchString(cfg.OpenAIAPIKey) {
+		if d.openAISupplied && d.resolved.Forge == ForgeGitLab && !gitlabMaskableRe.MatchString(cfg.OpenAIAPIKey) {
 			result.Results[i] = ConvergeResult{
 				Owner: d.repo.Owner,
 				Repo:  d.repo.Repo,
@@ -1314,7 +1456,8 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		}
 
 		// A repository with Jira polling enabled needs a usable Jira token
-		// (existing or supplied) before any write.
+		// or OAuth 2.0 client credentials (existing or supplied) before
+		// any write.
 		if jiraErr := validateJiraPollInputs(d, cfg); jiraErr != nil {
 			result.Results[i] = ConvergeResult{
 				Owner: d.repo.Owner,
@@ -1324,9 +1467,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			continue
 		}
 
-		// Compute WIF for vertex-wif repos whose secrets are written.
+		// Compute WIF for Vertex-using repos whose GCP secrets are written.
 		var wif string
-		if d.credsSupplied && auth != InferenceAuthOpenAIAPIKey {
+		if d.vertexSupplied {
 			var number string
 			if repoCfg.WIFProvider == "" {
 				n, numErr := resolveProjectNumber(repoCfg.InferenceProject)
@@ -1401,8 +1544,10 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			}
 			defer func() { <-sem }()
 
+			// Each GitHub repository resolves refs against, and fetches
+			// templates from, its configured github.fullsend_repo.
 			cr := convergeRepo(ctx, ci.discovery, ci.wifProvider, ci.cfg,
-				refResolver, commitScaffold, progress)
+				refResolver.ForRepo(ci.discovery.resolved.FullsendRepo), commitScaffold, progress)
 
 			mu.Lock()
 			result.Results[idx] = cr
@@ -1487,12 +1632,26 @@ func convergeRepo(ctx context.Context,
 			return cr
 		}
 	}
+	if err := checkJiraAuthorizationEnvSupport(ctx, d, cfg, refResolver); err != nil {
+		cr.Error = err
+		return cr
+	}
+	direct, err := checkGitHubJiraPollWorkflow(ctx, d, cfg, refResolver)
+	if err != nil {
+		cr.Error = err
+		return cr
+	}
+	d.jira.directDispatch = direct
+	if err := checkGitLabJiraOAuthSupport(ctx, d, cfg, refResolver); err != nil {
+		cr.Error = err
+		return cr
+	}
 
 	auth := resolved.InferenceAuth
 	// A pinned scaffold that predates the OpenAI credential mapping cannot
 	// consume FULLSEND_OPENAI_API_KEY; reject it before any credential is
 	// written or any existing credential is removed.
-	if auth == InferenceAuthOpenAIAPIKey {
+	if inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) {
 		if err := checkPinnedOpenAICredentialContract(ctx, resolved, cfg, refResolver); err != nil {
 			cr.Error = err
 			return cr
@@ -1526,7 +1685,7 @@ func convergeRepo(ctx context.Context,
 	}
 	// A release build supplies the target when an OpenAI WIF manifest is
 	// unpinned, including migration from an existing github setup install.
-	if auth == InferenceAuthOpenAIWIF && resolved.FullsendRef == "" && cfg.UpstreamRef != "" {
+	if inferenceAuthHas(auth, InferenceAuthOpenAIWIF) && resolved.FullsendRef == "" && cfg.UpstreamRef != "" {
 		resolved.FullsendRef = cfg.UpstreamRef
 		d.resolved = resolved
 	}
@@ -1589,7 +1748,7 @@ func convergeRepo(ctx context.Context,
 		var configSafetyRejected *ComponentAction
 		var existingUnmanagedConfig []byte
 		if resolved.ConfigManaged {
-			existing, found, readErr := readExistingFile(ctx, resolved.ForgeConfig.Client, rr.Owner, rr.Repo, preset.OverlayPath)
+			existing, found, readErr := d.overlay.readOverlay(ctx, resolved)
 			if readErr != nil {
 				cr.Error = fmt.Errorf("reading existing %s: %w", preset.OverlayPath, readErr)
 				return cr
@@ -1598,14 +1757,14 @@ func convergeRepo(ctx context.Context,
 			// established-path gate, status and preflight do: the safety
 			// comparison does not check decoded values such as runtime.
 			if found {
-				if valErr := validateExistingOverlay(existing, resolved.Forge); valErr != nil {
+				if valErr := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); valErr != nil {
 					cr.Error = fmt.Errorf("convergence errors: %w", valErr)
 					return cr
 				}
 			}
 			configAdoptionRequired = overlayNeedsAdoption(found, existing)
 			configSafetyRejected = managedSafetyRejectedAction(ctx, resolved)
-		} else if auth == InferenceAuthOpenAIWIF {
+		} else if inferenceAuthHas(auth, InferenceAuthOpenAIWIF) {
 			// Readiness above may have been satisfied by identifiers in an
 			// unmanaged config.yaml already on the default branch. The
 			// generated installer overlay would replace it and drop them,
@@ -1639,6 +1798,7 @@ func convergeRepo(ctx context.Context,
 		// on preview fidelity).
 		rref := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
 		ref, tag, manifestRef := rref.ref, rref.tag, rref.manifestRef
+		jiraRender := scaffold.RenderOptions{UpstreamRef: ref, UpstreamTag: tag, UpstreamRepo: resolved.FullsendRepo}
 
 		vendor := resolved.Vendor
 		if vendor && resolved.Forge == ForgeGitLab {
@@ -1660,34 +1820,36 @@ func convergeRepo(ctx context.Context,
 		// FULLSEND_GCP_REGION is written with the Vertex credentials, or
 		// whenever the effective configuration declares a region.
 		installRegion := ""
-		if d.credsSupplied || resolved.InferenceRegionDeclared {
+		if d.vertexSupplied || resolved.InferenceRegionDeclared {
 			installRegion = inferenceRegionForAuth(auth, resolved.InferenceRegion)
 		}
 
 		installCfg := InstallConfig{
-			Owner:             rr.Owner,
-			Repo:              rr.Repo,
-			Forge:             resolved.Forge,
-			Roles:             installRoles,
-			MintURL:           resolved.MintURL,
-			InferenceAuth:     auth,
-			InferenceRegion:   installRegion,
-			UpstreamRef:       ref,
-			UpstreamTag:       tag,
-			Pinned:            manifestRef != "",
-			WIFProvider:       wifProvider,
-			ReviewAppClientID: d.reviewClientID,
-			AppSet:            d.appSet,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-			Runtime:           resolved.Runtime,
-			Direct:            cfg.Direct,
+			Owner:                  rr.Owner,
+			Repo:                   rr.Repo,
+			Forge:                  resolved.Forge,
+			Roles:                  installRoles,
+			MintURL:                resolved.MintURL,
+			InferenceAuth:          auth,
+			InferenceRegion:        installRegion,
+			UpstreamRef:            ref,
+			UpstreamTag:            tag,
+			UpstreamRepo:           resolved.FullsendRepo,
+			Pinned:                 manifestRef != "",
+			WIFProvider:            wifProvider,
+			ReviewAppClientID:      d.reviewClientID,
+			AppSet:                 d.appSet,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+			Runtime:                resolved.Runtime,
+			Direct:                 cfg.Direct,
 			// GitLab existing-provider options (validated by
 			// applyEffectiveInfrastructure and vertexCredentialInputs).
 			InferenceWIFAudience:    resolved.DeclaredWIFAudience,
 			InferenceServiceAccount: resolved.DeclaredServiceAccount,
-			// Supplied inputs replace every secret of the selected
-			// method; without inputs the existing secrets are reused
+			// Supplied inputs replace every secret of the methods they
+			// supply; without inputs the existing secrets are reused
 			// (validation already required them to be present).
 			ReuseSecrets:   !d.credsSupplied,
 			VendorBinary:   vendor,
@@ -1695,33 +1857,16 @@ func convergeRepo(ctx context.Context,
 			ManagedConfig:  d.managedConfig,
 			ExistingConfig: existingUnmanagedConfig,
 		}
-		if d.credsSupplied {
-			if auth == InferenceAuthOpenAIAPIKey {
-				installCfg.OpenAIAPIKey = cfg.OpenAIAPIKey
-			} else {
-				installCfg.InferenceProject = cfg.InferenceProject
-			}
+		if d.openAISupplied {
+			installCfg.OpenAIAPIKey = cfg.OpenAIAPIKey
+		}
+		if d.vertexSupplied {
+			installCfg.InferenceProject = cfg.InferenceProject
 		}
 
-		// When vendored, the running binary's embedded templates match the
-		// binary being committed to the repo — no version-skew concern, so
-		// skip the remote fetch to avoid unnecessary API calls.
-		if manifestRef != "" && refResolver != nil && !vendor {
-			scaffoldFiles, fetchErr := FetchRemoteScaffold(
-				ctx, refResolver.client,
-				manifestRef, ref, resolved.Forge,
-				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-				vendor,
-			)
-			if fetchErr == nil {
-				installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-			} else {
-				if resolved.Forge == ForgeGitLab {
-					cr.Error = fmt.Errorf("fetching pinned GitLab scaffold: %w", fetchErr)
-					return cr
-				}
-				progress(repoFullName, "install", fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
-			}
+		if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+			cr.Error = err
+			return cr
 		}
 
 		// Stale vendored assets from an earlier vendored install are
@@ -1743,6 +1888,17 @@ func convergeRepo(ctx context.Context,
 			}
 			staleVendoredPlanned = plan
 			_, staleVendoredActions = applyStaleVendoredPlan(installFiles, plan, cfg.DryRun, repoFullName, progress)
+		}
+
+		// The trace signing key is written before Install, so the seed never
+		// trails the commit that delivers the config naming its key
+		// (ADR 0154). A dry run reports it; a failure stops the repository
+		// before Install.
+		traceActions := convergeTraceSigningKey(ctx, d, cfg, progress)
+		cr.Actions = append(cr.Actions, traceActions...)
+		if actionsError(traceActions) != nil {
+			cr.Error = actionsError(cr.Actions)
+			return cr
 		}
 
 		if cfg.DryRun {
@@ -1775,7 +1931,7 @@ func convergeRepo(ctx context.Context,
 					dryCleanupErrors = append(dryCleanupErrors, a.Detail)
 				}
 			}
-			dryJira := convergeJiraPoll(ctx, d, cfg, progress)
+			dryJira := convergeJiraPoll(ctx, d, cfg, jiraPollDelivery{render: jiraRender}, progress)
 			cr.Actions = append(cr.Actions, dryJira...)
 			for _, a := range dryJira {
 				if a.Action == "error" {
@@ -1811,9 +1967,23 @@ func convergeRepo(ctx context.Context,
 			}
 		}
 
+		// Jira polling converges when the install commits its scaffold:
+		// its credentials are written after Install has written its own,
+		// and a file-based poll resource joins the same scaffold commit.
+		var jiraActions []ComponentAction
+		scaffoldCommit := installCommit
+		installCommit = func(ctx context.Context, owner, repo string, files []forge.TreeFile, direct bool, installed bool) error {
+			jiraActions = convergeJiraPoll(ctx, d, cfg, jiraPollDelivery{
+				render: jiraRender,
+				stage:  func(f forge.TreeFile) { files = append(files, f) },
+			}, progress)
+			return scaffoldCommit(ctx, owner, repo, files, direct, installed)
+		}
+
 		installResult, installErr := Install(ctx, installCfg, resolved.ForgeConfig.Client, installCommit, progress)
 		if installErr != nil {
 			cr.Error = installErr
+			cr.Actions = append(cr.Actions, jiraActions...)
 			if installResult != nil {
 				cr.WIFProvider = installResult.WIFProvider
 			}
@@ -1834,8 +2004,7 @@ func convergeRepo(ctx context.Context,
 		// earlier run wrote the credentials but failed to complete setup or
 		// to delete the obsolete secrets.
 		cleanup := removeObsoleteInferenceSecrets(ctx, resolved, false, false, installResult.ScaffoldFiles, progress)
-		// Jira polling converges once the installation exists.
-		cleanup = append(cleanup, convergeJiraPoll(ctx, d, cfg, progress)...)
+		cleanup = append(cleanup, jiraActions...)
 		cr.Actions = append(cr.Actions, cleanup...)
 		var cleanupErrors []string
 		for _, a := range cleanup {
@@ -1859,8 +2028,27 @@ func convergeRepo(ctx context.Context,
 	}
 
 	// 2d': Converge Jira polling: credential secrets and the forge's poll
-	// resources, or their removal when polling is disabled (#9076).
-	cr.Actions = append(cr.Actions, convergeJiraPoll(ctx, d, cfg, progress)...)
+	// resources, or their removal when polling is disabled (#9076). A
+	// file-based poll resource joins the scaffold commit below (#9109).
+	jiraDelivery := jiraPollDelivery{
+		stage: func(f forge.TreeFile) { allScaffoldFiles = append(allScaffoldFiles, f) },
+	}
+	if d.jira.enabled {
+		rref := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
+		jiraDelivery.render = scaffold.RenderOptions{UpstreamRef: rref.ref, UpstreamTag: rref.tag, UpstreamRepo: resolved.FullsendRepo}
+	}
+	cr.Actions = append(cr.Actions, convergeJiraPoll(ctx, d, cfg, jiraDelivery, progress)...)
+
+	// 2d'': The trace signing key (ADR 0154), before the commit that delivers
+	// the config naming it. A failure stops the repository here. Until that
+	// commit is on the default branch, the default branch's config does not
+	// list the key the secret holds.
+	traceActions := convergeTraceSigningKey(ctx, d, cfg, progress)
+	cr.Actions = append(cr.Actions, traceActions...)
+	if actionsError(traceActions) != nil {
+		cr.Error = actionsError(cr.Actions)
+		return cr
+	}
 
 	// 2e: Commit all scaffold file changes in one atomic commit.
 	// Variable/secret writes above are not rolled back on commit failure;
@@ -1871,7 +2059,10 @@ func convergeRepo(ctx context.Context,
 	// actions for the same path in one commit (#7645, #7651).
 	if len(allScaffoldFiles) > 0 && !cfg.DryRun {
 		allScaffoldFiles = uniqueScaffoldFiles(allScaffoldFiles)
-		if err := commitScaffold(ctx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
+		// The actions so far (variables and secrets already written, among
+		// others) let the commit callback describe the change (#10528).
+		commitCtx := withScaffoldActions(ctx, slices.Clone(cr.Actions))
+		if err := commitScaffold(commitCtx, rr.Owner, rr.Repo, allScaffoldFiles, cfg.Direct, true); err != nil {
 			cr.Actions = append(cr.Actions, ComponentAction{
 				Component: "scaffold",
 				Action:    "error",
@@ -2039,16 +2230,12 @@ func checkPinnedOpenAICredentialContract(ctx context.Context, resolved ResolvedC
 		// templates, which always satisfy the contract.
 		return nil
 	}
-	files, err := FetchRemoteScaffold(ctx, refResolver.client,
+	files, err := refResolver.fetchScaffold(ctx,
 		rref.manifestRef, rref.ref, resolved.Forge,
-		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+		gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 	if err != nil {
-		// Fail closed on both forges. The embedded-template fallback used by
-		// other mutation paths renders against the pinned upstream ref, not
-		// the running binary's version, so it cannot prove that the pinned
-		// reusable workflow declares FULLSEND_OPENAI_API_KEY. Without that
-		// proof, credentials could be written (and the previous ones
-		// deleted) for a workflow that never receives the key.
+		// Verify the pinned workflow declares FULLSEND_OPENAI_API_KEY
+		// before changing any credentials.
 		return fmt.Errorf("fetching pinned %s scaffold to verify %s support (existing credentials were left unchanged): %w",
 			resolved.Forge, InferenceAuthOpenAIAPIKey, err)
 	}
@@ -2149,18 +2336,28 @@ func withoutLegacyOpenAIConsumer(ctx context.Context, resolved ResolvedConfig, f
 	var (
 		shimLegacy    bool
 		legacyCallers []string
-		err           error
 	)
-	switch resolved.InferenceAuth {
-	case InferenceAuthOpenAIAPIKey:
-		shimLegacy, legacyCallers, err = githubLegacyOpenAIConsumers(ctx, resolved, resolved.ForgeConfig.Client)
-	case InferenceAuthOpenAIWIF:
-		shimLegacy, legacyCallers, err = githubIncompatibleOpenAIWIFCallers(ctx, resolved, resolved.ForgeConfig.Client)
-	default:
-		return files, nil
+	// A mix that selects both OpenAI methods needs consumers that serve
+	// both routes, so a consumer either check rejects is dropped.
+	if inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIAPIKey) {
+		shim, callers, err := githubLegacyOpenAIConsumers(ctx, resolved, resolved.ForgeConfig.Client)
+		if err != nil {
+			return nil, err
+		}
+		shimLegacy = shimLegacy || shim
+		legacyCallers = append(legacyCallers, callers...)
 	}
-	if err != nil {
-		return nil, err
+	if inferenceAuthHas(resolved.InferenceAuth, InferenceAuthOpenAIWIF) {
+		shim, callers, err := githubIncompatibleOpenAIWIFCallers(ctx, resolved, resolved.ForgeConfig.Client)
+		if err != nil {
+			return nil, err
+		}
+		shimLegacy = shimLegacy || shim
+		for _, c := range callers {
+			if !slices.Contains(legacyCallers, c) {
+				legacyCallers = append(legacyCallers, c)
+			}
+		}
 	}
 	if !shimLegacy && len(legacyCallers) == 0 {
 		return files, nil
@@ -2252,17 +2449,32 @@ func convergeVariables(ctx context.Context,
 			continue
 		}
 
-		if dryRun {
-			action := "update"
-			if !c.Present {
-				action = "add"
+		// Apply the same disclosure rules to structured output as to the
+		// progress message. Omit both fields when values must stay private.
+		action := "update"
+		if !c.Present {
+			action = "add"
+		}
+		change := ComponentAction{Component: c.Name, Action: action}
+		if varName != forge.VarGCPServiceAccount && !c.ActualSensitive {
+			if c.Present {
+				change.Current = &c.Actual
 			}
-			actions = append(actions, ComponentAction{
-				Component: c.Name,
-				Action:    action,
-				Detail:    fmt.Sprintf("would %s %s: %s → %s", action, varName, c.Actual, expected),
-			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would %s variable %s", action, varName))
+			change.New = &expected
+		}
+
+		if dryRun {
+			current, next := c.Actual, expected
+			if c.ActualSensitive {
+				current, next = redactedVariableValue, redactedVariableValue
+			}
+			detail := fmt.Sprintf("would %s %s: %s → %s", action, varName, current, next)
+			if varName == forge.VarGCPServiceAccount {
+				detail = fmt.Sprintf("would %s %s", action, varName)
+			}
+			change.Detail = detail
+			actions = append(actions, change)
+			progress(repoFullName, "dry-run", dryRunVariableMessage(varName, c.Present, c.ActualSensitive, c.Actual, expected))
 			continue
 		}
 
@@ -2275,29 +2487,62 @@ func convergeVariables(ctx context.Context,
 			})
 			continue
 		}
-		action := "update"
-		if !c.Present {
-			action = "add"
+		detail := fmt.Sprintf("set %s = %s", varName, expected)
+		if varName == forge.VarGCPServiceAccount || c.ActualSensitive {
+			detail = fmt.Sprintf("set %s", varName)
 		}
-		actions = append(actions, ComponentAction{
-			Component: c.Name,
-			Action:    action,
-			Detail:    fmt.Sprintf("set %s = %s", varName, expected),
-		})
+		change.Detail = detail
+		actions = append(actions, change)
 		progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", varName))
 	}
 
 	return actions
 }
 
+// redactedVariableValue replaces a variable's current and new value in
+// dry-run output when the forge reports the stored value as masked or
+// file-delivered. The raw value still drives drift comparison; only the
+// display is redacted.
+const redactedVariableValue = "(redacted)"
+
+// dryRunVariableMessage returns the dry-run progress line for a managed
+// repository variable that would change, naming its current and new value
+// so a reviewer can see the effect before it is applied. Only variables
+// use it: managed variables hold configuration (mint URL, region, review
+// client ID, app set) that is already readable on the forge and declared in
+// the reviewed configuration. FULLSEND_GCP_SERVICE_ACCOUNT names a cloud
+// identity, which dry-run output posted to a PR comment should not expose,
+// so it is reported by name only. A stored value the forge reports as
+// masked or file-delivered hides both values: an administrator who masked
+// the variable expects its value to stay out of logs and PR comments, even
+// though the new value also appears in the reviewed configuration.
+// Secrets are reported by name only and must never go through this helper.
+func dryRunVariableMessage(name string, present bool, currentSensitive bool, current, next string) string {
+	action := "update"
+	if !present {
+		action = "add"
+	}
+	if name == forge.VarGCPServiceAccount {
+		return fmt.Sprintf("Would %s variable %s", action, name)
+	}
+	if !present {
+		return fmt.Sprintf("Would add variable %s: %s", name, next)
+	}
+	if currentSensitive {
+		current, next = redactedVariableValue, redactedVariableValue
+	}
+	return fmt.Sprintf("Would update variable %s: %s → %s", name, current, next)
+}
+
 // convergeSecrets converges the inference secrets for the repo's
 // inference.auth. Secrets are write-only (values cannot be read back from
 // the forge API), so without supplied inputs convergence only confirms
 // presence; validation already rejected repos missing them. Supplied
-// inputs replace every secret of the selected method. Removing the other
-// method's Fullsend-managed secrets is not done here: Converge does it
-// after every convergence step succeeded, so a failed setup keeps the old
-// credentials.
+// inputs replace every secret of the methods they supply; in a mix, the
+// secrets of a method without supplied inputs are reused. Removing the
+// unselected methods' Fullsend-managed secrets is not done here: Converge
+// does it after every convergence step succeeded, so a failed setup keeps
+// the old credentials.
 func convergeSecrets(ctx context.Context,
 	d convergeDiscovery,
 	wifProvider string,
@@ -2328,14 +2573,11 @@ func convergeSecrets(ctx context.Context,
 	// the Vertex credentials (e.g. after switching from openai-api-key),
 	// using the effective configuration's region.
 	region := inferenceRegionForAuth(auth, resolved.InferenceRegion)
-	if region != "" && !d.gcpRegionExists {
+	if region != "" && !d.gcpRegionExists && d.vertexSupplied {
+		change := ComponentAction{Component: "var:" + forge.VarGCPRegion, Action: "add", New: &region}
 		if cfg.DryRun {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region),
-			})
-			progress(repoFullName, "dry-run", fmt.Sprintf("Would add variable %s", forge.VarGCPRegion))
+			change.Detail = fmt.Sprintf("would add %s: %s", forge.VarGCPRegion, region)
+			progress(repoFullName, "dry-run", dryRunVariableMessage(forge.VarGCPRegion, false, false, "", region))
 		} else if err := client.CreateOrUpdateRepoVariable(ctx, resolved.Owner, resolved.Repo, forge.VarGCPRegion, region); err != nil {
 			actions = append(actions, ComponentAction{
 				Component: "var:" + forge.VarGCPRegion,
@@ -2344,13 +2586,10 @@ func convergeSecrets(ctx context.Context,
 			})
 			return actions
 		} else {
-			actions = append(actions, ComponentAction{
-				Component: "var:" + forge.VarGCPRegion,
-				Action:    "add",
-				Detail:    fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region),
-			})
+			change.Detail = fmt.Sprintf("set %s = %s", forge.VarGCPRegion, region)
 			progress(repoFullName, "sync", fmt.Sprintf("Set variable %s", forge.VarGCPRegion))
 		}
+		actions = append(actions, change)
 	}
 
 	if cfg.DryRun {
@@ -2359,7 +2598,7 @@ func convergeSecrets(ctx context.Context,
 	}
 
 	values := inferenceSecretValues(cfg, auth, wifProvider)
-	for _, name := range inferenceSecretsForAuth(auth) {
+	for _, name := range d.suppliedInferenceSecrets() {
 		action := secretWriteAction(d.components, name)
 		if err := client.CreateRepoSecret(ctx, resolved.Owner, resolved.Repo, name, values[name]); err != nil {
 			actions = append(actions, ComponentAction{
@@ -2396,7 +2635,7 @@ func plannedInferenceSecretActions(d convergeDiscovery, progress ProgressFunc) [
 	}
 	repoFullName := d.resolved.Owner + "/" + d.resolved.Repo
 	var actions []ComponentAction
-	for _, name := range inferenceSecretsForAuth(d.resolved.InferenceAuth) {
+	for _, name := range d.suppliedInferenceSecrets() {
 		action := secretWriteAction(d.components, name)
 		actions = append(actions, ComponentAction{
 			Component: "secret:" + name,
@@ -2624,7 +2863,7 @@ func convergeSchedules(ctx context.Context,
 		}
 
 		_, createErr := client.CreatePipelineSchedule(
-			ctx, owner, repo, defaultBranch, spec.Description, spec.Cron, spec.Variables)
+			ctx, owner, repo, defaultBranch, spec.Description, spec.ForRepo(owner, repo).Cron, spec.Variables)
 		if createErr != nil {
 			actions = append(actions, ComponentAction{
 				Component: name,
@@ -2991,7 +3230,9 @@ func convergeRefFiles(ctx context.Context,
 	// UpstreamTag (its distinct version tag) differ. Applied in both the
 	// dry-run and real paths, and reused by the GitLab template-rendering
 	// decision below.
-	isExplicitPin := targetRef != cfg.UpstreamRef && targetRef != cfg.UpstreamTag
+	// Only on the canonical workflow repository: a configured fork's tag
+	// of the same name is an explicit pin resolved against the fork.
+	isExplicitPin := !matchesRunningRelease(resolved.FullsendRepo, targetRef, cfg.UpstreamRef, cfg.UpstreamTag)
 
 	// DryRun path.
 	if cfg.DryRun {
@@ -3010,7 +3251,8 @@ func convergeRefFiles(ctx context.Context,
 				}
 			}
 			if dryTag == "" && (resolved.Forge == ForgeGitHub || resolved.Forge == "") {
-				sha, getRefErr := client.GetRef(ctx, shimOwner, shimRepo, "tags/"+targetRef)
+				upOwner, upRepo := upstreamOwnerRepo(resolved.FullsendRepo)
+				sha, getRefErr := client.GetRef(ctx, upOwner, upRepo, "tags/"+targetRef)
 				if getRefErr != nil {
 					actions = append(actions, ComponentAction{
 						Component: "ref",
@@ -3084,7 +3326,8 @@ func convergeRefFiles(ctx context.Context,
 		if sha != "" && sha != targetRef {
 			newRef, newTag = sha, targetRef
 		} else if resolved.Forge == ForgeGitHub || resolved.Forge == "" {
-			sha, err := client.GetRef(ctx, shimOwner, shimRepo, "tags/"+targetRef)
+			upOwner, upRepo := upstreamOwnerRepo(resolved.FullsendRepo)
+			sha, err := client.GetRef(ctx, upOwner, upRepo, "tags/"+targetRef)
 			if err != nil {
 				actions = append(actions, ComponentAction{
 					Component: "ref",
@@ -3131,11 +3374,11 @@ func convergeRefFiles(ctx context.Context,
 		// abort an upgrade that the embedded templates already satisfy.
 		templateRef, templateTag := newRef, newTag
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, templateTag,
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, templateTag,
 		)
 		if resolver != nil && !resolved.Vendor && isExplicitPin {
 			remote, remoteErr := FetchRemoteScaffold(ctx, resolver.client, targetRef, newRef, ForgeGitLab,
-				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), false)
+				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 			if remoteErr != nil {
 				return nil, []ComponentAction{{Component: "ref", Action: "error",
 					Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", remoteErr)}}
@@ -3251,37 +3494,23 @@ func convergeScaffoldFiles(ctx context.Context,
 	repairVendor := resolved.Vendor
 
 	installCfg := InstallConfig{
-		Owner:             resolved.Owner,
-		Repo:              resolved.Repo,
-		Forge:             resolved.Forge,
-		Roles:             config.PerRepoDefaultRoles(),
-		MintURL:           resolved.MintURL,
-		UpstreamRef:       ref,
-		UpstreamTag:       tag,
-		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
-		Runtime:           resolved.Runtime,
-		VendorBinary:      repairVendor,
+		Owner:                  resolved.Owner,
+		Repo:                   resolved.Repo,
+		Forge:                  resolved.Forge,
+		Roles:                  config.PerRepoDefaultRoles(),
+		MintURL:                resolved.MintURL,
+		UpstreamRef:            ref,
+		UpstreamTag:            tag,
+		UpstreamRepo:           resolved.FullsendRepo,
+		AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
+		Runtime:                resolved.Runtime,
+		VendorBinary:           repairVendor,
 	}
 
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && refResolver != nil && !repairVendor {
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
-			manifestRef, ref, resolved.Forge,
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-			repairVendor,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else {
-			if resolved.Forge == ForgeGitLab {
-				return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", fetchErr)}}
-			}
-			progress(repoFullName, "repair", fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
-		}
+	if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+		return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: err.Error()}}
 	}
 
 	allFiles, buildErr := BuildScaffoldFiles(installCfg)
@@ -3326,7 +3555,7 @@ func convergeScaffoldFiles(ctx context.Context,
 			templateRef = rref.ref
 		}
 		templateFiles, tplErr := collectGitLabUpgradeTemplates(
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), templateRef, "",
+			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, "",
 		)
 		if tplErr == nil {
 			templateFiles, tplErr = applyGitLabExistingWIFTemplates(templateFiles, resolved.DeclaredWIFAudience, resolved.DeclaredServiceAccount)
@@ -3374,6 +3603,9 @@ func convergeScaffoldFiles(ctx context.Context,
 // isUnstampedInstallRef). When neither fullsend_ref nor a release ref is
 // available, the expected content is then still rendered, at
 // config.DefaultUpstreamRef, exactly as that install rendered it.
+//
+// On a GitHub ref upgrade a failed fetch leaves the installed template
+// intact and the caller can still deliver its queued pin-only rewrite.
 func convergeContentDriftFiles(ctx context.Context,
 	resolved ResolvedConfig,
 	cfg ConvergeConfig,
@@ -3381,10 +3613,10 @@ func convergeContentDriftFiles(ctx context.Context,
 	coveredPaths map[string]bool,
 	dcfg DriftConfig,
 	unstampedInstall bool,
-	progress ProgressFunc) ([]forge.TreeFile, []ComponentAction) {
+	pinUpgrade bool,
+	progress ProgressFunc) (files []forge.TreeFile, actions []ComponentAction) {
 
 	repoFullName := resolved.Owner + "/" + resolved.Repo
-	var actions []ComponentAction
 
 	targetRef := resolved.FullsendRef
 	if targetRef == "" && cfg.UpstreamRef == "" && !unstampedInstall {
@@ -3408,25 +3640,12 @@ func convergeContentDriftFiles(ctx context.Context,
 	installCfg.UpstreamRef = ref
 	installCfg.UpstreamTag = tag
 
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && refResolver != nil && !installCfg.VendorBinary {
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
-			manifestRef, ref, resolved.Forge,
-			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest),
-			installCfg.VendorBinary,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else {
-			if resolved.Forge == ForgeGitLab {
-				return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: fmt.Sprintf("fetching pinned GitLab scaffold: %v", fetchErr)}}
-			}
-			progress(repoFullName, "content-drift",
-				fmt.Sprintf("remote scaffold fetch failed, using embedded templates: %v", fetchErr))
+	if err := installCfg.loadPinnedScaffold(ctx, refResolver, manifestRef); err != nil {
+		if pinUpgrade && resolved.Forge == ForgeGitHub {
+			progress(repoFullName, "content-drift", fmt.Sprintf("%v: delivering the pin upgrade only; run install again to deliver template changes", err))
+			return nil, nil
 		}
+		return nil, []ComponentAction{{Component: "scaffold", Action: "error", Detail: err.Error()}}
 	}
 
 	expectedFiles, buildErr := BuildScaffoldFiles(installCfg)
@@ -3481,13 +3700,9 @@ func convergeContentDriftFiles(ctx context.Context,
 		}
 	}
 
-	if cfg.DryRun && len(actions) > 0 {
-		progress(repoFullName, "dry-run",
-			fmt.Sprintf("Would repair %d files with content drift", len(actions)))
-	} else if len(repairFiles) > 0 {
-		progress(repoFullName, "repair",
-			fmt.Sprintf("Repairing %d files with content drift", len(repairFiles)))
-	}
+	// The caller reports the repair count after it filters the repairs
+	// (collectConvergeScaffoldFiles), so the count matches what is
+	// committed or previewed.
 
 	// Orphan file detection: check for managed scaffold files that
 	// exist on the forge but are no longer produced by the current
@@ -3578,6 +3793,11 @@ type resolvedRef struct {
 // Its embedded templates already match the running binary, so no
 // remote fetch or upstream client is required — see the GitLab-only
 // guard in convergeRepo and InstallConfig.Pinned.
+//
+// That shortcut applies only when the resolver is bound to the canonical
+// fullsend-ai/fullsend (or is nil): the running release is a commit of
+// that repository, so a configured fork's same-named tag is an explicit
+// pin, resolved against the fork with its templates fetched from it.
 func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag string, resolver *RefResolver) resolvedRef {
 	ref := fullsendRef
 	tag := upstreamTag
@@ -3585,7 +3805,7 @@ func resolveTargetRef(ctx context.Context, fullsendRef, upstreamRef, upstreamTag
 
 	if ref == "" && upstreamRef != "" {
 		ref = upstreamRef
-	} else if ref != "" && (ref == upstreamRef || ref == upstreamTag) {
+	} else if ref != "" && matchesRunningRelease(resolver.workflowRepo(), ref, upstreamRef, upstreamTag) {
 		// The manifest's fullsendRef is the generated release-default
 		// baseline, not a differing explicit pin (see doc comment
 		// above). Resolve to upstreamRef exactly as the unpinned branch
@@ -3694,6 +3914,63 @@ func convergeRepoCredentials(ctx context.Context, d convergeDiscovery, wifProvid
 	return actions, nil
 }
 
+// supersedePinOnlyRefFiles merges content-drift repairs into files, the
+// scaffold files already queued. A repair for a pin-only ref path (see
+// collectConvergeScaffoldFiles) replaces that queued file in place, so one
+// run delivers both the new pin and any template change shipped with it,
+// such as a changed shim trigger (#9714). The replacement keeps the pin the
+// ref upgrade wrote (withQueuedPin), so the repository's pinning style
+// (SHA with tag comment, plain tag or branch) does not change. A shim
+// repair rendered at the other workflow extension (.yml vs .yaml) replaces
+// the queued shim at its installed path instead of adding a second shim.
+// Other repairs are appended.
+func supersedePinOnlyRefFiles(files, driftFiles []forge.TreeFile, pinOnly map[string]bool, fc ForgeConfig) []forge.TreeFile {
+	workflowPaths := fc.WorkflowPaths
+	for _, df := range driftFiles {
+		idx := slices.IndexFunc(files, func(f forge.TreeFile) bool {
+			if !pinOnly[f.Path] {
+				return false
+			}
+			return f.Path == df.Path ||
+				(slices.Contains(workflowPaths, f.Path) && slices.Contains(workflowPaths, df.Path))
+		})
+		if idx < 0 {
+			files = append(files, df)
+			continue
+		}
+		files[idx].Content = withQueuedPin(df.Content, files[idx].Content, fc)
+	}
+	return files
+}
+
+// countUpdates counts the update actions in actions.
+func countUpdates(actions []ComponentAction) int {
+	n := 0
+	for _, a := range actions {
+		if a.Action == "update" {
+			n++
+		}
+	}
+	return n
+}
+
+// withQueuedPin returns full with every fullsend workflow pin replaced by
+// the pin in queued, the pin-only rewrite convergeRefFiles produced. The
+// content-drift template always renders a semver target as "<sha>  # tag",
+// while the ref upgrade keeps a repository's own style (a plain tag stays
+// a plain tag). When queued has no pin, full is returned unchanged.
+func withQueuedPin(full, queued []byte, fc ForgeConfig) []byte {
+	if fc.ShimRefPattern == nil {
+		return full
+	}
+	m := fc.ShimRefPattern.FindSubmatchIndex(queued)
+	if len(m) < 4 || m[3] < 0 {
+		return full
+	}
+	pin := strings.ReplaceAll(string(queued[m[3]:m[1]]), "$", "$$")
+	return []byte(fc.ShimRefPattern.ReplaceAllString(string(full), "${1}"+pin))
+}
+
 // collectConvergeScaffoldFiles plans atomic scaffold and configuration delivery.
 // It returns the planned files and actions without writing credentials.
 func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg ConvergeConfig, refResolver *RefResolver, progress ProgressFunc) ([]forge.TreeFile, []ComponentAction, error) {
@@ -3715,11 +3992,10 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 	}
 
 	// A ref upgrade only rewrites the shim's version marker. When the
-	// installed GitHub shim cannot forward FULLSEND_OPENAI_API_KEY, queueing
-	// that marker-only rewrite would also exclude the shim from content-drift
-	// repair and deliver a shim that still cannot use the selected credential.
-	// Leave the shim to content-drift repair, which renders the full template
-	// at the target ref.
+	// installed GitHub shim cannot forward FULLSEND_OPENAI_API_KEY, that
+	// marker-only rewrite would deliver a shim that still cannot use the
+	// selected credential. Leave the shim to content-drift repair, which
+	// renders the full template at the target ref.
 	refFiles, legacyErr := withoutLegacyOpenAIConsumer(ctx, resolved, refFiles)
 	if legacyErr != nil {
 		return allScaffoldFiles, actions, legacyErr
@@ -3774,16 +4050,48 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 	// structure changed between releases while the ref stayed the
 	// same). This is the gap that caused #6576: converge only checked
 	// presence, not content, so stale-but-present files were skipped.
+	//
+	// On GitHub every ref file is a pin-only rewrite (see
+	// convergeRefFiles), so content drift still checks those paths and
+	// may supersede them with the full template at the target ref. The
+	// dry run queues no ref files, so this also gives both runs the same
+	// skip set (#9714).
+	driftCoveredPaths := refFileSet
+	var pinOnlyPaths map[string]bool
+	if resolved.Forge != ForgeGitLab && len(refFiles) > 0 {
+		pinOnlyPaths = make(map[string]bool, len(refFiles))
+		for _, f := range refFiles {
+			pinOnlyPaths[f.Path] = true
+		}
+		driftCoveredPaths = make(map[string]bool, len(refFileSet))
+		for p := range refFileSet {
+			if !pinOnlyPaths[p] {
+				driftCoveredPaths[p] = true
+			}
+		}
+	}
+	pinUpgrade := slices.ContainsFunc(refActions, func(a ComponentAction) bool {
+		return a.Component == "ref" && a.Action == "upgrade"
+	})
 	contentDriftFiles, contentDriftActions := convergeContentDriftFiles(
-		ctx, resolved, cfg, refResolver, refFileSet,
+		ctx, resolved, cfg, refResolver, driftCoveredPaths,
 		DriftConfig{
-			ReviewAppClientID: d.reviewClientID,
-			AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-			ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
+			ReviewAppClientID:      d.reviewClientID,
+			AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+			ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+			ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
 		},
 		unstampedWorkflow(resolved.Forge, d.components),
+		pinUpgrade,
 		progress,
 	)
+	if n := countUpdates(contentDriftActions); n > 0 {
+		if cfg.DryRun {
+			progress(resolved.Owner+"/"+resolved.Repo, "dry-run", fmt.Sprintf("Would repair %d files with content drift", n))
+		} else {
+			progress(resolved.Owner+"/"+resolved.Repo, "repair", fmt.Sprintf("Repairing %d files with content drift", n))
+		}
+	}
 	actions = append(actions, contentDriftActions...)
 
 	var contentErrors []string
@@ -3795,7 +4103,8 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 	if len(contentErrors) > 0 {
 		return allScaffoldFiles, actions, fmt.Errorf("convergence errors: %s", strings.Join(contentErrors, "; "))
 	}
-	allScaffoldFiles = append(allScaffoldFiles, contentDriftFiles...)
+	allScaffoldFiles = supersedePinOnlyRefFiles(allScaffoldFiles, contentDriftFiles,
+		pinOnlyPaths, resolved.ForgeConfig)
 
 	// Root input migration uses the wrapper that will actually be committed,
 	// including ref upgrades, repairs and remote pinned templates.

@@ -364,7 +364,7 @@ func TestMintDeployCmd_DryRunWithPemDir(t *testing.T) {
 
 func TestMintDeployCmd_DryRunWithBadPemDir(t *testing.T) {
 	cmd := newRootCmd()
-	cmd.SetArgs([]string{"mint", "deploy", "--project=my-project-id", "--dry-run", "--pem-dir=/nonexistent"})
+	cmd.SetArgs([]string{"mint", "deploy", "--project=my-project-id", "--dry-run", "--pem-dir=" + filepath.Join(t.TempDir(), "missing")})
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--pem-dir")
@@ -826,7 +826,7 @@ func TestMintDeployCmd_CloudflareDryRunWithBadPemDir(t *testing.T) {
 		"mint", "deploy",
 		"--platform=cloudflare",
 		"--dry-run",
-		"--pem-dir=/nonexistent/path",
+		"--pem-dir=" + filepath.Join(t.TempDir(), "missing"),
 	})
 	err := cmd.Execute()
 	require.Error(t, err)
@@ -2404,8 +2404,10 @@ func TestLookupAppID_RateLimit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withNoToken(t)
+			withAppIDLookupRetryStubs(t)
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-RateLimit-Remaining", "0")
 				w.WriteHeader(tc.code)
 			}))
 			defer srv.Close()
@@ -2488,6 +2490,7 @@ func TestLookupAppID_GHTokenTakesPrecedence(t *testing.T) {
 func TestLookupAppID_RateLimitAuthenticated(t *testing.T) {
 	t.Setenv("GH_TOKEN", "ghp_some_token")
 	t.Setenv("GITHUB_TOKEN", "")
+	withAppIDLookupRetryStubs(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -2528,6 +2531,404 @@ func TestLookupAppID_UsesResolveTokenFallback(t *testing.T) {
 	appID, err := lookupAppID(context.Background(), "test-app")
 	require.NoError(t, err)
 	assert.Equal(t, 88, appID)
+}
+
+// --- lookupAppID rate-limit retry tests ---
+
+// withAppIDLookupRetryStubs pins the retry clock to a fixed time and
+// replaces the retry sleep with one that records each wait and returns at
+// once. It returns the fixed time and a pointer to the recorded waits.
+func withAppIDLookupRetryStubs(t *testing.T) (time.Time, *[]time.Duration) {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	var waits []time.Duration
+	origNow, origSleep := appIDLookupNowFn, appIDLookupSleepFn
+	appIDLookupNowFn = func() time.Time { return now }
+	appIDLookupSleepFn = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		return nil
+	}
+	t.Cleanup(func() {
+		appIDLookupNowFn, appIDLookupSleepFn = origNow, origSleep
+	})
+	return now, &waits
+}
+
+// appIDLookupServer serves GET /apps/{slug}: the first len(failures)
+// requests get the corresponding failure response and later ones succeed
+// with app ID 4242. It returns a pointer to the request count.
+func appIDLookupServer(t *testing.T, failures ...func(http.ResponseWriter)) *int {
+	t.Helper()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls <= len(failures) {
+			failures[calls-1](w)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id": 4242}`)
+	}))
+	t.Cleanup(srv.Close)
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	t.Cleanup(func() { githubAPIBaseURL = orig })
+	return &calls
+}
+
+// rateLimitResponse writes status with the given headers and body.
+func rateLimitResponse(status int, headers map[string]string, body string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}
+}
+
+func TestLookupAppID_Retries429ThenSucceeds(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusTooManyRequests, nil, ""))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{appIDLookupBackoffBase}, *waits,
+		"a 429 without rate-limit headers waits the base backoff")
+}
+
+func TestLookupAppID_HonorsRetryAfter(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "7"}, ""))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{7 * time.Second}, *waits)
+}
+
+func TestLookupAppID_RateLimit403WaitsForReset(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	reset := now.Add(10 * time.Second)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, map[string]string{
+		"X-RateLimit-Remaining": "0",
+		"X-RateLimit-Reset":     fmt.Sprint(reset.Unix()),
+	}, `{"message":"API rate limit exceeded"}`))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Equal(t, []time.Duration{11 * time.Second}, *waits,
+		"an exhausted primary quota waits until its reset plus one second")
+}
+
+func TestLookupAppID_RateLimit403Message(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, nil,
+		`{"message":"You have exceeded a secondary rate limit."}`))
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, 2, *calls)
+	assert.Len(t, *waits, 1)
+}
+
+func TestLookupAppID_Plain403NotRetried(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusForbidden, nil, `{"message":"Resource not accessible"}`))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+	assert.Contains(t, err.Error(), `unauthenticated request; message "Resource not accessible"`)
+	assert.NotContains(t, err.Error(), "rate limit")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+// withLookupToken overrides lookupTokenFn to return token. Restores the
+// original on cleanup.
+func withLookupToken(t *testing.T, token string) {
+	t.Helper()
+	orig := lookupTokenFn
+	lookupTokenFn = func() (string, error) { return token, nil }
+	t.Cleanup(func() { lookupTokenFn = orig })
+}
+
+// appIDLookupAuthServer serves GET /apps/{slug} with respond and records the
+// Authorization header of each request.
+func appIDLookupAuthServer(t *testing.T, respond func(w http.ResponseWriter, auth string)) *[]string {
+	t.Helper()
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		auths = append(auths, auth)
+		respond(w, auth)
+	}))
+	t.Cleanup(srv.Close)
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	t.Cleanup(func() { githubAPIBaseURL = orig })
+	return &auths
+}
+
+func TestLookupAppID_Authenticated403FallsBackUnauthenticated(t *testing.T) {
+	const token = "fake-actions-token-for-tests"
+	withLookupToken(t, token)
+	_, waits := withAppIDLookupRetryStubs(t)
+	auths := appIDLookupAuthServer(t, func(w http.ResponseWriter, auth string) {
+		if auth != "" {
+			w.Header().Set("X-RateLimit-Remaining", "4999")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id": 4242}`)
+	})
+
+	appID, err := lookupAppID(context.Background(), "some-app")
+	require.NoError(t, err)
+	assert.Equal(t, 4242, appID)
+	assert.Equal(t, []string{"Bearer " + token, ""}, *auths,
+		"a permission-style 403 is retried exactly once, without the token")
+	assert.Empty(t, *waits, "the unauthenticated fallback does not wait")
+}
+
+func TestLookupAppID_Authenticated403FallbackAlsoRefused(t *testing.T) {
+	const token = "fake-actions-token-for-tests"
+	withLookupToken(t, token)
+	_, waits := withAppIDLookupRetryStubs(t)
+	auths := appIDLookupAuthServer(t, func(w http.ResponseWriter, auth string) {
+		w.Header().Set("X-GitHub-Request-Id", "ABCD:1234")
+		w.WriteHeader(http.StatusForbidden)
+		if auth != "" {
+			fmt.Fprint(w, `{"message":"Resource not accessible by integration"}`)
+			return
+		}
+		fmt.Fprint(w, `{"message":"Forbidden"}`)
+	})
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Len(t, *auths, 2, "permanent 403s are not retried beyond the single fallback")
+	assert.Empty(t, *waits)
+	msg := err.Error()
+	assert.Contains(t, msg, "GitHub API returned 403 for app some-app (unauthenticated request; message \"Forbidden\"")
+	assert.Contains(t, msg, "retried without a token after the authenticated request failed")
+	assert.Contains(t, msg, "authenticated request; message \"Resource not accessible by integration\"")
+	assert.Contains(t, msg, "X-GitHub-Request-Id=ABCD:1234")
+	assert.NotContains(t, msg, token)
+	var statusErr *appIDLookupStatusError
+	require.ErrorAs(t, err, &statusErr)
+	assert.False(t, statusErr.authenticated, "the outermost error is the unauthenticated fallback")
+}
+
+func TestLookupAppID_AuthenticatedRateLimit403KeepsToken(t *testing.T) {
+	const token = "fake-actions-token-for-tests"
+	withLookupToken(t, token)
+	_, waits := withAppIDLookupRetryStubs(t)
+	auths := appIDLookupAuthServer(t, func(w http.ResponseWriter, _ string) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"message":"You have exceeded a secondary rate limit."}`)
+	})
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Len(t, *auths, appIDLookupMaxAttempts)
+	for _, auth := range *auths {
+		assert.Equal(t, "Bearer "+token, auth, "a rate-limit 403 is retried with the token, not unauthenticated")
+	}
+	assert.Len(t, *waits, appIDLookupMaxAttempts-1)
+}
+
+func TestLookupAppID_DiagnosticsRedactToken(t *testing.T) {
+	const token = "fake-actions-token-for-tests"
+	withLookupToken(t, token)
+	withAppIDLookupRetryStubs(t)
+	appIDLookupAuthServer(t, func(w http.ResponseWriter, auth string) {
+		for k, v := range map[string]string{
+			"X-RateLimit-Limit":     "5000",
+			"X-RateLimit-Remaining": "4990",
+			"X-RateLimit-Used":      "10",
+			"X-RateLimit-Reset":     "1800000000",
+			"X-RateLimit-Resource":  "core",
+			"X-GitHub-Request-Id":   "ABCD:1234",
+		} {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(http.StatusForbidden)
+		if auth == "" {
+			fmt.Fprint(w, `{"message":"denied"}`)
+			return
+		}
+		// Echo the token GitHub received, as a hostile or buggy proxy might.
+		fmt.Fprintf(w, `{"message":"token %s denied\nby policy"}`, strings.TrimPrefix(auth, "Bearer "))
+	})
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	msg := err.Error()
+	assert.NotContains(t, msg, token)
+	assert.Contains(t, msg, "[REDACTED] denied by policy", "control characters are flattened")
+	for _, want := range []string{
+		"403", "X-RateLimit-Limit=5000", "X-RateLimit-Remaining=4990", "X-RateLimit-Used=10",
+		"X-RateLimit-Reset=1800000000", "X-RateLimit-Resource=core", "X-GitHub-Request-Id=ABCD:1234",
+	} {
+		assert.Contains(t, msg, want)
+	}
+	assert.NotContains(t, msg, "Retry-After=", "absent headers are not reported")
+}
+
+func TestAppIDLookupDiagnostics(t *testing.T) {
+	resp := &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}}
+	assert.Equal(t, "unauthenticated request; no error message", appIDLookupDiagnostics(resp, []byte("<html>"), ""))
+	assert.Equal(t, "authenticated request; no error message", appIDLookupDiagnostics(resp, nil, "tok"))
+
+	long := strings.Repeat("é", 300)
+	got := appIDLookupDiagnostics(resp, []byte(`{"message":"`+long+`"}`), "")
+	assert.Contains(t, got, strings.Repeat("é", 200)+"...")
+	assert.NotContains(t, got, strings.Repeat("é", 201), "the message is bounded by runes")
+
+	assert.Equal(t, "a b", appIDLookupSafeText("a\x1bb", "", 10))
+	assert.Equal(t, "[REDACTED]", appIDLookupSafeText("secret-token", "secret-token", 20))
+}
+
+func TestLookupAppID_NotFoundNotRetried(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusNotFound, nil, ""))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+func TestLookupAppID_GivesUpAfterMaxAttempts(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	failures := make([]func(http.ResponseWriter), appIDLookupMaxAttempts+1)
+	for i := range failures {
+		failures[i] = rateLimitResponse(http.StatusTooManyRequests, nil, "")
+	}
+	calls := appIDLookupServer(t, failures...)
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Contains(t, err.Error(), fmt.Sprintf("gave up after %d attempts", appIDLookupMaxAttempts))
+	assert.Equal(t, appIDLookupMaxAttempts, *calls)
+	assert.Equal(t, []time.Duration{
+		appIDLookupBackoffBase, 2 * appIDLookupBackoffBase, 4 * appIDLookupBackoffBase,
+	}, *waits, "the backoff doubles between attempts")
+}
+
+func TestLookupAppID_WaitBeyondBudgetNotTaken(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t, rateLimitResponse(http.StatusForbidden, map[string]string{
+		"X-RateLimit-Remaining": "0",
+		"X-RateLimit-Reset":     fmt.Sprint(now.Add(30 * time.Minute).Unix()),
+	}, ""))
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Contains(t, err.Error(), "exceeds the 2m0s retry budget")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits, "a wait beyond the budget must not be slept")
+}
+
+func TestLookupAppID_CumulativeWaitBudget(t *testing.T) {
+	withNoToken(t)
+	_, waits := withAppIDLookupRetryStubs(t)
+	retry50 := rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "50"}, "")
+	calls := appIDLookupServer(t, retry50, retry50, retry50)
+
+	_, err := lookupAppID(context.Background(), "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "retry budget")
+	assert.Equal(t, 3, *calls)
+	assert.Equal(t, []time.Duration{50 * time.Second, 50 * time.Second}, *waits,
+		"a third 50s wait would exceed the 2m total budget")
+}
+
+func TestLookupAppID_WaitBeyondDeadlineNotTaken(t *testing.T) {
+	withNoToken(t)
+	now, waits := withAppIDLookupRetryStubs(t)
+	calls := appIDLookupServer(t,
+		rateLimitResponse(http.StatusTooManyRequests, map[string]string{"Retry-After": "90"}, ""))
+	ctx, cancel := context.WithDeadline(context.Background(), now.Add(time.Minute))
+	defer cancel()
+
+	_, err := lookupAppID(ctx, "some-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "exceeds the context deadline")
+	assert.Equal(t, 1, *calls)
+	assert.Empty(t, *waits)
+}
+
+func TestLookupAppID_ContextCancelledDuringWait(t *testing.T) {
+	withNoToken(t)
+	// Real sleep: cancellation must interrupt it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := appIDLookupServer(t, func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+	})
+
+	start := time.Now()
+	_, err := lookupAppID(ctx, "some-app")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Contains(t, err.Error(), "rate limit")
+	assert.Less(t, time.Since(start), 10*time.Second, "cancellation must interrupt the wait")
+	assert.Equal(t, 1, *calls)
+}
+
+func TestClassifyAppIDRateLimit(t *testing.T) {
+	classify := func(status int, headers map[string]string, body string) *appIDRateLimit {
+		h := http.Header{}
+		for k, v := range headers {
+			h.Set(k, v)
+		}
+		return classifyAppIDRateLimit(&http.Response{StatusCode: status, Header: h}, []byte(body))
+	}
+
+	assert.Nil(t, classify(http.StatusOK, nil, ""))
+	assert.Nil(t, classify(http.StatusInternalServerError, nil, ""))
+	assert.Nil(t, classify(http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "12"}, ""))
+	assert.NotNil(t, classify(http.StatusForbidden, map[string]string{"Retry-After": "3"}, ""))
+	assert.NotNil(t, classify(http.StatusForbidden, nil, `{"message":"API rate limit exceeded"}`))
+
+	rl := classify(http.StatusTooManyRequests, map[string]string{
+		"Retry-After": "not-a-number", "X-RateLimit-Reset": "garbage",
+	}, "")
+	require.NotNil(t, rl)
+	assert.Zero(t, rl.retryAfter, "an unusable Retry-After is ignored")
+	assert.True(t, rl.resetAt.IsZero(), "an unusable X-RateLimit-Reset is ignored")
+	assert.Equal(t, appIDLookupBackoffBase, rl.wait(time.Now(), 1),
+		"unusable headers fall back to the bounded backoff")
 }
 
 // --- verifyPEMMatchesApp tests ---
@@ -2698,7 +3099,7 @@ func TestLoadAppSetPEMs_InvalidPEM(t *testing.T) {
 }
 
 func TestLoadAppSetPEMs_BadDir(t *testing.T) {
-	_, _, err := loadAppSetPEMs(context.Background(), "/nonexistent/path", "fullsend-ai", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), filepath.Join(t.TempDir(), "missing"), "fullsend-ai", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--pem-dir")
 }

@@ -3,10 +3,13 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,6 +25,19 @@ const (
 // which was replaced by the provider-specific tracker mapping (#9074).
 var errLegacyCreateIssues = errors.New("create_issues is no longer supported: move create_issues.allow_targets to tracker.<provider>.allowed_targets " +
 	"(tracker.github.allowed_targets.orgs/repos, tracker.gitlab.allowed_targets.groups/repos, or tracker.jira.allowed_targets.projects)")
+
+// ManagedRemovedKeyError returns the dedicated migration error for a
+// top-level key the managed configuration removed with a migration path
+// (currently create_issues), or nil when the key has none. Managed-config
+// decoding reports it instead of the generic unknown-field error, and the
+// adoption proposal keeps such a key in the suggested block so the operator
+// reads where the setting moved instead of a bare "no such setting".
+func ManagedRemovedKeyError(key string) error {
+	if key == "create_issues" {
+		return errLegacyCreateIssues
+	}
+	return nil
+}
 
 // errLegacyScalarTracker reports a scalar tracker value (tracker: jira),
 // which the provider-discriminated tracker mapping replaced (#9074).
@@ -97,8 +113,36 @@ const DefaultJiraAPIURL = "https://api.atlassian.com"
 
 // DefaultJiraPollQuery is the JQL predicate the Jira poller uses when
 // tracker.jira.poll.query is unset. It is always scoped to the configured
-// project (see JiraTrackingConfig.PollJQL).
-const DefaultJiraPollQuery = "statusCategory != Done ORDER BY updated DESC"
+// project (see JiraTrackingConfig.PollJQL). It carries no ORDER BY, so the
+// poller serves the oldest change first (ADR 0085, Decision item 2).
+const DefaultJiraPollQuery = "statusCategory != Done"
+
+// Bounds and default of tracker.jira.poll.max_dispatches_per_cycle (ADR 0085,
+// Decision items 3 and 4).
+const (
+	// DefaultJiraPollMaxDispatchesPerCycle applies when the key is unset.
+	DefaultJiraPollMaxDispatchesPerCycle = 100
+	// MinJiraPollMaxDispatchesPerCycle is the smallest value the key accepts.
+	MinJiraPollMaxDispatchesPerCycle = 1
+	// MaxJiraPollMaxDispatchesPerCycle is the largest value the key accepts:
+	// GitHub's 256-job matrix limit less a small margin. The poller's
+	// per-issue record limit, maxRecordsPerIssue in internal/jirapoll, is
+	// the same number.
+	MaxJiraPollMaxDispatchesPerCycle = 250
+)
+
+// Bounds and default of tracker.jira.poll.backfill_window_hours (ADR 0085,
+// Decision items 2 and 4).
+const (
+	// DefaultJiraPollBackfillWindowHours applies when the key is unset.
+	DefaultJiraPollBackfillWindowHours = 24
+	// MinJiraPollBackfillWindowHours is the smallest value the key accepts.
+	MinJiraPollBackfillWindowHours = 1
+	// MaxJiraPollBackfillWindowHours is the largest value the key accepts.
+	// The ADR sets no upper limit; this is the longest window a
+	// time.Duration holds, about 292 years.
+	MaxJiraPollBackfillWindowHours = int(math.MaxInt64 / time.Hour)
+)
 
 // JiraTrackingConfig holds Jira issue-tracking settings: the Jira site and
 // project this repository is connected to, the cross-project issue
@@ -112,6 +156,8 @@ type JiraTrackingConfig struct {
 	BaseURL string `yaml:"base_url,omitempty"`
 	// APIURL is the Jira API gateway URL; empty means DefaultJiraAPIURL.
 	APIURL string `yaml:"api_url,omitempty"`
+	// RunLabel is added at the start of Jira-sourced runs. Empty disables it.
+	RunLabel string `yaml:"run_label,omitempty"`
 	// Project is the key of the single Jira project configured for this
 	// repository. Required when any connection or poll setting is present.
 	Project        string             `yaml:"project,omitempty"`
@@ -127,14 +173,21 @@ type JiraPollConfig struct {
 	// Query is the JQL the poller runs, before project scoping; empty
 	// means DefaultJiraPollQuery.
 	Query string `yaml:"query,omitempty"`
+	// MaxDispatchesPerCycle is the number of dispatch records at which a
+	// poll cycle stops reading issues; nil means
+	// DefaultJiraPollMaxDispatchesPerCycle.
+	MaxDispatchesPerCycle *int `yaml:"max_dispatches_per_cycle,omitempty"`
+	// BackfillWindowHours is the length of the poller's backfill window in
+	// hours; nil means DefaultJiraPollBackfillWindowHours.
+	BackfillWindowHours *int `yaml:"backfill_window_hours,omitempty"`
 }
 
 // jiraTrackingKeys, jiraPollKeys, and jiraAllowedTargetsKeys are the keys
 // accepted in tracker.jira, tracker.jira.poll, and
 // tracker.jira.allowed_targets.
 var (
-	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "project": true, "allowed_targets": true, "poll": true}
-	jiraPollKeys           = map[string]bool{"enabled": true, "query": true}
+	jiraTrackingKeys       = map[string]bool{"base_url": true, "api_url": true, "run_label": true, "project": true, "allowed_targets": true, "poll": true}
+	jiraPollKeys           = map[string]bool{"enabled": true, "query": true, "max_dispatches_per_cycle": true, "backfill_window_hours": true}
 	jiraAllowedTargetsKeys = map[string]bool{"projects": true}
 )
 
@@ -143,6 +196,7 @@ var (
 var jiraCredentialKeys = map[string]bool{
 	"token": true, "api_token": true, "jira_token": true, "email": true, "user_email": true,
 	"jira_email": true, "password": true, "secret": true, "credentials": true, "username": true,
+	"client_id": true, "client_secret": true, "oauth_client_id": true, "oauth_client_secret": true,
 }
 
 // jiraTrackingPlain has JiraTrackingConfig's fields but not its
@@ -160,7 +214,8 @@ func (j *JiraTrackingConfig) UnmarshalYAML(n *yaml.Node) error {
 			key := r.Content[i].Value
 			if jiraCredentialKeys[strings.ToLower(key)] {
 				return managedFieldError(r.Content[i], fmt.Sprintf("tracker.jira: %q must not be set in config: "+
-					"supply the Jira token and account email as the FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL repository secrets", key))
+					"supply the Jira token and account email as the FULLSEND_JIRA_TOKEN and FULLSEND_JIRA_EMAIL repository secrets, "+
+					"or OAuth 2.0 client credentials as FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET", key))
 			}
 		}
 		if err := checkMappingKeys(r, jiraTrackingKeys, "tracker.jira"); err != nil {
@@ -176,8 +231,39 @@ func (j *JiraTrackingConfig) UnmarshalYAML(n *yaml.Node) error {
 				}
 			}
 		}
+		if poll := mappingNode(r, "poll"); poll != nil && poll.Kind == yaml.MappingNode {
+			if err := checkJiraPollWholeNumbers(poll, "tracker.jira.poll"); err != nil {
+				return err
+			}
+		}
 	}
 	return n.Decode((*jiraTrackingPlain)(j))
+}
+
+// checkJiraPollWholeNumbers rejects a poller limit in poll mapping n that is
+// not a whole number. yaml.v3 decodes 2.5 into an int field as 2, so the
+// value is rejected here instead of being rounded down. context names the
+// mapping in the error.
+func checkJiraPollWholeNumbers(n *yaml.Node, context string) error {
+	for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+		if v := mappingNode(n, key); v != nil && v.ShortTag() != "!!int" && v.ShortTag() != "!!null" {
+			return managedFieldError(v, context+"."+key+" must be a whole number")
+		}
+	}
+	return nil
+}
+
+// validateJiraPollLimits checks the poller's per-cycle limit and backfill
+// window in hours against their bounds (ADR 0085, Decision items 2 to 4).
+// field names the poll mapping in the error.
+func validateJiraPollLimits(field string, limit, hours int) error {
+	if limit < MinJiraPollMaxDispatchesPerCycle || limit > MaxJiraPollMaxDispatchesPerCycle {
+		return fmt.Errorf("%s.max_dispatches_per_cycle must be a whole number from %d to %d (got %d)", field, MinJiraPollMaxDispatchesPerCycle, MaxJiraPollMaxDispatchesPerCycle, limit)
+	}
+	if hours < MinJiraPollBackfillWindowHours || hours > MaxJiraPollBackfillWindowHours {
+		return fmt.Errorf("%s.backfill_window_hours must be a whole number of hours from %d to %d (got %d)", field, MinJiraPollBackfillWindowHours, MaxJiraPollBackfillWindowHours, hours)
+	}
+	return nil
 }
 
 // EffectiveAPIURL returns api_url, or DefaultJiraAPIURL when it is unset.
@@ -202,6 +288,24 @@ func (j *JiraTrackingConfig) PollQuery() string {
 	return j.Poll.Query
 }
 
+// PollMaxDispatchesPerCycle returns poll.max_dispatches_per_cycle, or
+// DefaultJiraPollMaxDispatchesPerCycle when it is unset.
+func (j *JiraTrackingConfig) PollMaxDispatchesPerCycle() int {
+	if j == nil || j.Poll == nil || j.Poll.MaxDispatchesPerCycle == nil {
+		return DefaultJiraPollMaxDispatchesPerCycle
+	}
+	return *j.Poll.MaxDispatchesPerCycle
+}
+
+// PollBackfillWindowHours returns poll.backfill_window_hours, or
+// DefaultJiraPollBackfillWindowHours when it is unset.
+func (j *JiraTrackingConfig) PollBackfillWindowHours() int {
+	if j == nil || j.Poll == nil || j.Poll.BackfillWindowHours == nil {
+		return DefaultJiraPollBackfillWindowHours
+	}
+	return *j.Poll.BackfillWindowHours
+}
+
 // PollJQL returns the poller's JQL: the configured (or default) query
 // scoped to the repository's project (see ScopeJQLToProject).
 func (j *JiraTrackingConfig) PollJQL() string {
@@ -209,9 +313,9 @@ func (j *JiraTrackingConfig) PollJQL() string {
 }
 
 // HasConnectionSettings reports whether the mapping sets any setting
-// beyond allowed_targets (base_url, api_url, project, or poll).
+// beyond allowed_targets (base_url, api_url, project, run_label, or poll).
 func (j *JiraTrackingConfig) HasConnectionSettings() bool {
-	return j != nil && (j.BaseURL != "" || j.APIURL != "" || j.Project != "" || j.Poll != nil)
+	return j != nil && (j.BaseURL != "" || j.APIURL != "" || j.Project != "" || j.RunLabel != "" || j.Poll != nil)
 }
 
 // jqlOrderByRe finds a trailing ORDER BY clause, case-insensitively.
@@ -224,10 +328,29 @@ var jqlOrderByRe = regexp.MustCompile(`(?i)\border\s+by\b`)
 // value is not split. An empty predicate (a query that is only an
 // ORDER BY clause) yields `project = "<project>"` plus the ORDER BY.
 func ScopeJQLToProject(project, query string) string {
-	predicate, orderBy := splitJQLOrderBy(query)
+	return ScopeJQLToProjects([]string{project}, query)
+}
+
+// ScopeJQLToProjects scopes query to exactly projects the way
+// ScopeJQLToProject scopes it to one project. A one-item set yields the
+// same JQL as ScopeJQLToProject; a larger set uses
+// `project in ("<A>", "<B>") AND (<predicate>)`. The caller validates the
+// keys and the predicate's parentheses (see ValidJiraProjectKey and
+// JQLParensBalanced): this function only formats.
+func ScopeJQLToProjects(projects []string, query string) string {
+	predicate, orderBy := SplitJQLOrderBy(query)
 	predicate = strings.TrimSpace(predicate)
-	// Quote the key so a reserved-word key (AND, OR, IN) stays a value.
-	scoped := fmt.Sprintf("project = %q", project)
+	// Quote each key so a reserved-word key (AND, OR, IN) stays a value.
+	quoted := make([]string, len(projects))
+	for i, project := range projects {
+		quoted[i] = fmt.Sprintf("%q", project)
+	}
+	var scoped string
+	if len(quoted) == 1 {
+		scoped = "project = " + quoted[0]
+	} else {
+		scoped = "project in (" + strings.Join(quoted, ", ") + ")"
+	}
 	if predicate != "" {
 		scoped += " AND (" + predicate + ")"
 	}
@@ -237,9 +360,9 @@ func ScopeJQLToProject(project, query string) string {
 	return scoped
 }
 
-// splitJQLOrderBy splits query at its last ORDER BY that is outside a
+// SplitJQLOrderBy splits query at its last ORDER BY that is outside a
 // quoted string, returning the predicate and the ORDER BY clause.
-func splitJQLOrderBy(query string) (string, string) {
+func SplitJQLOrderBy(query string) (string, string) {
 	query = strings.TrimSpace(query)
 	quoted := quotedRanges(query)
 	matches := jqlOrderByRe.FindAllStringIndex(query, -1)
@@ -361,21 +484,13 @@ func (g targetGrants) coveredByScope(destination string) bool {
 	return false
 }
 
-// trackingWidened reports whether candidate grants issue-creation access
-// current does not. Scopes and targets are compared by what they grant,
-// not list by list: a candidate repository inside a current org or group
-// admits nothing new, so replacing an org with one of its repositories is
-// a narrowing. Switching to a different provider widens whenever the
-// candidate lists any destination.
-func trackingWidened(current, candidate *TrackingConfig) bool {
-	cur := current.grants()
-	cand := candidate.grants()
-	if cand.empty() {
-		return false
-	}
-	if cur.provider != cand.provider {
-		return true
-	}
+// grantsWidened reports whether cand grants issue-creation access cur does
+// not. Scopes and targets are compared by what they grant, not list by
+// list: a candidate repository inside a current org or group admits nothing
+// new, so replacing an org with one of its repositories is a narrowing.
+// The caller establishes that both grants apply to the same connection
+// identity (name, kind, and endpoint).
+func grantsWidened(cur, cand targetGrants) bool {
 	for _, scope := range cand.scopes {
 		if !cur.coveredByScope(scope) {
 			return true
@@ -402,19 +517,6 @@ func formatTrackingTargets(t *TrackingConfig) string {
 	return "unset"
 }
 
-// trackingSafetyKey names the allowed_targets key of the provider that
-// candidate selects (falling back to current's) in safety reports.
-func trackingSafetyKey(current, candidate *TrackingConfig) string {
-	provider := candidate.Provider()
-	if provider == "" {
-		provider = current.Provider()
-	}
-	if provider == "" {
-		return "tracker"
-	}
-	return "tracker." + provider + ".allowed_targets"
-}
-
 func cloneTracking(src *TrackingConfig) *TrackingConfig {
 	if src == nil {
 		return nil
@@ -434,9 +536,10 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 	}
 	if src.Jira != nil {
 		out.Jira = &JiraTrackingConfig{
-			BaseURL: src.Jira.BaseURL,
-			APIURL:  src.Jira.APIURL,
-			Project: src.Jira.Project,
+			BaseURL:  src.Jira.BaseURL,
+			APIURL:   src.Jira.APIURL,
+			RunLabel: src.Jira.RunLabel,
+			Project:  src.Jira.Project,
 			AllowedTargets: JiraAllowedTargets{
 				Projects: cloneStringSlice(src.Jira.AllowedTargets.Projects),
 			},
@@ -447,6 +550,14 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 				enabled := *p.Enabled
 				poll.Enabled = &enabled
 			}
+			if p.MaxDispatchesPerCycle != nil {
+				limit := *p.MaxDispatchesPerCycle
+				poll.MaxDispatchesPerCycle = &limit
+			}
+			if p.BackfillWindowHours != nil {
+				hours := *p.BackfillWindowHours
+				poll.BackfillWindowHours = &hours
+			}
 			out.Jira.Poll = poll
 		}
 	}
@@ -456,6 +567,12 @@ func cloneTracking(src *TrackingConfig) *TrackingConfig {
 // jiraProjectKeyRe matches a Jira project key: an uppercase letter
 // followed by uppercase letters, digits, or underscores.
 var jiraProjectKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+
+// ValidJiraProjectKey reports whether key is a Jira project key in the
+// form tracker.jira.project accepts (see jiraProjectKeyRe).
+func ValidJiraProjectKey(key string) bool {
+	return jiraProjectKeyRe.MatchString(key)
+}
 
 // validPathSegments reports whether p is a slash-separated path with at
 // least minSegments segments and no empty segment.
@@ -504,6 +621,9 @@ func validateTracking(cfg *TrackingConfig) error {
 		}
 	}
 	if jira := cfg.Jira; jira != nil {
+		if err := jira.ValidateRunLabel(); err != nil {
+			return err
+		}
 		if err := jira.ValidateConnection(); err != nil {
 			return err
 		}
@@ -512,6 +632,15 @@ func validateTracking(cfg *TrackingConfig) error {
 				return fmt.Errorf("tracker.jira: project %q in allowed_targets.projects must be a Jira project key (for example PROJ)", project)
 			}
 		}
+	}
+	return nil
+}
+
+// ValidateRunLabel checks the optional tracking label independently of Jira
+// connection settings so a malformed label cannot stop runs or polling.
+func (j *JiraTrackingConfig) ValidateRunLabel() error {
+	if j != nil && strings.ContainsFunc(j.RunLabel, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("tracker.jira.run_label must not contain whitespace or control characters")
 	}
 	return nil
 }
@@ -543,16 +672,17 @@ func (j *JiraTrackingConfig) ValidateConnection() error {
 	if !jiraProjectKeyRe.MatchString(j.Project) {
 		return fmt.Errorf("tracker.jira: project %q must be a Jira project key (for example PROJ)", j.Project)
 	}
-	if j.Poll != nil && !jqlParensBalanced(j.Poll.Query) {
+	if j.Poll != nil && !JQLParensBalanced(j.Poll.Query) {
 		return fmt.Errorf("tracker.jira: poll.query has unbalanced parentheses: the query is wrapped in parentheses to scope it to the project")
 	}
-	return nil
+	return validateJiraPollLimits("tracker.jira: poll", j.PollMaxDispatchesPerCycle(), j.PollBackfillWindowHours())
 }
 
-// jqlParensBalanced reports whether the parentheses of query, ignoring
+// JQLParensBalanced reports whether the parentheses of query, ignoring
 // those inside quoted strings, are balanced and never close before they
-// open.
-func jqlParensBalanced(query string) bool {
+// open. A query that passes cannot close the parenthesis ScopeJQLToProjects
+// wraps it in, so it cannot widen the project scope.
+func JQLParensBalanced(query string) bool {
 	quoted := quotedRanges(query)
 	depth := 0
 	for i := 0; i < len(query); i++ {

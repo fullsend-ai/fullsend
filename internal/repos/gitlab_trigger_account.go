@@ -681,18 +681,29 @@ func (op *gitLabTriggerAccountOp) containBootstrap(ctx context.Context) error {
 // overrideRoleDeferral returns a reason when the live pipeline-variable
 // override role is not no_one_allowed. A live trigger credential is only safe
 // to publish while overrides are disabled, so a trigger request cannot inject
-// variables. The lifecycle verifies the live setting itself rather than relying
+// variables. A project whose manifest sets allow_insecure_pipeline_variables
+// accepts its reported weaker setting: the Poller token that setting already
+// exposes can start pipelines with variables, so the trigger credential adds
+// nothing. The lifecycle verifies the live setting itself rather than relying
 // on its caller having applied the restriction.
 func (op *gitLabTriggerAccountOp) overrideRoleDeferral(ctx context.Context) (string, error) {
 	role, err := op.opts.State.GetPipelineVariablesMinimumOverrideRole(ctx, op.opts.Owner, op.opts.Repo)
 	if err != nil {
 		return "", safeAPIError("reading the pipeline-variable override role", err)
 	}
-	if role != forge.PipelineVarOverrideNoOneAllowed {
-		return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed; fullsend does not publish a trigger credential while pipeline variable overrides are allowed. Stop legacy polling, migrate schedule variables, and apply the restriction to enable the trigger account", displayPipelineVarRole(role)), nil
+	if !gitlabPipelineVarRoleAccepted(ctx, op.opts.Owner, op.opts.Repo, role) {
+		return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed; fullsend does not publish a trigger credential while pipeline variable overrides are allowed. Stop legacy polling, migrate schedule variables, and apply the restriction to enable the trigger account (to apply it, %s)", displayPipelineVarRole(role), gitlabPipelineVarRestrictionHint), nil
 	}
 	return "", nil
 }
+
+// gitlabTriggerAccountMinVersionAdvice names the oldest GitLab release on
+// which every tier, including Free, offers both mechanisms the trigger
+// account relies on: project service accounts (generally available on Free in
+// 18.11) and deploy-key entries in a protected branch's push-access list (on
+// Free since 18.10). Older instances defer instead of broadening permissions
+// (#9343).
+const gitlabTriggerAccountMinVersionAdvice = "The trigger-account webhook route needs GitLab 18.11 or later, where project service accounts and protected-branch deploy-key push access are available on every tier; upgrade an older instance to enable it; fullsend does not promote an account or widen branch access in its place"
 
 // deferral returns a reason when the project cannot host the trigger account.
 func (op *gitLabTriggerAccountOp) deferral(ctx context.Context) (string, error) {
@@ -709,7 +720,7 @@ func (op *gitLabTriggerAccountOp) deferral(ctx context.Context) (string, error) 
 	}
 	if _, err := op.opts.API.ListProjectServiceAccounts(ctx, o, r); err != nil {
 		if serviceAccountsUnavailable(err) {
-			return "project service accounts are unavailable to the installer on this GitLab instance or tier", nil
+			return "project service accounts are unavailable to the installer on this GitLab instance or tier. " + gitlabTriggerAccountMinVersionAdvice, nil
 		}
 		return "", safeAPIError("listing project service accounts", err)
 	}
@@ -1043,7 +1054,71 @@ func (op *gitLabTriggerAccountOp) webhookSafetyDeferral(ctx context.Context) (st
 	if branch == "" {
 		branch = op.st.Branch
 	}
-	return gitlabTriggerProjectSafetyProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch)
+	reason, err := gitlabTriggerProjectSafetyProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch)
+	if reason != "" || err != nil {
+		return reason, err
+	}
+	// The account's trigger is project-wide and acts at Developer access, so
+	// another protected branch whose rule may admit the account defers (and,
+	// for a published trigger, contains) as the project invariants do. An
+	// account not created yet has ID 0, which no per-user grant names.
+	who := "the GitLab trigger account"
+	if op.st.AccountID != 0 {
+		who = fmt.Sprintf("the GitLab trigger account (user ID %d)", op.st.AccountID)
+	}
+	reason, err = gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(op.st.AccountID), who)
+	if reason != "" || err != nil {
+		return reason, err
+	}
+	// An interrupted rotation can leave a retired generation's trigger
+	// published, and its bearer acts at Developer access as its own account.
+	// That account is judged against the other protected branches too: a rule
+	// that grants it directly is not caught by the current account's check.
+	// A generation whose trigger revocation is confirmed (not marked published
+	// and no owned trigger left) is no longer a bearer and is skipped, so a
+	// grant that still names it cannot block convergence from retiring it.
+	for _, old := range op.st.Retired {
+		if !old.PublishStarted || old.AccountID == 0 {
+			continue
+		}
+		if !old.TriggerPublished {
+			sub := &gitLabTriggerAccountOp{opts: op.opts, st: old, exists: true, retired: true}
+			live, liveErr := sub.ownedTriggerLive(ctx)
+			if liveErr != nil {
+				return "", liveErr
+			}
+			if !live {
+				continue
+			}
+		}
+		oldWho := fmt.Sprintf("the retired GitLab trigger account (user ID %d)", old.AccountID)
+		reason, err = gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(old.AccountID), oldWho)
+		if reason != "" || err != nil {
+			return reason, err
+		}
+	}
+	return "", nil
+}
+
+// ownedTriggerLive reports whether the generation still has a pipeline trigger
+// that is recorded for it or carries its recorded description and is owned by
+// its account. It distinguishes an unresolved publication (the trigger may
+// have left this process) from a revocation that has been confirmed, since
+// both leave PublishStarted set and TriggerPublished cleared.
+func (op *gitLabTriggerAccountOp) ownedTriggerLive(ctx context.Context) (bool, error) {
+	toks, err := op.opts.API.ListPipelineTriggerTokens(ctx, op.opts.Owner, op.opts.Repo)
+	if err != nil {
+		return false, safeAPIError("listing pipeline trigger tokens", err)
+	}
+	for _, t := range toks {
+		if op.st.TriggerTokenID != 0 && t.ID == op.st.TriggerTokenID {
+			return true, nil
+		}
+		if t.Description == op.st.triggerDescription() && t.OwnerID == int64(op.st.AccountID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // containBySinkState removes the sink and revokes the owned triggers when the
@@ -1335,6 +1410,23 @@ func (op *gitLabTriggerAccountOp) findOwnedAccount(ctx context.Context) (GitLabS
 	return GitLabServiceAccount{}, false, nil
 }
 
+// accountOtherBranchDeferral judges the account's resolved ID against the
+// protected branches other than the target branch. webhookSafetyDeferral runs
+// before the account is known, when the ID is 0 and no direct user grant can
+// match, so this repeats the check once the ID is resolved. Nothing is checked
+// when webhook safety is not enforced or the ID is still unknown.
+func (op *gitLabTriggerAccountOp) accountOtherBranchDeferral(ctx context.Context) (string, error) {
+	if !op.opts.EnforceWebhookSafety || op.st.AccountID == 0 {
+		return "", nil
+	}
+	branch := op.opts.Branch
+	if branch == "" {
+		branch = op.st.Branch
+	}
+	who := fmt.Sprintf("the GitLab trigger account (user ID %d)", op.st.AccountID)
+	return gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(op.st.AccountID), who)
+}
+
 func (op *gitLabTriggerAccountOp) ensureAccount(ctx context.Context) error {
 	acct, found, err := op.findOwnedAccount(ctx)
 	if err != nil {
@@ -1343,7 +1435,19 @@ func (op *gitLabTriggerAccountOp) ensureAccount(ctx context.Context) error {
 	if found {
 		if op.st.AccountID == 0 {
 			op.st.AccountID = acct.ID
-			return op.save(ctx)
+			if err := op.save(ctx); err != nil {
+				return err
+			}
+			// A recovered account was not part of the project check that ran
+			// before it was known, so its ID is judged against the other
+			// protected branches before anything is bootstrapped for it.
+			reason, err := op.accountOtherBranchDeferral(ctx)
+			if err != nil {
+				return err
+			}
+			if reason != "" {
+				return &triggerDeferral{reason: reason}
+			}
 		}
 		return nil
 	}
@@ -1469,15 +1573,22 @@ func (op *gitLabTriggerAccountOp) checkNoUnfinishedJobs(ctx context.Context) err
 // its effective access level, which includes access inherited from groups.
 // It fails closed when the effective level is not exactly level, so inherited
 // access that a direct update cannot lower is never reported as converged.
+// GitLab can briefly report the previous level after accepting an update, so
+// the effective level is re-read with bounded backoff before a mismatch is
+// treated as persistent.
 func (op *gitLabTriggerAccountOp) ensureMembership(ctx context.Context, level int) error {
 	o, r, id := op.opts.Owner, op.opts.Repo, int64(op.st.AccountID)
+	// After an elevation was attempted, a read showing Developer may be stale
+	// while the Maintainer update is still propagating, so demotion always
+	// sends the update instead of trusting that read.
+	forceDemote := level == forge.GitLabAccessLevelDeveloper && op.st.Elevated
 	current, err := op.opts.API.GetProjectMemberAccessLevel(ctx, o, r, id)
 	switch {
 	case forge.IsNotFound(err):
 		err = op.opts.API.AddProjectMember(ctx, o, r, id, level)
 	case err != nil:
 		return safeAPIError("reading the GitLab trigger account's membership", err)
-	case current != level:
+	case current != level || forceDemote:
 		err = op.opts.API.UpdateProjectMemberAccessLevel(ctx, o, r, id, level)
 	}
 	if err != nil {
@@ -1485,12 +1596,14 @@ func (op *gitLabTriggerAccountOp) ensureMembership(ctx context.Context, level in
 	}
 	// Always confirm the effective level, even when the first read already
 	// matched: that read is not trusted to include inherited group access.
-	effective, err := op.opts.API.GetProjectMemberAccessLevel(ctx, o, r, id)
+	effective, err := awaitGitLabAccessLevel(ctx, level, func(c context.Context) (int, error) {
+		return op.opts.API.GetProjectMemberAccessLevel(c, o, r, id)
+	})
 	if err != nil {
 		return safeAPIError("confirming the GitLab trigger account's membership", err)
 	}
 	if effective != level {
-		return fmt.Errorf("GitLab trigger account %d has effective access level %d after its membership was set to %d; remove the inherited group or project access that overrides it", op.st.AccountID, effective, level)
+		return fmt.Errorf("GitLab trigger account %d has effective access level %d after its membership was set to %d and did not change within %s; remove the inherited group or project access that overrides it", op.st.AccountID, effective, level, gitlabMembershipConvergeWait)
 	}
 	return nil
 }
@@ -1734,6 +1847,22 @@ func (op *gitLabTriggerAccountOp) bootstrap(ctx context.Context, keyOK, triggerO
 	if pending == nil {
 		return nil
 	}
+	// The minted trigger acts as this account at Developer access on every ref,
+	// so the other protected branches are judged against its resolved ID once
+	// more before the value can leave this process. When the check fails or
+	// cannot run, the unpublished trigger is revoked instead of published.
+	if reason, err := op.accountOtherBranchDeferral(ctx); reason != "" || err != nil {
+		cctx, cancel := gitlabCleanupContext(ctx)
+		defer cancel()
+		revokeErr := op.revokeUnpublishedTriggers(cctx)
+		switch {
+		case err != nil:
+			return errors.Join(err, revokeErr)
+		case revokeErr != nil:
+			return fmt.Errorf("%s; revoking the unpublished pipeline trigger token also failed: %w", reason, revokeErr)
+		}
+		return &triggerDeferral{reason: reason}
+	}
 	// Record that the value may leave this process before it is written, and
 	// clear whatever a previous generation left in the sink so the new value
 	// is stored with fresh attributes.
@@ -1899,6 +2028,13 @@ func (op *gitLabTriggerAccountOp) endBootstrap(ctx context.Context) error {
 func (op *gitLabTriggerAccountOp) ensureGrant(ctx context.Context) error {
 	o, r, b := op.opts.Owner, op.opts.Repo, op.st.Branch
 	if err := op.opts.API.GrantProtectedBranchPushDeployKey(ctx, o, r, b, op.st.DeployKeyID); err != nil {
+		if forge.IsNotSupported(err) {
+			// The instance refuses deploy-key entries in the push-access list.
+			// Fail closed with a recoverable deferral: the trigger account
+			// never becomes ready, so no route is activated, and nothing
+			// broader (a Developer or per-user grant) is granted in its place.
+			return &triggerDeferral{reason: "GitLab rejected the exact-branch deploy-key push grant on " + b + ", so this instance or tier cannot grant the trigger account its narrow push access. " + gitlabTriggerAccountMinVersionAdvice}
+		}
 		return safeAPIError("granting the trigger deploy key push on "+b, err)
 	}
 	entry, err := op.opts.API.ProtectedBranchPushDeployKeyEntryID(ctx, o, r, b, op.st.DeployKeyID)
@@ -1906,7 +2042,10 @@ func (op *gitLabTriggerAccountOp) ensureGrant(ctx context.Context) error {
 		return safeAPIError("reading the trigger deploy key grant on "+b, err)
 	}
 	if entry <= 0 {
-		return fmt.Errorf("the trigger deploy key grant on %q could not be read back", b)
+		// An older GitLab can accept the request and silently ignore the
+		// deploy-key entry, which a read-back exposes. The account must not
+		// become ready without the grant.
+		return &triggerDeferral{reason: "GitLab accepted the deploy-key push grant on " + b + " but did not record it, so this instance cannot grant the trigger account its narrow push access. " + gitlabTriggerAccountMinVersionAdvice}
 	}
 	if entry != op.st.GrantEntryID {
 		op.st.GrantEntryID = entry

@@ -21,6 +21,10 @@ consumed by this contract. Bot identity and role resolution are specified by
 > Human labelers must meet that minimum; bot label grants remain separate.
 > Existing event-backed dispatch continues to use v1 until migrated; the v1
 > requirements below remain the record of this version's contract.
+> The fixed write floor for closed-PR retro removes v1's lifecycle-close
+> exception. A custom retro harness role cannot lower it. This security-driven
+> tightening is also recorded in [Authorization Contract v2](../v2/README.md)
+> and follows [ADR 0054](../../../ADRs/0054-require-authorization-on-all-agent-dispatch-paths.md).
 
 > **ADR 0107 target contract — partially implemented:** The bot identity
 > fields, resolver outcomes, and bot-specific fail-closed rows below describe
@@ -121,37 +125,45 @@ from the default branch otherwise, so a PR cannot add its author. See the
 
 On Jira the `jira` provider under `authorization` in `.fullsend/config.yaml`
 ([ADR 0153](../../../ADRs/0153-authorize-jira-poll-actors-without-project-administration.md))
-is opt-in. It applies only to events with `source.system: jira`. With no
-`jira` entry, every Jira event, label-added included, takes its role from the
-project role roster (see **Without lists** below), and a label-added event
-takes the ordinary per-harness threshold. With a `jira` entry, the mapping
-source for each event is chosen by the provider:
+is opt-in. It applies only to events with `source.system: jira`.
+
+With or without a `jira` entry, the poller uses comment timestamps to
+calculate the issue checkpoint, then drops comment events before role
+resolution and normalization. Comments trigger no roster or group lookups.
+Even a comment containing `/fs-triage` starts no agent. On Jira, people
+request agents by adding a label
+([ADR 0096](../../../ADRs/0096-request-agents-on-jira-by-label-only.md)).
+
+With no `jira` entry, each remaining event takes its role from the project
+role roster (see **Without lists** below). Label additions follow the
+ordinary per-harness threshold. With a `jira` entry, the provider chooses
+the role source by event type.
 
 - **Label-added events** follow the provider's `labels` rule. Under
   `jira_editors`, the default once the entry is present, the
   role is not resolved. The event is authorized by the
   [label exception](#label-application) instead. Under `allowlist` the role
-  comes from the provider's lists, and under `project_roles` from the
-  project role roster.
-- **Every other event**, slash commands included, takes its role from the
-  provider's `write` and `triage` lists when the provider sets either list
+  comes from the provider's lists, from account entries only for a bot, and
+  under `project_roles` from the project role roster.
+- **Other events** take their roles from the provider's `write` and
+  `triage` lists when the provider sets either list
   (an empty list counts as set). The lists are then authoritative: the project role roster is not
   consulted. An actor named under `write` (by account ID, or by membership in
   a listed Jira group) is `write`. An actor named only under `triage` is
   `triage`. Anyone else is `none`. Group membership comes from
   `GET /rest/api/3/user/groups` and is read once per actor per poll cycle.
-- **Without lists**, and every event when no `jira` entry exists, the role
+- **Without lists**, under `labels: project_roles` or with no entry, the role
   comes from the project's role roster, resolved once per poll cycle for the
-  configured `--jira-project` and only when such an event is present. An
+  configured `tracker.jira.project` and only when such an event is present. An
   actor is matched by Jira account ID. Role names are matched
   case-insensitively against the names above, and unrecognized role names
   fall through to `read`. Actors with no membership in the configured
   project, or whose issue belongs to a different project, are mapped to
-  `external` (fail-closed). When a `jira` entry exists but sets no lists, only
-  a slash-command comment uses the roster and any other event's role is not
-  resolved, except that an entry with `labels: project_roles` and no lists
-  resolves every event through the roster, exactly as with no `jira` entry.
-  That entry is the explicit way to keep the no-entry behavior.
+  `external` (fail-closed). When a `jira` entry exists but sets no lists, the
+  role of every event other than a label addition is not resolved, except
+  that an entry with `labels: project_roles` and no lists
+  resolves each remaining event through the roster, exactly as with no
+  `jira` entry. That entry is the explicit way to keep the no-entry behavior.
 
 An event whose role is not resolved carries `actor.role: none`, which no
 threshold admits. Reading the roster (`GET /rest/api/3/project/<KEY>/role`)
@@ -223,17 +235,24 @@ The bash dispatch implementation uses a parameterized
 > webhook routing do not use `harnessdispatch`: `dispatch.HarnessRouter`
 > gates slash commands per stage (triage and review at `triage`, other stages
 > at `write`) and label routes at `write`, and the agent job then requires
-> Developer access for every stage except retro and prioritize. The one
-> exception to that agent-job check is Jira work items dispatched to GitLab
-> (`jira_*` events): the Jira poller authorizes the actor by Jira project role
+> Developer access for every stage except prioritize. GitLab merge and close
+> routes also require the normalized actor role to meet `write`; the job's
+> live Developer-access check independently enforces the same threshold. The
+> one exception to that agent-job check is Jira work items dispatched to
+> GitLab (`jira_*` events): the Jira poller authorizes the actor by Jira project role
 > during polling, and the agent job skips the Developer-access check for these
 > signed events. The bash path (GitHub webhook
 > dispatch) applies the same thresholds per stage through
 > `has_repo_permission`.
-> Among the Go paths, only `fullsend dispatch --route retro` applies the
-> lifecycle-close exception; the bash path applies it for every closer and
-> CEL harness dispatch does not (see
-> [Lifecycle close](#lifecycle-close-pull_request_targetclosed)).
+> On GitHub, the bash route and `fullsend dispatch --route retro` both require
+> write access from the actor who closed or merged the pull request. The same
+> rule applies to merge-queue events. GitHub App and bot senders have `role:
+> none`, so their close or merge events, including bot automerges through a
+> merge queue, do not start retro. A write-authorized user can run `/fs-retro`
+> afterward. The retro role's ordinary threshold is write; a failed permission
+> lookup denies dispatch. If CEL
+> routing fails for a close event, the workflow skips retro rather than
+> falling back to the bash stage.
 
 ## Fail-closed behavior
 
@@ -282,7 +301,7 @@ rationale.
 
 **Current compatibility behavior:** GitHub authorizes an added-label event
 without applying the ordinary `actor.role` threshold. This existing behavior
-preserves bot-to-bot handoffs such as adding `ready-to-code` after triage
+preserves bot-to-bot handoffs such as adding `fs:code:ready` after triage
 completes, including handoffs from provider bots that are not fullsend-
 registered.
 
@@ -310,9 +329,28 @@ It is often broader than Jira's Developers role. A repository with no `jira`
 entry, or one that sets `labels: allowlist` or `labels: project_roles`, does
 not get the exception: those label events take the ordinary per-harness
 threshold against the role resolved from the project role roster or the
-lists. The poller's own
-account's events are classified as bot events and dropped before
-authorization.
+lists. The poller drops bot events before authorization, except a
+label-added event from its own account or from an account that the `jira`
+entry's `write` or `triage` list names by account ID
+([ADR 0172](../../../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+Such an event takes the repository's `labels` rule like a person's, with its
+role from account entries only under `labels: allowlist`. The poller passes
+at most 10 such additions in any 24 hours of an issue's changelog. An
+addition that the poller reads again can reach authorization again: for
+example, when the poller keeps an issue's `lastCheck` for another cycle, or
+when someone rewinds `lastCheck` or makes it invalid.
+
+### `/fs-fix-stop` control command (GitLab)
+
+**Current behavior:** GitLab's `dispatch.HarnessRouter` accepts
+`/fs-fix-stop` on a merge request from the MR author at any `actor.role`,
+matching GitHub's stop-fix job and ADR 0054's author escape hatch. Everyone
+else requires `write`. The router refuses bot-authored comments, mirroring
+GitHub's `comment.user.type != 'Bot'` filter, and requires the comment body
+to be exactly the command. The command is MR-only and applies the
+`fs:fix:no-fix` control label. Either that label or the legacy
+`fullsend-no-fix` blocks later bot-triggered fixes at dispatch time
+(see [Fix agent](../../../agents/fix.md)).
 
 ### Bot-submitted reviews (GitHub)
 
@@ -330,22 +368,43 @@ bot and resolves its exact registered `actor.bot_role`; `actor.role` remains
 `none`. The downstream harness CEL trigger may further constrain which bot
 role and review state are accepted.
 
-### Lifecycle close (pull\_request\_target.closed)
+### Closed pull request retro (pull\_request and pull\_request\_target closed)
 
-The `pull_request_target.closed` event that triggers the retro stage is
-intentionally ungated: any closer may trigger read-only lifecycle
-accounting. The retro agent performs only observation work and does not
-mutate repository state. This exception is implemented in the bash
-dispatch path and, on GitHub, by `fullsend dispatch --route retro`
-(`IsLifecycleCloseAuthorized()` in `harnessdispatch`), which admits a
-`pull_request_target` close, merged or not, whoever closed it, for the
-retro role only. Any pull request author can close their own pull request,
-so no other harness role gets the exception. The route applies it only when
-routing retro, keyed on the resolved harness `role: retro`; when the harness
-cannot be loaded, it is keyed on the routed agent's own role (the Retro job
-mints the retro role either way). CEL harness dispatch has no
-special handling for closed transitions: the retro harness role resolves to
-the `write` threshold there.
+A closed pull request may trigger retro only when the closing actor meets the
+standard write-level permission threshold and, for a `pull_request` close, the
+pull request comes from the same repository (head repository id equals the
+base repository id). A fork pull request close on `pull_request` does not
+dispatch retro. On GitHub the close reaches retro through the fork pull
+request stub's `workflow_run` instead, where the closer (`merged_by`, else
+the latest `closed` issue event actor, for a close at most five minutes
+before the stub run) must meet the same threshold; a write-authorized user
+can also run `/fs-retro`. The bash dispatch path checks the
+event sender's repository permission; the GitHub CEL route applies a fixed
+write floor before the ordinary event and harness authorization gates. A
+custom retro harness role cannot lower this floor. Merge-queue merges follow
+the same rule: the event sender must have write-level repository permission.
+Other automated merge or close senders without write-level repository
+permission are denied, and a write-authorized user can start retro afterward
+with `/fs-retro`.
+Permission lookup failures deny dispatch. If CEL opt-in, configuration, or
+route evaluation fails for a close event, the workflow clears the Bash stage
+and skips retro. With no CEL route candidate, the authorized Bash route runs
+as usual.
+
+GitLab merged and closed merge requests use the same write threshold. The
+poller resolves the actor's project role before routing, and the agent job
+checks Developer membership before running retro. A role or membership lookup
+failure denies dispatch. If GitLab does not provide the closer identity, the
+poller observes the event without dispatch or a poll failure, and never
+substitutes the merge request author.
+
+The GitHub `/fs-retro` command also requires the fixed write threshold,
+regardless of a lower role declared by the retro harness. CEL cannot promote
+the command to a retro run when the Bash route denied the actor.
+
+Retro can post comments, create issues, and apply labels through its
+repository token, so closing a pull request is treated as a mutation-capable
+dispatch rather than read-only lifecycle accounting.
 
 ### Schedule and manual dispatch
 
@@ -372,10 +431,22 @@ This is the future path adopted by
 [ADR 0098](../../../ADRs/0098-entity-first-harness-evaluation.md) and clarified
 by [ADR 0144](../../../ADRs/0144-reuse-poll-and-entity-bound-run-processes.md);
 it is not yet implemented by `fullsend dispatch`, `fullsend poll`, or eventless
-bound `fullsend run`. Entity-first execution MUST NOT be enabled until the
-versioned normalized-entity contract defines CEL-eligible and prompt-eligible
-fields. That contract is a platform allowlist; a harness may request fewer
-fields but cannot expand it.
+bound `fullsend run`. Entity-first execution MUST NOT be enabled for a source
+and kind until both the versioned normalized-entity contract defines its
+CEL-eligible fields and partial-data semantics and an applicable model-facing
+input contract defines its prompt-eligible fields. The CEL field gate is a
+platform allowlist; a harness may request fewer fields but cannot expand it.
+[Normalized entity v1](../../normalized-entity/v1/README.md) defines that
+gate, including the representation of action-indicating elements, current
+actor permissions, and incomplete enumeration. For the Git-forge work items
+and change proposals in its scope, [entity-context-snapshot v1](../../entity-context-snapshot/v1/README.md)
+defines the model-facing field gate. That snapshot does not cover Jira issues
+or GitHub Discussions; their entity-first paths require an applicable
+prompt-field gate before implementation is enabled.
+
+> **Revision note:** The entity-first prerequisite now checks separate CEL
+> and model-facing field contracts for each source and kind. This tightens the
+> future enablement gate; entity-first execution remains unimplemented.
 
 `fullsend poll` may enumerate candidates without synthesizing a
 `NormalizedEvent` or event actor. A bound `fullsend run` may instead recheck
@@ -478,6 +549,7 @@ used for dispatch gating:
 | `author_association` | Does not reflect private org membership; an org admin with private membership gets `CONTRIBUTOR` instead of `MEMBER` ([github/gh-aw-mcpg#2862](https://github.com/github/gh-aw-mcpg/issues/2862)). Also reflects contribution history, not current authority. |
 | Contribution history | Past contributions do not confer current repository permissions. A former maintainer whose access was revoked should not pass authorization. |
 | `actor.is_entity_author` | Being the author of an issue or PR does not grant repository permissions. This field supports routing decisions in CEL triggers, not authorization. |
+| `actor.is_entity_assignee` | Being assigned to an issue or PR does not grant repository permissions, and anyone who can assign issues can assign themselves. Like `is_entity_author`, this field only narrows which actor a CEL trigger accepts after the role gate has run; it never admits an actor the gate denies. |
 
 **Principle:** relationship and contribution-history fields are not
 evidence of current authority. Event-backed authorization must be derived from

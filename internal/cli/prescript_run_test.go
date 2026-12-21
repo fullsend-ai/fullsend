@@ -441,6 +441,20 @@ func TestRunAgent_VertexPrepareErrorFailsBeforePreScript(t *testing.T) {
 	assert.NoFileExists(t, marker)
 }
 
+// Retries of the GitHub OIDC request are logged so a transient endpoint
+// failure is visible in the job log (#9317).
+func TestPrepareActionsWIF_LogsOIDCRetries(t *testing.T) {
+	stub := stubPrepareGitHubWIF(t, nil)
+	var out bytes.Buffer
+	cleanup, err := prepareActionsWIF(context.Background(), "test-project", testGCPWIFProvider, ui.New(&out), func(string, string) {})
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	require.NotNil(t, stub.cfg.OnRetry)
+
+	stub.cfg.OnRetry(1, errors.New("GitHub OIDC endpoint returned HTTP 503"), 2*time.Second)
+	assert.Contains(t, out.String(), "GitHub OIDC token request attempt 1 failed (GitHub OIDC endpoint returned HTTP 503); retrying in 2s")
+}
+
 // The prepared credentials reach the pre-script and the rest of the run,
 // the OIDC URL stays runner-only, and everything is undone on return.
 func TestRunAgent_VertexPreparedWIFReachesRun(t *testing.T) {
@@ -1264,7 +1278,7 @@ func newVertexChildDir(t *testing.T, marker, runtimeName, model, extra, subagent
 // Every other case passes and is judged at dispatch (#7980).
 func TestRunAgent_VertexSubagentCredentials(t *testing.T) {
 	credFile := filepath.Join(t.TempDir(), "creds.json")
-	require.NoError(t, os.WriteFile(credFile, []byte(`{"type":"service_account"}`), 0o600))
+	require.NoError(t, os.WriteFile(credFile, []byte(`{"type":"external_account","credential_source":{"file":"/tmp/token"}}`), 0o600))
 	emptyFile := filepath.Join(t.TempDir(), "empty.json")
 	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
 	gacEnvFile := filepath.Join(t.TempDir(), "gcp.env")

@@ -5,9 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
@@ -15,7 +19,8 @@ import (
 )
 
 // jiraTestEvent returns a valid Jira /fs-triage comment event targeting
-// projectPath, as the jira-poll CEL matcher embeds it in a dispatch record.
+// projectPath. The jira-poll matcher returns no record for a Jira comment
+// (ADR 0096), so only tests send one through the dispatch door.
 func jiraTestEvent(projectPath string) *normevent.Event {
 	return &normevent.Event{
 		Repo: projectPath,
@@ -65,6 +70,62 @@ func decodeJiraPayload(t *testing.T, encoded string) (string, *normevent.Event) 
 	return payload.Type, ev
 }
 
+func TestEncodeJiraEventPayload_ControlAliasesSurviveOverflow(t *testing.T) {
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run(stop, func(t *testing.T) {
+			event := jiraTestEvent("group/sub/project")
+			labels := make([]string, 2000)
+			for i := range labels {
+				labels[i] = "fs:custom:padding/" + strings.Repeat("<", 30)
+			}
+			controls := []string{stop, "fullsend-fix", "fs:fix:opt-in", "skip-triage", "fs:triage:skip", "fullsend-fix-budget/2"}
+			labels = append(labels, "fs:fix:budget/9", "fs:fix:budget/01")
+			labels = append(labels, controls...)
+			event.State.Labels = labels
+			encoded, err := encodeJiraEventPayload("jira_comment", event)
+			if err != nil {
+				t.Fatalf("encodeJiraEventPayload: %v", err)
+			}
+			if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
+				t.Fatalf("payload exceeds the transport budget: %d", len(encoded))
+			}
+			_, got := decodeJiraPayload(t, encoded)
+			for _, label := range controls {
+				if !slices.Contains(got.State.Labels, label) {
+					t.Errorf("required control %q lost", label)
+				}
+			}
+			if !slices.Equal(got.State.Labels, dispatch.BoundTransportLabels(labels)) {
+				t.Error("transported labels differ from the pre-routing bound")
+			}
+			if !slices.Equal(event.State.Labels, labels) || got.Transition.Comment.Body != event.Transition.Comment.Body {
+				t.Error("input labels or transported command were changed")
+			}
+		})
+	}
+}
+
+type stalledWrapperClient struct{ *mockClient }
+
+func (c stalledWrapperClient) GetFileContentAtRef(ctx context.Context, _, _, _, _ string) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDispatchJiraEvent_PreflightDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := stalledWrapperClient{newMockClient()}
+		p := New(client, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
+		caller, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		deadline := time.Now().Add(time.Second)
+		err := p.DispatchJiraEvent(caller, deadline, "triage", jiraTestEvent("group/project"))
+		if !errors.Is(err, context.DeadlineExceeded) || !time.Now().Equal(deadline) || caller.Err() != nil || len(client.pipelineCalls) != 0 {
+			t.Fatalf("preflight ended at %s (deadline %s), error %v, caller %v, creates %d", time.Now(), deadline, err, caller.Err(), len(client.pipelineCalls))
+		}
+	})
+}
+
 func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, "group/sub/project", withTestSecret(Options{
@@ -73,7 +134,9 @@ func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {
 		PollJobURL:  "https://gitlab.example.com/gitlab/group/sub/project/-/jobs/9",
 	}))
 
-	if err := p.DispatchJiraEvent(context.Background(), "triage", jiraTestEvent("group/sub/project")); err != nil {
+	event := jiraTestEvent("group/sub/project")
+	event.State.IssueType = &normevent.IssueType{ID: "10002", Name: "Subtask", IsSubtask: true}
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "triage", event); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	if len(mc.pipelineCalls) != 1 {
@@ -115,6 +178,9 @@ func TestDispatchJiraEvent_NestedProjectThroughAPIRoute(t *testing.T) {
 	}
 
 	eventType, ev := decodeJiraPayload(t, vars["EVENT_PAYLOAD_B64"])
+	if ev.State.IssueType == nil || *ev.State.IssueType != *event.State.IssueType {
+		t.Errorf("issue type = %+v, want %+v", ev.State.IssueType, event.State.IssueType)
+	}
 	if eventType != "jira_comment" {
 		t.Errorf("payload type = %q, want jira_comment", eventType)
 	}
@@ -133,7 +199,7 @@ func TestDispatchJiraEvent_ChildPipelineRoute(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main", ChildDispatchJobToken: "job-token"}))
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", jiraTestEvent("group/project")); err != nil {
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", jiraTestEvent("group/project")); err != nil {
 		t.Fatalf("DispatchJiraEvent: %v", err)
 	}
 	if len(mc.pipelineCalls) != 1 || mc.pipelineCalls[0].JobToken != "job-token" {
@@ -203,7 +269,7 @@ func TestDispatchJiraEvent_FailsClosed(t *testing.T) {
 					tt.mutate(ev)
 				}
 			}
-			err := p.DispatchJiraEvent(context.Background(), stage, ev)
+			err := p.DispatchJiraEvent(context.Background(), time.Time{}, stage, ev)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
@@ -215,11 +281,105 @@ func TestDispatchJiraEvent_FailsClosed(t *testing.T) {
 }
 
 // TestDispatchJiraEvent_TruncatesLongCommentToFitBudget checks that a
-// worst-case 4096-character comment (HTML-sensitive runes expand 6x under
-// JSON escaping) is shortened, with the truncation notice, until the
-// payload fits the event_payload_chunk_NN budget instead of failing the
-// dispatch.
+// worst-case 4096-character non-command comment (HTML-sensitive runes
+// expand 6x under JSON escaping) is shortened, with the truncation notice,
+// until the payload fits the event_payload_chunk_NN budget instead of
+// failing the dispatch.
 func TestDispatchJiraEvent_TruncatesLongCommentToFitBudget(t *testing.T) {
+	mc := newMockClient()
+	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
+	ev := jiraTestEvent("group/project")
+	long := "please review " + strings.Repeat("<", 4081)
+	ev.Transition.Comment.Body = long
+
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
+		t.Fatalf("DispatchJiraEvent: %v", err)
+	}
+	encoded := mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"]
+	if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
+		t.Fatalf("payload is %d characters, over the transport budget", len(encoded))
+	}
+	_, got := decodeJiraPayload(t, encoded)
+	if !strings.HasSuffix(got.Transition.Comment.Body, noteBodyTruncationNotice) || !strings.HasPrefix(got.Transition.Comment.Body, "please review ") {
+		t.Errorf("comment body was not truncated with the notice: %q", got.Transition.Comment.Body)
+	}
+	if ev.Transition.Comment.Body != long {
+		t.Error("DispatchJiraEvent modified the caller's event")
+	}
+}
+
+// The ladder's second step is behavior-pinned, not just its first: a
+// payload that fits only after the 400-rune cut must arrive cut to exactly
+// 400 runes. The ballast is the comment's id and parent_id — carried
+// as-is, unlike the body, and escape-heavy ('<' marshals as six JSON
+// runes) — sized so the 800-rune cut still exceeds the 9x1000 base64
+// budget while the 400-rune cut fits. A silently dropped ladder step (the
+// round-17 regression: {800, 200, 100, 0}) then lands on the 200 cut and
+// fails the length assertion; a ladder of the first limit alone fails the
+// dispatch closed.
+func TestDispatchJiraEvent_TruncationLadderSecondStepPinned(t *testing.T) {
+	mc := newMockClient()
+	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
+	ev := jiraTestEvent("group/project")
+	ev.Transition.Comment.ID = strings.Repeat("<", 255)
+	ev.Transition.Comment.ParentID = strings.Repeat("<", 255)
+	long := "please review " + strings.Repeat("<", 900)
+	ev.Transition.Comment.Body = long
+
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
+		t.Fatalf("DispatchJiraEvent: %v", err)
+	}
+	encoded := mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"]
+	if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
+		t.Fatalf("payload is %d characters, over the transport budget", len(encoded))
+	}
+	_, got := decodeJiraPayload(t, encoded)
+	body := []rune(got.Transition.Comment.Body)
+	if !strings.HasSuffix(got.Transition.Comment.Body, noteBodyTruncationNotice) || !strings.HasPrefix(got.Transition.Comment.Body, "please review ") {
+		t.Fatalf("comment body was not truncated with the notice: %q", got.Transition.Comment.Body)
+	}
+	if len(body) != 400 {
+		t.Fatalf("comment body is %d runes, want the 400-rune ladder step (a dropped step cuts deeper or the dispatch fails)", len(body))
+	}
+	if ev.Transition.Comment.Body != long {
+		t.Error("DispatchJiraEvent modified the caller's event")
+	}
+}
+
+// A non-command body under jiraCommentLimits' first limit is nowhere near
+// the chunk budget, so it must arrive whole — no truncation notice, same
+// length. This pins how much of a Jira comment survives the door: the
+// first limit only decides how much text survives (the door has no
+// comment-only fallback), so a comment the base carried whole at 800
+// runes must not silently shrink.
+func TestDispatchJiraEvent_CommentWithinFirstLimitArrivesWhole(t *testing.T) {
+	mc := newMockClient()
+	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
+	ev := jiraTestEvent("group/project")
+	body := "please review " + strings.Repeat("x", 687) // 700 runes
+	ev.Transition.Comment.Body = body
+
+	if err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev); err != nil {
+		t.Fatalf("DispatchJiraEvent: %v", err)
+	}
+	_, got := decodeJiraPayload(t, mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"])
+	if got.Transition.Comment == nil {
+		t.Fatal("comment was dropped from the dispatched event")
+	}
+	if got.Transition.Comment.Body != body {
+		t.Errorf("comment body = %q (len %d, truncated %v), want the original %d-rune body",
+			got.Transition.Comment.Body, len(got.Transition.Comment.Body),
+			strings.HasSuffix(got.Transition.Comment.Body, noteBodyTruncationNotice), len(body))
+	}
+}
+
+// A /fs-* command body is exempt from truncation on the Jira door exactly
+// as on the GitLab transport (buildEventPayload): the dispatcher never
+// runs an agent on a shortened instruction, so a command payload that
+// does not fit the transport budget fails the dispatch closed instead of
+// dispatching a truncated instruction ending in the truncation notice —
+// which run-agent-job.sh would read as the command's instruction.
+func TestDispatchJiraEvent_CommandBodyOverBudgetFailsClosed(t *testing.T) {
 	mc := newMockClient()
 	p := New(mc, nil, "group/project", withTestSecret(Options{PipelineRef: "main"}))
 	ev := jiraTestEvent("group/project")
@@ -228,31 +388,62 @@ func TestDispatchJiraEvent_TruncatesLongCommentToFitBudget(t *testing.T) {
 	ev.Transition.Comment.Command = "/fs-code"
 	ev.Transition.Comment.Instruction = strings.Repeat("<", 4087)
 
-	if err := p.DispatchJiraEvent(context.Background(), "code", ev); err != nil {
-		t.Fatalf("DispatchJiraEvent: %v", err)
+	err := p.DispatchJiraEvent(context.Background(), time.Time{}, "code", ev)
+	if err == nil || !strings.Contains(err.Error(), "dispatch budget") {
+		t.Fatalf("err = %v, want the dispatch-budget error", err)
 	}
-	encoded := mc.pipelineCalls[0].Variables["EVENT_PAYLOAD_B64"]
-	if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
-		t.Fatalf("payload is %d characters, over the transport budget", len(encoded))
-	}
-	_, got := decodeJiraPayload(t, encoded)
-	if !strings.HasSuffix(got.Transition.Comment.Body, noteBodyTruncationNotice) || !strings.HasPrefix(got.Transition.Comment.Body, "/fs-code ") {
-		t.Errorf("comment body was not truncated with the notice: %q", got.Transition.Comment.Body)
-	}
-	if got.Transition.Comment.Command != "/fs-code" {
-		t.Errorf("command = %q, want /fs-code kept intact", got.Transition.Comment.Command)
+	if len(mc.pipelineCalls) != 0 {
+		t.Errorf("pipeline calls = %d, want none", len(mc.pipelineCalls))
 	}
 	if ev.Transition.Comment.Body != long {
 		t.Error("DispatchJiraEvent modified the caller's event")
 	}
 }
 
+// A work item's labels are bounded on the Jira door exactly as on the
+// GitLab transport (dispatch.TransportLabelsLimit), so a many-label work item still
+// dispatches — with the bounded prefix — instead of failing every dispatch
+// for it with a budget error. Before the bound, this test pinned that
+// failure; anyone who can label the work item could block its pipelines.
+func TestEncodeJiraEventPayload_BoundsStateLabels(t *testing.T) {
+	ev := jiraTestEvent("group/project")
+	ev.Transition = normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "x", Action: "added"}}
+	labels := make([]string, 2000)
+	for i := range labels {
+		labels[i] = "label-number-" + strings.Repeat("z", 5)
+	}
+	ev.State.Labels = labels
+	encoded, err := encodeJiraEventPayload("jira_changelog", ev)
+	if err != nil {
+		t.Fatalf("encodeJiraEventPayload: %v", err)
+	}
+	if len(encoded) > maxEventPayloadChunks*dispatchPayloadChunkSize {
+		t.Fatalf("payload is %d characters, over the transport budget", len(encoded))
+	}
+	_, got := decodeJiraPayload(t, encoded)
+	if len(got.State.Labels) == 0 || len(got.State.Labels) == len(labels) {
+		t.Fatalf("transported %d labels as %d, want a strict non-empty prefix", len(labels), len(got.State.Labels))
+	}
+	if !slices.Equal(got.State.Labels, labels[:len(got.State.Labels)]) {
+		t.Error("transported labels are not a prefix of the event's labels")
+	}
+}
+
+// The over-budget fail-closed path: with no comment to shorten, the
+// non-comment fields alone can still exceed the transport budget — the
+// schema-maximal entity URL (2048) and repo path (512) with every rune
+// JSON-escaping to six bytes — and encodeJiraEventPayload must return the
+// budget error instead of a payload GitLab would reject with a far less
+// actionable message. This restores the coverage the pre-label-bound
+// TestEncodeJiraEventPayload_TooLargeWithoutComment gave the error branch.
 func TestEncodeJiraEventPayload_TooLargeWithoutComment(t *testing.T) {
 	ev := jiraTestEvent("group/project")
 	ev.Transition = normevent.Transition{Kind: normevent.TransitionLabelChanged, Label: &normevent.LabelChange{Name: "x", Action: "added"}}
-	ev.State.Labels = []string{strings.Repeat("l", maxEventPayloadChunks*dispatchPayloadChunkSize)}
-	if _, err := encodeJiraEventPayload("jira_changelog", ev); err == nil || !strings.Contains(err.Error(), "dispatch budget") {
-		t.Fatalf("err = %v, want a budget error", err)
+	ev.Repo = strings.Repeat("<", 512)
+	ev.Entity.URL = strings.Repeat("<", 2048)
+	_, err := encodeJiraEventPayload("jira_changelog", ev)
+	if err == nil || !strings.Contains(err.Error(), "dispatch budget") {
+		t.Fatalf("err = %v, want the dispatch-budget error", err)
 	}
 }
 

@@ -15,10 +15,11 @@ GitHub repositories use a different command (`fullsend github setup`). See
 
 * For Vertex agents, a GCP project with Vertex AI enabled, from
   [Getting Inference](getting-inference.md). OpenAI-only installation does not
-  need a GCP project. GitLab does **not** use
-  `fullsend inference provision` — inference credentials are written by
-  `repos install` from `--vertex-project` or a declared `inference.project`
-  (see [Inference Setup](#inference-setup) below). Unless you also supply a
+  need a GCP project. `repos install` writes the inference credentials
+  from `--vertex-project` or a declared `inference.project`
+  (see [Inference Setup](#inference-setup) below). Optionally,
+  `fullsend inference provision --forge gitlab` creates a per-project WIF
+  provider first. Unless you also supply a
   WIF provider (`--vertex-wif-provider` or a declared
   `inference.wif_provider`; a declared provider also requires a declared
   `inference.project`), `repos install` derives the
@@ -26,9 +27,14 @@ GitHub repositories use a different command (`fullsend github setup`). See
   Manager API, so the machine running `repos install` needs
   Application Default Credentials with `cloudresourcemanager.googleapis.com`
   `projects.get` access on that project.
-* Download the latest [fullsend](https://github.com/fullsend-ai/fullsend/releases) CLI.
-* A GitLab personal or group access token with `api` scope and
-  Maintainer (or Owner) role on the target project. The CLI does **not**
+* Download the latest [fullsend](https://github.com/fullsend-ai/fullsend/releases) CLI,
+  or run [`fullsend self-update`](../../cli/self-update.md) on v0.55.0 or later.
+* A GitLab token for the installing user, who needs the Maintainer (or
+  Owner) role on the target project. Use a project-scoped fine-grained
+  personal access token with the permissions listed in
+  [Installer token permissions](#installer-token-permissions). Where
+  fine-grained tokens are not available, use a personal or group access
+  token with the legacy `api` scope. The CLI does **not**
   fall back to `glab auth token`. Set `GITLAB_TOKEN` in the environment
   before running setup, or pass `--gitlab-token` on each `fullsend repos`
   command.
@@ -40,6 +46,9 @@ GitHub repositories use a different command (`fullsend github setup`). See
   be `no_one_allowed` before typed pipeline-input dispatch can activate —
   install/converge refuse runnable template delivery on a weaker, unset,
   or unverifiable setting, even with automatic enforcement requested.
+  A project that cannot use `no_one_allowed` can opt in to a weaker
+  setting; see
+  [Opting in to a relaxed setting](#opting-in-to-a-relaxed-setting).
   Legacy variable-based installations are no longer supported; see
   [Typed-input dispatch migration](#typed-input-dispatch-migration). See
   [GitLab Role-Credential
@@ -53,12 +62,79 @@ GitHub repositories use a different command (`fullsend github setup`). See
   that does not exist yet. The check is skipped when the push rule cannot
   be read, for example on editions without push rules.
 
+### Installer token permissions
+
+`repos install` does more than push code and open a merge request. It also
+creates role service accounts and their tokens, a pipeline trigger token, a
+webhook, a deploy key, pipeline schedules, and CI/CD variables. It updates
+project membership and protected-branch rules too. The legacy `api` scope
+covers all of this, but it also grants much more.
+
+A GitLab
+[fine-grained personal access token](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/)
+lets you grant only the permissions install uses. Scope the token to the
+target project and select these permissions (see GitLab's
+[fine-grained REST API permission catalog](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/)):
+
+| Group | Permission | Actions |
+|---|---|---|
+| Project | Project | Read |
+| Repository | Repository | Read |
+| Repository | Commit | Create, Read |
+| Repository | Branch | Create, Delete, Read |
+| Repository | Merge Request | Create, Read, Update |
+| Repository | Protected Branch | Read, Update |
+| Repository | Protected Tag | Read |
+| CI/CD | Job | Read |
+| CI/CD | Pipeline Schedule | Create, Delete, Read, Update |
+| CI/CD | Trigger | Create, Delete, Read |
+| CI/CD | Variable | Create, Delete, Read, Update |
+| Integrations | Webhook | Create, Delete, Read, Update |
+| System Access | Deploy Key | Create, Delete, Read |
+| System Access | Member | Create, Read, Update |
+| System Access | Service Account | Create, Delete, Read |
+| System Access | Service Account Personal Access Token | Create, Read, Revoke |
+| User | User | Read |
+| User | SSH Key | Read |
+
+This set was validated end to end on GitLab.com with an MR-based
+installation. That test covered `repos install --dry-run`, the real
+install, the post-merge rerun, `repos status` with no drift, and a
+dispatched agent run. Treat it as the minimum validated for that
+installation path, not a guaranteed minimum for every GitLab version, tier,
+or existing project state.
+
+Some optional permissions change what install can do:
+
+* **Resource Group: Read, Update.** Without them, install prints a warning
+  and skips resource-group lock healing. The rest of the install continues.
+* **Push Rule: Read.** Without it, install cannot read the push rule, so it
+  skips the branch-name preflight described in
+  [Prerequisites](#prerequisites).
+* **Project: Update.** The validated project already had
+  `ci_pipeline_variables_minimum_override_role` set to `no_one_allowed`.
+  Add this permission when you ask fullsend to change that setting, for
+  example with `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced`. See
+  [Typed-input dispatch migration](#typed-input-dispatch-migration).
+
+`repos uninstall` needs more permissions than install. It needs at least
+**Resource Access Token: Read** to list and revoke managed and legacy role
+project access tokens. The full uninstall set has not been validated. If a
+fine-grained token fails during uninstall, use a token with the legacy
+`api` scope.
+
+Install uses this token only while it runs. It is not a runtime
+credential: the role credentials that install creates have Developer
+access.
+
 ## Typed-input dispatch migration
 
 `ci_pipeline_variables_minimum_override_role` is a GitLab project setting,
 not a `.fullsend` configuration field. Before installing typed-input jobs,
-an administrator must set it to `no_one_allowed`; fullsend reads it back
-and refuses delivery if it is weaker, unsupported, or unreadable. Setting
+an administrator must set it to `no_one_allowed` (**Settings > CI/CD >
+Variables > Minimum role to use pipeline variables**, set to **No one
+allowed**); fullsend reads it back and refuses delivery if it is weaker,
+unsupported, or unreadable. Setting
 `FULLSEND_GITLAB_PIPELINE_VAR_RESTRICTION=enforced` does not bypass this
 pre-delivery check. A failed setting change must leave the new jobs undelivered,
 not runnable under an unsafe policy.
@@ -92,11 +168,41 @@ most 1000 characters each. All three template layers validate the chunk
 alphabet and length; fixed code reconstructs the payload as data. Variable
 bridges disable expansion, and creator/HMAC authentication precedes caller
 link logging and credential selection. Non-command note bodies, such as bot
-review notes, are bounded to 800 Unicode characters with a truncation marker.
-A `/fs-*` command body is carried untruncated, and the dispatcher fails closed
-before a pipeline is created when a command payload exceeds the nine-chunk
-budget. Other oversized payloads also fail before a pipeline is created. GitLab's 20-input limit leaves no spare root
-inputs: conflicting declarations or excess inputs fail explicitly.
+review notes, are bounded to 270 Unicode characters with a truncation marker,
+the event's `state.labels` to 1024 JSON bytes (fitting lists stay unchanged;
+overflow reserves exact fix stop/opt-in and triage-skip labels, both legacy
+and canonical spellings, plus the smallest valid fix budget; other valid
+budgets and then an ordinary-label prefix fill remaining space, as specified by the
+[dispatch payload contract](../../normative/normalized-event/v1/README.md#gitlab-dispatch-payload)),
+and each other
+attacker-shaped single string (branch refs, the head_repo/base_repo paths,
+logins, the label name) to a 258-byte JSON prefix — a same-project MR
+carries the project's own path in head_repo/base_repo, and it stays cut
+there even though `repo` travels whole; the config-derived repo and
+entity URLs travel whole, and a config whose lengths push a payload past
+the budget fails closed (comment-only form for a note, a refused dispatch
+for a command). A `/fs-*` command body is carried
+untruncated, and the dispatcher fails closed before a pipeline is created
+when a command payload exceeds the nine-chunk budget; that refusal is
+permanent, so the poller drops the event with a WARNING log line and advances
+past it — the command is never retried and never runs. The largest `/fs-*`
+command that still dispatches is about 3,000 ASCII characters — fewer when
+the text is escape-heavy, since JSON encoding expands `<`, `>`, and `&`
+sixfold — because the complete event carries the command text twice (as
+`comment.body` and as the re-derived `comment.instruction`); commands
+between that boundary and the roughly 6,550 ASCII characters the
+comment-only fallback used to carry whole are now refused instead of
+dispatched. The webhook dispatcher
+job takes the same refusal differently: its dispatch step fails, and a re-run
+or payload replay re-refuses the event; the refusal is permanent there too.
+A non-command event that would not fit is not refused: it is sent in the
+comment-only form with a WARNING. The nine-chunk budget follows from
+GitLab's 20-input pipeline-contract limit ([ADR
+0131](https://github.com/fullsend-ai/fullsend/blob/main/docs/ADRs/0131-gitlab-dispatch-pipeline-inputs-no-owner-role.md),
+[GitLab CI/CD
+inputs](https://docs.gitlab.com/ci/inputs/)): the dispatch configuration
+declares 11 metadata inputs and 9 payload chunks, using every root input
+GitLab allows, so conflicting declarations or excess inputs fail explicitly.
 
 Compatible user input declarations, jobs, includes, and header settings
 survive merge/uninstall. Declarations referenced directly by surviving user
@@ -109,8 +215,8 @@ and typed pins predating the secured contract are unsupported.
 > **GitLab tier:** Project access tokens require GitLab Premium or
 > Ultimate **on gitlab.com**; self-managed Community Edition can create
 > them without a paid tier. `repos install` also creates two pipeline
-> schedules with sub-hourly cron intervals (`*/5 * * * *` and
-> `2,17,32,47 * * * *`). GitLab.com Free allows schedules, but limits each
+> schedules with sub-hourly cron intervals (every 5 and every 15 minutes).
+> GitLab.com Free allows schedules, but limits each
 > schedule to 24 pipeline triggers per day, so the five-minute schedules
 > are effectively throttled to about once per hour; this is separate from
 > the project-access-token restriction. Treat manual role-token enrollment and
@@ -140,6 +246,47 @@ and typed pins predating the secured contract are unsupported.
 > polling](#off-system-polling) for pickup on repos where schedule
 > creation already failed and a converge re-run to fix something else
 > isn't an option.
+
+### Opting in to a relaxed setting
+
+Some teams start pipelines with pipeline variables every day, so they cannot
+set **No one allowed**. For such a project, set
+`allow_insecure_pipeline_variables` on its manifest entry:
+
+```bash
+fullsend repos set 'gitlab.repos["group/project"].allow_insecure_pipeline_variables' true
+```
+
+Every `fullsend repos install` and `fullsend repos status` then accepts the
+weaker setting. `fullsend repos install` prints a warning for each opted-in
+project on every run.
+
+Understand what the opt-in exposes before you set it. The setting controls the
+minimum member role that can add variables to a pipeline it starts. Members at
+that role or above who can run a pipeline on the default branch can inject
+malicious variable values. Two sensitive ones are `CI_API_V4_URL`, to redirect
+API calls to a server they control, and a file-type `BASH_ENV`, to run their
+own script inside fullsend jobs. With either, they can exfiltrate the job
+token and the fullsend service account tokens (the Poller, trigger, and role
+tokens) and act as the fullsend bots on that project. Have the project's
+security owner accept the risk.
+
+The opt-in:
+
+* applies only to a concrete `owner/repo` entry under `gitlab`. A glob entry or
+  a GitHub entry is rejected.
+* lets install deliver runnable jobs, activate typed dispatch, run the managed
+  poll schedules (including the Jira poll), and provision the
+  [webhook fast path](#webhook-fast-path) and the trigger account.
+* still requires managed schedules to carry no pipeline variables.
+* does not accept an instance that does not report the setting at all.
+
+To remove the opt-in:
+
+1. Set **No one allowed** in the project.
+2. Run
+   `fullsend repos set --unset 'gitlab.repos["group/project"].allow_insecure_pipeline_variables'`.
+3. Run `fullsend repos install`.
 
 ## Installing Fullsend
 
@@ -183,8 +330,15 @@ if your scripts used them.
 (`vertex-wif` or `openai-api-key`; `openai-wif` is GitHub only and is
 rejected for GitLab projects). It can be set under `defaults`, in the
 `gitlab` section, or on the project's entry. There is no default: when the
-manifest does not provide a selection, `repos install` fails before
-changing the project. See
+manifest does not provide a selection and no complete `inference.gateway`
+block applies, `repos install` fails before changing the project. A
+project that routes inference through a complete `inference.gateway` block
+needs no `inference.auth`. On GitLab the gateway route must use
+`auth: api-key`, because the `oidc` mode is GitHub only and is rejected for a
+gateway-only project. Set `FULLSEND_INFERENCE_GATEWAY_API_KEY` as a masked,
+protected CI/CD variable available to all environments (not a file-type
+variable) before `repos install`; install does not write it. See
+[Inference gateway route](../../cli/repos.md#inference-gateway-route) and
 [Repository management § Inference authentication](repo-management.md#inference-authentication).
 
 For an installation without Vertex credentials, run
@@ -198,6 +352,8 @@ longer used; see the
 Configure each enabled agent's runtime and model for OpenAI before it runs.
 GitLab OpenAI runs use an API key, not GitHub Actions WIF; see
 [OpenAI Workload Identity](../infrastructure/openai-workload-identity.md).
+Each agent job reports that key, and its role token, as
+[CI/CD-variable credentials](../../contributing/gitlab-role-credentials.md#provider-credentials-from-cicd-variables).
 
 `gitlab.url` is required in every case, including gitlab.com: `repos.yaml`
 fails validation (`gitlab.url is required when GitLab repos are present`)
@@ -223,69 +379,30 @@ Install then converges the project:
   leftover shared token from a repository installed before the role-only
   rollout — that requires manual cleanup.
 * Creates two pipeline schedules: `fullsend slash poll` (every 5 minutes)
-  and `fullsend event poll` (at minutes 2, 17, 32, 47). Re-running install
+  and `fullsend event poll` (every 15 minutes). When
+  Jira discovery is enabled (`tracker.jira.poll.enabled` is true, or a
+  Jira entity source has `discovery` enabled) it also manages a third schedule,
+  `fullsend jira poll` (every 5 minutes, one minute after the slash poll),
+  created only when Jira polling is enabled. Each project's schedules start
+  at a minute offset derived from its project path, so projects sharing a
+  runner pool do not all poll on the same minute. For example, a project with
+  offset 0 polls slash commands at `0-59/5 * * * *`, events at
+  `2-59/15 * * * *` and Jira at `1-59/5 * * * *`. The offset is
+  deterministic, so re-running install does not change it. Schedules created
+  before the offset was introduced keep their original cron until they are
+  recreated. The Jira poll schedule and schedules owned by the
+  [trigger-only service account](#trigger-only-service-account) are recreated
+  automatically on the next install, and a fresh install recreates the slash
+  and event schedules. Re-running install
   reports either schedule as drift if it exists but has been disabled,
   without changing it; pass `--reactivate-schedules` to have install
   re-enable it. Leave that flag unset on repos using [Off-system
   polling](#off-system-polling), where the schedules are disabled on
   purpose.
-* Provisions the webhook fast path:
-  a pipeline trigger token stored as the protected, masked
-  `FULLSEND_TRIGGER_TOKEN` variable, a generated `FULLSEND_WEBHOOK_SECRET`,
-  and a project webhook (issues, merge requests, comments) that triggers a
-  pipeline on the protected default branch. Opening an issue dispatches
-  triage through the webhook fast path; events-mode cron polling recovers
-  the issue open if webhook delivery is missed. The agent job runs triage
-  only when the issue author has Developer access or higher; for a
-  Reporter, Guest, or non-member author it exits successfully without
-  running triage. Existing credential variables
-  are reused only when masked, protected, and wildcard-scoped; otherwise they
-  are regenerated. Only webhooks fullsend owns are updated or deleted. This
-  step is deferred until the dispatcher and its scripts are on the default
-  branch, the default branch is protected, and
-  `no_one_allowed` is verified, so on a merge-request install re-run
-  `repos install` after the scaffold merges. A project, group, or
-  instance-level CI/CD variable that redefines a predefined variable such
-  as `CI_PIPELINE_SOURCE` or `CI_COMMIT_REF_PROTECTED` also defers it.
-  Instance-level variables can only be listed with administrator access
-  and group variables with group Owner access. Every scope your
-  credential can read is checked; a scope it cannot read is skipped as
-  unverified and neither defers the fast path nor revokes an existing
-  one, so a project Maintainer can enable it without administrator or
-  group Owner access. Fullsend does not verify those scopes; see
-  [Inherited CI/CD variable trust](#inherited-cicd-variable-trust)
-  for the security assumption this relies on. Re-runs are no-ops and repair a
-  missing or drifted webhook or token; `--rotate-gitlab-trigger-token`
-  rotates the token and revokes the old one after the webhook is updated.
-  The polling schedules stay in place as the backstop. Token and secret
-  values are never printed. Once install records the trigger-account
-  dispatch activation, the webhook uses the trigger-only account's trigger
-  token instead (see [Trigger-only service account](#trigger-only-service-account)).
-  The install-time Maintainer access is used only to create and revoke
-  these resources; it is not a runtime credential. A trigger token runs
-  pipelines as its owner, so install verifies the owner's effective
-  project role when it mints a token and whenever it reuses one, and
-  rejects an owner with Maintainer or Owner access (or one it cannot look
-  up): it revokes the token, removes the managed webhook, and leaves the
-  fast path disabled. A rejected owner is reported as a deferral rather
-  than an installation failure once cleanup succeeded; owner-lookup and
-  cleanup failures are still reported as errors. For the Poller fallback
-  route, a Developer-owned trigger token also needs push or merge access to
-  the protected default branch; an owner without it defers the fast path
-  with remediation guidance. The trigger-only account instead uses its
-  default-branch deploy-key grant for repository access. The
-  webhook is enabled only after the committed wrapper, root, and
-  agent/poll templates carry the typed pipeline-input contract, and the
-  default branch must stay protected. Because GitLab ties a trigger
-  token to the Maintainer who creates it, the fast path stays disabled
-  when the only available creator is a Maintainer or Owner; the polling
-  schedules keep working, and the poller, dispatcher, and agent
-  credentials stay Developer-level. Where the project is eligible, the
-  Poller fallback trigger is owned by a fresh Poller service account that is
-  verified at Developer before its credential is published. When dispatch
-  activation is recorded, the webhook instead uses the trigger-only account's
-  published trigger; see
-  [Trigger-only service account](#trigger-only-service-account).
+* Provisions the webhook fast path, which starts triage when an issue opens
+  instead of waiting for the next poll. See
+  [Webhook fast path](#webhook-fast-path) for what install creates, when it
+  defers the fast path, and how to fix a deferral.
 * Writes inference CI/CD variables when a GCP project is supplied, by
   `--vertex-project` or a declared `inference.project` (see
   [Inference Setup](#inference-setup)).
@@ -295,6 +412,206 @@ to the default branch instead. Preview with `--dry-run`.
 
 For the full list of install flags, see the
 [CLI reference](../../cli/repos.md#repos-install).
+
+### Webhook fast path
+
+The webhook fast path starts a pipeline as soon as GitLab sends an issue,
+merge request, or comment event. The polling schedules stay in place as the
+backstop. If webhook delivery is missed, events-mode cron polling still picks
+up the issue.
+
+#### What install creates
+
+Install creates three resources:
+
+* A pipeline trigger token, stored in the protected, masked
+  `FULLSEND_TRIGGER_TOKEN` CI/CD variable.
+* A generated webhook secret, stored in the protected, masked
+  `FULLSEND_WEBHOOK_SECRET` CI/CD variable.
+* A project webhook for merge request and comment events, and for issue
+  events while an enabled agent needs them (see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  It triggers a pipeline on the protected default branch.
+
+Opening an issue dispatches triage through the webhook. The agent job runs
+triage only when the issue author has Developer access or higher. For a
+Reporter, Guest, or non-member author, the job exits successfully without
+running triage.
+
+Install reuses an existing credential variable only when it is masked,
+protected, and wildcard-scoped. Otherwise install regenerates it. Install
+updates or deletes only webhooks that fullsend owns, and never prints token or
+secret values.
+
+Re-runs change nothing when everything is in place, and repair a missing or
+drifted webhook or token. Pass `--rotate-gitlab-trigger-token` to rotate the
+token. Install revokes the old token after it updates the webhook.
+
+#### Which events the webhook subscribes to
+
+Every GitLab event the webhook sends starts a dispatcher job, so install
+subscribes only to the events the enabled agents can act on:
+
+* **Comment (`note_events`) and merge request (`merge_requests_events`)
+  events are always on.** Slash commands, review, fix and retro need them.
+* **Issue events (`issues_events`) are on unless both triage and code are
+  explicitly disabled.** Those are the two agents an issue event can start:
+  triage when an issue is opened, and code when `fs:code:ready` (or the
+  legacy `ready-to-code` alias) is added.
+  Only when both have an `agents:` entry with `enabled: false` does install
+  turn issue events off, so issue opens, closes, edits and label changes no
+  longer create dispatcher pipelines. Confidential issue events are never
+  subscribed.
+
+Install derives this from the `.fullsend/config.yaml` and
+`.fullsend/config.base.yaml` committed on the default branch, using the same
+rule as the poller's router: triage and code are routable unless an `agents:`
+entry sets `enabled: false`, and an enabled `agents:` entry also routes. The
+`roles:` key does not matter here, because the router never reads it, so a
+`roles: [review, fix]` install with no disabled entries keeps issue events on.
+When no configuration is committed yet, or it cannot be read, issue events stay
+on. Install re-converges the flags on every run, so enabling triage or code
+later and re-running install turns issue events back on. `repos status` reports
+a webhook whose flags no longer match as drifted until then. The polling
+schedules still discover every issue event, so a turned-off event is picked up
+at the next poll instead of immediately.
+
+**Upgrade note.** After you upgrade, the next `repos install` on a repository
+that disables both triage and code re-syncs its existing webhook with issue
+events off. Until CLI versions match, running `repos status` with an older CLI
+against such a repository reports that webhook as drifted. If config cannot be
+read, the check fails open and keeps issue events on, and the poller remains
+the backstop. To keep issue events, don't disable both agents.
+
+#### Who owns the trigger token
+
+A trigger token runs pipelines with its owner's permissions. GitLab ties a
+trigger token to the user who creates it, and creating one needs Maintainer
+access. Fullsend keeps every runtime credential at Developer level, so the
+owner depends on the project:
+
+* **Poller route.** Where the project is eligible, a fresh Poller service
+  account owns the trigger token. Install verifies that account at Developer
+  before it publishes the account's credential. See
+  [Project service accounts](#project-service-accounts) for the steps.
+* **Trigger-account route.** Once install records the trigger-account dispatch
+  activation, the webhook uses the trigger-only account's published trigger
+  token instead. That account uses its default-branch deploy-key grant for
+  repository access. See
+  [Trigger-only service account](#trigger-only-service-account).
+* **No eligible owner.** When the only available creator is a Maintainer or
+  Owner, the fast path stays disabled. The polling schedules keep working, and
+  the poller, dispatcher, and agent credentials stay Developer-level.
+
+Install checks the owner's effective project role when it mints a token and
+whenever it reuses one. It rejects an owner with Maintainer or Owner access,
+or an owner it cannot look up. On rejection, install revokes the token,
+removes the managed webhook, and leaves the fast path disabled. Once cleanup
+succeeds, install reports the rejection as a deferral, not as an installation
+failure. Install still reports owner-lookup and cleanup failures as errors.
+
+Install uses its Maintainer access only to create and revoke these resources.
+That access is not a runtime credential.
+
+#### When install defers the fast path
+
+Install defers the fast path, and keeps polling, until all of these hold:
+
+* The dispatcher and its scripts are on the default branch. On a
+  merge-request install, re-run `repos install` after the scaffold merges.
+* The default branch is protected. It must stay protected.
+* No other protected branch admits the trigger token's owner. The trigger
+  token works on any ref, but GitLab runs a trigger pipeline as the token's
+  owner and refuses it on a protected branch whose rule doesn't let that
+  owner push or merge. Install accepts another protected branch, such as a
+  `preprod` or `prod` promotion branch, only when its rule provably doesn't
+  admit the owner, which is held at Developer access: for example, push is
+  **No one** and merge is **Maintainers** or **No one**, with no grant for the
+  owner's account. A rule that admits Developers, grants the owner's account,
+  or has any group, custom-role, or deploy-key grant keeps the fast path
+  deferred, because install can't rule out that such a grant admits the owner.
+  The same holds for a grant to a principal GitLab doesn't identify to the
+  installer, an access level GitLab doesn't document, and a rule whose push or
+  merge list is missing from GitLab's response.
+  A grant with no readable principal ID counts as a role grant only when its
+  description is exactly GitLab's label for its access level, compared
+  case-sensitively: **No one** (0), **Developers + Maintainers** (30),
+  **Maintainers** (40), or **Instance admins** (60). Any other description,
+  including a missing or empty one, is a principal GitLab didn't identify.
+  GitLab reports a hidden group or deploy key with a null ID and the generic
+  label **Group** or **Deploy key**, never its own name, so a role label can't
+  come from a hidden principal. A visible group named after a role still
+  carries its group ID and is a group grant.
+  Install checks this on every run, so later opening such a rule to
+  Developers revokes the managed trigger and webhook.
+* `ci_pipeline_variables_minimum_override_role` is `no_one_allowed`, or the
+  project [opted in to a relaxed setting](#opting-in-to-a-relaxed-setting).
+* The committed wrapper, root, and agent/poll templates carry the typed
+  pipeline-input contract.
+* No project, group, or instance-level CI/CD variable redefines a predefined
+  variable such as `CI_PIPELINE_SOURCE` or `CI_COMMIT_REF_PROTECTED`.
+* On the Poller route, the trigger token's owner can start pipelines on the
+  protected default branch. See
+  [Letting the Poller start pipelines on the default branch](#letting-the-poller-start-pipelines-on-the-default-branch).
+
+Only administrators can list instance-level variables, and only group Owners
+can list group variables. Install checks every scope your credential can
+read. It skips a scope it cannot read as unverified. A skipped scope neither
+defers the fast path nor revokes an existing one, so a project Maintainer can
+enable the fast path without administrator or group Owner access. Fullsend
+does not verify the skipped scopes. See
+[Inherited CI/CD variable trust](#inherited-cicd-variable-trust) for the
+security assumption this relies on.
+
+#### Letting the Poller start pipelines on the default branch
+
+GitLab lets an account start a pipeline on a protected branch only when that
+account may merge or push to the branch. A Developer-level Poller therefore
+needs an **Allowed to merge** entry on the protected default branch, unless
+the branch rule already lets Developers merge or push.
+
+Fullsend does not add that entry for a replacement Poller service account.
+Adding it would widen who may merge to the default branch. Fullsend also
+records no owner for individual merge entries, so it could not later tell its
+own entry from an administrator's. Instead, install defers the fast path and
+prints the steps to follow, for example:
+
+```text
+webhook fast-path blocked: the replacement GitLab Poller service account
+@service_account_project_123_abc (user ID 37178) cannot start pipelines on
+protected branch "main". ...
+```
+
+To let the replacement Poller start pipelines:
+
+1. Note the username in the message, for example
+   `@service_account_project_123_abc`. Every Poller generation has the display
+   name `fullsend-poller`, so during a rotation two accounts share that name.
+   The username tells them apart. If the message shows only a user ID, open
+   `https://<gitlab-host>/api/v4/users/<user-id>` while signed in to GitLab to
+   read the account's `username`.
+2. In the GitLab project, open **Settings → Repository → Protected branches**.
+3. Find the rule that protects the default branch. The message names the rule,
+   which can be a wildcard rule.
+4. Under **Allowed to merge**, add the account with that username.
+5. Re-run `repos install`. Install mints the trigger as the replacement Poller
+   and cuts over to it.
+
+If your GitLab tier does not let you select individual users under **Allowed to
+merge**, do not widen the rule as a routine fix. Leave the polling schedules in
+effect, which keep dispatching agents without the webhook fast path, or use the
+trigger-account route described above.
+
+> [!WARNING]
+> Allowing **Developers + Maintainers** to merge is a security-policy change,
+> not a fix for this message. It lets every Developer-level identity on the
+> project merge to the protected branch, including the accounts that run
+> agents. When the rule is a wildcard, it applies to every branch the wildcard
+> matches, not only the default branch. Make this change only if your
+> organization accepts that exposure.
+
+When the superseded Poller is later retired, install reports any merge entry
+still listed for it. Remove that entry if no one else needs it.
 
 ### Least-privilege dispatch contract
 
@@ -613,6 +930,23 @@ install grants and verifies its protected-default-branch pipeline access. A
 failed grant revokes the unpublished replacement and preserves the installed legacy
 credential. Interrupted replacement resumes through ordinary rotation state.
 
+GitLab.com Free refuses per-user protected-branch merge grants. When the
+default branch lets only Maintainers merge, install cannot give a new Poller
+credential pipeline access, so it revokes the credential and reports that
+poller pipeline access on the protected branch could not be granted. The
+report names the branch. The Analyst and Coder credentials are not affected.
+On that tier, Poller provisioning requires the default branch's role-based
+**Allowed to merge** setting to include Developers. Read the warning under
+[Letting the Poller start pipelines on the default branch](#letting-the-poller-start-pipelines-on-the-default-branch)
+before you change it. The report includes these steps:
+
+1. Open the project in GitLab under **Settings → Repository → Protected
+   branches**.
+2. Select the default branch named in the message.
+3. Set **Allowed to merge** to **Developers + Maintainers**. This lets every
+   project Developer merge to the branch.
+4. Re-run `fullsend repos install`.
+
 An installed role credential that rotation state does not record (for example,
 one installed before rotation state existed) is left untouched, and install
 reports it instead of migrating it. To re-adopt it, remove that role's
@@ -656,7 +990,9 @@ no drain barrier for requests accepted before revocation. Install:
    elevation when the existing policy (for example a protected default branch
    that only lists individual users) excludes the replacement Poller; it never
    writes a merge grant (an individual user's entry under **Allowed to merge**
-   on a protected branch) for the replacement account.
+   on a protected branch) for the replacement account. To add that entry
+   yourself, see
+   [Letting the Poller start pipelines on the default branch](#letting-the-poller-start-pipelines-on-the-default-branch).
 2. Creates an installer-only bootstrap personal access token for the
    replacement account. The bootstrap token is never stored in a CI/CD
    variable, log, or agent environment.
@@ -667,8 +1003,9 @@ no drain barrier for requests accepted before revocation. Install:
    replacement account's effective access and the revocation.
 5. Confirms the trigger is owned by the replacement account, re-checks the
    project-wide trigger-safety invariants (pipeline-variable override policy,
-   no other protected branches or tags, the standard CI configuration path,
-   and trigger pipelines that run only the dispatcher), and confirms the
+   no protected tags, no other protected branch whose rule may admit the
+   replacement account, the standard CI configuration path, and trigger
+   pipelines that run only the dispatcher), and confirms the
    replacement account, at Developer access, may start pipelines on the
    protected default branch under the existing branch rule. This check reads
    the rule without changing it or starting a pipeline. The same invariants
@@ -786,7 +1123,8 @@ for details.
 for the protected-branch dispatch route that
 [#8438](https://github.com/fullsend-ai/fullsend/issues/8438) activates. Once
 install records the dispatch activation, scheduled polling moves onto
-the trigger-only account and dispatches through the child-pipeline route (see
+the trigger-only account and dispatches through the child-pipeline route when
+that account has merge permission on the protected default branch (see
 "Polling schedule ownership" below), and the managed webhook moves onto the
 account's trigger token
 ([#8509](https://github.com/fullsend-ai/fullsend/issues/8509)): a
@@ -799,10 +1137,13 @@ trigger account stage, so an account rotation re-points it, and a withdrawn
 activation returns it to a Poller-owned trigger on the Poller `api` route.
 If a Poller role stage fails, install leaves a requested trigger-account
 rotation pending rather than revoking the token still embedded in the webhook.
-While the activation is not recorded (for example where the trigger account
-lacks merge access to the protected default branch and the schedules stay
-installer-owned), the webhook keeps its Poller-owned trigger, and the Poller
-protected-branch merge grant stays in use. `--rotate-gitlab-trigger-token` does
+While the activation is not recorded (the account or the activation gate
+deferred), the webhook keeps its Poller-owned trigger, and the Poller
+protected-branch merge grant stays in use. A trigger account that lacks merge
+access to the protected default branch does not defer the activation or the
+webhook route: only the polling schedules stay installer-owned (see "Polling
+schedule ownership" below,
+[#9343](https://github.com/fullsend-ai/fullsend/issues/9343)). `--rotate-gitlab-trigger-token` does
 not rotate the account's trigger token; use `--rotate-gitlab-trigger-account`. It needs only project Maintainer (or Owner) access: no
 instance administrator and no persistent Maintainer token or private key.
 
@@ -842,8 +1183,10 @@ Install defers, creates nothing, and reports the reason (polling stays in
 place) when the default branch is covered only by a wildcard protected-branch
 rule (fullsend does not edit wildcard rules), when project service accounts are
 unavailable, when `ci_pipeline_variables_minimum_override_role` is not
-`no_one_allowed` (no trigger credential is published while pipeline variable
-overrides are allowed, and a rotation defers before it starts), or when the
+`no_one_allowed` and the project has not
+[opted in to a relaxed setting](#opting-in-to-a-relaxed-setting) (no trigger
+credential is published while pipeline variable overrides are allowed, and a
+rotation defers before it starts), or when the
 protected default branch is not the one the ledger recorded. Install fails instead, before the account is raised, when the account
 owns an SSH key, a pipeline schedule, or a trigger token that fullsend did not
 create, or when any pipeline trigger token or schedule has no reported owner
@@ -876,27 +1219,68 @@ reason and resource IDs.
 - **GitLab.com Free:** GitLab refuses the legacy per-user protected-branch
   merge grant for the Poller. Install still prepares the trigger account in
   that case. The Poller access failure is reported once for the repo, and the
-  full dispatch-route stages that follow it stay skipped. Install still
-  refreshes the webhook after ordinary trigger-account repair if the account
-  route is active, because repair can replace its token. It does not move an
-  account webhook onto an unverified Poller route; a requested rotation waits
-  for a successful Poller stage.
+  full dispatch-route stages that follow it stay skipped. If the account route
+  is active, the same install run provisions the account's webhook and webhook
+  secret from scratch, or repairs a stale webhook, on the trigger account's
+  token. Install does not create a webhook or trigger on an unverified Poller
+  route; a requested rotation waits for a successful Poller stage. A
+  replacement Poller is a new identity, so the previous Poller's merge grant
+  never counts for it. Install tries only the narrow per-user merge grant for
+  the new identity and never widens a Developer or other access level to make
+  it work. Where GitLab refuses that grant, the replacement credential is not
+  published, the failure is reported, and polling is a supported fallback only
+  while an already verified Poller holds access; the webhook route does not
+  depend on it. If no Poller is verified, polling is unavailable until the
+  grant is possible (a paid tier, or an administrator-added entry), and install
+  says so rather than treating the project as complete. The trigger account itself needs no merge
+  grant there: it reaches the protected default branch through its deploy-key
+  push grant, which GitLab offers on Free from 18.10. Together with project
+  service accounts (generally available on Free in 18.11), the trigger-account
+  route therefore needs GitLab 18.11 or later. On an older self-managed
+  instance the account defers with a message naming that minimum version;
+  upgrade GitLab rather than promoting an account or widening branch access.
+  Because GitLab has no read-only probe for the deploy-key push capability,
+  install also detects a missing capability when it adds the account's exact
+  deploy-key push entry (a refusal naming a tier, license or missing feature,
+  or a grant GitLab accepts but does not record) and defers with the same
+  upgrade message. The account never becomes ready, so no route is activated.
 - **Dispatch activation gate:** whenever install leaves the trigger account
   ready, including after the Poller grant is refused, it rechecks the
   prerequisites for the child-pipeline route that uses the account's job token and
-  reports either `GitLab trigger dispatch activation deferred: <reasons>` or
-  `GitLab trigger dispatch prerequisites verified`. The check only reads:
+  reports either `GitLab trigger dispatch activation deferred`, followed by
+  one line per unmet prerequisite, or
+  `GitLab trigger dispatch prerequisites verified`. When the trigger account
+  defers instead, the gate is not reached, but install still warns, one line
+  per finding, about every committed CI job or include that a trigger, agent
+  child (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline would run besides fullsend's own. Polling
+  dispatches each agent as a `source=api` pipeline, so a job admitted by a
+  default-branch rule alone runs inside every dispatched agent pipeline; add
+  `$CI_PIPELINE_SOURCE != "api"` (and the other reported sources) to its
+  rules. The managed polling schedules also run on the protected default
+  branch whichever route dispatches. `repos status` lists the same findings
+  under `gitlab_unrelated_ci_work` whatever the trigger account's state. They
+  are a warning and add no drift. The check only reads:
   every managed polling schedule (`fullsend slash poll`, `fullsend event poll`)
   must carry no pipeline variables (legacy schedules still set
   `FULLSEND_POLL_MODE`), and the live
   `ci_pipeline_variables_minimum_override_role` must be exactly
-  `no_one_allowed`. A weaker, unreadable, or unsupported setting defers, even
+  `no_one_allowed`, unless the project
+  [opted in to a relaxed setting](#opting-in-to-a-relaxed-setting). Otherwise
+  a weaker, unreadable, or unsupported setting defers, even
   when a trigger token is already published. CI job-token repository push
   (**Settings > CI/CD > Job token permissions**, reported as
   `ci_push_repository_for_job_token_allowed`) must be disabled, because the
   trigger account's deploy key can push to the protected default branch; an
   enabled, unreadable, or unreported setting defers. The trigger account must
-  also be ready on the default branch, verified against live GitLab state. A
+  also be ready on the default branch, verified against live GitLab state.
+  That includes its deploy key being in the exact default-branch rule's
+  push-access list, the key and the trigger token both belonging to the
+  account, and the account staying at Developer. Merge permission for the
+  schedules is not part of the gate. When the gate passes, install reports the
+  account's name and user ID, the branch, and the deploy key, and states that
+  the grant also permits direct pushes to that branch through the key but
+  grants no merge permission. A
   deferral keeps the Poller API dispatch route; install clears any prior
   activation and hands account-owned schedules back to the installer. An
   interrupted run can leave an account-owned schedule using that route until
@@ -913,7 +1297,8 @@ reason and resource IDs.
   status, repair, rotation, or uninstall, even if schedules remain
   installer-owned. The gate also defers when a committed CI
   job, other than fullsend's own, would run in a trigger, agent child
-  (`source=pipeline`) or scheduled (`source=schedule`) pipeline, and while the
+  (`source=pipeline`), API-dispatched agent (`source=api`) or scheduled
+  (`source=schedule`) pipeline, and while the
   committed dispatch scripts, including helpers that run before authorization,
   do not match the shipped compatible scripts, or the managed poll, agent,
   and dispatcher jobs do not keep their shipped job configuration, including
@@ -957,13 +1342,23 @@ reason and resource IDs.
   repair first; until then the gate refuses the child-pipeline route.
   When the pinned `fullsend_ref` is an untagged SHA, `install-fullsend-cli.sh`
   builds the CLI from source and clears the Git and Go environment variables
-  that would change the build (`GIT_CONFIG_*`, `GIT_TEMPLATE_DIR`, `GOFLAGS`,
-  `GOENV`, `GOTOOLCHAIN`, `GOROOT`, `GOCACHEPROG`). Runners that rely on one of
-  them, such as `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release
-  version instead, which downloads the release binary and leaves them untouched.
-  The job log names (never the values of) each of these settings the runner had
-  set and the build cleared. If the source build fails, the log repeats that
-  list and points to the release-version pin.
+  that would change the build (`GIT_EXEC_PATH`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_TEMPLATE_DIR`, `GOFLAGS`, `GOENV`, `GOTOOLCHAIN`, `GOROOT`,
+  `GOCACHEPROG`) and the Git TLS and trace settings (`GIT_SSL_NO_VERIFY`,
+  `GIT_SSL_CAPATH`, `GIT_CURL_VERBOSE`, `GIT_TRACE_CURL`). Its fetch from GitHub
+  and `go build` also run without any CA bundle (`GIT_SSL_CAINFO`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`), TLS key log (`SSLKEYLOGFILE`), askpass
+  program or token-printing Git trace setting in the job environment, and use
+  the system CA store. Runners that rely on one of these settings, such as
+  `GOTOOLCHAIN=local` on an air-gapped runner, should pin a release version
+  instead, which downloads the release binary and leaves the Go settings
+  untouched. The source build's job log names (never the values of) each setting
+  from its first two lists that the runner had set. If the source build fails,
+  the log repeats that list and points to the release-version pin.
+  Whatever `fullsend_ref` pins, every agent, poll and dispatcher job also clears
+  the Git settings that can turn off TLS verification or leak the job token; see
+  [Git settings every job clears](operations.md#git-settings-every-job-clears).
   A managed schedule left by a previous installer credential remains eligible
   for adoption or hand-back when its reported owner still has project
   Maintainer access. An unknown or lower-privilege owner requires manual
@@ -975,10 +1370,12 @@ reason and resource IDs.
   (`CI_JOB_TOKEN`, `source=pipeline`). The account creates them with a
   short-lived token while it stays at Developer, and that token is revoked in
   the same run. GitLab requires that account to have merge permission on the
-  protected default branch. If it lacks that permission, install keeps the
-  schedules installer-owned on the Poller route; it does not widen merge
-  access. On GitLab Free, individual Developer merge grants are unavailable,
-  so a Maintainers-only merge rule uses this fallback. Each new account-owned
+  protected default branch. If it lacks that permission (or it cannot be
+  verified), install keeps the schedules installer-owned on the Poller route
+  and reports `GitLab polling schedules stay installer-owned on the Poller
+  route`; it does not widen merge access, and the activation and the webhook
+  route are not deferred. On GitLab Free, individual Developer merge grants
+  are unavailable, so a Maintainers-only merge rule uses this fallback. Each new account-owned
   schedule uses the managed spec's UTC cron and the protected default branch,
   and the enabled or disabled state of the schedule it replaces. The
   installer-owned originals are deleted only after GitLab reports the new
@@ -992,7 +1389,10 @@ reason and resource IDs.
   for the replacement generation, the schedules the retired account still owns
   move straight to the replacement account in the same run. While the
   activation is recorded, `repos status` reports any managed schedule the
-  trigger account does not own as drift; re-run install to move it. Install
+  trigger account does not own as drift; re-run install to move it. The
+  exception is a trigger account that the protected default branch rule
+  shows lacks merge permission: its schedules are meant to stay
+  installer-owned, so they are not drift. Install
   refuses a schedule whose owner is not a retired generation or a verified
   installer Maintainer; an administrator must remove or reassign that one first.
   Each move creates
@@ -1089,13 +1489,14 @@ Pick the route that matches what you can change in GCP:
 
 | You can | Route |
 |---------|-------|
-| Create a Workload Identity provider and grant roles in your GCP project | Your own `gitlab-oidc` provider: the steps directly below. If Google cannot reach your GitLab instance, add [Private OIDC issuers (uploaded JWKS)](#private-oidc-issuers-uploaded-jwks) |
+| Create a Workload Identity provider and grant roles in your GCP project | Your own provider: a per-project provider from [the CLI](#provisioning-a-per-project-provider-with-the-cli), or the shared `gitlab-oidc` provider from [the manual steps](#creating-the-shared-provider-manually). If Google cannot reach your GitLab instance, add [Private OIDC issuers (uploaded JWKS)](#private-oidc-issuers-uploaded-jwks) |
 | Only manage a service account, while a platform team runs a provider that trusts your GitLab instance | [Using an existing WIF provider](#using-an-existing-wif-provider); skip the own-provider steps below |
 | Skip GCP entirely | OpenAI with an API key; see [Installing Fullsend](#installing-fullsend) |
 
 **Own-provider route.** From here up to
 [Using an existing WIF provider](#using-an-existing-wif-provider), this
-section applies only when you run the `gitlab-oidc` provider yourself.
+section applies only when you run your own provider: a per-project
+`gl-<project-path>` provider or the shared `gitlab-oidc` provider.
 
 Pass `--vertex-project`, or declare `inference.project` in the managed
 configuration (for example
@@ -1106,19 +1507,64 @@ CI/CD variables from it, and a `--vertex-project` value that disagrees with
 it fails before any write. **This only writes CI/CD variables
 that reference the shared `gitlab-oidc` provider's resource name — it
 does not create the Workload Identity Pool, the `gitlab-oidc`
-provider, or its IAM bindings.** GitLab has no equivalent of
-`fullsend inference provision` (which auto-provisions that
-infrastructure for GitHub); a platform operator must create the
+provider, or its IAM bindings.** A platform operator must create the
 shared `gitlab-oidc` provider once per GCP project before agent jobs
 can exchange tokens through it, or the CI/CD variables above will
 point at a provider that doesn't exist and token exchange will fail
-at runtime even though install succeeds. Creating the provider once
+at runtime even though install succeeds. To skip the manual recipe,
+see [Provisioning a per-project provider with the CLI](#provisioning-a-per-project-provider-with-the-cli).
+Creating the provider once
 per project does not by itself trust every repo on that project — the
 default recipe below scopes trust to a single repo; see
 [Authorizing multiple specific projects](#authorizing-multiple-specific-projects-alternative)
 if you're installing more than one repo against the same GCP project.
 
-To create it, add a GitLab-specific provider to the same
+### Provisioning a per-project provider with the CLI
+
+`fullsend inference provision --forge gitlab` creates a dedicated
+provider for one GitLab project. It applies the same mapping,
+audience, condition, and IAM binding as the manual recipe below. Run
+it once per project:
+
+```bash
+fullsend inference provision "<group/project>" \
+  --forge gitlab \
+  --gitlab-project-id "<numeric-id>" \
+  --gitlab-url "https://gitlab.com" \
+  --project "<gcp-project>"
+```
+
+The command creates or updates these resources in the
+`fullsend-inference` pool:
+
+- a provider named `gl-<project-path>`, with `/` replaced by `-`,
+  lowercased, and truncated to 32 characters;
+- a `roles/aiplatform.user` binding on
+  `attribute.project_path/<group/project>`.
+
+The command needs the numeric project ID (**Settings → General**)
+but no GitLab token. Set `--gitlab-url` to the instance that signs
+the project's `id_tokens`. Add `--dry-run` to preview the provider
+without calling GCP. A re-run rewrites the provider only when its
+configuration differs.
+
+The provider is not the shared `gitlab-oidc` provider that install
+derives by default. Pass the printed resource name to install with
+`--vertex-wif-provider`, or declare it as `inference.wif_provider`:
+
+```bash
+fullsend repos install "<group/project>" \
+  --vertex-project "<gcp-project>" \
+  --vertex-wif-provider "projects/<number>/locations/global/workloadIdentityPools/fullsend-inference/providers/gl-<project-path>"
+```
+
+See [`fullsend inference provision`](../../cli/inference.md#inference-provision)
+for the full flag reference. To configure the shared `gitlab-oidc`
+provider by hand instead, follow the steps below.
+
+### Creating the shared provider manually
+
+To create the shared `gitlab-oidc` provider, add a GitLab-specific provider to the same
 `fullsend-inference` pool described in
 [Advanced setup → Custom inference WIF configuration](../infrastructure/advanced-setup.md#custom-inference-wif-configuration).
 The GitHub recipe there does not carry over as-is: it points the issuer
@@ -1531,7 +1977,10 @@ when:
 
 - `inference.wif_provider` is not set: these keys cannot be combined with
   the derived per-project `gitlab-oidc` provider;
-- the service account is not a full `.iam.gserviceaccount.com` email;
+- the service account is not a full `<name>@<project>.iam.gserviceaccount.com`
+  email, or its `<name>` breaks Google's account ID rules (6-30 lowercase
+  letters, digits, and hyphens, starting with a letter and not ending with
+  a hyphen). The error names the rule that failed;
 - the audience is not a single line of printable ASCII, or contains `$`
   (GitLab would expand it as a CI/CD variable);
 - the `run-agent-job.sh` the project will run does not read
@@ -1683,8 +2132,9 @@ uploaded JWKS does not.
 
 ## Runner Configuration
 
-Agent jobs run on GitLab CI using the `fullsend-runner` image (see
-[Runner image version](#runner-image-version)) and the
+Agent jobs run on GitLab CI using the `fullsend-runner` image. Control jobs
+(the poll jobs and the webhook dispatcher) use the slim `fullsend-control`
+image (see [Runner image version](#runner-image-version)). Both use the
 tags embedded in the scaffold. Empty tags (`[]`) match untagged runners;
 tagged jobs only match runners that carry those tags.
 
@@ -1698,21 +2148,82 @@ cross-fallback. An unset `gitlab.control_runner_tags` renders `tags: []`
 (untagged), **not** the agent tags; an unset `gitlab.agent_runner_tags`
 likewise renders `tags: []`. If your runner fleet is entirely
 tag-restricted with no untagged pool, set `gitlab.control_runner_tags`
-explicitly or the poll job will sit pending indefinitely:
+explicitly or the poll job will sit pending indefinitely. `repos install`
+and `repos status` print an advisory warning when
+`gitlab.agent_runner_tags` is set but `gitlab.control_runner_tags` is not
+and no runner available to the project accepts untagged jobs (see
+[GitLab control runner tags unset](../../cli/repos.md#gitlab-control-runner-tags-unset)).
+Set it to the
+tag of your instance's general-purpose shared runners, and set both
+fields explicitly:
 
 ```bash
 fullsend repos set gitlab.agent_runner_tags '[fullsend-gitlab-runner]'
+fullsend repos set gitlab.control_runner_tags '[<shared-runner-tag>]'
 fullsend repos install <group/project> \
   --vertex-project "<gcp-project>"
 ```
 
-To route the poll job to a different fleet than the sandbox agents (for
-example, a cheaper high-concurrency runner without sandbox capacity),
-set `gitlab.control_runner_tags` explicitly:
+Replace `<shared-runner-tag>` with the tag that your GitLab administrator
+gives the instance's general-purpose shared runners.
+
+> **Keep control jobs off the sandbox runners.**
+> `gitlab.control_runner_tags` must **not** include
+> `fullsend-gitlab-runner` or any other `gitlab.agent_runner_tags` value
+> that targets the sandbox executor (the
+> [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
+> custom executor, used by the fullsend runner hubs). Control jobs are the
+> event, slash, and Jira poll jobs and the webhook dispatcher. They only
+> call APIs, so they need no Podman sandbox and no OpenShell gateway. The
+> sandbox executor still runs its full setup for every job it receives,
+> which causes these problems:
+>
+> * **Agent jobs queue behind polls.** Every project runs its polls on a
+>   schedule. When control jobs share the sandbox runners, they can fill
+>   most of the job slots, and agent jobs from every project wait for a
+>   free slot.
+> * **Each control job pays the sandbox setup cost.** The executor's
+>   prepare step prunes Podman storage, checks the Podman secret store,
+>   pulls the runner image, and starts a per-job OpenShell gateway with
+>   image provenance checks. A poll that takes about two minutes on a
+>   general-purpose runner can take much longer there, and can fail.
+> * **Prepare steps can call the GitHub API.** The executor verifies the
+>   job image's provenance, which can need unauthenticated
+>   `api.github.com` lookups. Verified release tags are
+>   cached for 24 hours, and verified commits and pins (by image digest)
+>   are cached across jobs, so lookups happen mainly for an image that is
+>   not verified yet or whose cache entry has expired. Transient errors and
+>   rate limits are retried within a bounded wait
+>   (a fixed 60 seconds in total per request), but runners
+>   that share one egress IP still share GitHub's unauthenticated rate
+>   limit. A lookup that still fails is reported as a retryable system
+>   failure ("retry the job"), not as an untrusted image. See
+>   [When version resolution fails](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md#openshell-version-per-job)
+>   in the GitLab Runner VM README for the caches and the error messages.
+
+Some instances have no usable general-purpose runner pool. For example,
+on GitLab.com Free the shared runners' compute-minute quota can run out
+within a month of polling, so projects fall back to the fullsend runner hub
+(see [GitLab.com Free compute minutes](#gitlabcom-free-compute-minutes),
+[#9592](https://github.com/fullsend-ai/fullsend/issues/9592) and
+[#9527](https://github.com/fullsend-ai/fullsend/issues/9527)). On those
+instances, run a separate lightweight control fleet without the sandbox
+executor, give it its own tag, and route control jobs to it.
+[ADR 0125](../../ADRs/0125-gitlab-hybrid-webhook-poller-dispatch.md)
+treats the poller and dispatcher as API-only jobs, and
+[#7761](https://github.com/fullsend-ai/fullsend/issues/7761) proposes a
+`fullsend-api` tag for such a fleet:
 
 ```bash
 fullsend repos set gitlab.control_runner_tags '[fullsend-api]'
 ```
+
+Until such a fleet exists, the only way to run control jobs is on the
+sandbox fleet. Expect agent jobs to wait longer while they share it.
+`repos install` and `repos status` print an advisory warning when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`. The
+warning doesn't change exit codes. See
+[GitLab runner tag overlap](../../cli/repos.md#gitlab-runner-tag-overlap).
 
 > **Migration note.** Upgrading an existing install that only had the
 > legacy `gitlab.runner_tags` key changes the poll job's default: the
@@ -1768,19 +2279,89 @@ a hub, see the
 [GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
 README.
 
+### Control job variables and sizing
+
+`gitlab.control_runner_variables` sets CI/CD variables on the control jobs: the
+poll jobs (`.gitlab/ci/fullsend-poll.yml`) and the webhook dispatcher
+(`.gitlab/ci/fullsend-dispatcher.yml`). A common use is sizing those jobs with
+Kubernetes executor resource requests and limits. The agent job
+(`.gitlab/ci/fullsend-agent.yml`) does not receive these variables.
+
+```yaml
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_tags:
+    - <shared-runner-tag>
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: "0.5"
+    KUBERNETES_CPU_LIMIT: "1"
+    KUBERNETES_MEMORY_REQUEST: "1Gi"
+    KUBERNETES_MEMORY_LIMIT: "1Gi"
+```
+
+Or set them from the command line:
+
+```bash
+fullsend repos set gitlab.control_runner_variables \
+  '{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}'
+fullsend repos set 'gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]' 1
+```
+
+`repos install` adds the variables to the control jobs' existing `variables:`
+block. Values are written as quoted strings, and names may contain only
+letters, digits and underscores. Names the control job templates already set,
+such as `FULLSEND_FORGE` or `GIT_DEPTH`, can't be overridden; validation
+reports the conflicting name.
+
+Run `fullsend repos install -f repos.yaml` again to apply a change to a project
+that is already installed. Until then, `fullsend repos status` reports the poll
+and dispatcher templates as content drift. If `gitlab.fullsend_ref` pins a
+release that predates this setting, install fails rather than dropping the
+variables, so upgrade the ref or unset `gitlab.control_runner_variables`.
+
+The control jobs only call APIs with the `fullsend` CLI and fetch a single
+commit, so they need a small share of a node. The values above are a
+reasonable starting point. Raise the memory limit if jobs are killed for
+running out of memory (exit code 137), and allow for bursts, since a busy merge
+request can start several dispatcher jobs at once.
+
+For these `KUBERNETES_*` variables to take effect, the runner must permit
+overrides. See the
+[Kubernetes executor documentation](https://docs.gitlab.com/runner/executors/kubernetes/).
+
 ### Runner image version
 
-The poll, webhook dispatcher, and agent jobs
-(`.gitlab/ci/fullsend-poll.yml`, `.gitlab/ci/fullsend-dispatcher.yml`,
-`.gitlab/ci/fullsend-agent.yml`) run
-`ghcr.io/fullsend-ai/fullsend-runner` at a tag rendered from
+The agent job (`.gitlab/ci/fullsend-agent.yml`) runs
+`ghcr.io/fullsend-ai/fullsend-runner`. The control jobs, meaning the poll
+jobs (`.gitlab/ci/fullsend-poll.yml`) and the webhook dispatcher
+(`.gitlab/ci/fullsend-dispatcher.yml`), run the slim
+`ghcr.io/fullsend-ai/fullsend-control` image. Both images are tagged from
 `gitlab.fullsend_ref`, the same ref that selects the CLI the jobs install:
 
-| `gitlab.fullsend_ref` | Runner image tag |
-|---|---|
-| A release, `vX.Y.Z` (the default: install writes the CLI's release here) | `X.Y.Z`, the image published for that release |
-| Unset, with a locally built CLI | `latest`, which moves only when a release is published (the jobs also install the latest release CLI) |
-| A branch such as `main`, or an untagged commit SHA | `dev`, which is rebuilt from `main` |
+| `gitlab.fullsend_ref` | Agent job image | Control job image |
+|---|---|---|
+| A release, `vX.Y.Z` (the default: install writes the CLI's release here) | `fullsend-runner:X.Y.Z`, the image published for that release | `fullsend-control:X.Y.Z` |
+| Unset, with a locally built CLI | `fullsend-runner:latest`, which moves only when a release is published (the jobs also install the latest release CLI) | `fullsend-runner:latest`, because no release has published `fullsend-control:latest` yet. It exists only from v0.60.0, the first release that publishes the control image |
+| A branch such as `main`, or an untagged commit SHA | `fullsend-runner:dev`, which is rebuilt from `main` | `fullsend-runner:dev`, because these pins build the CLI from source, which needs the Go toolchain that only the runner image has |
+
+Control jobs also keep the runner image, at the same tag, when every
+`gitlab.control_runner_tags` entry is also in `gitlab.agent_runner_tags`.
+Those control jobs can land on the sandbox runners (the
+[GitLab Runner VM](https://github.com/fullsend-ai/fullsend/blob/main/hack/gitlab-runner-vm/README.md)
+custom executor), which read the OpenShell version from every job's image
+and accept only the runner image. `repos install` already warns about this
+tag setup (see [Runner Configuration](#runner-configuration)). If your
+sandbox runners also run untagged jobs and `gitlab.control_runner_tags` is
+unset, give the control jobs a tag that only your general-purpose runners
+carry.
+
+The control image holds only what the control jobs use: the same `fullsend`
+binary as the runner image of that release, `bash`, `curl`, `jq`, `git`, and
+CA certificates. It has no ML scanner model, Go toolchain, gcloud, or
+OpenShell CLI, so it is a small fraction of the runner image's size. That
+matters wherever runners pull images cold: GitLab.com shared runners start
+every job on a fresh machine, so every poll job pulls its image. It also
+means the jobs that hold the Poller credential run much less software.
 
 A release-pinned project therefore keeps its OpenShell, `gh`, gitleaks,
 pre-commit, Go, and gcloud versions until you change `gitlab.fullsend_ref`;
@@ -1791,6 +2372,17 @@ reports a template whose image tag does not match `gitlab.fullsend_ref` as
 content drift, and `repos install` repairs it. Templates fetched for a pin
 that predates this rendering hardcode `fullsend-runner:dev`. Install replaces
 that with the pinned release's image too.
+
+For a release pin or an unset pin, the image already contains the CLI the jobs
+need. The poll and agent jobs' `before_script` runs
+`.gitlab/ci/scripts/install-fullsend-cli.sh`. The webhook dispatcher job runs
+it from `run-dispatcher-job.sh`, after the early-drop checks. The script
+checks `fullsend --version` and skips the download when the CLI in the image
+reports exactly the pinned release. For an unset pin, the script still looks
+up the latest release tag first, so a cached `latest` image that predates the
+newest release still downloads it. A branch or commit SHA pin always builds the
+CLI from source, because the `dev` image is not built from the pinned commit.
+The private-CA trust step runs in every case.
 
 Tracking `main` (the `dev` image) is an opt-in for fullsend maintainers and
 early testers, selected by pinning `gitlab.fullsend_ref` to `main` or a
@@ -1805,9 +2397,54 @@ SHA.
 
 Use a CLI newer than v0.51.0 to install or upgrade. Earlier CLIs do not render
 the image tag, so they would commit the unrendered placeholder, which is not a
-valid image tag. The `:dev` rewrite for templates fetched from an older pin
-applies to releases from v0.32.0, the first release that published a runner
-image.
+valid image tag. Likewise, use a CLI at v0.60.0 or later to install or
+upgrade to a v0.60.0 or later pin: earlier CLIs render only the runner image
+tag, so they would commit the control image with its placeholder tag. The
+`:dev` rewrite for templates fetched from an older pin applies to releases
+from v0.32.0, the first release that published a runner image. Pins and
+upgrade targets before v0.60.0, the first release that publishes the control
+image, keep running the runner image in their control jobs, whether install
+renders the templates from the CLI or fetches them from the pinned ref.
+
+Existing installs whose committed poll and dispatcher templates still run the
+runner image keep working: trigger activation accepts the runner image in
+control jobs as a legacy form. To move them to the control image:
+
+1. If your runners restrict images, allow
+   `ghcr.io/fullsend-ai/fullsend-control`.
+2. Upgrade the CLI to v0.60.0 or later.
+3. If `gitlab.fullsend_ref` pins a release before v0.60.0, set it to v0.60.0
+   or later. Until you do, the control jobs keep the runner image and
+   `fullsend repos status` reports no drift for them.
+4. Run `fullsend repos install`.
+
+Once the pin is v0.60.0 or later, `fullsend repos status` reports control jobs
+that still run the runner image as content drift, unless a branch or commit
+SHA pin or the runner tag overlap described earlier in this section keeps the
+runner image for them.
+
+### GitLab.com Free compute minutes
+
+GitLab.com Free includes 400 compute minutes per month for shared runners,
+and limits each pipeline schedule to 24 runs per day. With the `fullsend
+slash poll` and `fullsend event poll` schedules at that limit, the poll jobs
+alone use most of that quota:
+
+- With the full runner image, a poll job took about 48 seconds, about
+  30 seconds of it pulling the image: about 38 minutes per day, so the quota
+  lasted about 10 days.
+- With the control image, a poll job is expected to take about 20 seconds:
+  about 16 minutes per day, so the quota lasts about 25 days. Poll jobs use
+  the quota only when they run on the shared runners.
+
+The quota can therefore **still run out within a month**, and once it does,
+every CI job in the namespace fails with `ci_quota_exceeded`, not only
+fullsend's. Any other fullsend job that runs on shared runners (the webhook
+dispatcher, the Jira poll when enabled, or agent jobs) uses the same quota.
+To stay within it, route control jobs to your
+own runners with `gitlab.control_runner_tags` (see
+[Runner Configuration](#runner-configuration)), or disable the schedules and
+use [off-system polling](#off-system-polling).
 
 ### Assigning runners
 
@@ -1820,14 +2457,14 @@ Use the fullsend runner hub on the **same GitLab instance** you set as
 `gitlab.url`. A hub on a different instance cannot pick up the job.
 
 * **GitLab.com** (`https://gitlab.com`) — use the
-  [GitLab.com fullsend runner hub](https://gitlab.com/fullsend/runner-hub).
+  [GitLab.com fullsend runner hub](https://gitlab.com/fullsend-ai/runner-hub).
   Follow that project's
-  [README](https://gitlab.com/fullsend/runner-hub/-/blob/main/README.md)
+  [README](https://gitlab.com/fullsend-ai/runner-hub/-/blob/main/README.md)
   to have its runners assigned to your project or group. The hub README
   is the source of truth for onboarding; this guide does not repeat those
   steps.
 * **Self-managed instances** — use that instance's own fullsend runner
-  hub, typically a `fullsend/runner-hub` project on the same host.
+  hub, typically a `fullsend-ai/runner-hub` project on the same host.
   Follow **that** project's `README.md`, not the GitLab.com one.
   Onboarding tokens, groups, and runner registration are instance-local.
   Pointing a self-managed project at the GitLab.com hub (or the reverse)
@@ -1838,7 +2475,12 @@ a runner with the tag you set in `gitlab.agent_runner_tags` (Settings → CI/CD
 → Runners). When `gitlab.control_runner_tags` differs from
 `gitlab.agent_runner_tags`, repeat this check for the control tag too —
 both tag sets need their own registered runner under Settings → CI/CD →
-Runners.
+Runners. The fullsend runner hubs run the sandbox executor and are meant
+for agent jobs, so assign them for `gitlab.agent_runner_tags` only. The
+runner for the control tag must be a general-purpose runner or a separate
+control fleet, not a sandbox hub runner. See
+[Runner Configuration](#runner-configuration) for the reasons and for
+instances with no other runner pool.
 
 ## Verifying the Installation
 
@@ -1870,21 +2512,56 @@ Confirm:
   from `gitlab.agent_runner_tags`, both need their own registered runner
   (see [Assigning runners](#assigning-runners)).
 * **Dispatcher pipelines** — With the webhook fast path enabled, every
-  issue, merge request, and comment event creates a `trigger` pipeline
-  that runs the dispatcher job. GitLab creates that pipeline before
-  fullsend can read `TRIGGER_PAYLOAD`, so the pipeline appears even for
-  events that dispatch nothing. An issue edit that does not change labels
-  (title, description, assignee) is ignored: the job logs
-  `ignoring issue #N update without changes.labels` and succeeds without
-  starting an agent pipeline. An edited comment on an issue or merge
-  request is ignored the same way: the job logs
-  `webhook: ignoring note edit on ...` and succeeds without dispatching.
-  A failed dispatcher job means the payload
-  was rejected, not ignored. Typical causes are a label change the API
-  re-fetch contradicts or cannot tie to the acting user, a stale or
-  replayed event, or an unsupported action such as a merge request edit
-  or an issue reopen. Nothing is dispatched for a rejected payload, and
-  the job log names the check that failed.
+  subscribed event creates a `trigger` pipeline that runs the dispatcher job
+  (issue events stay on unless both triage and code are explicitly disabled; see
+  [Which events the webhook subscribes to](#which-events-the-webhook-subscribes-to)).
+  GitLab creates that pipeline before fullsend can read `TRIGGER_PAYLOAD`, so
+  the pipeline appears even for events that dispatch nothing. An issue edit
+  that does not change labels (title, description, assignee) is ignored: the
+  job logs `ignoring issue #N update without changes.labels` and succeeds
+  without starting an agent pipeline.
+
+  Three kinds of event never dispatch anything, and the job ends them
+  early, before it installs the fullsend CLI, so each takes about a second.
+  The job logs `webhook: ... before the CLI install`, shows the
+  `nothing dispatched` marker, and succeeds:
+
+  * An edited comment on an issue or merge request
+    (`webhook: ignoring note edit before the CLI install`).
+  * A merge request update that changes no labels, such as a push or a title
+    edit (`webhook: ignoring merge request update without changes.labels
+    before the CLI install`). A merge request label change is not ended
+    early. It runs the full job, which logs
+    `ignoring merge request !N label change`, because merge request labels do
+    not dispatch agents.
+  * A new comment written by one of fullsend's own accounts, the Poller or the
+    Analyst (`webhook: ignoring a note by a managed bot account before the CLI
+    install`). Install records those accounts' numeric user IDs in the
+    protected, unmasked `FULLSEND_GITLAB_BOT_USER_IDS` CI/CD variable, a
+    comma-separated list, and rewrites it on every run, so a Poller generation
+    change updates it. A comment that carries the changes-requested marker
+    (`<!-- fullsend:changes-requested -->`) is never ended early, because the
+    full dispatcher routes the Analyst's marker to the fix agent.
+
+  The early exits only ever end a job. They never start, admit or route
+  anything. A payload the job cannot fully read, a missing or malformed
+  `FULLSEND_GITLAB_BOT_USER_IDS` (any entry that is not a positive integer), a
+  missing `jq`, or anything else unexpected runs the full dispatcher instead.
+  The variable is only a hint, and a pipeline or trigger variable can override
+  it. Other managed accounts, such as the Coder, are not listed: the driver
+  treats a note as bot-authored when its author is the job's Poller or the
+  Analyst, or when GitLab reports `bot: true`, so it only ignores other
+  managed accounts when GitLab reports `bot: true`, which nested author
+  objects can omit. Their comments therefore still reach the full dispatcher.
+
+  Each event that is not ended early still takes a job on a runner carrying
+  `gitlab.control_runner_tags`, so size that runner pool for your comment and
+  merge request traffic. A failed dispatcher job means the payload was
+  rejected, not ignored. Typical causes are a label change the API re-fetch
+  contradicts or cannot tie to the acting user, a malformed label change, a
+  stale or replayed event, or an unsupported action such as an issue or merge
+  request reopen. Nothing is dispatched for a rejected payload, and the job
+  log names the check that failed.
 * **Role identities** — On instances with project service accounts, a fresh
   install shows `fullsend-poller`, `fullsend-analyst`, and `fullsend-coder`
   (plus any `fullsend-role-*` accounts) under Project information → Members
@@ -1950,6 +2627,65 @@ or if their cadence is too slow for the instance, run `fullsend poll` on your
 external scheduler instead — see [Off-system polling](#off-system-polling)
 — and check its output for the same comment.
 
+### When an agent pipeline fails before its job runs
+
+The poller records an event as handled once it creates the agent pipeline. The
+job can still fail before its script runs, for example while the runner
+prepares the job (an image pull or a custom executor `prepare` step). Nothing
+inside the job can then report the failure. The poller watches for this case
+on its later poll cycles.
+
+The poller keeps a record of each agent pipeline it creates, including the
+ones the webhook dispatcher creates. On each cycle it reads the jobs of every
+pipeline still in its records. A job counts as "did not start" when it failed
+with the failure reason `runner_system_failure`, `unmet_prerequisites` or
+`scheduler_failure`, or when no runner ever started it. A job whose script ran
+keeps the normal in-job handling, even when it failed. A run-status comment
+for the pipeline (`<!-- fullsend:agent-status:<pipeline ID> -->`) also shows
+that the script ran.
+
+When a job did not start, the poller does three things:
+
+* It posts a comment on the merge request or issue. The comment names the
+  stage, links the failed pipeline, and says whether a retry is scheduled.
+* It starts the same stage again with the same signed dispatch values,
+  through the same route as the first pipeline. The first retry waits about
+  10 minutes and the second about 30 minutes.
+* After two retries for the same stage, target and commit, it stops. The last
+  comment says the retries are used up and names the command that runs the
+  stage by hand: `/fs-review`, `/fs-fix`, `/fs-triage` or `/fs-code`.
+
+Each comment carries a hidden marker with the stage, commit SHA, pipeline ID
+and attempt number (`<!-- fullsend:agent-not-started:... -->`). The poller
+uses the marker to post each comment once, and the comments show how many
+retries ran. If posting a comment fails, the poller tries again on later
+cycles, including the final "retries are used up" comment. A scheduled
+retry waits until its comment is posted, so a failed comment is never lost to
+the retry that replaces the pipeline it names.
+
+Just before a scheduled retry the poller reads the failed pipeline again. It
+drops the retry when the pipeline has recovered, for example because someone
+retried the failed job in GitLab, and holds it while such a job is running.
+
+The poller drops a scheduled retry when the attempt is no longer current:
+
+* A retry started, or the job ran. Only a run-status comment from a bot
+  account (a service account or project access token) counts; the same text
+  from an ordinary user does not.
+* The merge request has a new head commit.
+* The merge request or issue is closed, merged, or deleted.
+* A newer dispatch of the same stage happened, such as a new review or
+  someone with the required project role commenting the stage's `/fs-*`
+  command (Reporter for `/fs-triage` and `/fs-review`, Developer for the other
+  stages). A command from a user without that role is ignored, as routing
+  ignores it.
+
+Each poll mode keeps its records on its own poll-state branch and keeps them
+for about a day. The cap of two retries therefore applies per poll mode: a
+slash-command dispatch and an events dispatch of the same stage, target and
+commit can each use it. Retries happen on poll cycles, so a retry can start up
+to one poll interval after its wait ends.
+
 ## Differences from GitHub
 
 | Topic | GitHub | GitLab |
@@ -1958,7 +2694,7 @@ external scheduler instead — see [Off-system polling](#off-system-polling)
 | Bot identity | Per-role GitHub Apps | Role-specific project service accounts (`fullsend-poller`, `fullsend-analyst`, `fullsend-coder`), with project access tokens as the fallback; Free tier must enroll these via `--gitlab-role-token` since runtime authentication never falls back to the shared PAT or `fullsend-bot` |
 | Token mint | Required for App installation tokens | Not used — GitLab uses the stored PAT |
 | Event dispatch | Native Actions webhooks | Cron polling (`fullsend slash poll` / `fullsend event poll`) |
-| Inference WIF | Per-repo provider from `inference provision` | Operator-created shared `gitlab-oidc` provider, referenced via `--vertex-project` or a declared `inference.project` |
+| Inference WIF | Per-repo provider from `inference provision` | Per-project provider from `inference provision --forge gitlab`, referenced via `--vertex-wif-provider` or a declared `inference.wif_provider`; or an operator-created shared `gitlab-oidc` provider, referenced via `--vertex-project` or a declared `inference.project` |
 | CI entrypoint | `.github/workflows/fullsend.yaml` | `.gitlab/ci/fullsend-*.yml` included from `.gitlab-ci.yml` |
 
 ### `workflow:` block and `auto_cancel`
@@ -2028,10 +2764,45 @@ fullsend repos set 'gitlab.repos["<group/project>"]' '{}'
 fullsend repos install <group/project> --vertex-project "<gcp-project>"
 ```
 
-That env-var fallback (`FULLSEND_GITLAB_URL` → `GITLAB_API_URL` →
-`CI_SERVER_URL`, then `gitlab.com`) is used by the agent's runtime
-forge-client construction inside CI jobs — it does **not** apply to
-`repos.yaml` manifest validation. `gitlab.url` must be set in the
+`fullsend run` does not read `repos.yaml`. It reads the instance URL
+from the environment. A *provider profile* is an OpenShell file that
+names a credential and the hosts it may be sent to.
+
+- **Reading order:** the first one set of `FULLSEND_GITLAB_URL`,
+  `GITLAB_API_URL` and `CI_SERVER_URL` wins. Later ones are not read.
+- **No gitlab.com default:** the stock GitLab agents import provider
+  profiles that issue `GITLAB_TOKEN` (`fullsend-gitlab-ro`, `-rw` and
+  `-code`). With none of the three variables set, their runs stop
+  before setup. Outside GitLab CI, set the URL yourself, also on
+  gitlab.com (`https://gitlab.com`):
+
+  ```bash
+  export FULLSEND_GITLAB_URL=https://gitlab.example.com
+  ```
+
+- **Scaffolded CI jobs:** the agent job script sets `FULLSEND_GITLAB_URL`
+  to the job's pinned instance URL (from `CI_API_V4_URL`) before
+  `fullsend run`. A `FULLSEND_GITLAB_URL` you set is not used there.
+- **One host per profile:** each provider profile that issues
+  `GITLAB_TOKEN` is limited to your GitLab host and port. One profile
+  can no longer span two GitLab hosts.
+
+If `fullsend run` stops before setup, find the start of the error
+below:
+
+| Error starts with | Cause | Fix |
+|-------------------|-------|-----|
+| `GitLab forge URL from <variable> is not a URL with a host` | The first URL variable set, named in the error, is not a full URL, for example `gitlab.example.com` without `https://`. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `GitLab forge URL from <variable> must use https (http is accepted only for a loopback host)` | The URL is not https, and its host is not `localhost`, `127.0.0.1` or `::1`. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `cannot determine the GitLab forge host: none of FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL is set` | An imported profile issues `GITLAB_TOKEN`, and no URL is set. The error ends with the profile id. | `export FULLSEND_GITLAB_URL=https://gitlab.example.com` |
+| `binding GitLab forge host to provider profiles: binding GitLab forge host in profile "<id>":` | Profile `<id>` uses a YAML merge key (`<<`), an alias as a key, a duplicate key, or more than one document. This applies to every imported profile, GitLab or not. | Write each key out once, with one document per file. |
+
+The three URL errors do not occur in scaffolded GitLab CI agent jobs,
+because the job script sets a validated https URL.
+
+The environment lookup above does **not** apply to `repos.yaml`
+manifest validation.
+`gitlab.url` must be set in the
 manifest whenever GitLab repos are present; there is no default, and
 `repos install`/`repos status` fail with `gitlab.url is required when
 GitLab repos are present` otherwise. `repos install` has no

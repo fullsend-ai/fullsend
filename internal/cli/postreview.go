@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -25,6 +29,14 @@ import (
 
 const reviewMarker = "<!-- fullsend:review-agent -->"
 
+// reviewNoticeMarker marks stale-head and failure notices. It is
+// deliberately distinct from reviewMarker: the prior-review fetchers
+// (pre-fetch-prior-review.sh and the GitLab run-agent-job.sh) select the
+// newest comment carrying reviewMarker as the previous review, so a
+// notice posted with the review marker would be read as the prior
+// review and hide the real review content the next re-review needs.
+const reviewNoticeMarker = "<!-- fullsend:review-notice -->"
+
 // StaleHeadExitCode is the process exit code used when a review is
 // discarded because the PR HEAD moved after the agent reviewed it.
 // post-review.sh uses this to detect stale-head outcomes and
@@ -40,43 +52,61 @@ var hunkHeaderRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
 // cannot inject markup. The resolved-thread fetch matches this form (#7907).
 var findingIDRe = regexp.MustCompile(`^f_[a-zA-Z0-9]+$`)
 
+// reviewProjectionMarkerPattern is the review-findings-v2 projection marker
+// pattern, including its base64 payload.
+const reviewProjectionMarkerPattern = `<!-- fullsend:review-findings-v2:[A-Za-z0-9+/]+={0,2} -->`
+
 // reviewProjectionMarkerRe matches the review-findings-v2 projection marker
-// line (base64 payload) that the agents post-review script puts at the start
-// of the review body. The script strips agent-written copies of this marker
-// before prepending its own, so a match on the first line is trusted
-// metadata. It is left unescaped there, so it stays hidden and the next
-// review run can read it (#8544).
-var reviewProjectionMarkerRe = regexp.MustCompile(`^<!-- fullsend:review-findings-v2:[A-Za-z0-9+/]+={0,2} -->$`)
+// line that the agent post-review script puts at the start of the review
+// body. The script strips agent-written copies before prepending its own, so
+// a match on the first line is trusted metadata. It is left unescaped there,
+// so it stays hidden and the next review run can read it (#8544).
+var reviewProjectionMarkerRe = regexp.MustCompile(`^` + reviewProjectionMarkerPattern + `$`)
+
+// reviewDiffHashMarkerRe is trusted metadata emitted by this CLI, not by the
+// review agent. It lets the dispatch workflow avoid re-running a review when
+// the effective PR diff is unchanged. Keep this format in sync with the
+// routing check in reusable-dispatch.yml.
+var reviewDiffHashMarkerRe = regexp.MustCompile(`^<!-- fullsend:review-diff-hash:[0-9a-f]{64} -->$`)
+var reviewDiffHeadMarkerRe = regexp.MustCompile(`^<!-- fullsend:review-head:[0-9a-fA-F]{40,64} -->$`)
+
+func reviewTrustedLeadingLineReForHash(diffHash, headSHA string) *regexp.Regexp {
+	hashMarker := regexp.QuoteMeta(fmt.Sprintf("<!-- fullsend:review-diff-hash:%s -->", diffHash))
+	headMarker := regexp.QuoteMeta(fmt.Sprintf("<!-- fullsend:review-head:%s -->", headSHA))
+	return regexp.MustCompile(`^(?:` + reviewProjectionMarkerPattern + `|` + hashMarker + `|` + headMarker + `)$`)
+}
 
 func newPostReviewCmd() *cobra.Command {
 	var (
-		repo        string
-		pr          int
-		result      string
-		token       string
-		headSHA     string
-		dryRun      bool
-		forgeName   string
-		baseURL     string
-		keepHistory bool
-		fullsendDir string
+		repo      string
+		pr        int
+		result    string
+		token     string
+		headSHA   string
+		dryRun    bool
+		forgeName string
+		baseURL   string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "post-review",
-		Short: "Post or update a sticky review comment on a PR/MR",
-		Long: `Posts review findings as a sticky issue comment on a pull request
+		Short: "Post a review comment on a PR/MR",
+		Long: `Posts review findings as an issue comment on a pull request
 or merge request, then submits a formal review with the disposition.
 
-The sticky comment is the success criterion. If it is posted, the
+The review comment is the success criterion. If it is posted, the
 command exits 0 even when the subsequent formal review submission
 fails; that failure is logged as a warning so a posted verdict is
 not reported as a workflow Failure.
 
-On first run, creates a new comment with a hidden HTML marker.
-On re-runs, finds the existing comment, collapses old content into
-a <details> block, and edits in-place. Stale formal reviews by the
-same user are minimized before submitting a new one.
+Every run adds a new comment with a hidden HTML marker at the end of
+the thread: nothing is edited in place and there are no collapsed
+"Previous run" sections — the thread itself is the history. Once the
+new review comment is posted, the same user's earlier review comments
+are minimized as outdated, and stale formal reviews by the same user
+are minimized before submitting a new one. Stale-head and failure
+notices never minimize a review. Forges without comment minimization
+(GitLab) leave earlier comments visible.
 
 The --result flag accepts a file path containing a JSON review result
 (with action, body, and optionally head_sha fields), or reads from
@@ -138,23 +168,9 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 				return err
 			}
 
-			// Resolve keep_history: explicit --keep-history flag takes
-			// precedence, otherwise fall back to config.yaml via
-			// --fullsend-dir (matching the pattern in issues post-comment).
-			resolvedKeepHistory := keepHistory
-			if !cmd.Flags().Changed("keep-history") {
-				var khFlag *bool // nil = not explicitly set
-				resolved, resolveErr := resolveKeepHistory(khFlag, fullsendDir, nil)
-				if resolveErr != nil {
-					printer.StepWarn(fmt.Sprintf("Warning: %v; defaulting to keep_history=true", resolveErr))
-				}
-				resolvedKeepHistory = resolved
-			}
-
 			cfg := sticky.Config{
-				Marker:      reviewMarker,
-				DryRun:      dryRun,
-				KeepHistory: resolvedKeepHistory,
+				Marker: reviewMarker,
+				DryRun: dryRun,
 			}
 
 			// Stale-head check: refuse to post a review against code
@@ -169,7 +185,7 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 				}
 			}
 
-			// Failure action: post a failure notice as a sticky comment,
+			// Failure action: post a failure notice comment,
 			// skip formal review.
 			if strings.ToLower(parsed.Action) == "failure" {
 				return postFailureNotice(cmd.Context(), client, owner, repoName, pr, parsed, cfg, printer)
@@ -185,8 +201,8 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 	cmd.Flags().StringVar(&token, "token", "", "forge token (default: $GH_TOKEN / $GITHUB_TOKEN for GitHub, $GITLAB_TOKEN for GitLab)")
 	cmd.Flags().StringVar(&headSHA, "head-sha", "", "expected PR HEAD SHA (skips review if HEAD has moved)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print what would be posted without making API calls")
-	cmd.Flags().BoolVar(&keepHistory, "keep-history", true, "append previous content as collapsed history blocks (set false to replace in-place)")
-	cmd.Flags().StringVar(&fullsendDir, "fullsend-dir", os.Getenv("FULLSEND_DIR"), "path to .fullsend config directory (default: $FULLSEND_DIR; sources defaults from its config.yaml when flags are omitted)")
+	addLegacyHistoryFlag(cmd)
+	addLegacyFullsendDirFlag(cmd)
 	cmd.Flags().StringVar(&forgeName, "forge", "", "forge backend: github (default) or gitlab")
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "forge instance URL (e.g. https://gitlab.example.com)")
 	_ = cmd.MarkFlagRequired("repo")
@@ -274,6 +290,13 @@ func checkStaleHead(ctx context.Context, client forge.Client, owner, repo string
 	return false, currentSHA, nil
 }
 
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}
+
 // staleHeadError is returned when a review is discarded because the PR
 // HEAD moved after the agent reviewed it. It carries StaleHeadExitCode
 // so the CLI can exit with a distinct code that post-review.sh detects.
@@ -293,6 +316,13 @@ func (e *staleHeadError) ExitCode() int { return StaleHeadExitCode }
 // since the review was generated. Returns a *staleHeadError so the CLI
 // exits with StaleHeadExitCode, enabling post-review.sh to re-dispatch.
 func postStaleHeadNotice(ctx context.Context, client forge.Client, owner, repo string, pr int, reviewedSHA, currentSHA string, cfg sticky.Config, printer *ui.Printer) error {
+	// The notice carries its own marker, not the review marker, so the
+	// prior-review fetchers keep selecting the last real review instead
+	// of this notice (see reviewNoticeMarker). A notice replaces no
+	// review, so it folds nothing (#9957).
+	cfg.Marker = reviewNoticeMarker
+	cfg.MinimizeSuperseded = false
+
 	body := fmt.Sprintf(`## Review
 
 **Reason:** stale-head
@@ -305,9 +335,17 @@ The review agent reviewed commit `+"`%s`"+` but the PR HEAD is now `+"`%s`"+`. T
 	return &staleHeadError{reviewedSHA: reviewedSHA, currentSHA: currentSHA}
 }
 
-// postFailureNotice posts a failure comment as a sticky comment.
+// postFailureNotice posts a failure comment.
 func postFailureNotice(ctx context.Context, client forge.Client, owner, repo string, pr int, parsed ReviewResult, cfg sticky.Config, printer *ui.Printer) error {
 	printer.StepStart("Review agent reported failure, posting notice")
+
+	// The notice carries its own marker, not the review marker, so the
+	// prior-review fetchers keep selecting the last real review instead
+	// of this notice (see reviewNoticeMarker). A notice replaces no
+	// review, so it folds nothing: a blocking review stays visible until
+	// a later review replaces it (#9957).
+	cfg.Marker = reviewNoticeMarker
+	cfg.MinimizeSuperseded = false
 
 	reason := parsed.Reason
 	if reason == "" {
@@ -334,22 +372,129 @@ This PR was NOT reviewed. Do not count this as an approval.`, reason)
 	return nil
 }
 
-// postReviewContent posts the sticky review comment, then attempts a
-// formal PR/MR review. Once the sticky comment is on the PR, formal
+// postReviewContent posts the review comment, then attempts a
+// formal PR/MR review. Once the review comment is on the PR, formal
 // review submission is best-effort: a forge API failure must not turn
 // a posted verdict into a workflow Failure (#3548).
 func postReviewContent(ctx context.Context, client forge.Client, owner, repo string, pr int, parsed ReviewResult, cfg sticky.Config, dryRun bool, printer *ui.Printer) error {
 	cfg.TrustedLeadingLine = reviewProjectionMarkerRe
-	commentURL, err := sticky.Post(ctx, client, owner, repo, pr, parsed.Body, cfg, printer)
+	cfg.MaxTrustedLeadingLines = 1
+	// A new review replaces the earlier ones, request-changes included, so
+	// fold the bot's earlier review comments as outdated (#9957). Only
+	// this path sets it: the stale-head and failure notices carry their
+	// own marker and never fold a review, so a blocking review stays
+	// visible until a later review replaces it.
+	cfg.MinimizeSuperseded = true
+	var diffHash string
+	var diffListing *pullRequestFileDiffListing
+	if !dryRun && parsed.HeadSHA != "" && strings.EqualFold(parsed.Action, "approve") {
+		diffs, diffErr := client.ListPullRequestFileDiffs(ctx, owner, repo, pr)
+		diffListing = &pullRequestFileDiffListing{diffs: diffs, err: diffErr}
+		if computedHash, hashErr := pullRequestDiffHashFromDiffs(diffs, diffErr); hashErr != nil {
+			printer.StepWarn(fmt.Sprintf("Could not compute review diff hash; re-review deduplication will be unavailable: %v", hashErr))
+		} else if computedHash != "" {
+			currentSHA, headErr := client.GetPullRequestHeadSHA(ctx, owner, repo, pr)
+			if headErr != nil {
+				printer.StepWarn(fmt.Sprintf("Could not verify PR HEAD after diff fetch; re-review deduplication will be unavailable: %v", headErr))
+			} else if !strings.EqualFold(currentSHA, parsed.HeadSHA) {
+				printer.StepWarn(fmt.Sprintf("PR HEAD changed while computing the diff (reviewed %s, current %s); re-review deduplication will be unavailable", shortSHA(parsed.HeadSHA), shortSHA(currentSHA)))
+			} else {
+				diffHash = computedHash
+			}
+		}
+	} else if !dryRun && strings.EqualFold(parsed.Action, "approve") {
+		printer.StepWarn("Reviewed PR HEAD is unavailable; re-review deduplication will be unavailable")
+	}
+	commentURL, commentID, err := sticky.PostComment(ctx, client, owner, repo, pr, parsed.Body, cfg, printer)
 	if err != nil {
 		return err
 	}
 
-	if err := submitFormalReview(ctx, client, owner, repo, pr, parsed.Action, parsed.HeadSHA, commentURL, parsed.Findings, dryRun, printer); err != nil {
-		printer.StepWarn(fmt.Sprintf("Formal review submission failed (%v); sticky review comment was posted", err))
+	formalReviewErr := submitFormalReviewWithDiffs(ctx, client, owner, repo, pr, parsed.Action, parsed.HeadSHA, commentURL, parsed.Findings, dryRun, printer, diffListing)
+	if formalReviewErr != nil {
+		printer.StepWarn(fmt.Sprintf("Formal review submission failed (%v); review comment was posted", formalReviewErr))
+	} else if !dryRun && diffHash != "" && strings.EqualFold(parsed.Action, "approve") {
+		// Publish the deduplication marker only after the matching formal
+		// approval succeeds. A request-changes/comment result or a failed
+		// formal submission must never leave an approved-looking hash behind.
+		// The hash and head markers are added to the comment this run
+		// created (its ID from PostComment), so an approve run leaves
+		// exactly one review-agent comment: editing an earlier run's
+		// comment is the stickiness #9334 removed, and UpdateComment
+		// refuses a missing ID rather than guess one.
+		hashBody := fmt.Sprintf("<!-- fullsend:review-diff-hash:%s -->\n<!-- fullsend:review-head:%s -->\n%s", diffHash, parsed.HeadSHA, parsed.Body)
+		hashCfg := cfg
+		hashCfg.TrustedLeadingLine = reviewTrustedLeadingLineReForHash(diffHash, parsed.HeadSHA)
+		hashCfg.MaxTrustedLeadingLines = 3
+		if hashErr := sticky.UpdateComment(ctx, client, owner, repo, commentID, hashBody, hashCfg, printer); hashErr != nil {
+			printer.StepWarn(fmt.Sprintf("Could not publish review diff hash after approval; re-review deduplication will be unavailable: %v", hashErr))
+		}
 	}
 
 	return postApprovedFollowUpIssues(ctx, owner, repo, pr, parsed, printer)
+}
+
+// pullRequestDiffHash returns a stable identity for the current effective PR
+// diff. A missing patch means the forge truncated or cannot represent part of
+// the diff, so return an empty hash and fail open rather than risk suppressing
+// a needed review.
+func pullRequestDiffHash(ctx context.Context, client forge.Client, owner, repo string, pr int) (string, error) {
+	diffs, err := client.ListPullRequestFileDiffs(ctx, owner, repo, pr)
+	return pullRequestDiffHashFromDiffs(diffs, err)
+}
+
+type pullRequestFileDiffListing struct {
+	diffs []forge.PullRequestFileDiff
+	err   error
+}
+
+func pullRequestDiffHashFromDiffs(diffs []forge.PullRequestFileDiff, err error) (string, error) {
+	if err != nil {
+		if errors.Is(err, forge.ErrDiffListingTruncated) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(diffs) == 0 {
+		return "", nil
+	}
+	diffs = append([]forge.PullRequestFileDiff(nil), diffs...)
+
+	for _, diff := range diffs {
+		if diff.Patch == "" || !diff.ModesVerified {
+			return "", nil
+		}
+	}
+
+	sort.Slice(diffs, func(i, j int) bool {
+		if diffs[i].Path != diffs[j].Path {
+			return diffs[i].Path < diffs[j].Path
+		}
+		if diffs[i].PreviousPath != diffs[j].PreviousPath {
+			return diffs[i].PreviousPath < diffs[j].PreviousPath
+		}
+		return diffs[i].Status < diffs[j].Status
+	})
+	type canonicalDiff struct {
+		Filename         string `json:"filename"`
+		PreviousFilename string `json:"previous_filename"`
+		Status           string `json:"status"`
+		OldMode          string `json:"old_mode"`
+		NewMode          string `json:"new_mode"`
+		Patch            string `json:"patch"`
+	}
+	canonical := make([]canonicalDiff, 0, len(diffs))
+	for _, diff := range diffs {
+		canonical = append(canonical, canonicalDiff{Filename: diff.Path, PreviousFilename: diff.PreviousPath, Status: diff.Status, OldMode: diff.OldMode, NewMode: diff.NewMode, Patch: diff.Patch})
+	}
+	var canonicalJSON bytes.Buffer
+	encoder := json.NewEncoder(&canonicalJSON)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(canonical); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(bytes.TrimSuffix(canonicalJSON.Bytes(), []byte("\n")))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // submitFormalReview minimizes stale reviews by the same user, then
@@ -365,14 +510,18 @@ func postReviewContent(ctx context.Context, client forge.Client, owner, repo str
 // The review body varies by event type to balance notification noise
 // against GitHub API requirements:
 //   - APPROVE: empty body (avoids duplicate notification)
-//   - REQUEST_CHANGES: includes a link to the sticky comment (API
+//   - REQUEST_CHANGES: includes a link to the review comment (API
 //     requires a non-empty body for this event); when inline comments
 //     are attached, the body references them instead
-//   - COMMENT: skipped when no inline-eligible findings exist (sticky
-//     comment already covers it); when inline comments are present, a
-//     COMMENT review is submitted with a body linking to the sticky
+//   - COMMENT: skipped when no inline-eligible findings exist (the
+//     review comment already covers it); when inline comments are present, a
+//     COMMENT review is submitted with a body linking to the review
 //     comment so findings appear on the relevant code lines
 func submitFormalReview(ctx context.Context, client forge.Client, owner, repo string, pr int, action, commitSHA, commentURL string, findings []ReviewFinding, dryRun bool, printer *ui.Printer) error {
+	return submitFormalReviewWithDiffs(ctx, client, owner, repo, pr, action, commitSHA, commentURL, findings, dryRun, printer, nil)
+}
+
+func submitFormalReviewWithDiffs(ctx context.Context, client forge.Client, owner, repo string, pr int, action, commitSHA, commentURL string, findings []ReviewFinding, dryRun bool, printer *ui.Printer, preloadedDiffs *pullRequestFileDiffListing) error {
 	event, ok := reviewActionToEvent(action)
 	if !ok {
 		printer.StepInfo(fmt.Sprintf("Unknown review action %q, skipping formal review", action))
@@ -397,11 +546,22 @@ func submitFormalReview(ctx context.Context, client forge.Client, owner, repo st
 	}
 
 	var diffHunks map[string][][2]int
-	if fileDiffs, err := client.ListPullRequestFileDiffs(ctx, owner, repo, pr); err != nil {
-		printer.StepInfo(fmt.Sprintf("Could not list PR files (%v), inline comments may be rejected", err))
+	var fileDiffs []forge.PullRequestFileDiff
+	var diffErr error
+	if preloadedDiffs != nil {
+		fileDiffs, diffErr = preloadedDiffs.diffs, preloadedDiffs.err
+	} else {
+		fileDiffs, diffErr = client.ListPullRequestFileDiffs(ctx, owner, repo, pr)
+	}
+	if diffErr != nil && !errors.Is(diffErr, forge.ErrDiffListingTruncated) {
+		printer.StepInfo(fmt.Sprintf("Could not list PR files (%v), inline comments may be rejected", diffErr))
+		fileDiffs = nil
 	} else if len(fileDiffs) == 0 {
 		printer.StepInfo("PR file list is empty, inline comments disabled")
 	} else {
+		if diffErr != nil {
+			printer.StepInfo(fmt.Sprintf("PR file list is truncated (%v); validating inline comments against available hunks", diffErr))
+		}
 		diffHunks = make(map[string][][2]int, len(fileDiffs))
 		for _, f := range fileDiffs {
 			diffHunks[f.Path] = parseDiffLineRanges(f.Patch)
@@ -410,7 +570,7 @@ func submitFormalReview(ctx context.Context, client forge.Client, owner, repo st
 
 	// We filter inline comments here because the GitHub API cannot
 	// accept review comments on lines outside the PR diff. The
-	// findings themselves remain in the sticky comment body and
+	// findings themselves remain in the review comment body and
 	// continue to influence the review verdict.
 	//
 	// Findings whose file is in the PR diff but whose line falls
@@ -442,9 +602,9 @@ func submitFormalReview(ctx context.Context, client forge.Client, owner, repo st
 	// relevant code lines.
 	if event == "COMMENT" && len(inlineComments) == 0 {
 		// There is no replacement formal review to succeed, so remove stale
-		// approvals after the sticky verdict has been prepared.
+		// approvals after the review comment has been prepared.
 		dismissStaleApprovals(ctx, client, owner, repo, pr, user, priorReviews, printer)
-		printer.StepInfo("Skipping formal COMMENT review (sticky comment already updated)")
+		printer.StepInfo("Skipping formal COMMENT review (review comment already posted)")
 		return nil
 	}
 
@@ -490,7 +650,7 @@ func submitFormalReview(ctx context.Context, client forge.Client, owner, repo st
 // every failure path logs and returns so the caller's main review still
 // proceeds. On a 422 the comment bodies are retried inside a plain review
 // body — mirroring the main review's fallback — so the findings stay
-// visible on the review itself rather than only in the sticky comment.
+// visible on the review itself rather than only in the review comment.
 func postFileLevelComments(ctx context.Context, client forge.Client, owner, repo string, pr int, commitSHA string, comments []forge.ReviewComment, printer *ui.Printer) {
 	err := client.CreatePullRequestReview(ctx, owner, repo, pr, "COMMENT", "", commitSHA, comments)
 	if err == nil {
@@ -505,7 +665,7 @@ func postFileLevelComments(ctx context.Context, client forge.Client, owner, repo
 		fallbackBody := buildFallbackReviewBody("", comments)
 		if retryErr := client.CreatePullRequestReview(ctx, owner, repo, pr, "COMMENT", fallbackBody, commitSHA, nil); retryErr != nil {
 			logAPIErrorDetails(retryErr, printer)
-			printer.StepWarn(fmt.Sprintf("File-level comments failed (%v), findings remain in sticky comment", retryErr))
+			printer.StepWarn(fmt.Sprintf("File-level comments failed (%v), findings remain in review comment", retryErr))
 			return
 		}
 		printer.StepDone("File-level comments posted in review body (comments omitted due to 422)")
@@ -513,12 +673,12 @@ func postFileLevelComments(ctx context.Context, client forge.Client, owner, repo
 	}
 
 	logAPIErrorDetails(err, printer)
-	printer.StepWarn(fmt.Sprintf("File-level comments failed (%v), findings remain in sticky comment", err))
+	printer.StepWarn(fmt.Sprintf("File-level comments failed (%v), findings remain in review comment", err))
 }
 
 // findingsToReviewComments converts review findings with file and line
 // locations into inline review comments. Findings without a file path
-// or line number are omitted — they remain in the sticky comment body.
+// or line number are omitted — they remain in the review comment body.
 //
 // When diffHunks is non-nil, findings referencing files outside the PR
 // diff are omitted to avoid GitHub 422 errors. Findings whose file is

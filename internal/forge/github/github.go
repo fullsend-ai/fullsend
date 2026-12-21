@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,6 +26,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 	"golang.org/x/crypto/nacl/box"
 	"golang.org/x/sync/singleflight"
 )
@@ -56,6 +57,12 @@ type LiveClient struct {
 	rateMu   sync.Mutex
 	rate     forge.RateLimit
 	rateSeen bool
+
+	// calls counts responses by forge.APICaller label; see APICalls.
+	callsMu sync.Mutex
+	calls   map[string]int64
+	// quotaCounters holds core counters by reset time; see APIQuotaCounters.
+	quotaCounters map[int64]*forge.APIQuotaCounter
 
 	// etagCache holds the last ETag and raw JSON body seen for GET URLs
 	// that opt into conditional requests via getCachedJSON (#6702). A 304
@@ -115,7 +122,10 @@ const (
 // Compile-time interface checks.
 var _ forge.Client = (*LiveClient)(nil)
 var _ forge.GitHubExtensions = (*LiveClient)(nil)
+var _ forge.IssueCloseReasoner = (*LiveClient)(nil)
 var _ forge.RateLimitReporter = (*LiveClient)(nil)
+var _ forge.APICallReporter = (*LiveClient)(nil)
+var _ forge.APIQuotaReporter = (*LiveClient)(nil)
 
 // RateLimit returns the most recent rate-limit state observed on a
 // response from this client, and whether one has been observed yet.
@@ -123,6 +133,80 @@ func (c *LiveClient) RateLimit() (forge.RateLimit, bool) {
 	c.rateMu.Lock()
 	defer c.rateMu.Unlock()
 	return c.rate, c.rateSeen
+}
+
+// APICalls returns how many responses this client has received, by
+// forge.APICaller label. Every attempt of a retried request counts. A 304
+// does not, because it costs no primary quota, and neither does a request
+// that got no response. A response charged to a quota other than core, such
+// as graphql, counts under "caller/resource".
+func (c *LiveClient) APICalls() map[string]int64 {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	return maps.Clone(c.calls)
+}
+
+// APIQuotaCounters returns the groups of core rate-limit readings this client
+// has seen and its calls in each. It counts the core responses APICalls counts,
+// except those without a usable X-RateLimit-Remaining or X-RateLimit-Reset,
+// which belong to no group. As in APICalls, a response with no
+// X-RateLimit-Resource counts as core.
+func (c *LiveClient) APIQuotaCounters() []forge.APIQuotaCounter {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	counters := make([]forge.APIQuotaCounter, 0, len(c.quotaCounters))
+	for _, counter := range c.quotaCounters {
+		cp := *counter
+		cp.Calls = maps.Clone(counter.Calls)
+		counters = append(counters, cp)
+	}
+	slices.SortFunc(counters, func(a, b forge.APIQuotaCounter) int { return a.Reset.Compare(b.Reset) })
+	return counters
+}
+
+// countQuotaCall records one core response against its quota counter.
+// callsMu must be held.
+func (c *LiveClient) countQuotaCall(caller, method string, h http.Header) {
+	rl, ok := parseRateLimit(h)
+	if !ok || rl.Reset.IsZero() || (rl.Resource != "" && rl.Resource != "core") {
+		return
+	}
+	if c.quotaCounters == nil {
+		c.quotaCounters = map[int64]*forge.APIQuotaCounter{}
+	}
+	counter := c.quotaCounters[rl.Reset.Unix()]
+	if counter == nil {
+		counter = &forge.APIQuotaCounter{
+			Reset:   rl.Reset,
+			Limit:   rl.Limit,
+			Highest: rl.Remaining,
+			Lowest:  rl.Remaining,
+			Calls:   map[string]int64{},
+		}
+		c.quotaCounters[rl.Reset.Unix()] = counter
+	}
+	counter.Highest = max(counter.Highest, rl.Remaining)
+	counter.Lowest = min(counter.Lowest, rl.Remaining)
+	counter.Calls[caller+"/"+method]++
+}
+
+// countAPICall records one response for APICalls and APIQuotaCounters.
+func (c *LiveClient) countAPICall(ctx context.Context, method string, resp *http.Response) {
+	if resp.StatusCode == http.StatusNotModified {
+		return
+	}
+	caller := forge.APICaller(ctx)
+	key := caller
+	if resource := resp.Header.Get("X-RateLimit-Resource"); resource != "" && resource != "core" {
+		key += "/" + resource
+	}
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	if c.calls == nil {
+		c.calls = map[string]int64{}
+	}
+	c.calls[key]++
+	c.countQuotaCall(caller, method, resp.Header)
 }
 
 // parseRateLimit reads the X-RateLimit-* headers of one response. ok is
@@ -182,6 +266,66 @@ func (c *LiveClient) BaseURL() string {
 	return c.baseURL
 }
 
+// WithSameOriginRedirects makes the client follow an HTTP redirect only to
+// the same scheme, host (compared lowercased) and port as the request that
+// was redirected, as GitHub does with same-host 301s for renamed
+// repositories, and refuse any other redirect — another host, a
+// subdomain, a different port or an https-to-http downgrade — with an
+// error. Go's default policy follows those and keeps the Authorization
+// header on same-host and subdomain hops, so a client sending its token
+// to a host other than github.com uses this. The client's transport and
+// timeout are kept.
+func (c *LiveClient) WithSameOriginRedirects() *LiveClient {
+	hc := *c.http
+	hc.CheckRedirect = sameOriginRedirect
+	c.http = &hc
+	return c
+}
+
+// maxSameOriginRedirects matches the hop limit of Go's default redirect
+// policy.
+const maxSameOriginRedirects = 10
+
+// sameOriginRedirect is the http.Client.CheckRedirect of
+// WithSameOriginRedirects.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxSameOriginRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxSameOriginRedirects)
+	}
+	from := via[len(via)-1].URL
+	if !sameOrigin(from, req.URL) {
+		return fmt.Errorf("refusing redirect from %q to %q: not the same origin", originOf(from), originOf(req.URL))
+	}
+	return nil
+}
+
+// sameOrigin reports whether a and b have the same scheme, lowercased
+// host and port, with the scheme's default port filled in.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+// originOf returns scheme://host of u, without path, query or userinfo,
+// for error messages.
+func originOf(u *url.URL) string {
+	return strings.ToLower(u.Scheme) + "://" + u.Host
+}
+
 // WithAfterFunc sets a custom delay function (for testing without real sleeps).
 func (c *LiveClient) WithAfterFunc(f func(time.Duration) <-chan time.Time) *LiveClient {
 	c.afterFunc = f
@@ -194,8 +338,10 @@ type APIError struct {
 	Message    string
 	Errors     []APIErrorDetail
 	// RetryAfter is the wait the final response's Retry-After header
-	// asked for, uncapped. Zero when the header was absent or not a
-	// positive number of seconds.
+	// asked for, uncapped. Under WithoutRateLimitWait, when that header
+	// is absent and the primary quota is exhausted, it is instead the
+	// wait until the quota resets, capped at maxPrimaryResetWait. Zero
+	// otherwise, including on the give-up path after waited retries.
 	RetryAfter time.Duration
 	// cause is the context error that cut a rate-limit backoff short; it
 	// keeps errors.Is(err, context.DeadlineExceeded) working for callers
@@ -203,8 +349,9 @@ type APIError struct {
 	cause error
 }
 
-// RetryAfterFromError returns the Retry-After wait carried by an
-// APIError in err's chain. ok is false when err carries none.
+// RetryAfterFromError returns the RetryAfter wait carried by an
+// APIError in err's chain (see APIError.RetryAfter for where it comes
+// from). ok is false when err carries none.
 func RetryAfterFromError(err error) (d time.Duration, ok bool) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.RetryAfter <= 0 {
@@ -220,6 +367,11 @@ type APIErrorDetail struct {
 	Code     string `json:"code"`
 	Message  string `json:"message"`
 }
+
+// ErrInvitationPending reports that AddCollaborator's PUT answered
+// 201: GitHub sent an invitation, and access starts only once the
+// invitee accepts it. Match it with errors.Is.
+var ErrInvitationPending = errors.New("invitation pending")
 
 func (e *APIError) Error() string {
 	s := fmt.Sprintf("github api: %d %s", e.StatusCode, e.Message)
@@ -293,10 +445,41 @@ func IsRateLimitError(err error) bool {
 		return true
 	}
 	if apiErr.StatusCode == http.StatusForbidden {
-		lower := strings.ToLower(apiErr.Message)
-		return strings.Contains(lower, "rate limit")
+		return isRateLimitMessage(apiErr.Message)
 	}
 	return false
+}
+
+// graphQLServerErrorPrefix starts the message GitHub sends, with an
+// empty type, when a GraphQL query fails on its side ("Something went
+// wrong while executing your query on <time>. Please include `<id>`
+// when reporting this issue.").
+const graphQLServerErrorPrefix = "Something went wrong while executing your query"
+
+// IsServerError reports whether err itself is a GitHub server error: an
+// *APIError with status 500–504 and no context cause (the condition
+// APIError.IsTransient uses for those statuses), or a GraphQL error
+// with an empty type and GitHub's generic server-error message. It does
+// not unwrap err, so callers that walk an error tree node by node keep
+// each errors.Join branch independent.
+func IsServerError(err error) bool {
+	switch e := err.(type) {
+	case *APIError:
+		return e != nil && e.cause == nil && e.StatusCode >= 500 && e.StatusCode <= 504
+	case *graphQLError:
+		return e != nil && e.Type == "" && strings.HasPrefix(strings.TrimSpace(e.Message), graphQLServerErrorPrefix)
+	}
+	return false
+}
+
+// isRateLimitMessage reports whether a 403 response body or error message
+// names a GitHub rate limit. Primary limits say "API rate limit exceeded"
+// and secondary limits usually say "secondary rate limit", but the
+// content-creation throttle on some endpoints (fork creation, for one)
+// says only "was submitted too quickly", with no Retry-After header.
+func isRateLimitMessage(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "rate limit") || strings.Contains(lower, "submitted too quickly")
 }
 
 // IsPATForbiddenError reports whether err is a GitHub 403 indicating
@@ -314,8 +497,60 @@ func IsPATForbiddenError(err error) bool {
 
 const maxRetries = 5
 
+// do() ends a retryable failure it stops on with a message that starts
+// with one of these prefixes: RetryGiveUpPrefix when its retries are
+// used up, and ServerErrorNotRetriedPrefix when it does not resend a
+// 5xx because the request may already have been applied
+// (forge.WithoutAmbiguousRetry). The behaviour harness matches this
+// wording in `fullsend github setup` output, where no typed APIError
+// survives the subprocess boundary, so reword these only together with
+// the tests that pin them.
+const (
+	RetryGiveUpPrefix           = "retryable error after "
+	ServerErrorNotRetriedPrefix = "server error on "
+)
+
+// NotRetriedError is the error do() returns when a request that is not
+// safe to replay (anything other than GET/HEAD) fails on a transport
+// timeout under forge.WithoutAmbiguousRetry, so the client did not
+// resend it: the server may already have applied the request. It wraps
+// the give-up error unchanged — same message, same cause chain — and
+// exists as a type so the behaviour suite's failure classifier can
+// recognize the mode as an environment condition: the timeout
+// counterpart of the 5xx ServerErrorNotRetriedPrefix path, which
+// IsServerError matches. The suite then retries the scenario; the
+// request itself is never resent.
+type NotRetriedError struct {
+	// Err is the wrapped give-up error; Error returns its message and
+	// Unwrap returns it, so the cause chain stays reachable.
+	Err error
+}
+
+func (e *NotRetriedError) Error() string { return e.Err.Error() }
+
+func (e *NotRetriedError) Unwrap() error { return e.Err }
+
 func ambiguousRetryDisabled(ctx context.Context) bool {
 	return forge.AmbiguousRetryDisabled(ctx)
+}
+
+// replaySafeMethod reports whether a request with this method cannot
+// change server state, so the client may replay it after an ambiguous
+// failure (a transport timeout or a 5xx) even when the caller disabled
+// ambiguous retries for the operation: a replayed GET or HEAD reads
+// again, it never writes.
+func replaySafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// stopRetries reports whether an ambiguous failure of this request must
+// not be retried: the caller disabled ambiguous retries for the
+// operation and the method is not safe to replay, so a resend could
+// land on a name-based target that was replaced in the meantime. Both
+// ambiguous-failure branches (transport timeout and 5xx) consult it,
+// keeping the two in lockstep.
+func stopRetries(ctx context.Context, method string) bool {
+	return ambiguousRetryDisabled(ctx) && !replaySafeMethod(method)
 }
 
 // checkRetryGuard runs the forge.WithRetryGuard guard on ctx, if any.
@@ -422,6 +657,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		resp, err := c.http.Do(req)
 		if err == nil {
 			c.observeRateLimit(resp.Header)
+			c.countAPICall(ctx, method, resp)
 		}
 		if err != nil {
 			if closer, ok := reqBody.(io.Closer); ok {
@@ -435,15 +671,15 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 			// HTTP client timeout (Client.Timeout exceeded): retry
 			// with exponential backoff, same as transient server errors.
 			if isTimeoutError(ctx, err) {
-				if ambiguousRetryDisabled(ctx) {
-					return nil, fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)
+				if stopRetries(ctx, method) {
+					return nil, &NotRetriedError{Err: fmt.Errorf("http %s %s: %w (not retried: the request may have been applied)", method, path, err)}
 				}
 				if attempt == maxRetries-1 {
 					return nil, fmt.Errorf("http %s %s: %w (after %d attempts)", method, path, err, maxRetries)
 				}
 				base := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 				half := base / 2
-				delay := half + time.Duration(rand.Int64N(int64(half)+1))
+				delay := half + time.Duration(randutil.Int64N(int64(half)+1))
 				select {
 				case <-c.afterFunc(delay):
 				case <-ctx.Done():
@@ -468,15 +704,35 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		// Body already read or drained by isRetryable.
 		resp.Body.Close()
 
-		if resp.StatusCode >= 500 && ambiguousRetryDisabled(ctx) {
+		if resp.StatusCode >= 500 && stopRetries(ctx, method) {
 			return nil, &APIError{
 				StatusCode: resp.StatusCode,
-				Message:    fmt.Sprintf("server error on %s %s (not retried: the request may have been applied)", method, path),
+				Message:    fmt.Sprintf(ServerErrorNotRetriedPrefix+"%s %s (not retried: the request may have been applied)", method, path),
 			}
 		}
 
 		delay := retryDelay(resp, attempt)
 		retryAfter := resp.Header.Get("Retry-After")
+
+		// The caller asked not to wait out rate limits: report the
+		// rejection now, whatever its Retry-After or reset time. An
+		// exhausted primary quota sends no Retry-After, so its reset
+		// wait goes in RetryAfter instead: a caller that paces its own
+		// retries must not send another request before the reset.
+		if forge.RateLimitWaitDisabled(ctx) &&
+			(resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden) {
+			apiErr := &APIError{
+				StatusCode: resp.StatusCode,
+				Message: fmt.Sprintf("rate limit: not waiting to retry %s %s (Retry-After: %q)", method, path, retryAfter) +
+					c.rateBudgetSuffix(resp),
+			}
+			if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
+				apiErr.RetryAfter = time.Duration(secs) * time.Second
+			} else if resetWait, exhausted := primaryResetWait(resp, time.Now()); exhausted {
+				apiErr.RetryAfter = resetWait
+			}
+			return nil, apiErr
+		}
 
 		// An exhausted primary quota only recovers at X-RateLimit-Reset,
 		// so wait for that instead of spending the retries on short
@@ -493,7 +749,7 @@ func (c *LiveClient) doRequest(ctx context.Context, method, path string, content
 		}
 
 		if attempt == maxRetries-1 {
-			msg := fmt.Sprintf("retryable error after %d attempts on %s %s (last delay: %s", maxRetries, method, path, delay)
+			msg := fmt.Sprintf(RetryGiveUpPrefix+"%d attempts on %s %s (last delay: %s", maxRetries, method, path, delay)
 			if retryAfter != "" {
 				msg += fmt.Sprintf(", Retry-After: %s", retryAfter)
 			}
@@ -596,7 +852,7 @@ func primaryResetWait(resp *http.Response, now time.Time) (time.Duration, bool) 
 // isRetryable returns true for responses that should trigger a retry.
 // GitHub uses 429 for primary rate limits and 403 for both primary and
 // secondary rate limits. Rate-limit 403s may include a Retry-After header,
-// or may only be identifiable by the response body containing "rate limit".
+// or may only be identifiable by the response body (see isRateLimitMessage).
 // Server errors (500, 502, 503, 504) are also retried as transient failures.
 func isRetryable(resp *http.Response) (bool, []byte) {
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -615,12 +871,13 @@ func isRetryable(resp *http.Response) (bool, []byte) {
 		}
 		// Check body for rate limit indicators without Retry-After header.
 		// GitHub returns primary rate limits as 403 with "API rate limit
-		// exceeded" and secondary rate limits with "secondary rate limit".
+		// exceeded" and secondary rate limits with "secondary rate limit"
+		// or, for content creation such as forks, "was submitted too quickly".
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<16)) // 64KB max
 		if readErr != nil {
 			return false, nil
 		}
-		if strings.Contains(strings.ToLower(string(data)), "rate limit") {
+		if isRateLimitMessage(string(data)) {
 			return true, nil
 		}
 		// Not a rate limit — return the body so the caller can still use it.
@@ -681,7 +938,7 @@ func retryDelay(resp *http.Response, attempt int) time.Duration {
 	// Add jitter: randomize between 50-100% of base to desynchronize
 	// concurrent callers (e.g. parallel e2e test runners).
 	half := base / 2
-	return half + time.Duration(rand.Int64N(int64(half)+1))
+	return half + time.Duration(randutil.Int64N(int64(half)+1))
 }
 
 // checkStatus verifies the response has an acceptable status code and returns
@@ -726,8 +983,8 @@ func checkStatus(resp *http.Response, acceptable ...int) error {
 }
 
 // get performs a GET request and checks for success.
-func (c *LiveClient) get(ctx context.Context, path string) (*http.Response, error) {
-	resp, err := c.do(ctx, http.MethodGet, path, nil)
+func (c *LiveClient) get(ctx context.Context, path string, headers ...requestHeader) (*http.Response, error) {
+	resp, err := c.do(ctx, http.MethodGet, path, nil, headers...)
 	if err != nil {
 		return nil, err
 	}
@@ -1087,6 +1344,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description   string    `json:"description"`
 		DefaultBranch string    `json:"default_branch"`
 		Private       bool      `json:"private"`
+		Visibility    string    `json:"visibility"`
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
@@ -1102,6 +1360,7 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Description:   r.Description,
 		DefaultBranch: r.DefaultBranch,
 		Private:       r.Private,
+		Visibility:    r.Visibility,
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
@@ -1330,7 +1589,7 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 
 	return c.retryOnRepoRace(ctx, path, func() error {
 		// Try to get existing file on the branch for its SHA.
-		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+branch, nil)
+		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+url.QueryEscape(branch), nil)
 		if err != nil {
 			return fmt.Errorf("check existing file on branch: %w", err)
 		}
@@ -1522,14 +1781,15 @@ func (c *LiveClient) commitFilesWithRetry(ctx context.Context, owner, repo, bran
 
 // retryCommitOp runs op up to three times while it fails with a retriable
 // commit error (see isRetriableCommitError), with a jittered delay between
-// attempts.
+// attempts that doubles on each retry (100-500ms, then 200-1000ms) so
+// replication lag has longer to settle before the last attempt.
 func retryCommitOp[T any](ctx context.Context, c *LiveClient, label string, op func() (T, error)) (T, error) {
 	const maxAttempts = 3
 	var result T
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			jitter := time.Duration(100+rand.IntN(400)) * time.Millisecond
+			jitter := time.Duration(100+randutil.IntN(400)) * time.Millisecond << (attempt - 1)
 			select {
 			case <-ctx.Done():
 				var zero T
@@ -1561,6 +1821,84 @@ func (c *LiveClient) CommitFilesToBranch(ctx context.Context, owner, repo, branc
 	return c.commitFilesWithRetry(ctx, owner, repo, branch, message, files)
 }
 
+// treeEntryInfo is the blob SHA and file mode of one tree entry.
+type treeEntryInfo struct {
+	sha  string
+	mode string
+}
+
+// resolveTreePaths looks up each of paths in the tree rootSHA by listing
+// one directory level at a time along the path, for use when the
+// recursive listing of the whole tree is truncated. Each directory is
+// listed at most once. A path absent from the tree is omitted from the
+// result. When a directory listing along a path is itself truncated, it
+// returns an error rather than treat the path as absent.
+func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA string, paths []string) (map[string]treeEntryInfo, error) {
+	type dirEntry struct {
+		typ  string
+		sha  string
+		mode string
+	}
+	listings := make(map[string]map[string]dirEntry) // directory path -> entry name -> entry
+	list := func(dir, sha string) (map[string]dirEntry, error) {
+		if entries, ok := listings[dir]; ok {
+			return entries, nil
+		}
+		var tree struct {
+			Tree []struct {
+				Path string `json:"path"`
+				Mode string `json:"mode"`
+				Type string `json:"type"`
+				SHA  string `json:"sha"`
+			} `json:"tree"`
+			Truncated bool `json:"truncated"`
+		}
+		if err := c.getRepoObjectWithRetry(ctx, "get tree", "decode tree",
+			fmt.Sprintf("/repos/%s/%s/git/trees/%s", owner, repo, sha), &tree); err != nil {
+			return nil, err
+		}
+		if tree.Truncated {
+			return nil, fmt.Errorf("tree listing for %q too large (truncated); cannot diff", "/"+dir)
+		}
+		entries := make(map[string]dirEntry, len(tree.Tree))
+		for _, e := range tree.Tree {
+			entries[e.Path] = dirEntry{typ: e.Type, sha: e.SHA, mode: e.Mode}
+		}
+		listings[dir] = entries
+		return entries, nil
+	}
+
+	resolved := make(map[string]treeEntryInfo, len(paths))
+	for _, p := range paths {
+		parts := strings.Split(p, "/")
+		dir, sha := "", rootSHA
+		found := true
+		for i, name := range parts[:len(parts)-1] {
+			entries, err := list(dir, sha)
+			if err != nil {
+				return nil, err
+			}
+			e, ok := entries[name]
+			if !ok || e.typ != "tree" {
+				found = false
+				break
+			}
+			dir, sha = strings.Join(parts[:i+1], "/"), e.sha
+		}
+		if !found {
+			continue
+		}
+		entries, err := list(dir, sha)
+		if err != nil {
+			return nil, err
+		}
+		if e, ok := entries[parts[len(parts)-1]]; ok {
+			resolved[p] = treeEntryInfo{sha: e.sha, mode: e.mode}
+		}
+	}
+	return resolved, nil
+}
+
 // commitFilesTo is the shared implementation for CommitFiles and
 // CommitFilesToBranch. It commits files to the specified branch using
 // the Git Trees/Blobs/Commits API.
@@ -1570,7 +1908,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	// the ref may not be materialized yet (async auto_init).
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -1609,17 +1947,23 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 		fmt.Sprintf("/repos/%s/%s/git/trees/%s?recursive=1", owner, repo, baseTreeSHA), &existingTree); err != nil {
 		return false, err
 	}
+	var existing map[string]treeEntryInfo
 	if existingTree.Truncated {
-		return false, fmt.Errorf("tree too large (truncated); cannot diff")
-	}
-
-	type blobInfo struct {
-		sha  string
-		mode string
-	}
-	existing := make(map[string]blobInfo, len(existingTree.Tree))
-	for _, entry := range existingTree.Tree {
-		existing[entry.Path] = blobInfo{sha: entry.SHA, mode: entry.Mode}
+		// The recursive listing is incomplete, so absence from it proves
+		// nothing. Resolve only the requested paths instead (#9672).
+		paths := make([]string, 0, len(files))
+		for _, f := range files {
+			paths = append(paths, f.Path)
+		}
+		existing, err = c.resolveTreePaths(ctx, owner, repo, baseTreeSHA, paths)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		existing = make(map[string]treeEntryInfo, len(existingTree.Tree))
+		for _, entry := range existingTree.Tree {
+			existing[entry.Path] = treeEntryInfo{sha: entry.SHA, mode: entry.Mode}
+		}
 	}
 
 	// 4. Diff the requested files against the tree.
@@ -1724,12 +2068,13 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	}
 	newTreeResp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/git/trees", owner, repo), treePayload)
 	if err != nil {
-		// A 422 "Tree SHA does not exist" means the base_tree SHA went
-		// stale between when we read it and now — same class of race as
+		// A transient 422 (see isTransientTreeError) — a base_tree SHA
+		// that went stale, a just-created blob not yet visible, or a
+		// GitHub-side timeout — is the same class of race as a
 		// non-fast-forward on the ref update. Wrap it so
 		// commitFilesWithRetry retries the entire operation from scratch.
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && isStaleTreeSHAError(apiErr) {
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && isTransientTreeError(apiErr) {
 			return false, fmt.Errorf("create tree: %w: %w", forge.ErrNonFastForward, err)
 		}
 		return false, fmt.Errorf("create tree: %w", wrapForbidden(err))
@@ -1749,9 +2094,9 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	}
 	newCommitResp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/git/commits", owner, repo), commitPayload)
 	if err != nil {
-		// Same stale-SHA race as the create-tree step above.
+		// Same transient 422s as the create-tree step above.
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && isStaleTreeSHAError(apiErr) {
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && isTransientTreeError(apiErr) {
 			return false, fmt.Errorf("create commit: %w: %w", forge.ErrNonFastForward, err)
 		}
 		return false, fmt.Errorf("create commit: %w", wrapForbidden(err))
@@ -1764,12 +2109,13 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	}
 
 	// 9. Update branch ref to point to new commit.
-	// A 422 may indicate branch protection or a non-fast-forward
-	// (concurrent modification race).
+	// A 422 may indicate branch protection, a non-fast-forward
+	// (concurrent modification race), or a just-created commit not yet
+	// visible to the refs endpoint (replication lag).
 	refPayload := map[string]string{
 		"sha": newCommit.SHA,
 	}
-	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, branch), refPayload)
+	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, escapePathSegments(branch)), refPayload)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
@@ -1780,7 +2126,10 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 				}
 				return false, fmt.Errorf("update ref: %w: %w", forge.ErrBranchProtected, err)
 			}
-			if isNonFastForwardError(apiErr) {
+			// A commit not yet visible is the same class of race as the
+			// transient create-tree/create-commit 422s above: wrap it so
+			// commitFilesWithRetry retries the entire operation from scratch.
+			if isNonFastForwardError(apiErr) || isObjectNotYetVisibleError(apiErr) {
 				return false, fmt.Errorf("update ref: %w: %w", forge.ErrNonFastForward, err)
 			}
 		}
@@ -1814,7 +2163,7 @@ func (c *LiveClient) DeleteFiles(ctx context.Context, owner, repo, message strin
 func (c *LiveClient) deleteFilesOnce(ctx context.Context, owner, repo, branch, message string, paths []string) (int, error) {
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -1924,6 +2273,14 @@ func isNonFastForwardError(apiErr *APIError) bool {
 	return strings.Contains(msg, "not a fast forward") || strings.Contains(msg, "not a fast-forward")
 }
 
+// isObjectNotYetVisibleError checks whether a 422 APIError from the
+// update-ref step says "Object does not exist": the commit created moments
+// earlier is not yet visible to the refs endpoint (replication lag), as
+// seen during fresh behaviour-test repository setup.
+func isObjectNotYetVisibleError(apiErr *APIError) bool {
+	return strings.Contains(lowerAPIErrorText(apiErr), "object does not exist")
+}
+
 // isStaleTreeSHAError checks whether a 422 APIError indicates a stale
 // tree SHA — the base_tree or tree parameter references an object that no
 // longer exists (e.g. due to concurrent branch operations during parallel
@@ -1931,6 +2288,23 @@ func isNonFastForwardError(apiErr *APIError) bool {
 // update and should be retried from scratch.
 func isStaleTreeSHAError(apiErr *APIError) bool {
 	return strings.Contains(lowerAPIErrorText(apiErr), "tree sha does not exist")
+}
+
+// isTransientTreeError checks whether a 422 APIError from the create-tree
+// or create-commit step is transient and worth retrying from scratch:
+//   - a stale tree SHA (see isStaleTreeSHAError);
+//   - "tree.sha <sha> is not a valid blob": a blob created moments earlier
+//     is not yet visible to the tree endpoint (replication lag);
+//   - "Sorry, your request timed out": a GitHub-side timeout.
+//
+// Other 422s (validation failures) are not transient.
+func isTransientTreeError(apiErr *APIError) bool {
+	if isStaleTreeSHAError(apiErr) {
+		return true
+	}
+	msg := lowerAPIErrorText(apiErr)
+	return strings.Contains(msg, "is not a valid blob") ||
+		strings.Contains(msg, "request timed out")
 }
 
 func isAlreadyExistsError(apiErr *APIError) bool {
@@ -1941,16 +2315,16 @@ func isNoChangesError(apiErr *APIError) bool {
 	return strings.Contains(lowerAPIErrorText(apiErr), "no commits between")
 }
 
-// blobSHA computes the Git blob object SHA-1 for the given content.
+// blobSHA computes the Git blob object SHA-1 required by the forge Git API.
 func blobSHA(content []byte) string {
-	h := sha1.New()
+	h := sha1.New() // nosemgrep: go.lang.security.audit.crypto.use-of-sha1
 	fmt.Fprintf(h, "blob %d\x00", len(content))
 	h.Write(content)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 func blobSHAReader(r io.Reader, size int64) (string, error) {
-	h := sha1.New()
+	h := sha1.New() // nosemgrep: go.lang.security.audit.crypto.use-of-sha1
 	fmt.Fprintf(h, "blob %d\x00", size)
 	if _, err := io.Copy(h, r); err != nil {
 		return "", err
@@ -2015,9 +2389,24 @@ func (c *LiveClient) createBlobFromFile(ctx context.Context, owner, repo, path s
 		return "", fmt.Errorf("create blob: %w", err)
 	}
 	if err := checkStatus(resp, http.StatusOK, http.StatusCreated); err != nil {
-		return "", err
+		return "", blobTooLargeError(err, info.Size(), length)
 	}
 	return decodeBlobSHA(resp)
+}
+
+// blobTooLargeError makes a 422 "too large" answer to a blob upload
+// actionable. GitHub rejects a POST /git/blobs request body above an
+// undocumented ceiling with only "Sorry, your input was too large to
+// process"; the error names the file size, the encoded request size and
+// the observed limit instead. Other errors are returned unchanged.
+func blobTooLargeError(err error, fileSize, requestSize int64) error {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity ||
+		!strings.Contains(lowerAPIErrorText(apiErr), "too large") {
+		return err
+	}
+	return fmt.Errorf("file is %d bytes (a %d-byte base64 request body), above the GitHub blob API single-request limit (observed at about 42 MB raw / 56 MB encoded; see https://github.com/fullsend-ai/fullsend/issues/10287): %w",
+		fileSize, requestSize, err)
 }
 
 func decodeBlobSHA(resp *http.Response) (string, error) {
@@ -2132,6 +2521,109 @@ func (c *LiveClient) GetFileContentAtRef(ctx context.Context, owner, repo, path,
 	return data, nil
 }
 
+// GetRawFileContentAtRef retrieves the content of a file at a specific
+// ref like GetFileContentAtRef, but requests the raw media type and
+// rejects paths that are not files. It is used where a file must be read
+// through a GitHub host's contents API in full, for example the
+// agents-repo fallback on a GitHub host other than github.com.
+//
+// The file is requested with the raw media type, so files the base64
+// JSON representation cannot carry (GitHub serves those as content: "",
+// encoding: "none" — every file over 1 MiB) are still returned.
+//
+// On github.com a raw file is never served as application/json, so the
+// JSON handling below is defensive, for servers that ignore the raw media
+// type and answer with the JSON representation instead. Such a body is
+// read as that representation only when it unmistakably is one: a
+// directory listing (a non-empty array of entries, each with type, path
+// and sha) or a symlink or submodule entry errors, as it did before the
+// raw media type; a type "file" object with an encoding of base64 or none
+// and a content key is decoded as the contents envelope. Any other JSON
+// body — a raw JSON file such as a schema, a manifest or ["bug"] — is
+// returned as the file's own bytes, never decoded into empty content.
+func (c *LiveClient) GetRawFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/contents/%s?ref=%s",
+		url.PathEscape(owner), url.PathEscape(repo), escapePathSegments(path), url.QueryEscape(ref)),
+		withHeader("Accept", "application/vnd.github.raw"))
+	if err != nil {
+		return nil, fmt.Errorf("get file content at ref: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := readLimitedBytes(resp.Body, maxFileContentBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read file content at ref: %w", err)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "json") {
+		return body, nil
+	}
+
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '[' {
+		// A directory listing is a non-empty array of entries, each an
+		// object with type, path and sha. Any other array is a raw JSON
+		// file.
+		var entries []contentsJSONEntry
+		if err := json.Unmarshal(trimmed, &entries); err == nil && len(entries) > 0 &&
+			slices.IndexFunc(entries, func(e contentsJSONEntry) bool { return !e.isEntry() }) < 0 {
+			return nil, fmt.Errorf("file %q at %q: the path is a directory, not a file", path, ref)
+		}
+		return body, nil
+	}
+
+	var file contentsJSONEntry
+	if err := json.Unmarshal(body, &file); err != nil || file.Type == nil {
+		// Not a contents entry: a raw JSON file served with its own type.
+		return body, nil
+	}
+	// A bare "type" key is common in ordinary JSON files (JSON schemas say
+	// "type":"object"), so a non-file entry also needs its path and sha.
+	if file.isEntry() {
+		switch *file.Type {
+		case "dir", "symlink", "submodule":
+			return nil, fmt.Errorf("file %q at %q: the path is a %s, not a file", path, ref, *file.Type)
+		}
+	}
+	// The envelope is a type "file" object with its encoding ("base64", or
+	// "none" over 1 MiB) and a content key. Anything else is the file's
+	// own bytes, served as JSON because the raw media type was requested.
+	if *file.Type != "file" || file.Encoding == nil || file.Content == nil ||
+		(*file.Encoding != "base64" && *file.Encoding != "none") {
+		return body, nil
+	}
+	if *file.Encoding != "base64" || (*file.Content == "" && file.Size > 0) {
+		return nil, fmt.Errorf("file %s at %s: the contents response carries no base64 content (encoding %q, size %d); files over 1 MiB need the raw media type", path, ref, *file.Encoding, file.Size)
+	}
+
+	cleaned := strings.ReplaceAll(strings.ReplaceAll(*file.Content, "\n", ""), "\r", "")
+	data, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("decode base64 content: %w", err)
+	}
+	return data, nil
+}
+
+// contentsJSONEntry is one entry of the contents API's JSON
+// representation: a file, directory, symlink or submodule.
+type contentsJSONEntry struct {
+	Type     *string `json:"type"`
+	SHA      *string `json:"sha"`
+	Path     *string `json:"path"`
+	Content  *string `json:"content"`
+	Encoding *string `json:"encoding"`
+	Size     int64   `json:"size"`
+}
+
+// isEntry reports whether e carries the type, path and sha keys every
+// contents entry has.
+func (e contentsJSONEntry) isEntry() bool {
+	return e.Type != nil && e.Path != nil && e.SHA != nil
+}
+
+// maxFileContentBytes bounds a raw-media file read, matching the 100 MiB
+// ceiling GitHub documents for raw contents requests; callers apply their
+// own policy bounds on top.
+const maxFileContentBytes = 100 << 20
+
 const (
 	maxDirDepth    = 10
 	maxDirAPIcalls = 100
@@ -2229,7 +2721,7 @@ func (c *LiveClient) ListRepositoryFiles(ctx context.Context, owner, repo string
 	// 2. Get branch ref → commit SHA.
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2319,8 +2811,10 @@ func (c *LiveClient) DeleteFile(ctx context.Context, owner, repo, path, message 
 }
 
 // GetRef returns the commit SHA for the given ref path (e.g., "heads/main", "tags/v0").
+// Each segment of refPath is escaped: git allows "#" and "%" in a ref name,
+// and unescaped they would cut or break the request path.
 func (c *LiveClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, refPath))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, escapePathSegments(refPath)))
 	if err != nil {
 		return "", fmt.Errorf("get ref %s/%s@%s: %w", owner, repo, refPath, err)
 	}
@@ -2359,7 +2853,7 @@ func (c *LiveClient) GetBranchRef(ctx context.Context, owner, repo, branch strin
 // CompareCommits compares two commits and returns their relationship status:
 // "ahead" (head is ahead of base), "behind", "identical", or "diverged".
 func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head string) (string, error) {
-	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, base, head))
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, escapePathSegments(base), escapePathSegments(head)))
 	if err != nil {
 		return "", fmt.Errorf("compare commits %s/%s %s...%s: %w", owner, repo, base, head, err)
 	}
@@ -2375,9 +2869,9 @@ func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head
 // wrapForbidden marks a 403 APIError that is not a rate-limit response as
 // forge.ErrForbidden while keeping the underlying APIError in the chain. Other
 // errors are returned unchanged. CreateBranch, CreateBranchFromSHA,
-// CreateChangeProposal and the Git Data steps of commitFilesTo (blob, tree,
-// commit and ref update) use it so a throttled 403 is not reported as a
-// missing permission.
+// CreateChangeProposal, CreateIssue and the Git Data steps of commitFilesTo
+// (blob, tree, commit and ref update) use it so a throttled 403 is not
+// reported as a missing permission.
 func wrapForbidden(err error) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
@@ -2401,7 +2895,7 @@ func (c *LiveClient) CreateBranch(ctx context.Context, owner, repo, branchName s
 	}
 
 	// Step 2: Get the SHA of the default branch.
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 	if err != nil {
 		return fmt.Errorf("get ref for default branch: %w", wrapForbidden(err))
 	}
@@ -2456,7 +2950,7 @@ func (c *LiveClient) DeleteBranch(ctx context.Context, owner, repo, branchName s
 // than 404, so that response is mapped to forge.ErrNotFound here; the
 // generic APIError.Unwrap 422 handling is deliberately left unchanged.
 func (c *LiveClient) DeleteRef(ctx context.Context, owner, repo, refPath string) error {
-	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, refPath)); err != nil {
+	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, escapePathSegments(refPath))); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity &&
 			strings.Contains(lowerAPIErrorText(apiErr), "reference does not exist") {
@@ -2483,6 +2977,7 @@ func (c *LiveClient) CreateChangeProposal(ctx context.Context, owner, repo, titl
 	}
 
 	var pr struct {
+		ID      int64  `json:"id"`
 		HTMLURL string `json:"html_url"`
 		Title   string `json:"title"`
 		Number  int    `json:"number"`
@@ -2492,6 +2987,7 @@ func (c *LiveClient) CreateChangeProposal(ctx context.Context, owner, repo, titl
 	}
 
 	return &forge.ChangeProposal{
+		ID:     pr.ID,
 		URL:    pr.HTMLURL,
 		Title:  pr.Title,
 		Number: pr.Number,
@@ -2535,6 +3031,7 @@ func (c *LiveClient) CreateCrossRepoChangeProposal(ctx context.Context, baseOwne
 	query := `mutation($input: CreatePullRequestInput!) {
 		createPullRequest(input: $input) {
 			pullRequest {
+				fullDatabaseId
 				number
 				title
 				url
@@ -2565,9 +3062,10 @@ func (c *LiveClient) CreateCrossRepoChangeProposal(ctx context.Context, baseOwne
 		Data struct {
 			CreatePullRequest struct {
 				PullRequest struct {
-					Number int    `json:"number"`
-					Title  string `json:"title"`
-					URL    string `json:"url"`
+					FullDatabaseID json.RawMessage `json:"fullDatabaseId"`
+					Number         int             `json:"number"`
+					Title          string          `json:"title"`
+					URL            string          `json:"url"`
 				} `json:"pullRequest"`
 			} `json:"createPullRequest"`
 		} `json:"data"`
@@ -2594,7 +3092,18 @@ func (c *LiveClient) CreateCrossRepoChangeProposal(ctx context.Context, baseOwne
 	}
 
 	pr := gqlResult.Data.CreatePullRequest.PullRequest
+	var id int64
+	var number json.Number
+	// An unusable optional ID must not discard an already-created PR.
+	if json.Unmarshal(pr.FullDatabaseID, &number) == nil {
+		id, err = number.Int64()
+		if err != nil || id < 1 {
+			id = 0
+		}
+	}
 	return &forge.ChangeProposal{
+		// BigInt may be a JSON number or string; never round through float64.
+		ID:     id,
 		URL:    pr.URL,
 		Title:  pr.Title,
 		Number: pr.Number,
@@ -2612,6 +3121,7 @@ func (c *LiveClient) ListRepoPullRequests(ctx context.Context, owner, repo strin
 		}
 
 		var prs []struct {
+			ID      int64  `json:"id"`
 			HTMLURL string `json:"html_url"`
 			Title   string `json:"title"`
 			Number  int    `json:"number"`
@@ -2634,6 +3144,7 @@ func (c *LiveClient) ListRepoPullRequests(ctx context.Context, owner, repo strin
 
 		for _, pr := range prs {
 			result = append(result, forge.ChangeProposal{
+				ID:       pr.ID,
 				URL:      pr.HTMLURL,
 				Title:    pr.Title,
 				Number:   pr.Number,
@@ -2924,11 +3435,17 @@ func (c *LiveClient) GetTokenScopes(ctx context.Context) ([]string, error) {
 
 // CreateRepoSecret creates or updates an encrypted repository secret.
 func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, value string) error {
+	_, err := c.CreateOrUpdateRepoSecret(ctx, owner, repo, name, value)
+	return err
+}
+
+// CreateOrUpdateRepoSecret reports whether GitHub created a repository secret.
+func (c *LiveClient) CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (bool, error) {
 	value = strings.TrimSpace(value)
 	// Step 1: Get the repo's public key for secret encryption.
 	keyResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo))
 	if err != nil {
-		return fmt.Errorf("get public key: %w", err)
+		return false, fmt.Errorf("get public key: %w", err)
 	}
 
 	var pubKey struct {
@@ -2936,13 +3453,13 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		Key   string `json:"key"`
 	}
 	if err := decodeJSON(keyResp, &pubKey); err != nil {
-		return fmt.Errorf("decode public key: %w", err)
+		return false, fmt.Errorf("decode public key: %w", err)
 	}
 
 	// Step 2: Decode the public key and encrypt the secret value.
 	keyBytes, err := base64.StdEncoding.DecodeString(pubKey.Key)
 	if err != nil {
-		return fmt.Errorf("decode public key base64: %w", err)
+		return false, fmt.Errorf("decode public key base64: %w", err)
 	}
 
 	var recipientKey [32]byte
@@ -2950,7 +3467,7 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 
 	encrypted, err := box.SealAnonymous(nil, []byte(value), &recipientKey, nil)
 	if err != nil {
-		return fmt.Errorf("encrypt secret: %w", err)
+		return false, fmt.Errorf("encrypt secret: %w", err)
 	}
 
 	// Step 3: Upload the encrypted secret. The key lookup above was a
@@ -2960,15 +3477,15 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		"key_id":          pubKey.KeyID,
 	}
 	if err := checkMutationGuard(ctx, fmt.Sprintf("create secret %s on %s/%s", name, owner, repo)); err != nil {
-		return err
+		return false, err
 	}
 
 	resp, err := c.put(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name), payload)
 	if err != nil {
-		return fmt.Errorf("create secret %s: %w", name, err)
+		return false, fmt.Errorf("create secret %s: %w", name, err)
 	}
 	resp.Body.Close()
-	return nil
+	return resp.StatusCode == http.StatusCreated, nil
 }
 
 // RepoSecretExists checks if a secret exists in a repository.
@@ -2992,11 +3509,24 @@ func (c *LiveClient) RepoSecretExists(ctx context.Context, owner, repo, name str
 // exists. GitHub encrypts secrets and masks them in logs, and they have no
 // branch-protection scoping, so an existing secret reports both controls.
 func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, name string) (forge.SecretProtection, error) {
-	exists, err := c.RepoSecretExists(ctx, owner, repo, name)
-	if err != nil || !exists {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name))
+	if isNotFound(err) {
+		return forge.SecretProtection{}, nil
+	}
+	if err != nil {
 		return forge.SecretProtection{}, err
 	}
-	return forge.SecretProtection{Exists: true, Masked: true, Protected: true}, nil
+	var metadata struct {
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return forge.SecretProtection{}, err
+	}
+	return forge.SecretProtection{
+		Exists: true, Masked: true, Protected: true,
+		CreatedAt: metadata.CreatedAt, UpdatedAt: metadata.UpdatedAt,
+	}, nil
 }
 
 // CreateOrUpdateRepoVariable creates or updates a repository Actions variable.
@@ -3191,6 +3721,7 @@ func (c *LiveClient) GetLatestWorkflowRun(ctx context.Context, owner, repo, work
 	var result struct {
 		WorkflowRuns []struct {
 			ID         int    `json:"id"`
+			RunAttempt int    `json:"run_attempt"`
 			Name       string `json:"name"`
 			Event      string `json:"event"`
 			Status     string `json:"status"`
@@ -3210,6 +3741,7 @@ func (c *LiveClient) GetLatestWorkflowRun(ctx context.Context, owner, repo, work
 	run := result.WorkflowRuns[0]
 	return &forge.WorkflowRun{
 		ID:         run.ID,
+		RunAttempt: run.RunAttempt,
 		Name:       run.Name,
 		Event:      run.Event,
 		Status:     run.Status,
@@ -3228,6 +3760,7 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 
 	var run struct {
 		ID         int    `json:"id"`
+		RunAttempt int    `json:"run_attempt"`
 		Name       string `json:"name"`
 		Event      string `json:"event"`
 		Status     string `json:"status"`
@@ -3241,6 +3774,7 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 
 	return &forge.WorkflowRun{
 		ID:         run.ID,
+		RunAttempt: run.RunAttempt,
 		Name:       run.Name,
 		Event:      run.Event,
 		Status:     run.Status,
@@ -3251,7 +3785,8 @@ func (c *LiveClient) GetWorkflowRun(ctx context.Context, owner, repo string, run
 }
 
 // DispatchWorkflow triggers a workflow_dispatch event on a workflow file.
-// GitHub returns 204 No Content on success (not 200 or 201).
+// GitHub answers 204 No Content, or 200 with the new run's details; both
+// mean it accepted the event.
 func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
 	dispatchInputs := make(map[string]string)
 	for k, v := range inputs {
@@ -3261,11 +3796,11 @@ func (c *LiveClient) DispatchWorkflow(ctx context.Context, owner, repo, workflow
 		"ref":    ref,
 		"inputs": dispatchInputs,
 	}
-	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", owner, repo, workflowFile), payload)
+	resp, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(workflowFile)), payload)
 	if err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
-	if err := checkStatus(resp, http.StatusNoContent); err != nil {
+	if err := checkStatus(resp, http.StatusNoContent, http.StatusOK); err != nil {
 		return fmt.Errorf("dispatch workflow %s: %w", workflowFile, err)
 	}
 	resp.Body.Close()
@@ -3288,17 +3823,18 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 	if err != nil {
 		var apiErr *APIError
 		if len(labels) == 0 || !errors.As(err, &apiErr) || !isValidationErrorForField(apiErr, "labels") {
-			return nil, fmt.Errorf("create issue: %w", err)
+			return nil, fmt.Errorf("create issue: %w", wrapForbidden(err))
 		}
 		if err := checkMutationGuard(ctx, fmt.Sprintf("create issue without labels on %s/%s", owner, repo)); err != nil {
 			return nil, err
 		}
 		resp, err = c.post(ctx, path, map[string]any{"title": title, "body": body})
 		if err != nil {
-			return nil, fmt.Errorf("create issue without labels after label rejection: %w", err)
+			return nil, fmt.Errorf("create issue without labels after label rejection: %w", wrapForbidden(err))
 		}
 	}
 	var result struct {
+		ID      int64  `json:"id"`
 		Number  int    `json:"number"`
 		Title   string `json:"title"`
 		Body    string `json:"body"`
@@ -3311,6 +3847,7 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 		return nil, fmt.Errorf("decode issue: %w", err)
 	}
 	return &forge.Issue{
+		ID:     result.ID,
 		Number: result.Number,
 		Title:  result.Title,
 		Body:   result.Body,
@@ -3326,10 +3863,92 @@ func (c *LiveClient) AddIssueLabels(ctx context.Context, owner, repo string, num
 	}
 	resp, err := c.post(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number), map[string][]string{"labels": labels})
 	if err != nil {
-		return fmt.Errorf("add issue labels: %w", err)
+		return fmt.Errorf("add issue labels: %w", wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// AddMergeRequestLabels adds labels to a pull request. GitHub addresses
+// pull request labels through the issues endpoint, so this delegates to
+// AddIssueLabels.
+func (c *LiveClient) AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error {
+	return c.AddIssueLabels(ctx, owner, repo, number, labels...)
+}
+
+// newLabelColor is the color EnsureLabel gives a label it creates, the
+// same default GitHub uses for labels created by applying them to an issue.
+const newLabelColor = "ededed"
+
+// EnsureLabel creates a repository label. GitHub answers 422 with an
+// already_exists validation error when the label exists; that is success.
+func (c *LiveClient) EnsureLabel(ctx context.Context, owner, repo, name string) error {
+	path := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.post(ctx, path, map[string]string{"name": name, "color": newLabelColor})
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isAlreadyExistsValidationError(apiErr) {
+			return nil
+		}
+		return fmt.Errorf("create label %q: %w", name, err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// LabelExists reports whether the repository has a label named name.
+// GitHub looks label names up without regard to case.
+func (c *LiveClient) LabelExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/labels/%s", url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(name))
+	resp, err := c.get(ctx, path)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, fmt.Errorf("get label %q: %w", name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return true, nil
+}
+
+// CreateLabel creates a repository label with def's metadata. GitHub
+// answers 422 with an already_exists validation error when the label
+// exists; that is reported as forge.ErrAlreadyExists and changes nothing.
+func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def forge.LabelDefinition) error {
+	color := def.Color
+	if color == "" {
+		color = newLabelColor
+	}
+	body := map[string]string{"name": def.Name, "color": color}
+	if def.Description != "" {
+		body["description"] = def.Description
+	}
+	path := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.post(ctx, path, body)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && isAlreadyExistsValidationError(apiErr) {
+			return fmt.Errorf("create label %q: %w: %w", def.Name, forge.ErrAlreadyExists, err)
+		}
+		return fmt.Errorf("create label %q: %w", def.Name, wrapForbidden(err))
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// isAlreadyExistsValidationError reports whether err is a 422 whose
+// validation errors include an already_exists entry.
+func isAlreadyExistsValidationError(err *APIError) bool {
+	if err.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	for _, detail := range err.Errors {
+		if detail.Code == "already_exists" {
+			return true
+		}
+	}
+	return false
 }
 
 // CloseIssue closes an issue by number.
@@ -3337,6 +3956,30 @@ func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number 
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
 	if err != nil {
 		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// CloseIssueWithReason closes an issue and sets its state_reason. An
+// unsupported reason is rejected before any request.
+func (c *LiveClient) CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error {
+	if !forge.ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed", "state_reason": reason})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// UpdateIssueBody replaces the body of an issue.
+func (c *LiveClient) UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error {
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"body": body})
+	if err != nil {
+		return fmt.Errorf("update issue #%d body: %w", number, wrapForbidden(err))
 	}
 	resp.Body.Close()
 	return nil
@@ -3350,9 +3993,10 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 			return nil, forge.ErrNotFound
 		}
-		return nil, fmt.Errorf("get issue #%d: %w", number, err)
+		return nil, fmt.Errorf("get issue #%d: %w", number, wrapForbidden(err))
 	}
 	var result struct {
+		ID      int64  `json:"id"`
 		Number  int    `json:"number"`
 		Title   string `json:"title"`
 		Body    string `json:"body"`
@@ -3360,20 +4004,43 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		Labels  []struct {
 			Name string `json:"name"`
 		} `json:"labels"`
-		State       string `json:"state"`
-		StateReason string `json:"state_reason"`
+		State       string    `json:"state"`
+		StateReason string    `json:"state_reason"`
+		CreatedAt   string    `json:"created_at"`
+		UpdatedAt   string    `json:"updated_at"`
+		PullRequest *struct{} `json:"pull_request"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
 	}
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue #%d: %w", number, err)
 	}
+	var author string
+	if result.User != nil {
+		author = result.User.Login
+	}
+	assignees := make([]string, 0, len(result.Assignees))
+	for _, a := range result.Assignees {
+		assignees = append(assignees, a.Login)
+	}
 	return &forge.Issue{
-		Number:      result.Number,
-		Title:       result.Title,
-		Body:        result.Body,
-		URL:         result.HTMLURL,
-		Labels:      labelNames(result.Labels),
-		State:       result.State,
-		StateReason: result.StateReason,
+		ID:            result.ID,
+		Number:        result.Number,
+		Title:         result.Title,
+		Body:          result.Body,
+		URL:           result.HTMLURL,
+		Labels:        labelNames(result.Labels),
+		State:         result.State,
+		StateReason:   result.StateReason,
+		CreatedAt:     result.CreatedAt,
+		UpdatedAt:     result.UpdatedAt,
+		Author:        author,
+		Assignees:     assignees,
+		IsPullRequest: result.PullRequest != nil,
 	}, nil
 }
 
@@ -3417,6 +4084,7 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 			return nil, fmt.Errorf("list open issues page %d: %w", page, err)
 		}
 		var raw []struct {
+			ID          int64  `json:"id"`
 			Number      int    `json:"number"`
 			Title       string `json:"title"`
 			Body        string `json:"body"`
@@ -3436,6 +4104,7 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 				continue
 			}
 			result = append(result, forge.Issue{
+				ID:     item.ID,
 				Number: item.Number,
 				Title:  item.Title,
 				Body:   item.Body,
@@ -3448,6 +4117,179 @@ func (c *LiveClient) ListOpenIssues(ctx context.Context, owner, repo string, lab
 		}
 	}
 	return result, nil
+}
+
+// githubSearchPageSize is the page size SearchIssuesByTitle requests. It
+// stays fixed across pages because GitHub derives a page's offset from
+// page and per_page together.
+const githubSearchPageSize = 100
+
+// githubSearchResultCap is the most results GitHub's search API returns
+// for one query, however many match.
+const githubSearchResultCap = 1000
+
+// validSearchOwner reports whether owner is a non-empty run of the
+// characters GitHub allows in a user or organization name (ASCII letters,
+// digits, and hyphens), so it cannot add a search qualifier or operator.
+func validSearchOwner(owner string) bool {
+	return owner != "" && !strings.ContainsFunc(owner, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-'
+	})
+}
+
+// validSearchRepo reports whether repo is a non-empty run of the
+// characters GitHub allows in a repository name (ASCII letters, digits,
+// hyphens, underscores, and dots), so it cannot add a search qualifier or
+// operator.
+func validSearchRepo(repo string) bool {
+	return repo != "" && !strings.ContainsFunc(repo, func(r rune) bool {
+		return !isASCIIAlnum(r) && r != '-' && r != '_' && r != '.'
+	})
+}
+
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+// SearchIssuesByTitle implements forge.Client with the issue search API
+// (GET /search/issues), qualified to the repository, to issues (not pull
+// requests), to title text, and to q.State. Each term is a whole word, so
+// it is passed unquoted. The result is complete only when every result
+// GitHub counted (total_count) was read, GitHub did not flag the results
+// incomplete (incomplete_results, e.g. a search timeout), and neither
+// q.MaxResults nor GitHub's 1,000-result cap cut the listing short. The
+// search index lags writes, so a just-created issue may be missing.
+func (c *LiveClient) SearchIssuesByTitle(ctx context.Context, owner, repo string, q forge.IssueTitleQuery) (*forge.IssueSearchResult, error) {
+	if q.MaxResults <= 0 {
+		return nil, fmt.Errorf("search issues: MaxResults must be positive, got %d", q.MaxResults)
+	}
+	if !validSearchOwner(owner) || !validSearchRepo(repo) {
+		return nil, fmt.Errorf("search issues: invalid repository %q", owner+"/"+repo)
+	}
+	parts := []string{"repo:" + owner + "/" + repo, "is:issue", "in:title"}
+	switch q.State {
+	case forge.IssueStateOpen:
+		parts = append(parts, "is:open")
+	case forge.IssueStateClosed:
+		parts = append(parts, "is:closed")
+	case forge.IssueStateAll:
+	default:
+		return nil, fmt.Errorf("search issues: unsupported state %q", q.State)
+	}
+	query := strings.Join(append(parts, q.Terms...), " ")
+
+	result := &forge.IssueSearchResult{Issues: []forge.Issue{}}
+	providerComplete := true
+	seen := 0
+	for page := 1; page <= githubSearchResultCap/githubSearchPageSize; page++ {
+		params := url.Values{}
+		params.Set("q", query)
+		params.Set("per_page", strconv.Itoa(githubSearchPageSize))
+		params.Set("page", strconv.Itoa(page))
+		resp, err := c.get(ctx, "/search/issues?"+params.Encode())
+		if err != nil {
+			return nil, fmt.Errorf("search issues page %d: %w", page, wrapForbidden(err))
+		}
+		var raw struct {
+			TotalCount        int  `json:"total_count"`
+			IncompleteResults bool `json:"incomplete_results"`
+			Items             []struct {
+				ID          int64     `json:"id"`
+				Number      int       `json:"number"`
+				Title       string    `json:"title"`
+				HTMLURL     string    `json:"html_url"`
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"items"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue search page %d: %w", page, err)
+		}
+		if raw.IncompleteResults {
+			providerComplete = false
+		}
+		seen += len(raw.Items)
+		for _, item := range raw.Items {
+			if item.PullRequest != nil {
+				continue
+			}
+			if len(result.Issues) >= q.MaxResults {
+				return result, nil
+			}
+			result.Issues = append(result.Issues, forge.Issue{
+				ID:     item.ID,
+				Number: item.Number,
+				Title:  item.Title,
+				URL:    item.HTMLURL,
+				State:  item.State,
+			})
+		}
+		if seen >= raw.TotalCount {
+			result.Complete = providerComplete
+			return result, nil
+		}
+		if len(raw.Items) == 0 {
+			// GitHub counted more results than it returned.
+			return result, nil
+		}
+	}
+	return result, nil
+}
+
+// ListIssueLabelEvents returns labeled events on an issue or pull request.
+func (c *LiveClient) ListIssueLabelEvents(ctx context.Context, owner, repo string, number int) ([]forge.IssueLabelEvent, error) {
+	var result []forge.IssueLabelEvent
+
+	for page := 1; ; page++ {
+		resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d/events?per_page=100&page=%d", owner, repo, number, page))
+		if err != nil {
+			return nil, fmt.Errorf("list issue label events page %d: %w", page, err)
+		}
+		var raw []struct {
+			Event     string `json:"event"`
+			CreatedAt string `json:"created_at"`
+			Label     struct {
+				Name string `json:"name"`
+			} `json:"label"`
+			Actor struct {
+				Login string `json:"login"`
+			} `json:"actor"`
+		}
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode issue label events page %d: %w", page, err)
+		}
+
+		for _, r := range raw {
+			if r.Event != "labeled" {
+				continue
+			}
+			result = append(result, forge.IssueLabelEvent{
+				LabelName:  r.Label.Name,
+				ActorLogin: r.Actor.Login,
+				CreatedAt:  r.CreatedAt,
+			})
+		}
+
+		if len(raw) < 100 {
+			break
+		}
+	}
+	return result, nil
+}
+
+// RemoveIssueLabel removes a label from an issue or pull request.
+func (c *LiveClient) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/labels/%s",
+		url.PathEscape(owner), url.PathEscape(repo), number, url.PathEscape(label))
+	resp, err := c.do(ctx, http.MethodDelete, path, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return forge.ErrNotFound
+	}
+	return wrapForbidden(checkStatus(resp, http.StatusNoContent, http.StatusOK))
 }
 
 // ListIssueComments returns all comments on an issue, paginating automatically.
@@ -3467,6 +4309,9 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 			User    struct {
 				Login string `json:"login"`
 			} `json:"user"`
+			PerformedViaGitHubApp *struct {
+				ClientID string `json:"client_id"`
+			} `json:"performed_via_github_app"`
 			CreatedAt string `json:"created_at"`
 		}
 		if err := decodeJSON(resp, &raw); err != nil {
@@ -3474,21 +4319,26 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 		}
 
 		for _, r := range raw {
+			appClientID := ""
+			if r.PerformedViaGitHubApp != nil {
+				appClientID = r.PerformedViaGitHubApp.ClientID
+			}
 			result = append(result, forge.IssueComment{
-				ID:        r.ID,
-				NodeID:    r.NodeID,
-				HTMLURL:   r.HTMLURL,
-				Body:      r.Body,
-				Author:    r.User.Login,
-				CreatedAt: r.CreatedAt,
+				ID:          r.ID,
+				NodeID:      r.NodeID,
+				HTMLURL:     r.HTMLURL,
+				Body:        r.Body,
+				Author:      r.User.Login,
+				AppClientID: appClientID,
+				CreatedAt:   r.CreatedAt,
 			})
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
-	return result, nil
+	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
 // GetIssueComment fetches a single comment by its numeric ID. GitHub
@@ -3504,11 +4354,12 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("get issue comment %d: %w", commentID, err)
 	}
 	var result struct {
-		ID      int    `json:"id"`
-		NodeID  string `json:"node_id"`
-		HTMLURL string `json:"html_url"`
-		Body    string `json:"body"`
-		User    struct {
+		ID       int    `json:"id"`
+		NodeID   string `json:"node_id"`
+		HTMLURL  string `json:"html_url"`
+		IssueURL string `json:"issue_url"`
+		Body     string `json:"body"`
+		User     struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		CreatedAt string `json:"created_at"`
@@ -3517,13 +4368,28 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 		return nil, fmt.Errorf("decode issue comment %d: %w", commentID, err)
 	}
 	return &forge.IssueComment{
-		ID:        result.ID,
-		NodeID:    result.NodeID,
-		HTMLURL:   result.HTMLURL,
-		Body:      result.Body,
-		Author:    result.User.Login,
-		CreatedAt: result.CreatedAt,
+		ID:          result.ID,
+		NodeID:      result.NodeID,
+		HTMLURL:     result.HTMLURL,
+		Body:        result.Body,
+		Author:      result.User.Login,
+		CreatedAt:   result.CreatedAt,
+		IssueNumber: parseGitHubIssueNumberFromURL(result.IssueURL),
 	}, nil
+}
+
+func parseGitHubIssueNumberFromURL(issueURL string) int {
+	const marker = "/issues/"
+	idx := strings.LastIndex(issueURL, marker)
+	if idx < 0 {
+		return 0
+	}
+	rest := strings.TrimSuffix(issueURL[idx+len(marker):], "/")
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 // CreateIssueComment creates a new comment on an issue or pull request.
@@ -3616,6 +4482,101 @@ func (c *LiveClient) MinimizeComment(ctx context.Context, nodeID, reason string)
 		return fmt.Errorf("minimize comment %s: %s", nodeID, gqlResult.Errors[0].Message)
 	}
 	return nil
+}
+
+// commentMinimizedStatesQuery pages through the conversation comments of
+// an issue or pull request with their minimized state. It reads the
+// comments from the thread rather than node(id:) so it also works on
+// servers whose node lookup does not cover comments.
+const commentMinimizedStatesQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+	repository(owner: $owner, name: $name) {
+		issueOrPullRequest(number: $number) {
+			... on Issue {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+			... on PullRequest {
+				comments(first: 100, after: $cursor) {
+					nodes { id isMinimized }
+					pageInfo { hasNextPage endCursor }
+				}
+			}
+		}
+	}
+}`
+
+// ListCommentMinimizedStates reads the minimized state of every
+// conversation comment on an issue or pull request through the GitHub
+// GraphQL API (the REST comment payload does not carry it), keyed by
+// comment node ID. A null issueOrPullRequest returns an error wrapping
+// forge.ErrNotFound; github.com reports a missing number as a GraphQL
+// error instead, returned as a plain error.
+func (c *LiveClient) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	type commentPage struct {
+		Nodes []struct {
+			ID          string `json:"id"`
+			IsMinimized bool   `json:"isMinimized"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool   `json:"hasNextPage"`
+			EndCursor   string `json:"endCursor"`
+		} `json:"pageInfo"`
+	}
+	type gqlResponse struct {
+		Data struct {
+			Repository *struct {
+				IssueOrPullRequest *struct {
+					Comments commentPage `json:"comments"`
+				} `json:"issueOrPullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+
+	states := map[string]bool{}
+	var cursor *string
+	for page := 1; page <= 100; page++ {
+		gqlPayload := map[string]any{
+			"query": commentMinimizedStatesQuery,
+			"variables": map[string]any{
+				"owner":  owner,
+				"name":   repo,
+				"number": number,
+				"cursor": cursor,
+			},
+		}
+		gqlResp, err := c.post(ctx, c.graphqlEndpoint(), gqlPayload)
+		if err != nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		var gqlResult gqlResponse
+		if err := decodeJSON(gqlResp, &gqlResult); err != nil {
+			return nil, fmt.Errorf("decode minimized comment states on #%d page %d: %w", number, page, err)
+		}
+		if len(gqlResult.Errors) > 0 {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %s", number, gqlResult.Errors[0].Message)
+		}
+		if gqlResult.Data.Repository == nil || gqlResult.Data.Repository.IssueOrPullRequest == nil {
+			return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrNotFound)
+		}
+		comments := gqlResult.Data.Repository.IssueOrPullRequest.Comments
+		for _, n := range comments.Nodes {
+			states[n.ID] = n.IsMinimized
+		}
+		if !comments.PageInfo.HasNextPage {
+			return states, nil
+		}
+		if comments.PageInfo.EndCursor == "" {
+			return nil, fmt.Errorf("read minimized comment states on #%d page %d: missing pagination cursor", number, page)
+		}
+		next := comments.PageInfo.EndCursor
+		cursor = &next
+	}
+	return nil, fmt.Errorf("read minimized comment states on #%d: %w", number, forge.ErrPaginationLimit)
 }
 
 // validReactionContent lists the emoji reaction values accepted by the
@@ -3723,10 +4684,12 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 		} `json:"head"`
 		Base struct {
 			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
 			Repo struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
 		} `json:"base"`
+		ChangedFiles int `json:"changed_files"`
 	}
 	if err := decodeJSON(resp, &pr); err != nil {
 		return nil, fmt.Errorf("decode pull request #%d: %w", number, err)
@@ -3735,15 +4698,43 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	baseRepo := pr.Base.Repo.FullName
 	isFork := headRepo == "" || baseRepo == "" || !strings.EqualFold(headRepo, baseRepo)
 	return &forge.PullRequestInfo{
-		Number:   pr.Number,
-		HTMLURL:  pr.HTMLURL,
-		HeadRepo: headRepo,
-		BaseRepo: baseRepo,
-		HeadRef:  pr.Head.Ref,
-		BaseRef:  pr.Base.Ref,
-		HeadSHA:  pr.Head.SHA,
-		AuthorID: pr.User.Login,
-		IsFork:   isFork,
+		Number:       pr.Number,
+		HTMLURL:      pr.HTMLURL,
+		HeadRepo:     headRepo,
+		BaseRepo:     baseRepo,
+		HeadRef:      pr.Head.Ref,
+		BaseRef:      pr.Base.Ref,
+		HeadSHA:      pr.Head.SHA,
+		BaseSHA:      pr.Base.SHA,
+		ChangedFiles: pr.ChangedFiles,
+		AuthorID:     pr.User.Login,
+		IsFork:       isFork,
+	}, nil
+}
+
+// GetPullRequestAuthorizationContext returns fields used by the e2e CI gate.
+func (c *LiveClient) GetPullRequestAuthorizationContext(ctx context.Context, owner, repo string, number int) (*forge.PullRequestAuthorizationContext, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, number))
+	if err != nil {
+		return nil, fmt.Errorf("get pull request #%d for authorization: %w", number, err)
+	}
+
+	var pr struct {
+		UpdatedAt string `json:"updated_at"`
+		User      struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+	}
+	if err := decodeJSON(resp, &pr); err != nil {
+		return nil, fmt.Errorf("decode pull request #%d for authorization: %w", number, err)
+	}
+	return &forge.PullRequestAuthorizationContext{
+		AuthorLogin: pr.User.Login,
+		UpdatedAt:   pr.UpdatedAt,
+		Labels:      labelNames(pr.Labels),
 	}, nil
 }
 
@@ -3790,6 +4781,83 @@ func (c *LiveClient) ListPullRequestFiles(ctx context.Context, owner, repo strin
 	return files, nil
 }
 
+// pullRequestFileModesResult holds blob modes keyed by path for the old and
+// new trees used in the review-deduplication identity.
+type pullRequestFileModesResult struct {
+	old map[string]string
+	new map[string]string
+}
+
+// pullRequestFileModes returns Git tree modes keyed by path. GitHub's PR file
+// endpoint omits mode changes, so the base and head trees are the source of
+// truth for the review-deduplication identity.
+func (c *LiveClient) pullRequestFileModes(ctx context.Context, owner, repo string, number int) (pullRequestFileModesResult, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, number))
+	if err != nil {
+		return pullRequestFileModesResult{}, err
+	}
+	var pr struct {
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := decodeJSON(resp, &pr); err != nil {
+		return pullRequestFileModesResult{}, err
+	}
+	if pr.Base.SHA == "" || pr.Head.SHA == "" {
+		return pullRequestFileModesResult{}, fmt.Errorf("pull request is missing base or head SHA")
+	}
+	compareResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, pr.Base.SHA, pr.Head.SHA))
+	if err != nil {
+		return pullRequestFileModesResult{}, fmt.Errorf("finding pull request merge base: %w", err)
+	}
+	var comparison struct {
+		MergeBaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	if err := decodeJSON(compareResp, &comparison); err != nil {
+		return pullRequestFileModesResult{}, fmt.Errorf("decoding pull request merge base: %w", err)
+	}
+	if comparison.MergeBaseCommit.SHA == "" {
+		return pullRequestFileModesResult{}, fmt.Errorf("compare response is missing merge base SHA")
+	}
+	result := pullRequestFileModesResult{old: make(map[string]string), new: make(map[string]string)}
+	for i, sha := range []string{comparison.MergeBaseCommit.SHA, pr.Head.SHA} {
+		resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/trees/%s?recursive=1", owner, repo, sha))
+		if err != nil {
+			return pullRequestFileModesResult{}, err
+		}
+		var tree struct {
+			Truncated bool `json:"truncated"`
+			Tree      []struct {
+				Path string `json:"path"`
+				Mode string `json:"mode"`
+				Type string `json:"type"`
+			} `json:"tree"`
+		}
+		if err := decodeJSON(resp, &tree); err != nil {
+			return pullRequestFileModesResult{}, err
+		}
+		if tree.Truncated {
+			return pullRequestFileModesResult{}, fmt.Errorf("git tree is truncated")
+		}
+		for _, entry := range tree.Tree {
+			if entry.Type == "blob" && entry.Path != "" && entry.Mode != "" {
+				if i == 0 {
+					result.old[entry.Path] = entry.Mode
+				} else {
+					result.new[entry.Path] = entry.Mode
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
 // ListPullRequestCommits returns the commit SHAs on a pull request,
 // oldest first (the order GitHub's API reports them in). GitHub caps PR
 // commit lists at 250 commits regardless of pagination.
@@ -3827,21 +4895,57 @@ func (c *LiveClient) ListPullRequestFileDiffs(ctx context.Context, owner, repo s
 			return nil, fmt.Errorf("list pull request file diffs page %d: %w", page, err)
 		}
 		var raw []struct {
-			Filename string `json:"filename"`
-			Patch    string `json:"patch"`
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+			Status           string `json:"status"`
+			Patch            string `json:"patch"`
 		}
 		if err := decodeJSON(resp, &raw); err != nil {
 			return nil, fmt.Errorf("decoding pull request file diffs page %d: %w", page, err)
 		}
 		for _, f := range raw {
 			files = append(files, forge.PullRequestFileDiff{
-				Path:  f.Filename,
-				Patch: f.Patch,
+				Path:         f.Filename,
+				PreviousPath: f.PreviousFilename,
+				Status:       f.Status,
+				Patch:        f.Patch,
 			})
+		}
+		// GitHub may cap the files endpoint at 3,000 entries. Return the
+		// available entries with a typed error so inline-comment validation
+		// can still use their hunks while hash consumers fail open.
+		if len(files) >= 3000 {
+			return files, fmt.Errorf("%w at 3000 files", forge.ErrDiffListingTruncated)
 		}
 		if len(raw) < 100 {
 			break
 		}
+	}
+	// The pull-files endpoint does not expose Git tree modes. Enrich the
+	// listing from the base and head trees when possible; if that metadata is
+	// unavailable, hash consumers fail open rather than suppressing a review.
+	if modes, err := c.pullRequestFileModes(ctx, owner, repo, number); err == nil {
+		for i := range files {
+			oldPath := files[i].PreviousPath
+			if oldPath == "" && files[i].Status != "added" {
+				oldPath = files[i].Path
+			}
+			newPath := files[i].Path
+			if files[i].Status == "removed" {
+				newPath = ""
+			}
+			files[i].OldMode = modes.old[oldPath]
+			files[i].NewMode = modes.new[newPath]
+			files[i].ModesVerified = true
+			if files[i].Status != "added" && files[i].OldMode == "" {
+				files[i].ModesVerified = false
+			}
+			if files[i].Status != "removed" && files[i].NewMode == "" {
+				files[i].ModesVerified = false
+			}
+		}
+	} else {
+		log.Printf("could not enrich pull request file diffs with verified modes for %s/%s#%d: %v", owner, repo, number, err)
 	}
 	return files, nil
 }
@@ -3921,6 +5025,7 @@ func (c *LiveClient) ListPullRequestReviews(ctx context.Context, owner, repo str
 			State       string `json:"state"`
 			Body        string `json:"body"`
 			SubmittedAt string `json:"submitted_at"`
+			CommitID    string `json:"commit_id"`
 		}
 		if err := decodeJSON(resp, &raw); err != nil {
 			return nil, fmt.Errorf("decoding pull request reviews page %d: %w", page, err)
@@ -3934,14 +5039,15 @@ func (c *LiveClient) ListPullRequestReviews(ctx context.Context, owner, repo str
 				State:       r.State,
 				Body:        r.Body,
 				SubmittedAt: r.SubmittedAt,
+				CommitID:    r.CommitID,
 			})
 		}
 
 		if len(raw) < 100 {
-			break
+			return result, nil
 		}
 	}
-	return result, nil
+	return nil, fmt.Errorf("list pull request reviews: %w", forge.ErrPaginationLimit)
 }
 
 // ListPullRequestReviewThreads returns the pull request's review threads and
@@ -4263,6 +5369,7 @@ func (c *LiveClient) ListWorkflowRuns(ctx context.Context, owner, repo, workflow
 	var result struct {
 		WorkflowRuns []struct {
 			ID         int    `json:"id"`
+			RunAttempt int    `json:"run_attempt"`
 			Name       string `json:"name"`
 			Event      string `json:"event"`
 			Status     string `json:"status"`
@@ -4278,6 +5385,7 @@ func (c *LiveClient) ListWorkflowRuns(ctx context.Context, owner, repo, workflow
 	for i, r := range result.WorkflowRuns {
 		runs[i] = forge.WorkflowRun{
 			ID:         r.ID,
+			RunAttempt: r.RunAttempt,
 			Name:       r.Name,
 			Event:      r.Event,
 			Status:     r.Status,
@@ -4306,6 +5414,7 @@ func (c *LiveClient) ListWorkflowRunsSince(ctx context.Context, owner, repo, wor
 		var result struct {
 			WorkflowRuns []struct {
 				ID         int    `json:"id"`
+				RunAttempt int    `json:"run_attempt"`
 				Name       string `json:"name"`
 				Event      string `json:"event"`
 				Status     string `json:"status"`
@@ -4330,6 +5439,7 @@ func (c *LiveClient) ListWorkflowRunsSince(ctx context.Context, owner, repo, wor
 			}
 			all = append(all, forge.WorkflowRun{
 				ID:         r.ID,
+				RunAttempt: r.RunAttempt,
 				Name:       r.Name,
 				Event:      r.Event,
 				Status:     r.Status,
@@ -4356,12 +5466,14 @@ func (c *LiveClient) ListRecentWorkflowRuns(ctx context.Context, owner, repo str
 	var result struct {
 		WorkflowRuns []struct {
 			ID         int    `json:"id"`
+			RunAttempt int    `json:"run_attempt"`
 			Name       string `json:"name"`
 			Event      string `json:"event"`
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
 			HTMLURL    string `json:"html_url"`
 			CreatedAt  string `json:"created_at"`
+			Path       string `json:"path"`
 		} `json:"workflow_runs"`
 	}
 	if err := c.getCachedJSON(ctx, fmt.Sprintf("/repos/%s/%s/actions/runs?per_page=%d", owner, repo, perPage), &result); err != nil {
@@ -4371,12 +5483,14 @@ func (c *LiveClient) ListRecentWorkflowRuns(ctx context.Context, owner, repo str
 	for i, r := range result.WorkflowRuns {
 		runs[i] = forge.WorkflowRun{
 			ID:         r.ID,
+			RunAttempt: r.RunAttempt,
 			Name:       r.Name,
 			Event:      r.Event,
 			Status:     r.Status,
 			Conclusion: r.Conclusion,
 			HTMLURL:    r.HTMLURL,
 			CreatedAt:  r.CreatedAt,
+			Path:       r.Path,
 		}
 	}
 	return runs, nil
@@ -4404,6 +5518,7 @@ func (c *LiveClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string
 		var result struct {
 			Jobs []struct {
 				ID         int    `json:"id"`
+				RunAttempt int    `json:"run_attempt"`
 				Name       string `json:"name"`
 				Status     string `json:"status"`
 				Conclusion string `json:"conclusion"`
@@ -4411,8 +5526,17 @@ func (c *LiveClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string
 		}
 		path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/jobs?per_page=%d&page=%d",
 			url.PathEscape(owner), url.PathEscape(repo), runID, perPage, page)
+		label := fmt.Sprintf("list workflow run jobs for %s/%s run %d page %d", owner, repo, runID, page)
 		if err := c.getCachedJSON(ctx, path, &result); err != nil {
-			return nil, fmt.Errorf("list workflow run jobs page %d: %w", page, err)
+			if page == 1 && forge.IsNotFound(err) {
+				// GitHub has been observed to 404 the first page for runs
+				// that have not started; the cause is unverified (#9124).
+				// Report the shape only — absence still depends on the run
+				// status. A later-page 404 is a partially readable listing
+				// and never carries the sentinel.
+				return nil, fmt.Errorf("%s: %w: %w", label, forge.ErrJobsListingNotFoundFirstPage, err)
+			}
+			return nil, fmt.Errorf("%s: %w", label, err)
 		}
 		if len(result.Jobs) == 0 {
 			return jobs, nil
@@ -4420,6 +5544,7 @@ func (c *LiveClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string
 		for _, j := range result.Jobs {
 			jobs = append(jobs, forge.WorkflowJob{
 				ID:         j.ID,
+				RunAttempt: j.RunAttempt,
 				Name:       j.Name,
 				Status:     j.Status,
 				Conclusion: j.Conclusion,
@@ -4433,21 +5558,31 @@ func (c *LiveClient) ListWorkflowRunJobs(ctx context.Context, owner, repo string
 }
 
 // ListWorkflowRunArtifacts returns artifacts uploaded by a workflow run.
+// It paginates like ListWorkflowRunJobs so runs with more than one page of
+// artifacts (e.g. large dispatch matrices) are returned in full.
 func (c *LiveClient) ListWorkflowRunArtifacts(ctx context.Context, owner, repo string, runID int) ([]forge.WorkflowArtifact, error) {
-	var result struct {
-		Artifacts []struct {
-			ID   int    `json:"id"`
-			Name string `json:"name"`
-		} `json:"artifacts"`
+	const maxPages = 100
+	const perPage = 100
+	var artifacts []forge.WorkflowArtifact
+	for page := 1; page <= maxPages; page++ {
+		var result struct {
+			Artifacts []struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			} `json:"artifacts"`
+		}
+		path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/artifacts?per_page=%d&page=%d", url.PathEscape(owner), url.PathEscape(repo), runID, perPage, page)
+		if err := c.getCachedJSON(ctx, path, &result); err != nil {
+			return nil, fmt.Errorf("list workflow run artifacts page %d: %w", page, err)
+		}
+		for _, art := range result.Artifacts {
+			artifacts = append(artifacts, forge.WorkflowArtifact{ID: art.ID, Name: art.Name})
+		}
+		if len(result.Artifacts) < perPage {
+			return artifacts, nil
+		}
 	}
-	if err := c.getCachedJSON(ctx, fmt.Sprintf("/repos/%s/%s/actions/runs/%d/artifacts", owner, repo, runID), &result); err != nil {
-		return nil, fmt.Errorf("list workflow run artifacts: %w", err)
-	}
-	artifacts := make([]forge.WorkflowArtifact, len(result.Artifacts))
-	for i, art := range result.Artifacts {
-		artifacts[i] = forge.WorkflowArtifact{ID: art.ID, Name: art.Name}
-	}
-	return artifacts, nil
+	return nil, fmt.Errorf("list workflow run artifacts: pagination exceeded %d pages", maxPages)
 }
 
 // DownloadWorkflowRunArtifact returns the zip archive for a workflow artifact.
@@ -4519,7 +5654,8 @@ func (c *LiveClient) ListRepositoryArtifacts(ctx context.Context, owner, repo st
 const maxJobLogBytes = 1 << 20 // 1 MiB per job
 
 // GetWorkflowRunLogs downloads the logs for a workflow run.
-// It fetches the job list for the run and concatenates each job's log output.
+// It fetches the job list for the run and concatenates each job's log output;
+// a skipped job is listed with no log.
 // When the output is not complete — more jobs than the single page of up to
 // 100 fetched, or a job log over maxJobLogBytes — a "[job list truncated:" or
 // "[log truncated:" note is embedded in the returned text.
@@ -4564,26 +5700,32 @@ func (c *LiveClient) GetWorkflowRunLogs(ctx context.Context, owner, repo string,
 			fmt.Fprintf(&buf, "  %s Step %d: %s [%s/%s]\n", marker, step.Number, step.Name, step.Status, step.Conclusion)
 		}
 		fmt.Fprintln(&buf)
+		// A skipped job never ran, so it has no log to fetch: in the runs
+		// observed, its log request answered 404 (not a documented API
+		// guarantee), which would read as a fetch that failed.
+		if job.Conclusion == "skipped" {
+			continue
+		}
 
 		// Download logs for each job (returns plain text, 302 redirect to download URL).
 		jobResp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/jobs/%d/logs", owner, repo, job.ID), nil)
 		if err != nil {
-			fmt.Fprintf(&buf, "[failed to fetch logs: %v]\n\n", err)
+			fmt.Fprintf(&buf, "%s %v]\n\n", forge.LogNoteFailedToFetchLogs, err)
 			continue
 		}
 		if jobResp.StatusCode < 200 || jobResp.StatusCode >= 300 {
 			jobResp.Body.Close()
-			fmt.Fprintf(&buf, "[logs unavailable: HTTP %d]\n\n", jobResp.StatusCode)
+			fmt.Fprintf(&buf, "%s HTTP %d]\n\n", forge.LogNoteLogsUnavailable, jobResp.StatusCode)
 			continue
 		}
 		logData, readErr := io.ReadAll(io.LimitReader(jobResp.Body, maxJobLogBytes+1))
 		jobResp.Body.Close()
 		if readErr != nil {
-			fmt.Fprintf(&buf, "[failed to read logs: %v]\n\n", readErr)
+			fmt.Fprintf(&buf, "%s %v]\n\n", forge.LogNoteFailedToReadLogs, readErr)
 			continue
 		}
 		if len(logData) > maxJobLogBytes {
-			fmt.Fprintf(&buf, "%s\n[log truncated: job %d exceeds %d bytes]\n", string(logData[:maxJobLogBytes]), job.ID, maxJobLogBytes)
+			fmt.Fprintf(&buf, "%s\n%s job %d exceeds %d bytes]\n", string(logData[:maxJobLogBytes]), forge.LogNoteLogTruncated, job.ID, maxJobLogBytes)
 			continue
 		}
 		fmt.Fprintf(&buf, "%s\n", string(logData))
@@ -4591,7 +5733,7 @@ func (c *LiveClient) GetWorkflowRunLogs(ctx context.Context, owner, repo string,
 	// The jobs listing is a single page; say so when jobs were left out so
 	// callers do not mistake the snapshot for a complete one.
 	if jobsResult.TotalCount > len(jobsResult.Jobs) {
-		fmt.Fprintf(&buf, "[job list truncated: %d of %d jobs included]\n", len(jobsResult.Jobs), jobsResult.TotalCount)
+		fmt.Fprintf(&buf, "%s %d of %d jobs included]\n", forge.LogNoteJobListTruncated, len(jobsResult.Jobs), jobsResult.TotalCount)
 	}
 	return buf.String(), nil
 }
@@ -4694,12 +5836,30 @@ func (c *LiveClient) GetAppClientID(ctx context.Context, slug string) (string, e
 func (c *LiveClient) GetCollaboratorPermission(ctx context.Context, owner, repo, username string) (string, error) {
 	perm, err := c.fetchCollaboratorPermission(ctx, owner, repo, username)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("get collaborator permission for %s: %w", username, err)
 	}
 	if perm.RoleName == "" {
 		return "", fmt.Errorf("%w: no permission for %s", forge.ErrNotFound, username)
 	}
 	return perm.baseRole(), nil
+}
+
+func (c *LiveClient) GetCollaboratorPermissionDetail(ctx context.Context, owner, repo, username string) (forge.GitHubCollaboratorPermissionDetail, error) {
+	perm, err := c.fetchCollaboratorPermission(ctx, owner, repo, username)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return forge.GitHubCollaboratorPermissionDetail{}, fmt.Errorf("%w: collaborator %s", forge.ErrNotFound, username)
+		}
+		return forge.GitHubCollaboratorPermissionDetail{}, fmt.Errorf("get collaborator permission for %s: %w", username, err)
+	}
+	if perm.Permission == "" {
+		return forge.GitHubCollaboratorPermissionDetail{}, fmt.Errorf("decode collaborator permission for %s: missing permission field", username)
+	}
+	return forge.GitHubCollaboratorPermissionDetail{
+		RoleName:   perm.RoleName,
+		Permission: perm.Permission,
+	}, nil
 }
 
 // fetchCollaboratorPermission returns the decoded collaborator permission
@@ -4709,7 +5869,7 @@ func (c *LiveClient) fetchCollaboratorPermission(ctx context.Context, owner, rep
 		url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(username))
 	resp, err := c.get(ctx, path)
 	if err != nil {
-		return collaboratorPermission{}, fmt.Errorf("get collaborator permission for %s: %w", username, err)
+		return collaboratorPermission{}, err
 	}
 	var perm collaboratorPermission
 	if err := decodeJSON(resp, &perm); err != nil {
@@ -4796,7 +5956,7 @@ func (c *LiveClient) AddCollaborator(ctx context.Context, owner, repo, username,
 	resp.Body.Close()
 	// 201 means GitHub sent an invitation; access starts only once it is accepted.
 	if resp.StatusCode == http.StatusCreated {
-		return fmt.Errorf("add collaborator %s: invitation pending, access not granted", username)
+		return fmt.Errorf("add collaborator %s: %w, access not granted", username, ErrInvitationPending)
 	}
 	return nil
 }
@@ -4962,6 +6122,27 @@ func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo
 		resp, err := c.get(ctx, path)
 		if err != nil {
 			var apiErr *APIError
+			if page == 1 && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
+				// GitHub returns 422 for personal repositories, which cannot
+				// inherit organization variables. Verify ownership before
+				// treating this as empty: an organization error must not hide
+				// inherited credentials from the caller's safety checks.
+				var metadata struct {
+					Owner struct {
+						Login string `json:"login"`
+						Type  string `json:"type"`
+					} `json:"owner"`
+				}
+				ownerResp, ownerErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
+				if ownerErr == nil {
+					ownerErr = decodeJSON(ownerResp, &metadata)
+				}
+				if ownerErr != nil {
+					err = errors.Join(err, fmt.Errorf("verify repository owner: %w", ownerErr))
+				} else if metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner) {
+					return nil, nil
+				}
+			}
 			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && !IsRateLimitError(err) {
 				return nil, fmt.Errorf("list inherited repo variables page %d: %w: %w", page, forge.ErrForbidden, err)
 			}

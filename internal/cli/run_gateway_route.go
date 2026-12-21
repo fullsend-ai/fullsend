@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/inference/actionsoidc"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 	"github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/security"
@@ -216,6 +216,12 @@ type gatewayProviderHandle struct {
 	// sandboxUp is set once the sandbox is Ready: from then a refresh also
 	// re-seeds the runtime's token file.
 	sandboxUp *atomic.Bool
+	// refreshMu is held for the whole of a refresh (refreshGatewayProvider)
+	// and of a retried hand-off, from the readiness check to the end of the
+	// hand-off. A sandbox replacement takes it before deleting the sandbox,
+	// so nothing is still reading the old sandbox when it goes (#10474).
+	// Nil in tests that build a handle by hand.
+	refreshMu *sync.Mutex
 	// state is the refresher's progress, shared across restarts.
 	state *gatewayRefreshState
 }
@@ -264,6 +270,7 @@ func startGatewayRoute(ctx context.Context, plan *gatewayRoutePlan, sandboxName 
 		expiresAt:   a.ExpiresAt,
 		runDeadline: runDeadline,
 		sandboxUp:   &atomic.Bool{},
+		refreshMu:   &sync.Mutex{},
 		state:       &gatewayRefreshState{issuedAt: a.IssuedAt, expiresAt: a.ExpiresAt, heldExpiresAt: a.ExpiresAt},
 	}, nil
 }
@@ -360,6 +367,7 @@ func startGatewayAPIKeyRoute(ctx context.Context, plan *gatewayRoutePlan, sandbo
 		apiKey:    true,
 		expiresAt: expiresAt,
 		sandboxUp: &atomic.Bool{},
+		refreshMu: &sync.Mutex{},
 		state:     &gatewayRefreshState{expiresAt: expiresAt, heldExpiresAt: expiresAt},
 	}, nil
 }
@@ -556,6 +564,9 @@ func handOffGateway(ctx context.Context, h gatewayProviderHandle, previous strin
 // a *gatewayBaselineError; a failed hand-off returns the new iat and exp
 // with a *gatewayReseedError and the placeholder the agent still holds.
 func refreshGatewayProvider(ctx context.Context, h gatewayProviderHandle, placeholder string, printer *ui.Printer) (time.Time, time.Time, string, error) {
+	// A sandbox replacement waits for this refresh to finish, and a refresh
+	// that starts during one waits for the new sandbox.
+	defer lockRefresh(h.refreshMu)()
 	reseed := h.sandboxReady()
 	if reseed && placeholder == "" {
 		baseCtx, cancel := context.WithTimeout(ctx, gatewayFetchTimeout)
@@ -620,7 +631,7 @@ func runGatewayRefresh(ctx context.Context, h gatewayProviderHandle, printer *ui
 	var warnedHeldExpiry time.Time
 	for {
 		now := wallNowFn()
-		delay, fits := gatewayRefreshDelay(st.issuedAt.Round(0), st.expiresAt.Round(0), now, rand.Float64())
+		delay, fits := gatewayRefreshDelay(st.issuedAt.Round(0), st.expiresAt.Round(0), now, randutil.Float64())
 		refreshAt := now.Add(delay)
 		if st.handOffPending && delay > gatewayRefreshBackoff {
 			if !waitWallClock(ctx, gatewayRefreshBackoff, now.Add(gatewayRefreshBackoff)) {
@@ -630,13 +641,16 @@ func runGatewayRefresh(ctx context.Context, h gatewayProviderHandle, printer *ui
 			// settle cannot hold the rotation past the provider's exp. A
 			// host that slept through the wait may already be past it:
 			// go round and rotate.
+			unlock := lockRefresh(h.refreshMu)
 			retryFor := refreshAt.Sub(wallNowFn())
 			if retryFor <= 0 {
+				unlock()
 				continue
 			}
 			retryCtx, cancel := context.WithTimeout(ctx, retryFor)
 			held, err := handOffGateway(retryCtx, h, st.placeholder, printer)
 			cancel()
+			unlock()
 			if err != nil {
 				if ctx.Err() != nil {
 					return

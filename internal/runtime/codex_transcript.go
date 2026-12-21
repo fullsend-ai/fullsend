@@ -37,7 +37,8 @@ import (
 //
 // ClearIterationArtifacts empties the sessions directory between iterations,
 // so in practice this finds the current run's rollout.
-func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir string) error {
+func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progressVerbosity string) error {
+	rep := newTranscriptReport(agentLabel, progressVerbosity)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating output dir: %w", err)
 	}
@@ -55,9 +56,10 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 	if err != nil {
 		return fmt.Errorf("finding transcripts: %w", err)
 	}
+	defer rep.end()
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
-		fmt.Fprintf(os.Stderr, "  [%s] No transcripts found\n", agentLabel)
+		rep.noneFound("No transcripts found")
 		return nil
 	}
 	// `find` prints directory order; a child's <seq> follows the rollout
@@ -80,35 +82,40 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 		// above already skips symlinks — a symlink is -type l — so a link to
 		// /sandbox/workspace/.env is not listed in the first place.)
 		if err := codexValidSessionPath(r.codexSessionsDir(), remotePath); err != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Skipping %s: %v\n", agentLabel, sanitizeOutput(remotePath), err)
+			rep.skip("Skipping %s: %v", sanitizeOutput(remotePath), err)
 			continue
 		}
 		localName := fmt.Sprintf("%s-%s", agentLabel, filepath.Base(remotePath))
 		// A name this extraction already saved is never truncated or removed
-		// for a later rollout, whichever of the two was listed first. The
-		// download lands at outputDir/<basename> before the rename, so that
-		// name counts too.
+		// for a later rollout, whichever of the two was listed first. The bare
+		// remote basename counts too, so a rollout named like a saved
+		// transcript is never staged beside it.
 		if saved[localName] || saved[filepath.Base(remotePath)] {
-			fmt.Fprintf(os.Stderr, "  [%s] Skipping %s: already saved\n", agentLabel, localName)
+			rep.skip("Skipping %s: already saved", localName)
 			continue
 		}
 		f, createErr := root.Create(localName)
 		if createErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Skipping (path rejected): %s: %v\n", agentLabel, localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 			continue
 		}
 		f.Close()
 		localPath := filepath.Join(outputDir, localName)
 		os.Remove(localPath)
 
-		// Downloaded, validated and redacted at a staging name, then renamed
-		// into place: a crash between the download and the rewrite would
-		// otherwise leave raw tool output sitting at the path the artifact
-		// collector picks up.
-		stagePath := localPath + ".fullsend-staging"
+		// Downloaded, validated and redacted at a dot-prefixed staging name,
+		// then renamed into place: a crash between the download and the
+		// rewrite would otherwise leave raw tool output sitting at the path
+		// the artifact collector picks up. The runner's sweep
+		// (SweepDownloadLeftovers) removes a staging file such a crash left.
+		// The download itself goes through a temporary directory
+		// (downloadSingleRegularFile), so a directory at the remote path
+		// unpacks there, never into outputDir; a failed download leaves
+		// nothing at stagePath.
+		stagePath := filepath.Join(filepath.Dir(localPath), "."+filepath.Base(localPath)+".fullsend-staging")
 		os.Remove(stagePath)
-		if dlErr := sandbox.DownloadFile(sandboxName, remotePath, stagePath); dlErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Failed to copy transcript: %v\n", agentLabel, dlErr)
+		if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, stagePath, nil); dlErr != nil {
+			rep.skip("Failed to copy transcript: %v", dlErr)
 			os.Remove(stagePath)
 			continue
 		}
@@ -116,7 +123,7 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 		// ending in .jsonl proves nothing: anything that is not a codex
 		// rollout is dropped rather than shipped as this run's transcript.
 		if err := codexIsRolloutFile(stagePath); err != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Discarded %s: %v\n", agentLabel, localName, err)
+			rep.skip("Discarded %s: %v", localName, err)
 			os.Remove(stagePath)
 			continue
 		}
@@ -133,13 +140,13 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 			}
 			childName := codexChildTranscriptName(agentLabel, children+1, role)
 			if saved[childName] {
-				fmt.Fprintf(os.Stderr, "  [%s] Skipping %s: already saved\n", agentLabel, childName)
+				rep.skip("Skipping %s: already saved", childName)
 				os.Remove(stagePath)
 				continue
 			}
 			cf, createErr := root.Create(childName)
 			if createErr != nil {
-				fmt.Fprintf(os.Stderr, "  [%s] Skipping (path rejected): %s: %v\n", agentLabel, childName, createErr)
+				rep.skip("Skipping (path rejected): %s: %v", childName, createErr)
 				os.Remove(stagePath)
 				continue
 			}
@@ -153,13 +160,12 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 		// is uploaded as a run artifact, so it gets the same pattern redaction
 		// (codex_redact.go).
 		if redErr := codexRedactFile(stagePath); redErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Discarded %s: could not redact it: %v\n",
-				agentLabel, localName, redErr)
+			rep.skip("Discarded %s: could not redact it: %v", localName, redErr)
 			os.Remove(stagePath)
 			continue
 		}
 		if mvErr := os.Rename(stagePath, localPath); mvErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Discarded %s: %v\n", agentLabel, localName, mvErr)
+			rep.skip("Discarded %s: %v", localName, mvErr)
 			os.Remove(stagePath)
 			continue
 		}
@@ -167,7 +173,7 @@ func (r CodexRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir stri
 			children++
 		}
 		saved[localName] = true
-		fmt.Fprintf(os.Stderr, "  [%s] Saved transcript: %s\n", agentLabel, localName)
+		rep.saved("Saved transcript: %s", localName)
 	}
 	return nil
 }
@@ -184,16 +190,7 @@ func (r CodexRuntime) ExtractDebugLog(sandboxName, localPath, debug string) erro
 	if debug == "" {
 		return nil
 	}
-	if err := sandbox.DownloadFile(sandboxName, r.WorkspaceDir()+"/"+codexDebugLogFile, localPath); err != nil {
-		return err
-	}
-	if err := codexRedactTextFile(localPath); err != nil {
-		// Better no debug log than an unredacted one: it is a convenience
-		// artifact, and the run does not depend on it.
-		os.Remove(localPath)
-		return fmt.Errorf("redacting %s: %w", codexDebugLogFile, err)
-	}
-	return nil
+	return downloadRedactedDebugLog(sandboxName, r.WorkspaceDir()+"/"+codexDebugLogFile, localPath)
 }
 
 // codexValidSessionPath reports whether a path `find` returned is safe to

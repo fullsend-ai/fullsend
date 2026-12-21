@@ -114,7 +114,7 @@ func TestSetManifestValue_AllScopesPreserveContent(t *testing.T) {
 	assert.Equal(t, "claude", m.GitHub.Repos[0].Config.ExplicitRuntime())
 	assert.Equal(t, "v1.0.0", m.GitHub.Repos[0].FullsendRef)
 	assert.Equal(t, "acme-set", m.GitHub.Repos[1].AppSet)
-	assert.Equal(t, InferenceAuthOpenAIAPIKey, m.GitHub.Repos[2].Inference.Auth)
+	assert.Equal(t, InferenceAuthOpenAIAPIKey, string(m.GitHub.Repos[2].Inference.Auth))
 	roles, ok := m.GitLab.Repos[0].Config.ExplicitRoles()
 	assert.True(t, ok)
 	assert.Equal(t, []string{"triage", "coder"}, roles)
@@ -326,7 +326,7 @@ func TestSetManifestValue_CreatesManifestAndParents(t *testing.T) {
 	empty := writeSetManifest(t, "")
 	_, err = SetManifestValue(empty, "defaults.inference.auth", "vertex-wif")
 	require.NoError(t, err)
-	assert.Equal(t, InferenceAuthVertexWIF, loadSetManifest(t, empty).Defaults.Inference.Auth)
+	assert.Equal(t, InferenceAuthVertexWIF, string(loadSetManifest(t, empty).Defaults.Inference.Auth))
 
 	// A null parent value is replaced by a mapping.
 	nullParent := writeSetManifest(t, "version: 1\ndefaults:\n  config:\n")
@@ -341,7 +341,7 @@ func TestSetManifestValue_CreatesManifestAndParents(t *testing.T) {
 	_, err = SetManifestValue(flow, "defaults.signoff", "true")
 	require.NoError(t, err)
 	m := loadSetManifest(t, flow)
-	assert.Equal(t, InferenceAuthOpenAIAPIKey, m.Defaults.Inference.Auth)
+	assert.Equal(t, InferenceAuthOpenAIAPIKey, string(m.Defaults.Inference.Auth))
 	require.NotNil(t, m.Defaults.Signoff)
 	assert.True(t, *m.Defaults.Signoff)
 }
@@ -513,7 +513,7 @@ func TestSetManifestValue_MigratedSetDefaultKeys(t *testing.T) {
 	assert.Equal(t, "https://example.com/preset.yaml", m.Defaults.ConfigBase.Source)
 	assert.Equal(t, hash, m.Defaults.ConfigBase.SHA256)
 	assert.Equal(t, MintModePrivate, m.GitHub.MintMode)
-	assert.Equal(t, InferenceAuthOpenAIWIF, m.GitHub.Inference.Auth)
+	assert.Equal(t, InferenceAuthOpenAIWIF, string(m.GitHub.Inference.Auth))
 	assert.Equal(t, "https://gitlab.example.com", m.GitLab.URL)
 
 	for _, bad := range []struct{ path, value string }{
@@ -660,6 +660,31 @@ func TestSetManifestValue_UnsetMissingFileRejectsMissingEntryPath(t *testing.T) 
 		assert.False(t, changed, p)
 		assert.NoFileExists(t, path)
 	}
+}
+
+func TestSetManifestValue_ControlRunnerVariables(t *testing.T) {
+	const base = "version: 1\ngitlab:\n  url: https://gitlab.example.com\n  repos: []\n"
+	path := writeSetManifest(t, base)
+	changed, err := SetManifestValue(path, "gitlab.control_runner_variables", `{"KUBERNETES_CPU_REQUEST": 0.5, "KUBERNETES_MEMORY_LIMIT": "1Gi"}`)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	m := loadSetManifest(t, path)
+	assert.Equal(t, map[string]string{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}, m.GitLab.ControlRunnerVariables)
+
+	// A single variable can be set by name.
+	_, err = SetManifestValue(path, `gitlab.control_runner_variables["KUBERNETES_CPU_LIMIT"]`, "1")
+	require.NoError(t, err)
+	m = loadSetManifest(t, path)
+	assert.Equal(t, "1", m.GitLab.ControlRunnerVariables["KUBERNETES_CPU_LIMIT"])
+
+	// A variable the control job templates already set is rejected and the
+	// file is left unchanged.
+	before := readFile(t, path)
+	changed, err = SetManifestValue(path, `gitlab.control_runner_variables["FULLSEND_POLL_MODE"]`, "slash")
+	require.Error(t, err)
+	assert.False(t, changed)
+	assert.Contains(t, err.Error(), "would override the FULLSEND_POLL_MODE variable")
+	assert.Equal(t, before, readFile(t, path))
 }
 
 func TestSetManifestValue_RunnerTagsRejectEmptyElements(t *testing.T) {
@@ -840,10 +865,13 @@ func TestSetManifestValue_WrongForgeFieldsRejectedWhateverTheValue(t *testing.T)
 	}{
 		{"github empty runner tags", "github.agent_runner_tags", "[]", "GitLab-only"},
 		{"github empty control tags", "github.control_runner_tags", "[]", "GitLab-only"},
+		{"github control variables", "github.control_runner_variables", `{"KUBERNETES_CPU_REQUEST": "1"}`, "GitLab-only"},
 		{"gitlab empty mint_url", "gitlab.mint_url", "", "GitHub-only"},
 		{"gitlab empty mint_mode", "gitlab.mint_mode", "", "GitHub-only"},
 		{"gitlab empty app_set", "gitlab.app_set", "", "GitHub-only"},
+		{"gitlab fullsend_repo", "gitlab.fullsend_repo", "myorg/fullsend-fork", "GitHub-only"},
 		{"gitlab entry empty app_set", `gitlab.repos["group/project"].app_set`, "", "only supported for GitHub repos"},
+		{"gitlab entry fullsend_repo", `gitlab.repos["group/project"].fullsend_repo`, "myorg/fullsend-fork", "only supported for GitHub repos"},
 		{"gitlab entry empty mint_url", `gitlab.repos["group/project"].mint_url`, "", "only supported for GitHub repos"},
 		{"gitlab object empty mint_url", "gitlab", `{"url": "https://gitlab.example.com", "mint_url": ""}`, "gitlab.mint_url"},
 		{"github object empty runner tags", "github", `{"agent_runner_tags": []}`, "github.agent_runner_tags"},

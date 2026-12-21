@@ -188,7 +188,7 @@ func CheckManagedSafetyGate(current PerRepoConfigReader, candidate PerRepoConfig
 			if IsAgentExplicitlyDisabled(candidateAgents, name) {
 				continue
 			}
-		} else if !isBuiltinAgentName(name) {
+		} else if !IsBuiltinAgentName(name) {
 			// A custom (source-declared, non-built-in) agent that is
 			// entirely absent from the candidate was removed, not
 			// re-enabled. Built-in agents keep resolving through the
@@ -206,17 +206,7 @@ func CheckManagedSafetyGate(current PerRepoConfigReader, candidate PerRepoConfig
 		})
 	}
 
-	currentTracking := current.IssueTracking()
-	candidateTracking := candidate.IssueTracking()
-	if trackingWidened(currentTracking, candidateTracking) {
-		if local == nil || local.Tracker == nil {
-			out = append(out, SafetyRelaxation{
-				Key:       trackingSafetyKey(currentTracking, candidateTracking),
-				Current:   formatTrackingTargets(currentTracking),
-				Candidate: formatTrackingTargets(candidateTracking),
-			})
-		}
-	}
+	out = append(out, connectionTargetRelaxations(current, candidate, local)...)
 
 	currentGW := current.ConfigInferenceGateway().Trimmed()
 	candidateGW := candidate.ConfigInferenceGateway().Trimmed()
@@ -245,7 +235,110 @@ func CheckManagedSafetyGate(current PerRepoConfigReader, candidate PerRepoConfig
 			Candidate: formatUnset(candidateGW.Audience),
 		})
 	}
+	out = append(out, artifactsRelaxations(current, candidate, local)...)
+	out = append(out, progressRelaxations(current, candidate, local)...)
 	return out
+}
+
+// connectionTargetRelaxations reports each effective connection whose
+// work-item creation policy (allowed_targets) the candidate widens without
+// declaring it locally. Both configurations are resolved into the canonical
+// entity-source model, so legacy tracker settings (translated in memory to
+// the provider-named connection) and explicit connections are compared the
+// same way. A grant is compared only with the current grants of the
+// connection of the same name, kind, and endpoint: a policy is never carried
+// over to a connection on a different host because the provider kind
+// matches. A configuration that does not resolve fails closed: an
+// unresolvable current configuration grants nothing, and an unresolvable
+// candidate is reported.
+func connectionTargetRelaxations(current PerRepoConfigReader, candidate PerRepoConfigWriter, local *perRepoConfig) []SafetyRelaxation {
+	curConns := map[string]ResolvedConnection{}
+	curState := "unresolvable entity-source configuration"
+	if curEC, err := ResolveEntityConfig(current, nil); err == nil {
+		curConns = curEC.Connections
+		curState = "resolved"
+	}
+	candEC, err := ResolveEntityConfig(candidate, nil)
+	if err != nil {
+		// The resolution error may echo a rejected endpoint, so it is not
+		// copied into the report.
+		return []SafetyRelaxation{{Key: "connections", Current: curState, Candidate: "unresolvable entity-source configuration"}}
+	}
+	var out []SafetyRelaxation
+	for _, name := range sortedKeys(candEC.Connections) {
+		cand := candEC.Connections[name]
+		if cand.grants().empty() {
+			continue
+		}
+		cur, ok := curConns[name]
+		sameIdentity := ok && cur.Kind == cand.Kind && sameConnectionEndpoint(cur, cand)
+		if sameIdentity && !grantsWidened(cur.grants(), cand.grants()) {
+			continue
+		}
+		key := "connections." + name + ".allowed_targets"
+		declared := false
+		if cand.Origin == EntryTranslated {
+			key = "tracker." + name + ".allowed_targets"
+			declared = local != nil && local.Tracker != nil
+		} else if local != nil {
+			// A more specific layer replaces a whole connections entry,
+			// so a local entry declares its endpoint and policy.
+			_, declared = local.Connections[name]
+		}
+		if declared {
+			continue
+		}
+		curText := "unset"
+		if ok {
+			curText = formatConnectionTargets(cur)
+		}
+		out = append(out, SafetyRelaxation{Key: key, Current: curText, Candidate: formatConnectionTargets(cand)})
+	}
+	return out
+}
+
+// grants returns the provider-neutral view of c's allowed_targets.
+func (c ResolvedConnection) grants() targetGrants {
+	t := c.AllowedTargets
+	return targetGrants{
+		provider: c.Kind,
+		scopes:   slices.Concat(t.Orgs, t.Groups),
+		targets:  slices.Concat(t.Repos, t.Projects),
+	}
+}
+
+// sameConnectionEndpoint reports whether a and b address the same provider
+// instance: the same base_url and, for Jira, the same API gateway. Only a
+// trailing slash is ignored; any other difference fails closed.
+func sameConnectionEndpoint(a, b ResolvedConnection) bool {
+	norm := func(u string) string { return strings.TrimRight(u, "/") }
+	if norm(a.BaseURL) != norm(b.BaseURL) {
+		return false
+	}
+	if a.Kind == ConnectionKindJira {
+		return norm(a.EffectiveAPIURL()) == norm(b.EffectiveAPIURL())
+	}
+	return true
+}
+
+// formatConnectionTargets renders c's endpoint and the allowed_targets
+// fields its kind uses, for safety reports.
+func formatConnectionTargets(c ResolvedConnection) string {
+	label := c.Kind
+	if c.BaseURL != "" {
+		label += " (" + c.BaseURL + ")"
+	}
+	t := c.AllowedTargets
+	switch c.Kind {
+	case ConnectionKindGitHub:
+		return label + ": orgs=" + formatStringList(t.Orgs) + " repos=" + formatStringList(t.Repos)
+	case ConnectionKindGitLab:
+		return label + ": groups=" + formatStringList(t.Groups) + " repos=" + formatStringList(t.Repos)
+	case ConnectionKindJira:
+		return label + ": projects=" + formatStringList(t.Projects)
+	}
+	return label + ": orgs=" + formatStringList(t.Orgs) + " groups=" + formatStringList(t.Groups) +
+		" repos=" + formatStringList(t.Repos) + " projects=" + formatStringList(t.Projects)
 }
 
 func formatUnset(v string) string {
@@ -318,11 +411,12 @@ func agentEntryPresent(agents []AgentEntry, name string) bool {
 	return false
 }
 
-// isBuiltinAgentName reports whether name is one of the built-in agents
-// fullsend dispatches by name (ValidAgentNames). Built-in agents keep
-// resolving through the agents-repo fallback even without a config entry,
-// so their absence from a candidate's agent list is not a removal.
-func isBuiltinAgentName(name string) bool {
+// IsBuiltinAgentName reports whether name is one of the built-in agents
+// fullsend dispatches by name (ValidAgentNames), whether or not its entry
+// has a source. Built-in agents keep resolving through the agents-repo
+// fallback even without a config entry, so their absence from a
+// candidate's agent list is not a removal.
+func IsBuiltinAgentName(name string) bool {
 	return slices.Contains(ValidAgentNames(), strings.ToLower(name))
 }
 

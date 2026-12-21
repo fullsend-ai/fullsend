@@ -230,12 +230,19 @@ export default defineConfig({
           items: [
             { text: "Overview", link: "/cli/" },
             { text: "fullsend agent", link: "/cli/agent" },
+            { text: "fullsend dispatch", link: "/cli/dispatch" },
             { text: "fullsend github", link: "/cli/github" },
             { text: "fullsend inference", link: "/cli/inference" },
+            { text: "fullsend jira", link: "/cli/jira" },
             { text: "fullsend lint", link: "/cli/lint" },
+            { text: "fullsend lock", link: "/cli/lock" },
             { text: "fullsend mint", link: "/cli/mint" },
+            { text: "fullsend poll", link: "/cli/poll" },
+            { text: "fullsend prepare", link: "/cli/prepare" },
             { text: "fullsend repos", link: "/cli/repos" },
             { text: "fullsend run", link: "/cli/run" },
+            { text: "fullsend journal", link: "/cli/journal" },
+            { text: "fullsend self-update", link: "/cli/self-update" },
           ],
         },
       ],
@@ -279,6 +286,7 @@ export default defineConfig({
             { text: "Fix", link: "/agents/fix" },
             { text: "Retro", link: "/agents/retro" },
             { text: "Prioritize", link: "/agents/prioritize" },
+            { text: "Scribe", link: "/agents/scribe" },
           ],
         },
         {
@@ -293,6 +301,7 @@ export default defineConfig({
             },
             { text: "Using an inference gateway", link: "/guides/user/inference-gateway" },
             { text: "Bugfix Workflow", link: "/guides/user/bugfix-workflow" },
+            { text: "Migrating Agent Labels", link: "/guides/user/migrating-agent-labels" },
             { text: "Issue Commands", link: "/guides/user/issues-commands" },
             {
               text: "Customizing Agents",
@@ -329,7 +338,15 @@ export default defineConfig({
               link: "/guides/user/owners-file-authorization",
             },
             { text: "Running Agents Locally", link: "/guides/user/running-agents-locally" },
+            {
+              text: "Tightening Command Scanning",
+              link: "/guides/user/tightening-command-scanning",
+            },
             { text: "Jira Integration", link: "/guides/user/jira-integration" },
+            {
+              text: "Run Artifacts and Private Data",
+              link: "/guides/user/run-artifacts-and-private-data",
+            },
             { text: "How To Emit Traces", link: "/guides/user/how-to-emit-traces" },
             { text: "Tracing with MLflow", link: "/guides/user/tracing-with-mlflow" },
           ],
@@ -349,6 +366,8 @@ export default defineConfig({
           items: [
             { text: "Config Reference", link: "/reference/config-reference" },
             { text: "Harness Field Reference", link: "/reference/harness-reference" },
+            { text: "Trace Context Reference", link: "/reference/trace-context" },
+            { text: "Platform Compatibility", link: "/reference/platform-compatibility" },
           ],
         },
         {

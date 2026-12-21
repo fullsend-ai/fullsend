@@ -52,8 +52,28 @@ var issueURLRef = regexp.MustCompile(`\$\{GITHUB_ISSUE_URL\}|\$GITHUB_ISSUE_URL(
 const DeprecatedIssueURLWarning = "GITHUB_ISSUE_URL is deprecated; use FULLSEND_WORK_ITEM_URL instead (see #6610); " +
 	"keep GITHUB_ISSUE_URL for harnesses run by the reusable prioritize workflow, which does not export FULLSEND_WORK_ITEM_URL yet"
 
+// Stable diagnostic codes for JSON lint output. They identify the rule,
+// not the current message wording. Keep them lowercase kebab-case.
+const (
+	CodeRunnerEnvDeprecated            = "runner-env-deprecated"
+	CodeSandboxHostFilesCollision      = "sandbox-host-files-collision"
+	CodeAllowedRemoteImplicitFetch     = "allowed-remote-implicit-fetch"
+	CodeForgeDeprecated                = "forge-deprecated"
+	CodeTriggerInvalid                 = "trigger-invalid"
+	CodePreflightCheckPath             = "preflight-check-path"
+	CodePreflightCheckNestedDeprecated = "preflight-check-nested-deprecated"
+	CodeGithubIssueURLDeprecated       = "github-issue-url-deprecated"
+	CodeBlockDropsRuntimeFetch         = "block-drops-runtime-fetch"
+	CodeBlockDropsCIVariableCred       = "block-drops-ci-variable-credential"
+	CodeBlockTriggerIgnored            = "block-trigger-ignored"
+	CodeFieldTypeViolation             = "field-type-violation"
+)
+
 // Diagnostic represents a non-fatal issue found by Lint.
 type Diagnostic struct {
+	// Code identifies the lint rule independently of Message. Empty on
+	// diagnostics constructed only for text-format unit tests.
+	Code     string
 	Severity DiagnosticSeverity
 	Field    string
 	Message  string
@@ -70,12 +90,40 @@ func (d Diagnostic) String() string {
 func (h *Harness) Lint() []Diagnostic {
 	var diags []Diagnostic
 
+	if len(h.blockDroppedFetch) > 0 {
+		diags = append(diags, Diagnostic{
+			Code:     CodeBlockDropsRuntimeFetch,
+			Severity: SeverityWarning,
+			Field:    "harness",
+			Message:  fmt.Sprintf("the agents entry's harness: block leaves out %s, set by a layer below it: like a base: child, a block does not inherit the runtime fetch fields (ADR 0158); set them in the block to keep them (in the config.yaml block when config.base.yaml has one too), or set allow_runtime_fetch: false to drop them on purpose", strings.Join(h.blockDroppedFetch, ", ")),
+		})
+	}
+
+	if h.blockDroppedCIVariableCredential {
+		diags = append(diags, Diagnostic{
+			Code:     CodeBlockDropsCIVariableCred,
+			Severity: SeverityWarning,
+			Field:    "harness",
+			Message:  "the agents entry's harness: block leaves out allow_ci_variable_credential, set by a layer below it: like a base: child, a block does not inherit it; set it in the block to keep it (in the config.yaml block when config.base.yaml has one too), or set it to false there to drop it on purpose",
+		})
+	}
+
+	if h.blockTriggerIgnored != "" {
+		diags = append(diags, Diagnostic{
+			Code:     CodeBlockTriggerIgnored,
+			Severity: SeverityWarning,
+			Field:    "harness.trigger",
+			Message:  fmt.Sprintf("agents entry %q: harness.trigger is not evaluated for a built-in agent until built-in agents are routed by CEL alone (ADR 0162, #2902)", h.blockTriggerIgnored),
+		})
+	}
+
 	if len(h.RunnerEnv) > 0 {
 		msg := "runner_env is deprecated; use env.runner instead (see ADR 0055)"
 		if h.Env != nil && len(h.Env.Runner) > 0 {
 			msg = "runner_env is deprecated and env.runner takes precedence; migrate to env.runner (see ADR 0055)"
 		}
 		diags = append(diags, Diagnostic{
+			Code:     CodeRunnerEnvDeprecated,
 			Severity: SeverityWarning,
 			Field:    "runner_env",
 			Message:  msg,
@@ -89,6 +137,7 @@ func (h *Harness) Lint() []Diagnostic {
 		for _, hf := range h.HostFiles {
 			if hf.Expand && strings.Contains(hf.Dest, ".env.d/") {
 				diags = append(diags, Diagnostic{
+					Code:     CodeSandboxHostFilesCollision,
 					Severity: SeverityWarning,
 					Field:    "env.sandbox",
 					Message:  fmt.Sprintf("env.sandbox coexists with host_files entry %s (dest: %s); env.sandbox values take precedence on key collision", hf.Src, hf.Dest),
@@ -105,6 +154,7 @@ func (h *Harness) Lint() []Diagnostic {
 	// reasons, so only a bare declaration warns.
 	if len(h.AllowedRemoteResources) > 0 && !h.AllowRuntimeFetch && !h.HasURLDirResources() {
 		diags = append(diags, Diagnostic{
+			Code:     CodeAllowedRemoteImplicitFetch,
 			Severity: SeverityWarning,
 			Field:    "allowed_remote_resources",
 			Message:  "allowed_remote_resources is declared without allow_runtime_fetch: true; the runtime fetch service will start for backward compatibility, but this behavior is deprecated — add allow_runtime_fetch: true to the harness to silence this warning",
@@ -113,6 +163,7 @@ func (h *Harness) Lint() []Diagnostic {
 
 	if h.hadForgeBeforeResolve {
 		diags = append(diags, Diagnostic{
+			Code:     CodeForgeDeprecated,
 			Severity: SeverityWarning,
 			Field:    "forge",
 			Message:  "forge is deprecated; use overlays with CEL when expressions instead (see ADR 0088)",
@@ -122,6 +173,7 @@ func (h *Harness) Lint() []Diagnostic {
 	if strings.TrimSpace(h.Trigger) != "" {
 		if err := ValidateTriggerExpression(h.Trigger); err != nil {
 			diags = append(diags, Diagnostic{
+				Code:     CodeTriggerInvalid,
 				Severity: SeverityError,
 				Field:    "trigger",
 				Message:  err.Error(),
@@ -129,15 +181,45 @@ func (h *Harness) Lint() []Diagnostic {
 		}
 	}
 
+	if d := lintPreflightCheckCommand("preflight_check", h.PreflightCheck); d != nil {
+		diags = append(diags, *d)
+	}
+
+	// The nested validation_loop.preflight_check is deprecated in favor of
+	// the top-level preflight_check (ADR 0129 Decision 3): the top-level
+	// field runs before pre_script, sandbox creation, and the validation
+	// loop, so it gates everything the nested check gates. The warning
+	// ships with this change because the replacement field ships with it;
+	// removing the nested field entirely stays behind a separately decided
+	// schema-version gate (ADR 0127), so like the runner_env/forge
+	// deprecations above this is a non-fatal warning.
 	if h.ValidationLoop != nil {
+		if strings.TrimSpace(h.ValidationLoop.PreflightCheck) != "" {
+			diags = append(diags, Diagnostic{
+				Code:     CodePreflightCheckNestedDeprecated,
+				Severity: SeverityWarning,
+				Field:    "validation_loop.preflight_check",
+				Message:  "validation_loop.preflight_check is deprecated; use the top-level preflight_check instead and keep the nested check in place until every pinned consumer runs a CLI that executes the top-level field (see ADR 0129)",
+			})
+		}
 		if d := lintPreflightCheckCommand("validation_loop.preflight_check", h.ValidationLoop.PreflightCheck); d != nil {
 			diags = append(diags, *d)
 		}
 	}
 
 	diags = append(diags, h.lintDeprecatedIssueURL()...)
+	diags = append(diags, h.lintFieldTypes()...)
 
 	return diags
+}
+
+// PreflightCheckDiagnostic returns the preflight_check path-shape
+// diagnostic for value under the given field label, or nil when value is
+// not path-shaped. Lint() applies it to the declared value; fullsend run
+// also applies it to the ${VAR}-expanded command, which Lint() never sees
+// (#8747). Both share this helper so the heuristic and message stay in sync.
+func PreflightCheckDiagnostic(field, value string) *Diagnostic {
+	return lintPreflightCheckCommand(field, value)
 }
 
 // lintPreflightCheckCommand returns an error-level diagnostic when value, a
@@ -156,6 +238,7 @@ func lintPreflightCheckCommand(field, value string) *Diagnostic {
 		return nil
 	}
 	return &Diagnostic{
+		Code:     CodePreflightCheckPath,
 		Severity: SeverityError,
 		Field:    field,
 		Message:  fmt.Sprintf("value %q looks like a script path; %s runs verbatim as `sh -c` on the host and is never fetched or resolved like pre_script/post_script — if a fetched harness script was intended, use pre_script; otherwise inline the command (e.g. python3 -c 'import jsonschema')", pc, field),
@@ -204,6 +287,7 @@ func (h *Harness) scanDeprecatedIssueURL() []Diagnostic {
 	checkEnv := func(m map[string]string, field string) {
 		for _, k := range deprecatedIssueURLKeys(m) {
 			diags = append(diags, Diagnostic{
+				Code:     CodeGithubIssueURLDeprecated,
 				Severity: SeverityWarning,
 				Field:    field,
 				Message:  fmt.Sprintf("%s (entry %q)", DeprecatedIssueURLWarning, k),
@@ -220,6 +304,7 @@ func (h *Harness) scanDeprecatedIssueURL() []Diagnostic {
 				field = fmt.Sprintf("%s.host_files[%d].src", prefix, i)
 			}
 			diags = append(diags, Diagnostic{
+				Code:     CodeGithubIssueURLDeprecated,
 				Severity: SeverityWarning,
 				Field:    field,
 				Message:  DeprecatedIssueURLWarning,

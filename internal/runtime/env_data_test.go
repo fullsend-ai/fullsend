@@ -17,7 +17,7 @@ import (
 var (
 	piEnvLoad       = envDataLoad(sandbox.SandboxWorkspace+"/.env", piBinaryVar, piNodeVar, piHookPythonEnv, piHookPathEnv, piChildBinEnv, piChildNodeEnv)
 	codexEnvLoad    = envDataLoad(sandbox.SandboxWorkspace+"/.env", codexBinaryVar, codexNodeVar, codexPathVar)
-	openCodeEnvLoad = envDataLoad(sandbox.SandboxWorkspace+"/.env", openCodeEnvDataDrop...)
+	openCodeEnvLoad = envDataLoad(sandbox.SandboxWorkspace+"/.env", openCodeLaunchEnvDataDrop...)
 )
 
 // envDataFixture is a temporary workspace with a .env, an .env.d directory
@@ -54,7 +54,7 @@ func (f envDataFixture) load(t *testing.T, tail string, extraDrop ...string) (st
 // added to the launch environment; a PATH in extraEnv replaces the default.
 func (f envDataFixture) loadIn(t *testing.T, dir string, extraEnv []string, tail string, extraDrop ...string) (string, string, error) {
 	t.Helper()
-	cmd := exec.Command("/bin/sh", "-c", envDataTrustedPin()+" && "+envDataLoadWith(f.envFile, envDataControlLines(f.ws), extraDrop)+" && "+tail)
+	cmd := exec.Command("/bin/sh", "-c", envDataTrustedPin(true)+" && "+envDataLoadWith(f.envFile, envDataControlLines(f.ws), extraDrop)+" && "+tail)
 	cmd.Dir = dir
 	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "HOME=/home/agent"}, extraEnv...)
 	var stdout, stderr strings.Builder
@@ -368,6 +368,32 @@ func TestEnvDataLoad_DropsShellStartupVariables(t *testing.T) {
 	assert.NoFileExists(t, marker, "a bash child must not run the .env BASH_ENV file")
 }
 
+// Debug switches that print credentials or request headers to stderr are
+// never taken from .env, an .env.d file or iteration.env; only the exact
+// names are dropped.
+func TestEnvDataLoad_DropsCredentialDebugSwitches(t *testing.T) {
+	names := []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"}
+	content := "export GOOGLE_SDK_NODE_LOGGING=*\nexport NODE_DEBUG=http,https,tls\nBUN_CONFIG_VERBOSE_FETCH=curl\nexport BUN_CONFIG_VERBOSE_FETCH\n"
+	for _, rel := range []string{".env", ".env.d/debug.env", ".fullsend/iteration.env"} {
+		f := newEnvDataFixture(t)
+		env := strings.Join(envDataControlLines(f.ws), "\n") + "\nexport KEEP=1\nexport NODE_DEBUGX=1\n"
+		if rel == ".env" {
+			env = content + env
+		} else {
+			f.write(t, rel, content)
+		}
+		f.write(t, ".env", env)
+		got, stderr := f.envOf(t)
+		assert.Equal(t, "1", got["KEEP"], rel)
+		assert.Equal(t, "1", got["NODE_DEBUGX"], "%s: only the exact name is dropped", rel)
+		for _, n := range names {
+			_, ok := got[n]
+			assert.False(t, ok, "%s from %s reaches the CLI", n, rel)
+			assert.Contains(t, stderr, n+" is not taken from .env", "%s from %s", n, rel)
+		}
+	}
+}
+
 // The dropped names stay dropped wherever the assignment comes from: an
 // .env.d file, iteration.env, or a plain assignment exported by a separate
 // `export NAME` line.
@@ -505,6 +531,9 @@ func TestEnvDataLoad_IgnoresPlantedModules(t *testing.T) {
 // The loader's python3 comes from the system default PATH when it has one,
 // not from a directory early on the launch PATH.
 func TestEnvDataLoad_PinsPythonFromDefaultPath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("env_data.go gates its writable-ancestor filter on `test -O /`; as root the trusted PATH degenerates and the planted launch-PATH python3 would be pinned")
+	}
 	if err := exec.Command("/bin/sh", "-c", "command -p -v python3").Run(); err != nil {
 		t.Skip("no python3 on the default PATH")
 	}
@@ -668,20 +697,25 @@ func TestEnvDataPin_TrustedPathIsPhysicalAndIsolated(t *testing.T) {
 // only the shared names: the probe shell pins nothing read-only (#8574).
 // With no CLI pin in front, the probe records the trusted PATH itself.
 func TestEnvDataLoad_ProbeFragment(t *testing.T) {
-	assert.Equal(t, envDataTrustedPin()+" && "+envDataLoad("/sandbox/workspace/.env"), EnvDataLoad("/sandbox/workspace/.env"))
-	assert.Equal(t, 1, strings.Count(EnvDataLoad("/sandbox/workspace/.env"), "readonly "+envDataTrustedPathVar+"="))
+	for _, hooks := range []bool{true, false} {
+		assert.Equal(t, envDataTrustedPin(hooks)+" && "+envDataLoad("/sandbox/workspace/.env"), EnvDataLoad("/sandbox/workspace/.env", hooks))
+		assert.Equal(t, 1, strings.Count(EnvDataLoad("/sandbox/workspace/.env", hooks), "readonly "+envDataTrustedPathVar+"="))
+	}
 }
 
-// As root nothing is protected, so the trusted PATH keeps the launch PATH
-// but still leaves out relative and empty entries, which the hook adapters
-// refuse. A `test` function makes the launch look like root.
-func TestEnvDataTrustedPath_RootDropsRelativeEntries(t *testing.T) {
-	root := `test() { if [ "$1" = -O ] && [ "$2" = / ]; then return 0; fi; command test "$@"; }; `
-	cmd := exec.Command("/bin/sh", "-c", root+envDataTrustedPath()+` && printf '%s' "$`+envDataTrustedPathVar+`"`)
+// With sandbox hooks off and a launch user that owns /, nothing is
+// protected, so the trusted PATH keeps the launch PATH, says so on stderr,
+// and still leaves out relative and empty entries. A `test` function makes
+// the launch user look like the owner of / (ownerOfRootShell).
+func TestEnvDataTrustedPath_HooksOffOwnerOfRootDropsRelativeEntries(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", ownerOfRootShell+envDataTrustedPath(false)+` && printf '%s|%s' "$`+envDataTrustedPathVar+`" "$`+envDataUnprotectedVar+`"`)
 	cmd.Env = []string{"PATH=.::/usr/bin:bin:/nonexistent-fullsend:/bin:"}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	require.NoError(t, err)
-	assert.Equal(t, "/usr/bin:/bin", string(out))
+	assert.Equal(t, "/usr/bin:/bin|1", string(out))
+	assert.Contains(t, stderr.String(), envDataUnprotectedMessage)
 }
 
 // The fragment pins python3 before reading .env and runs it isolated. The
@@ -695,7 +729,7 @@ func TestEnvDataLoad_Shape(t *testing.T) {
 	assert.NotContains(t, frag, "readonly "+envDataReadlinkVar+"=")
 	assert.Contains(t, frag, `"$`+envDataPythonVar+`" -I -S -c `)
 	assert.Contains(t, frag, `eval "$`+envDataExportsVar+`" && unset `+envDataExportsVar)
-	assert.Contains(t, frag, "'LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHON* BASH_ENV ENV IFS "+envDataPythonVar+" "+envDataExportsVar+" "+envDataTrustedPathVar+" "+envDataReadlinkVar+" FULLSEND_X_BIN'")
+	assert.Contains(t, frag, "'LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHON* BASH_ENV ENV IFS GOOGLE_SDK_NODE_LOGGING NODE_DEBUG BUN_CONFIG_VERBOSE_FETCH "+envDataPythonVar+" "+envDataExportsVar+" "+envDataTrustedPathVar+" "+envDataReadlinkVar+" "+envDataUnprotectedVar+" FULLSEND_X_BIN'")
 	assert.NotContains(t, frag, ". /sandbox/workspace/.env")
 	assert.NotContains(t, frag, "  ", "the launch commands are checked for double spaces")
 	for _, line := range EnvDataControlLines() {

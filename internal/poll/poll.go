@@ -27,11 +27,13 @@ type Poller struct {
 	dispatches        []Dispatch
 	warnedNoHMAC      bool
 	slashCommandsOnly bool
-	labelBase         LabelState       // LabelState snapshot the current cycle's label delta derives from
-	discoveryErrs     []error          // label-event lookup failures of the current discovery, reported by Run after state is persisted
-	unresolvedLabels  LabelState       // label additions whose occurrence lookup failed during discovery; their concurrently recorded presence is removed at persist
-	issueOpenCutoff   time.Time        // events discovery emits only issue opens created after this instant (the installation boundary); zero disables recovery
-	now               func() time.Time // clock for webhook freshness checks; nil uses time.Now
+	labelBase         LabelState                // LabelState snapshot the current cycle's label delta derives from
+	discoveryErrs     []error                   // label-event lookup failures of the current discovery, reported by Run after state is persisted
+	unresolvedLabels  LabelState                // label additions whose occurrence lookup failed during discovery; their concurrently recorded presence is removed at persist
+	issueOpenCutoff   time.Time                 // events discovery emits only issue opens created after this instant (the installation boundary); zero disables recovery
+	now               func() time.Time          // clock for webhook freshness checks; nil uses time.Now
+	newAgentRuns      map[string]agentRunRecord // agent pipelines dispatched since the last agentRunDeltas call
+	knownAgentRuns    map[string]agentRunRecord // the mode's agent-run records as readDedupState loaded them
 }
 
 // New creates a Poller for the given project.
@@ -77,6 +79,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 
 	p.slashCommandsOnly = p.opts.Mode == "slash"
+	p.newAgentRuns = nil
+	p.knownAgentRuns = nil
 	switch p.opts.Mode {
 	case "slash":
 		log.Printf("poll mode: slash (slash commands only)")
@@ -323,6 +327,11 @@ func (p *Poller) Run(ctx context.Context) error {
 
 		normalizedEvent, actorID, err := p.toNormalizedEvent(ctx, event)
 		if err != nil {
+			if errors.Is(err, errMissingMRCloserIdentity) || errors.Is(err, errMissingMRMergerIdentity) {
+				log.Printf("WARNING: observing %s event on IID %d without dispatch: close/merge actor identity is unavailable", event.Type, event.IID)
+				observe(event)
+				continue
+			}
 			log.Printf("WARNING: skipping %s event on IID %d: %v", event.Type, event.IID, err)
 			recordEventFailure(&cycleErrs, failedKeys, mirrors, event, &minFailedAt, failedLabelEvents,
 				fmt.Errorf("skipping %s event on IID %d: %w", event.Type, event.IID, err))
@@ -336,12 +345,41 @@ func (p *Poller) Run(ctx context.Context) error {
 
 		var stages []string
 		if p.router != nil {
-			stages, err = p.router.Route(&normalizedEvent)
+			// Bound state.labels and the attacker-shaped single strings
+			// before trigger matching with the same bounds the dispatch
+			// door applies when encoding (dispatch.LogBoundTransportLabels,
+			// logBoundTransportEventStrings): a trigger keyed on a label
+			// or string tail past the bound must not launch an agent
+			// whose transported event lacks it — the silent
+			// trigger/payload mismatch the transport bounds exist to
+			// prevent, and exactly what the cel-triggers-reference
+			// bound caveat documents. The bounded event is also the one
+			// dispatch carries, so the matcher and the payload agree on
+			// those fields. The comment body is deliberately not
+			// bounded here: the routed body is the raw body while the
+			// transported body is cut at noteBodyTransportLimit, so a
+			// user-authored trigger keyed on body text past that bound
+			// (for example the review bot's changes-requested marker,
+			// matched anywhere in the body) can still fire on text the
+			// transported event drops — a known residual; bounding the
+			// body before Route is a follow-up. The Jira poller's
+			// GitLab-target door bounds state.labels the same way
+			// (jirapoll/poller.go); its dispatch door carries the other
+			// single strings as-is, failing closed on budget
+			// (jira_dispatch.go).
+			where := fmt.Sprintf("%s event on IID %d", event.Type, event.IID)
+			normalizedEvent.State.Labels = dispatch.LogBoundTransportLabels(where, normalizedEvent.State.Labels)
+			logBoundTransportEventStrings(where, &normalizedEvent)
+			var reason string
+			stages, reason, err = routeWithReason(p.router, &normalizedEvent)
 			if err != nil {
 				log.Printf("dispatch core error for %s: %v", eventKey, err)
 				recordEventFailure(&cycleErrs, failedKeys, mirrors, event, &minFailedAt, failedLabelEvents,
 					fmt.Errorf("dispatch core error for %s: %w", eventKey, err))
 				continue
+			}
+			if len(stages) == 0 {
+				log.Printf("  no stages routed for %s: %s", eventKey, reason)
 			}
 		}
 
@@ -396,6 +434,20 @@ func (p *Poller) Run(ctx context.Context) error {
 			}
 			allSkipped = false
 			if err := p.dispatch(ctx, p.owner, p.repo, stage, event, &normalizedEvent); err != nil {
+				if errors.Is(err, dispatch.ErrTransportBudget) {
+					// The refusal is deterministic — the same
+					// event re-marshals to the same oversized
+					// payload, for every stage — so a retry can
+					// never succeed: drop the occurrence without
+					// spending its retry budget, like an
+					// exhausted budget is dropped above, instead
+					// of wedging it behind three retries (plus a
+					// webhook handoff) of a permanent refusal.
+					log.Printf("WARNING: dropping %s for %s: %v (transport-budget refusal is permanent)", stage, eventKey, err)
+					observe(event)
+					resolvedPending[eventKey] = true
+					break
+				}
 				log.Printf("dispatch %s for %s failed: %v", stage, eventKey, err)
 				recordEventFailure(&cycleErrs, failedKeys, mirrors, event, &minFailedAt, failedLabelEvents,
 					fmt.Errorf("dispatch %s for %s failed: %w", stage, eventKey, err))
@@ -479,6 +531,15 @@ func (p *Poller) Run(ctx context.Context) error {
 	if maxUpdatedAt.IsZero() && discoveredCount == 0 && len(cycleErrs) == 0 {
 		maxUpdatedAt = time.Now()
 	}
+
+	// Record the agent pipelines dispatched this cycle and act on those
+	// earlier cycles dispatched: retry one whose job failed before its
+	// script ran (see agent_run_retry.go). This runs after the dispatch loop
+	// so a newer dispatch of a stage supersedes its pending retry, and after
+	// the watermark decision above so a failed re-dispatch fails the cycle
+	// without holding discovery back.
+	agentRuns, agentRunErrs := p.agentRunDeltas(ctx, p.knownAgentRuns, true)
+	cycleErrs = append(cycleErrs, agentRunErrs...)
 
 	// Clear exactly the pending occurrences this cycle resolved, or whose
 	// retry budget is spent. Nothing else is touched, so a handoff written
@@ -620,7 +681,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		// their keys recorded: pendingClear below drops them from the retry
 		// queue, so without their keys a fresh webhook replay would dispatch
 		// them again.
-		deltas := persistDeltas{failed: failedKeys, pendingClear: pendingClear, pendingAdd: pendingAdd, mirrors: mirrors}
+		deltas := persistDeltas{failed: failedKeys, pendingClear: pendingClear, pendingAdd: pendingAdd, mirrors: mirrors, agentRuns: agentRuns}
 		deltas.failedPresence = failedPresence
 		deltas.issueOpenCutoff = newIssueOpenCutoff()
 		if len(newDispatchedKeys) > 0 {
@@ -682,6 +743,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		pendingClear: pendingClear,
 		pendingAdd:   pendingAdd,
 		mirrors:      mirrors,
+		agentRuns:    agentRuns,
 	}
 	if len(reconcile) > 0 {
 		cycle.reconcile = reconcile
@@ -704,6 +766,17 @@ func (p *Poller) Run(ctx context.Context) error {
 		return fmt.Errorf("poll cycle: %w", err)
 	}
 	return nil
+}
+
+// routeWithReason routes event through router and, when router implements
+// dispatch.ReasonRouter, also returns why no stage was selected so the poll
+// log names a reason instead of only counting the event as undispatched.
+func routeWithReason(router dispatch.EventRouter, event *dispatch.NormalizedEvent) ([]string, string, error) {
+	if rr, ok := router.(dispatch.ReasonRouter); ok {
+		return rr.RouteWithReason(event)
+	}
+	stages, err := router.Route(event)
+	return stages, "router selected no stages", err
 }
 
 // pendingLabelIsCurrent reports whether a successfully retried pending label

@@ -699,7 +699,7 @@ func (s *Setup) checkPermissions(inst *forge.Installation, org, role string) {
 			continue
 		}
 		entry := fmt.Sprintf("%s:%s", perm, level)
-		if mintcore.IsOptionalRolePermission(role, perm) {
+		if mintcore.IsOptionalRolePermission(role, perm, mintcore.GrantedPermissionLevel(inst.Permissions, perm)) {
 			optional = append(optional, entry)
 			continue
 		}

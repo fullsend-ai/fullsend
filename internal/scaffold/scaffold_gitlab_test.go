@@ -2,12 +2,18 @@ package scaffold
 
 import (
 	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 const (
@@ -96,10 +102,147 @@ func TestGitLabGitignoreExcludesOutput(t *testing.T) {
 	require.NoError(t, err)
 	s := string(content)
 	assert.Contains(t, s, "output/")
+	assert.Contains(t, s, "fullsend-artifact/")
+}
+
+// The GitLab job uploads only the prepared copy (ADR 0161): the artifact
+// path is fullsend-artifact/, never output/, and the job script builds it
+// after eval-measure from the event file fullsend run received, before
+// that file is removed.
+func TestGitLabAgentArtifactIsPreparedCopy(t *testing.T) {
+	tmpl := gitlabPerRepoText(t, ".gitlab/ci/fullsend-agent.yml")
+	assert.Contains(t, tmpl, "    paths:\n      - fullsend-artifact/\n")
+	assert.NotContains(t, tmpl, "      - output/\n")
+
+	s := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
+	measureIdx := strings.Index(s, `fullsend eval-measure "${MEASURE_ARGS[@]}"`)
+	prepareIdx := strings.Index(s, "fullsend prepare-artifacts")
+	exitIdx := strings.LastIndex(s, `exit "${RUN_STATUS}"`)
+	require.Greater(t, measureIdx, 0)
+	require.Greater(t, prepareIdx, measureIdx, "prepare runs after eval-measure")
+	require.Greater(t, exitIdx, prepareIdx)
+	prepare := s[prepareIdx:exitIdx]
+	assert.Contains(t, prepare, `--output-dir "${CI_PROJECT_DIR}/output"`)
+	assert.Contains(t, prepare, `--artifact-dir "${_FS_ARTIFACT_DIR}"`)
+	assert.Contains(t, prepare, "--fullsend-dir .fullsend")
+	assert.NotContains(t, prepare, "--forge", "the source never falls back to the forge platform")
+	assert.Contains(t, prepare, `${_FS_RUN_EVENT_ARGS[@]+"${_FS_RUN_EVENT_ARGS[@]}"}`)
+	assert.Contains(t, prepare, `rm -rf -- "${_FS_ARTIFACT_DIR}"`, "a failed resolution leaves no artifact directory")
+	// The EXIT trap removes the event file after prepare; no manual rm.
+	assert.NotContains(t, prepare, `rm -f "${GITLAB_EVENT_FILE}"`)
+	missingIdx := strings.Index(prepare, "if ! command -v fullsend >/dev/null 2>&1; then")
+	probeIdx := strings.Index(prepare, "elif ! fullsend prepare-artifacts --help >/dev/null 2>&1; then")
+	require.Greater(t, missingIdx, 0)
+	require.Greater(t, probeIdx, missingIdx, "a missing binary is told apart before the version probe")
+	assert.Contains(t, prepare, "WARNING: the fullsend CLI is not installed")
+	assert.Contains(t, prepare, "WARNING: the installed fullsend CLI predates prepare-artifacts, so no run artifact is uploaded")
+	assert.Contains(t, s, `_FS_ARTIFACT_DIR="${CI_PROJECT_DIR}/fullsend-artifact"`)
+
+	// The stale artifact directory is cleared at the very top, before the
+	// CI_DEBUG_TRACE guard and every other early exit, only for an
+	// absolute CI_PROJECT_DIR, and again before the sandbox is built.
+	guardIdx := strings.Index(s, `case "${CI_DEBUG_TRACE:-}" in`)
+	firstExit := strings.Index(s, "exit 1")
+	topClear := strings.Index(s, `rm -rf -- "${CI_PROJECT_DIR}/fullsend-artifact"`)
+	require.Greater(t, guardIdx, 0)
+	require.Greater(t, topClear, 0)
+	assert.Less(t, topClear, guardIdx, "the clear runs before the CI_DEBUG_TRACE guard")
+	assert.Less(t, topClear, firstExit, "the clear runs before any early exit")
+	assert.Contains(t, s[:topClear], `case "${CI_PROJECT_DIR:-}" in`+"\n  /*)")
+	// The directory is removed, not recreated: GitLab archives an empty
+	// directory that matches artifacts: paths.
+	assert.NotContains(t, s, `mkdir -p -- "${CI_PROJECT_DIR}/fullsend-artifact"`)
+	assert.NotContains(t, s, `mkdir -p -- "${_FS_ARTIFACT_DIR}"`)
+	assert.Contains(t, s, `if [ "${_FS_ARTIFACT_LEVEL}" = "none" ]; then`+"\n    rm -rf -- \"${_FS_ARTIFACT_DIR}\"")
+
+	// The job template clears it too, before the installer can fail.
+	tmpl = gitlabPerRepoText(t, ".gitlab/ci/fullsend-agent.yml")
+	clearIdx := strings.Index(tmpl, `- rm -rf -- "${CI_PROJECT_DIR:-.}/fullsend-artifact"`)
+	installIdx := strings.Index(tmpl, "install-fullsend-cli.sh\"")
+	require.Greater(t, clearIdx, 0)
+	assert.Less(t, clearIdx, installIdx, "before_script clears the artifact directory before the installer runs")
+
+	runIdx := strings.Index(s, `fullsend run "${STAGE}"`)
+	laterClear := strings.LastIndex(s[:runIdx], `rm -rf -- "${CI_PROJECT_DIR}/fullsend-artifact"`)
+	assert.Greater(t, laterClear, topClear, "the artifact directory is cleared again before the sandbox is built")
+
+	// Event files and credential temp files go through one EXIT trap.
+	trapIdx := strings.Index(s, "trap '_fs_exit_cleanup' EXIT")
+	assert.Less(t, trapIdx, firstExit, "the cleanup trap is installed before any early exit")
+	assert.Equal(t, 1, strings.Count(s, "' EXIT"), "no second EXIT trap replaces the cleanup trap")
+	for _, file := range []string{"JIRA_EVENT_FILE", "GITLAB_EVENT_FILE"} {
+		assert.Contains(t, s, `_FS_EXIT_CLEANUP+=("${`+file+`}"`, file)
+	}
+}
+
+// A job that exits early still runs the cleanup trap: the event file is
+// removed and the previous job's artifact directory does not survive for upload.
+func TestRunAgentJobScript_EarlyExitClearsArtifactDirAndEventFile(t *testing.T) {
+	root := t.TempDir()
+	stale := filepath.Join(root, "fullsend-artifact", "fs-cod-old", "iteration-1", "output.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o755))
+	require.NoError(t, os.WriteFile(stale, []byte("previous job"), 0o644))
+	runnerTemp := t.TempDir()
+	eventFile := filepath.Join(runnerTemp, "fullsend-jira-event.test")
+	require.NoError(t, os.WriteFile(eventFile, []byte("{}"), 0o600))
+
+	// Run the top of the script (through the trap and the clear), register
+	// a file the way the event-file code does, then fail under set -e.
+	s := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
+	cut := strings.Index(s, "# Clear the webhook")
+	require.Greater(t, cut, 0)
+	script := filepath.Join(t.TempDir(), "top.sh")
+	require.NoError(t, os.WriteFile(script, []byte(s[:cut]+"_FS_EXIT_CLEANUP+=(\"${EVENT}\")\nfalse\necho unreachable\n"), 0o644))
+
+	cmd := exec.Command("bash", "-c", `set -euo pipefail; . "$SCRIPT"`)
+	cmd.Env = []string{
+		"SCRIPT=" + script,
+		"EVENT=" + eventFile,
+		"PATH=" + os.Getenv("PATH"),
+		"CI_PROJECT_DIR=" + root,
+		"RUNNER_TEMP=" + runnerTemp,
+	}
+	out, err := cmd.CombinedOutput()
+	assert.NotContains(t, string(out), "unreachable")
+	require.Error(t, err, "the job fails under set -e: %s", out)
+
+	_, err = os.Stat(filepath.Join(root, "fullsend-artifact"))
+	assert.True(t, os.IsNotExist(err), "the previous job's artifact directory is gone")
+	_, err = os.Stat(eventFile)
+	assert.True(t, os.IsNotExist(err), "the EXIT trap removed the event file")
+}
+
+// The CI_DEBUG_TRACE abort is an early exit too: the previous job's
+// artifact directory must already be gone when it fires.
+func TestRunAgentJobScript_DebugTraceAbortClearsArtifactDir(t *testing.T) {
+	root := t.TempDir()
+	stale := filepath.Join(root, "fullsend-artifact", "old.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o755))
+	require.NoError(t, os.WriteFile(stale, []byte("previous job"), 0o644))
+
+	s := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
+	cut := strings.Index(s, "# Clear the webhook")
+	require.Greater(t, cut, 0)
+	script := filepath.Join(t.TempDir(), "top.sh")
+	require.NoError(t, os.WriteFile(script, []byte(s[:cut]+"echo unreachable\n"), 0o644))
+
+	cmd := exec.Command("bash", "-c", `set -euo pipefail; . "$SCRIPT"`)
+	cmd.Env = []string{
+		"SCRIPT=" + script,
+		"PATH=" + os.Getenv("PATH"),
+		"CI_PROJECT_DIR=" + root,
+		"CI_DEBUG_TRACE=true",
+	}
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, "%s", out)
+	assert.Contains(t, string(out), "CI_DEBUG_TRACE enabled")
+	assert.NotContains(t, string(out), "unreachable")
+	_, err = os.Stat(filepath.Join(root, "fullsend-artifact"))
+	assert.True(t, os.IsNotExist(err), "the previous job's artifact directory is gone")
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SkipsGitignore(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	for _, f := range files {
 		assert.NotEqual(t, ".gitignore", f.Path,
@@ -108,7 +251,7 @@ func TestCollectGitLabPerRepoInstallFiles_SkipsGitignore(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SkipsRootPipeline(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	for _, f := range files {
 		assert.NotEqual(t, ".gitlab-ci.yml", f.Path,
@@ -704,12 +847,16 @@ func TestGitLabAgentTemplateAuthorizationGate(t *testing.T) {
 	assert.Contains(t, s, "Developer access")
 	// Fail-closed on API failure
 	assert.Contains(t, s, "fail-closed")
-	// ACTOR_ID fallback to MR_AUTHOR_ID for backward compatibility
+	// MR_AUTHOR_ID fallback is limited to opened/synchronized MRs, where
+	// the MR author is also the event actor.
 	assert.Contains(t, s, "ACTOR_ID")
 	assert.Contains(t, s, "MR_AUTHOR_ID")
+	assert.Contains(t, s, "opened|synchronized)")
 	// Distinct warning when no actor identity is available
 	assert.Contains(t, s, "No actor identity available")
-	// Read-only stages exempt from Developer-access gate
+	// Prioritize is the only stage exempt from this gate; retro requires
+	// Developer access like other mutation-capable stages.
+	assert.Contains(t, s, `elif [ "${STAGE}" != "prioritize" ]; then`)
 	assert.Contains(t, s, `"retro"`)
 	assert.Contains(t, s, `"prioritize"`)
 }
@@ -895,7 +1042,7 @@ func TestGitLabRunnerTagsPlaceholder(t *testing.T) {
 
 func TestCollectGitLabPerRepoInstallFiles_WithTags(t *testing.T) {
 	files, err := CollectGitLabPerRepoInstallFiles(
-		[]string{"docker", "linux"}, []string{"api"}, "", "",
+		[]string{"docker", "linux"}, []string{"api"}, nil, "", "",
 	)
 	require.NoError(t, err)
 
@@ -920,7 +1067,7 @@ func TestCollectGitLabPerRepoInstallFiles_WithTags(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_NoTags(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -931,7 +1078,7 @@ func TestCollectGitLabPerRepoInstallFiles_NoTags(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_VersionMarker(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "v0.34.0", "v0.34.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v0.34.0", "v0.34.0")
 	require.NoError(t, err)
 
 	var pipelineContent string
@@ -963,7 +1110,7 @@ func TestCollectGitLabPerRepoInstallFiles_VersionMarker(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_NoVersionMarkerWhenEmpty(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -974,7 +1121,7 @@ func TestCollectGitLabPerRepoInstallFiles_NoVersionMarkerWhenEmpty(t *testing.T)
 
 func TestCollectGitLabPerRepoInstallFiles_SHAWithTagAnnotation(t *testing.T) {
 	// When both ref (SHA) and tag differ, marker includes both
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "v0.35.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "v0.35.0")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -989,7 +1136,7 @@ func TestCollectGitLabPerRepoInstallFiles_SHAWithTagAnnotation(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_RefUsedWhenNoTag(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "v0.34.0", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v0.34.0", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1056,29 +1203,139 @@ func TestIsRunnerImageTag(t *testing.T) {
 
 func TestRenderRunnerImageTag_RewritesPlaceholderAndLegacyDev(t *testing.T) {
 	in := "a: " + RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\nb: " + RunnerImageRepository + ":dev\nc: other/image:dev\n"
-	got := RenderRunnerImageTag(in, "0.42.0")
-	assert.Equal(t, "a: "+RunnerImageRepository+":0.42.0\nb: "+RunnerImageRepository+":0.42.0\nc: other/image:dev\n", got)
+	for _, onAgentRunners := range []bool{false, true} {
+		got := RenderRunnerImageTag(in, "0.42.0", onAgentRunners)
+		assert.Equal(t, "a: "+RunnerImageRepository+":0.42.0\nb: "+RunnerImageRepository+":0.42.0\nc: other/image:dev\n", got)
+	}
 }
 
-// gitlabRunnerImageTemplates are the GitLab CI templates whose jobs run in
-// the fullsend-runner image.
-var gitlabRunnerImageTemplates = []string{
-	".gitlab/ci/fullsend-agent.yml",
-	".gitlab/ci/fullsend-dispatcher.yml",
-	".gitlab/ci/fullsend-poll.yml",
+func TestRenderRunnerImageTag_ControlImage(t *testing.T) {
+	in := "a: " + ControlImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\nb: " + RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\n"
+	for tag, want := range map[string]string{
+		"0.60.0":      "a: " + ControlImageRepository + ":0.60.0\nb: " + RunnerImageRepository + ":0.60.0\n",
+		"0.60.0-rc.1": "a: " + ControlImageRepository + ":0.60.0-rc.1\nb: " + RunnerImageRepository + ":0.60.0-rc.1\n",
+		"0.61.2":      "a: " + ControlImageRepository + ":0.61.2\nb: " + RunnerImageRepository + ":0.61.2\n",
+		// Releases before the first control image release have no control
+		// image, so their control jobs keep the runner image.
+		"0.59.0": "a: " + RunnerImageRepository + ":0.59.0\nb: " + RunnerImageRepository + ":0.59.0\n",
+		"0.42.0": "a: " + RunnerImageRepository + ":0.42.0\nb: " + RunnerImageRepository + ":0.42.0\n",
+		// No release has published control:latest yet (#10503).
+		"latest": "a: " + RunnerImageRepository + ":latest\nb: " + RunnerImageRepository + ":latest\n",
+		"dev":    "a: " + RunnerImageRepository + ":dev\nb: " + RunnerImageRepository + ":dev\n",
+	} {
+		assert.Equal(t, want, RenderRunnerImageTag(in, tag, false), tag)
+		// Control jobs that can land on the sandbox runners keep the
+		// runner image, whatever the tag.
+		assert.Equal(t, "a: "+RunnerImageRepository+":"+tag+"\nb: "+RunnerImageRepository+":"+tag+"\n",
+			RenderRunnerImageTag(in, tag, true), tag)
+	}
+}
+
+func TestControlImageRef(t *testing.T) {
+	assert.Equal(t, ControlImageRepository+":"+ControlImageFirstRelease, ControlImageRef(ControlImageFirstRelease, false))
+	assert.Equal(t, ControlImageRepository+":0.60.0-rc.1", ControlImageRef("0.60.0-rc.1", false))
+	assert.Equal(t, ControlImageRepository+":1.0.0", ControlImageRef("1.0.0", false))
+	// A release before the first control image release has no control
+	// image: keep the runner image.
+	assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
+	assert.Equal(t, RunnerImageRepository+":0.9.9", ControlImageRef("0.9.9", false))
+	// A dev (branch or SHA) pin builds the CLI from source, which needs the
+	// Go toolchain in the full runner image.
+	assert.Equal(t, RunnerImageRepository+":dev", ControlImageRef(RunnerImageDevTag, false))
+	// The sandbox runners' executor accepts only runner images.
+	assert.Equal(t, RunnerImageRepository+":0.42.0", ControlImageRef("0.42.0", true))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+}
+
+func TestControlImageRef_Latest(t *testing.T) {
+	orig := controlImageLatestPublished
+	t.Cleanup(func() { controlImageLatestPublished = orig })
+
+	// Until a release publishes control:latest, an unset pin keeps the
+	// runner image in its control jobs (#10503).
+	controlImageLatestPublished = false
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	controlImageLatestPublished = true
+	assert.Equal(t, ControlImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, false))
+	assert.Equal(t, RunnerImageRepository+":latest", ControlImageRef(RunnerImageLatestTag, true))
+
+	// Release, dev, and agent-runner results do not depend on it.
+	for _, published := range []bool{false, true} {
+		controlImageLatestPublished = published
+		assert.Equal(t, ControlImageRepository+":0.60.0", ControlImageRef("0.60.0", false))
+		assert.Equal(t, RunnerImageRepository+":0.59.0", ControlImageRef("0.59.0", false))
+		assert.Equal(t, RunnerImageRepository+":dev", ControlImageRef(RunnerImageDevTag, false))
+		assert.Equal(t, RunnerImageRepository+":0.60.0", ControlImageRef("0.60.0", true))
+	}
+}
+
+func TestControlJobsOnAgentRunners(t *testing.T) {
+	for name, tc := range map[string]struct {
+		agent, control []string
+		want           bool
+	}{
+		"both unset":       {nil, nil, false},
+		"control unset":    {[]string{"sandbox"}, nil, false},
+		"agent unset":      {nil, []string{"shared"}, false},
+		"same tags":        {[]string{"sandbox"}, []string{"sandbox"}, true},
+		"control subset":   {[]string{"sandbox", "gpu"}, []string{"sandbox"}, true},
+		"duplicate subset": {[]string{"sandbox"}, []string{"sandbox", "sandbox"}, true},
+		"separate fleet":   {[]string{"sandbox"}, []string{"fullsend-api"}, false},
+		"partial overlap":  {[]string{"shared", "sandbox"}, []string{"shared", "general"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ControlJobsOnAgentRunners(tc.agent, tc.control))
+		})
+	}
+}
+
+// gitlabImageTemplates maps each GitLab CI template whose job runs a
+// Fullsend image to whether it is a control job (poll, webhook
+// dispatcher), which runs the slim control image (#9527), rather than an
+// agent job, which runs the full runner image.
+var gitlabImageTemplates = map[string]bool{
+	".gitlab/ci/fullsend-agent.yml":      false,
+	".gitlab/ci/fullsend-dispatcher.yml": true,
+	".gitlab/ci/fullsend-poll.yml":       true,
+}
+
+func TestGitLabTemplates_ControlJobsUseControlImage(t *testing.T) {
+	for path, control := range gitlabImageTemplates {
+		s := gitlabPerRepoText(t, path)
+		if control {
+			assert.Contains(t, s, "name: "+ControlImageRepository+":__FULLSEND_RUNNER_IMAGE_TAG__\n", path)
+			assert.NotContains(t, s, RunnerImageRepository, path)
+		} else {
+			assert.Contains(t, s, "name: "+RunnerImageRepository+":__FULLSEND_RUNNER_IMAGE_TAG__\n", path)
+			assert.NotContains(t, s, ControlImageRepository, path)
+		}
+	}
 }
 
 func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
+	hub := []string{"fullsend-gitlab-runner"}
 	tests := []struct {
-		name, ref, tag, wantTag string
+		name, ref, tag, wantTag, wantControlImage string
+		agentTags, controlTags                    []string
 	}{
-		{"release", "abc123def", "v0.42.0", "0.42.0"},
-		{"no ref", "", "", "latest"},
-		{"main opt-in", "main", "", "dev"},
+		{name: "release", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0"},
+		// A release that predates the control image has none to run.
+		{name: "release before the control image", ref: "abc123def", tag: "v0.42.0", wantTag: "0.42.0", wantControlImage: RunnerImageRepository + ":0.42.0"},
+		// No release has published control:latest yet (#10503).
+		{name: "no ref", wantTag: "latest", wantControlImage: RunnerImageRepository + ":latest"},
+		{name: "main opt-in", ref: "main", wantTag: "dev", wantControlImage: RunnerImageRepository + ":dev"},
+		{name: "separate control fleet", ref: "abc123def", tag: "v0.60.0", wantTag: "0.60.0", wantControlImage: ControlImageRepository + ":0.60.0",
+			agentTags: hub, controlTags: []string{"fullsend-api"}},
+		// Control jobs that can land on the sandbox runners keep the runner
+		// image: the sandbox executor accepts only runner images.
+		{name: "control jobs on sandbox runners", ref: "abc123def", tag: "v0.42.0", wantTag: "0.42.0", wantControlImage: RunnerImageRepository + ":0.42.0",
+			agentTags: hub, controlTags: hub},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			files, err := CollectGitLabPerRepoInstallFiles(nil, nil, tt.ref, tt.tag)
+			files, err := CollectGitLabPerRepoInstallFiles(tt.agentTags, tt.controlTags, nil, tt.ref, tt.tag)
 			require.NoError(t, err)
 			byPath := map[string]string{}
 			for _, f := range files {
@@ -1087,10 +1344,14 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 					"%s should have the runner image tag rendered", f.Path)
 				byPath[f.Path] = s
 			}
-			for _, path := range gitlabRunnerImageTemplates {
+			for path, control := range gitlabImageTemplates {
 				s, ok := byPath[path]
 				require.True(t, ok, "%s not collected", path)
-				assert.Contains(t, s, "name: "+RunnerImageRepository+":"+tt.wantTag+"\n", path)
+				want := RunnerImageRepository + ":" + tt.wantTag
+				if control {
+					want = tt.wantControlImage
+				}
+				assert.Contains(t, s, "name: "+want+"\n", path)
 				if tt.wantTag != "dev" {
 					assert.NotContains(t, s, RunnerImageRepository+":dev", path)
 				}
@@ -1100,7 +1361,7 @@ func TestCollectGitLabPerRepoInstallFiles_RunnerImageFollowsRef(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_VersionPlaceholderReplaced(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "v0.42.0")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "v0.42.0")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1120,7 +1381,7 @@ func TestCollectGitLabPerRepoInstallFiles_VersionPlaceholderReplaced(t *testing.
 }
 
 func TestCollectGitLabPerRepoInstallFiles_SHAFallbackWhenNoTag(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "abc123def", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "abc123def", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1133,7 +1394,7 @@ func TestCollectGitLabPerRepoInstallFiles_SHAFallbackWhenNoTag(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_LatestWhenNoVersion(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 
 	for _, f := range files {
@@ -1212,7 +1473,7 @@ func TestGitLabTemplatesSourceRoleTokenHelper(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesRoleTokenScript(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	var found bool
 	for _, f := range files {
@@ -1252,6 +1513,65 @@ func TestGitLabGeneratedCIYAMLRemainsValid(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// gitlabCINonJobKeys are the top-level keys of a GitLab CI file that do not
+// define a job: the spec: header of a file with inputs, the global keywords
+// and the deprecated top-level job defaults. internal/repos keeps the same
+// keywords as nonJobTopLevelKeys. Any other key that does not start with "."
+// (a hidden job) is a job.
+var gitlabCINonJobKeys = map[string]bool{
+	"spec": true, "default": true, "include": true, "stages": true,
+	"variables": true, "workflow": true, "image": true, "services": true,
+	"cache": true, "before_script": true, "after_script": true,
+}
+
+// TestGitLabJobsUnsetTraceSigningKeyFirst checks that every job in the GitLab
+// CI templates clears FULLSEND_TRACE_SIGNING_KEY on the first line of its
+// before_script. A protected, wildcard-scoped variable reaches every job on a
+// protected ref, and before_script sources install-fullsend-cli.sh (curl, tar,
+// possibly go build) before the job script starts, so an unset in a job
+// script comes too late. An after_script runs in a new shell that receives the
+// variable again, so it must clear it first too. The jobs are read from the
+// YAML rather than a fixed list, so a new job fails here until it complies.
+func TestGitLabJobsUnsetTraceSigningKeyFirst(t *testing.T) {
+	const unset = "unset " + forge.SecretTraceSigningKey
+	var jobs []string
+	err := WalkGitLabPerRepo(func(p string, content []byte) error {
+		if ciFile, _ := path.Match(".gitlab/ci/*.yml", p); !ciFile && p != ".gitlab-ci.yml" {
+			return nil
+		}
+		dec := yaml.NewDecoder(strings.NewReader(string(content)))
+		for {
+			var doc map[string]any
+			err := dec.Decode(&doc)
+			if err == io.EOF {
+				return nil
+			}
+			require.NoError(t, err, "%s must be valid YAML", p)
+			for name, body := range doc {
+				if gitlabCINonJobKeys[name] || strings.HasPrefix(name, ".") {
+					continue
+				}
+				jobs = append(jobs, p+": "+name)
+				job, _ := body.(map[string]any)
+				for _, key := range []string{"before_script", "after_script"} {
+					value, present := job[key]
+					if !present && key == "after_script" {
+						continue
+					}
+					lines, _ := value.([]any)
+					if assert.NotEmpty(t, lines, "%s: job %q needs a %s list", p, name, key) {
+						assert.Equal(t, unset, lines[0], "%s: job %q must clear %s on the first %s line", p, name, forge.SecretTraceSigningKey, key)
+					}
+				}
+			}
+		}
+	})
+	require.NoError(t, err)
+	// The poll, dispatcher and agent jobs exist today; the floor keeps a
+	// broken file filter from passing with nothing scanned.
+	require.GreaterOrEqual(t, len(jobs), 3, "found only these GitLab jobs: %v", jobs)
+}
+
 func TestGitLabJobsSourceExtractedScripts(t *testing.T) {
 	agentYAML := gitlabPerRepoText(t, ".gitlab/ci/fullsend-agent.yml")
 	pollYAML := gitlabPerRepoText(t, ".gitlab/ci/fullsend-poll.yml")
@@ -1276,7 +1596,7 @@ func TestGitLabJobsSourceExtractedScripts(t *testing.T) {
 }
 
 func TestCollectGitLabPerRepoInstallFiles_IncludesExtractedJobScripts(t *testing.T) {
-	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, "", "")
+	files, err := CollectGitLabPerRepoInstallFiles(nil, nil, nil, "", "")
 	require.NoError(t, err)
 	found := map[string]bool{}
 	for _, f := range files {

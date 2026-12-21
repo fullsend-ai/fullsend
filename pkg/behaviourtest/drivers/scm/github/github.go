@@ -34,6 +34,10 @@ func (d *Driver) AddIssueLabels(ctx context.Context, owner, repo string, number 
 	return d.Client.AddIssueLabels(ctx, owner, repo, number, labels...)
 }
 
+func (d *Driver) EnsureLabel(ctx context.Context, owner, repo, name string) error {
+	return d.Client.EnsureLabel(ctx, owner, repo, name)
+}
+
 func (d *Driver) AddComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
 	return d.Client.CreateIssueComment(ctx, owner, repo, number, body)
 }
@@ -191,6 +195,14 @@ var _ scm.PullRequestHeadSHAReader = (*Driver)(nil)
 // GetPullRequestHeadSHA returns the change proposal's current head commit SHA.
 func (d *Driver) GetPullRequestHeadSHA(ctx context.Context, owner, repo string, number int) (string, error) {
 	return d.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
+}
+
+var _ scm.CommentMinimizedReader = (*Driver)(nil)
+
+// ListCommentMinimizedStates reports which comments on an issue or pull
+// request are minimized, keyed by comment node ID.
+func (d *Driver) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	return d.Client.ListCommentMinimizedStates(ctx, owner, repo, number)
 }
 
 // ParseRepo splits "owner/repo" into owner and repo name.

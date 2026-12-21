@@ -1,0 +1,1 @@
+{"schema_version": 1, "agents": [{"name": "x", "kind": "url", "source": "https://example.com/x.yaml", "integrity": "sha256=abc"}]}

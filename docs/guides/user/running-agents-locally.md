@@ -18,8 +18,11 @@ Linux are supported with Podman as the container runtime.
 
 ## Download the fullsend CLI
 
-Download the latest release from [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases).
-Pick the archive matching your platform:
+If you already have fullsend v0.55.0 or later, run
+[`fullsend self-update`](../../cli/self-update.md) to upgrade and skip to the
+verification step. Otherwise, download the latest release from
+[GitHub Releases](https://github.com/fullsend-ai/fullsend/releases) and pick
+the archive matching your platform:
 
 | Platform | Archive |
 |----------|---------|
@@ -160,7 +163,9 @@ with the credential kept out of the sandbox by an OpenShell provider. In CI the 
 identity ([OpenAI Workload Identity](../infrastructure/openai-workload-identity.md)); on your
 machine there is no such identity, so use an API key from the same OpenAI project. Put it in an
 environment file, like the GCP settings above — never in the harness YAML and never under
-`env.sandbox` (the runner refuses to export it into the sandbox):
+`env.sandbox` (the runner refuses to export it into the sandbox; `OPENAI_API_KEY` is in the
+reserved set published by the [sandbox environment
+contract](../../normative/sandbox-env/v1/README.md)):
 
 ```bash
 # fullsend-openai.env
@@ -207,6 +212,9 @@ First clone your target repository locally:
 git clone git@github:{org}/{target_repository} /tmp/target-repo
 ```
 
+The target may be a plain directory or a normal clone with a real root `.git`
+directory. See the [`--target-repo` requirements](../../cli/run.md#flags).
+
 Next clone the repository where the agent definitions live. The canonical
 source is `fullsend-ai/agents`. To learn more about custom agents visit
 [Configuring Agents](customizing-agents.md).
@@ -214,6 +222,45 @@ source is `fullsend-ai/agents`. To learn more about custom agents visit
 ```bash
 git clone --depth 1 https://github.com/fullsend-ai/agents.git /tmp/fullsend-agents/
 ```
+
+If you created a service account key in
+[Get Google Cloud Platform credentials](#get-google-cloud-platform-credentials),
+it is a long-lived credential: `fullsend run` mounts it only on a `host_files`
+entry with `allow_durable: true` (see
+[`host_files[].allow_durable`](../../reference/harness-reference.md)). Add that
+to the key's mount in every cloned harness. Skip this step if you only use the
+OpenAI key.
+
+```bash
+perl -0pi -e 's{^(\s+)dest: /tmp/\.gcp-credentials\.json\n(?!\s+allow_durable:)}{$&$1allow_durable: true\n}mg' \
+  /tmp/fullsend-agents/harness/*.yaml
+grep -c 'allow_durable: true' /tmp/fullsend-agents/harness/*.yaml
+```
+
+Each harness should report `1`:
+
+```text
+/tmp/fullsend-agents/harness/code.yaml:1
+/tmp/fullsend-agents/harness/fix.yaml:1
+/tmp/fullsend-agents/harness/prioritize.yaml:1
+/tmp/fullsend-agents/harness/retro.yaml:1
+/tmp/fullsend-agents/harness/review.yaml:1
+/tmp/fullsend-agents/harness/scribe.yaml:1
+/tmp/fullsend-agents/harness/triage.yaml:1
+```
+
+Each run then prints a warning for the key:
+
+```text
+host file ... (dest /tmp/.gcp-credentials.json): service_account key (lifetime not controlled by this run)
+```
+
+If the harness also uses a provider that may write, such as `github`, the run prints a second
+warning before the sandbox starts, naming that provider. Both are expected with this setup and
+neither stops the run. See
+[durable credentials next to write-capable providers](../../reference/harness-reference.md#durable-credentials-next-to-write-capable-providers).
+
+Without this step, the run stops with `Host file credential validation failed`.
 
 ## Run default agents
 
@@ -361,16 +408,17 @@ you can tune resolution limits:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--forge` | (auto-detect) | Forge platform to use (`github`, `gitlab`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `GITHUB_ACTIONS`/`GITLAB_CI` |
+| `--forge` | (auto-detect) | Forge platform to use (`github`, `gitlab`, `forgejo`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`. A Forgejo run needs `FORGEJO_TOKEN` and `FULLSEND_FORGEJO_URL`; see [Forgejo runs](../../cli/run.md#forgejo-runs) |
 | `--max-depth` | 10 | Maximum dependency depth for transitive resolution (0 disables) |
 | `--max-resources` | 50 | Maximum total remote resources fetched per harness |
-| `--offline` | false | Reject network fetches; only use cached remote resources |
+| `--offline` | false | Reject network fetches; only use cached remote resources. A Jira-sourced run, or a run that mints a Jira token, stops, because resolving the Jira API gateway address needs a network lookup |
 
 #### Lock files
 
 If a `lock.yaml` file exists in the fullsend directory, `fullsend run` uses it
 to skip re-resolution when the harness has not changed since the lock was
-generated. Generate or update a lock file with:
+generated. A `harness:` block on the agent's `config.yaml` entry counts as
+part of the harness. Generate or update a lock file with:
 
 ```bash
 fullsend lock code --fullsend-dir /path/to/.fullsend
@@ -387,31 +435,70 @@ fullsend does not understand, `fullsend lock` exits with an error and
 leaves the file unchanged. Delete the file to regenerate it, or upgrade
 fullsend if the version is newer. A missing lock file is not an error.
 
+`fullsend lock --all` also exits with an error and leaves `lock.yaml`
+unchanged when `config.yaml` loads but one of its `agents` entries cannot
+be resolved, for example because of an invalid `trigger`. Fix the reported
+entry and run the command again.
+
 When `--forge` is specified, only that platform variant is locked. When omitted,
 all forge variants defined in the harness are resolved and the union of their
-dependencies is locked. If your agent's forge-specific files come only from a
-`base:` harness (your harness has no `forge:` block), pass `--forge <platform>`,
-for example `--forge github`, so `fullsend lock` pins them. Without it, the run
-warns that the lock entry does not pin them.
+dependencies is locked. When it is omitted and your harness has no `forge:`
+block of its own but inherits a `base:` harness, `fullsend lock` locks every
+platform declared in its inherited bases, so the base's `forge.<platform>.*`
+files are pinned too. If a platform you don't run on fails to resolve (the
+output names it, for example `(forge: gitlab)`), lock only the platform you run:
+`fullsend lock <agent> --forge <platform>`.
 
-When the lock entry is current (harness SHA256 matches), dependencies are
-resolved from the local cache without network access. If the harness has changed
-or a cached artifact is missing, `fullsend run` falls back to normal network
-resolution and prints a warning suggesting you re-run `fullsend lock`.
+When the lock entry is current (the SHA256 of the harness and its `harness:`
+block matches), dependencies are resolved from the local cache without network
+access. If the harness or the block has changed, or a cached artifact is
+missing, `fullsend run` falls back to normal network resolution and prints a
+warning suggesting you re-run `fullsend lock <agent>` — a plain lock re-composes
+the changed entry from the URL index's cached copies, so it needs no `--update`
+(which would re-resolve every un-pinned base file from its source). When a
+cached artifact is missing, the fallback fetches the pinned content and fails if
+it no longer matches the lock; the error names `fullsend lock <agent> --update`
+only as the way to re-pin to what the source now serves, and rerunning without
+`--offline` fetches the pinned content and checks it against the lock.
 
 A current lock entry also pins the files a URL `base:` (or an agent fetched from
 a URL) names by relative path: agent, policy, skills, skill file overrides,
 scripts, plugins and the rest. They resolve to the locked content even when the
 cache has since fetched newer content for the same URL. `fullsend run` prints
 `Pinning N dependencies from lock file` when it applies these pins. If locked
-content is missing from the cache, an `--offline` run fails and asks you to run
-`fullsend lock --update`, and an online run re-fetches it and fails if it no
-longer matches the lock (`fullsend lock --update` re-pins it). A lock entry for
+content is missing from the cache, an `--offline` run fails and its error
+suggests rerunning without `--offline` to fetch the pinned content, naming
+`fullsend lock <agent> --update` (with `--fullsend-dir` when the directory is
+not the default) only as the way to re-pin to what the
+source now serves, and an online run re-fetches it and fails if it no longer
+matches the lock (the same command re-pins it). A lock entry for
 an agent fetched from a URL that was written before fullsend recorded these
-files does not pin them; run `fullsend lock --update` to add them. `fullsend run`
-warns when a current lock entry leaves any of these files unpinned.
+files does not pin them; run `fullsend lock <agent> --update` to add them.
+`fullsend run` warns when a current lock entry leaves any of these files
+unpinned.
+
+An overlay whose `when` matches only with an event is invisible to
+`fullsend lock`, which composes the harness without one. When such an overlay
+re-pins a `skills`, `providers` or `openshell.profiles` URL the lock holds to
+another revision, adds a URL the lock has no entry for, or reuses under one
+list a URL the lock records only under another, lock replay fails naming the
+field and URL, and `fullsend run` falls back to normal resolution. That
+resolution runs the composed harness, so it succeeds only when it selects one
+revision per URL: the overlay merge appends `providers` and
+`openshell.profiles` entries, so an overlay that adds a second pin for a URL
+the base still holds does not replace the base reference, and the run fails
+on the conflicting integrity hashes instead of running either revision. With
+`--offline` the fallback resolves from the cache, so the revision the overlay
+picked must already be cached or the run fails. Skill file override URLs the
+lock does not hold fail the same way.
 
 Use `--update` to force re-resolution even if the lock entry appears current.
+It re-resolves the URLs the lock entry records, and the files the base names
+by relative path, from their sources, so a file that changed upstream is
+recorded even on the cache that wrote the lock (the URL cache index is not
+consulted for `--update`). With `--offline`, `--update` re-pins from the cache
+and does not see upstream changes. A base's own `#sha256=` pin still wins: to move a
+base itself, change the pinned SHA in the harness file.
 A current entry is also not composed, so `fullsend lock` does not check it for
 reserved `env.sandbox` keys; see
 [Reserved `env.sandbox` keys](../../cli/run.md#reserved-envsandbox-keys).
@@ -427,7 +514,7 @@ target issue/PR. These flags mirror what the CI workflows pass automatically:
 | `--status-repo` | Repository (`owner/repo`) to post status comments on |
 | `--status-number` | Issue or PR number for status comments |
 | `--mint-url` | Mint service URL for on-demand status comment tokens (default: layered `mint_url` from `--fullsend-dir`, then `$FULLSEND_MINT_URL`) |
-| `--forge` | Forge platform (`github` or `gitlab`); when omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `GITHUB_ACTIONS`/`GITLAB_CI` |
+| `--forge` | Forge platform (`github`, `gitlab` or `forgejo`); when omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI` |
 
 Example:
 
@@ -444,10 +531,29 @@ fullsend run triage \
   --run-url "https://github.com/myorg/myrepo/actions/runs/12345"
 ```
 
-For GitLab repositories, use `--forge gitlab` instead of `--mint-url`. The agent resolves its credential through the [GitLab role-credential contract](../../contributing/gitlab-role-credentials.md) and exports `GITLAB_TOKEN` (and `PUSH_TOKEN`, for roles with repository-write access) itself; it does not require the mint service. Set the matching per-role secret (Poller/Analyst/Coder, or a registered custom role). A missing role secret fails closed and does not fall back to `FULLSEND_FORGE_TOKEN` or a directly-set `GITLAB_TOKEN`. See the [operations guide](../getting-started/operations.md#gitlab-ci) for required environment variables. Self-hosted instances that use a private CA have a separate [certificate-provisioning contract](../getting-started/operations.md#private-ca-self-hosted-gitlab).
+For GitLab repositories, use `--forge gitlab` instead of `--mint-url`. The agent resolves its credential through the [GitLab role-credential contract](../../contributing/gitlab-role-credentials.md) and exports `GITLAB_TOKEN` (and `PUSH_TOKEN`, for roles with repository-write access) itself; it does not require the mint service. Set the matching per-role secret (Poller/Analyst/Coder, or a registered custom role). A missing role secret fails closed and does not fall back to `FULLSEND_FORGE_TOKEN` or a directly-set `GITLAB_TOKEN`. Outside GitLab CI, `CI_SERVER_URL` is not set, so a local `--forge gitlab` run with the stock GitLab profiles must set `FULLSEND_GITLAB_URL` to the GitLab URL (for example `https://gitlab.example.com`); otherwise the run stops before setup. Each profile that issues `GITLAB_TOKEN` is limited to that host and port. See the [operations guide](../getting-started/operations.md#gitlab-ci) for required environment variables. Self-hosted instances that use a private CA have a separate [certificate-provisioning contract](../getting-started/operations.md#private-ca-self-hosted-gitlab).
 
 Status comment behavior is configured via `status_notifications` in
 `config.yaml`. See [`status_notifications`](../../reference/config-reference.md#status_notifications).
+
+### Preparing before parallel runs
+
+When you start many runs of one agent at once, for example from an evaluation
+harness, run [`fullsend prepare`](../../cli/prepare.md) first. It resolves the
+agent's sandbox image as `fullsend run` does. Then it starts and deletes a test
+sandbox, which makes the gateway pull the image once. It runs no agent and no inference. If the
+environment cannot start a sandbox, for example because the disk is full or
+the registry refuses the pull, it fails once and names the cause:
+
+```bash
+fullsend prepare triage \
+  --fullsend-dir /tmp/fullsend-agents/ \
+  --env-file fullsend-triage.env \
+  --json
+```
+
+Pass the same `--fullsend-dir`, `--forge`, and environment files that the runs
+use, because the image can depend on them.
 
 ## Using an inference gateway (experimental)
 
@@ -837,6 +943,7 @@ Its layout:
   iteration-1/
     output/                  # Agent output files (agent-result.json, etc.)
     transcripts/             # Agent conversation transcripts (.jsonl)
+    agent-stderr.log         # Agent CLI stderr, at progress level quiet only
   metrics.json               # Behavioral metrics (tokens, cost, duration)
   security/
     findings.jsonl           # Security scan findings

@@ -2,8 +2,11 @@ package repos
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
@@ -203,7 +206,7 @@ func TestPreflightManagedConfig_ReportsBothLayersAndAdoptionDetail(t *testing.T)
 	ctx := context.Background()
 	m := newConvergeManifest("acme/api")
 	fc := newFakeClientForBatch("acme/api")
-	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n# note\n")
+	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n# note\n")
 	fc.FileContents["acme/api/"+preset.BasePath] = []byte("version: \"1\"\n")
 
 	adoption, err := PreflightManagedConfig(ctx, m, newTestClientFactory(fc), nil)
@@ -215,7 +218,7 @@ func TestPreflightManagedConfig_ReportsBothLayersAndAdoptionDetail(t *testing.T)
 	assert.Contains(t, msg, "proposed repos.yaml entry", "the adoption proposal is part of the install failure")
 	assert.Contains(t, msg, "file settings difference")
 	assert.Contains(t, msg, "effective layered configuration change")
-	assert.Contains(t, msg, "keep_history")
+	assert.Contains(t, msg, "kill_switch")
 }
 
 func TestPreflightManagedConfig_MalformedLayers(t *testing.T) {
@@ -250,6 +253,14 @@ func TestPreflightManagedConfig_MalformedLayers(t *testing.T) {
 	assert.Contains(t, err.Error(), "reading "+preset.BasePath)
 }
 
+// A pipe, as -f <(cmd) gives, cannot take a rewrite.
+func TestManifestReadOnly_Pipe(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	assert.True(t, ManifestReadOnly(newConvergeManifest("acme/api"), "/dev/fd/"+strconv.Itoa(int(r.Fd()))))
+}
+
 func TestManifestReadOnly_LocalFileWithoutWritePermission(t *testing.T) {
 	m := newConvergeManifest("acme/api")
 	path := filepath.Join(t.TempDir(), "repos.yaml")
@@ -264,6 +275,30 @@ func TestManifestReadOnly_LocalFileWithoutWritePermission(t *testing.T) {
 	err := writeManifest(path, m)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "read-only")
+
+	// Write bits that leave out the owner: only the open for writing tells.
+	require.NoError(t, os.Chmod(path, 0o464))
+	if os.Geteuid() != 0 {
+		assert.True(t, ManifestReadOnly(m, path))
+	}
+}
+
+// A file on a read-only file system (a Docker :ro bind mount or a
+// ConfigMap volume) keeps its write bits, so only the open for writing
+// tells.
+func TestIsWriteDenied(t *testing.T) {
+	for _, tc := range []struct {
+		errno syscall.Errno
+		want  bool
+	}{
+		{syscall.EROFS, true},
+		{syscall.EACCES, true},
+		{syscall.EPERM, true},
+		{syscall.ENOENT, false},
+	} {
+		err := &fs.PathError{Op: "open", Path: "repos.yaml", Err: tc.errno}
+		assert.Equal(t, tc.want, isWriteDenied(err), "%v", err)
+	}
 }
 
 func TestEnsureManagedConfigDefaults_ReadOnlyLocalManifestFailsBeforeWrite(t *testing.T) {
@@ -299,7 +334,7 @@ func TestStatus_BothLayersReportedBeforeInstall(t *testing.T) {
 
 		t.Run(f+"/overlay adoption and zero-byte undeclared base together", func(t *testing.T) {
 			m, fc := build()
-			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
+			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 			fc.FileContents["acme/api/"+preset.BasePath] = []byte{}
 			result, err := Status(ctx, m, newTestClientFactory(fc), 1, []string{"acme/api"})
 			require.NoError(t, err)

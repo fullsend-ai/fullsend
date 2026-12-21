@@ -381,7 +381,7 @@ func TestGitLabInstallRejectsUnmatchedPinsAndVendor(t *testing.T) {
 // variable-based wrapper in PrebuiltScaffoldFiles) is refused by the
 // install dry-run preflight and by Install before anything is written.
 func TestGitLabInstallRefusesLegacyPinnedWrapper(t *testing.T) {
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "v0.45.0", "v0.45.0")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "v0.45.0", "v0.45.0")
 	require.NoError(t, err)
 	replaced := false
 	for i := range files {

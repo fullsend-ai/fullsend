@@ -94,7 +94,7 @@ func readHarnessHookEnvCmd(envFile string) string {
 		refs = append(refs, fmt.Sprintf("${%s:-}", key))
 	}
 	return fmt.Sprintf(`%s && printf '%%s' "%s"`,
-		EnvDataLoad(envFile), strings.Join(refs, hookEnvReadSeparator))
+		EnvDataLoad(envFile, true), strings.Join(refs, hookEnvReadSeparator))
 }
 
 // readHarnessHookEnv reads the harness-supplied hook variables from the

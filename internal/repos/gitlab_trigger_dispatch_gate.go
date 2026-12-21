@@ -20,6 +20,19 @@ import (
 // Ready is true only when every prerequisite was verified against live
 // project state; otherwise Deferred lists every reason activation must wait.
 //
+// ScheduleOwnerDeferred is the reason the managed polling schedules stay
+// installer-owned, or "" when the trigger account may own them. Schedule
+// ownership is evaluated separately from activation (#9343): GitLab requires a
+// protected-branch schedule owner to have merge permission, while a pipeline
+// the trigger account starts through its trigger token needs only the branch
+// access its deploy-key push grant gives it. A missing merge permission
+// therefore never defers activation; it only keeps the schedules on the
+// installer-owned Poller route.
+//
+// PushGrant, set only on a Ready gate, names the trigger account and the
+// deploy-key push grant through which it reaches the protected default
+// branch, so the caller can report that direct-push capability explicitly.
+//
 // UnverifiedInheritedScopes names the inherited CI/CD variable scopes
 // ("instance" or a group path) the installing credential could not read.
 // They do not defer activation, so a Ready gate can still carry them; they
@@ -27,7 +40,21 @@ import (
 type GitLabTriggerDispatchGate struct {
 	Ready                     bool
 	Deferred                  []string
+	ScheduleOwnerDeferred     string
+	PushGrant                 *GitLabTriggerPushGrant
 	UnverifiedInheritedScopes []string
+}
+
+// GitLabTriggerPushGrant describes the recorded deploy-key push grant through
+// which the trigger account reaches the protected default branch. GitLab
+// admits pipelines the account starts on that branch because the account
+// created the key, and the same grant lets anyone holding the key push
+// directly to the branch. It grants no merge permission.
+type GitLabTriggerPushGrant struct {
+	AccountID   int
+	AccountName string
+	DeployKeyID int
+	Branch      string
 }
 
 // CheckGitLabTriggerDispatchGate is the activation gate that must pass before
@@ -55,7 +82,7 @@ type GitLabTriggerDispatchGate struct {
 //     dispatched pipeline rewrite the code later protected pipelines run.
 //     An enabled, unreadable, or unreported setting defers.
 //  4. The committed CI files run no unrelated job in a trigger or agent
-//     child (source=pipeline) pipeline (gitlabDispatchExtraWorkProblem).
+//     child (source=pipeline) pipeline (GitLabDispatchExtraWorkProblems).
 //  5. The trigger account (DiagnoseGitLabTriggerAccount) is ready on branch,
 //     verified against live project state.
 //  6. The committed poll, identity, agent and dispatcher scripts and the
@@ -76,11 +103,17 @@ type GitLabTriggerDispatchGate struct {
 //     the shipped before_script and script chain (gitlabJobChainProblem), since
 //     the unrelated-work scans exempt those jobs by name.
 //
+// Whether the trigger account may also own the managed polling schedules is
+// not an activation prerequisite: it is reported in ScheduleOwnerDeferred
+// (gitlabTriggerScheduleMergeAccessProblem) and decides only schedule
+// ownership.
+//
 // A nil api or an empty branch makes the live account checks and the
 // default-branch comparison impossible, so the gate never returns Ready for
 // them: it defers with a reason instead.
 func CheckGitLabTriggerDispatchGate(ctx context.Context, client forge.Client, api GitLabTriggerAccountAPI, owner, repo, branch string, manifest *Manifest) GitLabTriggerDispatchGate {
 	var deferred, unverifiedScopes []string
+	var scheduleOwnerDeferred string
 	if api == nil {
 		deferred = append(deferred, "the trigger account cannot be verified against live project state without the trigger-account API")
 	}
@@ -103,16 +136,17 @@ func CheckGitLabTriggerDispatchGate(ctx context.Context, client forge.Client, ap
 			deferred = append(deferred, reason)
 		}
 		unverifiedScopes = unverified
-		if reason := gitlabTriggerScheduleMergeAccessProblem(ctx, client, owner, repo, branch); reason != "" {
-			deferred = append(deferred, reason)
-		}
-		// Unrelated user jobs must not run in the trigger or agent child
-		// (source=pipeline) pipelines: they would receive the protected
-		// credentials those pipelines carry.
-		if problem, err := gitlabDispatchExtraWorkProblem(ctx, client, owner, repo, branch); err != nil {
+		// Schedule ownership only: a trigger account without merge access
+		// can still start webhook pipelines through its deploy-key grant.
+		scheduleOwnerDeferred = gitlabTriggerScheduleMergeAccessProblem(ctx, client, owner, repo, branch)
+		// Unrelated user jobs must not run in the trigger, agent child
+		// (source=pipeline) or scheduled pipelines: they would receive the
+		// protected credentials those pipelines carry. Every source's
+		// finding is listed (#9708).
+		if problems, err := GitLabDispatchExtraWorkProblems(ctx, client, owner, repo, branch); err != nil {
 			deferred = append(deferred, "could not verify that unrelated jobs are excluded from trigger and agent child pipelines: "+err.Error())
-		} else if problem != "" {
-			deferred = append(deferred, problem)
+		} else {
+			deferred = append(deferred, problems...)
 		}
 	}
 	if reason := gitlabDispatchRouteScaffoldProblem(ctx, client, owner, repo, manifest); reason != "" {
@@ -139,7 +173,35 @@ func CheckGitLabTriggerDispatchGate(ctx context.Context, client forge.Client, ap
 	// completes; the intentionally pending retirement alone is not drift for
 	// this gate.
 	deferred = append(deferred, gitlabRetiredPublishedSafetyProblems(ctx, client, api, owner, repo, branch)...)
-	return GitLabTriggerDispatchGate{Ready: len(deferred) == 0, Deferred: deferred, UnverifiedInheritedScopes: unverifiedScopes}
+	gate := GitLabTriggerDispatchGate{Ready: len(deferred) == 0, Deferred: deferred, ScheduleOwnerDeferred: scheduleOwnerDeferred, UnverifiedInheritedScopes: unverifiedScopes}
+	if gate.Ready {
+		grant, err := gitlabTriggerPushGrant(ctx, client, owner, repo, branch)
+		if err != nil {
+			// The diagnosis above read the same ledger; a failure now means
+			// it changed or became unreadable, so nothing is verified.
+			gate.Ready, gate.Deferred = false, []string{err.Error()}
+			return gate
+		}
+		gate.PushGrant = grant
+	}
+	return gate
+}
+
+// gitlabTriggerPushGrant reads the trigger account's recorded deploy-key push
+// grant on branch from the ledger.
+func gitlabTriggerPushGrant(ctx context.Context, client forge.Client, owner, repo, branch string) (*GitLabTriggerPushGrant, error) {
+	raw, exists, err := client.GetRepoVariable(ctx, owner, repo, forge.VarGitLabTriggerAccount)
+	if err != nil {
+		return nil, fmt.Errorf("could not re-read the trigger account ledger to report its push grant: %w", safeAPIError("reading the trigger account ledger", err))
+	}
+	if !exists {
+		return nil, errors.New("the trigger account ledger disappeared while the activation gate was checked")
+	}
+	st, err := decodeGitLabTriggerAccountState(raw)
+	if err != nil || st.AccountID <= 0 || st.DeployKeyID <= 0 || st.Branch != branch {
+		return nil, errors.New("the trigger account ledger changed while the activation gate was checked")
+	}
+	return &GitLabTriggerPushGrant{AccountID: st.AccountID, AccountName: st.accountName(), DeployKeyID: st.DeployKeyID, Branch: st.Branch}, nil
 }
 
 // gitlabRetiredPublishedSafetyProblems returns the deferral reasons for retired
@@ -186,30 +248,41 @@ func gitlabRetiredPublishedSafetyProblems(ctx context.Context, client forge.Clie
 // GitLab Free cannot add an individual Developer to allowed_to_merge, so when
 // only Maintainers can merge the schedules stay installer-owned on the Poller
 // API route. Existing Developer-role or exact account-user merge grants can
-// enable the move without widening project permissions.
+// enable the move without widening project permissions. The result decides
+// schedule ownership only and never defers activation (#9343): the webhook's
+// trigger pipelines need branch push or merge access, which the deploy-key
+// grant gives the account.
 func gitlabTriggerScheduleMergeAccessProblem(ctx context.Context, client forge.Client, owner, repo, branch string) string {
+	problem, _ := gitlabTriggerScheduleMergeAccess(ctx, client, owner, repo, branch)
+	return problem
+}
+
+// gitlabTriggerScheduleMergeAccess is gitlabTriggerScheduleMergeAccessProblem
+// that also reports whether the protected-branch rule was read, so a problem
+// with verified set means the account positively lacks merge permission.
+func gitlabTriggerScheduleMergeAccess(ctx context.Context, client forge.Client, owner, repo, branch string) (problem string, verified bool) {
 	raw, exists, err := client.GetRepoVariable(ctx, owner, repo, forge.VarGitLabTriggerAccount)
 	if err != nil || !exists {
 		// DiagnoseGitLabTriggerAccount reports the missing or unreadable ledger.
-		return ""
+		return "", false
 	}
 	state, err := decodeGitLabTriggerAccountState(raw)
 	if err != nil || state.AccountID <= 0 || state.Branch != branch {
-		return ""
+		return "", false
 	}
 	rule, err := client.GetProtectedBranch(ctx, owner, repo, branch)
 	if err != nil || rule == nil {
-		return "the protected default branch's merge permissions cannot be verified for the trigger account"
+		return "the protected default branch's merge permissions cannot be verified for the trigger account", false
 	}
 	if roleAllowsPoller(rule.MergeAccessLevels) {
-		return ""
+		return "", true
 	}
 	for _, grant := range rule.MergeAccessLevels {
 		if grant.UserID == state.AccountID {
-			return ""
+			return "", true
 		}
 	}
-	return "the trigger account lacks merge permission on the protected default branch, which GitLab requires for scheduled pipelines; managed schedules stay installer-owned on the Poller route"
+	return "the trigger account lacks merge permission on the protected default branch, which GitLab requires of a protected-branch schedule owner", true
 }
 
 // GitLabScheduleReactivationDeferral returns a reason to keep disabled managed
@@ -244,8 +317,12 @@ func GitLabScheduleReactivationDeferral(ctx context.Context, client forge.Client
 	if !landed {
 		return "compatible agent and poll templates have not landed on the default branch"
 	}
-	if err := requireGitLabRestrictionBeforeDelivery(ctx, client, owner, repo); err != nil {
-		return "the pipeline-variable override restriction is not verified as no_one_allowed"
+	refusal, err := gitlabRestrictionDeliveryProblem(ctx, client, owner, repo)
+	if err != nil {
+		return "could not verify the pipeline-variable override restriction: " + err.Error()
+	}
+	if refusal != "" {
+		return refusal
 	}
 	project, err := client.GetRepo(ctx, owner, repo)
 	if err != nil || project == nil || project.DefaultBranch == "" {
@@ -566,6 +643,13 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 		"__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabAgentRunnerTags(manifest)),
 		"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabControlRunnerTags(manifest)),
 	).Replace(string(shipped)))
+	// The installer merges gitlab.control_runner_variables into the control
+	// jobs' variables: block, so compare against the same rendering.
+	renderedVars, err := scaffold.RenderControlRunnerVariables(job.templatePath, string(shipped), gitlabControlRunnerVariables(manifest))
+	if err != nil {
+		return "could not verify the shipped " + job.templatePath + " " + job.label + " contract: " + err.Error()
+	}
+	shipped = []byte(renderedVars)
 	// The installer also renders the runner image tag from fullsend_ref
 	// (#8865). The tag only selects which Fullsend-published runner image
 	// runs the job, and the gate does not know the effective ref, so it
@@ -575,12 +659,17 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 	// Fullsend, and a tag that no longer matches fullsend_ref is reported
 	// as content drift by `repos status` and repaired by `repos install`.
 	// A committed image whose tag is not one of those forms, including the
-	// unrendered placeholder, cannot run and so defers activation.
+	// unrendered placeholder, cannot run and so defers activation. Control
+	// jobs run the image scaffold.ControlImageRef selects for that tag and
+	// the manifest's runner tags, as the installer renders it. The runner
+	// image is also accepted for control jobs as a legacy form (see below).
 	tag, ok := gitlabCommittedRunnerImageTag(committed, job.jobName)
 	if !ok {
 		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 	}
-	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag))
+	controlOnAgentRunners := scaffold.ControlJobsOnAgentRunners(gitlabAgentRunnerTags(manifest), gitlabControlRunnerTags(manifest))
+	shippedUnrenderedImage := shipped
+	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag, controlOnAgentRunners))
 	if job.templatePath == fullsendAgentTemplatePath {
 		// The installer also renders config.inference.wif_audience into the
 		// agent job's id_tokens audience. The audience only selects which
@@ -593,10 +682,21 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 			}
 		}
 	}
-	if !gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
-		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
+	if gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
+		return ""
 	}
-	return ""
+	// A control job committed before the control image existed, or fetched
+	// for a pin that predates it, runs the runner image. That is a
+	// compatible legacy form (`repos status` still reports it as drift until
+	// `repos install` re-renders it), so accept it when the rest of the job
+	// matches the shipped scaffold.
+	if job.templatePath != fullsendAgentTemplatePath && !controlOnAgentRunners {
+		legacy := []byte(scaffold.RenderRunnerImageTag(string(shippedUnrenderedImage), tag, true))
+		if gitlabJobRunsShippedScript(committed, legacy, job.jobName) {
+			return ""
+		}
+	}
+	return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 }
 
 // gitlabCommittedAgentAudience returns the literal FULLSEND_ID_TOKEN audience
@@ -627,9 +727,12 @@ func gitlabCommittedAgentAudience(committed []byte, jobName string) (string, boo
 }
 
 // gitlabCommittedRunnerImageTag returns the tag of the committed job's
-// image when it is a literal scaffold.RunnerImageRepository reference with
-// a tag the installer renders (scaffold.IsRunnerImageTag). ok is false for
-// any other image or one that cannot be read as a literal scalar.
+// image when it is a literal scaffold.RunnerImageRepository or
+// scaffold.ControlImageRepository reference with a tag the installer renders
+// (scaffold.IsRunnerImageTag). ok is false for any other image or one that
+// cannot be read as a literal scalar. Which of the two repositories a job
+// may run is not decided here: the caller renders the tag into the shipped
+// job and compares the whole job, image included.
 func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bool) {
 	job, ok := gitlabJobNode(committed, jobName)
 	if !ok {
@@ -649,6 +752,9 @@ func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bo
 		return "", false
 	}
 	tag, found := strings.CutPrefix(name, scaffold.RunnerImageRepository+":")
+	if !found {
+		tag, found = strings.CutPrefix(name, scaffold.ControlImageRepository+":")
+	}
 	if !found || !scaffold.IsRunnerImageTag(tag) {
 		return "", false
 	}
@@ -857,7 +963,8 @@ func isManagedPipelineSchedule(description string) bool {
 }
 
 // gitlabTriggerDispatchOverrideRoleProblem returns a deferral reason unless
-// the live override role is exactly no_one_allowed.
+// the live override role is no_one_allowed, or a reported weaker role the
+// manifest opted in to (allow_insecure_pipeline_variables).
 func gitlabTriggerDispatchOverrideRoleProblem(ctx context.Context, client forge.Client, owner, repo string) string {
 	role, err := client.GetPipelineVariablesMinimumOverrideRole(ctx, owner, repo)
 	switch {
@@ -865,8 +972,8 @@ func gitlabTriggerDispatchOverrideRoleProblem(ctx context.Context, client forge.
 		return "ci_pipeline_variables_minimum_override_role is not supported on this GitLab instance, so pipeline variable overrides cannot be shown to be disabled"
 	case err != nil:
 		return "could not read ci_pipeline_variables_minimum_override_role: " + safeAPIError("reading the pipeline-variable override role", err).Error()
-	case role != forge.PipelineVarOverrideNoOneAllowed:
-		return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed", displayPipelineVarRole(role))
+	case !gitlabPipelineVarRoleAccepted(ctx, owner, repo, role):
+		return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed; to apply the restriction, %s", displayPipelineVarRole(role), gitlabPipelineVarRestrictionHint)
 	}
 	return ""
 }

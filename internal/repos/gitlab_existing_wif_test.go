@@ -58,18 +58,48 @@ func TestValidateGCPServiceAccountEmail(t *testing.T) {
 	for _, ok := range []string{testServiceAccount, "my-agent@my-project-123.iam.gserviceaccount.com", "agent-sa@project.example.com.iam.gserviceaccount.com"} {
 		assert.NoError(t, validateGCPServiceAccountEmail(ok), ok)
 	}
+	// Values not shaped like <name>@<project>.iam.gserviceaccount.com.
 	for _, bad := range []string{
+		"",
 		"agent-sa",
 		"agent-sa@example-project",
 		"agent-sa@example-project.gserviceaccount.com",
-		"Agent-SA@example-project.iam.gserviceaccount.com",
-		"ab@example-project.iam.gserviceaccount.com",
+		"@example-project.iam.gserviceaccount.com",
+		"agent-sa@.iam.gserviceaccount.com",
+		"agent-sa@other@example-project.iam.gserviceaccount.com",
 		`agent-sa@example-project.iam.gserviceaccount.com"`,
 		"agent-sa@example-project.iam.gserviceaccount.com\n",
 	} {
 		err := validateGCPServiceAccountEmail(bad)
 		require.Error(t, err, "%q", bad)
-		assert.Contains(t, err.Error(), "full service account email")
+		assert.Contains(t, err.Error(), "is not a full service account email (expected <name>@<project>.iam.gserviceaccount.com)", "%q", bad)
+	}
+	// Well-shaped values whose <name> or <project> breaks a rule name the
+	// rule instead of claiming the email is not full.
+	for bad, want := range map[string]string{
+		"FOOBAR333@foo.iam.gserviceaccount.com":                 `<name> "FOOBAR333" must contain only lowercase letters, digits, and hyphens`,
+		"agent_sa@example-project.iam.gserviceaccount.com":      `<name> "agent_sa" must contain only lowercase letters, digits, and hyphens`,
+		"agent\"sa@example-project.iam.gserviceaccount.com":     `must contain only lowercase letters, digits, and hyphens`,
+		"agent\nsa@example-project.iam.gserviceaccount.com":     `must contain only lowercase letters, digits, and hyphens`,
+		"1agent-sa@example-project.iam.gserviceaccount.com":     `<name> "1agent-sa" must start with a lowercase letter`,
+		"-agent-sa@example-project.iam.gserviceaccount.com":     `<name> "-agent-sa" must start with a lowercase letter`,
+		"agent-sa-@example-project.iam.gserviceaccount.com":     `<name> "agent-sa-" must not end with a hyphen`,
+		"ab@example-project.iam.gserviceaccount.com":            `<name> "ab" must be 6-30 characters long (got 2)`,
+		"agent@example-project.iam.gserviceaccount.com":         `<name> "agent" must be 6-30 characters long (got 5)`,
+		strings.Repeat("a", 31) + "@p1.iam.gserviceaccount.com": `must be 6-30 characters long (got 31)`,
+		"agent-sa@Example-Project.iam.gserviceaccount.com":      `<project> "Example-Project" must contain only lowercase letters, digits, dots, and hyphens`,
+		"agent-sa@-project.iam.gserviceaccount.com":             `<project> "-project" must contain only lowercase letters, digits, dots, and hyphens, and start and end with a letter or digit`,
+		"agent-sa@project..iam.gserviceaccount.com":             `<project> "project." must`,
+	} {
+		err := validateGCPServiceAccountEmail(bad)
+		require.Error(t, err, "%q", bad)
+		assert.Contains(t, err.Error(), "is not a valid service account email: ", "%q", bad)
+		assert.Contains(t, err.Error(), want, "%q", bad)
+		assert.NotContains(t, err.Error(), "full service account email", "%q", bad)
+	}
+	// Boundary lengths of <name> pass.
+	for _, ok := range []string{"abcdef@p1.iam.gserviceaccount.com", strings.Repeat("a", 30) + "@p1.iam.gserviceaccount.com"} {
+		assert.NoError(t, validateGCPServiceAccountEmail(ok), ok)
 	}
 }
 
@@ -120,7 +150,7 @@ func TestApplyEffectiveInfrastructure_ExistingWIFOptionsInertOutsideGitLabVertex
 	for _, auth := range []string{InferenceAuthOpenAIAPIKey, InferenceAuthOpenAIWIF} {
 		t.Run(auth, func(t *testing.T) {
 			m := gitlabExistingWIFManifest(t, options)
-			m.Defaults.Inference.Auth = auth
+			m.Defaults.Inference.Auth = InferenceAuthSelection(auth)
 			rc, err := resolvedFor(t, m, "group", "project", "")
 			require.NoError(t, err)
 			assert.Empty(t, rc.DeclaredWIFAudience)
@@ -170,7 +200,7 @@ func TestConverge_GitLabExistingWIFOptionsInertForOpenAI(t *testing.T) {
 	m := gitlabExistingWIFManifest(t, "inference:\n  wif_audience: custom-audience\n  service_account: "+testServiceAccount+"\n")
 	m.Defaults.Inference.Auth = InferenceAuthOpenAIAPIKey
 	spy := &spyScaffoldCommit{}
-	result, err := Converge(context.Background(), ConvergeConfig{Manifest: m, MaxConcurrency: 4, Direct: true, OpenAIAPIKey: "sk-test-key-0123456789"},
+	result, err := Converge(context.Background(), ConvergeConfig{Manifest: m, MaxConcurrency: 4, Direct: true, OpenAIAPIKey: testOpenAIAPIKey},
 		newTestClientFactory(fc), spy.fn(), noopProgress)
 	require.NoError(t, err)
 	require.Empty(t, result.Failed(), "results: %+v", result.Results)
@@ -255,7 +285,7 @@ func TestBuildScaffoldFiles_GitLabAgentAudience(t *testing.T) {
 	shipped, err := scaffold.GitLabPerRepoFile(fullsendAgentTemplatePath)
 	require.NoError(t, err)
 	wantDefault := strings.ReplaceAll(string(shipped), "__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(nil))
-	wantDefault = scaffold.RenderRunnerImageTag(wantDefault, scaffold.ResolveRunnerImageTag("", ""))
+	wantDefault = scaffold.RenderRunnerImageTag(wantDefault, scaffold.ResolveRunnerImageTag("", ""), false)
 	assert.Equal(t, wantDefault, gitlabAgentTemplate(t, defaultFiles), "an unset audience keeps the shipped template byte for byte")
 
 	cfg.InferenceWIFAudience = testExistingAudience

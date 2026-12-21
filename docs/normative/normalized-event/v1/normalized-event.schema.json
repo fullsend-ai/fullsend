@@ -139,7 +139,7 @@
           "pattern": "^[A-Za-z][A-Za-z0-9_]+-\\d+$",
           "minLength": 1,
           "maxLength": 255,
-          "description": "Human-readable work item key when the source system uses one (e.g. Jira PROJ-123). Required when source.system is jira."
+          "description": "Human-readable work item key when the source system uses one (e.g. Jira PROJ-123). Required when source.system is jira, and must then match the Jira work item key pattern ^[A-Z][A-Z0-9_]+-[1-9][0-9]*$ (enforced by normalized-event validation; the pattern here is the cross-system shape)."
         },
         "url": {
           "type": "string",
@@ -231,7 +231,7 @@
             "body": {
               "type": "string",
               "maxLength": 4096,
-              "description": "Comment body truncated to 4096 Unicode code points for dispatch transport."
+              "description": "Comment body truncated to 4096 Unicode code points by the source adapter; a /fs-* command body is carried unshortened only on the GitLab target, while the GitHub target keeps the 4096 cap for command bodies too. maxLength is the adapter cap and holds for the GitHub target and non-command bodies; a GitLab-target command body is the documented exception and may exceed it up to the dispatch chunk budget. Non-command bodies are bounded further by the GitLab dispatch transport (270 code points)."
             },
             "instruction": {
               "type": "string",
@@ -331,6 +331,10 @@
         "is_entity_author": {
           "type": "boolean",
           "description": "True when actor.id is the author of the work item, change proposal, or conversation."
+        },
+        "is_entity_assignee": {
+          "type": "boolean",
+          "description": "Optional. True when actor.id is one of the entity's current assignees when the event is built; false when the entity has no assignee, the actor is not one, or assignees cannot be determined. Reviewers are not assignees. A routing field like is_entity_author: it never grants permission. Absent is equivalent to false."
         }
       },
       "allOf": [
@@ -385,6 +389,17 @@
             "maxLength": 255
           },
           "description": "Snapshot of label names on the entity at event time. See state.conversation for conversation-specific label semantics."
+        },
+        "issue_type": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "name", "is_subtask"],
+          "description": "Current work-item type from the tracker snapshot; omitted when unavailable.",
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 255 },
+            "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+            "is_subtask": { "type": "boolean" }
+          }
         },
         "conversation": {
           "type": "object",
@@ -449,7 +464,16 @@
               "minimum": 1
             },
             "head_repo": {
-              "$ref": "#/$defs/repo_path"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/repo_path"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 0
+                }
+              ],
+              "description": "Repository path of the head (source) repository. May be the empty string only when is_fork is true and the adapter cannot read the fork (deleted fork, or a GitLab source project the poller gets 404 or 403 for); a nonempty value must be a valid repository path."
             },
             "base_repo": {
               "$ref": "#/$defs/repo_path"
@@ -475,6 +499,16 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 255
+            },
+            "author_kind": {
+              "type": "string",
+              "enum": ["coder", "bot", "human"],
+              "description": "The change proposal author's classification as the adapter resolved it (#7421; the GitLab cron-poll and webhook adapters are the only adapters that populate it today): 'coder' is the configured fullsend coder identity, 'bot' an author the poller's bot detection classifies as a bot (the MR author's GitLab bot flag, the registered Poller or Analyst identity, or the project access token username pattern — the nested author object can omit the bot flag on any bot, per instance), 'human' everything else (a third-party bot on such an instance whose username defeats the access-token pattern classifies as 'human', erring toward the side author-sensitive gates already restrict). Empty/absent means the author could not be resolved and MUST be treated as unknown: consumers fail closed for author-sensitive gates, the same way they do for a nil change_proposal on fork-sensitive ones. It is a resolved routing fact, not authorization."
+            },
+            "author_role": {
+              "type": "string",
+              "enum": ["admin", "maintain", "write", "triage", "read", "none", "external"],
+              "description": "The change proposal author's project membership role as the adapter resolved it (#7421; the GitLab cron-poll and webhook adapters are the only adapters that populate it today), in the same normalized vocabulary as actor.role (GitLab access levels map through it: Developer maps to 'write'). Resolved for every author the adapter could classify except the configured coder identity, which skips the lookup (the fix gate exempts it, matching GitHub's bot path); a confirmed non-member resolves to 'none' — an author removed from the project — and a lookup failure fails the change-proposal state instead of emitting an unresolved value, so empty/absent means a producer that did not resolve it and the fullsend-fix label stays that author's explicit consent, the fail-closed default for unclassifiable authors. It is a resolved routing fact, not authorization."
             },
             "is_fork": {
               "type": "boolean"
@@ -578,8 +612,8 @@
       "properties": {
         "system": {
           "type": "string",
-          "enum": ["github", "gitlab", "jira", "manual", "schedule"],
-          "description": "Event provenance. v1 adapters emit github (webhooks), gitlab (cron-poll input per ADR 0067; shipped native-webhook input per ADR 0125, with live validation partial), jira (poll input), manual, or schedule."
+          "enum": ["github", "gitlab", "forgejo", "jira", "manual", "schedule"],
+          "description": "Event provenance. v1 adapters emit github (webhooks), gitlab (cron-poll input per ADR 0067; shipped native-webhook input per ADR 0125, with live validation partial), forgejo (Forgejo Actions event input), jira (poll input), manual, or schedule."
         },
         "raw_type": {
           "type": "string",

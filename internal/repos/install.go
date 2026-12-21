@@ -57,13 +57,13 @@ type InstallConfig struct {
 
 	// InferenceAuth is the repository's effective inference.auth
 	// (InferenceAuthVertexWIF, InferenceAuthOpenAIAPIKey or
-	// InferenceAuthOpenAIWIF). It selects
+	// InferenceAuthOpenAIWIF, or a comma-joined mix of them). It selects
 	// which inference credentials Install writes. Empty keeps the legacy
 	// behavior: the Vertex secrets are written when InferenceProject is set.
 	InferenceAuth string
 
 	// OpenAIAPIKey is the static OpenAI API key written as
-	// FULLSEND_OPENAI_API_KEY when InferenceAuth is
+	// FULLSEND_OPENAI_API_KEY when InferenceAuth selects
 	// InferenceAuthOpenAIAPIKey. It comes from the command line only;
 	// it is never persisted to the manifest and never logged.
 	OpenAIAPIKey string
@@ -73,6 +73,10 @@ type InstallConfig struct {
 	UpstreamRef string
 	// UpstreamTag is the version tag corresponding to UpstreamRef (e.g., "v0.42.0").
 	UpstreamTag string
+	// UpstreamRepo is the owner/repo slug hosting the reusable workflows
+	// non-vendored GitHub callers reference (github.fullsend_repo). Empty
+	// uses config.DefaultUpstreamRepo. Ignored for GitLab.
+	UpstreamRepo string
 
 	// Pinned reports whether UpstreamRef came from an explicit manifest
 	// fullsend_ref pin (resolveTargetRef's manifestRef) rather than the
@@ -80,9 +84,8 @@ type InstallConfig struct {
 	// pin uses the running binary's release-default UpstreamRef together
 	// with its embedded templates, which match that ref by construction —
 	// PrebuiltScaffoldFiles is unnecessary there. An explicit pin can
-	// target a different release, so GitLab requires PrebuiltScaffoldFiles
-	// fetched for that ref. Leave false for GitHub and for unpinned
-	// installs.
+	// target a different release and requires matching templates unless
+	// the install is vendored.
 	Pinned bool
 
 	// Skip flags control which install steps are executed. Set by callers
@@ -134,6 +137,10 @@ type InstallConfig struct {
 	// control-plane jobs (poll today). Independent of AgentRunnerTags:
 	// unset renders an empty (untagged) tag list, not the agent tags.
 	ControlRunnerTags []string
+
+	// ControlRunnerVariables are GitLab CI/CD variables merged into the
+	// control-plane jobs' variables: block (gitlab.control_runner_variables).
+	ControlRunnerVariables map[string]string
 
 	// Direct controls scaffold delivery: true pushes directly to the default
 	// branch; false creates a PR.
@@ -279,6 +286,9 @@ func Install(ctx context.Context, cfg InstallConfig,
 			return result, fmt.Errorf("pinned GitLab installation requires matching upstream scaffold templates")
 		}
 	}
+	if cfg.Forge == ForgeGitHub && cfg.Pinned && !cfg.VendorBinary && cfg.PrebuiltScaffoldFiles == nil {
+		return result, fmt.Errorf("pinned GitHub installation requires matching upstream scaffold templates")
+	}
 
 	mintURL := cfg.MintURL
 	if cfg.Forge == ForgeGitHub && mintURL == "" {
@@ -307,7 +317,7 @@ func Install(ctx context.Context, cfg InstallConfig,
 	}
 
 	// Validate WIF provider when Vertex inference secrets will be written.
-	if !cfg.ReuseSecrets && cfg.InferenceAuth != InferenceAuthOpenAIAPIKey && cfg.InferenceProject != "" {
+	if !cfg.ReuseSecrets && writesVertexSecrets(cfg.InferenceAuth) && cfg.InferenceProject != "" {
 		if wifProvider == "" {
 			return result, fmt.Errorf("WIF provider required for repository secret configuration; set WIFProvider or enable WIF provisioning")
 		}
@@ -472,6 +482,10 @@ type DriftConfig struct {
 	// resolved through gitlabControlRunnerTags; independent of
 	// AgentRunnerTags, so an unset control_runner_tags stays empty here.
 	ControlRunnerTags []string
+
+	// ControlRunnerVariables are the GitLab CI/CD variables from the
+	// manifest's GitLab platform section merged into control-plane jobs.
+	ControlRunnerVariables map[string]string
 }
 
 // driftInstallConfig constructs the InstallConfig used by both the
@@ -482,20 +496,22 @@ type DriftConfig struct {
 func driftInstallConfig(resolved ResolvedConfig, dcfg DriftConfig) InstallConfig {
 	ref := resolved.FullsendRef
 	return InstallConfig{
-		Owner:             resolved.Owner,
-		Repo:              resolved.Repo,
-		Forge:             resolved.Forge,
-		Roles:             config.PerRepoDefaultRoles(),
-		MintURL:           resolved.MintURL,
-		UpstreamRef:       ref,
-		UpstreamTag:       ref,
-		Runtime:           resolved.Runtime,
-		VendorBinary:      resolved.Vendor,
-		InferenceAuth:     resolved.InferenceAuth,
-		InferenceRegion:   resolved.InferenceRegion,
-		ReviewAppClientID: dcfg.ReviewAppClientID,
-		AgentRunnerTags:   dcfg.AgentRunnerTags,
-		ControlRunnerTags: dcfg.ControlRunnerTags,
+		Owner:                  resolved.Owner,
+		Repo:                   resolved.Repo,
+		Forge:                  resolved.Forge,
+		Roles:                  config.PerRepoDefaultRoles(),
+		MintURL:                resolved.MintURL,
+		UpstreamRef:            ref,
+		UpstreamTag:            ref,
+		UpstreamRepo:           resolved.FullsendRepo,
+		Runtime:                resolved.Runtime,
+		VendorBinary:           resolved.Vendor,
+		InferenceAuth:          resolved.InferenceAuth,
+		InferenceRegion:        resolved.InferenceRegion,
+		ReviewAppClientID:      dcfg.ReviewAppClientID,
+		AgentRunnerTags:        dcfg.AgentRunnerTags,
+		ControlRunnerTags:      dcfg.ControlRunnerTags,
+		ControlRunnerVariables: dcfg.ControlRunnerVariables,
 		// The configured token audience is rendered into the GitLab agent
 		// template, so content drift compares against the rendered file.
 		InferenceWIFAudience:    resolved.DeclaredWIFAudience,
@@ -522,7 +538,7 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 	if resolved.FullsendRef == "" {
 		return nil, nil
 	}
-	matchingRelease := resolved.FullsendRef == dcfg.UpstreamRef || resolved.FullsendRef == dcfg.UpstreamTag
+	matchingRelease := matchesRunningRelease(resolved.FullsendRepo, resolved.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag)
 	if resolved.Forge == ForgeGitLab && (resolved.Vendor || (refResolver == nil && !matchingRelease)) {
 		return nil, fmt.Errorf("matching pinned GitLab templates require an upstream client and non-vendored runtime")
 	}
@@ -541,35 +557,13 @@ func ExpectedScaffoldContent(ctx context.Context, resolved ResolvedConfig, dcfg 
 			resolved.FullsendRef, dcfg.UpstreamRef, dcfg.UpstreamTag)
 	}
 
-	// When the manifest pins a fullsend_ref, fetch remote scaffold
-	// templates so the baseline matches the pinned version's templates
-	// rather than the running binary's embedded templates. This is the
-	// same logic the converge path uses in convergeContentDriftFiles.
-	manifestRef := resolved.FullsendRef
-	// When vendored, the running binary's embedded templates match the
-	// binary being committed to the repo — no version-skew concern, so
-	// skip the remote fetch to avoid unnecessary API calls.
-	if manifestRef != "" && !matchingRelease && refResolver != nil && !installCfg.VendorBinary {
-		ref := manifestRef
-		if isSemver(manifestRef) {
-			if sha := refResolver.Resolve(ctx, manifestRef); sha != manifestRef {
-				ref = sha
-				installCfg.UpstreamRef = ref
-			}
+	if !matchingRelease && !installCfg.VendorBinary {
+		if refResolver != nil && isSemver(resolved.FullsendRef) {
+			installCfg.UpstreamRef = refResolver.Resolve(ctx, resolved.FullsendRef)
 		}
-		scaffoldFiles, fetchErr := FetchRemoteScaffold(
-			ctx, refResolver.client,
-			manifestRef, ref, resolved.Forge,
-			dcfg.AgentRunnerTags, dcfg.ControlRunnerTags,
-			installCfg.VendorBinary,
-		)
-		if fetchErr == nil {
-			installCfg.PrebuiltScaffoldFiles = scaffoldFiles
-		} else if resolved.Forge == ForgeGitLab {
-			return nil, fmt.Errorf("fetching pinned GitLab scaffold: %w", fetchErr)
+		if err := installCfg.loadPinnedScaffold(ctx, refResolver, resolved.FullsendRef); err != nil {
+			return nil, err
 		}
-		// GitHub may fall back to embedded templates. GitLab must preserve
-		// the pinned dispatch contract and therefore rejects fetch failures.
 	}
 
 	return BuildScaffoldFiles(installCfg)
@@ -636,9 +630,11 @@ func BuildScaffoldFiles(cfg InstallConfig) ([]forge.TreeFile, error) {
 	} else {
 		switch cfg.Forge {
 		case ForgeGitHub:
-			installFiles, err = scaffold.CollectPerRepoInstallFiles(cfg.VendorBinary, cfg.UpstreamRef, cfg.UpstreamTag)
+			opts := scaffold.RenderOptionsForInstall(cfg.VendorBinary, cfg.UpstreamRef, cfg.UpstreamTag)
+			opts.UpstreamRepo = cfg.UpstreamRepo
+			installFiles, err = scaffold.CollectPerRepoInstallFilesWith(opts)
 		case ForgeGitLab:
-			installFiles, err = scaffold.CollectGitLabPerRepoInstallFiles(cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.UpstreamRef, cfg.UpstreamTag)
+			installFiles, err = scaffold.CollectGitLabPerRepoInstallFiles(cfg.AgentRunnerTags, cfg.ControlRunnerTags, cfg.ControlRunnerVariables, cfg.UpstreamRef, cfg.UpstreamTag)
 		default:
 			return nil, fmt.Errorf("unsupported forge %q for scaffold generation", cfg.Forge)
 		}
@@ -759,25 +755,32 @@ func installVarsForForge(cfg InstallConfig, mintURL string) (map[string]string, 
 }
 
 // installSecretsForForge returns the inference secrets to write for the
-// repository's inference.auth. For openai-api-key it returns
-// FULLSEND_OPENAI_API_KEY when a key was supplied; otherwise it returns
-// the Vertex pair when InferenceProject is set. Returns nil when no
-// input was supplied for the selected method.
+// repository's inference.auth. When the selection includes openai-api-key
+// it returns FULLSEND_OPENAI_API_KEY if a key was supplied; when it
+// includes a Vertex-using method (or is the legacy empty selection) it
+// returns the Vertex pair if InferenceProject is set. A mix gets both
+// groups whose inputs were supplied. Returns nil when no input was
+// supplied for any selected method.
 func installSecretsForForge(cfg InstallConfig, wifProvider string) map[string]string {
-	if cfg.InferenceAuth == InferenceAuthOpenAIAPIKey {
-		if cfg.OpenAIAPIKey == "" {
-			return nil
-		}
-		return map[string]string{forge.SecretOpenAIAPIKey: cfg.OpenAIAPIKey}
+	secrets := make(map[string]string)
+	if inferenceAuthHas(cfg.InferenceAuth, InferenceAuthOpenAIAPIKey) && cfg.OpenAIAPIKey != "" {
+		secrets[forge.SecretOpenAIAPIKey] = cfg.OpenAIAPIKey
 	}
-	if cfg.InferenceProject == "" {
+	if writesVertexSecrets(cfg.InferenceAuth) && cfg.InferenceProject != "" {
+		secrets[forge.SecretGCPProjectID] = cfg.InferenceProject
+		secrets[forge.SecretGCPWIFProvider] = wifProvider
+	}
+	if len(secrets) == 0 {
 		return nil
 	}
+	return secrets
+}
 
-	return map[string]string{
-		forge.SecretGCPProjectID:   cfg.InferenceProject,
-		forge.SecretGCPWIFProvider: wifProvider,
-	}
+// writesVertexSecrets reports whether Install writes the Vertex pair for
+// auth when a GCP project is supplied: any Vertex-using selection, and the
+// legacy empty selection of callers outside convergence.
+func writesVertexSecrets(auth string) bool {
+	return auth == "" || usesVertexCredentials(auth)
 }
 
 // requiredVariables lists the per-repo variables that must exist for a
@@ -853,22 +856,35 @@ func requiredSecretsForForge(forgeName string) []string {
 // empty selection) uses the GCP project ID and WIF provider pair.
 // openai-wif needs no secret of its own; it returns the GCP pair, which
 // stays optional there and is written only when Vertex inputs are
-// supplied, so an OpenAI parent can keep Vertex sub-agents.
+// supplied, so an OpenAI parent can keep Vertex sub-agents. A mix returns
+// the union for its methods, the OpenAI key first.
 func inferenceSecretsForAuth(auth string) []string {
-	if auth == InferenceAuthOpenAIAPIKey {
-		return []string{forge.SecretOpenAIAPIKey}
+	var names []string
+	if inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) {
+		names = append(names, forge.SecretOpenAIAPIKey)
 	}
-	return requiredSecrets
+	if writesVertexSecrets(auth) {
+		names = append(names, requiredSecrets...)
+	}
+	return names
 }
 
 // requiredInferenceSecretsForAuth returns the inference secrets that must
-// exist (or be supplied) for auth to be usable. openai-wif requires none:
-// its identifiers are non-secret configuration checked separately.
+// exist (or be supplied) for auth to be usable: FULLSEND_OPENAI_API_KEY
+// when the selection includes openai-api-key, and the GCP pair when it
+// includes vertex-wif. openai-wif requires none: its identifiers are
+// non-secret configuration checked separately. A gateway-only repository
+// (empty auth past RequireInferenceAuth) requires none either: its
+// inference.gateway route authenticates on its own.
 func requiredInferenceSecretsForAuth(auth string) []string {
-	if auth == InferenceAuthOpenAIWIF {
-		return nil
+	var names []string
+	if inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) {
+		names = append(names, forge.SecretOpenAIAPIKey)
 	}
-	return inferenceSecretsForAuth(auth)
+	if inferenceAuthHas(auth, InferenceAuthVertexWIF) {
+		names = append(names, requiredSecrets...)
+	}
+	return names
 }
 
 // managedInferenceSecrets returns every Fullsend-managed inference
@@ -891,22 +907,28 @@ func managedInferenceSecrets() []string {
 }
 
 // obsoleteInferenceSecrets returns the Fullsend-managed inference secrets
-// that belong to the method auth did not select. Convergence removes them
-// only after the selected method's credentials are established. GitLab's
-// unprefixed OPENAI_API_KEY is never included: it may be shared with
-// other jobs and Fullsend does not manage it.
+// that no method auth selects uses: every managed inference secret except
+// those of inferenceSecretsForAuth. Convergence removes them only after
+// the selected methods' credentials are established. GitLab's unprefixed
+// OPENAI_API_KEY is never included: it may be shared with other jobs and
+// Fullsend does not manage it. An empty selection (gateway-only) makes
+// nothing obsolete.
 //
 // openai-wif makes only FULLSEND_OPENAI_API_KEY obsolete: the GCP pair
 // may still serve Vertex sub-agents of an OpenAI parent, so it is kept.
+// A mix that includes openai-api-key keeps FULLSEND_OPENAI_API_KEY too.
 func obsoleteInferenceSecrets(auth string) []string {
-	switch auth {
-	case InferenceAuthOpenAIAPIKey:
-		return requiredSecrets
-	case InferenceAuthVertexWIF, InferenceAuthOpenAIWIF:
-		return []string{forge.SecretOpenAIAPIKey}
-	default:
+	if auth == "" {
 		return nil
 	}
+	used := inferenceSecretsForAuth(auth)
+	var obsolete []string
+	for _, name := range managedInferenceSecrets() {
+		if !slices.Contains(used, name) {
+			obsolete = append(obsolete, name)
+		}
+	}
+	return obsolete
 }
 
 // obsoleteVariable is a Fullsend-managed inference variable the
@@ -926,13 +948,16 @@ type obsoleteVariable struct {
 // is established.
 func obsoleteInferenceVariables(cfg ResolvedConfig) []obsoleteVariable {
 	authReason := "inference.auth is " + cfg.InferenceAuth
+	if cfg.InferenceAuth == "" {
+		authReason = "inference is routed through inference.gateway"
+	}
 	var vars []obsoleteVariable
-	if cfg.InferenceAuth == InferenceAuthOpenAIAPIKey {
+	if cfg.InferenceAuth != "" && !usesVertexCredentials(cfg.InferenceAuth) {
 		vars = append(vars, obsoleteVariable{name: forge.VarGCPRegion, reason: authReason})
 	}
 	if cfg.Forge == ForgeGitLab && cfg.DeclaredServiceAccount == "" {
 		reason := "inference.service_account is not declared"
-		if cfg.InferenceAuth != InferenceAuthVertexWIF {
+		if !inferenceAuthHas(cfg.InferenceAuth, InferenceAuthVertexWIF) {
 			reason = authReason
 		}
 		vars = append(vars, obsoleteVariable{name: forge.VarGCPServiceAccount, reason: reason})
@@ -941,10 +966,10 @@ func obsoleteInferenceVariables(cfg ResolvedConfig) []obsoleteVariable {
 }
 
 // inferenceRegionForAuth returns region when auth uses Vertex and ""
-// otherwise, so OpenAI-only repositories never get FULLSEND_GCP_REGION
-// written or value-checked.
+// otherwise, so OpenAI-only and gateway-only repositories never get
+// FULLSEND_GCP_REGION written or value-checked.
 func inferenceRegionForAuth(auth, region string) string {
-	if auth == InferenceAuthOpenAIAPIKey {
+	if !usesVertexCredentials(auth) {
 		return ""
 	}
 	return region

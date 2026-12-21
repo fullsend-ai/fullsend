@@ -78,7 +78,7 @@ func (v *STSVerifier) Verify(ctx context.Context, rawToken string) (*Claims, err
 
 	providerName := v.resolveWIFProvider(claims.Repository)
 	if err := v.exchangeSTS(ctx, rawToken, providerName); err != nil {
-		return nil, err
+		return nil, withAuthReason(authReasonSTSExchange, err)
 	}
 
 	return claims, nil
@@ -104,26 +104,26 @@ func (v *STSVerifier) prevalidate(token string) (*Claims, error) {
 	}
 
 	if claims.Issuer != defaultGitHubOIDCIssuer {
-		return nil, fmt.Errorf("unexpected issuer: %s", claims.Issuer)
+		return nil, withAuthReason(authReasonIssuerMismatch, fmt.Errorf("unexpected issuer: %s", claims.Issuer))
 	}
 
 	if v.oidcAudience == "" {
-		return nil, fmt.Errorf("OIDC_AUDIENCE must be configured")
+		return nil, withAuthReason(authReasonAudienceMismatch, fmt.Errorf("OIDC_AUDIENCE must be configured"))
 	}
 	if !claims.Audience.Contains(v.oidcAudience) {
-		return nil, fmt.Errorf("audience mismatch")
+		return nil, withAuthReason(authReasonAudienceMismatch, fmt.Errorf("audience mismatch"))
 	}
 
 	now := time.Now().Unix()
 	skew := int64(maxClockSkew.Seconds())
 	if claims.Expiry <= now-skew {
-		return nil, fmt.Errorf("token expired")
+		return nil, withAuthReason(authReasonTokenExpired, fmt.Errorf("token expired"))
 	}
 	if claims.IssuedAt == 0 {
 		return nil, fmt.Errorf("missing iat claim")
 	}
 	if claims.IssuedAt > now+skew {
-		return nil, fmt.Errorf("token issued in the future")
+		return nil, withAuthReason(authReasonTokenNotYetValid, fmt.Errorf("token issued in the future"))
 	}
 
 	if claims.Repository == "" {

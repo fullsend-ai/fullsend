@@ -13,7 +13,10 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
-var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, requiredVariables, []string{forge.VarGCPRegion, forge.VarReviewClientID})
+// uninstallVariables are the variables uninstall deletes outside GitLab,
+// including FULLSEND_TRACE_SIGNING_KEY_ID, which install writes next to the
+// trace signing key (ADR 0154).
+var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, requiredVariables, []string{forge.VarGCPRegion, forge.VarReviewClientID, forge.VarTraceSigningKeyID})
 
 // uninstallSecrets deletes every Fullsend-managed inference secret of
 // every inference.auth method (managedInferenceSecrets), independent of
@@ -23,16 +26,23 @@ var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, required
 // uninstall is safe. It must not become requiredSecrets — probe/converge
 // require only the selected method's secrets.
 //
-// It also deletes the Jira polling credentials (FULLSEND_JIRA_TOKEN and
-// FULLSEND_JIRA_EMAIL) that `repos install` provisions for repositories
-// whose effective tracker.jira.poll.enabled is true. Install deliberately
+// It also deletes the Jira polling credentials (FULLSEND_JIRA_TOKEN,
+// FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID and
+// FULLSEND_JIRA_CLIENT_SECRET) that `repos install` provisions for repositories
+// whose effective Jira discovery is enabled (a Jira entity source with
+// discovery enabled, including tracker.jira.poll.enabled: true normalized in
+// memory). Install deliberately
 // keeps them while polling is disabled, but teardown must not leave a
 // long-lived Jira credential behind.
-var uninstallSecrets = append(managedInferenceSecrets(), jiraManagedSecrets...)
+//
+// It also deletes the trace signing key (FULLSEND_TRACE_SIGNING_KEY,
+// ADR 0154), so a torn-down repository keeps no private key. The GitHub
+// dispatch signing key has its own ownership check.
+var uninstallSecrets = slices.Concat(managedInferenceSecrets(), jiraManagedSecrets, []string{forge.SecretTraceSigningKey})
 
 // jiraManagedSecrets are the Jira polling credentials written by install
 // (convergeJiraPoll) outside installSecretsForForge.
-var jiraManagedSecrets = []string{forge.SecretJiraToken, forge.SecretJiraEmail}
+var jiraManagedSecrets = []string{forge.SecretJiraToken, forge.SecretJiraEmail, forge.SecretJiraClientID, forge.SecretJiraClientSecret}
 
 // gitlabUninstallVars intentionally does NOT include the legacy
 // FULLSEND_FORGE_TOKEN shared secret. Uninstall no longer retires it
@@ -57,6 +67,7 @@ var gitlabUninstallVars = []string{
 	forge.VarLegacyWIFProvider,
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,
@@ -78,8 +89,8 @@ var gitlabUninstallVars = []string{
 // wildcard-scoped variable, which is the one Fullsend creates.
 //
 // It also includes the Jira polling credentials, which GitLab injects into
-// every protected-branch job while they exist.
-var gitlabUninstallSecrets = slices.Concat(managedInferenceSecrets(), []string{forge.SecretTriggerToken, forge.SecretWebhookSecret}, jiraManagedSecrets)
+// every protected-branch job while they exist, and the trace signing key.
+var gitlabUninstallSecrets = slices.Concat(managedInferenceSecrets(), []string{forge.SecretTriggerToken, forge.SecretWebhookSecret}, jiraManagedSecrets, []string{forge.SecretTraceSigningKey})
 
 // gitlabScaffoldPaths is the full set of files uninstall removes. It is
 // a superset of the current install set: fullsend-dispatch.yml is no
@@ -327,11 +338,31 @@ func uninstallRepoResources(ctx context.Context, cfg ResolvedConfig, direct bool
 		deletePaths = cfg.ForgeConfig.WorkflowPaths
 	}
 	if cfg.Forge == ForgeGitHub || cfg.Forge == "" {
-		deletePaths = slices.Concat(deletePaths, scaffold.PerRepoThinCallerPaths())
+		deletePaths = slices.Concat(deletePaths, scaffold.PerRepoThinCallerPaths(), []string{scaffold.ForkPRStubPath})
 	}
 	files := make([]forge.TreeFile, 0, len(deletePaths)+1)
 	for _, p := range deletePaths {
 		files = append(files, forge.TreeFile{Path: p, Delete: true})
+	}
+
+	// The managed Jira poll caller (#9109) is removed with the rest of the
+	// scaffold, since uninstall also deletes the Jira credentials it uses.
+	// A user-owned workflow at the same path is left alone.
+	if cfg.Forge == ForgeGitHub || cfg.Forge == "" {
+		actions, err := githubJiraPollReconciler{}.Remove(ctx, jiraPollRequest{
+			Client:    client,
+			Owner:     owner,
+			Repo:      repo,
+			StageFile: func(f forge.TreeFile) { files = append(files, f) },
+		})
+		if err != nil {
+			result.Error = fmt.Errorf("checking managed Jira poll workflow before uninstall: %w", err)
+			progress(fullName, "workflow", fmt.Sprintf("Failed: %v", result.Error))
+			return result
+		}
+		for _, a := range actions {
+			progress(fullName, "workflow", a.Detail)
+		}
 	}
 
 	// For GitLab, clean fullsend entries from the root .gitlab-ci.yml
@@ -581,10 +612,11 @@ func uninstallRepoResources(ctx context.Context, cfg ResolvedConfig, direct bool
 		defer innerWg.Done()
 		for _, name := range forgeSecrets {
 			if delErr := client.DeleteRepoSecret(ctx, owner, repo, name); delErr != nil {
-				if name == forge.SecretTriggerToken || name == forge.SecretWebhookSecret {
-					// The webhook credentials are not known to any redactor
-					// at this point, so an error echoing one must not reach
-					// uninstall output; withhold the server text.
+				if name == forge.SecretTriggerToken || name == forge.SecretWebhookSecret || name == forge.SecretTraceSigningKey {
+					// The webhook credentials and the trace signing key are
+					// not known to any redactor at this point, so an error
+					// echoing one must not reach uninstall output; withhold
+					// the server text.
 					secretErr = safeAPIError("deleting secret "+name, delErr)
 				} else {
 					secretErr = fmt.Errorf("deleting secret %s: %w", name, delErr)
@@ -600,13 +632,19 @@ func uninstallRepoResources(ctx context.Context, cfg ResolvedConfig, direct bool
 	result.SecretsDeleted = secretsDeleted
 
 	var branchErr error
+	var dispatchKeyErr error
 	if cfg.Forge == ForgeGitLab {
 		branchErr = deleteGitLabPollStateBranches(ctx, client, owner, repo)
+	} else if cfg.Forge == ForgeGitHub || cfg.Forge == "" {
+		keys, markers, err := removeOwnedGitHubDispatchSecret(ctx, client, owner, repo)
+		result.SecretsDeleted += keys
+		result.VarsDeleted += markers
+		dispatchKeyErr = err
 	}
 
 	// Release the project lease only after every GitLab resource deletion;
 	// a failed release is reported with the cleanup result.
-	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, unlockProject()); joined != nil {
+	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, dispatchKeyErr, unlockProject()); joined != nil {
 		result.Error = joined
 		progress(fullName, "cleanup", fmt.Sprintf("Failed: %v", joined))
 		return result

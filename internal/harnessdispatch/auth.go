@@ -205,17 +205,27 @@ func FilterAuthorizedHarnesses(harnesses []TriggeredHarness, event *normevent.Ev
 // FilterAuthorizedHarnessesWith is FilterAuthorizedHarnesses under the
 // policy in opts.
 func FilterAuthorizedHarnessesWith(harnesses []TriggeredHarness, event *normevent.Event, opts AuthOptions) []TriggeredHarness {
-	var out []TriggeredHarness
+	allowed, _ := PartitionAuthorizedHarnessesWith(harnesses, event, opts)
+	return allowed
+}
+
+// PartitionAuthorizedHarnessesWith splits harnesses, in order, into those
+// the event's actor may start under the policy in opts and those they may
+// not, so a caller that needs both sets decides each harness as
+// FilterAuthorizedHarnessesWith does.
+func PartitionAuthorizedHarnessesWith(harnesses []TriggeredHarness, event *normevent.Event, opts AuthOptions) (allowed, refused []TriggeredHarness) {
 	for _, m := range harnesses {
 		role := ""
 		if m.Harness != nil {
 			role = m.Harness.Role
 		}
 		if IsHarnessAuthorizedWith(event, role, opts) {
-			out = append(out, m)
+			allowed = append(allowed, m)
+		} else {
+			refused = append(refused, m)
 		}
 	}
-	return out
+	return allowed, refused
 }
 
 // IsRecognizedBot reports whether actor is a bot whose bot-role lookup
@@ -224,28 +234,4 @@ func IsRecognizedBot(actor normevent.Actor) bool {
 	return actor.Kind == normevent.ActorBot &&
 		actor.RoleVerified != nil && *actor.RoleVerified &&
 		actor.BotRole != ""
-}
-
-// lifecycleCloseRole is the harness role the lifecycle-close exception
-// admits: retro observes a closed pull request and does not change it.
-const lifecycleCloseRole = "retro"
-
-// IsLifecycleCloseAuthorized reports whether event is a GitHub
-// pull_request_target close (merged or not) and harnessRole, the resolved
-// harness role: of the agent being routed, is the retro role. Such an event
-// is authorized for that harness whoever closed the pull request: the
-// authorization contract's lifecycle-close exception, which the bash router
-// applies by starting a retro for any closer. Like the label exception it
-// ignores the actor; a caller checks it before IsAuthorized, which still
-// denies these events. Unlike that exception it is scoped to one harness
-// role, because any pull request author can close their own pull request,
-// and every other harness keeps its ordinary threshold.
-func IsLifecycleCloseAuthorized(event *normevent.Event, harnessRole string) bool {
-	if event == nil || harnessRole != lifecycleCloseRole {
-		return false
-	}
-	return event.Source.System == normevent.SystemGitHub &&
-		event.Source.RawType == "pull_request_target" &&
-		event.Entity.Kind == normevent.EntityChangeProposal &&
-		(event.Transition.Kind == normevent.TransitionClosed || event.Transition.Kind == normevent.TransitionMerged)
 }

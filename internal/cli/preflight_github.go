@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -31,11 +32,19 @@ const (
 
 // preflightGitHubRetryDelays is the wait after each retryable failure of
 // the sandbox GitHub API connectivity check, before the next attempt.
-// Three attempts total: the initial try plus one retry after each delay.
+// Four attempts total: the initial try plus one retry after each delay.
+// The waits add up to 17 s, which covers OpenShell publishing the policy DNS
+// mapping for the GitHub host up to about 15 s after the sandbox starts on
+// a loaded runner.
 var preflightGitHubRetryDelays = []time.Duration{
 	2 * time.Second,
 	5 * time.Second,
+	10 * time.Second,
 }
+
+// errPreflightGitHubDNS marks the connectivity check's DNS diagnosis. The
+// run replaces its sandbox on it (shouldReplaceSandboxAfterPreflight).
+var errPreflightGitHubDNS = errors.New("GitHub API unreachable from sandbox (DNS resolution failed)")
 
 // preflightGitHubSleep is the wait between retryable connectivity-check
 // failures. Tests replace it to skip real delays and to record the waits.
@@ -63,23 +72,28 @@ type preflightGitHubResult struct {
 // (the HTTPS CONNECT tunnel through the proxy) and token validity in a
 // single low-cost API call.
 //
-// Transient proxy 403s, connection-refused, timeout, connection-level EOF,
-// and connection-reset failures are retried with backoff (see
-// preflightGitHubRetryDelays). Auth and config failures (HTTP 401/404) fail
-// immediately. printer, when non-nil, logs each retry so self-resolving
+// Transient proxy 403s, connection-refused, connect permission-denied,
+// timeout, connection-level EOF, connection-reset, and gh's DNS lookup
+// failures ("error connecting to <host>") are retried
+// with backoff (see preflightGitHubRetryDelays). Auth and config failures
+// (HTTP 401/404) fail immediately. printer, when non-nil, logs each retry so self-resolving
 // transients remain visible in the run log.
 //
 // Returns a non-nil error when the API is unreachable (proxy 403, connection
 // refused, DNS failure, etc.). Returns a nil error with Skipped=true when the
 // check cannot run (no GH_TOKEN or no gh binary). Callers should treat a
 // non-nil error as fatal — the agent will waste its entire timeout retrying
-// doomed API calls. See #2143, #6855.
-func checkSandboxGitHubConnectivity(sandboxName string, printer *ui.Printer) (*preflightGitHubResult, error) {
+// doomed API calls — except the DNS diagnosis (errPreflightGitHubDNS),
+// which a fresh sandbox can clear (shouldReplaceSandboxAfterPreflight).
+// See #2143, #6855, #10474.
+// hooksEnabled is whether the run has sandbox hooks on; it decides how the
+// probe's .env read treats a sandbox user that owns / (EnvDataLoad).
+func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, printer *ui.Printer) (*preflightGitHubResult, error) {
 	// .env is read as data, as the launch reads it (EnvDataLoad, #8574), so
 	// no .env or .env.d line runs as shell in the probe. The loader's
 	// warnings (file and line number) are discarded: they would otherwise
 	// land in the output diagnosePreflightGitHubFailure matches for 401/404.
-	envLoad := "{ " + agentruntime.EnvDataLoad(sandbox.SandboxWorkspace+"/.env") + "; } 2>/dev/null"
+	envLoad := "{ " + agentruntime.EnvDataLoad(sandbox.SandboxWorkspace+"/.env", hooksEnabled) + "; } 2>/dev/null"
 	// gh is looked up and run with the trusted PATH recorded before .env, so
 	// a PATH that .env sets cannot choose it.
 	trustedPath := `PATH="$` + agentruntime.EnvDataTrustedPathVar + `"`
@@ -145,11 +159,25 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 				"Check the OpenShell gateway network policy and proxy allowlist configuration",
 			output)
 	}
-	if strings.Contains(output, "Could not resolve host") || strings.Contains(output, "Name or service not known") {
+	// Auth and config failures take precedence over the DNS case, as in
+	// isRetryablePreflightGitHubFailure: a 401 beside a DNS error is not
+	// one a fresh sandbox clears, so it must not carry the DNS marker.
+	if isPreflightAuthOrConfigFailure(output) {
+		return fmt.Errorf("GitHub API connectivity check failed (exit %d):\n%s", exitCode, output)
+	}
+	if strings.Contains(output, "Could not resolve host") || strings.Contains(output, "Name or service not known") ||
+		isPreflightGhDNSError(output) {
 		return fmt.Errorf(
-			"GitHub API unreachable from sandbox (DNS resolution failed):\n%s\n\n"+
-				"The sandbox cannot resolve api.github.com. "+
+			"%w:\n%s\n\n"+
+				"The sandbox cannot resolve the GitHub API host. "+
 				"Check DNS configuration and network policies",
+			errPreflightGitHubDNS, output)
+	}
+	if isPreflightConnectDenied(output) {
+		return fmt.Errorf(
+			"GitHub API unreachable from sandbox (connection not permitted):\n%s\n\n"+
+				"The sandbox network refused the connection on every attempt. "+
+				"Check that the OpenShell gateway network policy allows the GitHub API host",
 			output)
 	}
 	if strings.Contains(output, "Connection refused") || strings.Contains(output, "Connection timed out") {
@@ -172,11 +200,21 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 	return fmt.Errorf("GitHub API connectivity check failed (exit %d):\n%s", exitCode, output)
 }
 
+// isPreflightAuthOrConfigFailure reports whether output shows an HTTP
+// 401/404, a real auth or config problem that no retry or fresh sandbox
+// clears.
+func isPreflightAuthOrConfigFailure(output string) bool {
+	return preflightAuth401Pattern.MatchString(output) || strings.Contains(output, "Unauthorized") ||
+		preflightNotFound404Pattern.MatchString(output)
+}
+
 // isRetryablePreflightGitHubFailure reports whether a failed connectivity
 // check should be retried. HTTP 403 and network-level errors (connection
-// refused, timeout, connection-level EOF, connection reset) are transient
-// proxy/gateway issues. HTTP 401/404 indicate real auth or config problems
-// and must not be retried. See #6855, #7862.
+// refused, timeout, connection-level EOF, connection reset, gh's DNS
+// lookup failure, and a connect denied before OpenShell publishes the
+// policy DNS mapping) are transient proxy/gateway issues. HTTP 401/404
+// indicate real auth or config problems and must not be retried. See #6855,
+// #7862, #10206.
 func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) bool {
 	combined := output
 	if err != nil {
@@ -184,10 +222,7 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 	}
 	// Auth/config failures take precedence even if the output also matches
 	// a retryable substring.
-	if preflightAuth401Pattern.MatchString(combined) || strings.Contains(combined, "Unauthorized") {
-		return false
-	}
-	if preflightNotFound404Pattern.MatchString(combined) {
+	if isPreflightAuthOrConfigFailure(combined) {
 		return false
 	}
 	if strings.Contains(combined, "403") || strings.Contains(combined, "Forbidden") {
@@ -199,6 +234,12 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 	if strings.Contains(combined, "Connection timed out") || strings.Contains(combined, "connection timed out") {
 		return true
 	}
+	// Before OpenShell publishes the policy DNS mapping for the GitHub host,
+	// the sandbox network refuses a connect to the mapped address with
+	// EACCES. The mapping arrives seconds after the sandbox starts.
+	if isPreflightConnectDenied(combined) {
+		return true
+	}
 	if exitCode == 124 || strings.Contains(combined, "timed out") {
 		return true
 	}
@@ -208,7 +249,26 @@ func isRetryablePreflightGitHubFailure(exitCode int, err error, output string) b
 	if isPreflightConnClosed(combined) {
 		return true
 	}
+	// gh's DNS lookup failure. In the sandbox it has failed runs that
+	// passed when run again later. The retry assumes it is transient, like
+	// the policy DNS window above; a lasting failure costs the bounded
+	// retry budget before the DNS diagnosis. See #10206.
+	if isPreflightGhDNSError(combined) {
+		return true
+	}
 	return false
+}
+
+// isPreflightGhDNSError reports whether output is gh's report of a failed
+// DNS lookup. gh prints "error connecting to <host>" followed by "check
+// your internet connection or https://githubstatus.com" only when the
+// request failed with a *net.DNSError (printError in cli/cli
+// internal/ghcmd/cmd.go); every other error is printed as Go's own text.
+// Both lines are matched, so a GH_HOST other than api.github.com is covered.
+func isPreflightGhDNSError(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "error connecting to ") &&
+		strings.Contains(lower, "check your internet connection or https://githubstatus.com")
 }
 
 // preflightConnEOFPattern matches a connection-level EOF as the HTTP client
@@ -224,6 +284,14 @@ func isPreflightConnClosed(output string) bool {
 		strings.Contains(strings.ToLower(output), "connection reset by peer")
 }
 
+// isPreflightConnectDenied reports whether output shows the socket connect
+// itself being refused with EACCES, as the HTTP client reports it
+// (`dial tcp 198.18.0.2:443: connect: permission denied`), not an unrelated
+// file permission error.
+func isPreflightConnectDenied(output string) bool {
+	return strings.Contains(strings.ToLower(output), "connect: permission denied")
+}
+
 // preflightGitHubRetryReason is a short label for the retry log line.
 func preflightGitHubRetryReason(exitCode int, err error, output string) string {
 	combined := output
@@ -235,12 +303,16 @@ func preflightGitHubRetryReason(exitCode int, err error, output string) string {
 		return "HTTP 403"
 	case strings.Contains(combined, "Connection refused") || strings.Contains(combined, "connection refused"):
 		return "connection refused"
+	case isPreflightConnectDenied(combined):
+		return "connect permission denied"
 	case exitCode == 124 || strings.Contains(combined, "timed out") || strings.Contains(combined, "Connection timed out"):
 		return "timeout"
 	case preflightConnEOFPattern.MatchString(combined):
 		return "EOF"
 	case strings.Contains(strings.ToLower(combined), "connection reset by peer"):
 		return "connection reset"
+	case isPreflightGhDNSError(combined):
+		return "DNS lookup failed"
 	default:
 		return "transient network error"
 	}
