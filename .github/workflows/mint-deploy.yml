@@ -40,6 +40,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
     outputs:
       deploy: ${{ steps.resolve_domain.outputs.deploy }}
       domain: ${{ steps.resolve_domain.outputs.domain }}
@@ -222,7 +223,7 @@ jobs:
       - name: Deploy public mint Worker with production App keys
         if: steps.resolve_domain.outputs.deploy == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          FULLSEND_MINT_URL: https://mint.fullsend.sh
           FULLSEND_WRANGLER_BIN: ${{ github.workspace }}/internal/dispatch/cf/workersrc/node_modules/.bin/wrangler
           WORKER_NAME: ${{ steps.resolve_domain.outputs.worker_name }}
           CUSTOM_DOMAIN: ${{ steps.resolve_domain.outputs.domain }}
@@ -240,6 +241,7 @@ jobs:
           set -euo pipefail
           umask 077
           pem_dir=$(mktemp -d "${RUNNER_TEMP}/mint-pems.XXXXXX")
+          lookup_token=""
           trap 'rm -rf -- "$pem_dir"' EXIT
           chmod 0700 "$pem_dir"
 
@@ -266,9 +268,23 @@ jobs:
             FULLSEND_RETRO_APP_PRIVATE_KEY FULLSEND_PRIORITIZE_APP_PRIVATE_KEY \
             FULLSEND_E2E_APP_PRIVATE_KEY FULLSEND_SCRIBE_APP_PRIVATE_KEY
 
+          # The Actions token cannot read GitHub App metadata. Bootstrap a narrowly
+          # scoped lookup token from the live production mint; use only the fullsend
+          # app at read level for this repository. It expires within an hour.
+          lookup_token=$(go run ./cmd/fullsend mint token \
+            --role fullsend \
+            --repos fullsend \
+            --level read \
+            --mint-url "$FULLSEND_MINT_URL")
+          if [[ -z "$lookup_token" || ! "$lookup_token" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::The production mint returned an invalid lookup token"
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$lookup_token"
+
           # ADR 0059 uses upstream repository provenance in public mode; the wildcard
           # workflow-file allowlist is intentional and avoids basename restrictions.
-          go run ./cmd/fullsend mint deploy \
+          GH_TOKEN="$lookup_token" go run ./cmd/fullsend mint deploy \
             --platform cloudflare \
             --worker-name "$WORKER_NAME" \
             --custom-domain "$CUSTOM_DOMAIN" \
