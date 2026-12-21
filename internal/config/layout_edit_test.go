@@ -306,6 +306,19 @@ func TestMarshalPreservingLayout_ScalarEntryGainingSettings(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestMarshalPreservingLayout_ScalarEntryGainingSettingsKeepsInlineComment(t *testing.T) {
+	orig := replaceOnce(t, layoutFixture, `    - "`+triageSource+`"`, `    - "`+triageSource+`" # pinned for compatibility`)
+	w := parseLayoutFixture(t, orig)
+	w.SetAgents(UpsertAgentSettings(w.LocalAgentEntries(), "triage", "", "haiku", "", nil))
+
+	got := marshalLayout(t, orig, w)
+
+	want := replaceOnce(t, orig, `    - "`+triageSource+`" # pinned for compatibility`,
+		`    - source: `+triageSource+` # pinned for compatibility
+      model: haiku`)
+	assert.Equal(t, want, got)
+}
+
 func TestMarshalPreservingLayout_InsertBeforeExistingEntry(t *testing.T) {
 	w := parseLayoutFixture(t, layoutFixture)
 	agents := append([]AgentEntry{{Source: "harness/lint.yaml"}}, w.LocalAgentEntries()...)

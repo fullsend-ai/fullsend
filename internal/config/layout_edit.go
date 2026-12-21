@@ -299,6 +299,17 @@ func (e *layoutEditor) editItem(seq *yaml.Node, idx, seqEnd int, want *yaml.Node
 			cp.LineComment = old.LineComment
 			want = &cp
 		}
+	} else if old.Kind == yaml.ScalarNode && old.LineComment != "" && want.Kind == yaml.MappingNode {
+		// A scalar entry gaining settings becomes a mapping: carry its
+		// inline comment onto the source value.
+		if si := mappingKeyIndexOf(want, "source"); si >= 0 && want.Content[si+1].LineComment == "" {
+			mc := *want
+			mc.Content = append([]*yaml.Node(nil), want.Content...)
+			sv := *mc.Content[si+1]
+			sv.LineComment = old.LineComment
+			mc.Content[si+1] = &sv
+			want = &mc
+		}
 	}
 	lines, err := e.renderItem(want, dashCol, contentCol)
 	if err != nil {
