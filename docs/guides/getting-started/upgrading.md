@@ -33,7 +33,17 @@ them instead of repeating them:
 - **The version you run now.** Run `fullsend --version` for the CLI. For the
   workflows, read the ref after `@` in the `uses:` lines of
   `.github/workflows/fullsend.yaml`, or the `REF` column of
-  [`fullsend repos status`](../../cli/repos.md#repos-status).
+  [`fullsend repos status`](../../cli/repos.md#repos-status). On GitLab there
+  is no `uses:` line: the ref is `gitlab.fullsend_ref` in `repos.yaml`. In the
+  project, it is the `FULLSEND_VERSION` value in
+  `.gitlab/ci/scripts/install-fullsend-cli.sh` (the CLI that the jobs install)
+  and the tag of the `fullsend-runner` and `fullsend-control` images in
+  `.gitlab/ci/fullsend-agent.yml`, `.gitlab/ci/fullsend-poll.yml` and
+  `.gitlab/ci/fullsend-dispatcher.yml`. See
+  [Configuring GitLab § Runner image version](configuring-gitlab.md#runner-image-version).
+- **The route.** GitLab projects always use the manifest route:
+  `fullsend repos install -f repos.yaml`. There is no `fullsend gitlab setup`
+  command. A GitHub repository can use either route (step 4).
 - **The target release.** Pick it on
   [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases).
 - **Access.** Use the same access you used to install: see
@@ -111,7 +121,9 @@ v0.55.0. On an older CLI, download the release from
 
 ### 4. Preview the change
 
-Choose the route first. `fullsend github setup` updates the main GitHub
+Choose the route first. On GitLab, use the manifest route
+(`fullsend repos install`); there is no `gitlab setup` command. On GitHub,
+`fullsend github setup` updates the main GitHub
 scaffold, such as the shim and the workflow pins. It does not update an
 existing `.github/workflows/fullsend-poll-jira.yml`, so a successful run does
 not show that the Jira polling workflow was upgraded. For a coordinated
@@ -164,13 +176,17 @@ before step 5.
 
 ### 5. Apply the upgrade
 
-Manifest-managed repositories:
+Manifest-managed repositories (every GitLab project, and GitHub repositories
+that use the manifest route):
 
 ```bash
 fullsend repos install -f repos.yaml
 ```
 
-Single repository:
+Add `--reactivate-schedules` for GitLab only when you want disabled polling
+schedules turned back on (see [step 7](#7-validate)).
+
+Single GitHub repository, without a manifest:
 
 ```bash
 fullsend github setup "$OWNER/$REPO"
@@ -266,6 +282,23 @@ Then apply the migration notes that name harness fields, skills or trigger
    The command exits non-zero when a repository has drift, is not installed,
    or has an error. The `REF` column shows the new workflow ref.
 
+   On GitLab, a required polling schedule that is disabled is reported as
+   drift, and `repos install` leaves it disabled by default, so that a
+   deliberate off-system polling setup is not reverted. After an upgrade, a
+   GitLab administrator who wants those schedules running again adds
+   `--reactivate-schedules` to the install command in
+   [step 5](#5-apply-the-upgrade). Leave the flag off if you disabled a
+   schedule on purpose. Preview the effect first:
+
+   ```bash
+   fullsend repos install -f repos.yaml --dry-run --reactivate-schedules
+   ```
+
+   If the installer refuses to reactivate a schedule because the scaffold
+   prerequisites are not in place, merge the scaffold merge request first and
+   run the command again. See
+   [`fullsend repos install`](../../cli/repos.md#repos-install).
+
 3. Ask for an agent on a test issue or pull request, and check that the run
    starts and finishes. How you ask depends on the forge and on the release:
 
@@ -300,12 +333,22 @@ manifest state that older CLIs refuse to read, so keep the newer CLI.
      fullsend repos install -f repos.yaml --force
      ```
 
-   - **Single repository:** revert the merge commit of the setup pull request
-     on the default branch. That restores the previous workflow files.
-     Variables and secrets that the re-run wrote stay as they are. To rewrite
-     them as an older release would, install that release's CLI
-     (`fullsend self-update --version <previous>`) and re-run
+   - **Single GitHub repository (GitHub only):** revert the merge commit of
+     the setup pull request on the default branch. That restores the previous
+     workflow files. Variables and secrets that the re-run wrote stay as they
+     are. To rewrite them as an older release would, install that release's
+     CLI (`fullsend self-update --version <previous>`) and re-run
      `fullsend github setup` with `--dry-run` first.
+   - **GitLab:** `fullsend gitlab setup` does not exist, so the GitHub setup
+     rollback above does not apply. Use the manifest route: set
+     `gitlab.fullsend_ref` (and any entry-level `fullsend_ref`) to the previous
+     release and run `fullsend repos install -f repos.yaml --force`. That
+     rewrites `.gitlab/ci/scripts/install-fullsend-cli.sh`, the image tags in
+     the `.gitlab/ci/fullsend-*.yml` files and the other scaffold files at the
+     older ref, in a merge request that you merge. Reverting the merge request
+     of the upgrade also restores those files, but leaves `repos.yaml` pinned
+     to the new ref, so `repos status` reports drift until you set the older
+     ref there too.
 
 3. Move pinned custom agents back with `fullsend agent update <agent-name>
    <sha>`, using the commit of the older release in the repository that the
@@ -356,7 +399,22 @@ Released 2026-12-09.
   `site_b`. Rename one of them.
 - **Forgejo.** Forge detection on Forgejo and Gitea runners selects `forgejo`
   instead of `github`. To keep `github`, pass `--forge github` or set
+  `forge: github`. Alternatively, to run on Forgejo, add a `forgejo:` entry to
+  the harness `forge:` block. A harness without one gets a hint to pin
   `forge: github`.
+- **Custom fetch services.** `fullsend fetch-skill` now fails when the
+  response has no `local_path`. A custom runtime fetch service must return a
+  nonempty `local_path`, the sandbox directory path of the fetched resource.
+  Before, such a response printed a blank line and counted as success.
+- **Usage span attributes.** Agent spans of a mixed-model iteration (more than
+  one `per_model_usage` entry) no longer carry the `gen_ai.usage.*` token
+  attributes or `fullsend.usage.input_includes_cache`. Those values move to
+  one `usage <model>` child span per entry, marked
+  `fullsend.usage.component=true`, and the agent span is marked
+  `fullsend.usage.rollup=true`. A dashboard or cost query that reads the token
+  attributes off the agent span must sum the children instead, and must not
+  add the agent span on top. Single-model iterations do not change. See
+  [Per-model usage components](../infrastructure/distributed-tracing.md#per-model-usage-components).
 - **Custom sandbox images.** With sandbox hooks on, a run stops when the
   sandbox agent user is root. A custom image that switches to `USER root` to
   install packages must switch back, for example to `USER sandbox`.
@@ -401,8 +459,18 @@ Released 2026-11-19.
   value fails validation. Remove the key or correct it. With `external`, a
   run defaults to a dry run and refuses to start with a `fullsend-github` or
   `fullsend-gitlab-forge` provider unless the harness sets
-  `allow_forge_write: true`. See
+  `allow_forge_write: true`. The same refusal applies to a `fullsend-gitlab-rw`
+  provider. See
   [Harness reference](../../reference/harness-reference.md#field-details).
+- **Trace token counts.** `gen_ai.usage.input_tokens` on agent spans now
+  includes the cache-read and cache-creation tokens, and on the Codex and
+  OpenCode runtimes `gen_ai.usage.output_tokens` now includes reasoning
+  tokens. A trace consumer or cost query that added the cache attributes (or
+  the reasoning count) on top must stop doing so, or it counts them twice.
+  Apply the new rule only to spans that carry
+  `fullsend.usage.input_includes_cache`, and not to spans from v0.56.1 and
+  earlier. Do not use `service.version` to tell them apart. See
+  [Persisted token fields](../infrastructure/distributed-tracing.md#persisted-token-fields).
 - **Trace signing keys.** On GitHub, `repos install` records each
   repository's trace signing keys as `config.trace_context` in its
   `repos.yaml` entry. Commit those edits. Fullsend v0.55.0 and older refuse a
@@ -444,7 +512,27 @@ Released 2026-11-13.
   allowlist. See
   [Harness reference](../../reference/harness-reference.md#field-details).
 - **GitLab artifacts.** After a scaffold re-sync, GitLab job artifacts move
-  from `output/` to `fullsend-artifact/`.
+  from `output/` to `fullsend-artifact/`. Update anything that downloads the
+  old path. Mind the upgrade order: the new scaffold calls a CLI command
+  (`fullsend prepare-artifacts`) that older CLIs do not have, and a CLI that
+  does not know it uploads no run artifact. Move `gitlab.fullsend_ref` to
+  v0.56.0 or later in the same `repos install` run that re-syncs the scaffold,
+  and do not re-sync the scaffold while the jobs still install an older CLI.
+- **Enterprise tokens.** The mint now replaces `GH_ENTERPRISE_TOKEN` and
+  `GITHUB_ENTERPRISE_TOKEN` along with `GH_TOKEN` and `GITHUB_TOKEN`, so `gh`
+  works against GitHub Enterprise Server hosts. A caller workflow that exports
+  either variable for its own pre- or post-script gets the minted App token
+  there instead of its own. Pass your token under another name if a script
+  needs it.
+- **GitLab event payloads.** The poller bounds the fields it transports in
+  `_normalized_event`. GitLab non-command comment bodies are cut at 270 runes
+  (was 800), `state.labels` past a 1024-byte JSON prefix and other
+  attacker-shaped single strings past a 258-byte JSON prefix are cut, and an
+  oversized `/fs-*` command is refused instead of dispatched truncated. The
+  complete form no longer carries the flat top-level `labels` key: read labels
+  from `_normalized_event.state.labels` (the comment-only fallback keeps the
+  flat key). Update any consumer of the payload that depends on the old
+  limits or on the flat key.
 
 ### v0.55.0
 
@@ -517,7 +605,8 @@ highlights then link to the entry.
    (`git log -1 --format=%b <sha>`). Keep the changes that need action from an
    administrator: a renamed or removed configuration key, secret or variable;
    a changed default; new validation; changed harness, skill or CEL trigger
-   fields; or a required upgrade order.
+   fields; changed trace or span attribute semantics that dashboards and cost
+   queries read; or a required upgrade order.
 3. Add a heading for the release above the previous entry and fill it in
    with this template. Leave out lines that do not apply.
 
