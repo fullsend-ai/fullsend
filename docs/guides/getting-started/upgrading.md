@@ -407,13 +407,18 @@ Released 2026-12-09.
   nonempty `local_path`, the sandbox directory path of the fetched resource.
   Before, such a response printed a blank line and counted as success.
 - **Usage span attributes.** Agent spans of a mixed-model iteration (more than
-  one `per_model_usage` entry) no longer carry the `gen_ai.usage.*` token
-  attributes or `fullsend.usage.input_includes_cache`. Those values move to
+  one `per_model_usage` entry) no longer carry the `gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_creation.input_tokens` and
+  `gen_ai.usage.cache_read.input_tokens` attributes, or
+  `fullsend.usage.input_includes_cache`. Those values move to
   one `usage <model>` child span per entry, marked
   `fullsend.usage.component=true`, and the agent span is marked
-  `fullsend.usage.rollup=true`. A dashboard or cost query that reads the token
-  attributes off the agent span must sum the children instead, and must not
-  add the agent span on top. Single-model iterations do not change. See
+  `fullsend.usage.rollup=true`. A dashboard or cost query that reads those
+  token attributes off the agent span must sum the children instead, and must
+  not add the agent span on top. The reasoning-token breakdown does not move:
+  `gen_ai.usage.reasoning.output_tokens` and the deprecated
+  `gen_ai.usage.reasoning_tokens` stay on the agent span, and a query for them
+  must still read them there. Single-model iterations do not change. See
   [Per-model usage components](../infrastructure/distributed-tracing.md#per-model-usage-components).
 - **Custom sandbox images.** With sandbox hooks on, a run stops when the
   sandbox agent user is root. A custom image that switches to `USER root` to
