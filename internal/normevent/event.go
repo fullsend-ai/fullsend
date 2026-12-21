@@ -275,7 +275,7 @@ func (e *Event) Validate() error {
 		return fmt.Errorf("normalized event: source.event_id exceeds 255 characters")
 	}
 	if e.Source.OccurredAt != "" {
-		if _, err := time.Parse(time.RFC3339Nano, e.Source.OccurredAt); err != nil {
+		if _, err := time.Parse(time.RFC3339Nano, e.Source.OccurredAt); err != nil || len(e.Source.OccurredAt) > 64 {
 			return fmt.Errorf("normalized event: source.occurred_at must be RFC3339")
 		}
 	}

@@ -298,6 +298,7 @@ func TestParseJSONSourceProvenance(t *testing.T) {
 		{"", "", true},
 		{strings.Repeat("x", 256), "", false},
 		{"123", "yesterday", false},
+		{"123", "2026-12-21T12:30:01." + strings.Repeat("1", 65) + "Z", false},
 	} {
 		event.Source.EventID = tc.id
 		event.Source.OccurredAt = tc.at
