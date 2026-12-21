@@ -1879,6 +1879,10 @@ var jiraForgeOrEnum = map[string]bool{
 	"source.system":                      true,
 	"source.raw_type":                    true,
 	"source.raw_action":                  true,
+	// Provider-assigned changelog identity and occurrence time. Source.Validate
+	// bounds them to 255 characters / 64 bytes; carry the exact values as-is.
+	"source.event_id":    true,
+	"source.occurred_at": true,
 	// Jira assigns the type id and a Jira admin's issue type scheme
 	// defines the name; toNormalizedEvent also drops the object unless
 	// both are 1–255 code points.
