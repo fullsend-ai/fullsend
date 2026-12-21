@@ -216,6 +216,20 @@ func TestMarshalPreservingLayout_UpdateScalarSourceKeepsForm(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestMarshalPreservingLayout_UpdateScalarSourceKeepsInlineComment(t *testing.T) {
+	orig := replaceOnce(t, layoutFixture, `    - "`+triageSource+`"`, `    - "`+triageSource+`" # pinned for compatibility`)
+	w := parseLayoutFixture(t, orig)
+	agents := w.LocalAgentEntries()
+	newSource := strings.Replace(triageSource, "0123456789abcdef0123456789abcdef01234567", "fedcba9876543210fedcba9876543210fedcba98", 1) + "#sha256=def"
+	agents[1].Source = newSource
+	w.SetAgents(agents)
+
+	got := marshalLayout(t, orig, w)
+
+	want := replaceOnce(t, orig, `    - "`+triageSource+`" # pinned for compatibility`, `    - "`+newSource+`" # pinned for compatibility`)
+	assert.Equal(t, want, got)
+}
+
 // firstPairFixture holds mapping entries whose first pair shares its line
 // with the sequence dash.
 const firstPairFixture = `# keep me

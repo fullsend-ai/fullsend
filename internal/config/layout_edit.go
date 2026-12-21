@@ -294,6 +294,11 @@ func (e *layoutEditor) editItem(seq *yaml.Node, idx, seqEnd int, want *yaml.Node
 	// Keep a source-only entry written as a plain string in that form.
 	if old.Kind == yaml.ScalarNode && want.Kind == yaml.MappingNode && len(want.Content) == 2 && want.Content[0].Value == "source" {
 		want = withScalarStyle(want.Content[1], old)
+		if want.LineComment == "" && old.LineComment != "" {
+			cp := *want
+			cp.LineComment = old.LineComment
+			want = &cp
+		}
 	}
 	lines, err := e.renderItem(want, dashCol, contentCol)
 	if err != nil {
