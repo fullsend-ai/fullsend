@@ -119,6 +119,10 @@ To upgrade the fullsend CLI, download the latest release from
 [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases), or run
 [`fullsend self-update`](../../cli/self-update.md) on v0.55.0 or later.
 
+Before you upgrade, read [Upgrading fullsend](upgrading.md). It lists what
+each release changes that can need action, and how to check and roll back
+an upgrade.
+
 ### Upgrading a single repository
 
 Use this route for a repository set up with `fullsend github setup` and not declared in a `repos.yaml` manifest. `fullsend repos install` needs a manifest; manifest repositories follow [Upgrading manifest-managed repositories](#upgrading-manifest-managed-repositories) below.
@@ -583,6 +587,7 @@ See [Disk / image prune](https://github.com/fullsend-ai/fullsend/blob/main/hack/
 ## See Also
 
 - [Getting Started](../getting-started/) — Standard per-repo installation
+- [Upgrading fullsend](upgrading.md) — Upgrade procedure, rollback, and migration notes for each release
 - [Advanced setup](../infrastructure/advanced-setup.md) — Alternative installation paths, setup flags, custom app sets
 - [Mint service administration](../infrastructure/mint-administration.md) — Deploying and managing the token mint
 - [Infrastructure Reference](../infrastructure/infrastructure-reference.md) — Token mint, WIF, and secrets deployment details

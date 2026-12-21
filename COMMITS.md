@@ -85,6 +85,15 @@ breaking change to human reviewers and puts the commit under **Breaking
 Changes** in the release notes; GoReleaser only reads subjects, so a trailer
 alone does not. The trailer tells users what to do about it.
 
+The trailer is also the source of the release's entry in
+[Upgrading fullsend § Migration notes](docs/guides/getting-started/upgrading.md#migration-notes).
+The release maintainer writes that entry from the trailers before tagging
+(see
+[Adding a migration note](docs/guides/getting-started/upgrading.md#adding-a-migration-note)).
+Write the trailer so an administrator can act on it: name the key, field,
+secret or default that changed, who is affected, and the step to take before
+or after upgrading.
+
 **How to tell if your change is breaking:**
 
 - A previously optional field, flag, or input is now required
@@ -133,3 +142,7 @@ When reviewing PRs, check that commit messages and PR titles use the correct typ
   suffix. Flag a missing `!` as an important-severity finding. Every commit
   subject matters because GoReleaser lists each one in the user-facing release
   notes. The PR title is not one of them, because PRs land as merge commits.
+- **A `BREAKING CHANGE:` trailer without a migration step** — the trailer
+  must say what an administrator does about the change, because the
+  release's [migration note](docs/guides/getting-started/upgrading.md#migration-notes)
+  is written from it.

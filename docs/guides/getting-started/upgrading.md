@@ -1,0 +1,482 @@
+---
+description: Upgrade fullsend from one release to the next — check compatibility, preview, apply, validate and roll back, with migration notes for each release that needs action.
+---
+
+# Upgrading fullsend
+
+This guide is for administrators who upgrade fullsend installations. That
+includes repositories with custom configuration: harness overrides, custom
+skills, and custom agents (bring your own agent). It has two parts:
+
+- [Upgrade procedure](#upgrade-procedure) — the same steps for every
+  release.
+- [Migration notes](#migration-notes) — what each release changes that can
+  need action from you, newest release first.
+
+Other guides already cover parts of an upgrade in detail. This guide links to
+them instead of repeating them:
+
+- [Operations § Syncing workflow templates](operations.md#syncing-workflow-templates)
+  — the commands for one repository and for manifest-managed repositories.
+- [Repo Management § Rolling out a new fullsend version](repo-management.md#rolling-out-a-new-fullsend-version)
+  — `fullsend_ref` pins, SHA pinning and the downgrade guard.
+- [Jira Integration § Upgrading the Jira poller](../user/jira-integration.md#upgrading-the-jira-poller)
+  — Jira poller changes, with "before you upgrade" and "after you upgrade"
+  notes.
+- [`fullsend repos`](../../cli/repos.md) — per-change upgrade sections marked
+  `(breaking)`.
+- [Migrating default-agent labels](../user/migrating-agent-labels.md) — label
+  renames, upgrade order and rollback.
+
+## Prerequisites
+
+- **The version you run now.** Run `fullsend --version` for the CLI. For the
+  workflows, read the ref after `@` in the `uses:` lines of
+  `.github/workflows/fullsend.yaml`, or the `REF` column of
+  [`fullsend repos status`](../../cli/repos.md#repos-status).
+- **The target release.** Pick it on
+  [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases).
+- **Access.** Use the same access you used to install: see
+  [Operations § Prerequisites](operations.md#prerequisites).
+
+## Upgrade procedure
+
+### 1. Read the migration notes
+
+Read the [migration notes](#migration-notes) of every release after the one
+you run, up to and including the target release. Skipping releases is safe
+only when you also apply the notes of each release you skip. Then read the
+**Breaking Changes** section of each release's notes on
+[GitHub Releases](https://github.com/fullsend-ai/fullsend/releases). The
+migration notes cover the changes that most often need action. The release
+notes list every breaking commit.
+
+Each fullsend release has a matching release of
+[fullsend-ai/agents](https://github.com/fullsend-ai/agents/releases) with the
+same tag. If you customize the built-in agents, read its notes too.
+
+### 2. Check version compatibility
+
+Fullsend has three versioned parts: the CLI on your machine, the workflow ref
+that repositories run (`fullsend_ref`), and the fullsend-ai/agents commits
+that custom harnesses pin. Unless a migration note gives a different order,
+upgrade them in this order:
+
+1. **The CLI first.** A newer CLI can render configuration for an older
+   pinned workflow ref (see
+   [Configuration schema of a pinned ref](../../cli/repos.md#configuration-schema-of-a-pinned-ref)).
+   An older CLI can leave a newer repository's configuration unchanged or
+   refuse a manifest that a newer CLI wrote.
+2. **The workflow ref**, in every repository.
+3. **Pinned custom agents and harnesses** (step 6).
+4. **New configuration keys last.** An older release can reject a key that a
+   newer release added. The migration notes name such keys. Set a new key
+   only after every repository that reads the configuration runs a release
+   that knows it.
+
+**Exception: Jira label consumption.** A release that removes the label that
+started a Jira run, before the run (see
+[Jira Integration § The label that asks for a run comes off](../user/jira-integration.md#the-label-that-asks-for-a-run-comes-off)),
+reverses the order of steps 2 and 3 for a pinned code agent. A pinned code
+agent must already accept a label-started Jira run without the trigger label
+on the issue. Otherwise a code run can stop without changes. To coordinate
+the upgrade:
+
+1. Pause polling in every repository that polls the same Jira issues, before
+   you change any workflow ref. Upgrading several repositories is not atomic:
+   once one repository runs the new version, its scheduled poll can remove a
+   label that another repository, still on the old version, needs.
+2. Re-pin each pinned code agent to a fullsend-ai/agents version that
+   supports the label being removed (step 6). Check the Jira guide's upgrade
+   note for the minimum version.
+3. Upgrade the workflow ref in every repository that polls the same Jira
+   issues.
+4. Resume polling only after every workflow-ref and agent-pin change has
+   landed in all of those repositories.
+
+The migration notes say which release has this change. Releases up to
+v0.59.0 do not remove the label, so the default order applies to them.
+
+### 3. Upgrade the CLI
+
+```bash
+fullsend self-update --dry-run
+fullsend self-update --version vX.Y.Z
+```
+
+Replace `vX.Y.Z` with the target release. `fullsend self-update` exists from
+v0.55.0. On an older CLI, download the release from
+[GitHub Releases](https://github.com/fullsend-ai/fullsend/releases). See
+[`fullsend self-update`](../../cli/self-update.md).
+
+### 4. Preview the change
+
+Preview before you change anything. Both commands below write nothing.
+
+For a repository declared in a `repos.yaml` manifest, check
+`github.fullsend_ref` (or `gitlab.fullsend_ref`) in the manifest. If it is
+set, change it to the target release. If it is not set, the workflows pin the
+release of the CLI that runs `repos install`.
+
+A `fullsend_ref` on a repository entry, including a glob entry, takes
+precedence over the forge-level value. A repository with such an override
+stays on its old ref when you change only the forge-level pin, and
+`repos status` reports no drift because it compares against the manifest.
+Search `repos.yaml` for entry-level `fullsend_ref` keys. Change each one to
+the target release, or remove it so the repository inherits the forge-level
+pin. A value of `none` also stops inheritance, so that repository uses the
+release of the CLI that runs `repos install`. Then run:
+
+```bash
+fullsend repos install -f repos.yaml --dry-run
+```
+
+For a single repository set up with `fullsend github setup` and no manifest:
+
+```bash
+fullsend github setup "$OWNER/$REPO" --dry-run
+```
+
+Check the files, variables and secrets that the preview lists. The re-run of
+`github setup` writes repository variables and secrets as soon as it runs,
+before you merge its pull request. Read
+[Upgrading a single repository](operations.md#upgrading-a-single-repository)
+before step 5.
+
+### 5. Apply the upgrade
+
+Manifest-managed repositories:
+
+```bash
+fullsend repos install -f repos.yaml
+```
+
+Single repository:
+
+```bash
+fullsend github setup "$OWNER/$REPO"
+```
+
+Both commands open a pull request (a merge request on GitLab) in each
+repository. The repository keeps the old workflows until you merge it.
+Review and merge each one. Commit any edits that `repos install` makes to
+`repos.yaml`: some releases record state there, such as trace signing keys
+in v0.57.0.
+
+### 6. Update custom agents and harnesses
+
+A custom harness with a `base:` URL, or an agent registered with a URL
+`source:`, pins a commit in the repository that the URL names. Check which
+repository each URL points to.
+
+For a URL that points to fullsend-ai/agents, move the pin to the commit of
+the agents release that matches your target:
+
+```bash
+gh api repos/fullsend-ai/agents/commits/vX.Y.Z --jq .sha
+fullsend agent update <agent-name> <sha>
+```
+
+For a URL that points to another repository, such as an agent you maintain
+or take from a third party, do not use a fullsend-ai/agents commit: it does
+not exist in that repository, so the update fails. Choose a release or
+commit of that repository that is compatible with your target fullsend
+release, and pass that repository's SHA to `fullsend agent update`.
+
+`fullsend agent update` re-pins the agent and recomputes its integrity hash.
+It keeps the repository in the URL and replaces only the commit.
+See [`fullsend agent update`](../../cli/agent.md#agent-update).
+
+Where the command writes depends on how the agent is registered:
+
+- **Agent registered with a URL `source:`.** The command writes only to the
+  `.fullsend/config.yaml` of the checkout where you run it. If `repos.yaml`
+  declares the registration in a managed `config:` block (the owning `agents`
+  entry), `repos install` rewrites that file from the manifest, so the old pin
+  comes back and `repos status` reports drift. For such a registration, run
+  `agent update` in a scratch checkout and copy the updated source URL,
+  including its recomputed `#sha256=...` integrity hash, into the owning
+  `config.agents` entry in `repos.yaml`. Then run
+  `fullsend repos install -f repos.yaml` to deploy it.
+- **Local-path agent with a harness `base:` URL.** The command rewrites the
+  `base:` URL in the repository's harness YAML file and leaves
+  `.fullsend/config.yaml` unchanged, so there is nothing to copy into
+  `repos.yaml`, even when the manifest manages the registration. Run
+  `fullsend agent update` in a checkout of the repository that holds the
+  harness file, then commit the modified harness YAML and merge it.
+  `repos install` does not deploy the harness file, so the old `base:` pin
+  stays until that change is merged.
+
+Run `fullsend agent update` directly in the checkout only for registrations
+and harness files that you maintain locally and that the manifest does not
+manage.
+
+Then apply the migration notes that name harness fields, skills or trigger
+(CEL) fields to your own files.
+
+### 7. Validate
+
+1. Check the configuration of each repository you customize, from its
+   checkout:
+
+   ```bash
+   fullsend lint
+   ```
+
+   `fullsend lint` loads the configuration and composes every enabled agent's
+   harness as a run does. It reports errors and deprecations. See
+   [`fullsend lint`](../../cli/lint.md).
+
+2. For manifest-managed repositories, compare the manifest with the forge:
+
+   ```bash
+   fullsend repos status -f repos.yaml
+   ```
+
+   The command exits non-zero when a repository has drift, is not installed,
+   or has an error. The `REF` column shows the new workflow ref.
+
+3. Ask for an agent on a test issue or pull request, and check that the run
+   starts and finishes. How you ask depends on the forge and on the release:
+
+   - **GitHub and GitLab:** comment `/fs-triage` on a test issue.
+   - **Jira, up to v0.59.0:** a typed command in a Jira comment, such as
+     `/fs-triage`, starts the run.
+   - **Jira, releases where a label alone starts an agent** (after v0.59.0;
+     see the migration notes of your target release): a comment starts
+     nothing. Have a person who may ask for that agent add its trigger
+     label to a test issue, for example `fs:triage:ready` for triage. A
+     label that a person without that permission adds starts no run. If the
+     label is still on the issue, remove it first, then add it. The run takes
+     the label off. See
+     [Jira Integration § Ask for an agent with a label](../user/jira-integration.md#ask-for-an-agent-with-a-label).
+
+## Rolling back
+
+Roll back the workflow ref with the CLI you upgraded to. Some releases write
+manifest state that older CLIs refuse to read, so keep the newer CLI.
+
+1. Remove each configuration key that the older release cannot load. The
+   migration notes name them.
+2. Move the workflow ref back:
+
+   - **Manifest-managed repositories:** set `fullsend_ref` in `repos.yaml`
+     to the previous release, at the forge level and in every repository or
+     glob entry that overrides it (an entry-level value takes precedence).
+     `repos install` blocks downgrades unless you pass `--force`:
+
+     ```bash
+     fullsend repos install -f repos.yaml --dry-run --force
+     fullsend repos install -f repos.yaml --force
+     ```
+
+   - **Single repository:** revert the merge commit of the setup pull request
+     on the default branch. That restores the previous workflow files.
+     Variables and secrets that the re-run wrote stay as they are. To rewrite
+     them as an older release would, install that release's CLI
+     (`fullsend self-update --version <previous>`) and re-run
+     `fullsend github setup` with `--dry-run` first.
+
+3. Move pinned custom agents back with `fullsend agent update <agent-name>
+   <sha>`, using the commit of the older release in the repository that the
+   agent's URL names (for fullsend-ai/agents, the agents commit of the older
+   fullsend release). For an agent with a URL `source:` that `repos.yaml`
+   manages in a `config:` block, copy the resulting source URL and integrity
+   hash into the owning `config.agents` entry and run `repos install` instead.
+   For a local harness with a `base:` URL, commit and merge the modified
+   harness YAML, even when the manifest manages the registration. See
+   [step 6](#6-update-custom-agents-and-harnesses).
+4. Run the checks in [step 7](#7-validate).
+
+Keep public GitHub repositories on v0.57.0 or later. Older releases install a
+`pull_request_target` shim. GitHub blocks that trigger by default in public
+repositories from December 2, 2026, so automatic review and retro stop (see
+[Required upgrade](repo-management.md#required-upgrade-shim-moves-from-pull_request_target-to-pull_request)).
+
+## Migration notes
+
+Each entry lists the changes in that release that can need action from an
+administrator, and links to the detailed steps. Each change listed is in the
+release's tag. Releases with no entry, such as v0.56.1 and v0.57.1, need no
+action beyond the [upgrade procedure](#upgrade-procedure).
+
+### v0.59.0
+
+Released 2026-12-09.
+
+- **Issue creation targets.** `fullsend issues create --tracker github` or
+  `--tracker gitlab` refuses a destination other than the source repository
+  unless the selected connection's `allowed_targets` lists it. Add the repos,
+  orgs or groups to `connections.<name>.allowed_targets` (or
+  `tracker.<provider>.allowed_targets`). A refusal exits with code 12. See
+  [Allowed destinations](../user/issues-commands.md#allowed-destinations).
+- **`keep_history` removed.** Managed `config:` blocks in `repos.yaml` reject
+  `keep_history`. Delete the key. It has had no effect since sticky comments
+  were removed.
+- **Jira polling.** The poller serves every issue with new activity, oldest
+  change first, up to 100 dispatch records per cycle. It dispatches every
+  built-in agent that is not disabled, with no `agents:` registration: add
+  `- name: <agent>` with `enabled: false` to opt an agent out. An explicit
+  Jira entity source is polled even when no agent binds it: set
+  `discovery: false` on lookup-only sources. Read
+  [Upgrading the Jira poller](../user/jira-integration.md#upgrading-the-jira-poller)
+  before you upgrade.
+- **Jira connection names.** Validation rejects two Jira connections whose
+  names differ only in case or in `-`, `.` and `_`, for example `site-b` and
+  `site_b`. Rename one of them.
+- **Forgejo.** Forge detection on Forgejo and Gitea runners selects `forgejo`
+  instead of `github`. To keep `github`, pass `--forge github` or set
+  `forge: github`.
+- **Custom sandbox images.** With sandbox hooks on, a run stops when the
+  sandbox agent user is root. A custom image that switches to `USER root` to
+  install packages must switch back, for example to `USER sandbox`.
+
+### v0.58.0
+
+Released 2026-11-30.
+
+- **Jira connection named `jira`.** `tracker.jira` is now translated to a
+  connection named `jira`. A configuration that sets `tracker.jira` and also
+  declares a different kind of connection named `jira`, for example
+  `kind: vault`, fails validation. Rename that connection. See
+  [Legacy `tracker` translation](../../reference/config-reference.md#legacy-tracker-translation).
+- **Forgejo workflow hosts.** `repos install` for a Forgejo repository that
+  is not vendored needs a workflow host on its instance. Declare one
+  repository per instance with `workflow_host: true`, or set `vendor: true`.
+  See [Forgejo workflow hosts](../../cli/repos.md#forgejo-workflow-hosts).
+
+### v0.57.0
+
+Released 2026-11-19.
+
+- **Shim trigger.** The repository shim moves from `pull_request_target` to
+  `pull_request`. Fork pull requests and events that Dependabot triggers are
+  no longer reviewed automatically: someone with triage access or higher
+  comments `/fs-review`. See
+  [Required upgrade](repo-management.md#required-upgrade-shim-moves-from-pull_request_target-to-pull_request).
+- **`harness:` under `agents:` entries.** Fullsend used to ignore a
+  `harness:` key under an `agents:` entry. It now reads it as a harness
+  block, and an invalid block fails validation. Remove or correct any such
+  key before you upgrade. Upgrade the CLI first: an older `fullsend repos`
+  leaves the managed configuration of a repository pinned to v0.57.0
+  unchanged when that configuration sets `tracker`. See
+  [`agents`](../../reference/config-reference.md#agents).
+- **Durable credentials in `host_files`.** A harness whose `host_files`
+  mount a service-account key, an `authorized_user` or
+  `impersonated_service_account` file, or a PEM private key fails before the
+  sandbox starts. To keep mounting it, add `allow_durable: true` to that
+  entry. See [Harness reference](../../reference/harness-reference.md#field-details).
+- **Trace signing keys.** On GitHub, `repos install` records each
+  repository's trace signing keys as `config.trace_context` in its
+  `repos.yaml` entry. Commit those edits. Fullsend v0.55.0 and older refuse a
+  `repos.yaml` that contains `trace_context`, so run every `repos` command on
+  that manifest with v0.57.0 or later. See
+  [Trace signing keys](../../cli/repos.md#trace-signing-keys).
+
+### v0.56.0
+
+Released 2026-11-13.
+
+- **Jira secrets.** Jira-sourced runs no longer receive the `JIRA_TOKEN` and
+  `JIRA_USER_EMAIL` repository secrets. Store the token as
+  `FULLSEND_JIRA_TOKEN`, and a bot user's email as `FULLSEND_JIRA_EMAIL`. A
+  harness that maps `${JIRA_TOKEN}` or `${JIRA_USER_EMAIL}` in `env.runner`
+  must map `${FULLSEND_JIRA_TOKEN}` and `${FULLSEND_JIRA_EMAIL}` instead. Use
+  a fullsend-ai/agents version whose `jira-ro` provider reads
+  `FULLSEND_JIRA_TOKEN`. See
+  [Jira repository secrets in agent runs](../user/jira-integration.md#jira-repository-secrets-in-agent-runs).
+- **Pinned `fullsend_ref` and `tracker`.** For a pinned `fullsend_ref`,
+  `repos install` renders the managed configuration in the schema of that
+  ref. It rejects a `tracker` setting that the ref cannot express. Upgrade
+  `fullsend_ref` to use the newer settings. See
+  [Configuration schema of a pinned ref](../../cli/repos.md#configuration-schema-of-a-pinned-ref).
+- **Base harnesses that set `readonly_repo`.** A harness now inherits
+  `readonly_repo: true` from its `base:`, for example from the fleet review
+  harness, and gets a read-only checkout. Add `readonly_repo: false` to the
+  child harness if its agent writes in the checkout or its image has no
+  `sandbox` user.
+- **GitLab artifacts.** After a scaffold re-sync, GitLab job artifacts move
+  from `output/` to `fullsend-artifact/`.
+
+### v0.55.0
+
+Released 2026-11-10.
+
+- **`tracker` mapping.** `tracker` is a single mapping with one provider
+  block. The scalar form (`tracker: jira`) is rejected: replace it with
+  `tracker: {jira: {}}`. The `create_issues` key is removed: move
+  `create_issues.allow_targets` to `tracker.<provider>.allowed_targets`.
+  `repos install` converts both in managed `config:` blocks of `repos.yaml`.
+  Edit a repository's own `.fullsend/config.yaml` by hand. See
+  [`tracker`](../../reference/config-reference.md#tracker).
+- **Harness `schema_version`.** A harness with a malformed, zero, negative or
+  unsupported `schema_version` fails to load. Fullsend used to ignore the
+  field. See [Harness reference](../../reference/harness-reference.md#field-details).
+- **Retro access.** On GitHub, `/fs-retro` needs write access, whatever the
+  retro role allows. On GitHub and GitLab, closing or merging a pull request
+  starts retro only when the person who closed or merged it has write
+  access.
+- **`fullsend lint --format json`.** Reports use `schema_version` 2 and
+  include `diagnostics[].code`. Re-validate tools that parse them against
+  [`lint.schema.json`](../../cli/lint.schema.json).
+
+## Adding a migration note
+
+This section is for release maintainers and for authors of breaking changes.
+
+The release maintainer writes the entry for a release while preparing it, as
+part of the pre-flight audit in the `cutting-releases` skill
+(`skills/cutting-releases/pre-flight.md`). Merge the entry before the release
+candidate is tagged, so the release's versioned docs include it. The release
+highlights then link to the entry.
+
+1. List the breaking commits since the last final release:
+
+   ```bash
+   git log --no-merges --format='%h %s' <previous-final>..origin/main \
+     | grep -E '^[0-9a-f]+ [a-z]+(\([^)]*\))?!:'
+   ```
+
+2. Read the `BREAKING CHANGE:` trailer of each commit
+   (`git log -1 --format=%b <sha>`). Keep the changes that need action from an
+   administrator: a renamed or removed configuration key, secret or variable;
+   a changed default; new validation; changed harness, skill or CEL trigger
+   fields; or a required upgrade order.
+3. Add a heading for the release above the previous entry and fill it in
+   with this template. Leave out lines that do not apply.
+
+   ```markdown
+   ### vX.Y.Z
+
+   Released YYYY-MM-DD.
+
+   - **<Area>.** <What changed: the key, field, secret or default, with its
+     old and new form.> <Who is affected.> <What to do, and whether to do it
+     before or after the upgrade.> <The minimum CLI, workflow or
+     fullsend-ai/agents version, if it matters.> See [<detailed
+     guide>](<link>).
+   ```
+
+   Add a before and after example when a key moves or changes shape:
+
+   ```yaml
+   # before
+   tracker: jira
+   # after
+   tracker:
+     jira: {}
+   ```
+
+4. Check that each change is in the release, in two stages. The entry merges
+   before the tag exists, so the check cannot wait for the tag.
+   - **Before you tag**, check against the commit that you intend to tag,
+     usually the tip of the release candidate: `git merge-base --is-ancestor
+     <sha> <release-commit>` must exit 0. Remove any change that is not an
+     ancestor, or wait until it is.
+   - **After you tag**, check the tag itself: `git tag --contains <sha>` must
+     list the release tag. If it does not, correct the entry in a follow-up
+     `docs:` PR.
+
+The `BREAKING CHANGE:` trailer that [COMMITS.md](https://github.com/fullsend-ai/fullsend/blob/main/COMMITS.md#breaking-changes)
+requires is the source of the entry. Write the migration step in the trailer,
+so the entry can quote it.
