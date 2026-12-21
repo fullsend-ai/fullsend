@@ -470,6 +470,10 @@ func TestProvisioner_Provision_SkipDeployReusesExisting(t *testing.T) {
 		Name:  "projects/my-project/locations/us-central1/functions/fullsend-mint",
 		State: "ACTIVE",
 		URI:   "https://fullsend-mint-abc123.run.app",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS":  `{"coder":"12345"}`,
+			"ALLOWED_ROLES": "coder",
+		},
 	}
 
 	p := newTestProvisioner(Config{
@@ -484,14 +488,101 @@ func TestProvisioner_Provision_SkipDeployReusesExisting(t *testing.T) {
 	vars, err := p.Provision(context.Background())
 	require.NoError(t, err)
 
-	// No code deployment.
+	// No code deployment or unnecessary env-var revision when config is current.
 	assert.NotContains(t, fake.calls, "UploadFunctionSource")
 	assert.NotContains(t, fake.calls, "CreateFunction")
 	assert.NotContains(t, fake.calls, "UpdateFunction")
-
-	// No per-org ALLOWED_ORGS registration on the mint.
 	assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
+
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
+}
+
+func TestProvisioner_Provision_SkipDeployReconcilesAppIDs(t *testing.T) {
+	fake := newFakeGCFClient()
+	fake.functionInfo = &FunctionInfo{
+		Name:  "projects/my-project/locations/us-central1/functions/fullsend-mint",
+		State: "ACTIVE",
+		URI:   "https://fullsend-mint-abc123.run.app",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS":  `{"coder":"old-id","review":"67890"}`,
+			"ALLOWED_ROLES": "coder",
+			"OTHER_SETTING": "preserve-me",
+		},
+	}
+
+	p := newTestProvisioner(Config{
+		ProjectID:         "my-project",
+		GitHubOrgs:        []string{"test-org"},
+		AgentPEMs:         singleRolePEMs(),
+		AgentAppIDs:       singleRoleAppIDs(),
+		FunctionSourceDir: fakeFunctionSourceDir(t),
+		DeployMode:        DeploySkip,
+	}, fake)
+
+	_, err := p.Provision(context.Background())
+	require.NoError(t, err)
+
+	assert.NotContains(t, fake.calls, "UploadFunctionSource")
+	assert.NotContains(t, fake.calls, "CreateFunction")
+	assert.NotContains(t, fake.calls, "UpdateFunction")
+	assert.Contains(t, fake.calls, "UpdateServiceEnvVars")
+	require.NotNil(t, fake.lastUpdateServiceEnvVars)
+	assert.JSONEq(t, `{"coder":"12345","review":"67890"}`, fake.lastUpdateServiceEnvVars["ROLE_APP_IDS"])
+	assert.Equal(t, "coder,review", fake.lastUpdateServiceEnvVars["ALLOWED_ROLES"])
+	assert.Equal(t, "preserve-me", fake.lastUpdateServiceEnvVars["OTHER_SETTING"])
+}
+
+func TestProvisioner_ReconcileExistingMintRoleAppIDs(t *testing.T) {
+	t.Run("no requested App IDs is a no-op", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		p := newTestProvisioner(Config{ProjectID: "my-project"}, fake)
+
+		require.NoError(t, p.reconcileExistingMintRoleAppIDs(context.Background()))
+		assert.NotContains(t, fake.calls, "GetServiceTrafficEnvVars")
+	})
+
+	t.Run("read failure", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.errs["GetServiceTrafficEnvVars"] = fmt.Errorf("read failed")
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reading traffic-serving env vars")
+	})
+
+	t.Run("malformed existing App IDs", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": "not-json"}
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "merging ROLE_APP_IDS")
+	})
+
+	t.Run("update failure before revision", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": `{"coder":"old-id"}`}
+		fake.errs["UpdateServiceEnvVars"] = fmt.Errorf("update failed")
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "updating mint App IDs: update failed")
+	})
+
+	t.Run("partial update failure reports revision", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.trafficEnvVars = map[string]string{"ROLE_APP_IDS": `{"coder":"old-id"}`}
+		fake.updateServiceRevision = "revision-123"
+		fake.errs["UpdateServiceEnvVars"] = fmt.Errorf("routing failed")
+		p := newTestProvisioner(Config{ProjectID: "my-project", AgentAppIDs: singleRoleAppIDs()}, fake)
+
+		err := p.reconcileExistingMintRoleAppIDs(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "revision revision-123 created but traffic routing may have failed")
+	})
 }
 
 func TestProvisioner_Provision_SkipDeployNoExistingFunction(t *testing.T) {
@@ -553,7 +644,7 @@ func TestProvisioner_Provision_CodeChanged_UpdatesFunction(t *testing.T) {
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
 }
 
-func TestProvisioner_Provision_SameCodeNewOrg_NoMintUpdate(t *testing.T) {
+func TestProvisioner_Provision_SameCodeNewOrg_ReconcilesAppIDsOnly(t *testing.T) {
 	srcDir := fakeFunctionSourceDir(t)
 	sourceZip, err := bundleFunctionSource(srcDir, "", "", StatusGitHubAuth{}, TracingStamp{})
 	require.NoError(t, err)
@@ -592,9 +683,13 @@ func TestProvisioner_Provision_SameCodeNewOrg_NoMintUpdate(t *testing.T) {
 	assert.NotContains(t, fake.calls, "CreateFunction")
 	assert.NotContains(t, fake.calls, "UpdateFunction")
 
-	// The new org is not registered in ALLOWED_ORGS, so the mint's env
-	// vars are left untouched.
-	assert.NotContains(t, fake.calls, "UpdateServiceEnvVars")
+	// The new org is not registered in ALLOWED_ORGS, but explicitly provided
+	// role App IDs are applied without uploading source or changing org scope.
+	assert.Contains(t, fake.calls, "UpdateServiceEnvVars")
+	require.NotNil(t, fake.lastUpdateServiceEnvVars)
+	assert.JSONEq(t, `{"coder":"12345"}`, fake.lastUpdateServiceEnvVars["ROLE_APP_IDS"])
+	assert.Equal(t, "coder", fake.lastUpdateServiceEnvVars["ALLOWED_ROLES"])
+	assert.Equal(t, "existing-org", fake.lastUpdateServiceEnvVars["ALLOWED_ORGS"])
 
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
 }

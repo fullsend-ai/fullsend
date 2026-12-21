@@ -821,6 +821,43 @@ func (p *Provisioner) provisionWithExistingMint(ctx context.Context) (map[string
 	}, nil
 }
 
+// reconcileExistingMintRoleAppIDs applies requested App ID changes to the
+// traffic-serving revision without uploading or rebuilding function source.
+// This keeps no-code-deploy and skip-deploy runs consistent with fresh deploys.
+func (p *Provisioner) reconcileExistingMintRoleAppIDs(ctx context.Context) error {
+	if len(p.cfg.AgentAppIDs) == 0 {
+		return nil
+	}
+
+	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		return fmt.Errorf("reading traffic-serving env vars for App ID reconciliation: %w", err)
+	}
+	updated := make(map[string]string, len(envVars)+2)
+	for key, value := range envVars {
+		updated[key] = value
+	}
+
+	merged, err := mergeRoleAppIDsJSON(updated["ROLE_APP_IDS"], p.cfg.AgentAppIDs)
+	if err != nil {
+		return fmt.Errorf("merging ROLE_APP_IDS: %w", err)
+	}
+	updated["ROLE_APP_IDS"] = merged
+	updated["ALLOWED_ROLES"] = deriveAllowedRoles(merged)
+	if updated["ROLE_APP_IDS"] == envVars["ROLE_APP_IDS"] && updated["ALLOWED_ROLES"] == envVars["ALLOWED_ROLES"] {
+		return nil
+	}
+
+	revision, err := p.gcpAPI.UpdateServiceEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName, updated)
+	if err != nil {
+		if revision != "" {
+			return fmt.Errorf("updating mint App IDs (revision %s created but traffic routing may have failed): %w", revision, err)
+		}
+		return fmt.Errorf("updating mint App IDs: %w", err)
+	}
+	return nil
+}
+
 // provisionSelfManaged deploys the full mint infrastructure.
 func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]string, error) {
 	if p.cfg.ProjectID == "" {
@@ -937,7 +974,14 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 					return nil, fmt.Errorf("setting function invoker policy: %w", err)
 				}
 				p.cfg.MintURL = existing.URI
-				return p.provisionWithExistingMint(ctx)
+				vars, err := p.provisionWithExistingMint(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if err := p.reconcileExistingMintRoleAppIDs(ctx); err != nil {
+					return nil, err
+				}
+				return vars, nil
 			}
 		}
 	}
