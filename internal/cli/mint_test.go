@@ -5018,6 +5018,22 @@ func TestMintStatusCmd_OrgNotSupportedWithMintURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "not supported")
 }
 
+func TestRunMintEnrollRepo_UsesTrafficServingAppIDs(t *testing.T) {
+	client := gcf.NewFakeGCFClient(
+		gcf.WithFakeFunctionInfo(&gcf.FunctionInfo{
+			URI:     "https://mint.example.com",
+			EnvVars: map[string]string{}, // Cloud Functions metadata is stale.
+		}),
+		gcf.WithFakeTrafficEnvVars(map[string]string{
+			"ROLE_APP_IDS": `{"coder":"current-id"}`,
+		}),
+	)
+	withMintGCFClient(t, client)
+	printer := ui.New(&strings.Builder{})
+	err := runMintEnrollRepo(context.Background(), printer, "acme/widget", "my-project", "us-central1", true)
+	require.NoError(t, err)
+}
+
 func TestRunMintEnrollRepo_Success(t *testing.T) {
 	client := mintDiscoveryClient()
 	withMintGCFClient(t, client)

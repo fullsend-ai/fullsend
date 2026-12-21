@@ -612,12 +612,22 @@ func TestProvisioner_Provision_CodeChanged_UpdatesFunction(t *testing.T) {
 			"GCP_PROJECT_NUMBER":     "123456789",
 			"WIF_POOL_NAME":          "fullsend-pool",
 			"WIF_PROVIDER_NAME":      "github-oidc",
-			"ALLOWED_ORGS":           "test-org",
+			"ALLOWED_ORGS":           "metadata-org",
 			"ALLOWED_ROLES":          "coder",
-			"ROLE_APP_IDS":           `{"coder":"12345"}`,
+			"ROLE_APP_IDS":           `{"coder":"metadata-old-id"}`,
 			"FULLSEND_SOURCE_HASH":   "old-hash-that-wont-match",
 			"ALLOWED_WORKFLOW_FILES": "*",
 		},
+	}
+	fake.trafficEnvVars = map[string]string{
+		"GCP_PROJECT_NUMBER":     "123456789",
+		"WIF_POOL_NAME":          "fullsend-pool",
+		"WIF_PROVIDER_NAME":      "github-oidc",
+		"ALLOWED_ORGS":           "serving-org",
+		"ALLOWED_ROLES":          "coder,review",
+		"ROLE_APP_IDS":           `{"coder":"serving-old-id","review":"review-id"}`,
+		"FULLSEND_SOURCE_HASH":   "old-hash-that-wont-match",
+		"ALLOWED_WORKFLOW_FILES": "*",
 	}
 
 	p := newTestProvisioner(Config{
@@ -638,7 +648,9 @@ func TestProvisioner_Provision_CodeChanged_UpdatesFunction(t *testing.T) {
 
 	// UpdateFunction preserves existing env vars, only updating the hash.
 	require.NotNil(t, fake.lastCreateFunctionEnvVars)
-	assert.Equal(t, "test-org", fake.lastCreateFunctionEnvVars["ALLOWED_ORGS"])
+	assert.Equal(t, "serving-org", fake.lastCreateFunctionEnvVars["ALLOWED_ORGS"])
+	assert.JSONEq(t, `{"coder":"12345","review":"review-id"}`, fake.lastCreateFunctionEnvVars["ROLE_APP_IDS"])
+	assert.Equal(t, "coder,review", fake.lastCreateFunctionEnvVars["ALLOWED_ROLES"])
 	assert.NotEqual(t, "old-hash-that-wont-match", fake.lastCreateFunctionEnvVars["FULLSEND_SOURCE_HASH"])
 
 	assert.Equal(t, "https://fullsend-mint-abc123.run.app", vars["FULLSEND_MINT_URL"])
@@ -3853,6 +3865,29 @@ func TestRemoveRoleFromMint_UpdateEnvVarsError(t *testing.T) {
 	err := p.RemoveRoleFromMint(context.Background(), "review")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "updating mint env vars")
+}
+
+func TestDiscoverMint_PrefersTrafficServingEnvVars(t *testing.T) {
+	fake := newFakeGCFClient()
+	fake.functionInfo = &FunctionInfo{
+		URI: "https://mint.example.com",
+		EnvVars: map[string]string{
+			"ROLE_APP_IDS":       `{"coder":"stale-id"}`,
+			"PER_REPO_WIF_REPOS": "stale-org/repo",
+		},
+	}
+	fake.trafficEnvVars = map[string]string{
+		"ROLE_APP_IDS":       `{"coder":"current-id"}`,
+		"PER_REPO_WIF_REPOS": "current-org/repo",
+	}
+
+	p := NewProvisioner(Config{ProjectID: "my-test-proj1", Region: "us-central1"}, fake)
+	d, err := p.DiscoverMint(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "https://mint.example.com", d.URL)
+	assert.Equal(t, map[string]string{"coder": "current-id"}, d.RoleAppIDs)
+	assert.Equal(t, []string{"current-org/repo"}, d.PerRepoWIFRepos)
+	assert.Contains(t, fake.calls, "GetServiceTrafficEnvVars")
 }
 
 func TestDiscoverMint_FallsBackToCloudRunOnCFForbidden(t *testing.T) {

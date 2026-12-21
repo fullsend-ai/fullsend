@@ -509,6 +509,16 @@ type MintDiscovery struct {
 func (p *Provisioner) DiscoverMint(ctx context.Context) (*MintDiscovery, error) {
 	fn, cfErr := p.gcpAPI.GetFunction(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
 	if cfErr == nil && fn != nil && fn.URI != "" {
+		// Cloud Run serves the function and may have env vars updated directly
+		// without updating Cloud Functions metadata. Treat the traffic-serving
+		// revision as authoritative for discovery and enrollment.
+		envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+		if err == nil {
+			return mintDiscoveryFromEnvVars(fn.URI, envVars), nil
+		}
+		// Discovery can still provide the function URL and metadata if the
+		// traffic read is unavailable. Operations that depend on current
+		// runtime configuration read traffic env vars separately and fail closed.
 		return mintDiscoveryFromEnvVars(fn.URI, fn.EnvVars), nil
 	}
 	if cfErr != nil && !isCloudFunctionsPermissionDenied(cfErr) {
@@ -946,6 +956,7 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	// regardless.
 	needsDeploy := true
 	var earlySourceZip []byte
+	var existingTrafficEnvVars map[string]string
 
 	if existing != nil && existing.URI != "" {
 		if existing.State != "ACTIVE" && p.cfg.DeployMode == DeploySkip {
@@ -953,6 +964,14 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		}
 
 		if existing.State == "ACTIVE" {
+			// Cloud Run is the serving source of truth. Cloud Functions metadata
+			// can lag behind direct env-var updates, so use serving env vars for
+			// both source-hash comparison and preserving configuration on redeploy.
+			existingTrafficEnvVars, err = p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+			if err != nil {
+				return nil, fmt.Errorf("reading traffic-serving env vars: %w", err)
+			}
+
 			switch {
 			case p.cfg.DeployMode == DeploySkip:
 				needsDeploy = false
@@ -966,7 +985,7 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 				if err != nil {
 					return nil, fmt.Errorf("validating function source: %w", err)
 				}
-				needsDeploy = existing.EnvVars["FULLSEND_SOURCE_HASH"] != sha256Hex(earlySourceZip)
+				needsDeploy = existingTrafficEnvVars["FULLSEND_SOURCE_HASH"] != sha256Hex(earlySourceZip)
 			}
 
 			if !needsDeploy {
@@ -1078,8 +1097,8 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		// Code changed: start from existing env vars (preserves
 		// PER_REPO_WIF_REPOS, ROLE_APP_IDS, etc.), then override
 		// infrastructure keys with current config values.
-		deployEnvVars := make(map[string]string, len(existing.EnvVars)+6)
-		for k, v := range existing.EnvVars {
+		deployEnvVars := make(map[string]string, len(existingTrafficEnvVars)+6)
+		for k, v := range existingTrafficEnvVars {
 			deployEnvVars[k] = v
 		}
 		for _, k := range []string{"GCP_PROJECT_NUMBER", "WIF_POOL_NAME", "WIF_PROVIDER_NAME"} {

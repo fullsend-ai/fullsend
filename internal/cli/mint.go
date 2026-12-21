@@ -1725,13 +1725,12 @@ func runMintEnrollRepo(ctx context.Context, printer *ui.Printer, repoFullName, p
 	}
 	printer.StepDone(fmt.Sprintf("Found mint at %s", discovery.URL))
 
-	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
-		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
-	}
-
 	trafficEnv, err := provisioner.GetServiceTrafficEnvVars(ctx)
 	if err != nil {
 		return fmt.Errorf("reading mint env vars: %w", err)
+	}
+	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
+		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
 	}
 	if isPublicMintRepos(trafficEnv["PER_REPO_WIF_REPOS"]) {
 		printer.Blank()
