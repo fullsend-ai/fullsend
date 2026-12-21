@@ -176,14 +176,20 @@ Single repository:
 fullsend github setup "$OWNER/$REPO"
 ```
 
+If the installation is vendored (the repository has `.fullsend/bin/`), add
+`--vendor` to this command. Without it, `github setup` deletes the vendored
+files from the default branch at once, before anyone merges the pull request.
+For a manifest-managed repository, keep `vendor: true` in its `repos.yaml`
+entry.
+
 A successful `github setup` does not establish that an existing
 `.github/workflows/fullsend-poll-jira.yml` was upgraded. Check that file's
 `uses:` refs yourself, or move the repository to a manifest and use
 `repos install`.
 
 Both commands open a pull request (a merge request on GitLab) in each
-repository. The repository keeps the old workflows until you merge it.
-Review and merge each one. Commit any edits that `repos install` makes to
+repository. The repository keeps the old workflows until you merge it (except
+a vendored install set up without `--vendor`, as described above). Review and merge each one. Commit any edits that `repos install` makes to
 `repos.yaml`: some releases record state there, such as trace signing keys
 in v0.57.0.
 
@@ -390,6 +396,13 @@ Released 2026-11-19.
   `impersonated_service_account` file, or a PEM private key fails before the
   sandbox starts. To keep mounting it, add `allow_durable: true` to that
   entry. See [Harness reference](../../reference/harness-reference.md#field-details).
+- **Harness `input_source`.** Fullsend used to ignore an `input_source` key
+  in a harness. It now accepts only `external` or `maintainer`, and any other
+  value fails validation. Remove the key or correct it. With `external`, a
+  run defaults to a dry run and refuses to start with a `fullsend-github` or
+  `fullsend-gitlab-forge` provider unless the harness sets
+  `allow_forge_write: true`. See
+  [Harness reference](../../reference/harness-reference.md#field-details).
 - **Trace signing keys.** On GitHub, `repos install` records each
   repository's trace signing keys as `config.trace_context` in its
   `repos.yaml` entry. Commit those edits. Fullsend v0.55.0 and older refuse a
@@ -419,6 +432,17 @@ Released 2026-11-13.
   harness, and gets a read-only checkout. Add `readonly_repo: false` to the
   child harness if its agent writes in the checkout or its image has no
   `sandbox` user.
+- **Harnesses that fetch remote resources.** A harness that can fetch remote
+  resources has `allow_runtime_fetch: true`, a URL-sourced skill or plugin
+  directory, or any `allowed_remote_resources` declaration. In a repository
+  with no `config.yaml`, such a harness now stops instead of falling back to
+  the built-in allowlist, even when its list is empty or covered by the
+  defaults. Add a `config.yaml` whose `allowed_remote_resources` covers the
+  harness list. A harness whose `allowed_remote_resources` exceeds the
+  config-level allowlist also fails `run`, `lint` and `lock`, naming the
+  entry that is not covered: align the two lists or extend the organization
+  allowlist. See
+  [Harness reference](../../reference/harness-reference.md#field-details).
 - **GitLab artifacts.** After a scaffold re-sync, GitLab job artifacts move
   from `output/` to `fullsend-artifact/`.
 
@@ -433,6 +457,34 @@ Released 2026-11-10.
   `repos install` converts both in managed `config:` blocks of `repos.yaml`.
   Edit a repository's own `.fullsend/config.yaml` by hand. See
   [`tracker`](../../reference/config-reference.md#tracker).
+- **Jira polling and Jira commands.** A repository that uses Jira now
+  configures it only in `tracker.jira`; the settings that the commands took
+  from flags and legacy environment variables are gone. `tracker: {jira: {}}`
+  is not enough for a repository that polls or runs Jira commands: set
+  `tracker.jira.base_url` and `tracker.jira.project`.
+  - **Poller.** `fullsend poll --input-driver jira-poll` rejects `--jira-url`,
+    `--jira-project` and `--jql`, and no longer reads `JIRA_BASE_URL`,
+    `JIRA_TOKEN` or `JIRA_USER_EMAIL`. A poll workflow copied from the v0.54.0
+    [custom poller example](../user/custom-poller-example.md) passes all
+    three flags and stops polling: remove them. Set
+    `tracker.jira.poll.enabled: true`, because the poller skips every cycle
+    otherwise. Set `tracker.jira.poll.query` to change the default query.
+    Store a scoped Jira API token as the `FULLSEND_JIRA_TOKEN` secret, and a
+    bot user's email as `FULLSEND_JIRA_EMAIL`.
+  - **Issue and status commands.** `fullsend issues`, Jira run-status
+    updates and `fullsend reconcile-status` read the same `tracker.jira`
+    settings and the same `FULLSEND_JIRA_*` credentials, and no longer read
+    `--jira-url`, `--jira-email`, a Jira `--token` argument or the legacy
+    `JIRA_*` variables. Pass `--fullsend-dir` to the `fullsend issues`
+    commands so that they find `config.yaml`.
+
+  See [Jira Integration](../user/jira-integration.md).
+- **Jira credentials in harnesses.** In `env.sandbox`, expanded `host_files`
+  content, `FULLSEND_OUTPUT_FILE`, and provider configuration or credential
+  values, a reference to `FULLSEND_JIRA_TOKEN` or `FULLSEND_JIRA_EMAIL` now
+  resolves to an empty string without an error. Remove those references. A
+  trusted host-side script that needs Jira access declares the value under
+  `env.runner`.
 - **Harness `schema_version`.** A harness with a malformed, zero, negative or
   unsupported `schema_version` fails to load. Fullsend used to ignore the
   field. See [Harness reference](../../reference/harness-reference.md#field-details).
