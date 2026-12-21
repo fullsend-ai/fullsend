@@ -113,7 +113,7 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 	var listErrs []error
 	explicitAfter := explicitEntryNames(after)
 	hasGlobSelector := len(filter) == 0
-	canonicalOrgs := make(map[string]bool)
+	concreteByOrg := make(map[string][]string)
 	for _, name := range filter {
 		if isGlob(name) {
 			hasGlobSelector = true
@@ -122,7 +122,8 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		owner, repo, _ := strings.Cut(name, "/")
 		rr, ok := lookupManifestEntry(after, owner, repo)
 		if ok && !explicitAfter[strings.ToLower(name)] && competingSelectorGlobs(before, after, name) {
-			canonicalOrgs[strings.ToLower(owner)] = true
+			key := rr.Forge + "/" + strings.ToLower(owner)
+			concreteByOrg[key] = append(concreteByOrg[key], name)
 			continue
 		}
 		if !ok {
@@ -144,7 +145,7 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 		add(rr)
 	}
 
-	if hasGlobSelector || len(canonicalOrgs) > 0 {
+	if hasGlobSelector || len(concreteByOrg) > 0 {
 		for _, p := range []struct {
 			name string
 			cfg  *PlatformConfig
@@ -185,13 +186,19 @@ func changedForgeRepos(ctx context.Context, before, after *Manifest, clients For
 			// A failed organization must not discard another organization's
 			// resolved GitLab targets from the containment pass.
 			for _, org := range slices.Sorted(maps.Keys(orgs)) {
-				if !hasGlobSelector && !canonicalOrgs[org] {
+				concrete := concreteByOrg[p.name+"/"+org]
+				if !hasGlobSelector && len(concrete) == 0 {
 					continue
 				}
 				listed, err := listGlobRepos(ctx, clients, p.name, p.cfg, org)
 				if err != nil {
 					listErrs = append(listErrs, err)
 					continue
+				}
+				// As in install, prefer the listed spelling, then restore concrete
+				// selections omitted by the forge (forks and archived repos).
+				if len(concrete) > 0 {
+					listed = withGlobCoveredSelections(after, listed, concrete)
 				}
 				for _, rr := range listed {
 					ok, err := selects(rr.Owner + "/" + rr.Repo)

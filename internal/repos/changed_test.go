@@ -271,11 +271,9 @@ func TestChangedRepoSelectors_GlobCase(t *testing.T) {
 			got, err := ChangedRepoSelectors(context.Background(), tc.before, tc.after, clients, tc.filter)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"tools/a"}, got)
-			if tc.filter == nil {
-				assert.Equal(t, []string{"tools"}, clients.listings)
-			} else {
-				assert.Empty(t, clients.listings)
-			}
+			// Even the concrete selector needs the canonical spelling here:
+			// a* and A* compete with the catch-all in opposite manifests.
+			assert.Equal(t, []string{"tools"}, clients.listings)
 		})
 	}
 }
@@ -425,6 +423,30 @@ github:
 		}
 	})
 
+	t.Run("overlapping globs retain only explicitly selected forks and archives", func(t *testing.T) {
+		const fallback = "    - name: tools/*\n"
+		old := parseTestManifest(t, manifestText+fallback)
+		changed := parseTestManifest(t, manifestText+"      vendor: true\n"+fallback)
+		fc := newClient()
+		fc.OrgRepos["tools"] = append(fc.OrgRepos["tools"],
+			forge.Repository{FullName: "tools/afork", Name: "afork", Fork: true},
+			forge.Repository{FullName: "tools/archive", Name: "archive", Archived: true},
+		)
+		for _, tc := range []struct {
+			filter []string
+			want   []string
+		}{
+			{[]string{"tools/afork", "tools/archive", "tools/API"}, []string{"tools/afork", "tools/api", "tools/archive"}},
+			{[]string{"tools/*"}, []string{"tools/api"}},
+			{[]string{"tools/*", "tools/archive"}, []string{"tools/api", "tools/archive"}},
+		} {
+			clients := &changedCountingFactory{client: fc}
+			got, err := ChangedRepoSelectors(context.Background(), old, changed, clients, tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got, "filter %v", tc.filter)
+			assert.Equal(t, []string{"tools"}, clients.listings)
+		}
+	})
 	t.Run("unchanged overlapping globs need no listing", func(t *testing.T) {
 		both := parseTestManifest(t, manifestText+"    - name: tools/*\n")
 		clients := &changedCountingFactory{client: newClient()}
