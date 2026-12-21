@@ -33,6 +33,11 @@ var secretVersionPattern = regexp.MustCompile(`^projects/[0-9]+/secrets/[a-zA-Z0
 // ErrSecretNotFound is returned when a Secret Manager secret does not exist.
 var ErrSecretNotFound = errors.New("secret not found")
 
+// ErrCloudRunServiceNotFound is returned when a Gen2 function's Cloud Run
+// service does not exist. It distinguishes confirmed absence from transient or
+// permission errors when a caller is recovering a failed deployment.
+var ErrCloudRunServiceNotFound = errors.New("Cloud Run service not found")
+
 // OIDCProviderConfig holds configuration for a WIF OIDC provider.
 type OIDCProviderConfig struct {
 	IssuerURI          string
@@ -1709,6 +1714,9 @@ func (c *LiveGCFClient) GetServiceTrafficEnvVars(ctx context.Context, projectID,
 
 	if getResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(getResp.Body, 1<<20))
+		if getResp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("getting Cloud Run service: %w", ErrCloudRunServiceNotFound)
+		}
 		return nil, fmt.Errorf("unexpected status %d getting Cloud Run service: %s", getResp.StatusCode, gcp.ExtractErrorMessage(body))
 	}
 

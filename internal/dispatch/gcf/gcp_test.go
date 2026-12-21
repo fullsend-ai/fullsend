@@ -2272,8 +2272,7 @@ func TestLiveGCFClient_GetServiceTrafficEnvVars(t *testing.T) {
 		defer srv.Close()
 
 		_, err := newTestClient(srv).GetServiceTrafficEnvVars(context.Background(), "proj", "us-central1", "my-svc")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "unexpected status 404")
+		require.ErrorIs(t, err, ErrCloudRunServiceNotFound)
 	})
 
 	t.Run("picks_highest_percent_revision_in_traffic_split", func(t *testing.T) {

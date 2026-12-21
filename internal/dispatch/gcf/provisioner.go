@@ -605,12 +605,15 @@ func (p *Provisioner) GetExistingRoleAppIDs(ctx context.Context) (map[string]str
 func (p *Provisioner) validateMintDeployMode(ctx context.Context, fallbackEnvVars map[string]string) error {
 	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
 	if err != nil {
-		if fallbackEnvVars == nil {
+		if !errors.Is(err, ErrCloudRunServiceNotFound) {
 			return fmt.Errorf("reading traffic-serving env vars: %w", err)
 		}
+		if len(fallbackEnvVars) == 0 {
+			return fmt.Errorf("reading traffic-serving env vars: Cloud Run service is absent and no last-known environment is available")
+		}
 		envVars = fallbackEnvVars
-	} else if len(envVars) == 0 && fallbackEnvVars != nil {
-		envVars = fallbackEnvVars
+	} else if len(envVars) == 0 {
+		return fmt.Errorf("reading traffic-serving env vars: empty environment cannot validate mint mode")
 	}
 	existingPublic := isPublicMintEnv(envVars)
 	switch {
@@ -969,18 +972,19 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	var existingTrafficEnvVars map[string]string
 
 	if existing != nil {
-		// Prefer Cloud Run's serving revision for every existing function. A
-		// failed/non-ACTIVE deployment may have no serving revision, in which
-		// case retain the last-known Cloud Functions configuration for recovery.
+		// Prefer Cloud Run's serving revision for every existing function. Only
+		// fall back to Cloud Functions metadata when Cloud Run confirms that the
+		// service itself is absent; permission and transport errors fail closed.
 		trafficEnvVars, trafficErr := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
-		if trafficErr == nil && len(trafficEnvVars) > 0 {
+		switch {
+		case trafficErr == nil && len(trafficEnvVars) > 0:
 			existingTrafficEnvVars = trafficEnvVars
-		} else if existing.State != "ACTIVE" || len(existing.EnvVars) == 0 {
+		case trafficErr == nil:
+			return nil, fmt.Errorf("reading traffic-serving env vars: empty environment for existing mint")
+		case existing.State != "ACTIVE" && errors.Is(trafficErr, ErrCloudRunServiceNotFound) && len(existing.EnvVars) > 0:
 			existingTrafficEnvVars = existing.EnvVars
-		} else if trafficErr != nil {
+		default:
 			return nil, fmt.Errorf("reading traffic-serving env vars: %w", trafficErr)
-		} else {
-			return nil, fmt.Errorf("reading traffic-serving env vars: no environment variables found for active mint")
 		}
 	}
 
@@ -1114,7 +1118,7 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		if existing == nil || existing.URI == "" {
 			return nil, fmt.Errorf("function %s deployed but not found or has no URI", functionName)
 		}
-	} else if p.needsCodeDeploy(existing, sourceHash) {
+	} else if needsDeploy {
 		// Code changed: start from existing env vars (preserves
 		// PER_REPO_WIF_REPOS, ROLE_APP_IDS, etc.), then override
 		// infrastructure keys with current config values.
@@ -2328,22 +2332,4 @@ func writeStatusGitHubFileToZip(w *zip.Writer, data []byte, zipPath string) erro
 func sha256Hex(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
-}
-
-// needsCodeDeploy determines whether the Cloud Function code needs (re)deployment.
-// Only checks the source hash — enrollment env vars (PER_REPO_WIF_REPOS,
-// ROLE_APP_IDS) are handled separately. Infrastructure env vars set during
-// initial deploy (FULLSEND_SOURCE_HASH, GCP_PROJECT_ID) are NOT reconciled on
-// subsequent runs; a code redeploy is required to update them.
-func (p *Provisioner) needsCodeDeploy(existing *FunctionInfo, sourceHash string) bool {
-	if p.cfg.DeployMode == DeploySkip {
-		return false
-	}
-	if existing == nil {
-		return true
-	}
-	if existing.State != "ACTIVE" || existing.URI == "" {
-		return true
-	}
-	return existing.EnvVars["FULLSEND_SOURCE_HASH"] != sourceHash
 }
