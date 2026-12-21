@@ -1181,3 +1181,34 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 			len([]rune(got)), len([]rune(want)))
 	}
 }
+
+func TestLabelNormalizedEventPreservesNativeProvenance(t *testing.T) {
+	p := &Poller{opts: Options{TargetRepo: "acme/platform"}}
+	occurred := time.Date(2026, 12, 21, 12, 30, 1, 123456789, time.FixedZone("offset", 7200))
+	for _, action := range []string{"added", "removed"} {
+		event := JiraEvent{Type: "label_changed", ChangelogID: "10999", UpdatedAt: occurred, IssueID: "10042", IssueKey: "PROJ-123", IssueURL: "https://example.com/PROJ-123", ChangedLabel: "ready", LabelAction: action, Labels: []string{"ready"}}
+		got := p.toNormalizedEvent(event)
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields struct {
+			Source map[string]any `json:"source"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields.Source["event_id"] != "10999" {
+			t.Errorf("event_id = %v", fields.Source["event_id"])
+		}
+		if fields.Source["occurred_at"] != occurred.UTC().Format(time.RFC3339Nano) {
+			t.Errorf("occurred_at = %v", fields.Source["occurred_at"])
+		}
+	}
+	// Legacy input carries no invented identity or timestamp.
+	got := p.toNormalizedEvent(JiraEvent{Type: "label_changed", IssueID: "10042", IssueKey: "PROJ-123", ChangedLabel: "ready", LabelAction: "added"})
+	data, _ := json.Marshal(got)
+	if strings.Contains(string(data), `"event_id"`) || strings.Contains(string(data), `"occurred_at"`) {
+		t.Fatalf("invented provenance: %s", data)
+	}
+}

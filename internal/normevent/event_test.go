@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -282,4 +283,27 @@ func TestToMap_OmitsUnsetBotRoleFields(t *testing.T) {
 	actor := m["actor"].(map[string]any)
 	assert.NotContains(t, actor, "bot_role")
 	assert.NotContains(t, actor, "role_verified")
+}
+
+func TestParseJSONSourceProvenance(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(examplesDir(t), "issue-opened.json"))
+	require.NoError(t, err)
+	event, err := ParseJSON(data)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		id, at string
+		valid  bool
+	}{
+		{"123", "2026-12-21T12:30:01.123456789Z", true},
+		{"", "", true},
+		{strings.Repeat("x", 256), "", false},
+		{"123", "yesterday", false},
+	} {
+		event.Source.EventID = tc.id
+		event.Source.OccurredAt = tc.at
+		encoded, err := json.Marshal(event)
+		require.NoError(t, err)
+		_, err = ParseJSON(encoded)
+		require.Equal(t, tc.valid, err == nil, "id=%q at=%q err=%v", tc.id, tc.at, err)
+	}
 }

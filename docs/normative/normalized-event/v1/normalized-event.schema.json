@@ -625,6 +625,17 @@
           "type": "string",
           "maxLength": 128,
           "description": "Native action when applicable (e.g. created, labeled, synchronize)."
+        },
+        "event_id": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Optional provider-native event identity, scoped to the entity; Jira label events use the changelog entry ID."
+        },
+        "occurred_at": {
+          "type": "string",
+          "maxLength": 64,
+          "format": "date-time",
+          "description": "Optional provider event time in RFC3339; Jira label events preserve the changelog occurrence time, serialized in UTC with nanosecond precision."
         }
       }
     }
