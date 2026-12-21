@@ -262,6 +262,7 @@ export default defineConfig({
               link: "/guides/getting-started/migrating-from-github-setup",
             },
             { text: "Operations", link: "/guides/getting-started/operations" },
+            { text: "Upgrading", link: "/guides/getting-started/upgrading" },
           ],
         },
         {

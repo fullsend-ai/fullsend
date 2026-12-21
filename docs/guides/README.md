@@ -18,6 +18,7 @@ Guides for onboarding organizations and configuring GitHub or GitLab — the fir
 Guides for organization owners and repository administrators who manage fullsend installations.
 
 - [Operations](getting-started/operations.md) — Enrollment, configuration updates, status checks, uninstall, standalone commands, and [private-CA GitLab trust](getting-started/operations.md#private-ca-self-hosted-gitlab)
+- [Upgrading fullsend](getting-started/upgrading.md) — Upgrade procedure, version compatibility, rollback, and migration notes for each release
 - [Advanced setup](infrastructure/advanced-setup.md) — Alternative installation paths, setup flags, custom app sets, and manual WIF configuration
 - [OpenAI Workload Identity](infrastructure/openai-workload-identity.md) — Run GPT models on the pi runtime without a stored OpenAI key: console setup, repository variables, local runs, troubleshooting
 
