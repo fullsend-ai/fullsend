@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +33,15 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
-// Tests in this file mutate package-level globals (githubAPIBaseURL,
-// githubHTTPClient) via save/restore in defer. Do NOT use t.Parallel().
+// Tests in this file that mutate package-level globals (githubAPIBaseURL,
+// githubHTTPClient) must remain non-parallel. Go runs t.Parallel tests only
+// after sequential tests finish; existing parallel tests do not access them.
+func setGitHubAPIBaseURL(t *testing.T, baseURL string) {
+	t.Helper()
+	previous := githubAPIBaseURL
+	githubAPIBaseURL = baseURL
+	t.Cleanup(func() { githubAPIBaseURL = previous })
+}
 
 func generateTestPEM(t *testing.T) []byte {
 	t.Helper()
@@ -213,6 +222,52 @@ func TestMintDeployCmd_DryRun(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestRunMintDeployGCP_UsesExplicitAppIDs(t *testing.T) {
+	const appID = 12345
+	appSlug := "fullsend-ai-coder"
+	var slugLookups, appVerifications int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app" {
+			slugLookups++
+			http.Error(w, "unexpected slug lookup", http.StatusInternalServerError)
+			return
+		}
+		appVerifications++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%d,"slug":%q}`, appID, appSlug)
+	}))
+	defer srv.Close()
+	setGitHubAPIBaseURL(t, srv.URL)
+
+	pemDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(pemDir, "coder.pem"), generateTestPEM(t), 0o600))
+	withMintGCFClient(t, gcf.NewFakeGCFClient(
+		gcf.WithFakeFunctionInfo(&gcf.FunctionInfo{
+			URI:   "https://fullsend-mint-abc123.run.app",
+			State: "ACTIVE",
+			EnvVars: map[string]string{
+				"ROLE_APP_IDS":  `{"coder":"12345"}`,
+				"ALLOWED_ROLES": "coder",
+			},
+		}),
+		gcf.WithFakeTrafficEnvVars(map[string]string{
+			"ROLE_APP_IDS":  `{"coder":"12345"}`,
+			"ALLOWED_ROLES": "coder",
+		}),
+	))
+
+	var deployErr error
+	out := captureStdout(t, func() {
+		deployErr = runMintDeployGCP(context.Background(), "my-project-id", "us-central1", "", true, false,
+			mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: []string{"coder"}, AppIDs: map[string]int{"coder": appID}}, false,
+			gcf.StatusGitHubAuth{}, mintTracingConfig{})
+	})
+	require.NoError(t, deployErr)
+	assert.Equal(t, 0, slugLookups, "a supplied App ID bypasses GET /apps/{slug}")
+	assert.Equal(t, 1, appVerifications, "the PEM is verified with GET /app")
+	assert.Contains(t, out, "Loading PEMs and using supplied app IDs")
+}
+
 func TestRunMintDeployGCP_SkipDeployReportsCommitResolution(t *testing.T) {
 	withMintGCFClient(t, gcf.NewFakeGCFClient(
 		gcf.WithFakeFunctionInfo(&gcf.FunctionInfo{
@@ -236,7 +291,7 @@ func TestRunMintDeployGCP_SkipDeployReportsCommitResolution(t *testing.T) {
 	require.NoError(t, err)
 	oldStdout := os.Stdout
 	os.Stdout = w
-	deployErr := runMintDeployGCP(context.Background(), "my-project-id", "us-central1", t.TempDir(), true, false, "", "", nil, false, gcf.StatusGitHubAuth{}, mintTracingConfig{})
+	deployErr := runMintDeployGCP(context.Background(), "my-project-id", "us-central1", t.TempDir(), true, false, mintPEMOptions{}, false, gcf.StatusGitHubAuth{}, mintTracingConfig{})
 	require.NoError(t, w.Close())
 	os.Stdout = oldStdout
 	require.NoError(t, deployErr)
@@ -356,10 +411,43 @@ func TestMintDeployCmd_DryRunWithPemDir(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
 	}
 
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{"mint", "deploy", "--project=my-project-id", "--dry-run", "--pem-dir=" + pemDir, "--app-id=fullsend=123"})
+	err = cmd.Execute()
+	require.NoError(t, w.Close())
+	os.Stdout = oldStdout
+	require.NoError(t, err)
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "supplied app IDs")
+}
+
+func TestMintDeployCmd_DryRunWithPemDirDiscoversAppIDs(t *testing.T) {
+	pemDir := t.TempDir()
+	testPEM := generateTestPEM(t)
+	for _, role := range defaultMintRoles() {
+		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
+	}
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+
 	cmd := newRootCmd()
 	cmd.SetArgs([]string{"mint", "deploy", "--project=my-project-id", "--dry-run", "--pem-dir=" + pemDir})
-	err := cmd.Execute()
+	err = cmd.Execute()
+	require.NoError(t, w.Close())
+	os.Stdout = oldStdout
 	require.NoError(t, err)
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "app ID lookup and PEM verification skipped in dry-run")
 }
 
 func TestMintDeployCmd_DryRunWithBadPemDir(t *testing.T) {
@@ -804,6 +892,7 @@ func TestMintDeployCmd_CloudflareDryRunWithPemDir(t *testing.T) {
 		"--platform=cloudflare",
 		"--dry-run",
 		"--pem-dir=" + pemDir,
+		"--app-id=fullsend=123",
 	})
 	err := cmd.Execute()
 
@@ -815,6 +904,7 @@ func TestMintDeployCmd_CloudflareDryRunWithPemDir(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "Would bootstrap app set")
+	assert.Contains(t, stdout, "supplied app IDs")
 	assert.Contains(t, stdout, pemDir)
 }
 
@@ -845,19 +935,43 @@ func TestMintDeployCmd_CloudflareDeployWithPemDir(t *testing.T) {
 	}
 
 	// Set up a fake GitHub API that handles /apps/<slug> (lookup)
-	// and /app (verify PEM). The test PEM is valid so verification
-	// passes when the server returns the matching app ID.
+	// and /app (verify PEM). One supplied ID bypasses lookup; the remaining
+	// roles use lookup. The test PEM is valid and each response matches its ID.
 	appIDCounter := 100
-	lastLookedUpID := 0
+	appSlugsByID := map[int]string{12345: "fullsend-ai-fullsend"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/app" {
-			fmt.Fprintf(w, `{"id": %d, "slug": "test-app"}`, lastLookedUpID)
+			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			parts := strings.Split(token, ".")
+			if len(parts) != 3 {
+				http.Error(w, "invalid app JWT", http.StatusUnauthorized)
+				return
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+			if err != nil {
+				http.Error(w, "invalid app JWT payload", http.StatusUnauthorized)
+				return
+			}
+			var claims struct {
+				Issuer string `json:"iss"`
+			}
+			if err := json.Unmarshal(payload, &claims); err != nil {
+				http.Error(w, "invalid app JWT claims", http.StatusUnauthorized)
+				return
+			}
+			id, err := strconv.Atoi(claims.Issuer)
+			if err != nil {
+				http.Error(w, "invalid app ID", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprintf(w, `{"id": %d, "slug": %q}`, id, appSlugsByID[id])
 			return
 		}
 		appIDCounter++
-		lastLookedUpID = appIDCounter
-		fmt.Fprintf(w, `{"id": %d, "slug": "%s"}`, appIDCounter, r.URL.Path[len("/apps/"):])
+		slug := r.URL.Path[len("/apps/"):]
+		appSlugsByID[appIDCounter] = slug
+		fmt.Fprintf(w, `{"id": %d, "slug": %q}`, appIDCounter, slug)
 	}))
 	defer srv.Close()
 
@@ -876,6 +990,7 @@ func TestMintDeployCmd_CloudflareDeployWithPemDir(t *testing.T) {
 		"--platform=cloudflare",
 		"--source-dir=" + sourceDir,
 		"--pem-dir=" + pemDir,
+		"--app-id=fullsend=12345",
 	})
 	err := cmd.Execute()
 	require.NoError(t, err)
@@ -1920,6 +2035,85 @@ func TestParseRolesFlag(t *testing.T) {
 	}
 }
 
+func TestParseMintAppIDFlags(t *testing.T) {
+	tests := []struct {
+		name    string
+		values  []string
+		want    map[string]int
+		wantErr string
+	}{
+		{
+			name:   "multiple role IDs",
+			values: []string{"fullsend=123", "coder=456"},
+			want:   map[string]int{"fullsend": 123, "coder": 456},
+		},
+		{
+			name:   "trim whitespace and resolve alias",
+			values: []string{" fix = 456 "},
+			want:   map[string]int{"coder": 456},
+		},
+		{name: "missing separator", values: []string{"coder"}, wantErr: "expected role=id"},
+		{name: "missing ID", values: []string{"coder="}, wantErr: "expected role=id"},
+		{name: "invalid role", values: []string{"bad--role=123"}, wantErr: "invalid role"},
+		{name: "non-numeric ID", values: []string{"coder=abc"}, wantErr: "positive integer"},
+		{name: "zero ID", values: []string{"coder=0"}, wantErr: "positive integer"},
+		{name: "negative ID", values: []string{"coder=-1"}, wantErr: "positive integer"},
+		{name: "duplicate after alias resolution", values: []string{"coder=123", "fix=456"}, wantErr: "duplicate --app-id"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseMintAppIDFlags(tt.values)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestValidateMintAppIDsForRoles(t *testing.T) {
+	assert.NoError(t, validateMintAppIDsForRoles(nil, nil), "no explicit IDs preserves lookup behavior")
+	assert.NoError(t, validateMintAppIDsForRoles(map[string]int{"coder": 123}, nil), "omitted roles use the defaults")
+	assert.NoError(t, validateMintAppIDsForRoles(map[string]int{"coder": 123, "fullsend": 456}, []string{"fullsend", "coder"}))
+	assert.NoError(t, validateMintAppIDsForRoles(map[string]int{"coder": 123}, []string{"fullsend", "coder"}), "roles without supplied IDs retain lookup behavior")
+	assert.ErrorContains(t, validateMintAppIDsForRoles(map[string]int{"scribe": 123}, []string{"fullsend", "coder"}), "not included in the PEM bootstrap roles")
+	assert.ErrorContains(t, validateMintAppIDsForRoles(map[string]int{"coder": 0}, []string{"coder"}), "positive integer")
+}
+
+func TestRunMintDeployRejectsAppIDOutsidePEMRoles(t *testing.T) {
+	t.Run("GCP", func(t *testing.T) {
+		err := runMintDeployGCP(context.Background(), "my-project-id", "us-central1", "", false, false,
+			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, false,
+			gcf.StatusGitHubAuth{}, mintTracingConfig{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not included in the PEM bootstrap roles")
+	})
+
+	t.Run("Cloudflare", func(t *testing.T) {
+		err := runMintDeployCloudflare(context.Background(), "", "", "", false,
+			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, "", "", "", false, "",
+			cf.StatusGitHubAuth{}, false, false, false, mintTracingConfig{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not included in the PEM bootstrap roles")
+	})
+}
+
+func TestMintDeployCmd_AppIDRequiresPEMDir(t *testing.T) {
+	for _, platform := range []string{"gcp", "cloudflare"} {
+		t.Run(platform, func(t *testing.T) {
+			cmd := newRootCmd()
+			cmd.SetArgs([]string{"mint", "deploy", "--platform=" + platform, "--app-id=fullsend=123"})
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--app-id requires --pem-dir")
+		})
+	}
+}
+
 func TestMintDeployCmd_CloudflareRolesOmittedUsesDefaults(t *testing.T) {
 	// When --roles is omitted, --pem-dir should require exactly defaultMintRoles() PEMs.
 	withCFEnvVars(t)
@@ -1931,10 +2125,6 @@ func TestMintDeployCmd_CloudflareRolesOmittedUsesDefaults(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
 	}
 
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
 	cmd := newRootCmd()
 	cmd.SetArgs([]string{
 		"mint", "deploy",
@@ -1942,16 +2132,12 @@ func TestMintDeployCmd_CloudflareRolesOmittedUsesDefaults(t *testing.T) {
 		"--dry-run",
 		"--pem-dir=" + pemDir,
 	})
-	err := cmd.Execute()
-
-	w.Close()
-	os.Stdout = oldStdout
-
-	out, _ := io.ReadAll(r)
-	stdout := string(out)
+	var err error
+	stdout := captureStdout(t, func() { err = cmd.Execute() })
 
 	require.NoError(t, err)
 	assert.Contains(t, stdout, "Would bootstrap app set")
+	assert.Contains(t, stdout, "app ID lookup and PEM verification skipped in dry-run")
 	// e2e should NOT be required when --roles is omitted.
 	assert.NotContains(t, stdout, "e2e")
 }
@@ -2969,6 +3155,24 @@ func TestVerifyPEMMatchesApp_WrongKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "does not match")
 }
 
+func TestVerifyPEMMatchesApp_SlugMismatch(t *testing.T) {
+	testPEM := generateTestPEM(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id": 12345, "slug": "different-app"}`)
+	}))
+	defer srv.Close()
+
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	defer func() { githubAPIBaseURL = orig }()
+
+	err := verifyPEMMatchesAppWithExpectedSlug(context.Background(), testPEM, 12345, "test-app")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `expected app "test-app"`)
+}
+
 func TestVerifyPEMMatchesApp_AppIDMismatch(t *testing.T) {
 	testPEM := generateTestPEM(t)
 
@@ -3023,15 +3227,17 @@ func TestLoadAppSetPEMs_Success(t *testing.T) {
 
 	appIDCounter := 100
 	lastLookedUpID := 0
+	lastLookedUpSlug := ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/app" {
-			fmt.Fprintf(w, `{"id": %d, "slug": "test-app"}`, lastLookedUpID)
+			fmt.Fprintf(w, `{"id": %d, "slug": "%s"}`, lastLookedUpID, lastLookedUpSlug)
 			return
 		}
 		appIDCounter++
 		lastLookedUpID = appIDCounter
-		fmt.Fprintf(w, `{"id": %d, "slug": "%s"}`, appIDCounter, r.URL.Path[len("/apps/"):])
+		lastLookedUpSlug = r.URL.Path[len("/apps/"):]
+		fmt.Fprintf(w, `{"id": %d, "slug": "%s"}`, appIDCounter, lastLookedUpSlug)
 	}))
 	defer srv.Close()
 
@@ -3039,7 +3245,7 @@ func TestLoadAppSetPEMs_Success(t *testing.T) {
 	githubAPIBaseURL = srv.URL
 	defer func() { githubAPIBaseURL = orig }()
 
-	agentPEMs, agentAppIDs, err := loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", nil)
+	agentPEMs, agentAppIDs, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: roles})
 	require.NoError(t, err)
 	assert.Len(t, agentPEMs, len(roles))
 	assert.Len(t, agentAppIDs, len(roles))
@@ -3052,19 +3258,167 @@ func TestLoadAppSetPEMs_Success(t *testing.T) {
 	}
 }
 
+func TestLoadAppSetPEMs_PartialAppIDsSkipLookupOnlyForProvidedRoles(t *testing.T) {
+	pemDir := t.TempDir()
+	roles := []string{"fullsend", "coder"}
+	testPEM := generateTestPEM(t)
+	for _, role := range roles {
+		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
+	}
+
+	const suppliedAppID = 12345
+	const lookedUpAppID = 23456
+	lookupCount := 0
+	idToSlug := map[int]string{suppliedAppID: "fullsend-ai-fullsend"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/app" {
+			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			parts := strings.Split(auth, ".")
+			if len(parts) != 3 {
+				http.Error(w, "invalid app JWT", http.StatusUnauthorized)
+				return
+			}
+			payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+			if err != nil {
+				http.Error(w, "invalid app JWT payload", http.StatusUnauthorized)
+				return
+			}
+			var claims struct {
+				Issuer string `json:"iss"`
+			}
+			if err := json.Unmarshal(payload, &claims); err != nil {
+				http.Error(w, "invalid app JWT claims", http.StatusUnauthorized)
+				return
+			}
+			appID, err := strconv.Atoi(claims.Issuer)
+			if err != nil {
+				http.Error(w, "invalid app ID", http.StatusUnauthorized)
+				return
+			}
+			fmt.Fprintf(w, `{"id": %d, "slug": %q}`, appID, idToSlug[appID])
+			return
+		}
+
+		const lookupSlug = "fullsend-ai-coder"
+		if r.URL.Path != "/apps/"+lookupSlug {
+			http.Error(w, "unexpected slug lookup", http.StatusInternalServerError)
+			return
+		}
+		lookupCount++
+		idToSlug[lookedUpAppID] = lookupSlug
+		fmt.Fprintf(w, `{"id": %d, "slug": %q}`, lookedUpAppID, lookupSlug)
+	}))
+	defer srv.Close()
+
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	defer func() { githubAPIBaseURL = orig }()
+
+	pems, appIDs, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: roles, AppIDs: map[string]int{"fullsend": suppliedAppID}})
+	require.NoError(t, err)
+	assert.Equal(t, testPEM, pems["fullsend"])
+	assert.Equal(t, testPEM, pems["coder"])
+	assert.Equal(t, strconv.Itoa(suppliedAppID), appIDs["fullsend"])
+	assert.Equal(t, strconv.Itoa(lookedUpAppID), appIDs["coder"])
+	assert.Equal(t, 1, lookupCount, "only the role without a supplied ID uses GET /apps/{slug}")
+}
+
+func TestLoadAppSetPEMs_AllExplicitIDsSkipLookupAndVerifySlug(t *testing.T) {
+	roles := []string{"fullsend", "coder"}
+	testPEM := generateTestPEM(t)
+	pemDir := t.TempDir()
+	for _, role := range roles {
+		require.NoError(t, os.WriteFile(filepath.Join(pemDir, role+".pem"), testPEM, 0o600))
+	}
+
+	ids := map[string]int{"fullsend": 12345, "coder": 23456}
+	slugs := map[int]string{12345: "fullsend-ai-fullsend", 23456: "fullsend-ai-coder"}
+	lookupCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/app" {
+			lookupCount++
+			http.Error(w, "unexpected slug lookup", http.StatusInternalServerError)
+			return
+		}
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		parts := strings.Split(token, ".")
+		if len(parts) != 3 {
+			http.Error(w, "invalid app JWT", http.StatusUnauthorized)
+			return
+		}
+		payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			http.Error(w, "invalid app JWT payload", http.StatusUnauthorized)
+			return
+		}
+		var claims struct {
+			Issuer string `json:"iss"`
+		}
+		if err := json.Unmarshal(payload, &claims); err != nil {
+			http.Error(w, "invalid app JWT claims", http.StatusUnauthorized)
+			return
+		}
+		appID, err := strconv.Atoi(claims.Issuer)
+		if err != nil {
+			http.Error(w, "invalid app ID", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprintf(w, `{"id":%d,"slug":%q}`, appID, slugs[appID])
+	}))
+	defer srv.Close()
+
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	defer func() { githubAPIBaseURL = orig }()
+
+	pems, appIDs, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: roles, AppIDs: ids})
+	require.NoError(t, err)
+	assert.Len(t, pems, len(roles))
+	assert.Equal(t, map[string]string{"fullsend": "12345", "coder": "23456"}, appIDs)
+	assert.Zero(t, lookupCount, "all explicit IDs should bypass GET /apps/{slug}")
+}
+
+func TestLoadAppSetPEMs_ExplicitIDRequiresMatchingSlug(t *testing.T) {
+	pemDir := t.TempDir()
+	testPEM := generateTestPEM(t)
+	require.NoError(t, os.WriteFile(filepath.Join(pemDir, "coder.pem"), testPEM, 0o600))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"id": 12345, "slug": "wrong-app"}`)
+	}))
+	defer srv.Close()
+
+	orig := githubAPIBaseURL
+	githubAPIBaseURL = srv.URL
+	defer func() { githubAPIBaseURL = orig }()
+
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: []string{"coder"}, AppIDs: map[string]int{"coder": 12345}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `expected app "fullsend-ai-coder"`)
+}
+
 func TestLoadAppSetPEMs_MissingPEM(t *testing.T) {
 	pemDir := t.TempDir()
 	// Only write one PEM — the rest will be missing.
 	err := os.WriteFile(filepath.Join(pemDir, "fullsend.pem"), []byte("fake"), 0o600)
 	require.NoError(t, err)
 
-	_, _, err = loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", nil)
+	_, _, err = loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing PEM file for role")
 }
 
+func TestLoadAppSetPEMs_RejectsAppIDForUnselectedRole(t *testing.T) {
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: t.TempDir(), AppSet: "fullsend-ai", Roles: []string{"coder"}, AppIDs: map[string]int{"review": 123}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not included in the PEM bootstrap roles")
+}
+
 func TestLoadAppSetPEMs_InvalidAppSet(t *testing.T) {
-	_, _, err := loadAppSetPEMs(context.Background(), t.TempDir(), "INVALID CHARS", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: t.TempDir(), AppSet: "INVALID CHARS"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid app set")
 }
@@ -3093,13 +3447,13 @@ func TestLoadAppSetPEMs_InvalidPEM(t *testing.T) {
 	githubAPIBaseURL = srv.URL
 	defer func() { githubAPIBaseURL = orig }()
 
-	_, _, err := loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: roles})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid PEM for role")
 }
 
 func TestLoadAppSetPEMs_BadDir(t *testing.T) {
-	_, _, err := loadAppSetPEMs(context.Background(), filepath.Join(t.TempDir(), "missing"), "fullsend-ai", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: filepath.Join(t.TempDir(), "missing"), AppSet: "fullsend-ai"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--pem-dir")
 }
@@ -3108,7 +3462,7 @@ func TestLoadAppSetPEMs_FileNotDir(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "notadir.txt")
 	require.NoError(t, os.WriteFile(tmpFile, []byte("dummy"), 0o600))
 
-	_, _, err := loadAppSetPEMs(context.Background(), tmpFile, "fullsend-ai", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: tmpFile, AppSet: "fullsend-ai"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is not a directory")
 }
@@ -3135,7 +3489,7 @@ func TestLoadAppSetPEMs_AppNotFound(t *testing.T) {
 	githubAPIBaseURL = srv.URL
 	defer func() { githubAPIBaseURL = orig }()
 
-	_, _, err := loadAppSetPEMs(context.Background(), pemDir, "fullsend-ai", nil)
+	_, _, err := loadAppSetPEMs(context.Background(), mintPEMOptions{Dir: pemDir, AppSet: "fullsend-ai", Roles: roles})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "looking up app ID")
 	assert.Contains(t, err.Error(), "not found")
@@ -4423,14 +4777,13 @@ func TestRunMintStatus_PartialRevisionInfoKeepsEnrollmentUnverified(t *testing.T
 	assert.Contains(t, out.String(), "enrollment unverified")
 }
 
-func TestRunMintStatus_TemplateFallbackEnvTrafficReadFails(t *testing.T) {
+func TestRunMintStatus_TrafficReadFailureFailsClosed(t *testing.T) {
 	withMintGCFClient(t, templateFallbackStatusClient("acme/widget", errors.New("boom")))
 	out := &strings.Builder{}
 	err := runMintStatus(context.Background(), ui.New(out), "my-project", "us-central1", "")
-	require.NoError(t, err)
-	assert.Contains(t, out.String(), "Health: degraded")
-	assert.Contains(t, out.String(), "Enrolled repos: unverified")
-	assert.Contains(t, out.String(), "enrollment unverified")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading traffic-serving env vars")
+	assert.NotContains(t, out.String(), "Enrolled repos: unverified")
 }
 
 func TestRunMintStatus_RevisionInfoFailsKeepsEnrollmentUnverified(t *testing.T) {
@@ -4685,6 +5038,46 @@ func TestMintStatusCmd_OrgNotSupportedWithMintURL(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not supported")
+}
+
+func TestRunMintEnrollRepo_UsesTrafficServingAppIDs(t *testing.T) {
+	client := gcf.NewFakeGCFClient(
+		gcf.WithFakeFunctionInfo(&gcf.FunctionInfo{
+			URI:     "https://mint.example.com",
+			EnvVars: map[string]string{}, // Cloud Functions metadata is stale.
+		}),
+		gcf.WithFakeTrafficEnvVars(map[string]string{
+			"ROLE_APP_IDS": `{"coder":"current-id"}`,
+		}),
+	)
+	withMintGCFClient(t, client)
+	printer := ui.New(&strings.Builder{})
+	err := runMintEnrollRepo(context.Background(), printer, "acme/widget", "my-project", "us-central1", true)
+	require.NoError(t, err)
+
+	discovery, err := gcf.NewProvisioner(gcf.Config{
+		ProjectID: "my-project",
+		Region:    "us-central1",
+	}, client).DiscoverMint(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"coder": "current-id"}, discovery.RoleAppIDs)
+}
+
+func TestRunMintEnrollRepo_TrafficReadFailurePrecedesMissingRoleIDs(t *testing.T) {
+	client := gcf.NewFakeGCFClient(
+		gcf.WithFakeFunctionInfo(&gcf.FunctionInfo{
+			URI:     "https://mint.example.com",
+			EnvVars: map[string]string{},
+		}),
+		gcf.WithFakeTrafficEnvVars(nil),
+		gcf.WithFakeErrors(map[string]error{"GetServiceTrafficEnvVars": errors.New("traffic read unavailable")}),
+	)
+	withMintGCFClient(t, client)
+
+	err := runMintEnrollRepo(context.Background(), ui.New(&strings.Builder{}), "acme/widget", "my-project", "us-central1", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "traffic read unavailable")
+	assert.NotContains(t, err.Error(), "mint has no role app IDs configured")
 }
 
 func TestRunMintEnrollRepo_Success(t *testing.T) {
