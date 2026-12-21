@@ -2482,9 +2482,9 @@ jobs:
           HEAD_REPO="$(echo "${EVENT_PAYLOAD}" | jq -r '.pull_request.head.repo.full_name // empty')"
           BASE_REPO="$(echo "${EVENT_PAYLOAD}" | jq -r '.pull_request.base.repo.full_name // empty')"
           if [[ -n "${HEAD_REPO}" && -n "${BASE_REPO}" && "${HEAD_REPO}" != "${BASE_REPO}" ]]; then
-            echo "::error::Fork PRs are not allowed to trigger the fix agent"
+            echo "::warning::Fork PRs are not allowed to trigger the fix agent"
             echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
-            exit 1
+            exit 0
           fi
           if [[ -z "${HEAD_REPO}" && -z "${BASE_REPO}" ]]; then
             PR_NUM="$(echo "${EVENT_PAYLOAD}" | jq -r '.issue.number // empty')"
@@ -2497,15 +2497,16 @@ jobs:
                 exit 1
               fi
               if [[ "${IS_FORK}" == "true" ]]; then
-                echo "::error::Fork PRs are not allowed to trigger the fix agent"
+                echo "::warning::Fork PRs are not allowed to trigger the fix agent"
                 echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
-                exit 1
+                exit 0
               fi
             fi
           fi
 
       - name: Extract PR number and context
         id: context
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           EVENT_PAYLOAD: ${{ needs.route.outputs.event_payload }}
@@ -2575,6 +2576,7 @@ jobs:
 
       - name: Check fix eligibility
         id: eligibility
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TRIGGER_SOURCE: ${{ needs.route.outputs.trigger_source }}
@@ -2584,6 +2586,7 @@ jobs:
         run: bash .defaults/.github/scripts/check-fix-eligibility.sh
 
       - name: Checkout target repository at PR HEAD
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
@@ -2595,6 +2598,7 @@ jobs:
 
       - name: Record pre-agent HEAD
         id: pre-agent
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true'
         working-directory: target-repo
         run: |
           SHA="$(git rev-parse HEAD)"
@@ -2603,6 +2607,7 @@ jobs:
 
       - name: Pre-fetch review body
         id: review-body
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SOURCE_REPO: ${{ github.repository }}
@@ -2613,6 +2618,7 @@ jobs:
         run: bash .defaults/.github/scripts/pre-fetch-review-body.sh
 
       - name: Setup agent environment
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true' && steps.review-body.outputs.policy_skip != 'true'
         env:
           AGENT_PREFIX: FIX_
           FIX_TARGET_REPO_DIR: target-repo
@@ -2630,6 +2636,7 @@ jobs:
 
       - name: Run fix agent
         id: run-agent
+        if: success() && steps.fork_guard.outputs.policy_skip != 'true' && steps.eligibility.outputs.policy_skip != 'true' && steps.review-body.outputs.policy_skip != 'true'
         uses: ./.defaults/
         env:
           PR_NUMBER: ${{ steps.context.outputs.pr_number }}

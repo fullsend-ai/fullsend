@@ -144,7 +144,7 @@ run_test() {
     return
   fi
 
-  if [[ "${expected_exit}" -eq 0 ]]; then
+  if [[ "${expected_exit}" -eq 0 && "${expected_policy}" != "true" ]]; then
     local actual_body
     actual_body="$(cat "${workspace}/review-body.txt")"
     if [[ "${actual_body}" != "${expected_body}" ]]; then
@@ -228,7 +228,7 @@ run_test "custom identity ignored without app set" 0 "human-user" "" "" ""
 reset_pages
 filler 30 1 | write_page 1
 filler 15 31 | write_page 2
-run_test "no match fails bot-triggered run" 1 "${ORG_BOT}" "" \
+run_test "no match fails bot-triggered run" 0 "${ORG_BOT}" "" \
   "Bot-triggered run but review body is empty" "custom-prefix" "true"
 run_test "no match proceeds for human trigger" 0 "human-user" "" \
   "Pre-fetched review body: 1 bytes"

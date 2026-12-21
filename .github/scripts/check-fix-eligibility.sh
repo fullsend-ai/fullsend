@@ -8,7 +8,8 @@
 #   TRIGGER_SOURCE — Username that triggered the fix
 #   FULLSEND_APP_SET — Optional configured GitHub App set prefix
 #
-# Exits 0 if fix should proceed, 1 if it should be skipped.
+# Exits 0 when the fix should proceed, and when an intentional policy
+# skip sets policy_skip=true. Exits 1 on an operational failure.
 # Emits GitHub Actions annotations (::warning::) for skip reasons.
 # Emits policy_skip=true only for intentional policy skips; operational errors
 # leave policy_skip=false so the caller can report the startup failure.
@@ -38,7 +39,7 @@ HAS_NO_FIX=$(echo "${PR_INFO}" | jq -r '.labels | any(. == "fullsend-no-fix" or 
 if [[ "${HAS_NO_FIX}" == "true" ]]; then
   echo "::warning::PR #${PR_NUM} has a stop label ('fullsend-no-fix' or 'fs:fix:no-fix') — skipping bot-triggered fix"
   mark_policy_skip
-  exit 1
+  exit 0
 fi
 
 PR_IS_BOT=$(echo "${PR_INFO}" | jq -r '.is_bot')
@@ -84,6 +85,6 @@ if [[ "${KNOWN_CODER}" != "true" ]]; then
   if [[ "${HAS_FIX_LABEL}" != "true" ]]; then
     echo "::warning::PR #${PR_NUM} (author: ${PR_LOGIN_SAFE}, is_bot: ${PR_IS_BOT_SAFE}) is not the coder bot and lacks 'fullsend-fix' label or its 'fs:fix:opt-in' alias — skipping bot-triggered fix"
     mark_policy_skip
-    exit 1
+    exit 0
   fi
 fi
