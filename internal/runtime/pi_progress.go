@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"regexp"
+	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -76,12 +79,120 @@ type piMessageUpdateEvent struct {
 }
 
 // piToolExecutionStartEvent carries the tool arguments; the ToolUseEvent
-// summary is built from them (like Claude's extractSafeContext) and held
-// until the matching tool_execution_end.
+// summary is built from them (like Claude's extractSafeContext) and, with
+// the arguments and the time this line was read, held until the matching
+// tool_execution_end.
 type piToolExecutionStartEvent struct {
 	ToolCallID string          `json:"toolCallId"`
 	ToolName   string          `json:"toolName"`
 	Args       json.RawMessage `json:"args"`
+}
+
+// piOversizedEndRe matches the start of a tool_execution_end line as pi writes
+// it (agent-loop.ts emitToolExecutionEnd: type, toolCallId and toolName come
+// before result), so the call's id survives in the prefix the parser keeps
+// when the whole line exceeds streamBufSize.
+var piOversizedEndRe = regexp.MustCompile(`^\{"type":"tool_execution_end","toolCallId":"([^"\\]{1,256})","toolName":"([^"\\]{1,256})"`)
+
+// Pi writes type and messages first, then adds willRetry to the outer event.
+var piAgentEndHeader = regexp.MustCompile(`^\s*\{\s*"type"\s*:\s*"agent_end"\s*,\s*"messages"\s*:\s*\[`)
+var piNonAssistantMessage = regexp.MustCompile(`^\s*\{\s*"role"\s*:\s*"(user|toolResult|system|custom)"`)
+
+// readPiAgentEnd retains the last assistant and the fields after messages
+// (including willRetry). It reads one history entry at a time, so a long
+// session does not require buffering the whole line. fragment starts after '['.
+func readPiAgentEnd(br *bufio.Reader, fragment []byte) ([]byte, error) {
+	const header = `{"type":"agent_end","messages":[`
+	var message, lastAssistant, tail []byte
+	var quoted, escaped, oversized bool
+	depth := 0
+	valid := true
+	appendPart := func(part []byte) {
+		n := min(len(part), streamBufSize-len(message))
+		message = append(message, part[:n]...)
+		oversized = oversized || n < len(part)
+	}
+	finishMessage := func() {
+		if oversized {
+			// An oversized non-assistant entry is skipped. An oversized
+			// assistant is the latest outcome we cannot read, so drop any
+			// earlier assistant and keep scanning for a later readable one.
+			if !piNonAssistantMessage.Match(message) {
+				lastAssistant = lastAssistant[:0]
+			}
+		} else {
+			var msg piWireMessage
+			if err := json.Unmarshal(message, &msg); err != nil {
+				valid = false
+			} else if msg.Role == "assistant" {
+				lastAssistant = append(lastAssistant[:0], message...)
+			}
+		}
+		message = message[:0]
+		oversized = false
+	}
+
+	for more := true; ; {
+		start := 0
+		for i, b := range fragment {
+			if !valid || tail != nil {
+				break
+			}
+			switch {
+			case escaped:
+				escaped = false
+			case quoted && b == '\\':
+				escaped = true
+			case b == '"':
+				quoted = !quoted
+			case quoted:
+				continue
+			case b == '{' || b == '[':
+				depth++
+			case depth == 0 && (b == ',' || b == ']'):
+				appendPart(fragment[start:i])
+				finishMessage()
+				start = i + 1
+				if b == ']' {
+					tail = []byte{']'}
+				}
+			case b == '}' || b == ']':
+				depth--
+			}
+		}
+		if valid {
+			if tail == nil {
+				appendPart(fragment[start:])
+			} else if len(tail)+len(fragment[start:]) <= streamBufSize {
+				tail = append(tail, fragment[start:]...)
+			} else {
+				valid = false
+			}
+		}
+		if !more {
+			break
+		}
+		var err error
+		fragment, more, err = br.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !valid || tail == nil || len(lastAssistant) == 0 {
+		return nil, nil
+	}
+	line := append([]byte(header), lastAssistant...)
+	return append(line, tail...), nil
+}
+
+// piToolCall is what tool_execution_start leaves for the matching
+// tool_execution_end.
+type piToolCall struct {
+	seq       int
+	name      string
+	context   string
+	arguments string
+	startedAt time.Time
 }
 
 type piToolExecutionEndEvent struct {
@@ -212,30 +323,52 @@ func piSummarize(s string) string {
 }
 
 func piResultSummary(raw json.RawMessage) string {
+	text, _ := piResultText(raw)
+	return piSummarize(text)
+}
+
+// piContentText joins a result's text blocks and reports whether it skipped
+// a block of another type.
+func piContentText(blocks []piContentBlock) (text string, partial bool) {
+	var b strings.Builder
+	for _, c := range blocks {
+		if c.Type != "" && c.Type != "text" {
+			partial = true
+			continue
+		}
+		if c.Text == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(c.Text)
+	}
+	return b.String(), partial
+}
+
+// piResultText returns a tool_execution_end result as ToolResultEvent carries
+// it: the raw text, unredacted and uncut, for the Level 3 content collector
+// only. partial reports a skipped non-text block, as for Claude. An object
+// with no content list is an empty result, as pi 1.5.0 treats it (content ??
+// []; an untyped extension tool can return one). Anything else is dropped and
+// partial set, also as for Claude, rather than kept as JSON, since the
+// redactor is written for plain text and JSON escapes can hide a secret from
+// it. With no text left, the collector keeps a part only for a failed call
+// (see contentBytes).
+func piResultText(raw json.RawMessage) (text string, partial bool) {
 	if len(raw) == 0 {
-		return ""
+		return "", false
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return piSummarize(s)
+		return s, false
 	}
 	var res piToolResult
-	if err := json.Unmarshal(raw, &res); err == nil && len(res.Content) > 0 {
-		var b strings.Builder
-		for _, c := range res.Content {
-			if c.Text == "" || (c.Type != "" && c.Type != "text") {
-				continue
-			}
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(c.Text)
-		}
-		if b.Len() > 0 {
-			return piSummarize(b.String())
-		}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", true
 	}
-	return piSummarize(string(raw))
+	return piContentText(res.Content)
 }
 
 // piIsErrorStop reports whether a StopReason means the run failed. Pi's union
@@ -247,6 +380,12 @@ func piResultSummary(raw json.RawMessage) string {
 // cutoff stays visible as ResultEvent.Subtype.
 func piIsErrorStop(reason string) bool {
 	return reason == "error" || reason == "aborted"
+}
+
+// ParsePiStream exposes parsePiStream to the cli package's redaction
+// invariant test, which needs this parser in front of the Level 3 collector.
+func ParsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err error) {
+	return parsePiStream(r, onEvent)
 }
 
 // parsePiStream reads NDJSON from pi's --mode json output and emits
@@ -270,13 +409,21 @@ func piIsErrorStop(reason string) bool {
 //   - Streaming deltas arrive as message_update.assistantMessageEvent
 //     (text_delta / thinking_delta). message_end.message is authoritative.
 //   - Tool calls are tool_execution_start {toolCallId, toolName, args} and
-//     tool_execution_end {toolCallId, toolName, result, isError}. The
-//     ToolUseEvent summary is the argument context captured at start
-//     (command/path/pattern, as for Claude and OpenCode); on isError the
-//     result text is appended so failures are diagnosable. A successful
-//     call never surfaces its output: tools with no known context (extension
-//     tools) get an empty summary. Result text stands alone only when no
-//     start was seen for the call.
+//     tool_execution_end {toolCallId, toolName, result, isError}; pi emits
+//     the end after its afterToolCall hooks (agent-loop.ts, confirmed on a
+//     live pi 1.5.0 run), so result is what a tool_result hook left. This
+//     parser holds both events until the end, because a failed call's
+//     summary needs the result, and then emits a ToolUseEvent, carrying the
+//     call's id and arguments and when its start was read, then a
+//     ToolResultEvent with the result text. A call with no end when the
+//     stream stops (a kill or timeout) gets its ToolUseEvent then, ahead of
+//     the ResultEvent, with no ToolResultEvent, so the tracker closes it as
+//     unanswered. The ToolUseEvent summary is the argument context captured
+//     at start (command/path/pattern, as for Claude and OpenCode); on
+//     isError the result text is appended so failures are diagnosable. A
+//     successful call never surfaces its output: tools with no known
+//     context (extension tools) get an empty summary. Result text stands
+//     alone only when no start was seen for the call.
 //   - Usage/cost on AssistantMessage are camelCase; cost is a nested object.
 //   - agent_end is {messages, willRetry} — stopReason lives on the assistant
 //     message, not on the agent_end envelope. willRetry=true is a retry
@@ -334,9 +481,12 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		compacting    bool
 		sawAgentEnd   bool
 		emittedInit   bool
-		// Argument context per in-flight tool call, keyed by toolCallId; an
-		// entry exists for every start seen, even when the context is "".
-		toolContext = map[string]string{}
+		// A recovered end waits for Pi to confirm that the prompt settled.
+		awaitingSettled bool
+		// In-flight tool calls, keyed by toolCallId; an entry exists for
+		// every start seen, even when the context is "".
+		toolCalls   = map[string]piToolCall{}
+		toolCallSeq int
 	)
 
 	emitInit := func(model string) {
@@ -417,16 +567,79 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		pendingResult = nil
 		compacting = false
 		sawAgentEnd = false
+		awaitingSettled = false
 		checkpoint(nil)
+	}
+
+	// endCall reports a finished call: its ToolUseEvent, then its
+	// ToolResultEvent. oversized means the end line exceeded streamBufSize, so
+	// only the id and name were recovered: the result is reported lost and
+	// isError unknown, and the summary is the start's context alone.
+	endCall := func(id, name string, result json.RawMessage, isError, oversized bool) {
+		call, sawStart := toolCalls[id]
+		delete(toolCalls, id)
+		summary := call.context
+		if !oversized && (isError || !sawStart) {
+			if text := piResultSummary(result); text != "" {
+				if summary != "" {
+					summary = piTruncate(summary+": "+text, piSummaryMax)
+				} else {
+					summary = text
+				}
+			}
+		}
+		use := ToolUseEvent{
+			Name:      name,
+			Summary:   summary,
+			Arguments: call.arguments,
+			StartedAt: call.startedAt,
+		}
+		// With no start seen (its line was over streamBufSize) there is no
+		// call to match: the id stays off, so the result reads as unmatched,
+		// as on Claude, and the call still counts.
+		if sawStart {
+			use.ID = id
+		}
+		onEvent(use)
+		if id == "" {
+			return
+		}
+		if oversized {
+			onEvent(ToolResultEvent{ID: id, Oversized: true})
+			return
+		}
+		text, partial := piResultText(result)
+		onEvent(ToolResultEvent{ID: id, Result: text, IsError: isError, Partial: partial})
+	}
+
+	// reportUnfinishedCalls emits a ToolUseEvent, in start order, for each call
+	// whose tool_execution_end never came. No ToolResultEvent follows.
+	reportUnfinishedCalls := func() {
+		ids := make([]string, 0, len(toolCalls))
+		for id := range toolCalls {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return toolCalls[ids[i]].seq < toolCalls[ids[j]].seq })
+		for _, id := range ids {
+			call := toolCalls[id]
+			onEvent(ToolUseEvent{
+				ID:        id,
+				Name:      call.name,
+				Summary:   call.context,
+				Arguments: call.arguments,
+				StartedAt: call.startedAt,
+			})
+			delete(toolCalls, id)
+		}
 	}
 
 	// finish emits the stream's single ResultEvent. lost is true when the
 	// stream ended with a read error rather than EOF: the process may still
 	// have been running, so an unsettled result is not evidence of completion.
 	finish := func(lost bool) {
-		if compacting || (lost && pendingResult != nil) {
-			// Died mid-compaction (pi may have been about to retry) or the
-			// stream was lost before agent_settled.
+		reportUnfinishedCalls()
+		if compacting || ((lost || awaitingSettled) && pendingResult != nil) {
+			// Pi may still have been retrying, or the recovered end never settled.
 			discardPending()
 		}
 		switch {
@@ -462,6 +675,14 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 
 	for {
 		line, isPrefix, err := br.ReadLine()
+		recoveredEnd := false
+		if isPrefix {
+			if header := piAgentEndHeader.Find(line); header != nil {
+				line, err = readPiAgentEnd(br, line[len(header):])
+				isPrefix = false
+				recoveredEnd = true
+			}
+		}
 		if err == io.EOF {
 			break
 		}
@@ -469,10 +690,19 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 			finish(true)
 			return sessionID, err
 		}
-		// Skip lines exceeding the buffer (same pattern as other parsers).
+		// Other oversized lines are skipped. A tool_execution_end still
+		// carries the call id in its prefix, so report that it was answered.
 		if isPrefix {
+			// Copied out now: the next ReadLine reuses the buffer line points into.
+			var lostID, lostName string
+			if m := piOversizedEndRe.FindSubmatch(line); m != nil {
+				lostID, lostName = string(m[1]), string(m[2])
+			}
 			for isPrefix && err == nil {
 				_, isPrefix, err = br.ReadLine()
+			}
+			if lostID != "" {
+				endCall(lostID, lostName, nil, false, true)
 			}
 			continue
 		}
@@ -528,25 +758,21 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 			if err := json.Unmarshal(line, &evt); err != nil {
 				continue
 			}
-			toolContext[evt.ToolCallID] = piToolContext(evt.ToolName, evt.Args)
+			toolCallSeq++
+			toolCalls[evt.ToolCallID] = piToolCall{
+				seq:       toolCallSeq,
+				name:      evt.ToolName,
+				context:   piToolContext(evt.ToolName, evt.Args),
+				arguments: string(evt.Args),
+				startedAt: time.Now(),
+			}
 
 		case "tool_execution_end":
 			var evt piToolExecutionEndEvent
 			if err := json.Unmarshal(line, &evt); err != nil {
 				continue
 			}
-			summary, sawStart := toolContext[evt.ToolCallID]
-			delete(toolContext, evt.ToolCallID)
-			if evt.IsError || !sawStart {
-				if result := piResultSummary(evt.Result); result != "" {
-					if summary != "" {
-						summary = piTruncate(summary+": "+result, piSummaryMax)
-					} else {
-						summary = result
-					}
-				}
-			}
-			onEvent(ToolUseEvent{Name: evt.ToolName, Summary: summary})
+			endCall(evt.ToolCallID, evt.ToolName, evt.Result, evt.IsError, false)
 
 		case "auto_retry_start":
 			var evt piAutoRetryStartEvent
@@ -606,6 +832,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 				checkpoint(evt.Messages)
 				continue
 			}
+			awaitingSettled = recoveredEnd
 			sawAgentEnd = true
 			if msg, ok := piLastAssistant(evt.Messages); ok {
 				lastStopReason = msg.StopReason
@@ -629,6 +856,19 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 			pendingResult = buildResult(isErr, errMsg, lastStopReason)
 
 		case "agent_settled":
+			if awaitingSettled {
+				var settled struct {
+					Aborted bool `json:"aborted"`
+				}
+				if json.Unmarshal(line, &settled) != nil {
+					continue
+				}
+				if pendingResult != nil && settled.Aborted && !pendingResult.IsError {
+					pendingResult.IsError = true
+					pendingResult.Subtype = "aborted"
+				}
+				awaitingSettled = false
+			}
 			// Settled implies the post-run compaction, if any, is over.
 			compacting = false
 			if pendingResult != nil {

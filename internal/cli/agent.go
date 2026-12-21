@@ -3,10 +3,13 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -45,6 +48,16 @@ func writeAgentConfig(configPath string, cfg config.ConfigWriter) error {
 	return nil
 }
 
+// validateAgentConfig validates a config the agent-editing commands are
+// about to write, resolving the allowlist the way the commands that run
+// agents do: perRepoConfig.Validate ensures fullsend's default prefixes
+// on top of a non-empty layered result, so an agent covered only by a
+// default prefix passes here too, and an explicit [] as the resolved
+// value stays deny-all.
+func validateAgentConfig(cfg config.ConfigWriter) error {
+	return cfg.Validate()
+}
+
 func newAgentCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "agent",
@@ -71,7 +84,11 @@ func newAgentAddCmd() *cobra.Command {
 
 URL sources are automatically pinned to a specific commit SHA and annotated
 with an integrity hash. The URL prefix is added to allowed_remote_resources
-if not already present.
+only when the effective allowlist does not already cover it. The effective
+allowlist is the layered list plus fullsend's default prefixes. The prefix
+is appended to the config's own list only: entries the parent chain
+resolves (fullsend's defaults, GITHUB_SERVER_URL-derived prefixes,
+config.base.yaml entries) are never written into config.yaml.
 
 Examples:
   fullsend agent add https://github.com/my-org/agents/blob/main/harness/lint.yaml
@@ -97,17 +114,23 @@ Examples:
 
 func newAgentListCmd() *cobra.Command {
 	var fullsendDir string
+	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered agents",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if jsonOutput {
+				// Stdout holds only the JSON document; warnings go to stderr.
+				return runAgentListJSON(fullsendDir, cmd.OutOrStdout(), ui.New(cmd.ErrOrStderr()))
+			}
 			printer := ui.New(os.Stdout)
 			return runAgentList(fullsendDir, printer)
 		},
 	}
 	addFullsendDirFlag(cmd, &fullsendDir)
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON output instead of table")
 	return cmd
 }
 
@@ -233,8 +256,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 		return fmt.Errorf("agent set applies to per-repo configs; %s is an org config", configPath)
 	}
 
-	// Start from the current effective values so an unset flag keeps them.
-	current, _ := config.AgentSettingsFor(cfg.AgentEntries(), agentName)
+	// Seed from the overlay's own entry so an unset flag keeps this
+	// layer's value: starting from the merged view would freeze the
+	// parent layer's settings (e.g. a base model) into this config.
+	current, _ := config.AgentSettingsFor(localAgentEntries(cfg), agentName)
 	runtimeName, model, effort := current.Runtime, current.Model, current.Effort
 	if f.runtimeSet {
 		runtimeName = f.runtime
@@ -246,14 +271,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 		effort = f.effort
 	}
 
-	// Seed from the overlay's own entry: writing the merged map back
-	// would freeze the parent layer's entries into this config.
-	localSubagents, _ := config.AgentSettingsFor(localAgentEntries(cfg), agentName)
-
 	var subagents map[string]*string
-	if localSubagents.Subagents != nil {
-		subagents = make(map[string]*string, len(localSubagents.Subagents))
-		for k, v := range localSubagents.Subagents {
+	if current.Subagents != nil {
+		subagents = make(map[string]*string, len(current.Subagents))
+		for k, v := range current.Subagents {
 			// A nil value is a tombstone; carry it over rather than
 			// dereferencing it.
 			if v == nil {
@@ -302,7 +323,7 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 	local := config.UpsertAgentSettings(append([]config.AgentEntry(nil), localAgentEntries(cfg)...), agentName, runtimeName, model, effort, subagents)
 	w.SetAgents(local)
 
-	if err := cfg.Validate(); err != nil {
+	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 	if err := writeAgentConfig(configPath, cfg); err != nil {
@@ -314,7 +335,10 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 	}
 	printer.StepDone(msg)
 	if f.subagentSet {
-		warnOpenAISubagentWithoutProvider(cfg, absDir, agentName, runtimeName, subagents, printer)
+		// The warning needs the effective runtime, which an unset local
+		// value inherits from the parent layer.
+		effective, _ := config.AgentSettingsFor(cfg.AgentEntries(), agentName)
+		warnOpenAISubagentWithoutProvider(cfg, absDir, agentName, effective.Runtime, subagents, printer)
 	}
 	return nil
 }
@@ -351,13 +375,25 @@ func localAgentEntries(cfg config.ConfigReader) []config.AgentEntry {
 	return cfg.AgentEntries()
 }
 
-// localAllowedResources returns the allowed_remote_resources entries the
-// overlay itself declares (nil when it does not set the key).
+// localAllowedResources returns the allowlist entries the overlay itself
+// declares (the parent chain's defaults, GITHUB_SERVER_URL-derived entries
+// and base prefixes are not rewritten into config.yaml).
 func localAllowedResources(cfg config.ConfigReader) []string {
-	if local, ok := cfg.(interface{ LocalAllowedResources() []string }); ok {
-		return local.LocalAllowedResources()
+	if local, ok := cfg.(interface{ LocalAllowedRemoteResources() []string }); ok {
+		return local.LocalAllowedRemoteResources()
 	}
 	return cfg.AllowedResources()
+}
+
+// localAllowlistWith returns the overlay's own allowlist plus prefix — the
+// list `agent add` writes. Only this layer's entries are carried, so the
+// parent chain's defaults and base prefixes are never baked into
+// config.yaml by the append.
+func localAllowlistWith(cfg config.ConfigReader, prefix string) []string {
+	local := localAllowedResources(cfg)
+	with := make([]string, 0, len(local)+1)
+	with = append(with, local...)
+	return append(with, prefix)
 }
 
 // upsertAgentSource sets Source for name on a layer's local agent list:
@@ -398,13 +434,9 @@ func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeCli
 		entry.Ref = originalRef
 
 		prefix := allowlistPrefixForURL(pinnedSource)
-		if prefix != "" && !hasAllowlistPrefix(cfg.AllowedResources(), prefix) {
+		if prefix != "" && agentAddWritesPrefix(cfg, prefix) {
 			printer.StepInfo("Adding " + prefix + " to allowed_remote_resources")
-			// Append to this layer's own list: a non-empty list is
-			// unioned with the parent's, so copying the merged list
-			// would only write inherited defaults into config.yaml.
-			local := localAllowedResources(cfg)
-			cfg.SetAllowedRemoteResources(append(append([]string(nil), local...), prefix))
+			cfg.SetAllowedRemoteResources(localAllowlistWith(cfg, prefix))
 		}
 	} else {
 		if err := validateLocalPath(absDir, source); err != nil {
@@ -418,15 +450,16 @@ func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeCli
 	}
 
 	derivedName := entry.DerivedName()
-	if _, found := findAgentByName(cfg.AgentEntries(), derivedName); found {
+	agents := cfg.AgentEntries()
+	if _, found := findAgentByName(agents, derivedName); found {
 		return fmt.Errorf("agent %q already exists in config", derivedName)
 	}
 
-	// Only this layer's own entries are written, instead of freezing the
-	// parent layer's entries into config.yaml (mirrors runAgentSet).
+	// Write only this layer's own entries, as runAgentSet does: the merged
+	// list would copy the parent layer's entries into config.yaml.
 	cfg.SetAgents(append(append([]config.AgentEntry(nil), localAgentEntries(cfg)...), entry))
 
-	if err := cfg.Validate(); err != nil {
+	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
@@ -491,11 +524,148 @@ func runAgentList(fullsendDir string, printer *ui.Printer) error {
 			if strings.TrimSpace(a.Trigger) != "" {
 				settings = append(settings, "trigger")
 			}
+			if len(a.HarnessBlocks()) > 0 {
+				settings = append(settings, "harness")
+			}
 			displaySource += "  [" + strings.Join(settings, " ") + "]"
 		}
 		printer.Raw(fmt.Sprintf("%-*s  %s\n", maxName, a.DerivedName(), displaySource))
 	}
 	return nil
+}
+
+// agentListJSONSchemaVersion is the schema_version `agent list --json`
+// writes. Keep it in lockstep with docs/cli/agent-list.schema.json.
+const agentListJSONSchemaVersion = 1
+
+// Values of agentListEntry.Kind.
+const (
+	agentListKindBuiltIn = "built-in"
+	agentListKindURL     = "url"
+	agentListKindLocal   = "local"
+)
+
+// agentListJSON is the stdout document of `agent list --json`. It is a
+// dedicated output type so the config types carry no JSON contract.
+type agentListJSON struct {
+	SchemaVersion int              `json:"schema_version"`
+	Agents        []agentListEntry `json:"agents"`
+}
+
+// agentListEntry describes one registered agent.
+type agentListEntry struct {
+	Name      string             `json:"name"`
+	Kind      string             `json:"kind"`
+	Source    string             `json:"source,omitempty"`
+	SHA       string             `json:"sha,omitempty"`
+	Ref       string             `json:"ref,omitempty"`
+	Integrity string             `json:"integrity,omitempty"`
+	Base      *agentListBase     `json:"base,omitempty"`
+	Runtime   string             `json:"runtime,omitempty"`
+	Model     string             `json:"model,omitempty"`
+	Effort    string             `json:"effort,omitempty"`
+	Subagents map[string]*string `json:"subagents,omitempty"`
+	Trigger   string             `json:"trigger,omitempty"`
+	Harness   bool               `json:"harness,omitempty"`
+}
+
+// agentListBase describes the base: reference of a local harness.
+type agentListBase struct {
+	Source    string `json:"source"`
+	SHA       string `json:"sha,omitempty"`
+	Integrity string `json:"integrity,omitempty"`
+}
+
+// splitAgentSource splits a raw source into the source without its
+// #sha256= fragment, the commit SHA in a URL path and the integrity hash.
+// It reads the raw value, so the hash is still present.
+func splitAgentSource(raw string) (source, sha, integrity string) {
+	source, integrity, _ = urlutil.ParseIntegrityHash(raw)
+	if urlutil.IsURL(source) {
+		sha = findSHAInURL(source)
+	}
+	return source, sha, integrity
+}
+
+// runAgentListJSON writes the registered agents as one JSON document to
+// out. Nothing else is written to out; a local harness whose base: cannot
+// be read is reported on warn and listed without base.
+func runAgentListJSON(fullsendDir string, out io.Writer, warn *ui.Printer) error {
+	absDir, err := filepath.Abs(fullsendDir)
+	if err != nil {
+		return fmt.Errorf("resolving fullsend dir: %w", err)
+	}
+
+	dirCfg, err := config.LoadConfig(absDir, config.LoadOpts{MissingOK: false})
+	if err != nil {
+		return err
+	}
+	if _, err := harness.RegisteredAgents(dirCfg); err != nil {
+		return err
+	}
+
+	doc := agentListJSON{
+		SchemaVersion: agentListJSONSchemaVersion,
+		Agents:        []agentListEntry{},
+	}
+	for _, a := range dirCfg.AgentEntries() {
+		e := agentListEntry{
+			Name:      a.DerivedName(),
+			Ref:       a.Ref,
+			Runtime:   a.Runtime,
+			Model:     a.Model,
+			Effort:    a.Effort,
+			Subagents: a.Subagents,
+			Harness:   len(a.HarnessBlocks()) > 0,
+		}
+		if strings.TrimSpace(a.Trigger) != "" {
+			e.Trigger = a.Trigger
+		}
+		e.Source, e.SHA, e.Integrity = splitAgentSource(a.Source)
+		switch {
+		case a.Source == "":
+			e.Kind = agentListKindBuiltIn
+		case urlutil.IsURL(e.Source):
+			e.Kind = agentListKindURL
+		default:
+			e.Kind = agentListKindLocal
+			base, err := localHarnessBase(absDir, a.Source)
+			if err != nil {
+				warn.StepWarn(fmt.Sprintf("agent %q: base not listed: %v", e.Name, err))
+			}
+			e.Base = base
+		}
+		doc.Agents = append(doc.Agents, e)
+	}
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding JSON: %w", err)
+	}
+	data = append(data, '\n')
+	if _, err := out.Write(data); err != nil {
+		return fmt.Errorf("writing JSON: %w", err)
+	}
+	return nil
+}
+
+// localHarnessBase reads the base: reference of the local harness at
+// source. It returns nil when the harness declares no base.
+func localHarnessBase(absDir, source string) (*agentListBase, error) {
+	path, err := containedLocalPath(absDir, source)
+	if err != nil {
+		return nil, err
+	}
+	h, err := harness.LoadRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	if h.Base == "" {
+		return nil, nil
+	}
+	b := &agentListBase{}
+	b.Source, b.SHA, b.Integrity = splitAgentSource(h.Base)
+	return b, nil
 }
 
 func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
@@ -535,7 +705,7 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 			cfg.SetAgents(agents)
 		}
 
-		if err := cfg.Validate(); err != nil {
+		if err := validateAgentConfig(cfg); err != nil {
 			return fmt.Errorf("config validation failed: %w", err)
 		}
 
@@ -585,7 +755,7 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 // repinSourceURL re-pins source to explicitSHA (or a resolved branch HEAD)
 // and returns the new URL with a recomputed integrity hash plus the SHA.
 func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, forgeClient forge.Client, printer *ui.Printer) (string, string, error) {
-	info, err := parseAgentSourceURL(source)
+	info, err := parseAgentSourceURL(source, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return "", "", fmt.Errorf("parsing agent URL: %w", err)
 	}
@@ -722,34 +892,74 @@ func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
 	}
 
 	removedEntry := agents[idx]
-	agents = append(agents[:idx], agents[idx+1:]...)
-	cfg.SetAgents(agents)
+	// Write only this layer's own entries, as runAgentSet does: the merged
+	// list would copy the parent layer's entries into config.yaml.
+	local := slices.Clone(localAgentEntries(cfg))
+	if i, ok := findAgentByName(local, agentName); ok {
+		local = slices.Delete(local, i, i+1)
+	}
+	cfg.SetAgents(local)
+	// An agent that config.base.yaml registers is still there, and this
+	// command edits config.yaml only.
+	agents = cfg.AgentEntries()
+	if _, inLocal := findAgentByName(local, agentName); !inLocal {
+		if _, inBase := findAgentByName(agents, agentName); inBase {
+			return fmt.Errorf("agent %q is registered in config.base.yaml, which this command does not edit; to turn it off, add an entry with `name: %s` and `enabled: false` to config.yaml", agentName, agentName)
+		}
+	}
 
 	if urlutil.IsURL(removedEntry.Source) {
 		prefix := allowlistPrefixForURL(removedEntry.Source)
 		if prefix != "" && !anyAgentUsesPrefix(agents, prefix) {
-			// Edit this layer's own list (see runAgentAdd); a prefix that
-			// only the parent lists is unioned back in regardless.
-			resources := localAllowedResources(cfg)
-			cleaned := make([]string, 0, len(resources))
-			for _, r := range resources {
-				if r != prefix {
-					cleaned = append(cleaned, r)
+			// Clean only the overlay's own list. The resolved value
+			// (AllowedResources) unions the parent chain — fullsend's
+			// default prefixes, the GITHUB_SERVER_URL-derived entries,
+			// any base prefixes — and writing it back would bake all of
+			// them into config.yaml. A prefix the base owns is left to
+			// the base: nothing is written and nothing is announced.
+			local := localAllowedResources(cfg)
+			cleaned := make([]string, 0, len(local))
+			found := false
+			for _, r := range local {
+				if r == prefix {
+					found = true
+					continue
 				}
+				cleaned = append(cleaned, r)
 			}
-			if len(cleaned) < len(resources) {
+			if found {
 				printer.StepInfo("Removed unused prefix from allowed_remote_resources: " + prefix)
-				if len(cleaned) == 0 {
-					// An empty list opts out of the parent's prefixes;
-					// unset the key to keep inheriting them instead.
-					cleaned = nil
+				if len(cleaned) > 0 {
+					cfg.SetAllowedRemoteResources(cleaned)
+				} else {
+					// Removing the last local prefix must not write an
+					// explicit [] (deny-all): drop the key so the parent
+					// chain resolves again, and when that chain is itself
+					// deny-all (a base []) keep fullsend's default
+					// prefixes so agents under them stay admitted and
+					// the config stays editable — but only the prefixes
+					// a remaining agent still sits under: a base that
+					// asked for deny-all keeps it once no remaining
+					// agent needs a default prefix, and the
+					// GITHUB_SERVER_URL-derived entries are baked in
+					// only when a remaining agent itself sits under one.
+					cfg.SetAllowedRemoteResources(nil)
+					if len(config.EffectiveAllowedResources(cfg)) == 0 {
+						var needed []string
+						for _, p := range config.DefaultAllowedRemoteResources() {
+							if anyAgentUsesPrefix(agents, p) {
+								needed = append(needed, p)
+							}
+						}
+						// A nil needed keeps the key dropped (deny-all).
+						cfg.SetAllowedRemoteResources(needed)
+					}
 				}
-				cfg.SetAllowedRemoteResources(cleaned)
 			}
 		}
 	}
 
-	if err := cfg.Validate(); err != nil {
+	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
@@ -771,7 +981,7 @@ func isGitHubURL(rawURL string) bool {
 func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, printer *ui.Printer) (pinnedSource string, originalRef string, err error) {
 	cleanURL, existingHash, hasExistingHash := urlutil.ParseIntegrityHash(source)
 
-	info, err := parseAgentSourceURL(cleanURL)
+	info, err := parseAgentSourceURL(cleanURL, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return "", "", fmt.Errorf("cannot parse URL %q: %w", source, err)
 	}
@@ -876,9 +1086,12 @@ func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, 
 	}
 }
 
-func parseAgentSourceURL(source string) (*forge.ForgeURLInfo, error) {
+// parseAgentSourceURL parses an agent source URL. githubURL is the configured
+// GitHub instance (forge.ConfiguredGitHubURL()); raw-content URLs served by
+// that host are accepted in addition to raw.githubusercontent.com.
+func parseAgentSourceURL(source, githubURL string) (*forge.ForgeURLInfo, error) {
 	cleanSource, _, _ := urlutil.ParseIntegrityHash(source)
-	info, err := forge.ParseRawContentURL(cleanSource)
+	info, err := forge.ParseRawContentURLOnHost(cleanSource, githubURL)
 	if err == nil {
 		return info, nil
 	}
@@ -930,17 +1143,43 @@ func findAgentByName(agents []config.AgentEntry, name string) (int, bool) {
 	return -1, false
 }
 
+// agentAddWritesPrefix reports whether `agent add` must write the URL's
+// prefix into config.yaml: the effective allowlist (the layered chain
+// with fullsend's default prefixes ensured on a non-empty result) does
+// not already cover it, so a default prefix the running commands admit
+// is never written. The gate needs a default-prefix source, which the
+// offline test server cannot serve, so the decision is pinned directly
+// by TestAgentAddWritesPrefix_AllowlistOverBaseEmptyList; the write it
+// gates is pinned end-to-end by TestAgentAddWritesLocalOnly.
+func agentAddWritesPrefix(cfg config.ConfigReader, prefix string) bool {
+	return !hasAllowlistPrefix(config.EffectiveAllowedResources(cfg), prefix)
+}
+
 func allowlistPrefixForURL(rawURL string) string {
 	cleanURL, _, _ := urlutil.ParseIntegrityHash(rawURL)
-	info, err := parseAgentSourceURL(cleanURL)
+	info, err := parseAgentSourceURL(cleanURL, forge.ConfiguredGitHubURL())
 	if err != nil {
 		return ""
+	}
+	if isConfiguredHostForge(info.Forge) {
+		// A raw URL on the configured GitHub host is scoped to the repo's
+		// raw/ path, the same shape as the default prefixes
+		// (config.DefaultAllowedRemoteResources), so a default-repo source
+		// matches its default prefix and nothing broader is written.
+		return "https://" + info.Forge + "/" + info.Owner + "/" + info.Repo + "/raw/"
 	}
 	idx := strings.Index(cleanURL, "/"+info.Owner+"/"+info.Repo+"/")
 	if idx < 0 {
 		return ""
 	}
 	return cleanURL[:idx] + "/" + info.Owner + "/" + info.Repo + "/"
+}
+
+// isConfiguredHostForge reports whether a parsed source's Forge names the
+// configured GitHub host (forge.ParseRawContentURLOnHost stores that host as
+// Forge) rather than a well-known forge or a generic URL.
+func isConfiguredHostForge(forgeName string) bool {
+	return forgeName != "" && forgeName != "github" && forgeName != "gitlab"
 }
 
 func hasAllowlistPrefix(resources []string, prefix string) bool {
@@ -954,7 +1193,7 @@ func hasAllowlistPrefix(resources []string, prefix string) bool {
 
 func anyAgentUsesPrefix(agents []config.AgentEntry, prefix string) bool {
 	for _, a := range agents {
-		if urlutil.IsURL(a.Source) && strings.HasPrefix(a.Source, prefix) {
+		if urlutil.IsURL(a.Source) && urlutil.MatchingAllowedPrefixInList(a.Source, []string{prefix}) != "" {
 			return true
 		}
 	}

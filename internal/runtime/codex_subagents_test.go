@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
@@ -64,7 +65,7 @@ var codexChildFixtures = map[string]string{
 
 // codexRootRolloutHead is the first line of collab_spawn.ndjson's root
 // rollout: a session_meta record with no parent.
-const codexRootRolloutHead = `{"timestamp":"2026-09-29T15:46:30.000Z","type":"session_meta","payload":{"id":"` + codexRootThreadID + `","cwd":"/sandbox/workspace/repo","originator":"codex_exec","cli_version":"0.159.3"}}` + "\n"
+const codexRootRolloutHead = `{"timestamp":"2026-09-29T15:46:30.000Z","type":"session_meta","payload":{"id":"` + codexRootThreadID + `","cwd":"/sandbox/workspace/repo","originator":"codex_exec","cli_version":"0.166.0"}}` + "\n"
 
 // writeCodexChildRollouts lays the child fixtures out as codex would under a
 // sessions directory (YYYY/MM/DD/rollout-<start>-<thread id>.jsonl), beside
@@ -371,10 +372,12 @@ func TestParseCodexStream_FailedCollabItem(t *testing.T) {
 // FULLSEND_TEST_CHILD_READ_FAIL=1 makes the usage read exit 1 (with
 // FULLSEND_TEST_CHILD_READ_STDERR on stderr), =after makes it time out after
 // printing; FULLSEND_TEST_ADMISSIONS_READ_FAIL does the same to the
-// admissions read; FULLSEND_TEST_CODEX_EXIT sets the launch's exit status (killed:
+// admissions read; FULLSEND_TEST_DENIALS_READ_FAIL=1 makes the denials read
+// exit 1; FULLSEND_TEST_CODEX_EXIT sets the launch's exit status (killed:
 // SIGKILL, as the budget's context kill ends it); FULLSEND_TEST_CODEX_DROP=1
 // prints codex's dropped-notification warning on stderr before the stream,
-// FULLSEND_TEST_CODEX_BACKFILL_FAIL=1 exec's failed-backfill warning;
+// FULLSEND_TEST_CODEX_BACKFILL_FAIL=1 exec's failed-backfill warning, and
+// FULLSEND_TEST_AGENT_STDERR is written to stderr as is after them;
 // FULLSEND_TEST_DEBUG_LOG_READ_FAIL=1 makes the debug-log read exit 1, and
 // =garbled print one count instead of two; FULLSEND_TEST_ROLLOUTS_READ_FAIL=1
 // makes the child-rollout read exit 1. The child-rollout read runs under sh
@@ -388,7 +391,7 @@ if [ "$2" = "exec" ]; then
   for last; do :; done
   case "$last" in
     cat\ *) f=$(printf '%s' "${last#cat }" | tr -d "'" | tr '/' '_'); cat '` + storeDir + `'/"$f"; exit $? ;;
-    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailed + ` for turn completion: boom" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
+    *"exec --json"*) [ "${FULLSEND_TEST_CODEX_DROP:-}" = 1 ] && echo "2026-10-22T16:00:00Z  WARN codex_app_server::in_process: ` + codexDroppedNotification + `" >&2; [ "${FULLSEND_TEST_CODEX_BACKFILL_FAIL:-}" = 1 ] && echo "2026-10-22T16:00:01Z  WARN codex_exec: ` + codexBackfillFailedMarkers[0] + `: boom" >&2; printf '%s' "${FULLSEND_TEST_AGENT_STDERR:-}" >&2; cat '` + streamFixture + `'; [ "${FULLSEND_TEST_CODEX_EXIT:-}" = killed ] && kill -9 $$; exit "${FULLSEND_TEST_CODEX_EXIT:-0}" ;;
     *` + codexChildRolloutsMarker + `*)
       if [ "${FULLSEND_TEST_ROLLOUTS_READ_FAIL:-}" = 1 ]; then echo "fake openshell: refusing the rollouts read" >&2; exit 1; fi
       sh -c "$(printf '%s' "$last" | sed 's#` + CodexRuntime{}.codexSessionsDir() + `#` + sessionsDir + `#g')"; exit $? ;;
@@ -402,6 +405,9 @@ if [ "$2" = "exec" ]; then
       sh -c "$(printf '%s' "$last" | sed 's#` + codexFindingsLogPath + `#` + filepath.Join(filepath.Dir(sessionsDir), ".security", "findings.jsonl") + `#g')"; rc=$?
       if [ "${FULLSEND_TEST_ADMISSIONS_READ_FAIL:-}" = after ]; then exit 124; fi
       exit $rc ;;
+    *` + codexSpawnDenyFinding + `*)
+      if [ "${FULLSEND_TEST_DENIALS_READ_FAIL:-}" = 1 ]; then echo "fake openshell: refusing the denials read${FULLSEND_TEST_CHILD_READ_STDERR:+ $FULLSEND_TEST_CHILD_READ_STDERR}" >&2; exit 1; fi
+      sh -c "$(printf '%s' "$last" | sed 's#` + codexFindingsLogPath + `#` + filepath.Join(filepath.Dir(sessionsDir), ".security", "findings.jsonl") + `#g')"; exit $? ;;
     *` + codexDebugLogFile + `*)
       if [ "${FULLSEND_TEST_DEBUG_LOG_READ_FAIL:-}" = 1 ]; then echo "fake openshell: refusing the log read" >&2; exit 1; fi
       if [ "${FULLSEND_TEST_DEBUG_LOG_READ_FAIL:-}" = garbled ]; then echo 7; exit 0; fi
@@ -429,7 +435,7 @@ func codexTotalsOf(m *RunMetrics) codexTokenTotals {
 }
 
 // assertCodexUsageSumsToTotals checks that per_model_usage sums to the run
-// totals (docs/cli/run.md); reasoning is run-level only.
+// totals (docs/cli/run.md), reasoning included.
 func assertCodexUsageSumsToTotals(t *testing.T, m *RunMetrics) {
 	t.Helper()
 	var sum ModelUsage
@@ -438,6 +444,7 @@ func assertCodexUsageSumsToTotals(t *testing.T, m *RunMetrics) {
 	}
 	assert.Equal(t, m.InputTokens, sum.InputTokens, "input")
 	assert.Equal(t, m.OutputTokens, sum.OutputTokens, "output")
+	assert.Equal(t, m.ReasoningTokens, sum.ReasoningTokens, "reasoning")
 	assert.Equal(t, m.CacheCreationInputTokens, sum.CacheCreationInputTokens, "cache_creation")
 	assert.Equal(t, m.CacheReadInputTokens, sum.CacheReadInputTokens, "cache_read")
 	assert.Equal(t, m.TotalCostUSD, sum.CostUSD, "cost (0 on codex)")
@@ -448,9 +455,9 @@ func assertCodexUsageSumsToTotals(t *testing.T, m *RunMetrics) {
 // unknown, failed child nothing.
 func TestFoldCodexChildUsage(t *testing.T) {
 	r := CodexRuntime{}
-	parentOnly := ModelUsage{Requests: 1, InputTokens: 15, OutputTokens: 1140, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}
-	lunaBoth := ModelUsage{Requests: 2, InputTokens: 18, OutputTokens: 1148, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590}
-	terra := ModelUsage{Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000}
+	parentOnly := ModelUsage{Requests: 1, InputTokens: 15, OutputTokens: 1140, ReasoningTokens: 291, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}
+	lunaBoth := ModelUsage{Requests: 2, InputTokens: 18, OutputTokens: 1148, ReasoningTokens: 291, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590}
+	terra := ModelUsage{Requests: 1, InputTokens: 1000, OutputTokens: 200, ReasoningTokens: 100, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000}
 
 	for name, tc := range map[string]struct {
 		ids    []string
@@ -514,7 +521,7 @@ func TestFoldCodexChildUsage_ClampsNegativeCounters(t *testing.T) {
 	assert.Equal(t, 1, n)
 	// Input 10+5000+7000 and output 20+900: inflation is accepted, as on pi.
 	assert.Equal(t, codexTokenTotals{15 + 12010, 1140 + 920, 291, 13618, 40590}, codexTotalsOf(m))
-	assert.Equal(t, ModelUsage{Requests: 2, InputTokens: 15 + 12010, OutputTokens: 1140 + 920, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590},
+	assert.Equal(t, ModelUsage{Requests: 2, InputTokens: 15 + 12010, OutputTokens: 1140 + 920, ReasoningTokens: 291, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590},
 		m.PerModelUsage["gpt-5.6-luna"])
 	assertCodexUsageSumsToTotals(t, m)
 }
@@ -657,7 +664,7 @@ func TestFoldCodexChildUsage_NoChildrenNoSandbox(t *testing.T) {
 		if key == "" {
 			key = piSubagentUnknownModel
 		}
-		assert.Equal(t, map[string]ModelUsage{key: {Requests: 1, InputTokens: 15, OutputTokens: 1140, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}}, m.PerModelUsage)
+		assert.Equal(t, map[string]ModelUsage{key: {Requests: 1, InputTokens: 15, OutputTokens: 1140, ReasoningTokens: 291, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}}, m.PerModelUsage)
 		assert.Equal(t, codexTokenTotals{15, 1140, 291, 13618, 40590}, codexTotalsOf(m), "the parent's numbers are not double-counted into the totals")
 		assertCodexUsageSumsToTotals(t, m)
 	}
@@ -665,7 +672,7 @@ func TestFoldCodexChildUsage_NoChildrenNoSandbox(t *testing.T) {
 
 func TestFoldCodexChildUsage_ReadFailuresKeepTheParentEntry(t *testing.T) {
 	r := CodexRuntime{}
-	parentOnly := map[string]ModelUsage{"gpt-5.6-luna": {Requests: 1, InputTokens: 15, OutputTokens: 1140, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}}
+	parentOnly := map[string]ModelUsage{"gpt-5.6-luna": {Requests: 1, InputTokens: 15, OutputTokens: 1140, ReasoningTokens: 291, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590}}
 
 	t.Run("a bad id never reaches the shell", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
@@ -750,8 +757,8 @@ func TestFoldCodexChildUsage_TwoIterationsSumToTotals(t *testing.T) {
 
 	sum := sumCodexIterations(first, second)
 	assert.Equal(t, map[string]ModelUsage{
-		"gpt-5.6-luna":  {Requests: 3, InputTokens: 118, OutputTokens: 1198, CacheCreationInputTokens: 21016, CacheReadInputTokens: 40620},
-		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
+		"gpt-5.6-luna":  {Requests: 3, InputTokens: 118, OutputTokens: 1198, ReasoningTokens: 298, CacheCreationInputTokens: 21016, CacheReadInputTokens: 40620},
+		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, ReasoningTokens: 100, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
 	}, sum.PerModelUsage, "two parent iterations and one luna child under luna; the terra child alone under terra")
 	assert.Equal(t, codexTokenTotals{1118, 1398, 398, 23016, 41620}, codexTotalsOf(sum))
 	assertCodexUsageSumsToTotals(t, sum)
@@ -813,8 +820,8 @@ func TestCodexRun_FoldsChildUsage(t *testing.T) {
 	assert.Equal(t, codexTokenTotals{1018, 1348, 391, 22996, 41590}, codexTotalsOf(metrics),
 		"parent (15/1140/291/13618/40590) plus the luna child (3/8/0/7378/0) plus the terra child (1000/200/100/2000/1000); the failed child nothing")
 	assert.Equal(t, map[string]ModelUsage{
-		"gpt-5.6-luna":  {Requests: 2, InputTokens: 18, OutputTokens: 1148, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590},
-		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
+		"gpt-5.6-luna":  {Requests: 2, InputTokens: 18, OutputTokens: 1148, ReasoningTokens: 291, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590},
+		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, ReasoningTokens: 100, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
 	}, metrics.PerModelUsage)
 	assertCodexUsageSumsToTotals(t, metrics)
 	assert.Zero(t, metrics.TotalCostUSD)
@@ -837,7 +844,7 @@ func TestCodexRun_DelegatingWithoutSpawnHasParentEntry(t *testing.T) {
 
 	assert.Equal(t, 0, exit)
 	assert.Equal(t, map[string]ModelUsage{
-		"gpt-5.6-luna": {Requests: 1, InputTokens: 12, OutputTokens: 284, CacheCreationInputTokens: 11087, CacheReadInputTokens: 32508},
+		"gpt-5.6-luna": {Requests: 1, InputTokens: 28665, OutputTokens: 271, ReasoningTokens: 51, CacheCreationInputTokens: 0, CacheReadInputTokens: 50048},
 	}, metrics.PerModelUsage, "the numbers TestApplyCodexMetrics pins for basic_run.ndjson")
 	assertCodexUsageSumsToTotals(t, metrics)
 	assert.NotContains(t, log, codexChildUsageMarker, "no id, no sandbox command")
@@ -871,7 +878,7 @@ func TestCodexRun_ChildReadFailureIsAWarning(t *testing.T) {
 	assert.NotContains(t, out, "folded into the run metrics")
 	assert.Equal(t, codexTokenTotals{15, 1140, 291, 13618, 40590}, codexTotalsOf(metrics), "the parent's tokens only")
 	assert.Equal(t, map[string]ModelUsage{
-		"gpt-5.6-luna": {Requests: 1, InputTokens: 15, OutputTokens: 1140, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590},
+		"gpt-5.6-luna": {Requests: 1, InputTokens: 15, OutputTokens: 1140, ReasoningTokens: 291, CacheCreationInputTokens: 13618, CacheReadInputTokens: 40590},
 	}, metrics.PerModelUsage)
 	assertCodexUsageSumsToTotals(t, metrics)
 }
@@ -884,8 +891,8 @@ func TestCodexRun_NonZeroExitStillReadsTheChildren(t *testing.T) {
 
 	assert.Equal(t, 137, exit)
 	assert.Equal(t, map[string]ModelUsage{
-		"gpt-5.6-luna":  {Requests: 2, InputTokens: 18, OutputTokens: 1148, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590},
-		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
+		"gpt-5.6-luna":  {Requests: 2, InputTokens: 18, OutputTokens: 1148, ReasoningTokens: 291, CacheCreationInputTokens: 20996, CacheReadInputTokens: 40590},
+		"gpt-5.6-terra": {Requests: 1, InputTokens: 1000, OutputTokens: 200, ReasoningTokens: 100, CacheCreationInputTokens: 2000, CacheReadInputTokens: 1000},
 	}, failed.PerModelUsage, "the parent's entry and the children it spawned")
 	assert.Equal(t, codexTokenTotals{1018, 1348, 391, 22996, 41590}, codexTotalsOf(failed))
 	assert.Equal(t, 1, strings.Count(log, codexChildUsageMarker), "one read command, after the run")
@@ -1076,6 +1083,243 @@ func TestCodexRun_SpawnWithoutAdmissionFailsTheRun(t *testing.T) {
 	}
 }
 
+// appendCodexSpawnDenials appends a deny line per detail, in the adapter's
+// json.dumps spacing, to the findings log beside the sessions tree.
+func appendCodexSpawnDenials(t *testing.T, sessions string, details ...string) {
+	t.Helper()
+	dir := filepath.Join(filepath.Dir(sessions), ".security")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	f, err := os.OpenFile(filepath.Join(dir, "findings.jsonl"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	require.NoError(t, err)
+	defer f.Close()
+	for _, detail := range details {
+		line, err := json.Marshal(map[string]string{"name": codexSpawnDenyFinding, "detail": detail, "action": "block"})
+		require.NoError(t, err)
+		_, err = f.Write(append(line, '\n'))
+		require.NoError(t, err)
+	}
+}
+
+func TestParseCodexSpawnDenials(t *testing.T) {
+	t.Parallel()
+
+	data := string(readCodexFixture(t, "spawn_admissions.jsonl")) +
+		`{"name": "codex_spawn_guard_block", "detail": "fullsend: spawn_agent role 'intent' is not` // the head -c cut
+	assert.Equal(t, []string{"fullsend: spawn_agent must pass fork_context: false; a child starts without the parent's context"},
+		parseCodexSpawnDenials([]byte(data)), "the block line by name; the admit lines, the redact line and a cut line are not denials")
+	assert.Empty(t, parseCodexSpawnDenials(nil), "no findings log: the command prints nothing")
+}
+
+func TestCodexSpawnDenialsReadCommand_Executes(t *testing.T) {
+	t.Parallel()
+
+	findings := filepath.Join(t.TempDir(), "findings.jsonl")
+	require.NoError(t, os.WriteFile(findings, readCodexFixture(t, "spawn_admissions.jsonl"), 0o600))
+	cmd := codexSpawnDenialsReadCommand(findings)
+	assert.Contains(t, cmd, fmt.Sprintf("command -p head -c %d", codexChildUsageMaxBytes), "bounded inside the sandbox")
+
+	out, err := exec.Command("/bin/sh", "-c", cmd).Output()
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(string(out), "\n"), "only the deny lines leave the sandbox")
+	assert.Len(t, parseCodexSpawnDenials(out), 1)
+
+	out, err = exec.Command("/bin/sh", "-c", codexSpawnDenialsReadCommand(filepath.Join(t.TempDir(), "absent.jsonl"))).Output()
+	require.NoError(t, err, "a missing log is no denials, not a failure")
+	assert.Empty(t, out)
+}
+
+// reportCodexSpawnDenials through the fake: only the denials past the
+// reported count are printed, through the redactor, at most
+// codexSpawnDenialsPrinted of them, and a failed read is a warning.
+func TestReportCodexSpawnDenials_ThroughTheSandbox(t *testing.T) {
+	denied := "fullsend: spawn_agent role 'intent' is not one the runner registered; did you mean 'intent-coherence'?"
+	token := "ghp_" + strings.Repeat("C", 36)
+
+	t.Run("prints the new denials only", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, "an earlier iteration's denial", denied, "fullsend: spawn_agent role "+token)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		assert.Equal(t, 3, reportCodexSpawnDenials("sb", ui.New(&out), 1, config.ProgressVerbosityFull))
+		assert.NotContains(t, out.String(), "an earlier iteration's denial")
+		assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: "+denied)
+		assert.Equal(t, 2, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"))
+		assert.NotContains(t, out.String(), token, "the detail is agent-writable and goes through the redactor")
+
+		out.Reset()
+		assert.Equal(t, 3, reportCodexSpawnDenials("sb", ui.New(&out), 3, config.ProgressVerbosityFull))
+		assert.Empty(t, out.String(), "nothing new, nothing printed")
+	})
+
+	t.Run("a quiet run prints the denial without its reason", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, denied)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		assert.Equal(t, 1, reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityQuiet))
+		assert.Equal(t, "  ! Multi-agent call denied by the runner's spawn guard\n", out.String())
+		assert.NotContains(t, out.String(), "intent", "the reason comes from an agent-writable file")
+	})
+
+	t.Run("caps the lines printed", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		details := make([]string, codexSpawnDenialsPrinted+5)
+		for i := range details {
+			details[i] = fmt.Sprintf("denial %d", i)
+		}
+		appendCodexSpawnDenials(t, sessions, details...)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		assert.Equal(t, len(details), reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull))
+		assert.Equal(t, codexSpawnDenialsPrinted, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"))
+		assert.Contains(t, out.String(), "! 5 more multi-agent call(s) denied; see "+codexFindingsLogPath)
+	})
+
+	t.Run("a planted detail prints as one line without escapes or workflow commands", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, "\x1b[31mx\n::warning::y")
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		assert.Equal(t, 1, reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull))
+		assert.Equal(t, 1, strings.Count(out.String(), "\n"), "the embedded newline does not split the line")
+		assert.Contains(t, out.String(), "Multi-agent call denied by the runner's spawn guard: x")
+		assert.NotContains(t, out.String(), "\x1b", "no escape sequence")
+		assert.NotContains(t, out.String(), "::", "no workflow command")
+	})
+
+	t.Run("a read at the cap warns at every progress level", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		details := make([]string, codexChildUsageMaxBytes/512+10)
+		for i := range details {
+			details[i] = fmt.Sprintf("denial %d %s", i, strings.Repeat("a", 500))
+		}
+		appendCodexSpawnDenials(t, sessions, details...)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		warning := fmt.Sprintf("! The spawn guard's denials read was cut at %d bytes; denials past the cut are not reported\n", codexChildUsageMaxBytes)
+		for _, level := range []string{config.ProgressVerbosityFull, config.ProgressVerbosityQuiet} {
+			var out bytes.Buffer
+			n := reportCodexSpawnDenials("sb", ui.New(&out), 0, level)
+			assert.Positive(t, n)
+			assert.Contains(t, out.String(), warning, level)
+
+			// The next iteration reads the same first bytes: the cut is named again.
+			out.Reset()
+			assert.Equal(t, n, reportCodexSpawnDenials("sb", ui.New(&out), n, level))
+			assert.Equal(t, "  "+warning, out.String(), level+": nothing but the cut is printed")
+		}
+	})
+
+	t.Run("a read under the cap does not warn", func(t *testing.T) {
+		sessions := writeCodexChildRollouts(t)
+		appendCodexSpawnDenials(t, sessions, denied)
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", sessions)
+
+		var out bytes.Buffer
+		reportCodexSpawnDenials("sb", ui.New(&out), 0, config.ProgressVerbosityFull)
+		assert.NotContains(t, out.String(), "was cut")
+	})
+
+	t.Run("the read exits non-zero", func(t *testing.T) {
+		fakeOpenshellCodexChildren(t, filepath.Join(t.TempDir(), "openshell.log"), t.TempDir(), "", t.TempDir())
+		t.Setenv("FULLSEND_TEST_DENIALS_READ_FAIL", "1")
+		t.Setenv("FULLSEND_TEST_CHILD_READ_STDERR", token)
+
+		var out bytes.Buffer
+		assert.Equal(t, 2, reportCodexSpawnDenials("sb", ui.New(&out), 2, config.ProgressVerbosityFull), "the reported count is kept")
+		assert.Contains(t, out.String(), "! Could not read the spawn guard's denials: exited 1: fake openshell: refusing the denials read")
+		assert.NotContains(t, out.String(), token, "stderr goes through the shared secret redactor")
+
+		out.Reset()
+		assert.Equal(t, 2, reportCodexSpawnDenials("sb", ui.New(&out), 2, config.ProgressVerbosityQuiet))
+		assert.Equal(t, "  ! Could not read the spawn guard's denials\n", out.String(), "a quiet run prints the label only")
+	})
+}
+
+// A denied spawn emits no stream item; Run prints the guard's denials in
+// the run's own output, each iteration only its own (#9073).
+func TestCodexRun_PrintsSpawnDenials(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	storeDir := t.TempDir()
+	r := CodexRuntime{}
+	seedCodexManifest(t, storeDir, r, nil)
+	d, ok := lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	d.RoleFiles = map[string]string{"default": "d0d0", "intent-coherence": "i0i0"}
+	recordRunnerHeldDigests("sb", d)
+	sessions := writeCodexChildRollouts(t, codexChildSameModelID, codexChildOtherModelID, codexChildFailedID)
+	writeCodexSpawnAdmissions(t, sessions, 4)
+	first := "fullsend: spawn_agent role 'intent' is not one the runner registered; did you mean 'intent-coherence'?"
+	appendCodexSpawnDenials(t, sessions, first)
+	fakeOpenshellCodexChildren(t, logPath, storeDir, filepath.Join("testdata", "codex", "collab_spawn.ndjson"), sessions)
+
+	var out bytes.Buffer
+	_, err := r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: "+first)
+	assert.Equal(t, 1, strings.Count(readFileString(t, logPath), codexSpawnDenyFinding), "one denials read")
+	d, ok = lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	assert.Equal(t, 1, d.ReportedDenials)
+
+	// The retry: the log keeps the first iteration's denial.
+	writeCodexSpawnAdmissions(t, sessions, 8)
+	appendCodexSpawnDenials(t, sessions, first, "fullsend: spawn_agent must pass fork_context: false; a child starts without the parent's context")
+	out.Reset()
+	_, err = r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard"), "only the retry's own denial")
+	assert.Contains(t, out.String(), "! Multi-agent call denied by the runner's spawn guard: fullsend: spawn_agent must pass fork_context: false")
+
+	// At the quiet progress level the denial prints without its reason.
+	quiet := codexChildrenRunParams
+	quiet.ProgressVerbosity = config.ProgressVerbosityQuiet
+	writeCodexSpawnAdmissions(t, sessions, 12)
+	appendCodexSpawnDenials(t, sessions, first, "fullsend: spawn_agent must pass fork_context: false; a child starts without the parent's context",
+		"fullsend: spawn_agent role 'quietly' is not one the runner registered")
+	out.Reset()
+	_, err = r.Run(context.Background(), quiet, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(out.String(), "! Multi-agent call denied by the runner's spawn guard\n"), "the label alone")
+	assert.NotContains(t, out.String(), "quietly")
+}
+
+// A delegating run with a denial and no child: the stream has no spawn and
+// the disk has no rollout, so the count Run stores after the denials read is
+// the only thing that keeps a retry from printing the denial again.
+func TestCodexRun_DenialWithoutChildPrintsOnceAcrossARetry(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "openshell.log")
+	storeDir := t.TempDir()
+	r := CodexRuntime{}
+	seedCodexManifest(t, storeDir, r, nil)
+	d, ok := lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	d.RoleFiles = map[string]string{"default": "d0d0", "explore": "e0e0"}
+	recordRunnerHeldDigests("sb", d)
+	sessions := writeCodexChildRollouts(t)
+	denial := "fullsend: spawn_agent must pass fork_context: false; a child starts without the parent's context"
+	appendCodexSpawnDenials(t, sessions, denial)
+	fakeOpenshellCodexChildren(t, logPath, storeDir, filepath.Join("testdata", "codex", "basic_run.ndjson"), sessions)
+
+	var out bytes.Buffer
+	_, err := r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(out.String(), "Multi-agent call denied by the runner's spawn guard: "+denial))
+	d, ok = lookupRunnerHeldDigests("sb")
+	require.True(t, ok)
+	assert.Equal(t, 1, d.ReportedDenials)
+
+	out.Reset()
+	_, err = r.Run(context.Background(), codexChildrenRunParams, ui.New(&out), time.Now(), &RunMetrics{})
+	require.NoError(t, err)
+	assert.Zero(t, strings.Count(out.String(), "Multi-agent call denied"), "the retry does not print the first iteration's denial again")
+	assert.Equal(t, 2, strings.Count(readFileString(t, logPath), codexSpawnDenyFinding), "both iterations read the log")
+}
+
 // The count spans the run: the findings log keeps the earlier iterations'
 // admissions, so a retry's spawns need admissions of their own.
 func TestCodexRun_RetrySpawnsNeedTheirOwnAdmissions(t *testing.T) {
@@ -1148,7 +1392,6 @@ func TestCodexRuntime_ClearIterationArtifacts_KeepsTheFindingsLog(t *testing.T) 
 		filepath.Join(ws, ".security", "findings.jsonl"),
 		filepath.Join(ws, "output", "result.txt"),
 		filepath.Join(cfg, "sessions", "2026", "10", "22", "rollout-x.jsonl"),
-		filepath.Join(cfg, codexLastMessageFile),
 	} {
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
 		require.NoError(t, os.WriteFile(p, []byte("x\n"), 0o600))
@@ -1158,7 +1401,6 @@ func TestCodexRuntime_ClearIterationArtifacts_KeepsTheFindingsLog(t *testing.T) 
 	assert.FileExists(t, filepath.Join(ws, ".security", "findings.jsonl"), "the admissions of earlier iterations stay")
 	assert.NoFileExists(t, filepath.Join(ws, "output", "result.txt"))
 	assert.NoFileExists(t, filepath.Join(cfg, "sessions", "2026", "10", "22", "rollout-x.jsonl"), "the iteration's rollouts go")
-	assert.NoFileExists(t, filepath.Join(cfg, codexLastMessageFile))
 }
 
 func TestCodexStderrDrops_CountsAcrossChunks(t *testing.T) {
@@ -1175,10 +1417,18 @@ func TestCodexStderrDrops_CountsAcrossChunks(t *testing.T) {
 	}
 	assert.Equal(t, 2, d.Dropped, "one per line, however the writes split it")
 	assert.Equal(t, whole, sink.String(), "every byte still reaches the runner's stderr")
-	_, err := d.Write([]byte("WARN codex_exec: " + codexBackfillFailed + " for turn completion: boom\n"))
-	require.NoError(t, err)
-	assert.Equal(t, 1, d.BackfillFailed)
+	// Every backfill marker counts: the paginated thread's three (a failed
+	// page, a looping cursor, an incomplete item) and the legacy-mode
+	// thread's read.
+	for _, m := range codexBackfillFailedMarkers {
+		_, err := d.Write([]byte("WARN codex_exec: " + m + ": boom\n"))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, len(codexBackfillFailedMarkers), d.BackfillFailed)
 	assert.Equal(t, 2, d.Dropped)
+	_, err := d.Write([]byte("WARN codex_exec: thread/items/list returned a page\n"))
+	require.NoError(t, err)
+	assert.Equal(t, len(codexBackfillFailedMarkers), d.BackfillFailed, "a thread/items/list line that is not a failure does not count")
 
 	last := &codexStderrDrops{w: &sink}
 	_, err = last.Write([]byte("WARN " + codexDroppedNotification))
@@ -1218,7 +1468,7 @@ func TestCodexRun_DroppedNotificationInTheDebugLog(t *testing.T) {
 	seedCodexManifest(t, storeDir, r, nil)
 	sessions := writeCodexChildRollouts(t)
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(sessions), codexDebugLogFile),
-		[]byte("WARN codex_app_server::in_process: "+codexDroppedNotification+"\nWARN codex_exec: "+codexBackfillFailed+" for turn completion: boom\n"), 0o600))
+		[]byte("WARN codex_app_server::in_process: "+codexDroppedNotification+"\nWARN codex_exec: "+codexBackfillFailedMarkers[1]+"\n"), 0o600))
 	fakeOpenshellCodexChildren(t, logPath, storeDir, filepath.Join("testdata", "codex", "basic_run.ndjson"), sessions)
 
 	params := codexChildrenRunParams
@@ -1306,6 +1556,18 @@ func codexRolloutLine(id, parent string) string {
 		extra = `,"parent_thread_id":"` + parent + `","agent_role":"default"`
 	}
 	return `{"timestamp":"2026-09-29T15:46:31.000Z","type":"session_meta","payload":{"id":"` + id + `","cwd":"/sandbox/workspace/repo"` + extra + `,"base_instructions":{"text":"quoted \"parent_thread_id\":\"` + codexRootThreadID + `\" stays inert"}}}` + "\n"
+}
+
+// codexV2RolloutLine is the session_meta first line of a collaboration V2
+// child at 0.166.0, modelled on a harness capture with synthetic ids: the
+// parent is named at the top level and again under
+// source.subagent.thread_spawn, beside the spawn's depth and agent_path.
+func codexV2RolloutLine(id, parent string) string {
+	return `{"timestamp":"2026-11-03T10:00:00.000Z","type":"session_meta","payload":{"session_id":"` + parent + `","id":"` + id + `",` +
+		`"parent_thread_id":"` + parent + `","timestamp":"2026-11-03T10:00:00.000Z","cwd":"/sandbox/workspace/repo",` +
+		`"originator":"codex_exec","cli_version":"0.166.0","source":{"subagent":{"thread_spawn":{"parent_thread_id":"` + parent + `",` +
+		`"depth":1,"agent_path":"/root/child","agent_role":"default"}}},"thread_source":"subagent","agent_role":"default",` +
+		`"multi_agent_version":"v2"}}` + "\n"
 }
 
 // writeCodexRollout writes one more rollout under sessions/<day>.
@@ -1442,7 +1704,8 @@ func TestCountCodexChildRollouts_NameKnownParentNeedsTheStream(t *testing.T) {
 // per file, a quoted key inside a string inert, an empty, undecodable or
 // unreadable first line, or a session_meta line cut before its parent, known
 // by its file name's thread id, an unclosed line that names its parent read
-// by content, a revert's second
+// by content, a V2 child's head, which names its parent twice, counted
+// once, a revert's second
 // file of a thread counted once, a name that carries no thread id read by
 // content, a missing directory empty, and a find that cannot read a directory
 // exits 3.
@@ -1452,17 +1715,19 @@ func TestCodexChildRolloutsReadCommand_UnderSh(t *testing.T) {
 		torn, empty, spaced = "01a06300-0000-7000-8000-0000000000ee", "01a06300-0000-7000-8000-0000000000e1", "01a06300-0000-7000-8000-0000000000e2"
 		locked, revert      = "01a06300-0000-7000-8000-0000000000e3", "01a06300-0000-7000-8000-0000000000e4"
 		cutMeta, unclosed   = "01a06300-0000-7000-8000-0000000000e5", "01a06300-0000-7000-8000-0000000000e6"
+		v2Child             = "01a06300-0000-7000-8000-0000000000e7"
 	)
 	sessions := writeCodexChildRollouts(t)
 	writeCodexRollout(t, sessions, "2026/09/29", codexChildSameModelID, codexRolloutLine(codexChildSameModelID, codexRootThreadID))
 	writeCodexRollout(t, sessions, "2026/09/30", codexChildOtherModelID, codexRolloutLine(codexChildOtherModelID, codexRootThreadID))
+	writeCodexRollout(t, sessions, "2026/11/03", v2Child, codexV2RolloutLine(v2Child, codexRootThreadID))
 	writeCodexRollout(t, sessions, "2026/09/30", torn, "not json\n")
 	writeCodexRollout(t, sessions, "2026/09/30", empty, "")
 	writeCodexRollout(t, sessions, "2026/09/30", codexChildSameModelID+"_"+revert, "")
 	writeCodexRollout(t, sessions, "2026/09/30", spaced+" copy", codexRolloutLine(spaced, codexRootThreadID))
 	writeCodexRollout(t, sessions, "2026/09/30", cutMeta, `{"timestamp":"2026-09-29T15:46:31.000Z","type":"session_meta","payload":{"id":"`+cutMeta+`"`)
 	writeCodexRollout(t, sessions, "2026/09/30", unclosed, strings.TrimSuffix(codexRolloutLine(unclosed, codexRootThreadID), "\n"))
-	want := []string{codexChildSameModelID, codexChildOtherModelID, torn, empty, spaced, cutMeta, unclosed}
+	want := []string{codexChildSameModelID, codexChildOtherModelID, v2Child, torn, empty, spaced, cutMeta, unclosed}
 	if os.Geteuid() != 0 {
 		writeCodexRollout(t, sessions, "2026/09/30", locked, codexRolloutLine(locked, ""))
 		lockedPath := filepath.Join(sessions, "2026/09/30", "rollout-2026-09-29T15-46-40-"+locked+".jsonl")
@@ -1474,7 +1739,7 @@ func TestCodexChildRolloutsReadCommand_UnderSh(t *testing.T) {
 	require.NoError(t, err)
 	n, ids, err := countCodexChildRollouts(parseCodexRolloutHeads(out), codexRootThreadID, nil)
 	require.NoError(t, err)
-	assert.Equal(t, len(want), n, "two children across two date directories, the cut, empty and unreadable files by name, the spaced name by content, the revert's file once; the root is not counted")
+	assert.Equal(t, len(want), n, "three children across three date directories, the V2 one once, though its head names its parent twice, the cut, empty and unreadable files by name, the spaced name by content, the revert's file once; the root is not counted")
 	assert.ElementsMatch(t, want, ids)
 
 	out, err = exec.Command("/bin/sh", "-c", codexChildRolloutsReadCommand(filepath.Join(t.TempDir(), "missing"))).Output()

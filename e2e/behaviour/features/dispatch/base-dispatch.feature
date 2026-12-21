@@ -1,3 +1,4 @@
+@layer:forge
 Feature: Base-composed harness dispatch
 
   Background:

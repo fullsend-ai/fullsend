@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,9 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
+
+var errMissingMRCloserIdentity = errors.New("closed merge request has no closer identity")
+var errMissingMRMergerIdentity = errors.New("merged merge request has no merger identity")
 
 // toNormalizedEvent converts a RoutableEvent into a dispatch.NormalizedEvent
 // suitable for stage matching and dispatch. The returned int is the resolved
@@ -95,7 +99,7 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 	case "mr_event":
 		authorID = event.NoteAuthorID
 		switch event.Action {
-		case "opened", "closed", "synchronized":
+		case "opened", "synchronized":
 			actorLogin = event.NoteAuthorLogin
 			if actorLogin == "" {
 				actorLogin = event.MRAuthorLogin
@@ -104,8 +108,17 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 				authorID = event.MRAuthorID
 			}
 			isBot = event.IsBot || (p.botUserID != 0 && authorID == p.botUserID) || isProjectAccessTokenBot(actorLogin)
+		case "closed":
+			actorLogin = event.NoteAuthorLogin
+			if authorID == 0 || actorLogin == "" {
+				return dispatch.NormalizedEvent{}, 0, errMissingMRCloserIdentity
+			}
+			isBot = event.IsBot || (p.botUserID != 0 && authorID == p.botUserID) || isProjectAccessTokenBot(actorLogin)
 		default:
 			actorLogin = event.MergedByLogin
+			if authorID == 0 || actorLogin == "" {
+				return dispatch.NormalizedEvent{}, 0, errMissingMRMergerIdentity
+			}
 			isBot = event.IsBot || (p.botUserID != 0 && event.NoteAuthorID == p.botUserID) || isProjectAccessTokenBot(event.MergedByLogin)
 		}
 	}
@@ -134,18 +147,29 @@ func (p *Poller) toNormalizedEvent(ctx context.Context, event RoutableEvent) (di
 		Role: role,
 	}
 
-	// Best-effort: determine if the actor authored the entity.
-	ne.Actor.IsEntityAuthor = p.isEntityAuthor(ctx, event, authorID)
+	// Best-effort: determine if the actor authored, or is assigned to, the
+	// entity.
+	ne.Actor.IsEntityAuthor, ne.Actor.IsEntityAssignee = p.entityRelation(ctx, event, authorID)
 
 	// For MR events, populate ChangeProposalState.
 	if event.Type == "mr_note" || event.Type == "mr_event" {
 		cpState, err := p.buildChangeProposalState(ctx, event)
 		if err != nil {
 			// A synchronized event routes only with a known same-project
-			// origin, so a lookup failure must fail the event (recording
-			// the failure and holding the watermark) rather than be
-			// silently routed to no stages and consumed.
-			if event.Type == "mr_event" && event.Action == "synchronized" {
+			// origin, and a marker note is the fix gate's input, so a
+			// lookup failure must fail the event (recording the failure
+			// and holding the watermark for retry) rather than be
+			// silently routed to no stages and consumed — the same
+			// fail-the-event rule resolveActorRole's caller applies. An
+			// unreadable fork source does not reach here: it yields a
+			// fork state. An mr_note whose command is /fs-fix-stop is the one
+			// exception: the router authorizes and applies the kill
+			// switch before the fork/origin gate, so it must not depend
+			// on this lookup — the note routes with no change-proposal
+			// state, as it did before the #7421 gate, and every other
+			// note (markers included) still fails the event here.
+			if (event.Type == "mr_note" && !isFixStopCommand(event.NoteBody)) ||
+				(event.Type == "mr_event" && event.Action == "synchronized") {
 				return dispatch.NormalizedEvent{}, 0, fmt.Errorf("build change proposal state: %w", err)
 			}
 			log.Printf("WARNING: buildChangeProposalState for %s IID %d: %v", event.Type, event.IID, err)
@@ -273,6 +297,18 @@ func extractCommand(body string) (command, instruction string) {
 	return command, after
 }
 
+// isFixStopCommand reports whether an MR note's parsed command is
+// /fs-fix-stop. The router applies that one command before the
+// fork/origin gate, authorized by the commenting actor's own role, so
+// toNormalizedEvent lets the note through with no change-proposal
+// state when the state's lookups fail: the kill switch must not depend
+// on metadata it does not use. The router still requires the note body
+// to be exactly the command.
+func isFixStopCommand(body string) bool {
+	cmd, _ := extractCommand(body)
+	return cmd == "/fs-"+dispatch.FixStopStage
+}
+
 func mapRawType(eventType string) string {
 	switch eventType {
 	case "issue_label", "issue_note", "issue_event":
@@ -333,30 +369,62 @@ func entityURL(gitlabURL, projectPath, eventType string, iid int) string {
 	}
 }
 
-// isEntityAuthor determines whether the actor is the author of the entity.
-// It uses a best-effort approach, returning false if the author cannot be
+// entityRelation determines whether the actor is the author of the entity
+// and whether the actor is one of its current assignees. Issues share one
+// GetIssue call; MRs read the author and assignees carried on the event from
+// the MR object. It is best-effort: either result is false when it cannot be
 // determined.
-func (p *Poller) isEntityAuthor(ctx context.Context, event RoutableEvent, actorID int) bool {
+func (p *Poller) entityRelation(ctx context.Context, event RoutableEvent, actorID int) (isAuthor, isAssignee bool) {
 	switch event.Type {
 	case "issue_label", "issue_note", "issue_event":
 		issue, err := p.client.GetIssue(ctx, p.owner, p.repo, event.IID)
 		if err != nil {
-			return false
+			return false, false
 		}
-		return issue.Author.ID == actorID
+		return issue.Author.ID == actorID, containsID(userIDs(issue.Assignees), actorID)
 	case "mr_note", "mr_event":
-		return event.MRAuthorID != 0 && event.MRAuthorID == actorID
+		return event.MRAuthorID != 0 && event.MRAuthorID == actorID, containsID(event.MRAssigneeIDs, actorID)
 	default:
-		return false
+		return false, false
 	}
+}
+
+// userIDs returns the non-zero IDs of refs, or nil when there are none.
+func userIDs(refs []UserRef) []int {
+	var ids []int
+	for _, r := range refs {
+		if r.ID != 0 {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
+// containsID reports whether id is a non-zero member of ids.
+func containsID(ids []int, id int) bool {
+	return id != 0 && slices.Contains(ids, id)
 }
 
 // buildChangeProposalState populates the ChangeProposalState for MR events
 // by resolving project paths from project IDs.
+//
+// A fork the poller cannot read (typically a contributor's private fork)
+// answers the source-project lookup with 404 or 403. Whether the MR is a
+// fork is already known from the MR's own source and target project IDs,
+// so when both are set and differ, that answer yields a fork state with an
+// empty HeadRepo instead of an error: the router then treats the MR like
+// any other fork (review allowed, write stages denied). Nothing on the
+// review path reads the head repo path. Every other failure, and a zero
+// source or target ID, still fails closed.
 func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEvent) (*dispatch.ChangeProposalState, error) {
 	headRepo, err := p.client.GetProjectPath(ctx, event.MRSource)
 	if err != nil {
-		return nil, fmt.Errorf("resolve head repo: %w", err)
+		knownFork := event.MRSource != 0 && event.MRTarget != 0 && event.MRSource != event.MRTarget
+		if !knownFork || !(errors.Is(err, forge.ErrNotFound) || errors.Is(err, forge.ErrForbidden)) {
+			return nil, fmt.Errorf("resolve head repo: %w", err)
+		}
+		log.Printf("WARNING: source project %d of MR !%d is not readable (%v); treating it as a fork with an unknown head repo", event.MRSource, event.IID, err)
+		headRepo = ""
 	}
 
 	baseRepo, err := p.client.GetProjectPath(ctx, event.MRTarget)
@@ -364,18 +432,103 @@ func (p *Poller) buildChangeProposalState(ctx context.Context, event RoutableEve
 		return nil, fmt.Errorf("resolve base repo: %w", err)
 	}
 
+	authorRole, err := p.mrAuthorRole(ctx, event)
+	if err != nil {
+		return nil, err
+	}
+
 	return &dispatch.ChangeProposalState{
-		ID:       event.IID,
-		HeadRepo: headRepo,
-		BaseRepo: baseRepo,
-		HeadRef:  event.SourceBranch,
-		BaseRef:  event.TargetBranch,
-		// Set only where discovery read it (a synchronized event's diff
-		// version); empty otherwise and omitted from the event.
-		HeadSHA:  event.HeadSHA,
-		AuthorID: event.MRAuthorLogin,
-		IsFork:   event.MRSource == 0 || event.MRTarget == 0 || event.MRSource != event.MRTarget,
+		ID:         event.IID,
+		HeadRepo:   headRepo,
+		BaseRepo:   baseRepo,
+		HeadRef:    event.SourceBranch,
+		BaseRef:    event.TargetBranch,
+		HeadSHA:    p.changeProposalHeadSHA(ctx, event),
+		AuthorID:   event.MRAuthorLogin,
+		AuthorKind: p.mrAuthorKind(event),
+		AuthorRole: authorRole,
+		IsFork:     event.MRSource == 0 || event.MRTarget == 0 || event.MRSource != event.MRTarget,
 	}, nil
+}
+
+// mrAuthorKind classifies the MR author for the router's fullsend-fix
+// opt-in gate (#7421), plumbed like IsFork: the poller resolves (the MR
+// author identity against the registered role identities and the
+// author's bot flag from the MR object), the normalized state carries
+// (ChangeProposalState.AuthorKind), the router decides. The registered
+// Coder identity is dispatch.AuthorKindCoder — the one author class
+// exempt from the label gate, matching GitHub's
+// check-fix-eligibility.sh, matched by ID before any bot signal so a
+// flagged Coder stays "coder". Any other author the poller's bot
+// detection classifies as a bot is "bot": the MR author's bot flag, the
+// registered Poller or Analyst identity by ID, or the project access
+// token username pattern — isBotEvent's signals, because the nested
+// author object can omit the bot flag on any bot, per instance (the gap
+// client.go's GetUserBot and enrichIssueOpenBot document). Everything
+// else is "human": the residual case is a third-party bot on such an
+// instance whose username defeats the access-token pattern, which errs
+// on the side the gate already restricts. A missing author ID is ""
+// (unknown), which the router fails closed.
+func (p *Poller) mrAuthorKind(event RoutableEvent) string {
+	if event.MRAuthorID == 0 {
+		return ""
+	}
+	if p.opts.CoderUserID != 0 && event.MRAuthorID == p.opts.CoderUserID {
+		return dispatch.AuthorKindCoder
+	}
+	if event.MRAuthorBot ||
+		(p.botUserID != 0 && event.MRAuthorID == p.botUserID) ||
+		p.isAnalystAuthor(event.MRAuthorID) ||
+		isProjectAccessTokenBot(event.MRAuthorLogin) {
+		return "bot"
+	}
+	return "human"
+}
+
+// mrAuthorRole resolves the MR author's project membership role for the
+// router's fullsend-fix opt-in gate (#7421) by delegating to
+// resolveActorRole after the gate's two guards, so both lookups share one
+// resolution chain: the poller resolves (the author's project access
+// level), the normalized state carries it
+// (ChangeProposalState.AuthorRole), the router decides. The configured
+// coder identity skips the lookup — the router exempts it from the label
+// and role gates, matching GitHub's bot path, and the lookup must not be
+// able to fail the coder's own review→fix loop. A missing author ID also
+// returns "" (unknown): the router keeps the fullsend-fix label as that
+// author's explicit consent, the same fail-closed default an empty
+// AuthorKind gets. A confirmed non-member (forge.ErrNotFound) resolves to
+// "none" — an author removed from the project, the case the gate exists
+// for. Any other lookup failure propagates out of buildChangeProposalState
+// and fails the event, mirroring resolveActorRole: the marker never
+// dispatches on an unresolved role (fail closed), instead of routing as a
+// role the author may not hold.
+func (p *Poller) mrAuthorRole(ctx context.Context, event RoutableEvent) (string, error) {
+	if event.MRAuthorID == 0 {
+		return "", nil
+	}
+	if p.opts.CoderUserID != 0 && event.MRAuthorID == p.opts.CoderUserID {
+		return "", nil
+	}
+	return p.resolveActorRole(ctx, event.MRAuthorID)
+}
+
+// changeProposalHeadSHA returns the head commit for an MR event's
+// change_proposal state. Discovery normally sets it: a synchronized event
+// from its diff version, every other MR event from the MR's sha. When an
+// event reaches here without one, the MR is read once more for its sha.
+// A synchronized event is never filled this way: its head keys the event
+// and must stay the diff-version head. A failed lookup is logged and leaves
+// the SHA empty (omitted from the event) rather than failing the event.
+func (p *Poller) changeProposalHeadSHA(ctx context.Context, event RoutableEvent) string {
+	if event.HeadSHA != "" || event.Action == "synchronized" {
+		return event.HeadSHA
+	}
+	mr, err := p.client.GetMergeRequest(ctx, p.owner, p.repo, event.IID)
+	if err != nil {
+		log.Printf("WARNING: get MR !%d for head SHA of %s: %v (head_sha left empty)", event.IID, event.Type, err)
+		return ""
+	}
+	return mr.SHA
 }
 
 func truncate(s string, maxLen int) string {

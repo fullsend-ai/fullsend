@@ -138,7 +138,7 @@ func TestProjectExecutionRef_Issue(t *testing.T) {
 	ref, err := ProjectExecutionRef("issue-ping", "triage", ev)
 	require.NoError(t, err)
 	assert.Equal(t, "issues", ref.EventType)
-	assert.Contains(t, ref.EventPayload, `"issue"`)
+	assert.Contains(t, string(ref.EventPayload), `"issue"`)
 }
 
 func examplesDir(t *testing.T) string {
@@ -219,6 +219,35 @@ func TestDispatch_OwnersUpgradesActorRole(t *testing.T) {
 	// used only for the auth gate, not leaked to downstream CEL or
 	// the caller.
 	assert.Equal(t, normevent.RoleNone, ev.Actor.Role)
+}
+
+func TestDispatch_OwnersDoesNotUpgradeForgejoActor(t *testing.T) {
+	// Forgejo actor logins are unverified until the permission lookup
+	// exists, so an OWNERS approver or reviewer entry must not lift a
+	// role-none Forgejo actor past the gate.
+	for _, section := range []string{"approvers", "reviewers"} {
+		t.Run(section, func(t *testing.T) {
+			ev := mustEvent(t, "issue-opened.json")
+			ev.Source.System = normevent.SystemForgejo
+
+			dir := t.TempDir()
+			configDir := writeHarnessConfigSubdir(t, dir, issueOpenedCoderHarnessYAML(), func(cfg config.PerRepoConfigWriter) {
+				cfg.SetOwnersFileAuthEnabled(true)
+			})
+			ev.Actor.ID = "test-approver"
+			ev.Actor.Role = normevent.RoleNone
+
+			require.NoError(t, os.WriteFile(
+				filepath.Join(dir, "OWNERS"),
+				[]byte(section+":\n  - test-approver\n"),
+				0o644,
+			))
+
+			refs, err := Dispatch(context.Background(), Options{ConfigDir: configDir, Event: ev})
+			require.NoError(t, err)
+			assert.Empty(t, refs, "OWNERS must not upgrade a Forgejo actor")
+		})
+	}
 }
 
 func TestDispatch_OwnersReviewerDeniedWriteLevel(t *testing.T) {

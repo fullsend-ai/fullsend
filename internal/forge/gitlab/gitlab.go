@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 )
 
 // LiveClient implements forge.Client for the GitLab REST API v4.
@@ -81,6 +81,13 @@ func validateBaseURL(rawURL string) error {
 		return nil
 	}
 	return fmt.Errorf("base URL %q uses insecure scheme %q; only https is allowed for non-loopback hosts", rawURL, u.Scheme)
+}
+
+// ValidateBaseURL applies the client's base URL rule: https, or any scheme
+// for a loopback host (localhost, 127.0.0.1, ::1). Callers that derive
+// other settings from the GitLab URL use it to accept the same URLs.
+func ValidateBaseURL(rawURL string) error {
+	return validateBaseURL(rawURL)
 }
 
 // New creates a new GitLab client with the given project access token.
@@ -151,6 +158,14 @@ func (e *APIError) IsTransient() bool {
 		(e.StatusCode >= 500 && e.StatusCode <= 504)
 }
 
+// IsDefinitiveRejection reports whether the response shows GitLab refused the
+// request without acting on it: a client error, except 408 (the request
+// timed out, which does not establish that nothing was processed). This
+// method satisfies the interface used by forge.IsDefinitiveRejection.
+func (e *APIError) IsDefinitiveRejection() bool {
+	return e.StatusCode >= 400 && e.StatusCode < 500 && e.StatusCode != http.StatusRequestTimeout
+}
+
 func (e *APIError) Unwrap() error {
 	if e.StatusCode == http.StatusNotFound {
 		return forge.ErrNotFound
@@ -177,15 +192,30 @@ func projectPath(owner, repo string) string {
 }
 
 func (c *LiveClient) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
-	return c.doAttempts(ctx, method, path, body, maxRetries)
+	return c.doWithOptions(ctx, method, path, body, sendOptions{attempts: maxRetries})
 }
 
 // doAttempts is do with an explicit attempt budget. A budget of one sends the
 // request exactly once, for callers whose request is not safe to repeat after
 // an ambiguous outcome (for example a DELETE whose response was lost).
 func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body any, attempts int) (*http.Response, error) {
-	reqURL := c.apiURL(path)
+	return c.doWithOptions(ctx, method, path, body, sendOptions{attempts: attempts})
+}
 
+type sendOptions struct {
+	attempts int
+	// A nonzero startBefore bounds retry waits and the start of each
+	// attempt. A request already sent can still receive its response.
+	startBefore time.Time
+}
+
+func (c *LiveClient) doWithOptions(ctx context.Context, method, path string, body any, opts sendOptions) (*http.Response, error) {
+	return c.send(ctx, method, c.apiURL(path), "/api/v4", path, body, opts)
+}
+
+// send makes the request to reqURL with the retry policy of doAttempts.
+// path names the request in errors, and logPrefix+path in the request log.
+func (c *LiveClient) send(ctx context.Context, method, reqURL, logPrefix, path string, body any, opts sendOptions) (*http.Response, error) {
 	var bodyData []byte
 	if body != nil {
 		var err error
@@ -195,12 +225,22 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 		}
 	}
 
-	for attempt := range attempts {
+	waitCtx := ctx
+	if !opts.startBefore.IsZero() {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithDeadline(ctx, opts.startBefore)
+		defer cancel()
+	}
+	for attempt := range opts.attempts {
 		var reqBody io.Reader
 		if bodyData != nil {
 			reqBody = bytes.NewReader(bodyData)
 		}
 
+		// Check the clock even if a retry timer and the deadline fired together.
+		if !opts.startBefore.IsZero() && !time.Now().Before(opts.startBefore) {
+			return nil, context.DeadlineExceeded
+		}
 		req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("create request: %w", err)
@@ -212,13 +252,18 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 		}
 
 		resp, err := c.http.Do(req)
+		status := 0
+		if err == nil {
+			status = resp.StatusCode
+		}
+		logRequest(ctx, method, logPrefix+path, status)
 		if err != nil {
-			if isTransientError(err) && isIdempotent(method) && attempt < attempts-1 {
+			if isTransientError(err) && isIdempotent(method) && attempt < opts.attempts-1 {
 				delay := retryDelay(nil, attempt)
 				select {
 				case <-c.afterFunc(delay):
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				case <-waitCtx.Done():
+					return nil, waitCtx.Err()
 				}
 				continue
 			}
@@ -228,16 +273,16 @@ func (c *LiveClient) doAttempts(ctx context.Context, method, path string, body a
 		if isRetryable(resp, method) {
 			resp.Body.Close()
 			delay := retryDelay(resp, attempt)
-			if attempt == attempts-1 {
+			if attempt == opts.attempts-1 {
 				return nil, &APIError{
 					StatusCode: resp.StatusCode,
-					Message:    fmt.Sprintf("retryable error after %d attempts on %s %s", attempts, method, path),
+					Message:    fmt.Sprintf("retryable error after %d attempts on %s %s", opts.attempts, method, path),
 				}
 			}
 			select {
 			case <-c.afterFunc(delay):
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			case <-waitCtx.Done():
+				return nil, waitCtx.Err()
 			}
 			continue
 		}
@@ -288,7 +333,7 @@ func retryDelay(resp *http.Response, attempt int) time.Duration {
 	}
 	base := time.Duration(math.Pow(2, float64(attempt))) * time.Second
 	half := base / 2
-	return half + time.Duration(rand.Int64N(int64(half)+1))
+	return half + time.Duration(randutil.Int64N(int64(half)+1))
 }
 
 func checkStatus(resp *http.Response, acceptable ...int) error {
@@ -370,7 +415,11 @@ func (c *LiveClient) get(ctx context.Context, path string) (*http.Response, erro
 }
 
 func (c *LiveClient) post(ctx context.Context, path string, body any) (*http.Response, error) {
-	resp, err := c.do(ctx, http.MethodPost, path, body)
+	return c.postBefore(ctx, time.Time{}, path, body)
+}
+
+func (c *LiveClient) postBefore(ctx context.Context, deadline time.Time, path string, body any) (*http.Response, error) {
+	resp, err := c.doWithOptions(ctx, http.MethodPost, path, body, sendOptions{attempts: maxRetries, startBefore: deadline})
 	if err != nil {
 		return nil, err
 	}

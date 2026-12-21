@@ -2,6 +2,7 @@ package layers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -34,6 +35,15 @@ func CommitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.P
 	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
 	files []forge.TreeFile, direct bool, in io.Reader) (bool, error) {
 
+	return commitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in, nil)
+}
+
+// commitScaffoldFiles implements CommitScaffoldFiles. A non-nil report
+// receives the proposal the delivery path created or found.
+func commitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.Printer,
+	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
+	files []forge.TreeFile, direct bool, in io.Reader, report func(proposalOutcome)) (bool, error) {
+
 	commitMsg := adaptCommitMsg(ctx, client, printer, owner, repo, meta.CommitMsg)
 
 	scaffoldBranch := meta.Branch
@@ -43,10 +53,93 @@ func CommitScaffoldFiles(ctx context.Context, client forge.Client, printer *ui.P
 
 	if direct {
 		return commitScaffoldDirect(ctx, client, printer,
-			owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in)
+			owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in, report)
 	}
 	return commitScaffoldViaPR(ctx, client, printer,
-		owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in)
+		owner, repo, defaultBranch, scaffoldBranch, commitMsg, meta.PRTitle, meta.PRBody, files, in, report)
+}
+
+// CommitResult is the outcome of CommitScaffoldFilesResult.
+type CommitResult struct {
+	// Direct is true when the files were committed directly to the default
+	// branch, as CommitScaffoldFiles reports.
+	Direct bool
+	// ProposalURL is the web URL of the pull or merge request that carries
+	// the files: the one the call opened, or the open one it updated or
+	// found up to date. It is empty for a direct commit, when the branch has
+	// no changes to propose, and when the open proposal could not be
+	// identified.
+	ProposalURL string
+}
+
+// CommitScaffoldFilesResult is CommitScaffoldFiles that also returns the
+// URL of the pull or merge request carrying the files. When a proposal
+// already exists, it lists the open proposals of the repository to find
+// it, a read CommitScaffoldFiles does not make.
+func CommitScaffoldFilesResult(ctx context.Context, client forge.Client, printer *ui.Printer,
+	owner, repo, defaultBranch string, meta repos.ScaffoldPRMetadata,
+	files []forge.TreeFile, direct bool, in io.Reader) (CommitResult, error) {
+
+	var outcome proposalOutcome
+	committed, err := commitScaffoldFiles(ctx, client, printer, owner, repo, defaultBranch, meta, files, direct, in,
+		func(o proposalOutcome) { outcome = o })
+	res := CommitResult{Direct: committed}
+	if err != nil {
+		return res, err
+	}
+	if outcome.existing != nil {
+		res.ProposalURL = findExistingProposalURL(ctx, client, printer, *outcome.existing)
+	} else {
+		res.ProposalURL = outcome.url
+	}
+	return res, nil
+}
+
+// proposalOutcome describes the proposal a delivery path produced. The
+// delivery helpers hand it to an optional report callback, which is nil for
+// CommitScaffoldFiles so that it makes no extra forge reads.
+type proposalOutcome struct {
+	// url is the URL of the proposal the call created.
+	url string
+	// existing identifies an already-open proposal that the call updated or
+	// found up to date, whose URL the forge did not return.
+	existing *existingProposal
+}
+
+// existingProposal identifies an open proposal from headOwner/headRepo's
+// headBranch into baseBranch of baseOwner/baseRepo.
+type existingProposal struct {
+	baseOwner, baseRepo, headOwner, headRepo, headBranch, baseBranch string
+}
+
+// findExistingProposalURL looks up the URL of the open proposal that p
+// identifies. It returns an empty string when no single proposal matches.
+// A failed lookup is a warning: delivery succeeded.
+func findExistingProposalURL(ctx context.Context, client forge.Client, printer *ui.Printer,
+	p existingProposal) string {
+
+	prs, err := client.ListRepoPullRequests(ctx, p.baseOwner, p.baseRepo)
+	if err != nil {
+		printer.StepWarn(fmt.Sprintf("Could not look up the existing scaffold PR: %v", err))
+		return ""
+	}
+	headFullName := p.headOwner + "/" + p.headRepo
+	found := ""
+	for _, pr := range prs {
+		// Head is a bare branch name, so the head repository must match
+		// too: a same-named branch of an unrelated fork is another PR.
+		if pr.Head != p.headBranch || !strings.EqualFold(pr.HeadRepo, headFullName) {
+			continue
+		}
+		if pr.Base != "" && pr.Base != p.baseBranch {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = pr.URL
+	}
+	return found
 }
 
 // CommitFilesViaPR delivers files via a pull request on the given branch.
@@ -83,7 +176,7 @@ var knownScaffoldBranches = []string{
 // installation tokens always deliver from a branch in the upstream repository.
 func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, in io.Reader) (bool, error) {
+	files []forge.TreeFile, in io.Reader, report func(proposalOutcome)) (bool, error) {
 
 	user, err := client.GetAuthenticatedUser(ctx)
 	if err != nil {
@@ -94,7 +187,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	if strings.EqualFold(user, owner) {
 		return commitBranchAndPR(ctx, client, printer,
 			owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// Non-owner with write access can push directly — avoids fork trust
@@ -103,7 +196,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 		printer.StepInfo(fmt.Sprintf("User %s has write access — pushing directly to %s/%s", user, owner, repo))
 		return commitBranchAndPR(ctx, client, printer,
 			owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// GitHub App installation tokens: the collaborator endpoint does not
@@ -118,7 +211,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	} else if isInstallation {
 		printer.StepInfo(fmt.Sprintf("GitHub App installation token detected — pushing to %s/%s", owner, repo))
 		return commitInstallationUpstream(ctx, client, printer,
-			owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files)
+			owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, report)
 	}
 
 	// Non-owner: check for existing fork first.
@@ -131,7 +224,7 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 		printer.StepDone(fmt.Sprintf("Using existing fork %s/%s", forkOwner, forkRepo))
 		return commitViaFork(ctx, client, printer,
 			owner, repo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files)
+			commitMsg, prTitle, prBody, files, report)
 	}
 
 	// No existing fork — decide whether to create one.
@@ -169,13 +262,13 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 	if useFork {
 		return forkAndCommit(ctx, client, printer,
 			owner, repo, scaffoldBranch, defaultBranch,
-			commitMsg, prTitle, prBody, files, realClock{}, forkWaitTimeout)
+			commitMsg, prTitle, prBody, files, realClock{}, forkWaitTimeout, report)
 	}
 
 	// Upstream path: try to push directly, fail clearly on 403.
 	return commitBranchAndPR(ctx, client, printer,
 		owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files)
+		commitMsg, prTitle, prBody, files, report)
 }
 
 // commitInstallationUpstream delivers scaffold files from a branch in the
@@ -187,11 +280,11 @@ func commitScaffoldViaPR(ctx context.Context, client forge.Client, printer *ui.P
 // Workflows permission.
 func commitInstallationUpstream(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile) (bool, error) {
+	files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	committed, err := deliverBranchAndPR(ctx, client, printer,
 		owner, repo, owner, repo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files, false)
+		commitMsg, prTitle, prBody, files, false, report)
 	if err != nil && forge.IsForbidden(err) {
 		perms := `"Contents: Read and write" and "Pull requests: Read and write"`
 		for _, f := range files {
@@ -215,7 +308,7 @@ func commitInstallationUpstream(ctx context.Context, client forge.Client, printe
 // deadline without wall-clock delays.
 func forkAndCommit(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, clk clock, timeout time.Duration) (bool, error) {
+	files []forge.TreeFile, clk clock, timeout time.Duration, report func(proposalOutcome)) (bool, error) {
 
 	printer.StepStart("Creating fork")
 	forkOwner, forkRepo, err := client.CreateFork(ctx, owner, repo)
@@ -231,17 +324,17 @@ func forkAndCommit(ctx context.Context, client forge.Client, printer *ui.Printer
 
 	return commitViaFork(ctx, client, printer,
 		owner, repo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-		commitMsg, prTitle, prBody, files)
+		commitMsg, prTitle, prBody, files, report)
 }
 
 // commitViaFork pushes to a fork and opens a cross-fork PR.
 func commitViaFork(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, forkOwner, forkRepo, scaffoldBranch, defaultBranch,
-	commitMsg, prTitle, prBody string, files []forge.TreeFile) (bool, error) {
+	commitMsg, prTitle, prBody string, files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	return commitBranchAndPR(ctx, client, printer,
 		upstreamOwner, upstreamRepo, forkOwner, forkRepo,
-		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files)
+		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, report)
 }
 
 // closeStaleScaffoldPRs finds and closes open scaffold PRs delivered on a
@@ -319,11 +412,11 @@ func isKnownScaffoldBranch(branch string) bool {
 func commitBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, targetOwner, targetRepo,
 	scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile) (bool, error) {
+	files []forge.TreeFile, report func(proposalOutcome)) (bool, error) {
 
 	return deliverBranchAndPR(ctx, client, printer,
 		upstreamOwner, upstreamRepo, targetOwner, targetRepo,
-		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, true)
+		scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody, files, true, report)
 }
 
 // deliverBranchAndPR implements commitBranchAndPR. When forkHint is false, a
@@ -332,7 +425,7 @@ func commitBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pri
 func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Printer,
 	upstreamOwner, upstreamRepo, targetOwner, targetRepo,
 	scaffoldBranch, defaultBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, forkHint bool) (bool, error) {
+	files []forge.TreeFile, forkHint bool, report func(proposalOutcome)) (bool, error) {
 
 	isCrossRepo := !strings.EqualFold(targetOwner, upstreamOwner) || !strings.EqualFold(targetRepo, upstreamRepo)
 
@@ -365,7 +458,33 @@ func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pr
 				upstreamOwner, upstreamRepo, defaultBranch, shaErr)
 		}
 		createBranch = func() error {
-			return client.CreateBranchFromSHA(ctx, targetOwner, targetRepo, scaffoldBranch, upstreamSHA)
+			err := client.CreateBranchFromSHA(ctx, targetOwner, targetRepo, scaffoldBranch, upstreamSHA)
+			if !forge.IsNotFound(err) {
+				return err
+			}
+			// The fork does not contain the upstream commit (a GitLab
+			// fork that has not been synced does not share upstream's
+			// later objects). Falling back to the fork's own default
+			// branch is only safe when it is a plain, older ancestor of
+			// upstream and the delivery has no deletions; otherwise
+			// refuse and ask the user to sync the fork.
+			forkSHA, execFiles, fbErr := checkUnsyncedForkFallback(ctx, client,
+				upstreamOwner, upstreamRepo, targetOwner, targetRepo,
+				upstreamSHA, files)
+			if fbErr != nil {
+				return fbErr
+			}
+			if len(execFiles) > 0 {
+				printer.StepWarn(fmt.Sprintf(
+					"File modes cannot be compared against the stale fork; if upstream changed only the executable bit of %s, that change will not be delivered",
+					strings.Join(execFiles, ", ")))
+			}
+			printer.StepWarn(fmt.Sprintf(
+				"Upstream commit %s is not in fork %s/%s; creating scaffold branch from the fork's default branch (sync the fork to avoid merge conflicts)",
+				upstreamSHA, targetOwner, targetRepo))
+			// Branch from the exact fork commit that was validated, not
+			// from whatever the fork's default branch resolves to later.
+			return client.CreateBranchFromSHA(ctx, targetOwner, targetRepo, scaffoldBranch, forkSHA)
 		}
 	} else {
 		createBranch = func() error {
@@ -451,11 +570,128 @@ func deliverBranchAndPR(ctx context.Context, client forge.Client, printer *ui.Pr
 		} else {
 			printer.StepDone("Scaffold branch and PR up to date")
 		}
+		if report != nil {
+			report(proposalOutcome{existing: &existingProposal{
+				baseOwner: upstreamOwner, baseRepo: upstreamRepo,
+				headOwner: targetOwner, headRepo: targetRepo,
+				headBranch: scaffoldBranch, baseBranch: defaultBranch,
+			}})
+		}
 	} else {
 		printer.StepDone(fmt.Sprintf("Created PR #%d: %s", proposal.Number, proposal.URL))
 		printer.StepInfo("Merge the PR to apply these changes")
+		if report != nil {
+			report(proposalOutcome{url: proposal.URL})
+		}
 	}
 	return false, nil
+}
+
+// checkUnsyncedForkFallback decides whether a scaffold branch may be created
+// from the fork's own default branch because the fork lacks upstreamSHA. On
+// success it returns the fork's default-branch tip SHA, which the caller must
+// create the scaffold branch from, so that the commit validated here is exactly
+// the commit the scaffold is based on, plus the paths of existing requested
+// files that are requested as executable (100755), for which the caller should
+// warn because their modes are not verified. It returns an actionable error
+// when the fallback is unsafe.
+//
+// The fallback is refused when:
+//   - files contains a deletion: a file added upstream after the fork point
+//     is absent from the fork's tree, so the deletion would be silently
+//     dropped and the resulting change request would be incomplete.
+//   - the fork's default branch (resolved from the fork itself, since it may
+//     be named differently from upstream's) cannot be shown to be an ancestor
+//     of the upstream commit: fork-only commits would otherwise become part of
+//     the scaffold change request.
+//   - a requested file that exists at the fork tip differs between the fork
+//     and upstream: the merge-base diff cannot express the requested result
+//     for the parts upstream changed (or for a file whose requested content
+//     already matches the fork), so a clean merge would silently keep
+//     upstream's version. File modes are not compared: the forge client
+//     exposes content only, so an upstream change to only the executable bit
+//     of an identical file would be silently lost. Existing requested files
+//     with mode 100755 are returned so the caller can warn about this.
+//
+// When the fallback is allowed, the fork tip is an ancestor of upstream and
+// every existing requested file is identical on both sides, so the change
+// request diff (computed from the merge base) contains only the scaffold
+// changes; the fork being behind can at worst cause merge conflicts.
+func checkUnsyncedForkFallback(ctx context.Context, client forge.Client,
+	upstreamOwner, upstreamRepo, targetOwner, targetRepo, upstreamSHA string,
+	files []forge.TreeFile) (string, []string, error) {
+
+	const syncHint = "sync the fork with upstream and re-run"
+
+	for _, f := range files {
+		if f.Delete {
+			return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and the change deletes files, which cannot be applied to a stale fork; %s",
+				targetOwner, targetRepo, upstreamSHA, syncHint)
+		}
+	}
+
+	forkRepo, err := client.GetRepo(ctx, targetOwner, targetRepo)
+	if err != nil {
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and its default branch could not be resolved (%w); %s",
+			targetOwner, targetRepo, upstreamSHA, err, syncHint)
+	}
+	if forkRepo.DefaultBranch == "" {
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and its default branch could not be resolved (empty default branch); %s",
+			targetOwner, targetRepo, upstreamSHA, syncHint)
+	}
+	forkBranch := forkRepo.DefaultBranch
+	forkSHA, err := client.GetBranchRef(ctx, targetOwner, targetRepo, forkBranch)
+	if err != nil {
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and its %q branch could not be resolved (%w); %s",
+			targetOwner, targetRepo, upstreamSHA, forkBranch, err, syncHint)
+	}
+	// The fork tip must be an ancestor of (or identical to) the upstream
+	// commit. A fork-only commit is unknown to upstream, so the comparison
+	// fails or reports a non-linear history — both refuse the fallback.
+	status, err := client.CompareCommits(ctx, upstreamOwner, upstreamRepo, forkSHA, upstreamSHA)
+	if err != nil {
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and its %q branch (%s) is not an ancestor of upstream: comparison failed (%w); %s",
+			targetOwner, targetRepo, upstreamSHA, forkBranch, forkSHA, err, syncHint)
+	}
+	if status != "ahead" && status != "identical" {
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and its %q branch (%s) is not an ancestor of upstream (comparison status %q); %s",
+			targetOwner, targetRepo, upstreamSHA, forkBranch, forkSHA, status, syncHint)
+	}
+
+	// The change request diff is computed from the merge base (the fork
+	// tip), so any part of an existing file that upstream changed after the
+	// fork point is invisible to it: a clean merge keeps upstream's version of
+	// that part even when the delivery meant to restore the fork's. Whole-file
+	// no-ops are skipped by the commit for the same reason. Delivery cannot
+	// guarantee the requested result unless every existing requested file is
+	// identical in the fork and upstream, so refuse otherwise. Files absent at
+	// the fork tip are added by the commit and surface as a merge conflict
+	// rather than being silently dropped, so they are not checked.
+	var execFiles []string
+	for _, f := range files {
+		forkContent, err := client.GetFileContentAtRef(ctx, targetOwner, targetRepo, f.Path, forkSHA)
+		if forge.IsNotFound(err) {
+			continue // absent at the fork tip: the commit will add it
+		}
+		if err != nil {
+			return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and %s could not be read at the fork tip (%w); %s",
+				targetOwner, targetRepo, upstreamSHA, f.Path, err, syncHint)
+		}
+		upstreamContent, err := client.GetFileContentAtRef(ctx, upstreamOwner, upstreamRepo, f.Path, upstreamSHA)
+		if err != nil && !forge.IsNotFound(err) {
+			return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and %s could not be read upstream (%w); %s",
+				targetOwner, targetRepo, upstreamSHA, f.Path, err, syncHint)
+		}
+		if err == nil && bytes.Equal(upstreamContent, forkContent) {
+			if f.Mode == "100755" {
+				execFiles = append(execFiles, f.Path)
+			}
+			continue
+		}
+		return "", nil, fmt.Errorf("fork %s/%s does not contain upstream commit %s and %s differs between the fork and upstream, so the change could not be applied faithfully to the stale fork; %s",
+			targetOwner, targetRepo, upstreamSHA, f.Path, syncHint)
+	}
+	return forkSHA, execFiles, nil
 }
 
 // recreateStaleScaffoldBranch deletes and recreates scaffoldBranch when
@@ -718,7 +954,7 @@ func promptUpstreamOnly(printer *ui.Printer, in io.Reader, owner, repo string) (
 // back to a PR when branch protection blocks the push.
 func commitScaffoldDirect(ctx context.Context, client forge.Client, printer *ui.Printer,
 	owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, prBody string,
-	files []forge.TreeFile, in io.Reader) (bool, error) {
+	files []forge.TreeFile, in io.Reader, report func(proposalOutcome)) (bool, error) {
 
 	committed, err := client.CommitFiles(ctx, owner, repo, commitMsg, files)
 	if err != nil && forge.IsNonFastForward(err) {
@@ -735,7 +971,7 @@ func commitScaffoldDirect(ctx context.Context, client forge.Client, printer *ui.
 		fallbackBody := fmt.Sprintf("The default branch (%s) has branch protection rules that prevent direct pushes.\n\n%s",
 			defaultBranch, prBody)
 		return commitScaffoldViaPR(ctx, client, printer,
-			owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, fallbackBody, files, in)
+			owner, repo, defaultBranch, scaffoldBranch, commitMsg, prTitle, fallbackBody, files, in, report)
 	} else if err != nil {
 		printer.StepFail("Failed to commit scaffold files")
 		return false, fmt.Errorf("committing scaffold files: %w", err)
@@ -829,17 +1065,36 @@ func gitlintTitleRegex(ctx context.Context, client forge.Client, owner, repo str
 	return nil
 }
 
-// hasWriteAccess checks whether the user has write or admin permission on the
-// repo. Returns false on any error (or non-GitHub forges) so the caller falls
-// through to the fork path.
+// authenticatedUserIDer is implemented by forge clients that identify the
+// authenticated user by a numeric ID (the GitLab client).
+type authenticatedUserIDer interface {
+	GetAuthenticatedUserID(ctx context.Context) (int, error)
+}
+
+// hasWriteAccess checks whether the user can push a branch to the repo and
+// open a change proposal from it. On GitHub it requires the write, maintain or
+// admin role. On GitLab it requires at least Developer access, including
+// access inherited from group membership. Returns false on any error (or on
+// forges with neither check) so the caller falls through to the fork path.
 func hasWriteAccess(ctx context.Context, client forge.Client, owner, repo, user string) bool {
-	ghExt, ok := client.(forge.GitHubExtensions)
+	if ghExt, ok := client.(forge.GitHubExtensions); ok {
+		role, err := ghExt.GetCollaboratorPermission(ctx, owner, repo, user)
+		if err != nil {
+			return false
+		}
+		return role == "write" || role == "maintain" || role == "admin"
+	}
+	idClient, ok := client.(authenticatedUserIDer)
 	if !ok {
 		return false
 	}
-	role, err := ghExt.GetCollaboratorPermission(ctx, owner, repo, user)
+	userID, err := idClient.GetAuthenticatedUserID(ctx)
+	if err != nil || userID <= 0 {
+		return false
+	}
+	level, err := client.GetProjectMemberAccessLevel(ctx, owner, repo, int64(userID))
 	if err != nil {
 		return false
 	}
-	return role == "write" || role == "maintain" || role == "admin"
+	return level >= forge.GitLabAccessLevelDeveloper
 }

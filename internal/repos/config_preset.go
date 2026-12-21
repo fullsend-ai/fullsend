@@ -50,6 +50,9 @@ func (c *presetCache) Load(ctx context.Context, source, hash string) ([]byte, er
 	// intended single-flight behavior) rather than on the cache-wide lock.
 	e.once.Do(func() {
 		e.data, e.err = loadConfigPreset(ctx, source, hash)
+		if e.err == nil {
+			warnPresetLegacyTracker(source, e.data)
+		}
 	})
 	return e.data, e.err
 }
@@ -76,6 +79,13 @@ func validatePresetAsPerRepo(data []byte) error {
 	w, err := config.ParsePerRepoConfigWriter(data)
 	if err != nil {
 		return fmt.Errorf("parsing preset: %w", err)
+	}
+	// A preset or config.base.yaml can be shared by many repositories, and
+	// trace_context has no parent fallback, so a block there would be
+	// silently ignored (ADR 0154). This check runs before Validate, so it
+	// also refuses a block that parses but has invalid fields.
+	if w.TraceContext() != nil {
+		return fmt.Errorf("invalid preset: trace_context belongs to one repository; set it only in that repository's repos.yaml entry")
 	}
 	if err := w.Validate(); err != nil {
 		return fmt.Errorf("invalid preset: %w", err)
@@ -205,7 +215,7 @@ func checkDeclaredBase(ctx context.Context, resolved ResolvedConfig, presetBytes
 		return fmt.Errorf("reading %s: %w", preset.BasePath, err)
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(resolved.Owner, resolved.Repo, existing); err != nil {
 			return err
 		}
 		if bytes.Equal(existing, presetBytes) {
@@ -261,7 +271,7 @@ func checkPresetDrift(ctx context.Context, cfg ResolvedConfig, store *presetCach
 		return
 	}
 	if found {
-		if err := validateExistingBase(existing); err != nil {
+		if err := validateInstalledBase(cfg.Owner, cfg.Repo, existing); err != nil {
 			status.Error = fmt.Sprintf("%s/%s: %v", cfg.Owner, cfg.Repo, err)
 			return
 		}

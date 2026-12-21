@@ -212,6 +212,28 @@ func TestSecretRedactor(t *testing.T) {
 		assert.NotContains(t, result.Sanitized, "MIIEpAIBAAK")
 	})
 
+	t.Run("private key body survives a value mask that ate its marker", func(t *testing.T) {
+		// The END marker is also a json_field value, so its mask eats the
+		// marker and the block never matches; the body is masked anyway.
+		begin := "-----BEGIN RSA" + " PRIVATE KEY-----"
+		end := "-----END RSA" + " PRIVATE KEY-----"
+		input := "note: " + begin + "\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n" + `"token": "` + end + `"`
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "private_key"))
+		assert.True(t, strings.HasPrefix(result.Sanitized, "note: [REDACTED PRIVATE KEY]"), result.Sanitized)
+		assert.NotContains(t, result.Sanitized, "MIIBVQ")
+	})
+
+	t.Run("prose between private key markers is masked", func(t *testing.T) {
+		input := "-----BEGIN RSA" + " PRIVATE KEY-----" +
+			"\nnote this is fine and not a key\n" +
+			"-----END RSA" + " PRIVATE KEY-----"
+		result := r.Scan(input)
+		assert.False(t, result.Safe)
+		assert.Equal(t, "[REDACTED PRIVATE KEY]", result.Sanitized)
+	})
+
 	t.Run("db connection password redacted", func(t *testing.T) {
 		result := r.Scan("postgres://admin:hunter2secret@db:5432/app")
 		assert.False(t, result.Safe)
@@ -259,6 +281,40 @@ func TestSecretRedactor(t *testing.T) {
 		// Passwords below minimum length (4) should not match
 		result := r.Scan("postgres://user:abc@host:5432/db")
 		assert.True(t, result.Safe || !hasFinding(result, "db_connection_password"))
+	})
+
+	// A real password can look like a mask placeholder: the placeholder shape
+	// (4 characters and "...") is 7 bytes, and db_connection_password accepts a
+	// value of 4 or more, so a shape test in the redactor skipped it and left
+	// the password in the output (#5705).
+	t.Run("db password shaped like a mask placeholder redacted", func(t *testing.T) {
+		result := r.Scan("postgres://user:abcd...@host:5432/db")
+		assert.False(t, result.Safe)
+		assert.True(t, hasFinding(result, "db_connection_password"))
+		assert.Equal(t, "postgres://user:***@host:5432/db", result.Sanitized)
+	})
+
+	// Rescanning redacted text with a full Scan re-masks the placeholder: a
+	// seven-byte placeholder is shorter than ten, so mask returns "***". The
+	// text stays redacted; only the informative prefix is lost. Callers that
+	// rescan bytes an earlier pass redacted use scanWholeValueSecrets, which
+	// runs no value pattern and leaves the placeholder alone.
+	t.Run("db password placeholder remasked on a full rescan", func(t *testing.T) {
+		first := r.Scan("postgres://user:hunter2secret@host:5432/db")
+		require.False(t, first.Safe)
+		require.Equal(t, "postgres://user:hunt...@host:5432/db", first.Sanitized)
+
+		second := r.Scan(first.Sanitized)
+		assert.Equal(t, "postgres://user:***@host:5432/db", second.Sanitized,
+			"a placeholder is still redacted, never left as itself")
+		assert.False(t, second.Safe)
+	})
+
+	t.Run("whole-value rescan leaves a placeholder intact", func(t *testing.T) {
+		const redacted = "postgres://user:hunt...@host:5432/db"
+		result := r.scanWholeValueSecrets(redacted)
+		assert.True(t, result.Safe)
+		assert.Empty(t, result.Sanitized, "the earlier redaction must survive a whole-value rescan")
 	})
 
 	t.Run("db password with multiple @ redacted", func(t *testing.T) {

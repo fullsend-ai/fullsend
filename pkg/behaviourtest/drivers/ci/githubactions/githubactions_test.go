@@ -21,6 +21,8 @@ import (
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
 )
 
+var _ ci.AgentArtifactDownloader = (*Driver)(nil)
+
 // instantAfter returns a timer function that fires immediately, allowing
 // poll-loop tests to run without real wall-clock sleeps.
 func instantAfter(_ time.Duration) <-chan time.Time {
@@ -188,6 +190,132 @@ func TestSelectSuccessfulWorkflowRun_SkipsFailed(t *testing.T) {
 	assert.Equal(t, 2, got.ID)
 }
 
+// sameSecondTrigger is a sub-second trigger time for the #9495 tests:
+// created_at has second precision, so a run created in this second
+// reports 21:56:29Z.
+var sameSecondTrigger = time.Date(2026, 11, 14, 21, 56, 29, 400_000_000, time.UTC)
+
+func TestCreatedBefore(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, createdBefore(time.Date(2026, 11, 14, 21, 56, 28, 0, time.UTC), sameSecondTrigger))
+	assert.False(t, createdBefore(time.Date(2026, 11, 14, 21, 56, 29, 0, time.UTC), sameSecondTrigger))
+	assert.False(t, createdBefore(time.Date(2026, 11, 14, 21, 56, 30, 0, time.UTC), sameSecondTrigger))
+}
+
+func TestSelectWorkflowRun_MatchesRunCreatedInTriggerSecond(t *testing.T) {
+	t.Parallel()
+
+	runs := []forge.WorkflowRun{
+		{ID: 1, Status: "completed", Conclusion: "success", Event: "issues", CreatedAt: "2026-11-14T21:56:28Z"},
+		{ID: 2, Status: "completed", Conclusion: "success", Event: "issues", CreatedAt: "2026-11-14T21:56:29Z"},
+	}
+	got := selectWorkflowRun(runs, sameSecondTrigger, "issues")
+	require.NotNil(t, got)
+	assert.Equal(t, 2, got.ID)
+
+	got = selectSuccessfulWorkflowRun(runs, sameSecondTrigger, "issues")
+	require.NotNil(t, got)
+	assert.Equal(t, 2, got.ID)
+
+	assert.Nil(t, selectWorkflowRun(runs[:1], sameSecondTrigger, "issues"), "a run from an earlier second is still rejected")
+}
+
+func TestSelectCompletedSuccessRun_MatchesRunCreatedInTriggerSecond(t *testing.T) {
+	t.Parallel()
+
+	runs := []forge.WorkflowRun{
+		{ID: 1, Name: agentWorkflowName, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:28Z"},
+		{ID: 2, Name: agentWorkflowName, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:29Z"},
+	}
+	got := selectCompletedSuccessRun(runs, sameSecondTrigger)
+	require.NotNil(t, got)
+	assert.Equal(t, 2, got.ID)
+
+	got = selectCompletedSuccessRunByName(runs, sameSecondTrigger, agentWorkflowName)
+	require.NotNil(t, got)
+	assert.Equal(t, 2, got.ID)
+
+	assert.Nil(t, selectCompletedSuccessRun(runs[:1], sameSecondTrigger))
+	assert.Nil(t, selectCompletedSuccessRunByName(runs[:1], sameSecondTrigger, agentWorkflowName))
+}
+
+func TestArtifactSelectors_MatchArtifactCreatedInTriggerSecond(t *testing.T) {
+	t.Parallel()
+
+	arts := []forge.RepositoryArtifact{
+		{ID: 1, Name: "fullsend-triage", WorkflowRunID: 10, CreatedAt: "2026-11-14T21:56:28Z"},
+		{ID: 2, Name: "fullsend-triage", WorkflowRunID: 20, CreatedAt: "2026-11-14T21:56:29Z"},
+	}
+
+	got := selectRepositoryArtifactAfter(arts, "fullsend-triage", sameSecondTrigger)
+	require.NotNil(t, got)
+	assert.Equal(t, 2, got.ID)
+	assert.Nil(t, selectRepositoryArtifactAfter(arts[:1], "fullsend-triage", sameSecondTrigger))
+
+	matching := repositoryArtifactsAfter(arts, sameSecondTrigger, func(name string) bool { return name == "fullsend-triage" })
+	require.Len(t, matching, 1)
+	assert.Equal(t, 2, matching[0].ID)
+
+	diag := formatArtifactDiagnostics(arts, "fullsend-triage", sameSecondTrigger)
+	assert.Contains(t, diag, "artifact 1: run=10 created_at=2026-11-14T21:56:28Z (rejected: created before trigger time")
+	assert.Contains(t, diag, "artifact 2: run=20 created_at=2026-11-14T21:56:29Z (eligible by trigger time")
+}
+
+func TestListHarnessRunsAfter_IncludesRunCreatedInTriggerSecond(t *testing.T) {
+	t.Parallel()
+
+	client := forge.NewFakeClient()
+	client.WorkflowRunsList = map[string][]forge.WorkflowRun{
+		"org/repo/" + harnessWorkflowFile: {
+			{ID: 3, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:30Z"},
+			{ID: 2, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:29Z"},
+			{ID: 1, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:28Z"},
+		},
+	}
+	d := newTestDriver(client)
+
+	ids := func(runs []forge.WorkflowRun) []int {
+		var out []int
+		for _, r := range runs {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+
+	runs, err := d.listHarnessRunsAfter(context.Background(), "org", "repo", sameSecondTrigger)
+	require.NoError(t, err)
+	assert.Equal(t, []int{3, 2}, ids(runs))
+
+	runs, err = d.listHarnessRunsAfterPaginated(context.Background(), "org", "repo", sameSecondTrigger)
+	require.NoError(t, err)
+	assert.Equal(t, []int{3, 2}, ids(runs))
+}
+
+func TestAssertNoWorkflow_KeepsExactTriggerTime(t *testing.T) {
+	t.Parallel()
+
+	// AssertNoWorkflow is a negative check with no filter beyond the
+	// workflow file, so it keeps the exact trigger time (#9495): a run
+	// reported in the trigger's own second reads as before the trigger.
+	client := forge.NewFakeClient()
+	client.WorkflowRunsList = map[string][]forge.WorkflowRun{
+		"org/repo/test.yaml": {
+			{ID: 2, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:29Z"},
+			{ID: 1, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:28Z"},
+		},
+	}
+	d := newTestDriver(client)
+	require.NoError(t, d.AssertNoWorkflow(context.Background(), "org", "repo", "test.yaml", sameSecondTrigger))
+
+	client.WorkflowRunsList["org/repo/test.yaml"] = append(
+		[]forge.WorkflowRun{{ID: 3, Status: "completed", Conclusion: "success", CreatedAt: "2026-11-14T21:56:30Z"}},
+		client.WorkflowRunsList["org/repo/test.yaml"]...)
+	err := d.AssertNoWorkflow(context.Background(), "org", "repo", "test.yaml", sameSecondTrigger)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unexpected workflow run 3")
+}
+
 func TestExtractArtifactZip_RejectsCorruptZip(t *testing.T) {
 	t.Parallel()
 
@@ -276,6 +404,31 @@ func TestNewestRepositoryArtifactCreatedAt(t *testing.T) {
 		{CreatedAt: "2026-01-02T00:00:00Z"},
 	}
 	assert.Equal(t, "2026-01-02T00:00:00Z", newestRepositoryArtifactCreatedAt(arts))
+}
+
+func TestAgentArtifactNameMatchesLogicalAgent(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		actual    string
+		requested string
+		want      bool
+	}{
+		{name: "legacy exact name", actual: "fullsend-ci-retry", requested: "fullsend-ci-retry", want: true},
+		{name: "readable matrix name", actual: "fullsend-ci-retry.matrix-12", requested: "fullsend-ci-retry", want: true},
+		{name: "numeric sibling is not a suffix", actual: "fullsend-ci-retry-1", requested: "fullsend-ci-retry", want: false},
+		{name: "prefix lookalike", actual: "fullsend-ci-retry-helper", requested: "fullsend-ci-retry", want: false},
+		{name: "different agent matrix name", actual: "fullsend-ci-retry-1.matrix-0", requested: "fullsend-ci-retry", want: false},
+		{name: "malformed matrix index", actual: "fullsend-ci-retry.matrix-x", requested: "fullsend-ci-retry", want: false},
+		{name: "invalid agent cannot alias a matrix name", actual: "fullsend-ci-retry.matrix-0", requested: "fullsend-ci-retry.matrix-0", want: false},
+		{name: "invalid requested agent does not match matrix suffix", actual: "fullsend-ci-retry.matrix-0.matrix-1", requested: "fullsend-ci-retry.matrix-0", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, agentArtifactNameMatches(tt.actual, tt.requested))
+		})
+	}
 }
 
 func TestCountHarnessDispatches_NoRuns(t *testing.T) {
@@ -440,18 +593,16 @@ func TestCountHarnessDispatches_APIError(t *testing.T) {
 	assert.Contains(t, err.Error(), "API error")
 }
 
-func TestCountHarnessDispatches_FractionalSecondBoundaryExcludesSameSecondRun(t *testing.T) {
+func TestCountHarnessDispatches_FractionalSecondBoundaryIncludesSameSecondRun(t *testing.T) {
 	t.Parallel()
 
-	// Regression (#7957 review): forge-reported CreatedAt timestamps have
-	// second precision, but an unnormalized trigger boundary (e.g. a bare
-	// time.Now()) carries a fractional component. A run created in the
-	// same wall-clock second as the boundary can therefore parse as
-	// earlier than it and be excluded — this is exactly why callers (see
-	// steps.whenIssueLabeled) must truncate the boundary to second
-	// precision before calling CountHarnessDispatches. This test pins
-	// both halves of that contract: the untruncated boundary excludes the
-	// same-second run, and the truncated boundary includes it.
+	// Regression (#7957 review, #9495): forge-reported CreatedAt
+	// timestamps have second precision, but an unnormalized trigger
+	// boundary (e.g. a bare time.Now()) carries a fractional component.
+	// A run created in the same wall-clock second as the boundary would
+	// parse as earlier than it, so the driver truncates the boundary
+	// itself (createdBefore). Both an untruncated and an
+	// already-truncated boundary must include the same-second run.
 	runCreatedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	fractionalAfter := runCreatedAt.Add(500 * time.Millisecond)
 	client := forge.NewFakeClient()
@@ -467,11 +618,11 @@ func TestCountHarnessDispatches_FractionalSecondBoundaryExcludesSameSecondRun(t 
 	d := newTestDriver(client)
 	count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", fractionalAfter)
 	require.NoError(t, err)
-	assert.Equal(t, 0, count, "an unnormalized fractional-second boundary excludes a same-second run")
+	assert.Equal(t, 1, count, "an unnormalized fractional-second boundary includes a same-second run")
 
 	count, err = d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", fractionalAfter.Truncate(time.Second))
 	require.NoError(t, err)
-	assert.Equal(t, 1, count, "truncating the boundary to forge timestamp precision includes the same-second run")
+	assert.Equal(t, 1, count, "a boundary already truncated to forge timestamp precision includes the same-second run")
 }
 
 func TestWaitForHarnessAgentRound_SelectsEarliestEligibleRun(t *testing.T) {
@@ -539,6 +690,36 @@ type truncatingListWorkflowRunsClient struct {
 
 func (c *truncatingListWorkflowRunsClient) ListWorkflowRuns(_ context.Context, _, _, _ string) ([]forge.WorkflowRun, error) {
 	return append([]forge.WorkflowRun(nil), c.truncated...), nil
+}
+
+func TestHarnessDispatchAssertions_IncludeRunsBeyondFirstPage(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	fake := forge.NewFakeClient()
+	var runs []forge.WorkflowRun
+	for id := range 11 {
+		runs = append(runs, forge.WorkflowRun{
+			ID: id + 1, Status: "completed", Conclusion: "success",
+			CreatedAt: after.Add(time.Duration(id+1) * time.Minute).Format(time.RFC3339),
+		})
+	}
+	fake.WorkflowRunsList = map[string][]forge.WorkflowRun{"org/repo/fullsend.yaml": runs}
+	fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+		1: {{ID: 1, Name: "dispatch / Harness run (fix)", Status: "completed", Conclusion: "success"}},
+	}
+	d := newTestDriver(&truncatingListWorkflowRunsClient{FakeClient: fake, truncated: runs[1:]})
+
+	t.Run("exact count", func(t *testing.T) {
+		count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "fix", after)
+		require.NoError(t, err)
+		assert.Equal(t, 1, count, "newer unrelated runs must not hide a dispatch")
+	})
+	t.Run("negative assertion", func(t *testing.T) {
+		err := d.AssertNoHarnessAgentArtifact(context.Background(), "org", "repo", "fix", after)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "workflow run 1")
+	})
 }
 
 // TestWaitForHarnessAgentRound_SelectsEarliestEligibleRunBeyondTruncatedPage
@@ -1107,6 +1288,15 @@ func TestWaitForHarnessAgent_FromRepositoryArtifact(t *testing.T) {
 				CreatedAt:     "2026-01-02T00:00:00Z",
 				WorkflowRunID: 99,
 			},
+			{
+				ID:            11,
+				Name:          "fullsend-issue-ping.matrix-1",
+				CreatedAt:     "2026-01-02T00:00:00Z",
+				WorkflowRunID: 99,
+			},
+			// This used to look like a numeric suffix for issue-ping, but
+			// it is the exact legacy name of a different agent.
+			{ID: 12, Name: "fullsend-issue-ping-1", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 88},
 		},
 	}
 	client.WorkflowRuns = map[string]*forge.WorkflowRun{
@@ -1120,6 +1310,370 @@ func TestWaitForHarnessAgent_FromRepositoryArtifact(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, run)
 	assert.Equal(t, 99, run.ID)
+}
+
+func TestDownloadAgentArtifactsFromRunDownloadsEveryMatchingMatrixArtifact(t *testing.T) {
+	t.Parallel()
+
+	zipData := func(t *testing.T, content string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("result.txt")
+		require.NoError(t, err)
+		_, err = w.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		return buf.Bytes()
+	}
+	first := "fullsend-ci-retry"
+	second := "fullsend-ci-retry.matrix-1"
+	other := "fullsend-ci-retry-1"
+	client := forge.NewFakeClient()
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{
+		42: {
+			{ID: 1, Name: first},
+			{ID: 2, Name: second},
+			{ID: 3, Name: other},
+		},
+	}
+	client.WorkflowArtifactContents = map[int][]byte{
+		1: zipData(t, "first"),
+		2: zipData(t, "second"),
+		3: zipData(t, "numeric sibling"),
+	}
+
+	dest := t.TempDir()
+	err := ci.DownloadAgentArtifactsFromRun(context.Background(), New(client, ""), "org", "repo", 42, "ci-retry", dest)
+	require.NoError(t, err)
+	for name, want := range map[string]string{first: "first", second: "second"} {
+		got, err := os.ReadFile(filepath.Join(dest, name, "result.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+	_, err = os.Stat(filepath.Join(dest, other))
+	assert.True(t, os.IsNotExist(err), "numeric sibling artifact must not be downloaded")
+}
+
+func TestDownloadNamedArtifactFromRunMatchesExactName(t *testing.T) {
+	t.Parallel()
+
+	zipData := func(t *testing.T, content string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("result.txt")
+		require.NoError(t, err)
+		_, err = w.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		return buf.Bytes()
+	}
+	client := forge.NewFakeClient()
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{
+		42: {
+			{ID: 1, Name: "fullsend-review"},
+			{ID: 2, Name: "fullsend-review.matrix-1"},
+		},
+	}
+	client.WorkflowArtifactContents = map[int][]byte{
+		1: zipData(t, "base"),
+		2: zipData(t, "matrix sibling"),
+	}
+	dest := t.TempDir()
+	err := New(client, "").DownloadNamedArtifactFromRun(context.Background(), "org", "repo", 42, "fullsend-review", dest)
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(dest, "fullsend-review", "result.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "base", string(got))
+	assert.NoFileExists(t, filepath.Join(dest, "fullsend-review.matrix-1"))
+}
+
+func TestDownloadNamedArtifactFromRunErrorsWhenNotFound(t *testing.T) {
+	t.Parallel()
+
+	client := forge.NewFakeClient()
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{
+		42: {{ID: 1, Name: "fullsend-ci-retry-1"}},
+	}
+	err := New(client, "").DownloadNamedArtifactFromRun(context.Background(), "org", "repo", 42, "fullsend-ci-retry", t.TempDir())
+	require.ErrorContains(t, err, `artifact "fullsend-ci-retry" not found on workflow run 42`)
+}
+
+func TestDownloadAgentArtifactsAfterDownloadsEveryMatchingMatrixArtifact(t *testing.T) {
+	t.Parallel()
+
+	zipData := func(t *testing.T, content string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("result.txt")
+		require.NoError(t, err)
+		_, err = w.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		return buf.Bytes()
+	}
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first := "fullsend-ci-retry"
+	second := "fullsend-ci-retry.matrix-1"
+	client := forge.NewFakeClient()
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{
+		"run-42": {ID: 42, Status: "completed", Conclusion: "success"},
+	}
+	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
+		"org/repo": {
+			{ID: 1, Name: first, CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42},
+			{ID: 2, Name: second, CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42},
+			{ID: 3, Name: "fullsend-ci-retry-1", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42},
+		},
+	}
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{
+		42: {
+			{ID: 1, Name: first},
+			{ID: 2, Name: second},
+			{ID: 3, Name: "fullsend-ci-retry-1"},
+		},
+	}
+	client.WorkflowArtifactContents = map[int][]byte{
+		1: zipData(t, "first"),
+		2: zipData(t, "second"),
+		3: zipData(t, "numeric sibling"),
+	}
+	dest := t.TempDir()
+	err := newTestDriver(client).DownloadAgentArtifactsAfter(context.Background(), "org", "repo", "ci-retry", after, dest)
+	require.NoError(t, err)
+	for name, want := range map[string]string{first: "first", second: "second"} {
+		got, err := os.ReadFile(filepath.Join(dest, name, "result.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+	assert.NoFileExists(t, filepath.Join(dest, "fullsend-ci-retry-1"))
+}
+
+func TestDownloadAgentArtifactsAfterUsesOnlyNewestWorkflowRun(t *testing.T) {
+	t.Parallel()
+
+	zipData := func(t *testing.T, content string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("result.txt")
+		require.NoError(t, err)
+		_, err = w.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		return buf.Bytes()
+	}
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := forge.NewFakeClient()
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{
+		"run-101": {ID: 101, Status: "completed", Conclusion: "success"},
+		"run-102": {ID: 102, Status: "completed", Conclusion: "success"},
+	}
+	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
+		"org/repo": {
+			// The latest run appears first, as it does in the repository
+			// artifact listing. Older artifacts use the same names and have
+			// no downloadable contents; the driver must never fetch them.
+			{ID: 3, Name: "fullsend-ci-retry", CreatedAt: "2026-01-03T00:00:00Z", WorkflowRunID: 102},
+			{ID: 4, Name: "fullsend-ci-retry.matrix-1", CreatedAt: "2026-01-03T00:00:00Z", WorkflowRunID: 102},
+			{ID: 1, Name: "fullsend-ci-retry", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 101},
+			{ID: 2, Name: "fullsend-ci-retry.matrix-1", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 101},
+		},
+	}
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{
+		102: {
+			{ID: 3, Name: "fullsend-ci-retry"},
+			{ID: 4, Name: "fullsend-ci-retry.matrix-1"},
+		},
+		101: {
+			{ID: 1, Name: "fullsend-ci-retry"},
+			{ID: 2, Name: "fullsend-ci-retry.matrix-1"},
+		},
+	}
+	client.WorkflowArtifactContents = map[int][]byte{
+		3: zipData(t, "newest first job"),
+		4: zipData(t, "newest second job"),
+	}
+	dest := t.TempDir()
+	err := newTestDriver(client).DownloadAgentArtifactsAfter(context.Background(), "org", "repo", "ci-retry", after, dest)
+	require.NoError(t, err)
+	for name, want := range map[string]string{
+		"fullsend-ci-retry":          "newest first job",
+		"fullsend-ci-retry.matrix-1": "newest second job",
+	} {
+		got, err := os.ReadFile(filepath.Join(dest, name, "result.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+}
+
+func TestDownloadAgentArtifactsAfterDownloadsRunArtifactsBeyondRepositoryListing(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("result.txt")
+	require.NoError(t, err)
+	_, err = w.Write([]byte("result"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := forge.NewFakeClient()
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{
+		"run-42": {ID: 42, Status: "completed", Conclusion: "success"},
+	}
+	// The repository listing only surfaces one artifact of the run; the
+	// run's own (paginated) listing holds more than one page of them.
+	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
+		"org/repo": {
+			{ID: 1, Name: "fullsend-ci-retry", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42},
+		},
+	}
+	const total = 120
+	runArtifacts := []forge.WorkflowArtifact{{ID: 1, Name: "fullsend-ci-retry"}}
+	client.WorkflowArtifactContents = map[int][]byte{1: buf.Bytes()}
+	for i := 1; i < total; i++ {
+		runArtifacts = append(runArtifacts, forge.WorkflowArtifact{ID: i + 1, Name: fmt.Sprintf("fullsend-ci-retry.matrix-%d", i)})
+		client.WorkflowArtifactContents[i+1] = buf.Bytes()
+	}
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{42: runArtifacts}
+
+	dest := t.TempDir()
+	require.NoError(t, newTestDriver(client).DownloadAgentArtifactsAfter(context.Background(), "org", "repo", "ci-retry", after, dest))
+	entries, err := os.ReadDir(dest)
+	require.NoError(t, err)
+	assert.Len(t, entries, total)
+}
+
+func TestDownloadAgentArtifactsAfterWaitsForRunToComplete(t *testing.T) {
+	t.Parallel()
+
+	zipData := func(t *testing.T, content string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create("result.txt")
+		require.NoError(t, err)
+		_, err = w.Write([]byte(content))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+		return buf.Bytes()
+	}
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first := "fullsend-ci-retry"
+	second := "fullsend-ci-retry.matrix-1"
+	client := forge.NewFakeClient()
+	run := &forge.WorkflowRun{ID: 42, Status: "in_progress"}
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{"run-42": run}
+	// Only the fastest matrix job has uploaded while the run is in progress.
+	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
+		"org/repo": {{ID: 1, Name: first, CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42}},
+	}
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{42: {{ID: 1, Name: first}}}
+	client.WorkflowArtifactContents = map[int][]byte{
+		1: zipData(t, "first"),
+		2: zipData(t, "second"),
+	}
+	polls := 0
+	d := &Driver{
+		Client: client,
+		afterFunc: func(_ time.Duration) <-chan time.Time {
+			polls++
+			if polls == 2 {
+				// The sibling uploads and the run finishes between polls.
+				client.WorkflowRunArtifacts[42] = append(client.WorkflowRunArtifacts[42], forge.WorkflowArtifact{ID: 2, Name: second})
+				run.Status = "completed"
+				run.Conclusion = "success"
+			}
+			return instantAfter(0)
+		},
+	}
+
+	dest := t.TempDir()
+	require.NoError(t, d.DownloadAgentArtifactsAfter(context.Background(), "org", "repo", "ci-retry", after, dest))
+	assert.GreaterOrEqual(t, polls, 2, "driver should poll until the run completes")
+	for name, want := range map[string]string{first: "first", second: "second"} {
+		got, err := os.ReadFile(filepath.Join(dest, name, "result.txt"))
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+}
+
+// sleepyAfter returns a timer function that sleeps briefly in real time, so a
+// short wall-clock deadline expires after a handful of polls.
+func sleepyAfter(_ time.Duration) <-chan time.Time {
+	time.Sleep(2 * time.Millisecond)
+	return instantAfter(0)
+}
+
+func TestWaitForRunCompletedTimesOutWhileRunInProgress(t *testing.T) {
+	t.Parallel()
+
+	client := forge.NewFakeClient()
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{"run-42": {ID: 42, Status: "in_progress"}}
+	d := &Driver{Client: client, afterFunc: sleepyAfter}
+
+	err := d.waitForRunCompleted(context.Background(), "org", "repo", 42, time.Now().Add(20*time.Millisecond))
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "workflow run 42 did not complete")
+	assert.ErrorContains(t, err, "in_progress")
+}
+
+func TestWaitForRunCompletedReturnsLastLookupError(t *testing.T) {
+	t.Parallel()
+
+	client := forge.NewFakeClient()
+	client.Errors = map[string]error{"GetWorkflowRun": errRateLimited}
+	d := &Driver{Client: client, afterFunc: sleepyAfter}
+
+	err := d.waitForRunCompleted(context.Background(), "org", "repo", 42, time.Now().Add(20*time.Millisecond))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errRateLimited)
+}
+
+func TestDownloadAgentArtifactsAfterFailsWhenRunNeverCompletes(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := forge.NewFakeClient()
+	client.WorkflowRuns = map[string]*forge.WorkflowRun{"run-42": {ID: 42, Status: "in_progress"}}
+	client.RepositoryArtifacts = map[string][]forge.RepositoryArtifact{
+		"org/repo": {{ID: 1, Name: "fullsend-ci-retry", CreatedAt: "2026-01-02T00:00:00Z", WorkflowRunID: 42}},
+	}
+	client.WorkflowRunArtifacts = map[int][]forge.WorkflowArtifact{42: {{ID: 1, Name: "fullsend-ci-retry"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	polls := 0
+	d := &Driver{
+		Client: client,
+		afterFunc: func(_ time.Duration) <-chan time.Time {
+			polls++
+			if polls >= 3 {
+				cancel()                    // stands in for the wait deadline; the run never completes
+				return make(chan time.Time) // block so ctx.Done() wins
+			}
+			return instantAfter(0)
+		},
+	}
+
+	dest := t.TempDir()
+	err := d.DownloadAgentArtifactsAfter(ctx, "org", "repo", "ci-retry", after, dest)
+	require.Error(t, err)
+	entries, readErr := os.ReadDir(dest)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries, "no partial artifact set should be downloaded")
+}
+
+func TestDownloadNamedArtifactAfterReturnsListingError(t *testing.T) {
+	t.Parallel()
+
+	client := forge.NewFakeClient()
+	client.Errors = map[string]error{"ListRepositoryArtifacts": errors.New("list failed")}
+	err := newTestDriver(client).DownloadNamedArtifactAfter(context.Background(), "org", "repo", "fullsend-ci-retry", time.Now(), t.TempDir())
+	require.ErrorContains(t, err, "list failed")
 }
 
 func TestWaitForHarnessAgent_FailFastOnFailure(t *testing.T) {
@@ -1351,7 +1905,7 @@ func TestHarnessPollOnce_SkippedBuiltinJobDoesNotTriggerFailFast(t *testing.T) {
 
 	d := newTestDriver(client)
 	var artifactErrs, runsErrs, lookupErrs pollErrors
-	run, done, err := d.harnessPollOnce(context.Background(), time.Minute, "org", "repo", "fix", after, &artifactErrs, &runsErrs, &lookupErrs)
+	run, done, err := d.harnessPollOnce(context.Background(), time.Minute, "org", "repo", "fix", after, &artifactErrs, &runsErrs, &lookupErrs, nil)
 	require.NoError(t, err)
 	assert.False(t, done, "a skipped built-in job must not fail-fast on a sibling job's failure")
 	assert.Nil(t, run)
@@ -2490,7 +3044,7 @@ func TestSettleHarnessDispatchCount_SuccessfulBuiltinMatrixUnresolvedPending(t *
 	}
 
 	d := &Driver{Client: fake}
-	count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "triage", after)
+	count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "triage", after, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 0, count, "a successful built-in match must not be counted while the custom matrix remains unresolved")
 	assert.Equal(t, 1, pending, "the run must be classified as pending until the real matrix job appears")
@@ -3149,6 +3703,75 @@ func TestWaitForWorkflow_Success(t *testing.T) {
 	assert.Equal(t, 10, run.ID)
 }
 
+// flakyRunsClient fails every failEvery-th ListWorkflowRuns call with
+// err and returns no runs otherwise.
+type flakyRunsClient struct {
+	*forge.FakeClient
+	mu        sync.Mutex
+	calls     int
+	failEvery int
+	err       error
+}
+
+func (c *flakyRunsClient) ListWorkflowRuns(_ context.Context, _, _, _ string) ([]forge.WorkflowRun, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.failEvery > 0 && c.calls%c.failEvery == 0 {
+		return nil, c.err
+	}
+	return nil, nil
+}
+
+func TestWaitForWorkflow_NotDispatchedWrapsSentinel(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := &Driver{Client: forge.NewFakeClient(), afterFunc: instantAfter, nowFunc: steppingClock(start, time.Minute)}
+	_, err := d.WaitForWorkflow(context.Background(), "org", "repo", "fullsend.yaml", start, "issues")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ci.ErrWorkflowNotDispatched)
+	wrapped := fmt.Errorf("waiting for issue-open workflow: %w", err)
+	assert.ErrorIs(t, wrapped, ci.ErrWorkflowNotDispatched, "callers detect the timeout through their own wraps")
+	// Every poll succeeded, so the message is the bare timeout text.
+	assert.Equal(t, "workflow fullsend.yaml (issues) was not dispatched", err.Error())
+	// The error carries what was waited for, so diagnostics can look for
+	// exactly that run.
+	var nd *ci.NotDispatchedError
+	require.ErrorAs(t, wrapped, &nd)
+	assert.Equal(t, "fullsend.yaml", nd.WorkflowFile)
+	assert.Equal(t, "issues", nd.Event)
+}
+
+func TestWaitForWorkflow_NotDispatchedNoEvent(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	d := &Driver{Client: forge.NewFakeClient(), afterFunc: instantAfter, nowFunc: steppingClock(start, time.Minute)}
+	_, err := d.WaitForWorkflow(context.Background(), "org", "repo", "fullsend.yaml", start, "")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ci.ErrWorkflowNotDispatched)
+	assert.Equal(t, "workflow fullsend.yaml was not dispatched", err.Error())
+}
+
+func TestWaitForWorkflow_NotDispatchedReportsPollErrors(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := &flakyRunsClient{FakeClient: forge.NewFakeClient(), failEvery: 2, err: errRateLimited}
+	d := &Driver{Client: client, afterFunc: instantAfter, nowFunc: steppingClock(start, time.Minute)}
+	_, err := d.WaitForWorkflow(context.Background(), "org", "repo", "fullsend.yaml", start, "issues")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ci.ErrWorkflowNotDispatched)
+
+	client.mu.Lock()
+	calls := client.calls
+	client.mu.Unlock()
+	require.GreaterOrEqual(t, calls, 2, "the wait must poll more than once")
+	assert.Contains(t, err.Error(), "workflow fullsend.yaml (issues) was not dispatched (failed on ")
+	assert.Contains(t, err.Error(), fmt.Sprintf("failed on %d of %d polls during the wait; last: %v", calls/2, calls, errRateLimited))
+}
+
 func TestFindCompletedWorkflowRun_PollsWithTimerAfter(t *testing.T) {
 	t.Parallel()
 
@@ -3321,12 +3944,14 @@ func assertAllPollsFailed(t *testing.T, msg, prefix string) {
 	assert.NotEqual(t, "0", m[1], "the wait should have polled at least once")
 }
 
-// TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix covers the #6647
+// TestHarnessTimeoutDiagnostics_ReportsUnexpandedMatrix covers the #6647
 // attempt-2 shape: the Harness dispatch job produced an empty matrix, so
 // the only run after the trigger time concluded "success" with the
 // harness matrix job skipped under its unexpanded name and no artifact
-// was ever uploaded.
-func TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix(t *testing.T) {
+// was ever uploaded. WaitForHarnessAgent now ends early on this shape
+// (settledEmptyMatrix, #10485; see empty_matrix_wait_test.go), so the
+// timeout diagnostics are checked directly.
+func TestHarnessTimeoutDiagnostics_ReportsUnexpandedMatrix(t *testing.T) {
 	t.Parallel()
 
 	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -3347,9 +3972,7 @@ func TestWaitForHarnessAgent_TimeoutReportsUnexpandedMatrix(t *testing.T) {
 	}
 
 	d := newTimeoutTestDriver(client)
-	_, err := d.WaitForHarnessAgent(context.Background(), "org", "repo", "local-ping", after)
-	require.Error(t, err)
-	msg := err.Error()
+	msg := d.harnessTimeoutDiagnostics(context.Background(), "org", "repo", "local-ping", after, pollErrors{}, pollErrors{}, pollErrors{})
 	assert.Contains(t, msg, "run 300: status=completed conclusion=success")
 	assert.Contains(t, msg, `harness matrix not expanded (job "dispatch / Harness run (${{ matrix.agent }})" conclusion=skipped): the "dispatch / Harness dispatch" job succeeded with an empty matrix`)
 	assert.Contains(t, msg, "no repository artifacts listed")
@@ -3885,12 +4508,16 @@ func TestFormatArtifactDiagnostics(t *testing.T) {
 		{ID: 11, Name: "fullsend-agent", CreatedAt: "not-a-time", WorkflowRunID: 100},
 		{ID: 12, Name: "fullsend-agent", CreatedAt: "2026-01-01T12:00:30Z", WorkflowRunID: 101},
 		{ID: 13, Name: "fullsend-other", CreatedAt: "2026-01-01T12:00:30Z", WorkflowRunID: 101},
+		{ID: 14, Name: "fullsend-agent.matrix-0", CreatedAt: "2026-01-01T12:00:30Z", WorkflowRunID: 102},
+		{ID: 15, Name: "fullsend-agent-1", CreatedAt: "2026-01-01T12:00:30Z", WorkflowRunID: 103},
 	}, "fullsend-agent", after)
-	assert.Contains(t, classified, `artifact "fullsend-agent" listed 3 time(s):`)
+	assert.Contains(t, classified, `artifact "fullsend-agent" listed 4 time(s):`)
 	assert.Contains(t, classified, "artifact 10: run=99 created_at=2026-01-01T11:59:59Z (rejected: created before trigger time 2026-01-01T12:00:00Z)")
 	assert.Contains(t, classified, "artifact 11: run=100 created_at=not-a-time (rejected: unparseable created_at)")
 	assert.Contains(t, classified, "artifact 12: run=101 created_at=2026-01-01T12:00:30Z (eligible by trigger time; not explained by the listing")
 	assert.NotContains(t, classified, "artifact 13")
+	assert.Contains(t, classified, "artifact 14: run=102")
+	assert.NotContains(t, classified, "artifact 15")
 }
 
 // TestWaitForHarnessAgent_SkipsPollBelowMinimumBudget drives the clock so

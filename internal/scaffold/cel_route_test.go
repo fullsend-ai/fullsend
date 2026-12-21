@@ -1,9 +1,13 @@
 package scaffold
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +33,9 @@ func runRouteStep(t *testing.T, stepName string, env, files map[string]string) r
 		path := filepath.Join(dir, rel)
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+		if rel == "bin/gh" {
+			require.NoError(t, os.Chmod(path, 0o755))
+		}
 	}
 	outPath := filepath.Join(t.TempDir(), "output")
 	summaryPath := filepath.Join(t.TempDir(), "summary")
@@ -38,7 +45,7 @@ func runRouteStep(t *testing.T, stepName string, env, files map[string]string) r
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Dir = dir
 	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
+		"PATH=" + filepath.Join(dir, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"GITHUB_OUTPUT=" + outPath,
 		"GITHUB_STEP_SUMMARY=" + summaryPath,
 	}
@@ -79,6 +86,91 @@ func requireYQ(t *testing.T) {
 	}
 }
 
+func TestDetermineStageQueueAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	for stage, labels := range map[string][]string{
+		"triage": {"ready-for-triage", "fs:triage:ready"},
+		"code":   {"ready-to-code", "fs:code:ready"},
+		"review": {"ready-for-review", "fs:review:ready"},
+	} {
+		for _, label := range labels {
+			for _, tc := range []struct {
+				name, sender, role, isPR string
+			}{
+				{"writer", "writer", "write", "false"},
+				{"triager", "triager", "triage", "false"},
+				{"reader", "reader", "read", "false"},
+				{"bot", "handoff[bot]", "read", "false"},
+				{"PR", "reader", "read", "true"},
+			} {
+				t.Run(label+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "issues", "EVENT_ACTION": "labeled",
+						"TRIGGERING_LABEL": label, "EVENT_SENDER_LOGIN": tc.sender,
+						"ISSUE_IS_PR": tc.isPR, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if stage == "triage" || (stage == "code" && (tc.role == "write" || tc.name == "bot")) || (stage == "review" && tc.isPR == "true") {
+						want = stage
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+}
+
+func TestDetermineStageFixControlAliasAuthorization(t *testing.T) {
+	requireBash4(t)
+	for _, optIn := range []string{"fullsend-fix", "fs:fix:opt-in"} {
+		for _, stop := range []string{"", "fullsend-no-fix", "fs:fix:no-fix"} {
+			for _, tc := range []struct {
+				name, author, role, head string
+				allowed                  bool
+			}{
+				{"human writer", "writer", "write", "acme/widgets", true},
+				{"human triager", "triager", "triage", "acme/widgets", false},
+				{"human reader", "reader", "read", "acme/widgets", false},
+				{"bot", "coder[bot]", "read", "acme/widgets", true},
+				{"fork", "writer", "write", "fork/widgets", false},
+				{"unknown origin", "writer", "write", "", false},
+			} {
+				t.Run(optIn+"/"+stop+"/"+tc.name, func(t *testing.T) {
+					env := map[string]string{
+						"EVENT_NAME": "pull_request_review", "EVENT_ACTION": "submitted",
+						"REVIEW_STATE": "changes_requested", "REVIEW_USER_LOGIN": "fullsend-ai-review[bot]",
+						"ORG_NAME": "acme", "PR_USER_LOGIN": tc.author,
+						"PR_HEAD_REPO": tc.head, "PR_BASE_REPO": "acme/widgets",
+						"PR_LABELS": optIn + "," + stop, "GITHUB_REPOSITORY": "acme/widgets",
+					}
+					want := ""
+					if tc.allowed && stop == "" {
+						want = "fix"
+					}
+					stub := "#!/usr/bin/env bash\nprintf '%s\\n' " + tc.role + "\n"
+					got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": stub})
+					assert.Equal(t, want, got.outputs["stage"])
+				})
+			}
+		}
+	}
+	for _, stop := range []string{"fullsend-no-fix", "fs:fix:no-fix"} {
+		t.Run("human manual/"+stop, func(t *testing.T) {
+			env := map[string]string{
+				"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
+				"COMMENT_BODY": "/fs-fix", "COMMENT_USER_TYPE": "User",
+				"COMMENT_USER_LOGIN": "writer", "ISSUE_IS_PR": "true",
+				"ISSUE_LABELS": stop, "GITHUB_REPOSITORY": "acme/widgets",
+			}
+			got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": "#!/usr/bin/env bash\nprintf '%s\\n' write\n"})
+			assert.Equal(t, "fix", got.outputs["stage"])
+		})
+	}
+}
+
 // Events the bash router decides without calling the GitHub API.
 var (
 	celRouteReviewLabel = map[string]string{
@@ -91,7 +183,17 @@ var (
 	}
 	celRouteClosed = map[string]string{
 		"EVENT_NAME": "pull_request_target", "EVENT_ACTION": "closed",
-		"PR_USER_LOGIN": "someone",
+		"PR_USER_LOGIN": "someone", "EVENT_SENDER_LOGIN": "",
+	}
+	celRouteSameRepoClosed = map[string]string{
+		"EVENT_NAME": "pull_request", "EVENT_ACTION": "closed",
+		"PR_USER_LOGIN": "someone", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+		"EVENT_SENDER_LOGIN": "",
+	}
+	celRouteSameRepoLabel = map[string]string{
+		"EVENT_NAME": "pull_request", "EVENT_ACTION": "labeled",
+		"TRIGGERING_LABEL": "ready-for-review", "PR_USER_LOGIN": "someone",
+		"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
 	}
 	celRoutePRComment = map[string]string{
 		"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created",
@@ -117,6 +219,7 @@ func finalizeEnv(bashStage, configOutcome, routeOutcome, decision string) map[st
 	return map[string]string{
 		"BASH_STAGE":          bashStage,
 		"BASH_TRIGGER_SOURCE": "",
+		"CLOSED_PULL_REQUEST": "false",
 		"ROUTE_AGENT":         "review",
 		"CEL_OPT_IN_OUTCOME":  "",
 		"CEL_CONFIG_OUTCOME":  configOutcome,
@@ -149,13 +252,15 @@ func TestRouteJob_NoReviewEntryIsByteIdentical(t *testing.T) {
 			"  - name: prioritize\n    model: sonnet\n",
 	}
 	for name, event := range map[string]map[string]string{
-		"review label":      celRouteReviewLabel,
-		"other label":       celRouteOtherLabel,
-		"closed":            celRouteClosed,
-		"PR comment":        celRoutePRComment,
-		"issue comment":     celRouteIssueComment,
-		"triage label":      celRouteTriageLabel,
-		"other issue label": celRouteIssueOtherLabel,
+		"review label":        celRouteReviewLabel,
+		"other label":         celRouteOtherLabel,
+		"closed":              celRouteClosed,
+		"pull_request closed": celRouteSameRepoClosed,
+		"pull_request label":  celRouteSameRepoLabel,
+		"PR comment":          celRoutePRComment,
+		"issue comment":       celRouteIssueComment,
+		"triage label":        celRouteTriageLabel,
+		"other issue label":   celRouteIssueOtherLabel,
 	} {
 		for cfgName, cfg := range configs {
 			t.Run(name+"/"+cfgName, func(t *testing.T) {
@@ -182,6 +287,80 @@ func TestRouteJob_NoReviewEntryIsByteIdentical(t *testing.T) {
 				assert.Empty(t, got.summary)
 			})
 		}
+	}
+}
+
+// TestDraftPRStillRoutesThroughCELTrigger pins the documented contract that
+// a `trigger` on the review entry runs in place of the default rules and can
+// still select a review for a draft PR (#1715). The draft gate and the CEL
+// override each have their own tests; this composed case is where they meet:
+// the real bash router routes no stage for a draft push by an authorized
+// author, the real opt-in step opts the review entry in over that empty
+// stage, and the real Finalize stage must not resurrect the draft gate.
+func TestDraftPRStillRoutesThroughCELTrigger(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    trigger: \"true\"\n"}
+	for _, tc := range []struct {
+		name    string
+		bashEnv map[string]string
+	}{
+		{
+			name: "same-repo pull_request",
+			bashEnv: map[string]string{
+				"EVENT_NAME": "pull_request", "EVENT_ACTION": "synchronize",
+				"TRIGGERING_LABEL": "", "PR_USER_LOGIN": "writer",
+				"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+				"EVENT_ACTOR": "writer", "EVENT_SENDER_LOGIN": "closer",
+				"GITHUB_REPOSITORY": "acme/widgets", "REPO_VISIBILITY": "public",
+				"ORG_NAME": "acme", "PR_DRAFT": "true",
+			},
+		},
+		{
+			name: "fork workflow_run",
+			bashEnv: func() map[string]string {
+				env := forkRouteEnv("open", "synchronize", "writer", "", "")
+				env["FORK_PR_DRAFT"] = "true"
+				return env
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default bash rules route no stage for a draft push.
+			bash := runRouteStep(t, "Determine stage", tc.bashEnv, map[string]string{"bin/gh": permissionGHStub})
+			assert.Empty(t, bash.outputs["stage"])
+			assert.Contains(t, bash.stdout, "::notice::Draft pull request: default routing does not start a review")
+			eventName := tc.bashEnv["EVENT_NAME"]
+			if eventName == "workflow_run" {
+				// The real workflow only runs the opt-in step for a
+				// workflow_run event whose action the bash router mapped
+				// back to a pull_request action, so a draft branch that
+				// stopped emitting event_action would fail here, not in
+				// production.
+				require.Equal(t, "synchronize", bash.outputs["event_action"])
+			}
+
+			// The review-entry trigger opts in over that empty stage. The
+			// routed action and agent are forwarded from the real steps, and
+			// a valid fixture must not print the yq-error fallback warning
+			// that also sets opt_in=true. "Evaluate CEL route" is covered by
+			// TestEvaluateCELRouteWorkflowRun; it is draft-blind, like
+			// Finalize stage.
+			env := optInEnv(eventName, "false", bash.outputs["stage"])
+			env["EVENT_ACTION"] = tc.bashEnv["EVENT_ACTION"]
+			env["ROUTED_ACTION"] = bash.outputs["event_action"]
+			optIn := runRouteStep(t, "Detect CEL route opt-in", env, files)
+			assert.Equal(t, "review", optIn.outputs["agent"])
+			assert.Equal(t, "true", optIn.outputs["opt_in"])
+			assert.Empty(t, optIn.stdout, "the valid fixture must not fall back to the yq-error opt-in")
+
+			// Finalize stage must not resurrect the draft gate: the CEL
+			// decision wins.
+			finalize := finalizeEnv(bash.outputs["stage"], "success", "success", "run")
+			finalize["ROUTE_AGENT"] = optIn.outputs["agent"]
+			got := runRouteStep(t, "Finalize stage", finalize, nil)
+			assert.Equal(t, "review", got.outputs["stage"])
+		})
 	}
 }
 
@@ -253,6 +432,14 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 		{"review stage on an issue comment does not fit", "issue_comment", "false", "review", "created", "/fs-review", ""},
 		{"retro stage on an open PR event does not fit", "pull_request_target", "false", "retro", "opened", "", ""},
 		{"review stage on a closed PR does not fit", "pull_request_target", "false", "review", "closed", "", ""},
+		// pull_request (the shim trigger since #9221) selects like pull_request_target.
+		{"pull_request event with no bash stage", "pull_request", "false", "", "opened", "", "review"},
+		{"pull_request event routed to review", "pull_request", "false", "review", "synchronize", "", "review"},
+		{"pull_request event routed to another stage", "pull_request", "false", "fix", "opened", "", ""},
+		{"pull_request closed routed to retro", "pull_request", "false", "retro", "closed", "", "retro"},
+		{"pull_request closed with no bash stage", "pull_request", "false", "", "closed", "", "retro"},
+		{"retro stage on an open pull_request does not fit", "pull_request", "false", "retro", "opened", "", ""},
+		{"review stage on a closed pull_request does not fit", "pull_request", "false", "review", "closed", "", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,6 +497,52 @@ func TestFinalizeStage_KeepsTriggerSource(t *testing.T) {
 	assert.Equal(t, "alice", got.outputs["trigger_source"])
 }
 
+func TestBashRouteClosedPRRequiresWrite(t *testing.T) {
+	requireBash4(t)
+	const ghStub = `#!/usr/bin/env bash
+if [[ "${MOCK_PERMISSION_ERROR:-}" == "true" ]]; then
+  echo "permission lookup unavailable" >&2
+  exit 1
+fi
+printf '%s\n' "${MOCK_PERMISSION_ROLE:-none}"
+`
+	cases := []struct {
+		name      string
+		role      string
+		lookupErr bool
+		wantStage string
+	}{
+		{name: "write actor is authorized", role: "write", wantStage: "retro"},
+		{name: "admin actor is authorized", role: "admin", wantStage: "retro"},
+		{name: "triage actor is denied", role: "triage"},
+		{name: "read actor is denied", role: "read"},
+		{name: "actor with no permission is denied", role: "none"},
+		{name: "permission lookup failure is denied", lookupErr: true},
+	}
+	// pull_request is the shim trigger since #9221; a same-repo close
+	// follows the same write threshold as pull_request_target.
+	for _, event := range []string{"pull_request_target", "pull_request"} {
+		for _, tc := range cases {
+			t.Run(event+"/"+tc.name, func(t *testing.T) {
+				env := map[string]string{
+					"EVENT_NAME":           event,
+					"EVENT_ACTION":         "closed",
+					"EVENT_SENDER_LOGIN":   "closer",
+					"GITHUB_REPOSITORY":    "org/repo",
+					"PR_HEAD_REPO":         "org/repo",
+					"PR_BASE_REPO":         "org/repo",
+					"MOCK_PERMISSION_ROLE": tc.role,
+				}
+				if tc.lookupErr {
+					env["MOCK_PERMISSION_ERROR"] = "true"
+				}
+				got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": ghStub})
+				assert.Equal(t, tc.wantStage, got.outputs["stage"])
+			})
+		}
+	}
+}
+
 func TestFinalizeStage_CELRoute(t *testing.T) {
 	withOptIn := func(outcome string) map[string]string {
 		env := finalizeEnv("review", "", "", "")
@@ -319,6 +552,19 @@ func TestFinalizeStage_CELRoute(t *testing.T) {
 	retro := func(bashStage, decision string) map[string]string {
 		env := finalizeEnv(bashStage, "success", "success", decision)
 		env["ROUTE_AGENT"] = "retro"
+		env["CLOSED_PULL_REQUEST"] = "true"
+		return env
+	}
+	retroCommand := func(bashStage string) map[string]string {
+		env := finalizeEnv(bashStage, "success", "failure", "")
+		env["ROUTE_AGENT"] = "retro"
+		return env
+	}
+	retroSlashCommand := func(bashStage string) map[string]string {
+		env := finalizeEnv(bashStage, "success", "success", "run")
+		env["ROUTE_AGENT"] = "retro"
+		env["EVENT_NAME"] = "issue_comment"
+		env["COMMENT_BODY"] = "/fs-retro"
 		return env
 	}
 	withAgent := func(env map[string]string, agent string) map[string]string {
@@ -364,15 +610,15 @@ func TestFinalizeStage_CELRoute(t *testing.T) {
 			env:  finalizeEnv("review", "skipped", "skipped", ""), wantStage: "review", wantNoLog: "::",
 		},
 		{
-			name: "a failed evaluation keeps the bash stage and reports an error",
+			name: "a failed review evaluation keeps the bash stage and reports an error",
 			env:  finalizeEnv("review", "success", "failure", ""), wantStage: "review", wantLog: "::error::CEL route failed",
 		},
 		{
-			name: "a failed config checkout keeps the bash stage and reports an error",
+			name: "a failed review config checkout keeps the bash stage and reports an error",
 			env:  finalizeEnv("review", "failure", "", ""), wantStage: "review", wantLog: "::error::CEL route failed",
 		},
 		{
-			name: "a failed opt-in check keeps the bash stage and reports an error",
+			name: "a failed review opt-in check keeps the bash stage and reports an error",
 			env:  withOptIn("failure"), wantStage: "review", wantLog: "::error::CEL route opt-in check failed",
 		},
 		{
@@ -387,16 +633,58 @@ func TestFinalizeStage_CELRoute(t *testing.T) {
 			wantLog: "::notice::CEL route (retro): bash=retro cel=skip",
 		},
 		{
-			name: "retro run keeps a /fs-retro bash stage",
+			name: "authorized close keeps retro when CEL trigger matches",
 			env:  retro("retro", "run"), wantStage: "retro", wantSummary: "retro_route=cel",
 		},
 		{
-			name: "retro run sets the stage where bash chose nothing",
-			env:  retro("", "run"), wantStage: "retro", wantSummary: "retro_route=cel",
+			name: "retro run cannot promote an empty bash stage for a closed PR",
+			env:  retro("", "run"), wantStage: "", wantSummary: "retro_route=cel",
+			wantLog: "CEL retro run denied because the Bash route did not authorize retro",
+		},
+		{
+			name: "retro command run cannot promote a Bash-denied slash command",
+			env:  retroSlashCommand(""), wantStage: "", wantSummary: "retro_route=cel",
+			wantLog: "CEL retro run denied because the Bash route did not authorize retro",
 		},
 		{
 			name: "retro bash decision keeps the bash stage",
 			env:  retro("retro", "bash"), wantStage: "retro", wantSummary: "retro_route=bash",
+		},
+		{
+			name: "closed PR with no CEL route candidate keeps the authorized bash stage",
+			env: func() map[string]string {
+				env := finalizeEnv("retro", "skipped", "skipped", "")
+				env["CLOSED_PULL_REQUEST"] = "true"
+				return env
+			}(), wantStage: "retro",
+		},
+		{
+			name: "closed PR with CEL evaluation failure drops the bash fallback",
+			env: func() map[string]string {
+				env := retro("retro", "")
+				env["CEL_ROUTE_OUTCOME"] = "failure"
+				return env
+			}(), wantStage: "", wantLog: "CEL routing failed for a closed pull request; skipping retro",
+		},
+		{
+			name: "closed PR with CEL config failure drops the bash fallback",
+			env: func() map[string]string {
+				env := retro("retro", "")
+				env["CEL_CONFIG_OUTCOME"] = "failure"
+				return env
+			}(), wantStage: "", wantLog: "CEL routing failed for a closed pull request; skipping retro",
+		},
+		{
+			name: "closed PR with CEL opt-in failure drops the bash fallback",
+			env: func() map[string]string {
+				env := withOptIn("failure")
+				env["CLOSED_PULL_REQUEST"] = "true"
+				return env
+			}(), wantStage: "", wantLog: "CEL routing failed for a closed pull request; skipping retro",
+		},
+		{
+			name: "failed on-demand retro CEL route keeps its authorized bash stage",
+			env:  retroCommand("retro"), wantStage: "retro", wantLog: "CEL route failed; keeping the bash stage",
 		},
 		{
 			name: "run sets triage where bash chose nothing",
@@ -477,7 +765,8 @@ func TestCELRouteStepsGatedAndIsolated(t *testing.T) {
 		assert.True(t, step.ContinueOnError, "step %q must continue on error", step.Name)
 		switch step.ID {
 		case "cel-opt-in":
-			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || github.event_name == 'issue_comment' || github.event_name == 'issues' }}", step.If)
+			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
+				"CEL routing covers same-repo pull_request events and never a fork or Dependabot PR on pull_request (#9221); a fork PR comes in as the shim's workflow_run once Determine stage rebuilt its event")
 		case "cel-config":
 			assert.Equal(t, "steps.cel-opt-in.outputs.opt_in == 'true'", step.If)
 		default:
@@ -525,7 +814,8 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			bin := filepath.Join(dir, "bin")
+			runnerTemp := filepath.Join(dir, "runner-temp")
+			bin := filepath.Join(runnerTemp, "fullsend")
 			require.NoError(t, os.MkdirAll(bin, 0o755))
 			stub := "#!/bin/sh\nprintf '%s\\n' '" + tc.cliOutput + "'\nexit " + map[bool]string{true: "1", false: "0"}[tc.cliExit != 0] + "\n"
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(stub), 0o755))
@@ -535,7 +825,8 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Dir = dir
 			cmd.Env = []string{
-				"PATH=" + bin + ":" + os.Getenv("PATH"),
+				"PATH=" + os.Getenv("PATH"),
+				"RUNNER_TEMP=" + runnerTemp,
 				"GITHUB_OUTPUT=" + outPath,
 				"EVENT_ACTION=opened",
 				"ROUTE_AGENT=review",
@@ -555,10 +846,102 @@ func TestEvaluateCELRouteStep(t *testing.T) {
 	}
 }
 
+func runReviewDedupWorkflowStep(t *testing.T, stepName, decision string, exitCode int, withBinary bool) routeStepRun {
+	t.Helper()
+	script := extractReusableDispatchStepScript(t, "route", stepName)
+	dir := t.TempDir()
+	runnerTemp := filepath.Join(dir, "runner-temp")
+	outputPath := filepath.Join(dir, "output")
+	summaryPath := filepath.Join(dir, "summary")
+	require.NoError(t, os.WriteFile(outputPath, nil, 0o644))
+	require.NoError(t, os.WriteFile(summaryPath, nil, 0o644))
+	if withBinary {
+		bin := filepath.Join(runnerTemp, "fullsend-review-dedup", "fullsend")
+		require.NoError(t, os.MkdirAll(filepath.Dir(bin), 0o755))
+		stub := "#!/bin/sh\nprintf '%s\\n' \"$DEDUP_DECISION\"\nexit \"${DEDUP_EXIT:-0}\"\n"
+		require.NoError(t, os.WriteFile(bin, []byte(stub), 0o755))
+	}
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"RUNNER_TEMP=" + runnerTemp,
+		"GITHUB_OUTPUT=" + outputPath,
+		"GITHUB_STEP_SUMMARY=" + summaryPath,
+		"DEDUP_DECISION=" + decision,
+		"DEDUP_EXIT=" + strconv.Itoa(exitCode),
+		"GH_TOKEN=test-token",
+		"REVIEW_TOKEN=test-token",
+		"SOURCE_REPO=owner/repo",
+		"PR_NUMBER=1",
+		"FULLSEND_APP_SET=fullsend-ai",
+		"REVIEW_APP_CLIENT_ID=client",
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s failed:\n%s", stepName, out)
+	contents, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	outputs := map[string]string{}
+	for _, line := range strings.Split(strings.TrimRight(string(contents), "\n"), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			outputs[key] = value
+		}
+	}
+	return routeStepRun{outputs: outputs, stdout: string(out)}
+}
+
+func TestReviewDedupWorkflowGlue(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "defaults_root: .fullsend/.defaults")
+	assert.Contains(t, string(content), "run: ln -s .fullsend/.defaults .defaults")
+
+	t.Run("check unchanged review diff", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			decision   string
+			exitCode   int
+			withBinary bool
+			want       map[string]string
+			wantLog    string
+		}{
+			{name: "skip", decision: "skip=true\nprior_url=https://example.test/review", withBinary: true, want: map[string]string{"skip": "true", "prior_url": "https://example.test/review"}},
+			{name: "full review", decision: "skip=false", withBinary: true, want: map[string]string{"skip": "false"}},
+			{name: "cli failure", decision: "skip=false", exitCode: 1, withBinary: true, want: map[string]string{"skip": "false"}, wantLog: "Review deduplication CLI failed"},
+			{name: "missing binary", want: map[string]string{"skip": "false"}, wantLog: "Review deduplication CLI unavailable"},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runReviewDedupWorkflowStep(t, "Check unchanged review diff", tc.decision, tc.exitCode, tc.withBinary)
+				assert.Equal(t, tc.want, got.outputs)
+				if tc.wantLog != "" {
+					assert.Contains(t, got.stdout, tc.wantLog)
+				}
+			})
+		}
+	})
+
+	t.Run("publish gate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			decision string
+			want     string
+		}{
+			{name: "published", decision: "skipped=true", want: "true"},
+			{name: "not published", decision: "skipped=false", want: "false"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := runReviewDedupWorkflowStep(t, "Publish review skip note", tc.decision, 0, true)
+				assert.Equal(t, tc.want, got.outputs["skipped"])
+			})
+		}
+	})
+}
+
 // TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings runs the route
 // job's yq "Validate agents config" step: an entry without a source is valid
 // when it sets any setting config.AgentEntry.HasSettings counts, including
-// trigger (the review routing opt-in) and subagents.
+// trigger (the review routing opt-in), subagents, and entities bindings.
 func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	requireYQ(t)
 	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
@@ -569,28 +952,174 @@ func TestValidateAgentsConfigStep_AcceptsOverrideOnlySettings(t *testing.T) {
 	}{
 		{"trigger only", "agents:\n  - name: review\n    trigger: >-\n      event.transition.kind == \"comment_added\"\n", false},
 		{"subagents only", "agents:\n  - name: review\n    subagents:\n      default: sonnet\n", false},
+		{"entities only", "agents:\n  - name: code\n    entities:\n      source: [jira]\n      target: [native]\n", false},
 		{"model only", "agents:\n  - name: triage\n    model: opus\n", false},
 		{"name only", "agents:\n  - name: review\n", true},
 		{"unquoted boolean trigger", "agents:\n  - name: review\n    trigger: false\n", false},
 		{"blank trigger", "agents:\n  - name: review\n    trigger: \"  \"\n", true},
 		{"empty trigger", "agents:\n  - name: review\n    trigger: \"\"\n", true},
+		{"harness block only", "agents:\n  - name: review\n    harness:\n      timeout_minutes: 30\n", false},
+		{"harness block as an alias", "agents:\n  - name: code\n    harness: &blk\n      timeout_minutes: 90\n  - name: fix\n    harness: *blk\n", false},
+		{"empty harness block", "agents:\n  - name: review\n    harness: {}\n", true},
+		{"null harness block", "agents:\n  - name: review\n    harness: ~\n", true},
+		{"empty entities block", "agents:\n  - name: code\n    entities: {}\n", true},
+		{"null entities block", "agents:\n  - name: code\n    entities: ~\n", true},
+		{"name only beside a bad merge key", "x: &s hello\nother:\n  <<: *s\nagents:\n  - name: review\n", true},
+	}
+	run := func(t *testing.T, base, config string) (string, error) {
+		t.Helper()
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".fullsend"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".fullsend", "config.yaml"), []byte(config), 0o644))
+		if base != "" {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ".fullsend", "config.base.yaml"), []byte(base), 0o644))
+		}
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			require.NoError(t, os.MkdirAll(filepath.Join(dir, ".fullsend"), 0o755))
-			require.NoError(t, os.WriteFile(filepath.Join(dir, ".fullsend", "config.yaml"), []byte(tc.config), 0o644))
-			cmd := exec.Command("bash", "-c", script)
-			cmd.Dir = dir
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-			out, err := cmd.CombinedOutput()
+			out, err := run(t, "", tc.config)
 			if tc.wantErr {
 				require.Error(t, err, "%s", out)
-				assert.Contains(t, string(out), "without a source field")
+				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
 				return
 			}
 			require.NoError(t, err, "%s", out)
 		})
+	}
+
+	// The config.base.yaml entry of the same name completes a name-only entry, as the Go keyed merge does.
+	nameOnly := "agents:\n  - name: lint\n"
+	layered := []struct {
+		name    string
+		base    string
+		config  string
+		wantErr bool
+	}{
+		{"base block", "agents:\n  - name: lint\n    harness:\n      timeout_minutes: 30\n", nameOnly, false},
+		{"base entities", "agents:\n  - name: lint\n    entities:\n      source: [jira]\n      target: [native]\n", nameOnly, false},
+		{"base empty entities block", "agents:\n  - name: lint\n    entities: {}\n", nameOnly, true},
+		{"base null entities block", "agents:\n  - name: lint\n    entities: ~\n", nameOnly, true},
+		{"base source as a string", "agents:\n  - harness/lint.yaml\n", nameOnly, false},
+		{"base source in a map", "agents:\n  - source: https://example.com/harness/Lint.yaml#sha256=abc\n", nameOnly, false},
+		{"base turns the agent off", "agents:\n  - name: lint\n    enabled: false\n", nameOnly, false},
+		{"base turns the agent off, entry turns it on", "agents:\n  - name: lint\n    enabled: false\n", "agents:\n  - name: lint\n    enabled: true\n", true},
+		{"base has no such agent", "agents:\n  - name: other\n    model: opus\n", nameOnly, true},
+	}
+	for _, tc := range layered {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := run(t, tc.base, tc.config)
+			if tc.wantErr {
+				require.Error(t, err, "%s", out)
+				assert.Contains(t, out, "without a source field")
+				assert.Contains(t, out, "trigger, harness or entities")
+				return
+			}
+			require.NoError(t, err, "%s", out)
+		})
+	}
+
+	// A yq failure is reported; fullsend run validates the entries again.
+	t.Run("a bad merge key in an entry is reported", func(t *testing.T) {
+		out, err := run(t, "", "x: &s hello\nagents:\n  - name: review\n    model: opus\n    <<: *s\n")
+		require.NoError(t, err, "%s", out)
+		assert.Contains(t, out, "::warning::yq failed checking agent entries")
+	})
+	t.Run("an unreadable config.base.yaml is reported", func(t *testing.T) {
+		out, err := run(t, "agents:\n  - name: lint\n    model: *nope\n", nameOnly)
+		require.NoError(t, err, "%s", out)
+		assert.Contains(t, out, "::warning::yq failed reading agent entries from config.base.yaml")
+	})
+}
+
+// TestValidateAgentsConfigStepTracksHasSettingsFields prevents the Route
+// workflow's yq precheck from drifting when AgentEntry.HasSettings gains a
+// new setting. The workflow must stay lightweight because it runs before the
+// dispatch CLI is installed, so parity is enforced by this repository test.
+func TestValidateAgentsConfigStepTracksHasSettingsFields(t *testing.T) {
+	content, err := os.ReadFile(filepath.Join("..", "..", "internal", "config", "config.go"))
+	require.NoError(t, err)
+	file, err := parser.ParseFile(token.NewFileSet(), "config.go", content, 0)
+	require.NoError(t, err)
+
+	structFields := map[string]string{}
+	var hasSettings *ast.FuncDecl
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.TypeSpec:
+			if n.Name.Name != "AgentEntry" {
+				return true
+			}
+			st, ok := n.Type.(*ast.StructType)
+			if !ok {
+				return true
+			}
+			for _, field := range st.Fields.List {
+				if len(field.Names) == 0 || field.Tag == nil {
+					continue
+				}
+				tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`"))
+				yamlName := strings.Split(tag.Get("yaml"), ",")[0]
+				if yamlName != "" && yamlName != "-" {
+					structFields[field.Names[0].Name] = yamlName
+				}
+			}
+		case *ast.FuncDecl:
+			if n.Name.Name == "HasSettings" {
+				hasSettings = n
+			}
+		}
+		return true
+	})
+	require.NotNil(t, hasSettings)
+	require.Len(t, hasSettings.Recv.List, 1)
+	require.Len(t, hasSettings.Recv.List[0].Names, 1)
+	receiver := hasSettings.Recv.List[0].Names[0].Name
+
+	settings := map[string]bool{}
+	hasHarnessBlocks := false
+	ast.Inspect(hasSettings.Body, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if selector.Sel.Name == "HarnessBlocks" {
+			hasHarnessBlocks = true
+		}
+		base, ok := selector.X.(*ast.Ident)
+		if !ok || base.Name != receiver {
+			return true
+		}
+		if yamlName, ok := structFields[selector.Sel.Name]; ok {
+			settings[yamlName] = true
+		}
+		return true
+	})
+	if hasHarnessBlocks {
+		settings["harness"] = true
+	}
+	require.NotEmpty(t, settings)
+
+	script := extractReusableDispatchStepScript(t, "route", "Validate agents config")
+	checks := make(map[string]string, 2)
+	for _, marker := range []string{"BAD_SOURCE=$(yq", "BASE_ENTRIES=$(yq"} {
+		start := strings.Index(script, marker)
+		require.GreaterOrEqual(t, start, 0, "Route precheck must define %s", marker)
+		end := strings.IndexByte(script[start:], '\n')
+		if end < 0 {
+			end = len(script) - start
+		}
+		checks[marker] = script[start : start+end]
+	}
+	for yamlName := range settings {
+		for marker, expression := range checks {
+			assert.Contains(t, expression, "."+yamlName, "%s must account for AgentEntry.HasSettings field %q", marker, yamlName)
+		}
 	}
 }
 

@@ -4,14 +4,26 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
+// registerTestRuntimeSecrets makes the process-wide runtime secret registry
+// hold exactly values for the test and empties it afterwards. It fails if the
+// registry is not empty at the start, which catches a leaked registration.
+func registerTestRuntimeSecrets(t *testing.T, values ...string) {
+	t.Helper()
+	require.Empty(t, runtimeSecretSnapshot(), "the runtime secret registry must be empty at the start of a test; an earlier test leaked a registration")
 	resetRuntimeSecrets()
 	t.Cleanup(resetRuntimeSecrets)
+	for _, value := range values {
+		require.True(t, RegisterRuntimeSecret(value))
+	}
+}
 
+func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 	const token = "opaque-token-value-with-no-known-prefix-$1"
-	assert.True(t, RegisterRuntimeSecret(token))
+	registerTestRuntimeSecrets(t, token)
+
 	assert.True(t, RegisterRuntimeSecret(token), "idempotent")
 	assert.False(t, RegisterRuntimeSecret("short"), "below the minimum length: refused")
 	assert.Len(t, runtimeSecretSnapshot(), 1)
@@ -36,10 +48,7 @@ func TestSecretRedactor_RuntimeSecrets(t *testing.T) {
 // A shorter value that is a substring of a longer one, registered first,
 // must not leave part of the longer value visible.
 func TestSecretRedactor_RuntimeSecretsLongestFirst(t *testing.T) {
-	resetRuntimeSecrets()
-	t.Cleanup(resetRuntimeSecrets)
-	assert.True(t, RegisterRuntimeSecret("opaqueAA"))
-	assert.True(t, RegisterRuntimeSecret("opaqueAABBBBBBBB"))
+	registerTestRuntimeSecrets(t, "opaqueAA", "opaqueAABBBBBBBB")
 
 	res := NewSecretRedactor().Scan("token opaqueAABBBBBBBB and opaqueAA")
 	assert.Equal(t, "token *** and ***", res.Sanitized)

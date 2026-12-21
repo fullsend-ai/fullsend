@@ -363,7 +363,7 @@ for _f in setup.sh create-gcp-vm.sh gitlab-runner-version.sh podman-prune.sh os-
     _missing=1
   fi
 done
-for _f in install-openshell.sh openshell-version.sh; do
+for _f in install-openshell.sh openshell-version.sh retry-with-backoff.sh; do
   if [ ! -f "${REPO_ROOT}/.github/scripts/${_f}" ]; then
     echo "ERROR: required file not found: ${REPO_ROOT}/.github/scripts/${_f}" >&2
     _missing=1
@@ -830,7 +830,7 @@ for file in job_id.sh prepare.sh run.sh cleanup.sh gateway.sh; do
   cp "${SCRIPT_DIR}/executor/${file}" "${_stage_dir}/executor/"
 done
 mkdir -p "${_stage_dir}/.github/scripts"
-for file in install-openshell.sh openshell-version.sh; do
+for file in install-openshell.sh openshell-version.sh retry-with-backoff.sh; do
   cp "${REPO_ROOT}/.github/scripts/${file}" "${_stage_dir}/.github/scripts/"
 done
 
@@ -863,7 +863,7 @@ verify_copied_files() {
     (cd "${SCRIPT_DIR}" && sha256sum setup.sh create-gcp-vm.sh gitlab-runner-version.sh podman-prune.sh os-update.sh \
       executor/job_id.sh executor/prepare.sh executor/run.sh executor/cleanup.sh executor/gateway.sh)
     (cd "${REPO_ROOT}/.github/scripts" \
-      && sha256sum install-openshell.sh openshell-version.sh \
+      && sha256sum install-openshell.sh openshell-version.sh retry-with-backoff.sh \
       | sed 's|  |  .github/scripts/|')
   } | gce_ssh "$(as_runner "cd ~/gitlab-runner-vm && sha256sum -c --quiet -")"
 }
@@ -880,9 +880,13 @@ echo "  OK: files copied"
 # ----------------------------------------------------------------------
 echo "==> Running setup.sh on ${vm_name}"
 
+# Recorded on the VM so prepare.sh can log which fullsend commit the executor
+# scripts come from.
+FULLSEND_COMMIT=$(fullsend_checkout_commit "${REPO_ROOT}")
+
 # Write env vars to a file on the VM to avoid exposing secrets in the process list.
 # Values are single-quoted to prevent interpretation of special characters.
-for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}"; do
+for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}" "${FULLSEND_COMMIT}"; do
   if [[ "${val}" == *"'"* ]] || [[ "${val}" == *\\* ]] || [[ "${val}" =~ [[:cntrl:]] ]]; then
     echo "ERROR: environment variable values must not contain single quotes, backslashes, or control characters" >&2
     cleanup_runner
@@ -910,6 +914,7 @@ run_setup_on_vm() {
     printf "RUNNER_IMAGE='%s'\n" "${RUNNER_IMAGE}"
     printf "OPENSHELL_VERSION='%s'\n" "${OPENSHELL_VERSION}"
     printf "GITLAB_RUNNER_VERSION='%s'\n" "${GITLAB_RUNNER_VERSION}"
+    printf "FULLSEND_COMMIT='%s'\n" "${FULLSEND_COMMIT}"
   } | timeout 1200 gcloud compute ssh "${vm_name}" \
     --project="${GCP_PROJECT}" \
     --zone="${GCP_ZONE}" \

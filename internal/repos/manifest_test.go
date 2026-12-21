@@ -177,6 +177,31 @@ func TestValidate_InvalidMintURL_GitHubRepos(t *testing.T) {
 	assert.ErrorContains(t, err, "github.mint_url must be a valid HTTPS URL")
 }
 
+func TestValidate_LoopbackHTTPMintURL_GitHubRepos(t *testing.T) {
+	m := Manifest{
+		Version: 1,
+		GitHub:  &PlatformConfig{MintURL: "http://127.0.0.1:18502", Repos: []RepoEntry{{Name: "acme/repo"}}},
+	}
+	require.NoError(t, m.Validate())
+
+	m.GitHub.MintURL = "http://10.0.0.1:18502"
+	assert.ErrorContains(t, m.Validate(), "github.mint_url must be a valid HTTPS URL, or http on localhost/127.0.0.1")
+}
+
+func TestValidate_PerRepoLoopbackHTTPMintURL(t *testing.T) {
+	m := Manifest{
+		Version: 1,
+		GitHub: &PlatformConfig{
+			MintURL: "https://mint.example.com",
+			Repos:   []RepoEntry{{Name: "acme/api", MintURL: "http://localhost:18502"}},
+		},
+	}
+	require.NoError(t, m.Validate())
+
+	m.GitHub.Repos[0].MintURL = "http://example.com:18502"
+	assert.ErrorContains(t, m.Validate(), "per-repo mint_url must be a valid HTTPS URL, or http on localhost/127.0.0.1")
+}
+
 func TestValidate_GitLabOnly_NoMintRequired(t *testing.T) {
 	m := Manifest{
 		Version: 1,
@@ -2523,7 +2548,12 @@ func TestValidate_LocalConfigSourceIsContainedAndResolvedRelativeToManifest(t *t
 	// WriteManifest) round-trips it unchanged; only the internal
 	// fetch-time source is resolved to an absolute, manifest-relative path.
 	assert.Equal(t, "presets/base.yaml", m.Defaults.ConfigBase.Source)
-	assert.Equal(t, filepath.Join(base, "presets/base.yaml"), m.Defaults.ConfigBase.configSource())
+	// Validate resolves against the symlink-canonicalized manifest directory
+	// (on macOS t.TempDir() lives under /var -> /private/var), so compare
+	// against the canonical form of base.
+	canonicalBase, err := filepath.EvalSymlinks(base)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(canonicalBase, "presets/base.yaml"), m.Defaults.ConfigBase.configSource())
 
 	escaping := &Manifest{
 		Version:   1,
@@ -2531,7 +2561,7 @@ func TestValidate_LocalConfigSourceIsContainedAndResolvedRelativeToManifest(t *t
 		Defaults:  DefaultsConfig{ConfigBase: ConfigBase{Source: "../outside.yaml"}},
 		GitHub:    &PlatformConfig{Repos: []RepoEntry{{Name: "acme/app"}}},
 	}
-	err := escaping.Validate()
+	err = escaping.Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "escapes manifest directory")
 
@@ -2779,6 +2809,66 @@ gitlab:
 	assert.Equal(t, []string{"api-fleet"}, gitlabControlRunnerTags(&m))
 }
 
+func TestParseManifest_ControlRunnerVariables(t *testing.T) {
+	input := []byte(`version: 1
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_tags:
+    - api-fleet
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: 0.5
+    KUBERNETES_CPU_LIMIT: 1
+    KUBERNETES_MEMORY_REQUEST: "1Gi"
+  repos: []
+`)
+	var m Manifest
+	require.NoError(t, parseManifestBytes(input, &m))
+	require.NoError(t, m.Validate())
+	assert.Equal(t, map[string]string{
+		"KUBERNETES_CPU_REQUEST":    "0.5",
+		"KUBERNETES_CPU_LIMIT":      "1",
+		"KUBERNETES_MEMORY_REQUEST": "1Gi",
+	}, gitlabControlRunnerVariables(&m), "scalar values are read as strings")
+
+	assert.Nil(t, gitlabControlRunnerVariables(nil))
+	assert.Nil(t, gitlabControlRunnerVariables(&Manifest{}))
+}
+
+func TestParseManifest_ControlRunnerVariablesRejectsNonScalarValues(t *testing.T) {
+	input := []byte(`version: 1
+gitlab:
+  url: https://gitlab.example.com
+  control_runner_variables:
+    KUBERNETES_CPU_REQUEST: [1, 2]
+  repos: []
+`)
+	var m Manifest
+	require.Error(t, parseManifestBytes(input, &m))
+}
+
+func TestValidate_ControlRunnerVariables(t *testing.T) {
+	tests := []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{"template variable", map[string]string{"FULLSEND_FORGE": "github"},
+			"gitlab.control_runner_variables.FULLSEND_FORGE would override the FULLSEND_FORGE variable that .gitlab/ci/fullsend-poll.yml already sets"},
+		{"invalid name", map[string]string{"NOT-VALID": "1"}, `"NOT-VALID" is not a valid GitLab CI/CD variable name`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Manifest{Version: 1, GitLab: &PlatformConfig{
+				URL:                    "https://gitlab.example.com",
+				ControlRunnerVariables: tt.vars,
+			}}
+			err := m.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
 func TestMarshal_DropsDeprecatedRunnerTags(t *testing.T) {
 	m := &Manifest{
 		Version: 1,
@@ -2866,6 +2956,11 @@ func TestValidate_GitHubRejectsRunnerTagFields(t *testing.T) {
 			want: "github.control_runner_tags is not supported",
 		},
 		{
+			name: "control_runner_variables",
+			cfg:  PlatformConfig{ControlRunnerVariables: map[string]string{"KUBERNETES_CPU_REQUEST": "1"}, Repos: []RepoEntry{{Name: "acme/repo"}}},
+			want: "github.control_runner_variables is not supported",
+		},
+		{
 			name: "runner_tags",
 			cfg:  PlatformConfig{DeprecatedRunnerTags: []string{"x"}, Repos: []RepoEntry{{Name: "acme/repo"}}},
 			want: "github.runner_tags is not supported",
@@ -2909,4 +3004,17 @@ func TestMarshalWithHeader(t *testing.T) {
 	assert.Contains(t, s, "# Review and adjust before running fullsend repos install.")
 	assert.Contains(t, s, "version: 1")
 	assert.Contains(t, s, "acme/api")
+}
+
+// LoadedBytes is the content LoadManifest parsed, which install compares
+// with the file before it writes repos.yaml, and nil for a manifest built in
+// memory.
+func TestManifest_LoadedBytes(t *testing.T) {
+	input := "version: 1\ngithub:\n  repos:\n    - name: acme/repo\n"
+	p := filepath.Join(t.TempDir(), "repos.yaml")
+	require.NoError(t, os.WriteFile(p, []byte(input), 0o644))
+	m, err := LoadManifest(context.Background(), p)
+	require.NoError(t, err)
+	assert.Equal(t, input, string(m.LoadedBytes()))
+	assert.Nil(t, (&Manifest{}).LoadedBytes())
 }

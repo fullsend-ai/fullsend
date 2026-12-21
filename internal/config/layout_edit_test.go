@@ -344,7 +344,7 @@ allowed_remote_resources:
   - ` + orgPrefix + `
 `
 	w := parseLayoutFixture(t, orig)
-	w.SetAllowedRemoteResources(append(w.LocalAllowedResources(), "https://example.com/x/"))
+	w.SetAllowedRemoteResources(append(w.LocalAllowedRemoteResources(), "https://example.com/x/"))
 
 	got := marshalLayout(t, orig, w)
 
@@ -368,10 +368,10 @@ agents:
 	assert.Equal(t, string(full), got, "an item without content on its dash line is not spliced")
 }
 
-func TestPerRepoConfig_LocalAllowedResources(t *testing.T) {
-	assert.Nil(t, parseLayoutFixture(t, "version: \"1\"\n").LocalAllowedResources())
-	assert.Equal(t, []string{}, parseLayoutFixture(t, "allowed_remote_resources: []\n").LocalAllowedResources())
-	assert.Equal(t, []string{orgPrefix}, parseLayoutFixture(t, layoutFixture).LocalAllowedResources())
+func TestPerRepoConfig_LocalAllowedRemoteResources(t *testing.T) {
+	assert.Nil(t, parseLayoutFixture(t, "version: \"1\"\n").LocalAllowedRemoteResources())
+	assert.Equal(t, []string{}, parseLayoutFixture(t, "allowed_remote_resources: []\n").LocalAllowedRemoteResources())
+	assert.Equal(t, []string{orgPrefix}, parseLayoutFixture(t, layoutFixture).LocalAllowedRemoteResources())
 }
 
 func TestMarshalPreservingLayout_UnchangedIsIdentical(t *testing.T) {

@@ -98,6 +98,54 @@ If no GitHub Apps exist for the app set, the setup command opens browser windows
 
 See [standalone commands](../getting-started/operations.md#standalone-commands) for the full command reference.
 
+### Runners that use a remote OpenShell gateway
+
+By default, the composite action turns each runner into a sandbox host. It
+installs and configures rootless Podman, writes a local OpenShell gateway
+configuration, and installs the OpenShell CLI. That suits GitHub-hosted
+runners, which start empty.
+
+A self-hosted runner can instead use an OpenShell gateway that runs
+elsewhere. Set `OPENSHELL_GATEWAY_ENDPOINT` in the runner's environment to
+that gateway's `https://` endpoint. When it is set, the action skips the
+Podman installation, the rootless Podman configuration, and the local gateway
+configuration, and sandboxes are created on the remote gateway. If the
+`openshell` CLI is already on the runner's `PATH`, the action also skips the
+OpenShell CLI installer, which needs `sudo` and starts a local gateway
+service. Install the CLI version pinned in
+`.github/scripts/openshell-version.sh` in the runner image.
+
+The action also needs the Python `jsonschema` package, version 4.18.0 or
+later, to validate agent output. The package must be importable by
+`python3 -I`, which ignores the user site (`~/.local`), so it has to be in the
+site-packages of the `python3` on `PATH`.
+
+- The action skips the install when `python3 -I` can already import a
+  matching version.
+- Otherwise, it installs the package directly when your runner user can write
+  to that site-packages (root, or a Python from `actions/setup-python`). For
+  the system Python as a non-root user, it installs with `sudo -n` when your
+  runner user has passwordless sudo. Under sudo, pip runs with root's
+  environment, so put proxy and package index settings in `/etc/pip.conf`.
+- It retries with `--break-system-packages` when Python is an externally
+  managed environment. If an older distro package such as Ubuntu's
+  `python3-jsonschema` cannot be replaced, it retries with
+  `--ignore-installed`, which installs the new version and its dependencies
+  in `/usr/local`, alongside the distro copies.
+- The step fails with `jsonschema>=4.18.0 is not importable by an isolated
+  python3` if `python3 -I` still cannot import it. This happens, for example,
+  on a non-root runner without passwordless sudo. Install the package in your
+  runner image as root to fix it.
+- On a RHEL-family Python (UBI, Fedora, CentOS Stream), a root `pip install`
+  goes to `/usr/local/lib/python3.X/site-packages`, which `python3 -I` does
+  not see, so the step fails there too. Install the package in your runner
+  image with `pip install --prefix=/usr "jsonschema>=4.18.0"` instead. The
+  published `fullsend-runner` image already does this.
+- The action also ensures `/usr/local/bin/python3` and `/usr/bin/python3` can
+  import the package the same way when their site-packages differ from the
+  `python3` on `PATH`, for example with `actions/setup-python`. It skips one
+  that has no pip. A failure there is a warning, not an error.
+
 ### Custom app sets
 
 By default, the installer creates GitHub Apps with the `fullsend-ai` prefix (e.g., `fullsend-ai-fullsend`, `fullsend-ai-coder`, `fullsend-ai-review`). Organizations that need their own set of apps — for example, to use org-specific permissions or to register multiple app sets on the same mint — can pass `--app-set` to override the prefix.

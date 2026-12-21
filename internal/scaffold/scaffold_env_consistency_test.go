@@ -46,8 +46,13 @@ func canonicalForgeEnvVars() map[string]struct{} {
 		forge.SecretWebhookSecret,
 		forge.SecretOpenAIAPIKey,
 		forge.SecretInferenceGatewayAPIKey,
+		forge.SecretGitHubRunnerSecrets,
 		forge.SecretJiraToken,
 		forge.SecretJiraEmail,
+		forge.SecretJiraClientID,
+		forge.SecretJiraClientSecret,
+		forge.SecretTraceSigningKey,
+		forge.VarTraceSigningKeyID,
 		forge.VarLegacyBotTokenSecret,
 		forge.VarLegacySA,
 		forge.VarLegacyWIFProvider,
@@ -58,6 +63,8 @@ func canonicalForgeEnvVars() map[string]struct{} {
 		forge.VarGitLabBotToken,
 		forge.VarGitLabDispatchRoute,
 		forge.VarGitLabAnalystUserID,
+		forge.VarGitLabBotUserIDs,
+		forge.VarGitLabCoderUserID,
 		forge.VarGitLabTriggerAccount,
 		forge.VarGitLabDispatchActivation,
 		forge.VarGitLabRoleRegistry,
@@ -91,6 +98,9 @@ var gitlabCIScaffoldLocalEnvVars = map[string]struct{}{
 	"FULLSEND_REPO":    {},
 	// GitLab CI OIDC id_token declared in fullsend-agent.yml.
 	"FULLSEND_ID_TOKEN": {},
+	// GitLab CI OIDC id_token for Vault-backed runner secrets (ADR 0155),
+	// declared in fullsend-agent.yml and read by `fullsend run`.
+	"FULLSEND_VAULT_ID_TOKEN": {},
 	// Harness/CLI: status comments target MRs rather than issues.
 	"FULLSEND_NOTE_TARGET": {},
 	// trust-ci-server-ca.sh idempotency flag.

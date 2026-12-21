@@ -391,7 +391,7 @@ func TestLockOneAgent_YMLFallback(t *testing.T) {
 	))
 
 	printer := ui.New(os.Stdout)
-	result, err := lockOneAgent(context.Background(), "review", dir, "", false, nil, resolveFlags{}, printer)
+	result, err := lockOneAgent(context.Background(), "review", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.NoError(t, err)
 	// Local-only harness returns nil (no deps to lock).
 	assert.Nil(t, result)
@@ -424,7 +424,7 @@ func TestLockOneAgent_StalenessCheck(t *testing.T) {
 	}
 
 	printer := ui.New(os.Stdout)
-	result, err := lockOneAgent(context.Background(), "code", dir, "", false, lf, resolveFlags{}, printer)
+	result, err := lockOneAgent(context.Background(), "code", dir, dir, "", false, lf, resolveFlags{}, nil, printer)
 	require.NoError(t, err)
 	assert.Nil(t, result, "should return nil when lock entry is up to date")
 }
@@ -447,7 +447,7 @@ func TestLockOneAgent_DualExtensionWarning(t *testing.T) {
 
 	var buf strings.Builder
 	printer := ui.New(&buf)
-	result, err := lockOneAgent(context.Background(), "code", dir, "", false, nil, resolveFlags{}, printer)
+	result, err := lockOneAgent(context.Background(), "code", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.NoError(t, err)
 	assert.Nil(t, result, "local-only harness should return nil")
 	assert.Contains(t, buf.String(), "Both code.yaml and code.yml exist")
@@ -526,7 +526,7 @@ allowed_remote_resources:
 	defer func() { fetch.DefaultPolicy = fetch.FetchPolicy{} }()
 
 	printer := ui.New(os.Stdout)
-	_, err := lockOneAgent(context.Background(), "code", dir, "", false, nil, resolveFlags{}, printer)
+	_, err := lockOneAgent(context.Background(), "code", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "allowed remote resources")
 }
@@ -536,7 +536,7 @@ func TestLockOneAgent_NonexistentHarness(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
 
 	printer := ui.New(os.Stdout)
-	_, err := lockOneAgent(context.Background(), "nonexistent", dir, "", false, nil, resolveFlags{}, printer)
+	_, err := lockOneAgent(context.Background(), "nonexistent", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "harness file not found")
 }
@@ -555,7 +555,7 @@ func TestLockOneAgent_StatError(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(harnessDir, 0o755) })
 
 	printer := ui.New(os.Stdout)
-	_, err := lockOneAgent(context.Background(), "code", dir, "", false, nil, resolveFlags{}, printer)
+	_, err := lockOneAgent(context.Background(), "code", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "checking harness file")
 }
@@ -986,7 +986,7 @@ func TestLockOneAgent_ConfigFallback(t *testing.T) {
 	defer func() { fetch.DefaultPolicy = fetch.FetchPolicy{} }()
 
 	printer := ui.New(os.Stdout)
-	result, err := lockOneAgent(context.Background(), "code", dir, "", false, nil, resolveFlags{}, printer)
+	result, err := lockOneAgent(context.Background(), "code", dir, dir, "", false, nil, resolveFlags{}, nil, printer)
 	require.NoError(t, err)
 	require.NotNil(t, result, "config-resolved agent should have dependencies to lock")
 	assert.NotEmpty(t, result.deps, "should have at least one dependency")
@@ -1096,6 +1096,52 @@ func TestLockAll_RejectedConfigDoesNotPruneConfigOnlyEntry(t *testing.T) {
 	after, err := os.ReadFile(lockPath)
 	require.NoError(t, err)
 	assert.Equal(t, string(before), string(after), "lock file must be unchanged when config is rejected")
+}
+
+func TestLockAll_AgentDiscoveryFailureDoesNotPrune(t *testing.T) {
+	// When config.yaml loads but its agents cannot be resolved, the run must
+	// fail instead of treating every config-registered agent as removed and
+	// pruning its lock entry.
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "custom"), 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "harness", "bar.yaml"),
+		[]byte("agent: agents/bar.md\nrole: test\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, "custom", "foo.yaml"),
+		[]byte("agent: agents/foo.md\nrole: test\n"),
+		0o644,
+	))
+	orgConfig := "version: \"1\"\n" +
+		"agents:\n" +
+		"  - source: custom/foo.yaml\n" +
+		"  - name: triage\n" +
+		"    trigger: \"this is ((( not cel\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(orgConfig), 0o644))
+
+	lockPath := filepath.Join(dir, "lock.yaml")
+	require.NoError(t, lock.Save(lockPath, &lock.LockFile{
+		Harnesses: map[string]lock.HarnessLock{
+			"foo": {Source: "harness/foo.yaml", SHA256: "abc123"},
+		},
+	}))
+	before, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	printer := ui.New(&buf)
+	err = runLockAll(context.Background(), dir, "", false, resolveFlags{offline: true}, printer)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "discovering config-registered agents")
+	assert.Contains(t, err.Error(), "triage")
+	assert.NotContains(t, buf.String(), "Pruned lock entry")
+
+	after, err := os.ReadFile(lockPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after), "lock file must be unchanged when agent discovery fails")
 }
 
 func TestRunLock_RejectedConfigFails(t *testing.T) {

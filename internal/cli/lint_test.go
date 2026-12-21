@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -458,6 +459,105 @@ validation_loop:
 	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
 }
 
+func TestLintCommand_FieldTypeViolationFails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	// The harness is otherwise valid and loadable — a command-shaped
+	// pre_script is an error-level lint diagnostic (ADR 0127 Decision 3,
+	// #8723), not a load error — so the plain, non-strict lint run fails
+	// on the diagnostic itself. The file named after the command keeps
+	// ValidateFilesExist green: lint stats pre_script after it prints the
+	// diagnostics, and the stat target must exist (ResolveRelativeTo
+	// joins the relative value against the fullsend dir) so the
+	// field-type diagnostic is the fixture's only failure — the rule
+	// alone, not a missing-file error, drives the exit (design D6: the
+	// severity plumbing is the gate, no CLI changes).
+	writeLintAgentFixture(t, dir, "my-agent")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "npm ci && npm test"), []byte("#!/bin/sh\n"), 0o644))
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+pre_script: "npm ci && npm test"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	cmd := newLintCmd()
+	out, err := executeCmd(cmd, []string{"--fullsend-dir", dir})
+	require.Error(t, err)
+	assert.Contains(t, out, "error: pre_script")
+	assert.Contains(t, out, "not a path")
+	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
+}
+
+// TestLintCommand_FieldTypeViolationsSurviveLoadFailure pins the #8723
+// contract on the load-failure path (PR #10153 review): when a harness
+// fails to compose for an unrelated reason — here an agent name a shell
+// cannot interpolate safely — the field-type violations captured at raw
+// parse time still surface, each invalid path-typed field exactly once,
+// alongside the single harness-failed diagnostic, instead of the load
+// error hiding them.
+func TestLintCommand_FieldTypeViolationsSurviveLoadFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	// `agent: "npm test"` fails harness validation (spaces are not safe
+	// for shell interpolation), so LoadWithBase fails — but only after the
+	// raw parse captured both the agent and the pre_script field-type
+	// violations. No file named after the pre_script command is needed:
+	// the load-failure path continues before lint stats any path.
+	writeLintAgentFixture(t, dir, "my-agent")
+	harnessYAML := `role: triage
+agent: "npm test"
+policy: policies/base.yaml
+pre_script: "npm ci && npm test"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	stdout, _, err := executeLintStreams(newLintCmd(), []string{
+		"--fullsend-dir", dir, "--format", "json",
+	})
+	require.Error(t, err, "a harness with two invalid path-typed fields and a load error must fail lint")
+	assert.Contains(t, err.Error(), "lint found 2 error-level diagnostic(s)")
+	report := parseLintJSON(t, stdout)
+	assert.False(t, report.Success)
+	// harness-failed plus one field-type violation each for agent and
+	// pre_script.
+	assert.Equal(t, 3, report.Summary.Errors)
+
+	// Count-based, not Contains-based: the field names also appear in the
+	// load error's text, so only code-filtered counts prove each violation
+	// is reported exactly once.
+	countFieldType := func(field string) int {
+		n := 0
+		for _, d := range report.Diagnostics {
+			if d.Code == harness.CodeFieldTypeViolation && d.Field == field {
+				n++
+			}
+		}
+		return n
+	}
+	assert.Equal(t, 1, countFieldType("agent"), "agent field-type violation reported exactly once")
+	assert.Equal(t, 1, countFieldType("pre_script"), "pre_script field-type violation reported exactly once")
+	harnessFailed := 0
+	for _, d := range report.Diagnostics {
+		if d.Code == lintCodeHarnessFailed {
+			harnessFailed++
+		}
+	}
+	assert.Equal(t, 1, harnessFailed, "harness-failed diagnostic reported exactly once")
+}
+
 func TestLintCommand_StrictFailsOnWarningLevelDiagnostics(t *testing.T) {
 	dir := t.TempDir()
 	cfg := `version: "1"
@@ -537,6 +637,101 @@ env:
 		assert.Contains(t, out, want[0].Message, "lint must report the same warning as run and lock")
 		assert.Contains(t, out, "HTTPS_PROXY, https_proxy")
 		assert.NotContains(t, out, "MY_TOOL_SETTING", "a key that survives must not be named")
+	})
+
+	t.Run("fails with strict", func(t *testing.T) {
+		cmd := newLintCmd()
+		_, err := executeCmd(cmd, []string{"--fullsend-dir", dir, "--strict"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lint found 1 warning-level diagnostic(s) (--strict)")
+	})
+}
+
+// TestLintCommand_PreflightCheck_TopLevelPathLikeFails mirrors the nested
+// field's CLI surfacing test above for the top-level preflight_check:
+// fullsend lint fails on the path-like authoring diagnostic —
+// SeverityError, Field "preflight_check", the shared guard message shape
+// (ADR 0128 Decision 2). Unlike the nested sibling, no script file
+// fixture is needed: the top-level value is never fetched or stat-checked
+// (that is exactly the confusion the diagnostic flags), so the diagnostic
+// must fire even though the path does not exist on disk. The harness-level
+// diagnostic shape is pinned by the harness-side tests.
+func TestLintCommand_PreflightCheck_TopLevelPathLikeFails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	writeLintAgentFixture(t, dir, "my-agent")
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+preflight_check: scripts/common-preflight.sh
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	cmd := newLintCmd()
+	out, err := executeCmd(cmd, []string{"--fullsend-dir", dir})
+	require.Error(t, err)
+	assert.Contains(t, out, "error: preflight_check")
+	assert.Contains(t, out, "looks like a script path")
+	assert.Contains(t, out, "sh -c")
+	assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
+}
+
+// TestLintCommand_PreflightCheck_NestedFieldDeprecationWarns pins the CLI
+// surfacing of the nested-field deprecation warning (ADR 0129 Decision 3):
+// fullsend lint must print the migration signal for a harness that sets
+// validation_loop.preflight_check — SeverityWarning, Field
+// "validation_loop.preflight_check", and exactly this message (pinned
+// harness-side by the harness-level tests):
+//
+//	validation_loop.preflight_check is deprecated; use the top-level
+//	preflight_check instead and keep the nested check in place until
+//	every pinned consumer runs a CLI that executes the top-level field
+//	(see ADR 0129)
+//
+// The nested value is a literal command, not a bare script path, so the
+// path-like guard stays quiet and the deprecation is the sole diagnostic —
+// exactly 1 warning under --strict.
+func TestLintCommand_PreflightCheck_NestedFieldDeprecationWarns(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	// The harness loads and validates cleanly — the deprecation is an
+	// advisory migration signal, not a load error (the nested field
+	// keeps working; removal is behind a separate version gate, ADR 0127).
+	// validation_loop requires a script on disk, and the literal command
+	// value keeps the path-like guard quiet, so the deprecation is the only
+	// warning printed.
+	writeLintAgentFixture(t, dir, "my-agent")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "scripts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "scripts", "validate.sh"), []byte("#!/bin/sh\n"), 0o644))
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+validation_loop:
+  script: scripts/validate.sh
+  preflight_check: 'python3 -c "import jsonschema"'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	t.Run("warning without strict", func(t *testing.T) {
+		cmd := newLintCmd()
+		out, err := executeCmd(cmd, []string{"--fullsend-dir", dir})
+		require.NoError(t, err)
+		assert.Contains(t, out, "warning: validation_loop.preflight_check")
+		assert.Contains(t, out, "deprecated")
+		// The warning names the top-level replacement field.
+		assert.Contains(t, out, "top-level preflight_check")
 	})
 
 	t.Run("fails with strict", func(t *testing.T) {
@@ -808,6 +1003,38 @@ allowed_remote_resources:
 	assert.Contains(t, err.Error(), `validating allowed remote resources for agent "my-agent"`)
 }
 
+func TestLintCommand_FetchOnlyHarnessRemoteResourcesNotSubset(t *testing.T) {
+	// A harness with no URL references that opts into runtime fetching
+	// (allow_runtime_fetch + allowed_remote_resources) still starts the
+	// fetch service at run time, so lint must check its allowlist against
+	// config.yaml's — not only when HasURLReferences() is true (#9291).
+	dir := t.TempDir()
+	cfg := `version: "1"
+allowed_remote_resources:
+  - "https://allowed.example.com/"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	writeLintAgentFixture(t, dir, "my-agent")
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+allow_runtime_fetch: true
+allowed_remote_resources:
+  - "https://disallowed.example.com/"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	cmd := newLintCmd()
+	_, err := executeCmd(cmd, []string{"--fullsend-dir", dir, "--offline"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `validating allowed remote resources for agent "my-agent"`)
+	assert.Contains(t, err.Error(), `"https://disallowed.example.com/" is not covered by the org allowlist`)
+}
+
 func TestLintCommand_MissingLocalProviderFails(t *testing.T) {
 	dir := t.TempDir()
 	cfg := `version: "1"
@@ -993,6 +1220,7 @@ allowed_remote_resources:
 		require.Len(t, report.Diagnostics, 1)
 		assert.Equal(t, "my-agent", report.Diagnostics[0].Agent)
 		assert.Equal(t, "warning", report.Diagnostics[0].Severity)
+		assert.Equal(t, harness.CodeAllowedRemoteImplicitFetch, report.Diagnostics[0].Code)
 		assert.Equal(t, "allowed_remote_resources", report.Diagnostics[0].Field)
 		assert.Contains(t, report.Diagnostics[0].Message, "deprecated")
 	})
@@ -1029,8 +1257,146 @@ func TestLintCommand_JSONFormat_Error(t *testing.T) {
 	require.Len(t, report.Diagnostics, 1)
 	assert.Equal(t, "config", report.Diagnostics[0].Agent)
 	assert.Equal(t, "error", report.Diagnostics[0].Severity)
+	assert.Equal(t, lintCodeConfigInvalid, report.Diagnostics[0].Code)
 	assert.Equal(t, "config.yaml", report.Diagnostics[0].Field)
 	assert.Contains(t, report.Diagnostics[0].Message, `unsupported version "999"`)
+}
+
+func TestLintCommand_InvalidConfigForge(t *testing.T) {
+	stubLintGitHubToken(t, "test-token")
+	t.Setenv("GITHUB_ACTIONS", "")
+	t.Setenv("GITLAB_CI", "")
+
+	t.Run("json reports config-invalid", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\nforge: bitbucket\n"), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "--format", "json",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
+		assert.NotContains(t, err.Error(), "invalid --forge flag")
+		report := parseLintJSON(t, stdout)
+		assert.False(t, report.Success)
+		assert.Equal(t, 1, report.Summary.Errors)
+		require.Len(t, report.Diagnostics, 1)
+		assert.Equal(t, "config", report.Diagnostics[0].Agent)
+		assert.Equal(t, "error", report.Diagnostics[0].Severity)
+		assert.Equal(t, lintCodeConfigInvalid, report.Diagnostics[0].Code)
+		assert.Equal(t, "forge", report.Diagnostics[0].Field)
+		assert.Contains(t, report.Diagnostics[0].Message, `config.forge: "bitbucket"`)
+	})
+
+	t.Run("text identifies config source", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\nforge: bitbucket\n"), 0o644))
+
+		out, err := executeCmd(newLintCmd(), []string{"--fullsend-dir", dir})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "lint found 1 error-level diagnostic(s)")
+		assert.NotContains(t, err.Error(), "invalid --forge flag")
+		assert.Contains(t, out, "config: error: forge:")
+		assert.Contains(t, out, `config.forge: "bitbucket"`)
+	})
+
+	t.Run("invalid flag remains usage error without json", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\nforge: bitbucket\n"), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "--forge", "bitbucket", "--format", "json",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid --forge flag")
+		assert.Contains(t, err.Error(), `--forge: "bitbucket"`)
+		assert.Empty(t, stdout)
+	})
+
+	t.Run("valid flag overrides invalid config forge", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := `version: "1"
+forge: bitbucket
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+		writeLintAgentFixture(t, dir, "my-agent")
+		harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "--forge", "github", "--format", "json",
+		})
+		require.NoError(t, err)
+		report := parseLintJSON(t, stdout)
+		assert.True(t, report.Success)
+		assert.Empty(t, report.Diagnostics)
+	})
+
+	t.Run("valid config forge still succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\nforge: github\n"), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "--format", "json",
+		})
+		require.NoError(t, err)
+		report := parseLintJSON(t, stdout)
+		assert.True(t, report.Success)
+		assert.Empty(t, report.Diagnostics)
+	})
+
+	t.Run("scoped lint reports invalid config forge", func(t *testing.T) {
+		dir := writeScopedLintFixture(t, `  - name: my-agent
+    source: harness/my-agent.yaml
+`, "my-agent")
+		cfg := `version: "1"
+forge: bitbucket
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "my-agent", "--format", "json",
+		})
+		require.Error(t, err)
+		report := parseLintJSON(t, stdout)
+		assert.False(t, report.Success)
+		var forgeDiag *lintJSONDiagnostic
+		for i := range report.Diagnostics {
+			if report.Diagnostics[i].Code == lintCodeConfigInvalid && report.Diagnostics[i].Field == "forge" {
+				forgeDiag = &report.Diagnostics[i]
+				break
+			}
+		}
+		require.NotNil(t, forgeDiag)
+		assert.Contains(t, forgeDiag.Message, `config.forge: "bitbucket"`)
+	})
+
+	t.Run("inherited config.base.yaml forge", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.base.yaml"), []byte("version: \"1\"\nforge: bitbucket\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("version: \"1\"\n"), 0o644))
+
+		stdout, _, err := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "--format", "json",
+		})
+		require.Error(t, err)
+		report := parseLintJSON(t, stdout)
+		assert.False(t, report.Success)
+		require.Len(t, report.Diagnostics, 1)
+		assert.Equal(t, lintCodeConfigInvalid, report.Diagnostics[0].Code)
+		assert.Equal(t, "forge", report.Diagnostics[0].Field)
+		assert.Contains(t, report.Diagnostics[0].Message, `config.forge: "bitbucket"`)
+	})
 }
 
 func TestLintCommand_JSONFormat_ResolveError(t *testing.T) {
@@ -1053,6 +1419,7 @@ agents:
 	require.Len(t, report.Diagnostics, 1)
 	assert.Equal(t, "my-agent", report.Diagnostics[0].Agent)
 	assert.Equal(t, "error", report.Diagnostics[0].Severity)
+	assert.Equal(t, lintCodeHarnessFailed, report.Diagnostics[0].Code)
 	assert.Empty(t, report.Diagnostics[0].Field)
 	assert.Contains(t, report.Diagnostics[0].Message, `resolving harness for agent "my-agent"`)
 }
@@ -1078,6 +1445,7 @@ func TestLintCommand_JSONFormat_DefaultRemainsText(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, out, "config: error: config.yaml")
 	assert.NotContains(t, out, `"schema_version"`)
+	assert.NotContains(t, out, lintCodeConfigInvalid)
 }
 
 func TestLintJSONReport_EmptyDiagnosticsMarshalsAsArray(t *testing.T) {
@@ -1092,6 +1460,80 @@ func TestLintJSONReport_EmptyDiagnosticsMarshalsAsArray(t *testing.T) {
 	require.NoError(t, e.writeJSON(&buf, true))
 	assert.Contains(t, buf.String(), `"diagnostics": []`)
 	assert.NotContains(t, buf.String(), `"diagnostics": null`)
+}
+
+func TestLintJSONReport_MissingCodeFailsWrite(t *testing.T) {
+	e := &lintEmitter{
+		jsonMode: true,
+		report: lintJSONReport{
+			SchemaVersion: lintJSONSchemaVersion,
+			Diagnostics: []lintJSONDiagnostic{{
+				Agent:    "my-agent",
+				Severity: "warning",
+				Field:    "forge",
+				Message:  "forge is deprecated",
+			}},
+		},
+	}
+	var buf bytes.Buffer
+	err := e.writeJSON(&buf, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing code")
+	assert.Empty(t, buf.String())
+}
+
+func TestLintCommand_JSONFormat_TextOmitsCode(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	writeLintAgentFixture(t, dir, "my-agent")
+	harnessYAML := `role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/fullsend-ai/agents/"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(harnessYAML), 0o644))
+
+	out, err := executeCmd(newLintCmd(), []string{"--fullsend-dir", dir})
+	require.NoError(t, err)
+	assert.Contains(t, out, "my-agent: warning: allowed_remote_resources:")
+	assert.NotContains(t, out, harness.CodeAllowedRemoteImplicitFetch)
+	assert.NotContains(t, out, `"code"`)
+}
+
+func TestLintDiagnosticCodesMatchPattern(t *testing.T) {
+	re := regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$`)
+	codes := []string{
+		lintCodeConfigInvalid,
+		lintCodeAgentsSiblingsInvalid,
+		lintCodeAgentUnavailable,
+		lintCodeHarnessFailed,
+		lintCodeReservedSandboxEnv,
+		harness.CodeRunnerEnvDeprecated,
+		harness.CodeSandboxHostFilesCollision,
+		harness.CodeAllowedRemoteImplicitFetch,
+		harness.CodeForgeDeprecated,
+		harness.CodeTriggerInvalid,
+		harness.CodePreflightCheckPath,
+		harness.CodePreflightCheckNestedDeprecated,
+		harness.CodeGithubIssueURLDeprecated,
+		harness.CodeBlockDropsRuntimeFetch,
+		harness.CodeBlockDropsCIVariableCred,
+		harness.CodeBlockTriggerIgnored,
+	}
+	seen := map[string]struct{}{}
+	for _, c := range codes {
+		assert.True(t, re.MatchString(c), c)
+		_, dup := seen[c]
+		assert.False(t, dup, "duplicate code %q", c)
+		seen[c] = struct{}{}
+	}
 }
 
 // writeScopedLintFixture writes a config registering the given agents[]
@@ -1200,6 +1642,22 @@ func TestLintCommand_ScopedReportsInvalidSiblingEntriesAsWarning(t *testing.T) {
 			assert.Contains(t, out, tc.want)
 			assert.Contains(t, out, "my-agent: warning:", "the selected agent is still linted")
 
+			stdout, _, jsonErr := executeLintStreams(newLintCmd(), []string{
+				"--fullsend-dir", dir, "my-agent", "--format", "json",
+			})
+			require.NoError(t, jsonErr)
+			report := parseLintJSON(t, stdout)
+			var foundSibling bool
+			for _, d := range report.Diagnostics {
+				if d.Code == lintCodeAgentsSiblingsInvalid {
+					foundSibling = true
+					assert.Equal(t, "config", d.Agent)
+					assert.Equal(t, "agents", d.Field)
+					assert.Equal(t, "warning", d.Severity)
+				}
+			}
+			assert.True(t, foundSibling, "expected agents-siblings-invalid in JSON")
+
 			_, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir, "my-agent", "--strict"})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "(--strict)")
@@ -1230,6 +1688,15 @@ func TestLintCommand_ScopedUnknownAgentFails(t *testing.T) {
 		assert.Contains(t, err.Error(), `agent "revieww" is not registered in config.yaml; registered agents that can be linted: alpha, review`)
 		assert.NotContains(t, err.Error(), "off")
 		assert.NotContains(t, out, "warning:", "no agent is linted")
+
+		stdout, _, jsonErr := executeLintStreams(newLintCmd(), []string{
+			"--fullsend-dir", dir, "revieww", "--format", "json",
+		})
+		require.Error(t, jsonErr)
+		report := parseLintJSON(t, stdout)
+		require.Len(t, report.Diagnostics, 1)
+		assert.Equal(t, lintCodeAgentUnavailable, report.Diagnostics[0].Code)
+		assert.Equal(t, "config", report.Diagnostics[0].Agent)
 	})
 
 	t.Run("no enabled agents", func(t *testing.T) {
@@ -1305,6 +1772,79 @@ func TestLintCommand_ScopedSelectedAgentErrorsFail(t *testing.T) {
 	})
 }
 
+// A scoped lint validates the selected agent's entries on their own; its
+// errors must still name the entries' positions in config.yaml, as a full
+// lint's do.
+func TestLintCommand_ScopedReportsOriginalAgentIndex(t *testing.T) {
+	stubLintGitHubToken(t, "test-token")
+	cases := []struct {
+		name   string
+		agents string
+		want   string
+	}{
+		{
+			name: "invalid agent second",
+			agents: `  - name: triage
+    enabled: false
+  - name: review
+    runtime: made-up-runtime
+`,
+			want: `agents[1] (review): invalid runtime "made-up-runtime"`,
+		},
+		{
+			name: "invalid agent first",
+			agents: `  - name: review
+    runtime: made-up-runtime
+  - name: triage
+    enabled: false
+`,
+			want: `agents[0] (review): invalid runtime "made-up-runtime"`,
+		},
+		{
+			name: "non-adjacent duplicates",
+			agents: `  - name: review
+    source: harness/review.yaml
+  - name: triage
+    enabled: false
+  - name: review
+    source: harness/review.yaml
+`,
+			want: "agents[2] (review): duplicate agent name",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeScopedLintFixture(t, tc.agents, "review")
+
+			out, err := executeCmd(newLintCmd(), []string{"--fullsend-dir", dir, "--offline"})
+			require.Error(t, err)
+			assert.Contains(t, out+err.Error(), tc.want, "full lint, text")
+
+			out, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir, "review", "--offline"})
+			require.Error(t, err)
+			assert.Contains(t, out+err.Error(), tc.want, "scoped lint, text")
+
+			for _, scoped := range []struct {
+				args []string
+				code string
+			}{
+				{args: nil, code: lintCodeConfigInvalid},
+				{args: []string{"review"}, code: lintCodeAgentUnavailable},
+			} {
+				args := append([]string{"--fullsend-dir", dir, "--offline", "--format", "json"}, scoped.args...)
+				stdout, _, jsonErr := executeLintStreams(newLintCmd(), args)
+				require.Error(t, jsonErr)
+				report := parseLintJSON(t, stdout)
+				assert.False(t, report.Success)
+				require.Len(t, report.Diagnostics, 1, "args %v", args)
+				assert.Equal(t, "config", report.Diagnostics[0].Agent)
+				assert.Equal(t, scoped.code, report.Diagnostics[0].Code)
+				assert.Contains(t, report.Diagnostics[0].Message, tc.want, "args %v, JSON", args)
+			}
+		})
+	}
+}
+
 func TestLintCommand_ScopedStillValidatesConfig(t *testing.T) {
 	stubLintGitHubToken(t, "test-token")
 
@@ -1351,4 +1891,43 @@ func TestLintCommand_ScopedJSONLintsOnlySelectedAgent(t *testing.T) {
 	require.Len(t, report.Diagnostics, 1)
 	assert.Equal(t, "beta", report.Diagnostics[0].Agent)
 	assert.Equal(t, "warning", report.Diagnostics[0].Severity)
+	assert.Equal(t, harness.CodeGithubIssueURLDeprecated, report.Diagnostics[0].Code)
+}
+
+// lint composes an entry's harness: block as run does, with the same name and path checks.
+func TestLintCommand_LintsHarnessBlock(t *testing.T) {
+	stubLintGitHubToken(t, "test-token")
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+	writeLintAgentFixture(t, dir, "my-agent")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "my-agent.yaml"), []byte(`role: triage
+agent: agents/my-agent.md
+policy: policies/base.yaml
+env:
+  sandbox:
+    MY_KNOB: low
+`), 0o644))
+	writeConfig := func(block string) {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`version: "1"
+agents:
+  - name: my-agent
+    source: harness/my-agent.yaml
+    harness:
+`+block), 0o644))
+	}
+
+	writeConfig("      env: { sandbox: { MY_KNOB: high } }\n      policy: policies/base.yaml\n")
+	out, err := executeCmd(newLintCmd(), []string{"--fullsend-dir", dir})
+	require.NoError(t, err, out)
+	assert.NotContains(t, out, "error:")
+
+	writeConfig("      env: { sandbox: { NOT_DECLARED: x } }\n")
+	out, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir})
+	require.Error(t, err)
+	assert.Contains(t, out+err.Error(), `harness.env.sandbox.NOT_DECLARED`)
+
+	writeConfig("      policy: ../outside.yaml\n")
+	out, err = executeCmd(newLintCmd(), []string{"--fullsend-dir", dir})
+	require.Error(t, err, "a block path escaping the config directory is rejected, as in a local harness file")
+	assert.Contains(t, out+err.Error(), "resolving paths for agent")
 }

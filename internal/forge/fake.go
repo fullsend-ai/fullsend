@@ -16,6 +16,19 @@ var _ Client = (*FakeClient)(nil)
 var _ GitHubExtensions = (*FakeClient)(nil)
 var _ GitLabExtensions = (*FakeClient)(nil)
 var _ ProjectLeaser = (*FakeClient)(nil)
+var _ GitLabRunnerInspector = (*FakeClient)(nil)
+var _ IssueCloseReasoner = (*FakeClient)(nil)
+
+// fakeUpstreamAnyRefFiles returns the files NewFakeClient serves at every
+// ref: the upstream fullsend-ai/fullsend repository declares the current
+// per-repo configuration schema unless a test overrides it (#9292). Kept
+// equal to config.ManagedConfigSchemaDeclarationPath and
+// config.ManagedConfigSchemaVersion by a test in internal/repos.
+func fakeUpstreamAnyRefFiles() map[string][]byte {
+	return map[string][]byte{
+		"fullsend-ai/fullsend/internal/config/managed-config-schema": []byte("4\n"),
+	}
+}
 
 // NewFakeClient returns a FakeClient with all maps initialised.
 func NewFakeClient() *FakeClient {
@@ -27,9 +40,11 @@ func NewFakeClient() *FakeClient {
 		VariablesExist:           make(map[string]bool),
 		VariableValues:           make(map[string]string),
 		VariableFileTypes:        make(map[string]bool),
+		VariableMasked:           make(map[string]bool),
 		Errors:                   make(map[string]error),
 		DirContents:              make(map[string][]DirectoryEntry),
 		FileContentsRef:          make(map[string][]byte),
+		FileContentsAnyRef:       fakeUpstreamAnyRefFiles(),
 		BranchRefs:               make(map[string]string),
 		ExistingBranches:         make(map[string]bool),
 		Refs:                     make(map[string]string),
@@ -128,6 +143,21 @@ type CreatedIssueRecord struct {
 	Number      int
 }
 
+// ClosedIssueRecord records a CloseIssue or CloseIssueWithReason call.
+// Reason is empty for CloseIssue.
+type ClosedIssueRecord struct {
+	Owner, Repo string
+	Number      int
+	Reason      string
+}
+
+// UpdatedIssueBodyRecord records an UpdateIssueBody call.
+type UpdatedIssueBodyRecord struct {
+	Owner, Repo string
+	Number      int
+	Body        string
+}
+
 // MinimizedCommentRecord records a comment minimize call.
 type MinimizedCommentRecord struct {
 	NodeID string
@@ -200,6 +230,9 @@ const ForceCommitFixedBaseSHA = "0000000000000000000000000000000000000001"
 // Pre-populate its fields to control return values, and inspect
 // recorder slices after the test to verify which calls were made.
 type FakeClient struct {
+	versionedFileRevisions map[string]string
+	versionedFileSequence  uint64
+
 	mu sync.Mutex
 
 	// Pre-populated data
@@ -225,6 +258,7 @@ type FakeClient struct {
 	VariablesExist            map[string]bool             // key: "owner/repo/name"
 	VariableValues            map[string]string           // key: "owner/repo/name"
 	VariableFileTypes         map[string]bool             // key: "owner/repo/name"; file-type metadata for repository variables
+	VariableMasked            map[string]bool             // key: "owner/repo/name"; masked metadata for repository variables
 
 	// ForkOwner controls the return value of CreateFork. When non-empty,
 	// CreateFork returns this value as the fork owner login. When empty,
@@ -244,8 +278,34 @@ type FakeClient struct {
 	// App client IDs for GetAppClientID
 	AppClientIDs map[string]string // key: app slug → client ID
 
+	// IssueOrPullRequestNodeIDs maps "owner/repo/number" → node for
+	// GetIssueOrPullRequestNodeID.
+	IssueOrPullRequestNodeIDs map[string]IssueOrPullRequestNode
+	// CommentActors maps a comment node ID → its actor for GetCommentActor.
+	CommentActors map[string]CommentActor
+
 	// CollaboratorPermissions maps "owner/repo/username" → role_name for GetCollaboratorPermission.
 	CollaboratorPermissions map[string]string
+	// CollaboratorPermissionDetails maps "owner/repo/username" → raw API fields
+	// for GetCollaboratorPermissionDetail (e2e gate tests).
+	CollaboratorPermissionDetails map[string]GitHubCollaboratorPermissionDetail
+	// CollaboratorPermissionErrors maps "owner/repo/username" → injected errors.
+	CollaboratorPermissionErrors map[string]error
+	// PullRequestAuthContexts maps "owner/repo/number" → authorization context.
+	PullRequestAuthContexts map[string]PullRequestAuthorizationContext
+	// IssueLabelEvents maps "owner/repo/number" → labeled timeline events.
+	IssueLabelEvents map[string][]IssueLabelEvent
+	// RemovedIssueLabels records RemoveIssueLabel calls as "owner/repo/number/label".
+	RemovedIssueLabels []string
+	// AddedMergeRequestLabels records AddMergeRequestLabels calls as
+	// "owner/repo/number/label".
+	AddedMergeRequestLabels []string
+	// RepoLabels maps "owner/repo" → repository label names, in creation
+	// order. EnsureLabel and CreateLabel append to it.
+	RepoLabels map[string][]string
+	// CreatedLabels maps "owner/repo" → the definitions CreateLabel
+	// created, in creation order.
+	CreatedLabels map[string][]LabelDefinition
 	// AddedCollaborators records AddCollaborator calls as "owner/repo/username" → permission.
 	AddedCollaborators map[string]string
 	// OrgMemberships maps "org/username" → membership for GetOrgMembership.
@@ -315,6 +375,9 @@ type FakeClient struct {
 
 	// File contents at specific refs for GetFileContentAtRef.
 	FileContentsRef map[string][]byte // key: "owner/repo/path@ref"
+	// FileContentsAnyRef is served by GetFileContentAtRef for a path at any
+	// ref absent from FileContentsRef. key: "owner/repo/path"
+	FileContentsAnyRef map[string][]byte
 
 	// ForceReachableCommits maps "owner/repo/branch" to the number of
 	// commits reachable on that branch after force-re-root writes.
@@ -338,6 +401,11 @@ type FakeClient struct {
 	// CreateBranchErrors injects per-repo errors for CreateBranch.
 	// Key is "owner/repo", checked before the generic Errors map.
 	CreateBranchErrors map[string]error
+
+	// CreateBranchFromSHAErrors injects per-commit errors for
+	// CreateBranchFromSHA. Key is "owner/repo/sha", checked before the
+	// generic Errors map.
+	CreateBranchFromSHAErrors map[string]error
 
 	// DeleteFilesErrors injects per-repo errors for DeleteFiles.
 	// Key is "owner/repo", checked before the generic Errors map.
@@ -387,6 +455,10 @@ type FakeClient struct {
 
 	// Pull request file diffs for ListPullRequestFileDiffs.
 	PRFileDiffs map[string][]PullRequestFileDiff // key: "owner/repo/number"
+	// PRFileDiffModes controls whether diff fixtures report verified mode
+	// metadata. When a key is absent, fixtures retain the historical default
+	// of verified metadata; a false value models a forge mode lookup failure.
+	PRFileDiffModes map[string]bool // key: "owner/repo/number"
 
 	// Pull request reviews for ListPullRequestReviews.
 	PRReviews map[string][]PullRequestReview // key: "owner/repo/number"
@@ -403,25 +475,35 @@ type FakeClient struct {
 	// Call recorders
 	DeletedProjectServiceAccounts []int
 
-	CreatedRepos            []Repository
-	CreatedFiles            []FileRecord
-	CreatedBranches         []string // "owner/repo/branch"
-	CreatedBranchSHAs       []BranchSHARecord
-	DeletedBranches         []string // "owner/repo/branch"
-	DeletedRefs             []string // "owner/repo/refPath"
-	CreatedProposals        []ChangeProposal
-	DeletedRepos            []string // "owner/repo"
-	DeletedFiles            []FileRecord
-	CreatedSecrets          []SecretRecord
-	DeletedSecrets          []SecretRecord
-	Variables               []VariableRecord
-	DeletedVariables        []VariableRecord
-	DeletedOrgSecrets       []string // "org/name"
-	CreatedOrgVariables     []OrgVariableRecord
-	DeletedOrgVariables     []string // "org/name"
-	CreatedIssues           []CreatedIssueRecord
-	UpdatedComments         []UpdatedCommentRecord
-	GetNoteOnParentCalls    []NoteOnParentRecord
+	CreatedRepos        []Repository
+	CreatedFiles        []FileRecord
+	CreatedBranches     []string // "owner/repo/branch"
+	CreatedBranchSHAs   []BranchSHARecord
+	DeletedBranches     []string // "owner/repo/branch"
+	DeletedRefs         []string // "owner/repo/refPath"
+	CreatedProposals    []ChangeProposal
+	DeletedRepos        []string // "owner/repo"
+	DeletedFiles        []FileRecord
+	CreatedSecrets      []SecretRecord
+	DeletedSecrets      []SecretRecord
+	Variables           []VariableRecord
+	DeletedVariables    []VariableRecord
+	DeletedOrgSecrets   []string // "org/name"
+	CreatedOrgVariables []OrgVariableRecord
+	DeletedOrgVariables []string // "org/name"
+	CreatedIssues       []CreatedIssueRecord
+	ClosedIssues        []ClosedIssueRecord
+	UpdatedIssueBodies  []UpdatedIssueBodyRecord
+	// TitleSearches records every SearchIssuesByTitle query, in call order.
+	TitleSearches        []IssueTitleQuery
+	UpdatedComments      []UpdatedCommentRecord
+	GetNoteOnParentCalls []NoteOnParentRecord
+	// UntaggedRunnerProjects maps "owner/repo" to the answer
+	// ProjectHasUntaggedRunner returns for it; a project not listed has no
+	// untagged runner. ProjectRunnerLookups records every lookup, in call
+	// order, as "owner/repo".
+	UntaggedRunnerProjects  map[string]bool
+	ProjectRunnerLookups    []string
 	UpdateNoteOnParentCalls []NoteOnParentRecord
 	MinimizedComments       []MinimizedCommentRecord
 	AddedReactions          []ReactionRecord
@@ -570,17 +652,31 @@ func (f *FakeClient) UpdateRepoVisibility(_ context.Context, owner, repo string,
 	fullName := owner + "/" + repo
 	for i := range f.Repos {
 		if f.Repos[i].FullName == fullName {
-			f.Repos[i].Private = private
+			setFakeRepoPrivate(&f.Repos[i], private)
 			return nil
 		}
 	}
 	for i := range f.CreatedRepos {
 		if f.CreatedRepos[i].FullName == fullName {
-			f.CreatedRepos[i].Private = private
+			setFakeRepoPrivate(&f.CreatedRepos[i], private)
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: %s/%s", ErrNotFound, owner, repo)
+}
+
+// setFakeRepoPrivate keeps a seeded Visibility in step with Private, the way
+// GitLab's own update does, so a stale "private" cannot outlive a change to
+// public. A repository seeded without a Visibility keeps none.
+func setFakeRepoPrivate(r *Repository, private bool) {
+	r.Private = private
+	if r.Visibility == "" {
+		return
+	}
+	r.Visibility = "public"
+	if private {
+		r.Visibility = "private"
+	}
 }
 
 func (f *FakeClient) DeleteRepo(_ context.Context, owner, repo string) error {
@@ -902,6 +998,9 @@ func (f *FakeClient) GetFileContentAtRef(_ context.Context, owner, repo, path, r
 	key := fmt.Sprintf("%s/%s/%s@%s", owner, repo, path, ref)
 	content, ok := f.FileContentsRef[key]
 	if !ok {
+		content, ok = f.FileContentsAnyRef[fmt.Sprintf("%s/%s/%s", owner, repo, path)]
+	}
+	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
 	return slices.Clone(content), nil
@@ -1124,6 +1223,11 @@ func (f *FakeClient) CreateBranchFromSHA(_ context.Context, owner, repo, branchN
 			return e
 		}
 	}
+	if f.CreateBranchFromSHAErrors != nil {
+		if e, ok := f.CreateBranchFromSHAErrors[owner+"/"+repo+"/"+sha]; ok {
+			return e
+		}
+	}
 	if e := f.err("CreateBranchFromSHA"); e != nil {
 		return e
 	}
@@ -1219,6 +1323,9 @@ func (f *FakeClient) CreateChangeProposal(_ context.Context, owner, repo, title,
 
 	f.proposalCounter++
 	cp := ChangeProposal{
+		// Synthetic immutable database ID in a distinct space from the
+		// display number, mirroring the real forges.
+		ID:     int64(9100000000 + f.proposalCounter),
 		URL:    fmt.Sprintf("https://forge.example.com/%s/%s/pull/%d", owner, repo, f.proposalCounter),
 		Title:  title,
 		Number: f.proposalCounter,
@@ -1240,6 +1347,7 @@ func (f *FakeClient) CreateCrossRepoChangeProposal(_ context.Context, baseOwner,
 	f.proposalCounter++
 	cp := ChangeProposal{
 		URL:      fmt.Sprintf("https://forge.example.com/%s/%s/pull/%d", baseOwner, baseRepo, f.proposalCounter),
+		ID:       int64(9100000000 + f.proposalCounter),
 		Title:    title,
 		Number:   f.proposalCounter,
 		Head:     headOwner + ":" + headBranch,
@@ -1427,6 +1535,7 @@ func (f *FakeClient) CreateOrUpdateRepoVariable(_ context.Context, owner, repo, 
 	}
 	f.VariableValues[key] = value
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariablesExist == nil {
 		f.VariablesExist = make(map[string]bool)
 	}
@@ -1481,7 +1590,7 @@ func (f *FakeClient) GetRepoVariableInfo(_ context.Context, owner, repo, name st
 	if !exists {
 		return RepoVariable{}, false, nil
 	}
-	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key]}, exists, nil
+	return RepoVariable{Value: value, FileType: f.VariableFileTypes[key], Masked: f.VariableMasked[key]}, exists, nil
 }
 
 func (f *FakeClient) ListRepoVariables(_ context.Context, owner, repo string) (map[string]string, error) {
@@ -1513,6 +1622,7 @@ func (f *FakeClient) DeleteRepoVariable(_ context.Context, owner, repo, name str
 
 	key := owner + "/" + repo + "/" + name
 	delete(f.VariableFileTypes, key)
+	delete(f.VariableMasked, key)
 	if f.VariableValues != nil {
 		delete(f.VariableValues, key)
 	}
@@ -1602,7 +1712,11 @@ func (f *FakeClient) CreateIssue(_ context.Context, owner, repo, title, body str
 		return nil, e
 	}
 	f.issueCounter++
+	// The synthetic immutable database ID lives in a distinct space from
+	// the display number, mirroring the real forges, so identity tests
+	// can detect conflation. Deterministic: 9000000000 + counter.
 	issue := Issue{
+		ID:     int64(9000000000 + f.issueCounter),
 		Number: f.issueCounter,
 		Title:  title,
 		Body:   body,
@@ -1655,6 +1769,76 @@ func (f *FakeClient) AddIssueLabels(_ context.Context, owner, repo string, numbe
 	return fmt.Errorf("issue #%d not found", number)
 }
 
+func (f *FakeClient) AddMergeRequestLabels(_ context.Context, owner, repo string, number int, labels ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("AddMergeRequestLabels"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	for _, pr := range f.PullRequests[key] {
+		if pr.Number != number {
+			continue
+		}
+		for _, label := range labels {
+			f.AddedMergeRequestLabels = append(f.AddedMergeRequestLabels, fmt.Sprintf("%s/%s/%d/%s", owner, repo, number, label))
+		}
+		return nil
+	}
+	return fmt.Errorf("pull request #%d not found", number)
+}
+
+func (f *FakeClient) EnsureLabel(_ context.Context, owner, repo, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("EnsureLabel"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	if slices.Contains(f.RepoLabels[key], name) {
+		return nil
+	}
+	if f.RepoLabels == nil {
+		f.RepoLabels = make(map[string][]string)
+	}
+	f.RepoLabels[key] = append(f.RepoLabels[key], name)
+	return nil
+}
+
+// LabelExists reports whether RepoLabels has name for owner/repo, matched
+// exactly.
+func (f *FakeClient) LabelExists(_ context.Context, owner, repo, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("LabelExists"); e != nil {
+		return false, e
+	}
+	return slices.Contains(f.RepoLabels[owner+"/"+repo], name), nil
+}
+
+// CreateLabel appends def.Name to RepoLabels and def to CreatedLabels. A
+// name already in RepoLabels returns ErrAlreadyExists and changes nothing.
+func (f *FakeClient) CreateLabel(_ context.Context, owner, repo string, def LabelDefinition) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CreateLabel"); e != nil {
+		return e
+	}
+	key := owner + "/" + repo
+	if slices.Contains(f.RepoLabels[key], def.Name) {
+		return fmt.Errorf("label %q: %w", def.Name, ErrAlreadyExists)
+	}
+	if f.RepoLabels == nil {
+		f.RepoLabels = make(map[string][]string)
+	}
+	if f.CreatedLabels == nil {
+		f.CreatedLabels = make(map[string][]LabelDefinition)
+	}
+	f.RepoLabels[key] = append(f.RepoLabels[key], def.Name)
+	f.CreatedLabels[key] = append(f.CreatedLabels[key], def)
+	return nil
+}
+
 func (f *FakeClient) GetIssue(_ context.Context, owner, repo string, number int) (*Issue, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1671,10 +1855,59 @@ func (f *FakeClient) GetIssue(_ context.Context, owner, repo string, number int)
 	return nil, ErrNotFound
 }
 
-func (f *FakeClient) CloseIssue(_ context.Context, _, _ string, _ int) error {
+func (f *FakeClient) CloseIssue(_ context.Context, owner, repo string, number int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.err("CloseIssue")
+	if e := f.err("CloseIssue"); e != nil {
+		return e
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+	})
+	return nil
+}
+
+// CloseIssueWithReason implements IssueCloseReasoner. It records the close
+// with its reason in ClosedIssues and, like the GitHub client, rejects an
+// unsupported reason without recording anything.
+func (f *FakeClient) CloseIssueWithReason(_ context.Context, owner, repo string, number int, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("CloseIssueWithReason"); e != nil {
+		return e
+	}
+	if !ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	f.ClosedIssues = append(f.ClosedIssues, ClosedIssueRecord{
+		Owner:  owner,
+		Repo:   repo,
+		Number: number,
+		Reason: reason,
+	})
+	return nil
+}
+
+// UpdateIssueBody records the call and rewrites the body of a matching
+// open issue.
+func (f *FakeClient) UpdateIssueBody(_ context.Context, owner, repo string, number int, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("UpdateIssueBody"); e != nil {
+		return e
+	}
+	f.UpdatedIssueBodies = append(f.UpdatedIssueBodies, UpdatedIssueBodyRecord{
+		Owner: owner, Repo: repo, Number: number, Body: body,
+	})
+	key := owner + "/" + repo
+	for i := range f.OpenIssues[key] {
+		if f.OpenIssues[key][i].Number == number {
+			f.OpenIssues[key][i].Body = body
+		}
+	}
+	return nil
 }
 
 func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, labels ...string) ([]Issue, error) {
@@ -1702,6 +1935,47 @@ func (f *FakeClient) ListOpenIssues(_ context.Context, owner, repo string, label
 		}
 	}
 	return filtered, nil
+}
+
+// SearchIssuesByTitle searches OpenIssues for owner/repo, which despite
+// its name holds every fake issue: an empty State counts as open. A
+// candidate's title must contain every term as a whole word, compared
+// without regard to case. At most q.MaxResults candidates are returned;
+// Complete reports whether that bound held them all. Each query is
+// recorded in TitleSearches.
+func (f *FakeClient) SearchIssuesByTitle(_ context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("SearchIssuesByTitle"); e != nil {
+		return nil, e
+	}
+	f.TitleSearches = append(f.TitleSearches, IssueTitleQuery{
+		Terms:      slices.Clone(q.Terms),
+		State:      q.State,
+		MaxResults: q.MaxResults,
+	})
+	result := &IssueSearchResult{Issues: []Issue{}, Complete: true}
+	for _, issue := range f.OpenIssues[owner+"/"+repo] {
+		state := issue.State
+		if state == "" {
+			state = IssueStateOpen
+		}
+		if q.State != IssueStateAll && q.State != state {
+			continue
+		}
+		words := strings.Fields(strings.ToLower(issue.Title))
+		if !slices.ContainsFunc(q.Terms, func(t string) bool { return !slices.Contains(words, strings.ToLower(t)) }) {
+			if len(result.Issues) >= q.MaxResults {
+				result.Complete = false
+				break
+			}
+			issue.State = state
+			issue.Labels = slices.Clone(issue.Labels)
+			issue.Assignees = slices.Clone(issue.Assignees)
+			result.Issues = append(result.Issues, issue)
+		}
+	}
+	return result, nil
 }
 
 func issueHasLabels(issue Issue, labels []string) bool {
@@ -1738,14 +2012,22 @@ func (f *FakeClient) CreateIssueComment(_ context.Context, owner, repo string, n
 	if e := f.err("CreateIssueComment"); e != nil {
 		return nil, e
 	}
+	// New comment IDs exceed every existing one, as on GitHub, so code
+	// that orders comments by ID sees the new comment as the newest.
+	for _, comments := range f.IssueComments {
+		for _, c := range comments {
+			f.commentCounter = max(f.commentCounter, c.ID)
+		}
+	}
 	f.commentCounter++
 	comment := IssueComment{
-		ID:        f.commentCounter,
-		NodeID:    fmt.Sprintf("IC_fake_%d", f.commentCounter),
-		HTMLURL:   fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
-		Body:      body,
-		Author:    f.AuthenticatedUser,
-		CreatedAt: "2026-01-01T00:00:00Z",
+		ID:          f.commentCounter,
+		NodeID:      fmt.Sprintf("IC_fake_%d", f.commentCounter),
+		HTMLURL:     fmt.Sprintf("https://github.com/%s/%s/issues/%d#issuecomment-%d", owner, repo, number, f.commentCounter),
+		Body:        body,
+		Author:      f.AuthenticatedUser,
+		CreatedAt:   "2026-01-01T00:00:00Z",
+		IssueNumber: number,
 	}
 	key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 	if f.IssueComments == nil {
@@ -1795,6 +2077,19 @@ func (f *FakeClient) GetNoteOnParent(_ context.Context, owner, repo, parentType 
 		}
 	}
 	return nil, fmt.Errorf("%w: comment %d", ErrNotFound, noteID)
+}
+
+// ProjectHasUntaggedRunner implements GitLabRunnerInspector from
+// UntaggedRunnerProjects.
+func (f *FakeClient) ProjectHasUntaggedRunner(_ context.Context, owner, repo string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := owner + "/" + repo
+	f.ProjectRunnerLookups = append(f.ProjectRunnerLookups, key)
+	if e := f.err("ProjectHasUntaggedRunner"); e != nil {
+		return false, e
+	}
+	return f.UntaggedRunnerProjects[key], nil
 }
 
 // UpdateNoteOnParent implements GitLabExtensions. See GetNoteOnParent.
@@ -1872,6 +2167,25 @@ func (f *FakeClient) MinimizeComment(_ context.Context, nodeID, reason string) e
 	return nil
 }
 
+// ListCommentMinimizedStates maps the node ID of every comment in
+// IssueComments for the thread to whether MinimizeComment has recorded it.
+func (f *FakeClient) ListCommentMinimizedStates(_ context.Context, owner, repo string, number int) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("ListCommentMinimizedStates"); e != nil {
+		return nil, e
+	}
+	minimized := map[string]bool{}
+	for _, m := range f.MinimizedComments {
+		minimized[m.NodeID] = true
+	}
+	states := map[string]bool{}
+	for _, c := range f.IssueComments[fmt.Sprintf("%s/%s/%d", owner, repo, number)] {
+		states[c.NodeID] = minimized[c.NodeID]
+	}
+	return states, nil
+}
+
 func (f *FakeClient) AddIssueReaction(_ context.Context, owner, repo string, number int, content string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1947,6 +2261,39 @@ func (f *FakeClient) ListIssueReactions(_ context.Context, owner, repo string, n
 	return reactions, nil
 }
 
+func (f *FakeClient) ListIssueLabelEvents(_ context.Context, owner, repo string, number int) ([]IssueLabelEvent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("ListIssueLabelEvents"); e != nil {
+		return nil, e
+	}
+	if f.IssueLabelEvents != nil {
+		key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
+		if events, ok := f.IssueLabelEvents[key]; ok {
+			out := make([]IssueLabelEvent, len(events))
+			copy(out, events)
+			return out, nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *FakeClient) RemoveIssueLabel(_ context.Context, owner, repo string, number int, label string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("RemoveIssueLabel"); e != nil {
+		return e
+	}
+	f.RemovedIssueLabels = append(f.RemovedIssueLabels, fmt.Sprintf("%s/%s/%d/%s", owner, repo, number, label))
+	issues := f.OpenIssues[owner+"/"+repo]
+	for i := range issues {
+		if issues[i].Number == number {
+			issues[i].Labels = slices.DeleteFunc(issues[i].Labels, func(l string) bool { return l == label })
+		}
+	}
+	return nil
+}
+
 func (f *FakeClient) GetPullRequestInfo(_ context.Context, owner, repo string, number int) (*PullRequestInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1957,6 +2304,23 @@ func (f *FakeClient) GetPullRequestInfo(_ context.Context, owner, repo string, n
 		key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 		if info, ok := f.PullRequestInfos[key]; ok {
 			return &info, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (f *FakeClient) GetPullRequestAuthorizationContext(_ context.Context, owner, repo string, number int) (*PullRequestAuthorizationContext, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.err("GetPullRequestAuthorizationContext"); e != nil {
+		return nil, e
+	}
+	if f.PullRequestAuthContexts != nil {
+		key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
+		if ctx, ok := f.PullRequestAuthContexts[key]; ok {
+			out := ctx
+			out.Labels = append([]string(nil), ctx.Labels...)
+			return &out, nil
 		}
 	}
 	return nil, ErrNotFound
@@ -2005,7 +2369,21 @@ func (f *FakeClient) ListPullRequestFileDiffs(_ context.Context, owner, repo str
 	if f.PRFileDiffs != nil {
 		key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 		if files, ok := f.PRFileDiffs[key]; ok {
-			return slices.Clone(files), nil
+			cloned := slices.Clone(files)
+			if verified, configured := f.PRFileDiffModes[key]; configured {
+				for i := range cloned {
+					cloned[i].ModesVerified = verified
+				}
+			} else {
+				for i := range cloned {
+					// Fake diffs represent complete fixtures unless a test
+					// explicitly models unavailable forge metadata.
+					if !cloned[i].ModesVerified {
+						cloned[i].ModesVerified = true
+					}
+				}
+			}
+			return cloned, nil
 		}
 	}
 	return nil, nil
@@ -2303,6 +2681,39 @@ func (f *FakeClient) GetAppClientID(_ context.Context, slug string) (string, err
 	return "", fmt.Errorf("%w: app %s", ErrNotFound, slug)
 }
 
+func (f *FakeClient) GetIssueOrPullRequestNodeID(_ context.Context, owner, repo string, number int) (string, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("GetIssueOrPullRequestNodeID"); e != nil {
+		return "", "", e
+	}
+
+	key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
+	if f.IssueOrPullRequestNodeIDs != nil {
+		if n, ok := f.IssueOrPullRequestNodeIDs[key]; ok {
+			return n.Typename, n.NodeID, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w: %s", ErrNotFound, key)
+}
+
+func (f *FakeClient) GetCommentActor(_ context.Context, commentID string) (CommentActor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("GetCommentActor"); e != nil {
+		return CommentActor{}, e
+	}
+
+	// CommentActor holds no slices, maps or pointers, so the value is a
+	// copy of the stored entry.
+	if a, ok := f.CommentActors[commentID]; ok {
+		return a, nil
+	}
+	return CommentActor{}, fmt.Errorf("%w: comment %s", ErrNotFound, commentID)
+}
+
 func (f *FakeClient) GetCollaboratorPermission(_ context.Context, owner, repo, username string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2318,6 +2729,46 @@ func (f *FakeClient) GetCollaboratorPermission(_ context.Context, owner, repo, u
 		}
 	}
 	return "", ErrNotFound
+}
+
+func (f *FakeClient) GetCollaboratorPermissionDetail(_ context.Context, owner, repo, username string) (GitHubCollaboratorPermissionDetail, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("GetCollaboratorPermissionDetail"); e != nil {
+		return GitHubCollaboratorPermissionDetail{}, e
+	}
+
+	key := owner + "/" + repo + "/" + username
+	if f.CollaboratorPermissionErrors != nil {
+		if e, ok := f.CollaboratorPermissionErrors[key]; ok {
+			return GitHubCollaboratorPermissionDetail{}, e
+		}
+	}
+	if f.CollaboratorPermissionDetails != nil {
+		if detail, ok := f.CollaboratorPermissionDetails[key]; ok {
+			return detail, nil
+		}
+	}
+	if f.CollaboratorPermissions != nil {
+		if role, ok := f.CollaboratorPermissions[key]; ok {
+			return fakeCollaboratorDetailFromRole(role), nil
+		}
+	}
+	return GitHubCollaboratorPermissionDetail{}, ErrNotFound
+}
+
+func fakeCollaboratorDetailFromRole(role string) GitHubCollaboratorPermissionDetail {
+	switch role {
+	case "maintain":
+		return GitHubCollaboratorPermissionDetail{RoleName: "maintain", Permission: "write"}
+	case "triage":
+		return GitHubCollaboratorPermissionDetail{RoleName: "triage", Permission: "read"}
+	case "admin", "write", "read", "none":
+		return GitHubCollaboratorPermissionDetail{RoleName: role, Permission: role}
+	default:
+		return GitHubCollaboratorPermissionDetail{RoleName: role, Permission: role}
+	}
 }
 
 func (f *FakeClient) AddCollaborator(_ context.Context, owner, repo, username, permission string) error {
@@ -2521,6 +2972,9 @@ func cloneProtectedBranchRule(rule *ProtectedBranchRule) *ProtectedBranchRule {
 	}
 	if rule.MergeAccessLevels != nil {
 		out.MergeAccessLevels = append([]ProtectedBranchAccess(nil), rule.MergeAccessLevels...)
+	}
+	if rule.UnprotectAccessLevels != nil {
+		out.UnprotectAccessLevels = append([]ProtectedBranchAccess(nil), rule.UnprotectAccessLevels...)
 	}
 	return &out
 }

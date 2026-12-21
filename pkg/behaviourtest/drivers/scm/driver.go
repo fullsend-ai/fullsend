@@ -21,6 +21,9 @@ import (
 type Driver interface {
 	CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*forge.Issue, error)
 	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// EnsureLabel creates a repository label, returning nil when it
+	// already exists. It fires no issue event, so no workflow run starts.
+	EnsureLabel(ctx context.Context, owner, repo, name string) error
 	AddComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error)
 	GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error)
 	// ListOpenIssues returns the repository's open issues (pull requests
@@ -108,4 +111,13 @@ type Driver interface {
 // Driver implementations keep compiling.
 type PullRequestHeadSHAReader interface {
 	GetPullRequestHeadSHA(ctx context.Context, owner, repo string, number int) (string, error)
+}
+
+// CommentMinimizedReader is an optional extension of Driver that reads
+// which comments on an issue or change proposal are minimized, folded
+// out of view on the forge, keyed by forge.IssueComment.NodeID. It is
+// separate so external Driver implementations keep compiling, and only
+// forges that can minimize a comment implement it.
+type CommentMinimizedReader interface {
+	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
 }

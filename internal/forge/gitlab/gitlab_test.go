@@ -397,6 +397,45 @@ func TestGetRepo_Fork(t *testing.T) {
 	assert.True(t, repo.Fork)
 }
 
+// GitLab has three visibility levels. Private stays true for everything that
+// is not public, so Visibility carries the exact level for callers that need
+// members-only access.
+func TestGetRepo_Visibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		visibility any
+		want       string
+		private    bool
+	}{
+		{"private", "private", "private", true},
+		{"internal", "internal", "internal", true},
+		{"public", "public", "public", false},
+		{"not reported", nil, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mux := setupTest(t)
+			handlerCalled := false
+			mux.HandleFunc("/api/v4/projects/mygroup%2Fmyrepo", func(w http.ResponseWriter, r *http.Request) {
+				handlerCalled = true
+				json.NewEncoder(w).Encode(map[string]any{
+					"id":                  42,
+					"name":                "myrepo",
+					"path_with_namespace": "mygroup/myrepo",
+					"default_branch":      "main",
+					"visibility":          tc.visibility,
+				})
+			})
+
+			repo, err := client.GetRepo(context.Background(), "mygroup", "myrepo")
+
+			require.NoError(t, err)
+			assert.True(t, handlerCalled, "expected the project handler to be invoked")
+			assert.Equal(t, tc.want, repo.Visibility)
+			assert.Equal(t, tc.private, repo.Private)
+		})
+	}
+}
+
 func TestGetRepo_NotFound(t *testing.T) {
 	client, mux := setupTest(t)
 	mux.HandleFunc("/api/v4/projects/owner%2Fgone", func(w http.ResponseWriter, r *http.Request) {
@@ -697,6 +736,7 @@ func TestListOrgRepos(t *testing.T) {
 	assert.Equal(t, "public-repo", repos[0].Name)
 	assert.Equal(t, "myorg/public-repo", repos[0].FullName)
 	assert.Equal(t, int64(1), repos[0].ID)
+	assert.Equal(t, "public", repos[0].Visibility)
 	assert.Equal(t, 1, callCount, "only one page fetched because first page had fewer than 100 items")
 }
 
@@ -736,6 +776,7 @@ func TestCreateRepo(t *testing.T) {
 	assert.Equal(t, "new-repo", repo.Name)
 	assert.Equal(t, "myorg/new-repo", repo.FullName)
 	assert.True(t, repo.Private)
+	assert.Equal(t, "private", repo.Visibility)
 }
 
 func TestCreateRepo_Public(t *testing.T) {
@@ -946,6 +987,49 @@ func TestCreateBranchFromSHA_GenericError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "create branch feature-branch from SHA")
 	assert.False(t, forge.IsAlreadyExists(err), "non-400 error should not be ErrAlreadyExists")
+}
+
+func TestCreateBranchFromSHA_SHANotInRepo(t *testing.T) {
+	client, mux := setupTest(t)
+
+	handlerCalled := false
+	// Response GitLab returns when the SHA is an upstream commit that an
+	// unsynced fork does not contain (#8841).
+	mux.HandleFunc("/api/v4/projects/owner%2Frepo/repository/branches", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{
+			"message": "Failed to create branch 'feature-branch': invalid reference name 'abc123sha'",
+		})
+	})
+
+	err := client.CreateBranchFromSHA(context.Background(), "owner", "repo", "feature-branch", "abc123sha")
+	assert.True(t, handlerCalled, "expected the branches handler to be invoked")
+	require.Error(t, err)
+	assert.True(t, forge.IsNotFound(err), "expected ErrNotFound, got: %v", err)
+	assert.False(t, forge.IsAlreadyExists(err))
+	assert.Contains(t, err.Error(), "invalid reference name")
+}
+
+func TestCreateBranchFromSHA_OtherBadRequest(t *testing.T) {
+	client, mux := setupTest(t)
+
+	handlerCalled := false
+	mux.HandleFunc("/api/v4/projects/owner%2Frepo/repository/branches", func(w http.ResponseWriter, r *http.Request) {
+		handlerCalled = true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{
+			"message": "Branch name is invalid",
+		})
+	})
+
+	err := client.CreateBranchFromSHA(context.Background(), "owner", "repo", "feature-branch", "abc123sha")
+	assert.True(t, handlerCalled, "expected the branches handler to be invoked")
+	require.Error(t, err)
+	assert.False(t, forge.IsNotFound(err), "unrelated 400 should not be ErrNotFound")
+	assert.False(t, forge.IsAlreadyExists(err), "unrelated 400 should not be ErrAlreadyExists")
 }
 
 func TestGetRef(t *testing.T) {
@@ -3563,4 +3647,21 @@ func TestDeleteIssueComment_MRNoteTarget_NotFound(t *testing.T) {
 	err := client.DeleteIssueComment(ctx, "own", "repo", 999)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not find merge request containing this note")
+}
+
+func TestAPIError_IsDefinitiveRejection(t *testing.T) {
+	cases := map[int]bool{
+		http.StatusBadRequest:          true,
+		http.StatusForbidden:           true,
+		http.StatusUnprocessableEntity: true,
+		http.StatusTooManyRequests:     true,
+		http.StatusRequestTimeout:      false,
+		http.StatusInternalServerError: false,
+		http.StatusBadGateway:          false,
+		http.StatusGatewayTimeout:      false,
+	}
+	for code, want := range cases {
+		err := fmt.Errorf("create pipeline: %w", &APIError{StatusCode: code})
+		assert.Equal(t, want, forge.IsDefinitiveRejection(err), "status %d", code)
+	}
 }

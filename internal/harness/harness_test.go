@@ -301,6 +301,24 @@ func TestResolveRelativeTo_HostFileTraversalRejected(t *testing.T) {
 	assert.Contains(t, err.Error(), "resolves outside fullsend directory")
 }
 
+// A local harness's api_servers[].script keeps resolving against the harness
+// directory, as today: only a URL-fetched base's entries are rewritten to the
+// cached copy at composition time.
+func TestResolveRelativeTo_APIServers(t *testing.T) {
+	h := &Harness{
+		Agent: "agents/test.md",
+		APIServers: []APIServer{
+			{Name: "api", Script: "scripts/api.sh", Port: 8080},
+			{Name: "empty-script", Script: ""},
+		},
+	}
+
+	require.NoError(t, h.ResolveRelativeTo("/base/dir"))
+
+	assert.Equal(t, "/base/dir/scripts/api.sh", h.APIServers[0].Script)
+	assert.Equal(t, "", h.APIServers[1].Script, "an empty script stays empty")
+}
+
 func TestLoad_FileNotFound(t *testing.T) {
 	_, err := Load("/nonexistent/path.yaml")
 	require.Error(t, err)
@@ -812,10 +830,10 @@ func TestValidateRunnerEnvWith_ValidationLoopSchemaVarSet(t *testing.T) {
 }
 
 func TestValidateRunnerEnvWith_SkipsValidationLoopPreflightCheck(t *testing.T) {
-	// D9 of the preflight-check-credential-safety change: preflight_check
-	// references are validated by the allowlist scan in internal/cli
-	// (runPreflightCheck), not by this host-env validation, so an unset
-	// reference in the command is not an error at this gate.
+	// preflight_check references are validated by the allowlist scan in
+	// internal/cli (runPreflightCheck), not by this host-env validation
+	// (#8722), so an unset reference in the command is not an error at
+	// this gate.
 	h := &Harness{
 		Agent: "agents/test.md",
 		Role:  "test",
@@ -824,6 +842,29 @@ func TestValidateRunnerEnvWith_SkipsValidationLoopPreflightCheck(t *testing.T) {
 			PreflightCheck: "test -d ${MISSING_DIR}",
 		},
 	}
+	lookup := func(key string) (string, bool) { return "", false }
+	require.NoError(t, h.ValidateRunnerEnvWith(lookup))
+}
+
+func TestValidateRunnerEnvWith_SkipsTopLevelPreflightCheck(t *testing.T) {
+	// Mirroring the nested field (#8722): the
+	// top-level preflight_check is not scanned by this host-env validation.
+	// ValidateRunnerEnvWith runs before the ADR 0055 env.runner merge with
+	// a host-environment-only lookup, so it cannot see harness declarations —
+	// a ${VAR} declared only in env.runner would false-fail here. The
+	// preflight allowlist scan in internal/cli (runPreflightCheck) is the
+	// single reference gate for this field.
+	h := &Harness{
+		Agent:          "agents/test.md",
+		Role:           "test",
+		PreflightCheck: `python3 -c "import ${PREFLIGHT_LIB}"`,
+		Env: &EnvConfig{
+			Runner: map[string]string{"PREFLIGHT_LIB": "jsonschema"},
+		},
+	}
+	// The lookup simulates the host environment before the ADR 0055 merge:
+	// PREFLIGHT_LIB is declared only in env.runner, so the host lookup
+	// cannot resolve it; the exclusion keeps that from failing here.
 	lookup := func(key string) (string, bool) { return "", false }
 	require.NoError(t, h.ValidateRunnerEnvWith(lookup))
 }
@@ -1291,6 +1332,39 @@ validation_loop:
 	require.NoError(t, err)
 	require.NotNil(t, h.ValidationLoop)
 	assert.Empty(t, h.ValidationLoop.PreflightCheck)
+}
+
+func TestLoad_TopLevelPreflightCheck(t *testing.T) {
+	content := `
+agent: agents/test.md
+role: test
+preflight_check: 'python3 -c "import jsonschema"'
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+
+	h, err := Load(path)
+	require.NoError(t, err)
+	// Load-only: preflight_check carries no structural
+	// Validate() rule, so a document setting it must load cleanly and the
+	// literal host command must arrive verbatim (ADR 0128).
+	assert.Equal(t, `python3 -c "import jsonschema"`, h.PreflightCheck)
+}
+
+func TestLoad_TopLevelPreflightCheckAbsent(t *testing.T) {
+	content := `
+agent: agents/test.md
+role: test
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+
+	h, err := Load(path)
+	require.NoError(t, err)
+	// Absent key leaves the empty string: no gate, status-quo behavior (#8722).
+	assert.Empty(t, h.PreflightCheck)
 }
 
 func TestValidateFilesExist_BareProviderNameSkipped(t *testing.T) {
@@ -2222,6 +2296,40 @@ role: test
 	assert.Nil(t, h.MaxRuntimeFetches)
 }
 
+func TestLoad_AllowCIVariableCredential(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "set", content: "agent: agents/code.md\nrole: test\nallow_ci_variable_credential: true\n", want: true},
+		{name: "explicit false", content: "agent: agents/code.md\nrole: test\nallow_ci_variable_credential: false\n", want: false},
+		{name: "omitted defaults to false", content: "agent: agents/code.md\nrole: test\n", want: false},
+		{
+			name:    "ignored under overlays",
+			content: "agent: agents/code.md\nrole: test\noverlays:\n  - when: 'true'\n    allow_ci_variable_credential: true\n",
+			want:    false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "h.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o644))
+			h, err := Load(path)
+			require.NoError(t, err)
+			require.NoError(t, h.ResolveOverlays(nil, "gitlab", nil))
+			assert.Equal(t, tt.want, h.AllowCIVariableCredential)
+		})
+	}
+}
+
+func TestLoad_AllowCIVariableCredentialRejectsNonBool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent: agents/code.md\nrole: test\nallow_ci_variable_credential: sometimes\n"), 0o644))
+	_, err := Load(path)
+	require.Error(t, err)
+}
+
 func TestLoad_ReadonlyRepoField(t *testing.T) {
 	content := `
 agent: agents/review.md
@@ -2234,7 +2342,7 @@ role: review
 
 	h, err := Load(path)
 	require.NoError(t, err)
-	assert.True(t, h.ReadonlyRepo)
+	assert.True(t, h.RepoReadonly())
 }
 
 func TestLoad_ReadonlyRepoFieldOmitted(t *testing.T) {
@@ -2248,7 +2356,7 @@ role: code
 
 	h, err := Load(path)
 	require.NoError(t, err)
-	assert.False(t, h.ReadonlyRepo)
+	assert.False(t, h.RepoReadonly())
 }
 
 // --- ValidForgePlatform tests ---

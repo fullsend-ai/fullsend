@@ -37,8 +37,8 @@ const claudeNodeVar = "FULLSEND_CLAUDE_NODE"
 // harness-owned /sandbox/workspace/bin to PATH and sources harness .env.d
 // files, so neither a `claude` file there nor a PATH change in an env file
 // decides which binary the run starts.
-func claudeBinaryPin() string {
-	return binaryPin(claudeBinaryVar, claudeNodeVar, "claude")
+func claudeBinaryPin(hooksEnabled bool) string {
+	return binaryPin(claudeBinaryVar, claudeNodeVar, "claude", hooksEnabled)
 }
 
 // claudeLoaderEnvUnset clears, after .env, the variables that load code into
@@ -68,6 +68,19 @@ const claudeSettingsEnvUnset = "unset CLAUDE_CODE_SAFE_MODE CLAUDE_CODE_SIMPLE C
 // refuses from .env. The settings document sets them to "" as well, so a
 // settings file's env block cannot hand one to the shells Claude Code starts.
 var claudeShellStartupEnv = []string{"BASH_ENV", "ENV"}
+
+// claudeDebugPrintEnv are the debug switches envDataDropNames refuses from
+// .env because they print credentials to stderr, which reaches the job log.
+// Claude Code applies a settings file's env block to its own process, so the
+// settings document sets each to "" as well.
+var claudeDebugPrintEnv = []string{"GOOGLE_SDK_NODE_LOGGING", "NODE_DEBUG", "BUN_CONFIG_VERBOSE_FETCH"}
+
+// claudeEmptyPinnedEnv returns claudeShellStartupEnv and claudeDebugPrintEnv:
+// the names every --settings document sets to "" (claudeNonessentialSettings,
+// claudeRunnerSettings, claudeGatewaySettings).
+func claudeEmptyPinnedEnv() []string {
+	return append(append([]string{}, claudeShellStartupEnv...), claudeDebugPrintEnv...)
+}
 
 // ClaudeRuntime implements Runtime using the Claude Code CLI.
 type ClaudeRuntime struct{}
@@ -130,6 +143,15 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 	sandboxName := input.SandboxName()
 	configDir := r.ConfigDir()
 
+	// Persona routing (ADR 0104), only behind a live agents[].subagents
+	// entry: each persona becomes an agent file with the runner-resolved
+	// model, and the agent definition gains the runtime note naming them.
+	// Resolved before any sandbox call, so a config error fails fast.
+	personaFiles, agentData, err := claudePersonas(input, agentData, claudeGatewayRunFor(sandboxName) != nil)
+	if err != nil {
+		return err
+	}
+
 	// On the gateway route a gateway/ model in the frontmatter must reach
 	// Claude Code as an explicit --model without the prefix.
 	agentModel := AgentDefinitionModel(agentPath)
@@ -151,8 +173,20 @@ func (r ClaudeRuntime) Bootstrap(input BootstrapInput) error {
 
 	agentDest := agentDestName(input.AgentName(), agentPath)
 
-	if err := uploadBytes(sandboxName, fmt.Sprintf("%s/agents/%s", configDir, agentDest), agentData); err != nil {
-		return fmt.Errorf("copying agent definition: %w", err)
+	// The agent definition and every persona file go up in one archive, so
+	// the cost does not grow with the number of personas.
+	agentFiles := []sandbox.FileUpload{{
+		Data:       agentData,
+		RemotePath: fmt.Sprintf("%s/agents/%s", configDir, agentDest),
+	}}
+	for _, p := range personaFiles {
+		agentFiles = append(agentFiles, sandbox.FileUpload{
+			Data:       p.Data,
+			RemotePath: fmt.Sprintf("%s/agents/%s.md", configDir, p.Name),
+		})
+	}
+	if err := sandbox.UploadFiles(sandboxName, agentFiles); err != nil {
+		return fmt.Errorf("copying agent definition and personas: %w", err)
 	}
 
 	if err := uploadHarnessSkills(sandboxName, configDir+"/skills", input.SkillDirs()); err != nil {
@@ -370,7 +404,7 @@ func claudeShouldFallBack(res claudeAttemptResult) bool {
 // abandoned for a fallback, within timeout. The transcript would otherwise
 // be extracted and reported as an error on a run that went on to succeed;
 // a failure to remove it is only reported.
-func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, timeout time.Duration, printer *ui.Printer) {
+func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, timeout time.Duration, progressVerbosity string, printer *ui.Printer) {
 	if !claudeSessionIDPattern.MatchString(sessionID) {
 		return
 	}
@@ -380,7 +414,7 @@ func (r ClaudeRuntime) claudeRemoveTranscript(sandboxName, sessionID string, tim
 		if cerr != nil {
 			msg = cerr.Error()
 		}
-		printer.StepWarn("Could not remove the abandoned attempt's transcript: " + sanitizeOutput(msg))
+		printer.StepWarn(detailWarning("Could not remove the abandoned attempt's transcript", sanitizeOutput(msg), progressVerbosity))
 	}
 }
 
@@ -411,7 +445,7 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 
 	handler := params.OnEvent
 	if handler == nil {
-		renderer := NewEventRenderer(printer)
+		renderer := newEventRendererAt(printer, params.ProgressVerbosity)
 		handler = renderer.Handle
 	}
 	// Always wrap handler to capture metrics regardless of custom/default path.
@@ -420,6 +454,11 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 		recordClaudeMetrics(metrics, evt)
 		innerHandler(evt)
 	}
+
+	// Every model attempt writes to the same stderr sink, so at quiet a
+	// fallback run keeps one file and prints one count line.
+	agentStderr, endAgentStderr := openAgentStderr(params, printer)
+	defer endAgentStderr()
 
 	chain := claudeModelChain(params, gw != nil)
 	// lastSession is the session of the attempt that just ended. It is
@@ -430,13 +469,13 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 		attemptParams := params
 		attemptParams.Model = model
 		attemptParams.Timeout = timeout
-		res := r.runAttempt(ctx, attemptParams, mayFallBack, handler, printer)
+		res := r.runAttempt(ctx, attemptParams, mayFallBack, agentStderr, handler, printer)
 		lastSession = res.sessionID
 		return res
 	}
 	onFallback := func(prev, next string, budget time.Duration) bool {
 		printer.StepWarn(modelFallbackWarning(prev, next, fallbackReasonNotServed))
-		r.claudeRemoveTranscript(params.SandboxName, lastSession, min(10*time.Second, budget), printer)
+		r.claudeRemoveTranscript(params.SandboxName, lastSession, min(10*time.Second, budget), params.ProgressVerbosity, printer)
 		return true
 	}
 	var result claudeAttemptResult
@@ -482,7 +521,7 @@ func (r ClaudeRuntime) Run(ctx context.Context, params RunParams, printer *ui.Pr
 // params.Timeout. When mayFallBack is set, its events are withheld until
 // the model produces output (see attemptGate), so an attempt abandoned
 // for a fallback leaves nothing behind in the run's output.
-func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFallBack bool, handler func(AgentEvent), printer *ui.Printer) (res claudeAttemptResult) {
+func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFallBack bool, agentStderr io.Writer, handler func(AgentEvent), printer *ui.Printer) (res claudeAttemptResult) {
 	// synthetic is set while the assistant message being read is one
 	// Claude Code wrote itself: the parser emits an InitEvent with the
 	// message's model ahead of its content, and text under
@@ -498,7 +537,12 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 	defer func() { res.model, res.held, res.answered = params.Model, gate.held, gate.answered }()
 
 	cmd := buildRunCommand(params)
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, os.Stderr)
+	// Claude Code's stderr goes to the job log, or at quiet to the stderr
+	// file; mask credentials on the way (stderr_redact.go). Flushed when the
+	// attempt ends, before the next attempt writes to the same sink.
+	stderrW := newStderrRedactingWriter(agentStderr)
+	defer func() { _ = stderrW.Flush() }()
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, params.Timeout, stderrW)
 	if err != nil {
 		return claudeAttemptResult{exitCode: -1, execErr: err}
 	}
@@ -537,6 +581,7 @@ func (r ClaudeRuntime) runAttempt(ctx context.Context, params RunParams, mayFall
 	}
 
 	waitErr := execCmd.Wait()
+	_ = stderrW.Flush()
 	exitCode := -1
 	if execCmd.ProcessState != nil {
 		exitCode = execCmd.ProcessState.ExitCode()
@@ -558,7 +603,8 @@ func (r ClaudeRuntime) ClearIterationArtifacts(sandboxName string) error {
 	return err
 }
 
-func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir string) error {
+func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progressVerbosity string) error {
+	rep := newTranscriptReport(agentLabel, progressVerbosity)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating output dir: %w", err)
 	}
@@ -571,16 +617,17 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir str
 
 	configDir := r.ConfigDir()
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("find %s -name '*.jsonl' 2>/dev/null || true", configDir),
+		fmt.Sprintf("find %s -type f -name '*.jsonl' 2>/dev/null || true", configDir),
 		10*time.Second,
 	)
 	if err != nil {
 		return fmt.Errorf("finding transcripts: %w", err)
 	}
+	defer rep.end()
 
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
-		fmt.Fprintf(os.Stderr, "  [%s] No transcripts found\n", agentLabel)
+		rep.noneFound("No transcripts found")
 		return nil
 	}
 
@@ -593,29 +640,32 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir str
 
 		f, createErr := root.Create(localName)
 		if createErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Skipping (path rejected): %s: %v\n", agentLabel, localName, createErr)
+			rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 			continue
 		}
 		f.Close()
 
 		localPath := filepath.Join(outputDir, localName)
 		os.Remove(localPath)
-		if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
-			fmt.Fprintf(os.Stderr, "  [%s] Failed to copy transcript: %v\n", agentLabel, dlErr)
+		// Through a temporary directory: a transcript path replaced with a
+		// directory would otherwise unpack its contents into outputDir.
+		if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
+			rep.skip("Failed to copy transcript: %v", dlErr)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "  [%s] Saved transcript: %s\n", agentLabel, localName)
+		rep.saved("Saved transcript: %s", localName)
 	}
 
 	return nil
 }
 
+// ExtractDebugLog downloads Claude Code's --debug-file log, redacted
+// (downloadRedactedDebugLog).
 func (r ClaudeRuntime) ExtractDebugLog(sandboxName, localPath, debug string) error {
 	if debug == "" {
 		return nil
 	}
-	remotePath := r.WorkspaceDir() + "/" + claudeDebugLog
-	return sandbox.DownloadFile(sandboxName, remotePath, localPath)
+	return downloadRedactedDebugLog(sandboxName, r.WorkspaceDir()+"/"+claudeDebugLog, localPath)
 }
 
 func (ClaudeRuntime) ParseTranscriptErrors(transcriptDir string) []TranscriptError {
@@ -725,15 +775,17 @@ func skillDestNames(skillDirs []string) []nameEntry {
 // skill.SandboxName (declared SKILL.md name, else basename) so nested forge
 // skills that share a leaf directory upload to distinct destinations.
 // Every destination name must be a single sandbox-safe path segment
-// (skill.ValidName) and collisions fail, both before any upload.
+// (skill.ValidName) and collisions fail, both before any upload. All skills
+// go up in one sandbox.UploadDirs call (one archive, one upload, one
+// extraction), so bootstrap cost does not grow with the skill count (#10219).
 func uploadHarnessSkills(sandboxName, skillsRoot string, skillDirs []string) error {
-	return uploadHarnessSkillsWith(sandbox.Upload, sandboxName, skillsRoot, skillDirs)
+	return uploadHarnessSkillsWith(sandbox.UploadDirs, sandboxName, skillsRoot, skillDirs)
 }
 
 // uploadHarnessSkillsWith is uploadHarnessSkills with the upload function
 // injected, so runtimes that stub sandbox uploads in tests (dummy) share
 // the same naming and collision rules.
-func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot string, skillDirs []string) error {
+func uploadHarnessSkillsWith(uploadDirs sandboxUploadDirsFunc, sandboxName, skillsRoot string, skillDirs []string) error {
 	entries := skillDestNames(skillDirs)
 	for _, e := range entries {
 		if !skill.ValidName(e.name) {
@@ -743,20 +795,29 @@ func uploadHarnessSkillsWith(upload sandboxUploadFunc, sandboxName, skillsRoot s
 	if err := duplicateNameError("skill", entries); err != nil {
 		return err
 	}
-	for _, skillPath := range skillDirs {
-		if skillPath == "" {
+	if len(entries) == 0 {
+		return nil
+	}
+	// duplicateNameError lets the same path listed twice through; upload it
+	// once, as the per-skill loop's second upload just replaced the first.
+	dirs := make([]sandbox.NamedDir, 0, len(entries))
+	uploaded := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if uploaded[e.name] {
 			continue
 		}
-		name := skill.SandboxName(skillPath)
-		dest := skillsRoot + "/" + name
-		if err := upload(sandboxName, skillPath, dest); err != nil {
-			return fmt.Errorf("copying skill %q: %w", skillPath, err)
-		}
-		if base := filepath.Base(skillPath); base != name {
-			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, name)
+		uploaded[e.name] = true
+		dirs = append(dirs, sandbox.NamedDir{LocalPath: e.path, Name: e.name})
+	}
+	if err := uploadDirs(sandboxName, skillsRoot, dirs); err != nil {
+		return fmt.Errorf("copying skills to %q: %w", skillsRoot, err)
+	}
+	for _, d := range dirs {
+		if base := filepath.Base(d.LocalPath); base != d.Name {
+			fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox as %q, its declared SKILL.md name\n", base, d.Name)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", name)
+		fmt.Fprintf(os.Stderr, "Skill %q: uploaded to sandbox\n", d.Name)
 	}
 	return nil
 }
@@ -788,10 +849,40 @@ func claudeModelID(name string, aliases map[string]string) string {
 
 // claudeNonessentialTrafficEnv turns off Claude Code's nonessential traffic
 // to Anthropic; every run sets it (claudeRunnerSettings, buildRunCommand).
-const (
-	claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
-	claudeNonessentialSettings   = `{"env":{"` + claudeNonessentialTrafficEnv + `":"1"}}`
-)
+const claudeNonessentialTrafficEnv = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+
+// claudeNonessentialSettings is the --settings document of a run without the
+// hooks document: it sets claudeNonessentialTrafficEnv to "1", and
+// claudeShellStartupEnv and claudeDebugPrintEnv to "", above the repository's
+// settings files, whose env block would otherwise set them inside Claude Code.
+var claudeNonessentialSettings = func() string {
+	env := map[string]string{claudeNonessentialTrafficEnv: "1"}
+	for _, key := range claudeEmptyPinnedEnv() {
+		env[key] = ""
+	}
+	data, err := json.Marshal(map[string]any{"env": env})
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}()
+
+// claudeHeadlessDeniedTools are the session-scheduling tools every run denies
+// with --disallowedTools (#9231). They only make sense in an interactive
+// session: in a one-shot --print run a pending ScheduleWakeup keeps the
+// process alive after the final result until the wakeup fires. A
+// command-line deny removes them from the model's tool list whatever the
+// agent definition's tools: or the repository's permissions allow, so an
+// agent definition without its own disallowedTools: is covered too.
+var claudeHeadlessDeniedTools = []string{
+	"ScheduleWakeup",
+	"CronCreate",
+	"CronDelete",
+	"CronList",
+	"Monitor",
+	"RemoteTrigger",
+	"PushNotification",
+}
 
 // buildRunCommand renders the in-sandbox command line. When sandbox hooks are
 // enabled (params.HooksSettingsPath set), the launch refuses to start claude
@@ -843,7 +934,7 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 		// either. With sandbox hooks the hooks guard runs on both sides of
 		// .env (claudeGuardedEnv).
 		fmt.Sprintf("cd %s && %s%s && %s%s && %s",
-			shellQuote(params.RepoDir), claudeBinaryPin(), preEnv,
+			shellQuote(params.RepoDir), claudeBinaryPin(params.HooksSettingsPath != ""), preEnv,
 			claudeGuardedEnv(envFile, params.HooksSettingsPath != "", gw == nil, hookDigests),
 			postEnv, cliLaunch(claudeBinaryVar, claudeNodeVar)),
 		"--print",
@@ -859,11 +950,14 @@ func buildRunCommandWithDigests(params RunParams, hookDigests claudeHookDigests)
 	} else if params.HooksSettingsPath != "" {
 		parts = append(parts, fmt.Sprintf("--settings '%s'", strings.ReplaceAll(params.HooksSettingsPath, "'", "'\\''")))
 	} else {
-		// No hooks document: --settings still pins the variable above the
+		// No hooks document: --settings still pins the variables above the
 		// repository's settings files, which would otherwise win over the
-		// exported value.
+		// exported value (claudeNonessentialSettings).
 		parts = append(parts, "--settings "+shellQuote(claudeNonessentialSettings))
 	}
+	// The option takes a variadic list, so it is followed by another flag,
+	// never by the positional prompt.
+	parts = append(parts, "--disallowedTools "+shellQuote(strings.Join(claudeHeadlessDeniedTools, ",")))
 
 	if params.Debug != "" {
 		parts = append(parts, fmt.Sprintf("--debug-file '%s/%s'", sandbox.SandboxWorkspace, claudeDebugLog))
@@ -1031,10 +1125,10 @@ func installClaudeHooks(sandboxName string, hooks security.SandboxHookConfig, ex
 //     after that export. On a gateway run the names are added to the
 //     route's env block rather than replacing it.
 //   - env also sets each claudeLoaderEnvUnset and claudeSettingsEnvUnset
-//     name, and claudeShellStartupEnv, to "": the launch unsets or refuses
-//     them after .env, and a settings file's
-//     env block would otherwise set them again inside Claude Code, for the
-//     hook commands it starts.
+//     name, claudeShellStartupEnv and claudeDebugPrintEnv, to "": the launch
+//     unsets or refuses them after .env, and a settings file's env block
+//     would otherwise set them again inside Claude Code, for its own process
+//     and the hook commands it starts.
 //   - env sets claudeNonessentialTrafficEnv to "1": Claude Code treats a
 //     harness's own ANTHROPIC_BASE_URL as the Claude API, where metrics,
 //     /feedback and surveys default on.
@@ -1063,7 +1157,7 @@ func claudeRunnerSettings(securityEnv []hookEnvPair, extra map[string]any) map[s
 			env[key] = ""
 		}
 	}
-	for _, key := range claudeShellStartupEnv {
+	for _, key := range claudeEmptyPinnedEnv() {
 		env[key] = ""
 	}
 	env[claudeNonessentialTrafficEnv] = "1"
@@ -1208,10 +1302,29 @@ func agentDestName(agentName, agentPath string) string {
 	return filepath.Base(agentPath)
 }
 
+// LaunchEnvExports implements LaunchEnvExporter: the environment names
+// buildRunCommand sets beyond EnvExports. Nonessential traffic is always
+// disabled; the rest are set only when an inference gateway is registered
+// for the run (claudeGatewayPostEnv), with the credential variable chosen
+// by the block's auth mode, and are recorded flat anyway: runtime_specific
+// asks whether the runtime can set the name, not whether every
+// configuration does. TestLaunchEnvExportsMatchLaunchCommands pins this
+// list to the launch commands.
+func (ClaudeRuntime) LaunchEnvExports() []string {
+	return []string{
+		claudeNonessentialTrafficEnv,
+		claudeGatewayBaseURLEnv,
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_AUTH_TOKEN",
+		"CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+	}
+}
+
 // Ensure ClaudeRuntime implements Runtime and TranscriptHandler.
 var (
 	_ Runtime           = ClaudeRuntime{}
 	_ TranscriptHandler = ClaudeRuntime{}
 	_ DebugLogNamer     = ClaudeRuntime{}
 	_ ContextBridger    = ClaudeRuntime{}
+	_ LaunchEnvExporter = ClaudeRuntime{}
 )

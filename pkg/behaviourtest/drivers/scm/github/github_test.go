@@ -487,6 +487,14 @@ func TestAddIssueLabels(t *testing.T) {
 	}
 }
 
+func TestEnsureLabel(t *testing.T) {
+	fc := forge.NewFakeClient()
+	d := New(fc)
+
+	require.NoError(t, d.EnsureLabel(context.Background(), "org", "repo", "do-it"))
+	assert.Equal(t, []string{"do-it"}, fc.RepoLabels["org/repo"])
+}
+
 func TestCloseIssue(t *testing.T) {
 	fc := forge.NewFakeClient()
 	issue, err := fc.CreateIssue(context.Background(), "org", "repo", "test", "body")
@@ -629,6 +637,23 @@ func TestGetPullRequestHeadSHA(t *testing.T) {
 	sha, err := d.(*Driver).GetPullRequestHeadSHA(context.Background(), "owner", "repo", 1)
 	require.NoError(t, err)
 	assert.Equal(t, "abc123", sha)
+}
+
+func TestListCommentMinimizedStates(t *testing.T) {
+	fc := forge.NewFakeClient()
+	fc.IssueComments = map[string][]forge.IssueComment{
+		"owner/repo/1": {{ID: 1, NodeID: "IC_1"}, {ID: 2, NodeID: "IC_2"}},
+	}
+	require.NoError(t, fc.MinimizeComment(context.Background(), "IC_1", "OUTDATED"))
+	d := New(fc).(*Driver)
+
+	states, err := d.ListCommentMinimizedStates(context.Background(), "owner", "repo", 1)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"IC_1": true, "IC_2": false}, states)
+
+	fc.Errors["ListCommentMinimizedStates"] = errors.New("graphql failed")
+	_, err = d.ListCommentMinimizedStates(context.Background(), "owner", "repo", 1)
+	assert.ErrorContains(t, err, "graphql failed")
 }
 
 func TestGetPullRequestHeadSHA_Error(t *testing.T) {

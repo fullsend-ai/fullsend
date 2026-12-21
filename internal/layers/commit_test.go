@@ -308,6 +308,102 @@ func TestCommitScaffoldViaPR_ReadAccessFallsThrough(t *testing.T) {
 	require.Len(t, client.CreatedForks, 1, "read-only user should fork")
 }
 
+// gitlabAccessClient presents a FakeClient as a GitLab client: it embeds only
+// the forge.Client interface, so it does not satisfy forge.GitHubExtensions,
+// and it reports a numeric authenticated user ID. It counts fork lookups.
+type gitlabAccessClient struct {
+	forge.Client
+	userID      int
+	userIDErr   error
+	forkLookups int
+}
+
+func (c *gitlabAccessClient) GetAuthenticatedUserID(context.Context) (int, error) {
+	return c.userID, c.userIDErr
+}
+
+func (c *gitlabAccessClient) FindExistingFork(ctx context.Context, owner, repo string) (string, string, error) {
+	c.forkLookups++
+	return c.Client.FindExistingFork(ctx, owner, repo)
+}
+
+// newGitLabForkFixture returns a group-owned project whose installer has an
+// existing fork, wrapped as a GitLab client with user ID 7.
+func newGitLabForkFixture() (*forge.FakeClient, *gitlabAccessClient) {
+	fake := forge.NewFakeClient()
+	fake.AuthenticatedUser = "installer"
+	fake.ExistingForks = map[string]string{"acme-group/widget": "installer"}
+	fake.BranchRefs["acme-group/widget/main"] = "upstream-sha"
+	return fake, &gitlabAccessClient{Client: fake, userID: 7}
+}
+
+func TestCommitScaffoldViaPR_GitLabAccessPushesUpstream(t *testing.T) {
+	for _, level := range []int{
+		forge.GitLabAccessLevelDeveloper,
+		forge.GitLabAccessLevelMaintainer,
+		forge.GitLabAccessLevelOwner,
+	} {
+		t.Run(fmt.Sprintf("level_%d", level), func(t *testing.T) {
+			fake, client := newGitLabForkFixture()
+			fake.ProjectMemberAccess = map[int64]int{7: level}
+			printer, buf := newTestPrinter()
+
+			_, err := CommitScaffoldFiles(context.Background(), client, printer,
+				"acme-group", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+			require.NoError(t, err)
+
+			assert.Contains(t, buf.String(), "has write access")
+			assert.Zero(t, client.forkLookups, "should not look up a fork")
+			assert.Empty(t, fake.CreatedForks)
+			assert.Equal(t, []string{"acme-group/widget/fullsend/scaffold-install"}, fake.CreatedBranches)
+			require.Len(t, fake.CreatedProposals, 1)
+			assert.Equal(t, "fullsend/scaffold-install", fake.CreatedProposals[0].Head)
+		})
+	}
+}
+
+func TestCommitScaffoldViaPR_GitLabFallsBackToFork(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*forge.FakeClient, *gitlabAccessClient)
+	}{
+		{"below developer", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: 20}
+		}},
+		{"not a member", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{}
+		}},
+		{"access lookup error", func(f *forge.FakeClient, _ *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: forge.GitLabAccessLevelMaintainer}
+			f.Errors = map[string]error{"GetProjectMemberAccessLevel": fmt.Errorf("boom")}
+		}},
+		{"user ID error", func(f *forge.FakeClient, c *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{7: forge.GitLabAccessLevelMaintainer}
+			c.userIDErr = fmt.Errorf("boom")
+		}},
+		{"zero user ID", func(f *forge.FakeClient, c *gitlabAccessClient) {
+			f.ProjectMemberAccess = map[int64]int{0: forge.GitLabAccessLevelMaintainer}
+			c.userID = 0
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake, client := newGitLabForkFixture()
+			tt.setup(fake, client)
+			printer, buf := newTestPrinter()
+
+			_, err := CommitScaffoldFiles(context.Background(), client, printer,
+				"acme-group", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+			require.NoError(t, err)
+
+			assert.NotContains(t, buf.String(), "has write access")
+			assert.Contains(t, buf.String(), "Using existing fork")
+			assert.Equal(t, 1, client.forkLookups)
+			assert.Equal(t, []string{"installer/widget/fullsend/scaffold-install"}, fake.CreatedBranches)
+		})
+	}
+}
+
 func TestCommitScaffoldViaPR_NonInteractiveForksByDefault(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.AuthenticatedUser = "contributor"
@@ -420,7 +516,7 @@ func TestCommitBranchAndPR_CrossForkRenamedFork(t *testing.T) {
 
 	_, err := commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "contributor", "widget-fork", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.NoError(t, err)
 
 	require.Len(t, client.CreatedProposals, 1)
@@ -439,7 +535,7 @@ func TestCommitBranchAndPR_SameRepoUsesCreateChangeProposal(t *testing.T) {
 
 	_, err := commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.NoError(t, err)
 
 	require.Len(t, client.CreatedProposals, 1)
@@ -566,6 +662,285 @@ func TestCommitScaffoldViaPR_CrossForkCreateBranchGenericError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating scaffold branch")
 	assert.Contains(t, buf.String(), "Failed to create scaffold branch")
+}
+
+// newUnsyncedForkClient returns a fake client whose fork does not contain the
+// upstream HEAD commit: CreateBranchFromSHA reports ErrNotFound, as the GitLab
+// client does for a fork that has not been synced (#8841).
+func newUnsyncedForkClient() *forge.FakeClient {
+	client := forge.NewFakeClient()
+	client.AuthenticatedUser = "contributor"
+	client.ExistingForks = map[string]string{
+		"acme/widget": "contributor",
+	}
+	client.BranchRefs["acme/widget/main"] = "upstream-sha"
+	// The fork's default branch is an older ancestor of upstream's.
+	client.BranchRefs["contributor/widget/main"] = "fork-sha"
+	client.CommitAncestry = map[string]string{
+		"acme/widget/fork-sha/upstream-sha": "ahead",
+	}
+	client.Repos = append(client.Repos, forge.Repository{
+		Name: "widget", FullName: "contributor/widget", DefaultBranch: "main", Fork: true,
+	})
+	// Only the upstream commit is missing from the fork; the fork's own tip
+	// is, of course, present.
+	client.CreateBranchFromSHAErrors = map[string]error{
+		"contributor/widget/upstream-sha": fmt.Errorf("create branch from SHA: commit %w", forge.ErrNotFound),
+	}
+	return client
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedFallsBackToForkDefaultBranch(t *testing.T) {
+	client := newUnsyncedForkClient()
+	printer, buf := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"contributor/widget/fullsend/scaffold-install"}, client.CreatedBranches,
+		"scaffold branch should be created from the fork's default branch")
+	require.Len(t, client.CreatedBranchSHAs, 1)
+	assert.Equal(t, "fork-sha", client.CreatedBranchSHAs[0].SHA,
+		"scaffold branch must be based on the validated fork tip")
+	require.Len(t, client.CommittedFilesToBranch, 1)
+	assert.Equal(t, "contributor", client.CommittedFilesToBranch[0].Owner)
+	require.Len(t, client.CreatedProposals, 1)
+	assert.Equal(t, "contributor/widget", client.CreatedProposals[0].HeadRepo)
+	assert.Equal(t, "main", client.CreatedProposals[0].Base)
+	assert.Contains(t, buf.String(), "Upstream commit upstream-sha is not in fork contributor/widget")
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedExistingBranchRecreated(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.ExistingBranches["contributor/widget/fullsend/scaffold-install"] = true
+	printer, buf := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"contributor/widget/fullsend/scaffold-install"}, client.DeletedBranches)
+	require.Equal(t, []string{"contributor/widget/fullsend/scaffold-install"}, client.CreatedBranches)
+	require.Len(t, client.CommittedFilesToBranch, 1)
+	assert.Contains(t, buf.String(), "Recreated scaffold branch")
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedFallbackError(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.Errors = map[string]error{"CreateBranchFromSHA": fmt.Errorf("internal server error")}
+	printer, buf := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "creating scaffold branch")
+	assert.Contains(t, err.Error(), "internal server error")
+	assert.Empty(t, client.CommittedFilesToBranch)
+	assert.Contains(t, buf.String(), "Failed to create scaffold branch")
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesDeletions(t *testing.T) {
+	client := newUnsyncedForkClient()
+	printer, buf := newTestPrinter()
+
+	files := append([]forge.TreeFile{{Path: "gone.yaml", Delete: true}}, testFiles...)
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), files, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deletes files")
+	assert.Contains(t, err.Error(), "sync the fork")
+	assert.Empty(t, client.CreatedBranches)
+	assert.Empty(t, client.CommittedFilesToBranch)
+	assert.Empty(t, client.CreatedProposals)
+	assert.Contains(t, buf.String(), "Failed to create scaffold branch")
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesDivergedFork(t *testing.T) {
+	for _, status := range []string{"diverged", "behind"} {
+		t.Run(status, func(t *testing.T) {
+			client := newUnsyncedForkClient()
+			client.CommitAncestry["acme/widget/fork-sha/upstream-sha"] = status
+			printer, _ := newTestPrinter()
+
+			_, err := CommitScaffoldFiles(context.Background(), client, printer,
+				"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not an ancestor of upstream")
+			assert.Contains(t, err.Error(), "sync the fork")
+			assert.Empty(t, client.CreatedBranches)
+			assert.Empty(t, client.CommittedFilesToBranch)
+		})
+	}
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesUnknownForkCommit(t *testing.T) {
+	client := newUnsyncedForkClient()
+	// A fork-only commit is unknown to upstream, so the comparison fails.
+	client.CommitAncestry = nil
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not an ancestor of upstream")
+	assert.Empty(t, client.CreatedBranches)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesUnresolvableForkBranch(t *testing.T) {
+	client := newUnsyncedForkClient()
+	delete(client.BranchRefs, "contributor/widget/main")
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not be resolved")
+	assert.Empty(t, client.CreatedBranches)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedValidatesForkOwnDefaultBranch(t *testing.T) {
+	// The fork's default branch is named differently from upstream's. An
+	// ancestral fork "main" must not vouch for the diverged "develop" branch
+	// the fork actually uses.
+	client := newUnsyncedForkClient()
+	client.Repos = []forge.Repository{
+		{Name: "widget", FullName: "contributor/widget", DefaultBranch: "develop", Fork: true},
+	}
+	client.BranchRefs["contributor/widget/develop"] = "diverged-sha"
+	client.CommitAncestry["acme/widget/diverged-sha/upstream-sha"] = "diverged"
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not an ancestor of upstream")
+	assert.Contains(t, err.Error(), "develop")
+	assert.Empty(t, client.CreatedBranches)
+	assert.Empty(t, client.CommittedFilesToBranch)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedBranchesFromForkOwnDefaultBranchTip(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.Repos = []forge.Repository{
+		{Name: "widget", FullName: "contributor/widget", DefaultBranch: "develop", Fork: true},
+	}
+	client.BranchRefs["contributor/widget/develop"] = "develop-sha"
+	client.CommitAncestry["acme/widget/develop-sha/upstream-sha"] = "ahead"
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.NoError(t, err)
+	require.Len(t, client.CreatedBranchSHAs, 1)
+	assert.Equal(t, "develop-sha", client.CreatedBranchSHAs[0].SHA)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesRestoringForkContent(t *testing.T) {
+	// The file is "ci" at the fork tip, was changed upstream, and the
+	// delivery restores "ci". Branching from the fork tip would make the
+	// commit a no-op and silently leave upstream's version in place.
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/.github/workflows/ci.yml@fork-sha": []byte("ci"),
+		"acme/widget/.github/workflows/ci.yml@upstream-sha":    []byte("ci-upstream-changed"),
+	}
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "differs between the fork and upstream")
+	assert.Contains(t, err.Error(), "sync the fork")
+	assert.Empty(t, client.CreatedBranches)
+	assert.Empty(t, client.CommittedFilesToBranch)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesPartialRestoration(t *testing.T) {
+	// The fork and upstream both have the file but with independent changes
+	// in different sections; the delivery requests content matching neither
+	// (restoring one section, changing another). The merge-base diff would
+	// only carry the changed section, so a clean merge would keep upstream's
+	// version of the restored one.
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/.github/workflows/ci.yml@fork-sha": []byte("setting=old\nother=old\n"),
+		"acme/widget/.github/workflows/ci.yml@upstream-sha":    []byte("setting=new\nother=old\n"),
+	}
+	files := []forge.TreeFile{
+		{Path: ".github/workflows/ci.yml", Content: []byte("setting=old\nother=new\n"), Mode: "100644"},
+	}
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), files, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "differs between the fork and upstream")
+	assert.Empty(t, client.CreatedBranches)
+	assert.Empty(t, client.CommittedFilesToBranch)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedRefusesFileRemovedUpstream(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/.github/workflows/ci.yml@fork-sha": []byte("ci"),
+	}
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "differs between the fork and upstream")
+	assert.Empty(t, client.CreatedBranches)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedAllowsFilesMatchingBothSides(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/.github/workflows/ci.yml@fork-sha": []byte("ci"),
+		"acme/widget/.github/workflows/ci.yml@upstream-sha":    []byte("ci"),
+	}
+	printer, _ := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.NoError(t, err)
+	require.Len(t, client.CreatedBranchSHAs, 1)
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedWarnsAboutExecutableFileModes(t *testing.T) {
+	// Modes cannot be compared against the stale fork, so a requested
+	// executable file that exists identically on both sides triggers a warning.
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/run.sh@fork-sha": []byte("#!/bin/sh"),
+		"acme/widget/run.sh@upstream-sha":    []byte("#!/bin/sh"),
+	}
+	files := []forge.TreeFile{
+		{Path: "run.sh", Content: []byte("#!/bin/sh"), Mode: "100755"},
+	}
+	printer, buf := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), files, false, nil)
+	require.NoError(t, err)
+	require.Len(t, client.CreatedBranchSHAs, 1)
+	assert.Contains(t, buf.String(), "File modes cannot be compared")
+	assert.Contains(t, buf.String(), "run.sh")
+}
+
+func TestCommitScaffoldViaPR_CrossForkUnsyncedNoModeWarningForRegularFiles(t *testing.T) {
+	client := newUnsyncedForkClient()
+	client.FileContentsRef = map[string][]byte{
+		"contributor/widget/.github/workflows/ci.yml@fork-sha": []byte("ci"),
+		"acme/widget/.github/workflows/ci.yml@upstream-sha":    []byte("ci"),
+	}
+	printer, buf := newTestPrinter()
+
+	_, err := CommitScaffoldFiles(context.Background(), client, printer,
+		"acme", "widget", "main", testMeta("msg", "title", "body"), testFiles, false, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, buf.String(), "File modes cannot be compared")
 }
 
 func TestCommitScaffoldViaPR_CrossForkCommitFilesProtected(t *testing.T) {
@@ -1597,7 +1972,7 @@ func TestRecreateStaleScaffoldBranch_ListErrorLeavesBranch(t *testing.T) {
 	// exit 0 with nothing delivered.
 	_, err = commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.Error(t, err, "unverifiable ownership must abort delivery, not silently succeed")
 	assert.Empty(t, client.CommittedFilesToBranch, "cannot verify ownership from a list error, so must not commit either")
 }
@@ -1624,7 +1999,7 @@ func TestRecreateStaleScaffoldBranch_EmptyUserLeavesBranch(t *testing.T) {
 	// exit 0 with nothing delivered.
 	_, err = commitBranchAndPR(context.Background(), client, printer,
 		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "main",
-		"msg", "title", "body", testFiles)
+		"msg", "title", "body", testFiles, nil)
 	require.Error(t, err, "unverifiable ownership must abort delivery, not silently succeed")
 	assert.Empty(t, client.CommittedFilesToBranch, "cannot verify ownership without an authenticated user, so must not commit either")
 }

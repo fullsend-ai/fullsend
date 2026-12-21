@@ -21,8 +21,11 @@ package runtime
 // node is pinned in nodeVar by the same rule (nodeShebangPin), and the
 // launch starts the CLI through it (cliLaunch); otherwise nodeVar is pinned
 // empty. Neither changes the PATH the CLI and its tools inherit.
-func binaryPin(varName, nodeVar, binary string) string {
-	return envDataTrustedPin() + " && " + envDataBinaryPin(varName, binary) + " && " + nodeShebangPin(varName, nodeVar)
+//
+// hooksEnabled is whether the run has sandbox hooks on; with it, a launch
+// whose user owns / stops before the CLI is pinned (envDataTrustedPath).
+func binaryPin(varName, nodeVar, binary string, hooksEnabled bool) string {
+	return envDataTrustedPin(hooksEnabled) + " && " + envDataBinaryPin(varName, binary) + " && " + nodeShebangPin(varName, nodeVar)
 }
 
 // nodeShebangInterpreter is the first line of a CLI that binaryPin starts

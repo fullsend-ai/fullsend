@@ -42,13 +42,51 @@ call. The one other supported route is the
 to `--model` and `--fallback-model`, and the alias has no built-in fallback chain. A repo that
 pinned the 5.5 ids here before they became the default can drop the pin to get the fallback. Syntax, rules
 and what the plan block shows are on the [pi page](pi.md#per-repo-alias-overrides) — it is the
-same block. It covers the run's own model only.
+same block. It covers the run's own model, and persona models when an `agents[].subagents` block
+is set (see [Per-persona models](#per-persona-models)).
 
-**Sub-agents.** Sub-agent `model:` frontmatter is resolved by Claude Code itself, with its own
-alias table for the pinned version. fullsend's defaults and fallback chain do not apply there, and
-fullsend does not set `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`: a pinned 5.5 id there would
-fail every sub-agent on a project that does not serve it. A sub-agent that needs a specific
-generation names the id.
+**Sub-agents.** Without an `agents[].subagents` block, sub-agent `model:` frontmatter is resolved
+by Claude Code itself, with its own alias table for the pinned version. fullsend's defaults and
+fallback chain do not apply there, and fullsend does not set
+`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`: a pinned 5.5 id there would fail every sub-agent on
+a project that does not serve it. A sub-agent that needs a specific generation names the id.
+
+### Per-persona models
+
+When the agent's `agents:` entry sets a `subagents:` block with at least
+one entry that is not `~`, the runner resolves skill personas itself ([ADR 0104](../ADRs/0104-per-persona-model-resolution.md)):
+
+- Each `sub-agents/*.md` persona in the agent's skills is registered as a Claude Code agent,
+  `$CLAUDE_CONFIG_DIR/agents/<persona>.md`, with `model:` set to the id the runner resolved. The
+  order is the one pi uses: `subagents.<persona>`, then the persona's frontmatter `model:`, then
+  `subagents.default`, then the parent's model (`model: inherit`). Aliases resolve as `--model`
+  does, so `models.aliases` and the built-in default ids apply.
+- A resolved model must be one this run can resolve to: an alias's id, a built-in fallback id, a
+  `models.aliases` target, or the parent's own model. On the
+  [inference gateway route](#inference-gateway-route) only the parent's gateway model (or
+  `inherit`) is accepted. A config key that names no persona, or a model outside that set, fails
+  Bootstrap. A persona the config does not name is warned about and left out instead.
+- When the agent declares `tools:`, a persona's tools are limited to the agent's: a persona that
+  declares none gets the agent's tools without `Agent`, and tools the agent does not have are
+  dropped. Tools are matched by exact name. The agent's `disallowedTools:` carry over to every
+  persona, whether or not the agent declares `tools:`, and are combined with the persona's own.
+  When the agent restricts `Agent(...)` (or `Task(...)`)
+  to named sub-agent types, a persona outside that list is not registered, since Claude Code would
+  refuse to dispatch it: Bootstrap fails if the config names it, and warns and leaves it out
+  otherwise.
+- A runtime note at the end of the agent definition lists the registered personas and tells the
+  orchestrator to dispatch by `subagent_type` and omit `model`. Claude Code's `Agent` tool still
+  lets a `model` argument override the persona's model.
+- `subagents.default` covers only personas that name no model. Children that name no persona
+  (`Explore`, `general-purpose`) keep Claude Code's own model resolution. When no persona is
+  registered for `default` to apply to (as on an agent such as `retro`), Bootstrap fails rather
+  than accept a setting that would do nothing.
+- An agent whose `tools:` leave out `Agent` and `Task` dispatches no sub-agents, so its whole
+  `subagents` block is ignored with a warning, as on pi: its keys and models are not validated.
+  `Agent()` or `Task()` with an empty list allows no sub-agent type, so no persona is registered
+  for it.
+
+Without the block, nothing changes: no persona files, no runtime note.
 
 ### When your project does not serve the model
 
@@ -243,7 +281,9 @@ Use the gateway route above. For Claude models, the default Vertex route is the 
 The launch reads the sandbox `.env` as data and then clears variables before it starts Claude Code.
 No line of `.env` runs as shell: a `python3` resolved before anything the agent wrote parses its
 `NAME=value` assignments and ignores everything else, and `LD_PRELOAD`, `LD_LIBRARY_PATH`,
-`LD_AUDIT`, every `PYTHON*` variable, `BASH_ENV`, `ENV` and `IFS` are never taken from it (#8498).
+`LD_AUDIT`, every `PYTHON*` variable, `BASH_ENV`, `ENV`, `IFS` and the debug switches
+`GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH` (they print credentials or
+request headers to stderr) are never taken from it (#8498).
 The sandbox image therefore needs `python3` on every Claude run, including runs without sandbox
 hooks, in a `PATH` directory the sandbox user neither owns nor can write (a virtualenv or a
 `$HOME`-managed interpreter does not count); without one the launch fails with
@@ -281,6 +321,13 @@ pinned. On gateway runs the cleared variables are also pinned in the inline `--s
 non-gateway runs that block is read by Claude Code itself, after launch. On every route, the egress profile and the endpoint-bound placeholder are what keep the
 credential on its host.
 
+What the runner itself injects into the sandbox — for claude,
+`CLAUDE_CONFIG_DIR` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` on every
+run, plus `ANTHROPIC_BASE_URL` and a gateway credential variable when an
+inference gateway applies — and the keys it reserves from `env.sandbox` are
+published as generated, machine-checkable schemas: the
+[sandbox environment contract](../normative/sandbox-env/v1/README.md).
+
 **Sandbox hook settings come from the harness, not `.env`.** With sandbox
 hooks on, `TIRITH_FAIL_ON`, `TIRITH_REQUIRED`, `FULLSEND_EGRESS_ALLOWLIST`,
 `FULLSEND_CANARY_TOKEN` and `FULLSEND_TOOL_ALLOWLIST` are taken from the harness
@@ -292,8 +339,9 @@ Whether the hooks run at all is also the runner's choice. The `--settings`
 document the runner passes pins these keys:
 
 - `env`: the five hook variables, empty for any the harness did not set, and
-  every variable in the "Every run" rows of the table above, and `BASH_ENV`
-  and `ENV`, set empty; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
+  every variable in the "Every run" rows of the table above, `BASH_ENV`, `ENV`,
+  `GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH`, set
+  empty; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`.
 - `"disableAllHooks": false`.
 
 On gateway runs the `env` entries are added to the route's `env` block in the
@@ -304,8 +352,11 @@ effect. Other keys in those files still apply.
 
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is set on every run, so a harness
 that sets its own `ANTHROPIC_BASE_URL` sends no telemetry to Anthropic. The
-launch also exports it after `.env`, and a run without sandbox hooks gets an
-inline `--settings` document with only that key.
+launch also exports it after `.env`. A run without sandbox hooks gets an
+inline `--settings` document with that key and `BASH_ENV`, `ENV`,
+`GOOGLE_SDK_NODE_LOGGING`, `NODE_DEBUG` and `BUN_CONFIG_VERBOSE_FETCH` set
+empty, so a repository settings file cannot set them either. On a gateway run
+without sandbox hooks, the route's inline document sets the same keys.
 
 ## Behaviour differences worth knowing
 
@@ -322,6 +373,13 @@ These are the places Claude Code differs from pi — useful when comparing a run
 - **`tools:` is enforced unreliably** (≥ 2.1.119); pi enforces its `--tools` allowlist strictly. In
   both cases the sandbox, not the tool list, is the boundary
   ([ADR 0027](../ADRs/0027-allowed-and-disallowed-tools-for-agents.md)).
+- **Session-scheduling tools are always denied.** Every run passes
+  `--disallowedTools ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor,RemoteTrigger,PushNotification`.
+  These tools are for interactive sessions. In a one-shot run, a pending `ScheduleWakeup` keeps the
+  process alive after the final result until the wakeup fires. The command-line deny removes them
+  from the model's tool list even when the agent definition names them in `tools:`, or sets no
+  `disallowedTools:`, and the repository's `.claude/settings.json` cannot allow them again. pi and
+  Codex don't expose these tools.
 - **Failed tool calls cannot be rewritten.** Claude Code fires `PostToolUse` only on success; a
   failed call goes to `PostToolUseFailure`, which accepts no output rewrite. Secrets or control
   characters in a failed command's output are detected and logged, and the agent is warned, but they

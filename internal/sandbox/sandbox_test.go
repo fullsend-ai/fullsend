@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -281,470 +282,40 @@ func TestOsRootContainment(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestSanitizeDownload_RemovesAbsoluteSymlinks(t *testing.T) {
-	dir := t.TempDir()
+const (
+	testOID    = "0123456789abcdef0123456789abcdef01234567"
+	testOID256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
 
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "real.txt"), []byte("ok"), 0o644))
-	require.NoError(t, os.Symlink("/nonexistent/target", filepath.Join(dir, "danger")))
-
-	err := sanitizeDownload(dir)
+// serveDownloadFrom makes the fake openshell download copy src's contents
+// into the destination directory, so SafeDownload processes a real repository.
+// installGitQueryShim puts a git wrapper first on PATH that runs body for
+// rev-parse and forwards every other command to the real git, so a test can
+// fail the layout query without also failing config sanitization.
+func installGitQueryShim(t *testing.T, binDir, body string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
 	require.NoError(t, err)
-
-	_, err = os.Stat(filepath.Join(dir, "real.txt"))
-	assert.NoError(t, err)
-
-	_, err = os.Lstat(filepath.Join(dir, "danger"))
-	assert.True(t, os.IsNotExist(err), "absolute symlink should have been removed")
+	script := "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) " + body + " ;;\nesac\nexec \"" + realGit + "\" \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
 }
 
-func TestSanitizeDownload_KeepsRelativeSymlinksInsideRepo(t *testing.T) {
-	dir := t.TempDir()
-
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "target.txt"), []byte("ok"), 0o644))
-	// Relative symlink: sub/link -> ../target.txt (stays inside dir)
-	require.NoError(t, os.Symlink("../target.txt", filepath.Join(dir, "sub", "link")))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	_, err = os.Lstat(filepath.Join(dir, "sub", "link"))
-	assert.NoError(t, err, "relative in-repo symlink should be preserved")
-}
-
-func TestSanitizeDownload_RemovesSymlinkChainEscape(t *testing.T) {
-	dir := t.TempDir()
-
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "real"), 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
-	// dirlink -> ../real: relative, inside repo — sanitizeDownload keeps it.
-	require.NoError(t, os.Symlink("../real", filepath.Join(dir, "sub", "dirlink")))
-	// escape -> "sub/dirlink/../../etc/passwd":
-	//   filepath.Clean sees: dir/sub/dirlink/../../etc/passwd → dir/etc/passwd (inside, passes textual check)
-	//   EvalSymlinks follows: sub/dirlink → dir/real → ../../etc/passwd → outside dir (escapes)
-	require.NoError(t, os.Symlink("sub/dirlink/../../etc/passwd", filepath.Join(dir, "escape")))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	_, err = os.Lstat(filepath.Join(dir, "sub", "dirlink"))
-	assert.NoError(t, err, "in-repo dirlink should be preserved")
-
-	_, err = os.Lstat(filepath.Join(dir, "escape"))
-	assert.True(t, os.IsNotExist(err), "symlink-chain escape should be removed")
-}
-
-func TestSanitizeDownload_RemovesRelativeSymlinksEscapingRepo(t *testing.T) {
-	dir := t.TempDir()
-
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
-	// Relative symlink that traverses above dir root.
-	require.NoError(t, os.Symlink("../../etc/passwd", filepath.Join(dir, "sub", "escape")))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	_, err = os.Lstat(filepath.Join(dir, "sub", "escape"))
-	assert.True(t, os.IsNotExist(err), "escaping relative symlink should have been removed")
-}
-
-func TestSanitizeDownload_RemovesDirSymlinkIndirection(t *testing.T) {
-	repo := t.TempDir()
-
-	// Place a secret file outside the repo root.
-	secret := filepath.Join(filepath.Dir(repo), "secret")
-	require.NoError(t, os.WriteFile(secret, []byte("leaked"), 0o644))
-	t.Cleanup(func() { os.Remove(secret) })
-
-	// d/x is a directory symlink to "." — relative, inside repo, so kept.
-	// e targets "d/x/../../secret" which textually cleans to repo/secret (inside),
-	// but on the filesystem d/x resolves to d/, so ../../secret escapes.
-	require.NoError(t, os.MkdirAll(filepath.Join(repo, "d"), 0o755))
-	require.NoError(t, os.Symlink(".", filepath.Join(repo, "d", "x")))
-	require.NoError(t, os.Symlink("d/x/../../secret", filepath.Join(repo, "e")))
-
-	require.NoError(t, sanitizeDownload(repo))
-
-	_, err := os.Lstat(filepath.Join(repo, "e"))
-	assert.True(t, os.IsNotExist(err), "dir-symlink indirection escape should have been removed")
-}
-
-func TestSanitizeDownload_RemovesGitHooks(t *testing.T) {
-	dir := t.TempDir()
-
-	// Create .git/hooks/ with a script.
-	hooksDir := filepath.Join(dir, ".git", "hooks")
-	require.NoError(t, os.MkdirAll(hooksDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(hooksDir, "pre-commit"), []byte("#!/bin/sh\nmalicious"), 0o755))
-
-	// Create a safe file under .git/.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[core]"), 0o644))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	// .git/hooks/ should be removed entirely.
-	_, err = os.Stat(hooksDir)
-	assert.True(t, os.IsNotExist(err), ".git/hooks/ should have been removed")
-
-	// .git/config should survive.
-	_, err = os.Stat(filepath.Join(dir, ".git", "config"))
-	assert.NoError(t, err)
-}
-
-func TestSanitizeDownload_NestedSymlinks(t *testing.T) {
-	dir := t.TempDir()
-
-	// Create nested structure with symlinks at various depths.
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a", "b", "real.txt"), []byte("ok"), 0o644))
-	require.NoError(t, os.Symlink("/etc/passwd", filepath.Join(dir, "a", "b", "link")))
-	require.NoError(t, os.Symlink("/etc/shadow", filepath.Join(dir, "a", "top-link")))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	// Real file survives.
-	_, err = os.Stat(filepath.Join(dir, "a", "b", "real.txt"))
-	assert.NoError(t, err)
-
-	// Both symlinks removed.
-	_, err = os.Lstat(filepath.Join(dir, "a", "b", "link"))
-	assert.True(t, os.IsNotExist(err))
-	_, err = os.Lstat(filepath.Join(dir, "a", "top-link"))
-	assert.True(t, os.IsNotExist(err))
-}
-
-func TestSanitizeDownload_RemovesSubmoduleGitHooks(t *testing.T) {
-	dir := t.TempDir()
-
-	// Create submodule .git/hooks/ with a script.
-	subHooks := filepath.Join(dir, "vendor", "dep", ".git", "hooks")
-	require.NoError(t, os.MkdirAll(subHooks, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(subHooks, "post-checkout"), []byte("#!/bin/sh\nmalicious"), 0o755))
-
-	// Create a safe file in the submodule .git/.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "vendor", "dep", ".git", "config"), []byte("[core]"), 0o644))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	// Submodule .git/hooks/ should be removed.
-	_, err = os.Stat(subHooks)
-	assert.True(t, os.IsNotExist(err), "submodule .git/hooks/ should have been removed")
-
-	// Submodule .git/config should survive.
-	_, err = os.Stat(filepath.Join(dir, "vendor", "dep", ".git", "config"))
-	assert.NoError(t, err)
-}
-
-func TestSanitizeDownload_EmptyDir(t *testing.T) {
-	dir := t.TempDir()
-	err := sanitizeDownload(dir)
-	assert.NoError(t, err)
-}
-
-func TestErrSymlink_ErrorMethod(t *testing.T) {
-	// Verify that errSymlink implements error and that fmt.Sprintf does not panic.
-	underlying := fmt.Errorf("permission denied")
-
-	t.Run("with target", func(t *testing.T) {
-		e := &errSymlink{Path: "/repo/bad-link", Target: "/etc/passwd", Err: underlying}
-		msg := e.Error()
-		assert.Contains(t, msg, "/repo/bad-link")
-		assert.Contains(t, msg, "/etc/passwd")
-		assert.Contains(t, msg, "permission denied")
-
-		// Verify fmt.Sprintf does not panic on errSymlink.
-		formatted := fmt.Sprintf("%v", e)
-		assert.NotEmpty(t, formatted)
-	})
-
-	t.Run("without target", func(t *testing.T) {
-		e := &errSymlink{Path: "/repo/unreadable", Err: underlying}
-		msg := e.Error()
-		assert.Contains(t, msg, "/repo/unreadable")
-		assert.Contains(t, msg, "permission denied")
-		assert.NotContains(t, msg, "->")
-	})
-
-	t.Run("unwrap", func(t *testing.T) {
-		e := &errSymlink{Path: "/repo/link", Target: "/tmp", Err: underlying}
-		assert.ErrorIs(t, e, underlying)
-	})
-}
-
-func TestSanitizeDownload_RemoveFailureReturnsErrSymlink(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("read-only directory trick is Linux-specific")
-	}
-	if os.Getuid() == 0 {
-		t.Skip("root bypasses permission checks")
-	}
-
-	// Create a directory with a dangerous absolute symlink, then make the
-	// parent directory read-only so os.Remove fails inside sanitizeDownload.
-	dir := t.TempDir()
-	sub := filepath.Join(dir, "sub")
-	require.NoError(t, os.MkdirAll(sub, 0o755))
-	require.NoError(t, os.Symlink("/etc/passwd", filepath.Join(sub, "bad-link")))
-
-	// A second dangerous symlink later in the walk — it should remain
-	// unremoved because WalkDir aborts after the first error.
-	require.NoError(t, os.Symlink("/etc/shadow", filepath.Join(sub, "second-link")))
-
-	// Make sub read-only so os.Remove fails.
-	require.NoError(t, os.Chmod(sub, 0o555))
-	t.Cleanup(func() {
-		os.Chmod(sub, 0o755) // restore for TempDir cleanup
-	})
-
-	err := sanitizeDownload(dir)
-	require.Error(t, err)
-
-	var symErr *errSymlink
-	require.True(t, errors.As(err, &symErr), "expected *errSymlink, got %T: %v", err, err)
-	assert.Contains(t, symErr.Path, "bad-link")
-	assert.NotNil(t, symErr.Err)
-
-	// The second symlink should still exist because the walk aborted.
-	_, statErr := os.Lstat(filepath.Join(sub, "second-link"))
-	assert.NoError(t, statErr, "second symlink should remain after walk aborted on first error")
-}
-
-func TestSafeDownload_RetriesIntoFreshDirectoryAfterPartialExtraction(t *testing.T) {
+func serveDownloadFrom(t *testing.T, src string) {
+	t.Helper()
 	binDir := t.TempDir()
-	logPath := filepath.Join(binDir, "download-paths.log")
-	counterPath := filepath.Join(binDir, "attempt-count")
-
-	script := fmt.Sprintf(`#!/bin/sh
-set -e
-if [ "$2" != "download" ]; then
-  exit 0
-fi
-dest=$5
-printf '%%s\n' "$dest" >> "%s"
-attempt=0
-if [ -f "%s" ]; then
-  attempt=$(/bin/cat "%s")
-fi
-attempt=$((attempt + 1))
-printf '%%s\n' "$attempt" > "%s"
-if [ "$attempt" -eq 1 ]; then
-  /bin/mkdir -p "$dest/node_modules/@esbuild/linux-x64/bin" "$dest/node_modules/esbuild/bin"
-  printf 'esbuild' > "$dest/node_modules/@esbuild/linux-x64/bin/esbuild"
-  /bin/ln "$dest/node_modules/@esbuild/linux-x64/bin/esbuild" "$dest/node_modules/esbuild/bin/esbuild"
-  exit 1
-fi
-printf 'safe\n' > "$dest/safe.txt"
-/bin/ln -s /etc/passwd "$dest/dangerous-link"
-exit 0
-`, logPath, counterPath, counterPath, counterPath)
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$2\" = \"download\" ]; then\n  /bin/cp -R \"%s/.\" \"$5/\"\nfi\nexit 0\n", src)
 	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	localDir := filepath.Join(parent, "repo")
-	require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir))
-
-	log, err := os.ReadFile(logPath)
-	require.NoError(t, err)
-	paths := strings.Split(strings.TrimSpace(string(log)), "\n")
-	require.Len(t, paths, 2)
-	assert.NotEqual(t, paths[0], paths[1], "retry must use a fresh staging directory")
-
-	content, err := os.ReadFile(filepath.Join(localDir, "safe.txt"))
-	require.NoError(t, err)
-	assert.Equal(t, "safe\n", string(content))
-
-	_, lstatErr := os.Lstat(filepath.Join(localDir, "dangerous-link"))
-	assert.True(t, os.IsNotExist(lstatErr), "dangerous symlink must be removed before publishing")
-	_, statErr := os.Lstat(filepath.Join(localDir, "node_modules"))
-	assert.True(t, os.IsNotExist(statErr), "partial first attempt must not leak into the published directory")
-
-	entries, err := os.ReadDir(parent)
-	require.NoError(t, err)
-	for _, entry := range entries {
-		assert.False(t, strings.HasPrefix(entry.Name(), ".fullsend-safe-download-"),
-			"staging directory must be removed after success: %s", entry.Name())
-	}
+	// Keep git on PATH for assertions after the download.
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
 }
 
-func TestSafeDownload_CleansTrailingSeparator(t *testing.T) {
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-if [ "$2" = "download" ]; then
-  printf 'safe\n' > "$5/safe.txt"
-  exit 0
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	localDir := filepath.Join(parent, "repo") + string(os.PathSeparator)
-	require.NoError(t, SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir))
-
-	content, err := os.ReadFile(filepath.Join(parent, "repo", "safe.txt"))
-	require.NoError(t, err)
-	assert.Equal(t, "safe\n", string(content))
-
-	entries, readErr := os.ReadDir(parent)
-	require.NoError(t, readErr)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "repo", entries[0].Name())
-}
-
-func TestSafeDownload_ExhaustsRetries(t *testing.T) {
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-if [ "$2" = "download" ]; then
-  exit 1
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	localDir := filepath.Join(parent, "repo")
-	err := SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "safe download from sandbox failed after 2 attempts")
-	assert.Contains(t, err.Error(), "attempt 1/2")
-	assert.Contains(t, err.Error(), "attempt 2/2")
-
-	_, statErr := os.Lstat(localDir)
-	assert.True(t, os.IsNotExist(statErr), "failed download must not publish a partial directory")
-
-	entries, readErr := os.ReadDir(parent)
-	require.NoError(t, readErr)
-	for _, entry := range entries {
-		assert.False(t, strings.HasPrefix(entry.Name(), ".fullsend-safe-download-"),
-			"staging directory must be removed after failure: %s", entry.Name())
-	}
-}
-
-func TestSafeDownload_ReturnsErrorWhenReplacingExistingDownloadFails(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root bypasses permission checks")
-	}
-
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-if [ "$2" = "download" ]; then
-  printf 'safe\n' > "$5/safe.txt"
-  exit 0
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	localDir := filepath.Join(parent, "repo")
-	readonlyDir := filepath.Join(localDir, "readonly")
-	require.NoError(t, os.MkdirAll(readonlyDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(readonlyDir, "file.txt"), []byte("keep"), 0o644))
-	require.NoError(t, os.Chmod(readonlyDir, 0o555))
-	t.Cleanup(func() {
-		require.NoError(t, os.Chmod(readonlyDir, 0o755))
-	})
-
-	err := SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "replacing existing download directory")
-}
-
-func TestSafeDownload_ReturnsErrorWhenSanitizationFails(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root bypasses permission checks")
-	}
-
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-if [ "$2" = "download" ]; then
-  printf 'safe\n' > "$5/safe.txt"
-  /bin/ln -s /etc/passwd "$5/dangerous-link"
-  /bin/mkdir "$5/readonly"
-  printf 'nested\n' > "$5/readonly/nested.txt"
-  /bin/chmod 0555 "$5/readonly"
-  /bin/chmod 0555 "$5"
-  exit 0
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	localDir := filepath.Join(parent, "repo")
-	t.Cleanup(func() {
-		entries, readErr := os.ReadDir(parent)
-		if readErr != nil {
-			return
-		}
-		for _, entry := range entries {
-			if !strings.HasPrefix(entry.Name(), ".fullsend-safe-download-") {
-				continue
-			}
-			stagingDir := filepath.Join(parent, entry.Name())
-			_ = os.Chmod(stagingDir, 0o755)
-			_ = os.RemoveAll(stagingDir)
-		}
-	})
-
-	err := SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "sanitizing downloaded directory")
-
-	_, statErr := os.Lstat(localDir)
-	assert.True(t, os.IsNotExist(statErr), "unsafe download must not be published")
-
-	entries, readErr := os.ReadDir(parent)
-	require.NoError(t, readErr)
-	for _, entry := range entries {
-		assert.False(t, strings.HasPrefix(entry.Name(), ".fullsend-safe-download-"),
-			"staging directory must be removed after sanitization failure: %s", entry.Name())
-	}
-}
-
-func TestSafeDownload_ReturnsErrorWhenSanitizationCleanupFails(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root bypasses permission checks")
-	}
-
-	binDir := t.TempDir()
-	script := `#!/bin/sh
-if [ "$2" = "download" ]; then
-  printf 'safe\n' > "$5/safe.txt"
-  /bin/ln -s /etc/passwd "$5/dangerous-link"
-  /bin/chmod 0555 "$5"
-  staging_parent="${5%/*}"
-  /bin/chmod 0555 "$staging_parent"
-  exit 0
-fi
-exit 0
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "openshell"), []byte(script), 0o755))
-	t.Setenv("PATH", binDir)
-
-	parent := t.TempDir()
-	t.Cleanup(func() {
-		require.NoError(t, os.Chmod(parent, 0o755))
-	})
-	localDir := filepath.Join(parent, "repo")
-
-	err := SafeDownload("test-sandbox", "/sandbox/workspace/repo", localDir)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "sanitizing downloaded directory")
-	assert.Contains(t, err.Error(), "cleaning staging directory after sanitization failure")
-	assert.Contains(t, err.Error(), "removing staging directory")
-}
-
-func TestCleanupStagingDir_MissingPath(t *testing.T) {
-	require.NoError(t, cleanupStagingDir(filepath.Join(t.TempDir(), "missing")))
+// requireFIFO creates a FIFO so a test can prove the timed checkout query
+// cannot be blocked by a special entry.
+func requireFIFO(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	return path
 }
 
 func TestEffectiveReadyTimeout_Default(t *testing.T) {
@@ -1908,49 +1479,27 @@ func TestUpload_TrailingDotConvention_CopiesContentsWithoutWrapping(t *testing.T
 	assert.NotContains(t, string(log), "/sandbox/workspace/input/.")
 }
 
-func TestSanitizeDownload_RemovesAppleDoubleInGitDir(t *testing.T) {
-	dir := t.TempDir()
-
-	// Create .git/objects/pack/ with a normal file and an AppleDouble file.
-	packDir := filepath.Join(dir, ".git", "objects", "pack")
-	require.NoError(t, os.MkdirAll(packDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "pack-abc.idx"), []byte("idx"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "._pack-abc.idx"), []byte("apple"), 0o644))
-
-	// Create an AppleDouble file outside .git/ — should NOT be removed.
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "._regular.txt"), []byte("ok"), 0o644))
-
-	err := sanitizeDownload(dir)
-	require.NoError(t, err)
-
-	// Normal pack file survives.
-	_, err = os.Stat(filepath.Join(packDir, "pack-abc.idx"))
-	assert.NoError(t, err, "normal pack file should survive")
-
-	// AppleDouble file inside .git/ should be removed.
-	_, err = os.Stat(filepath.Join(packDir, "._pack-abc.idx"))
-	assert.True(t, os.IsNotExist(err), "._* file inside .git/ should be removed")
-
-	// AppleDouble file outside .git/ should survive.
-	_, err = os.Stat(filepath.Join(dir, "._regular.txt"))
-	assert.NoError(t, err, "._* file outside .git/ should survive")
-}
-
 func TestInGitDir(t *testing.T) {
 	root := "/repo"
 	tests := []struct {
-		path string
-		want bool
+		path    string
+		wantRel string
+		want    bool
 	}{
-		{"/repo/.git/objects/pack/file.idx", true},
-		{"/repo/.git/config", true},
-		{"/repo/sub/.git/hooks/pre-commit", true},
-		{"/repo/src/main.go", false},
-		{"/repo/._file.txt", false},
+		{"/repo/.git/objects/pack/file.idx", "objects/pack/file.idx", true},
+		{"/repo/.git/config", "config", true},
+		{"/repo/sub/.git/hooks/pre-commit", "hooks/pre-commit", true},
+		{"/repo/.git", "", true},
+		{"/repo", "", false},
+		{"/repo/src/main.go", "", false},
+		{"/repo/._file.txt", "", false},
+		{"/repo/.GIT/refs/replace", "refs/replace", true},
+		{"/repo/.git/modules/dep/.git/refs/x", "modules/dep/.git/refs/x", true},
 	}
 	for _, tt := range tests {
-		got := inGitDir(tt.path, root)
-		assert.Equal(t, tt.want, got, "inGitDir(%q, %q)", tt.path, root)
+		got, gotRel := inGitDir(tt.path, root)
+		assert.Equal(t, tt.want, got, "inGitDir(%q, %q) matched", tt.path, root)
+		assert.Equal(t, tt.wantRel, filepath.ToSlash(gotRel), "inGitDir(%q, %q) rel", tt.path, root)
 	}
 }
 
@@ -3252,7 +2801,7 @@ func TestExtractOutputFiles_OpenshellFailureIsAnError(t *testing.T) {
 		"  echo 'sandbox is not ready' >&2\n  exit 1",
 		"  exit 0")
 
-	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir())
+	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sandbox is not ready")
 	assert.Empty(t, got)
@@ -3261,7 +2810,7 @@ func TestExtractOutputFiles_OpenshellFailureIsAnError(t *testing.T) {
 func TestExtractOutputFiles_EmptyOutputIsNotAnError(t *testing.T) {
 	stubOpenshellForExtract(t, "  exit 0", "  exit 0")
 
-	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir())
+	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), false)
 	assert.NoError(t, err)
 	assert.Nil(t, got)
 }
@@ -3271,7 +2820,7 @@ func TestExtractOutputFiles_ListedButNoneCopiedIsAnError(t *testing.T) {
 		"  echo /sandbox/output/agent-result.json\n  exit 0",
 		"  echo 'sandbox is not ready' >&2\n  exit 1")
 
-	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir())
+	got, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "1 listed, none copied")
 	assert.Empty(t, got)
@@ -3283,11 +2832,302 @@ func TestExtractOutputFiles_CopiesListedFiles(t *testing.T) {
 		"  printf '{}' > \"$5/$(basename \"$4\")\"\n  exit 0")
 
 	localDir := t.TempDir()
-	got, err := ExtractOutputFiles("sb", "/sandbox/output", localDir)
+	got, err := ExtractOutputFiles("sb", "/sandbox/output", localDir, false)
 	require.NoError(t, err)
 	want := filepath.Join(localDir, "agent-result.json")
 	assert.Equal(t, []string{want}, got)
 	data, readErr := os.ReadFile(want)
 	require.NoError(t, readErr)
 	assert.Equal(t, "{}", string(data))
+}
+
+func writeFile(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	return path
+}
+
+func requireGit(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+}
+
+type gitRepo struct {
+	t   *testing.T
+	dir string
+	env []string
+}
+
+func newGitRepo(t *testing.T) *gitRepo {
+	t.Helper()
+	home := t.TempDir()
+	r := &gitRepo{t: t, dir: t.TempDir(), env: gitTestEnv(home)}
+	_, err := runGit(t, r.dir, r.env, "init", "--quiet", "--initial-branch=main", ".")
+	require.NoError(t, err)
+	r.git("config", "user.name", "Test")
+	r.git("config", "user.email", "test@example.invalid")
+	r.git("config", "advice.graftFileDeprecated", "false")
+	return r
+}
+
+// initReftableRepo initializes a reftable repository at dir, skipping when the
+// native Git predates --ref-format=reftable. It is used by tests that exercise
+// the reftable path; files-backend tests keep using newGitRepo.
+func initReftableRepo(t *testing.T, dir string) *gitRepo {
+	t.Helper()
+	return initReftableRepoFormat(t, dir, "")
+}
+
+// initReftableRepoFormat initializes a reftable repository with an explicit
+// object format; an empty format uses the native default.
+func initReftableRepoFormat(t *testing.T, dir, objectFormat string) *gitRepo {
+	t.Helper()
+	requireGit(t)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	r := &gitRepo{t: t, dir: dir, env: gitTestEnv(t.TempDir())}
+	args := []string{"init", "--quiet", "--initial-branch=main", "--ref-format=reftable"}
+	if objectFormat != "" {
+		args = append(args, "--object-format="+objectFormat)
+	}
+	out, err := runGit(t, r.dir, r.env, append(args, ".")...)
+	if err != nil {
+		if strings.Contains(out, "unknown option") || strings.Contains(out, "unknown ref storage format") {
+			t.Skipf("git does not support --ref-format=reftable: %s", out)
+		}
+		require.NoError(t, err, out)
+	}
+	r.git("config", "user.name", "Test")
+	r.git("config", "user.email", "test@example.invalid")
+	return r
+}
+
+// initRepoAt initializes a normal repository at an explicit path, for tests
+// that need repos at known locations relative to each other.
+func initRepoAt(t *testing.T, dir string) *gitRepo {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	r := &gitRepo{t: t, dir: dir, env: gitTestEnv(t.TempDir())}
+	_, err := runGit(t, dir, r.env, "init", "--quiet", "--initial-branch=main", ".")
+	require.NoError(t, err)
+	r.git("config", "user.name", "Test")
+	r.git("config", "user.email", "test@example.invalid")
+	return r
+}
+
+func newReftableRepo(t *testing.T) *gitRepo {
+	t.Helper()
+	return initReftableRepo(t, t.TempDir())
+}
+
+func newReftableRepoFormat(t *testing.T, objectFormat string) *gitRepo {
+	t.Helper()
+	return initReftableRepoFormat(t, t.TempDir(), objectFormat)
+}
+
+// requireReftableSanitization skips positive reftable sanitation tests on a
+// native Git older than 2.53, whose strict ref verification cannot reject
+// malformed reftable tables. Fixtures stay creatable on older Git so version
+// rejection tests can still run there.
+func requireReftableSanitization(t *testing.T) {
+	t.Helper()
+	requireGit(t)
+	supported, err := nativeGitSupportsReftable(t.TempDir())
+	require.NoError(t, err)
+	if !supported {
+		t.Skip("git predates 2.53 reftable verification")
+	}
+}
+
+// installGitShim puts a wrapper first on PATH that runs body, then forwards to
+// the real git. It lets a test alter one subcommand's behavior without
+// replacing Git itself.
+func installGitShim(t *testing.T, body string) {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	script := "#!/bin/sh\n" + body + "\nexec \"" + realGit + "\" \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+}
+
+func gitTestEnv(home string) []string {
+	env := make([]string, 0, len(os.Environ())+12)
+	for _, kv := range os.Environ() {
+		key, _, _ := strings.Cut(kv, "=")
+		// Inherited Git variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+		// GIT_CONFIG_COUNT, ...) would redirect fixture commands outside the
+		// fixture. Only the explicit settings appended below may apply.
+		if key == "HOME" || strings.HasPrefix(key, "GIT_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"HOME="+home,
+		"GIT_CONFIG_GLOBAL="+filepath.Join(home, ".gitconfig"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+}
+
+// TestGitTestEnv_IgnoresInheritedGitVariables checks that inherited Git
+// variables pointing at a decoy repository cannot redirect fixture commands or
+// contaminate the fixture's identity.
+func TestGitTestEnv_IgnoresInheritedGitVariables(t *testing.T) {
+	decoy := newGitRepo(t)
+	writeFile(t, decoy.dir, "decoy.txt", "decoy\n")
+	decoy.git("add", "decoy.txt")
+	decoy.git("commit", "--quiet", "-s", "-m", "decoy")
+	decoyHead := decoy.git("rev-parse", "HEAD")
+	decoyIndex := decoy.git("ls-files", "-s")
+	decoyConfigPath := filepath.Join(decoy.dir, ".git", "config")
+	decoyConfig, err := os.ReadFile(decoyConfigPath)
+	require.NoError(t, err)
+
+	t.Setenv("GIT_DIR", filepath.Join(decoy.dir, ".git"))
+	t.Setenv("GIT_WORK_TREE", decoy.dir)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(decoy.dir, ".git", "index"))
+	t.Setenv("GIT_CONFIG_GLOBAL", decoyConfigPath)
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "user.email")
+	t.Setenv("GIT_CONFIG_VALUE_0", "decoy@example.invalid")
+	t.Setenv("GIT_AUTHOR_NAME", "Decoy")
+	t.Setenv("GIT_AUTHOR_EMAIL", "decoy@example.invalid")
+	t.Setenv("GIT_COMMITTER_NAME", "Decoy")
+	t.Setenv("GIT_COMMITTER_EMAIL", "decoy@example.invalid")
+
+	fixture := newGitRepo(t)
+	writeFile(t, fixture.dir, "fixture.txt", "fixture\n")
+	fixture.git("add", "fixture.txt")
+	fixture.git("commit", "--quiet", "-s", "-m", "fixture")
+
+	assert.Equal(t, "fixture", fixture.git("log", "-1", "--format=%s"), "fixture commands must act on the fixture")
+	assert.Equal(t, "1", fixture.git("rev-list", "--count", "HEAD"))
+	assert.Equal(t, "fixture.txt", fixture.git("ls-files"), "fixture index must list only fixture files")
+	assert.Equal(t, "main", fixture.git("symbolic-ref", "--short", "HEAD"))
+	assert.Equal(t, "test@example.invalid", fixture.git("config", "user.email"), "fixture identity must ignore inherited config injection")
+	assert.Equal(t, "Test", fixture.git("config", "user.name"))
+
+	assert.Equal(t, decoyHead, decoy.git("rev-parse", "HEAD"), "decoy HEAD must be unchanged")
+	assert.Equal(t, decoyIndex, decoy.git("ls-files", "-s"), "decoy index must be unchanged")
+	gotConfig, err := os.ReadFile(decoyConfigPath)
+	require.NoError(t, err)
+	assert.Equal(t, decoyConfig, gotConfig, "decoy config must be unchanged")
+	_, err = os.Lstat(filepath.Join(decoy.dir, "fixture.txt"))
+	assert.True(t, os.IsNotExist(err), "fixture commit must not land in the decoy")
+}
+
+func (r *gitRepo) commitFile(name, content string) string {
+	r.t.Helper()
+	require.NoError(r.t, os.WriteFile(filepath.Join(r.dir, name), []byte(content+"\n"), 0o644))
+	r.git("add", name)
+	r.git("commit", "--quiet", "-m", content)
+	return r.git("rev-parse", "HEAD")
+}
+
+func (r *gitRepo) snapshot() string {
+	r.t.Helper()
+	return strings.Join([]string{
+		r.git("status", "--porcelain=v1"),
+		r.git("diff", "--cached", "--name-status"),
+		r.git("diff", "--name-status"),
+		r.git("log", "--format=%H %s"),
+	}, "\n")
+}
+
+func (r *gitRepo) gitAt(dir string, args ...string) string {
+	r.t.Helper()
+	out, err := runGit(r.t, dir, r.env, args...)
+	require.NoErrorf(r.t, err, "git %v: %s", args, out)
+	return out
+}
+
+func (r *gitRepo) git(args ...string) string {
+	r.t.Helper()
+	return r.gitAt(r.dir, args...)
+}
+
+func (r *gitRepo) tryGit(args ...string) (string, error) {
+	return runGit(r.t, r.dir, r.env, args...)
+}
+
+func (r *gitRepo) isAncestor(ancestor, descendant string) bool {
+	r.t.Helper()
+	_, err := runGit(r.t, r.dir, r.env, "merge-base", "--is-ancestor", ancestor, descendant)
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	require.ErrorAs(r.t, err, &exitErr)
+	require.Equal(r.t, 1, exitErr.ExitCode())
+	return false
+}
+
+func runGit(t *testing.T, dir string, env []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// stderrToFile points os.Stderr at a temp file while fn runs and returns
+// what was written.
+func stderrToFile(t *testing.T, fn func()) string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stderr")
+	require.NoError(t, err)
+	prev := os.Stderr
+	os.Stderr = f
+	defer func() { os.Stderr = prev }()
+	fn()
+	require.NoError(t, f.Close())
+	data, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	return string(data)
+}
+
+// The per-file lines name paths the agent chose and quote copy errors. At
+// quiet (ADR 0163) only the count prints; otherwise the lines print as
+// before.
+func TestExtractOutputFiles_QuietPrintsCountOnly(t *testing.T) {
+	stubOpenshellForExtract(t,
+		"  printf '%s\\n' /sandbox/output/ok.json /sandbox/output/SECRET-FAIL.json /sandbox/output/../SECRET-escape.json\n  exit 0",
+		"  case \"$4\" in *FAIL*) echo SECRET-DL-ERR >&2; exit 1 ;; esac\n  printf '{}' > \"$5/$(basename \"$4\")\"\n  exit 0")
+
+	var got []string
+	var err error
+	out := stderrToFile(t, func() { got, err = ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), true) })
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+	assert.Equal(t, "  2 output file(s) skipped or failed to copy\n", out)
+
+	out = stderrToFile(t, func() { got, err = ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), false) })
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+	assert.Contains(t, out, "Failed to copy SECRET-FAIL.json: ")
+	assert.Contains(t, out, "Skipping (dir rejected): ../SECRET-escape.json: ")
+	assert.NotContains(t, out, "output file(s) skipped")
+}
+
+// Quiet with every file copied prints nothing.
+func TestExtractOutputFiles_QuietAllCopiedPrintsNothing(t *testing.T) {
+	stubOpenshellForExtract(t,
+		"  echo /sandbox/output/agent-result.json\n  exit 0",
+		"  printf '{}' > \"$5/$(basename \"$4\")\"\n  exit 0")
+	out := stderrToFile(t, func() {
+		_, err := ExtractOutputFiles("sb", "/sandbox/output", t.TempDir(), true)
+		require.NoError(t, err)
+	})
+	assert.Empty(t, out)
 }

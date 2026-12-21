@@ -112,7 +112,7 @@ Each role defines named privilege levels as keys. Built-in roles define **write*
 | **scribe** | read | — | — | write | — | — | — | — | — | read |
 | **coder** | write | read | write | write | — | read | — | — | — | read |
 | **fix** *(direct callers only)* | write | read | write | write | — | — | — | — | — | read |
-| **review** | read | — | write | write | — | read | — | — | — | read |
+| **review** | write | — | write | write | — | read | — | — | — | read |
 | **retro** | read | — | write | write | read | — | — | — | — | read |
 | **prioritize** | read | — | — | write | — | — | — | — | write | read |
 | **e2e** | write | — | write | write | write | — | write | write | — | read |
@@ -122,6 +122,13 @@ The **e2e** role also grants: `administration` (write), `members` (write), `secr
 The `fix` row is retained for direct callers that request the canonical `fix`
 role. The built-in fix dispatch stage uses `coder`, so the `coder` row and coder
 App registration control the code/fix rollout for normal dispatches.
+
+The **review** role needs `contents: write` because GitHub rejects the
+`resolveReviewThread` and `unresolveReviewThread` GraphQL mutations with
+`FORBIDDEN` for installation tokens that have `contents: read` and
+`pull_requests: write`. This gives review-role tokens repository write access,
+which widens the role's least-privilege scope. The `read` level stays
+read-only.
 
 ### Roll Out a GitHub App Permission
 
@@ -143,9 +150,14 @@ embedded mint source, and `AgentAppConfig` together; have mint intersect the
 requested role map with the installation's granted `permissions`; and have CLI
 `checkPermissions` warn with the installing org's Accept URL instead of failing
 **for optional permissions only**. Only permissions explicitly listed in `optionalRolePermissions`
-(currently `packages` for `coder` and direct `fix`-role callers) may be omitted when ungranted — all
+(currently `packages` for `coder` and direct `fix`-role callers, and `contents`
+for `review`) may be omitted when ungranted — all
 other permissions remain required and fail before the token POST, preserving
-the pre-existing behavior where GitHub's `422` surfaced immediately. Dropped
+the pre-existing behavior where GitHub's `422` surfaced immediately. An optional
+permission the installation grants at a lower level is kept at that level
+instead of being omitted: a `review` installation that has not accepted
+`contents: write` keeps minting with `contents: read`, and its review threads
+must be resolved by hand until it accepts. Dropped or downgraded
 optional permissions are logged with `org=` and `installation_id=`. The
 preflight avoids the two token-creation POSTs that the earlier
 packages-specific retry would incur for each lagging installation.
@@ -167,7 +179,7 @@ Recommended operator order for adding **`packages:read`** to `coder` (code / fix
    (hosted: `https://github.com/organizations/fullsend-ai/settings/apps/<app-slug>/permissions`).
    Optionally include a short note to users explaining why.
 2. Update the App used by the pool installations as well, and have each
-   `halfsend-01` … `halfsend-12` and `halfsend` installation owner Accept its pending update.
+   `halfsend-01` … `halfsend-22` and `halfsend` installation owner Accept its pending update.
    For the test-app setup, including the e2e pool organizations, that is
    `fullsend-test-coder`. Neither app set should be left permanently on
    permission-drop warnings.
@@ -342,15 +354,49 @@ Secrets and variables are deployed on the target repository.
 **Target repo secrets:**
 - `FULLSEND_GCP_PROJECT_ID`
 - `FULLSEND_GCP_WIF_PROVIDER`
-- `FULLSEND_OPENAI_API_KEY` — static OpenAI API key for repos whose `inference.auth` is `openai-api-key` (written by `repos install --openai-api-key`; not set by `github setup`)
+- `FULLSEND_OPENAI_API_KEY` — static OpenAI API key for repos whose `inference.auth` is or includes `openai-api-key` (written by `repos install --openai-api-key`; not set by `github setup`)
 - `FULLSEND_INFERENCE_GATEWAY_API_KEY` — inference gateway API key for repos
   whose `inference.gateway.auth` is `api-key` (set by the repository admin,
   not by `github setup`)
-- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for repos whose effective `tracker.jira.poll.enabled` is `true` (written by `repos install --jira-token` / `--jira-email`; an omitted flag keeps the existing secret; deleted by `repos uninstall`; not set by `github setup`)
+- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for repos whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira entity source has `discovery` enabled), used by the poller and Jira-originated agent status updates, and forwarded to the retro stage so it can file proposals when the repo opts in with `FULLSEND_TRACKER=jira` (written by `repos install --jira-token` / `--jira-email`; an omitted flag keeps the existing secret; deleted by `repos uninstall`; not set by `github setup`)
+- `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` — a service account's OAuth 2.0 credential, an alternative to `FULLSEND_JIRA_TOKEN` (never both). GitHub poll, Jira-originated dispatch, and retro workflows forward them to the Jira client, and `repos install` writes them on GitHub and GitLab; `repos uninstall` deletes them
+- `FULLSEND_JIRA_WRITE_GROUPS`, `FULLSEND_JIRA_WRITE_ACCOUNTS`,
+  `FULLSEND_JIRA_TRIAGE_GROUPS`, `FULLSEND_JIRA_TRIAGE_ACCOUNTS` — optional,
+  set by you: the Jira group or account IDs that the `jira` authorization
+  entry reads with `groups_from` or `accounts_from`
+  ([setup](../user/jira-integration.md#keeping-the-lists-out-of-the-repository))
+- `FULLSEND_DISPATCH_SECRET` — HMAC key of the Jira poll's direct path: the
+  managed poll workflow signs each dispatch record it sends as a
+  `workflow_dispatch` event, and the run that the record starts checks the
+  signature ([how it works](../user/jira-integration.md#scheduled-workflow)).
+  32 random bytes as hex, written by `repos install` for that workflow when
+  the repository has no such secret. Install never replaces an
+  existing key. Only the workflow's poll and check jobs receive it. Install
+  records the creation timestamp in the repository variable
+  `FULLSEND_DISPATCH_SECRET_CREATED_AT`. Uninstall removes the key when
+  its creation and update timestamps both match the recorded value.
+- `FULLSEND_TRACE_SIGNING_KEY` — trace-context signing key
+  ([ADR 0154](../../ADRs/0154-correlate-work-item-and-behaviour-scenario-traces.md)):
+  standard base64 of a 32-byte Ed25519 seed, generated by `repos install`,
+  which records its public key in `repos.yaml` as `config.trace_context`
+  ([when install writes it](../../cli/repos.md#trace-signing-keys)). Nothing
+  reads it yet. `fullsend run` keeps it from harnesses. Deleted by
+  `repos uninstall`; not set by `github setup`.
 - `FULLSEND_GITHUB_RUNNER_SECRETS` — optional, set by you: a JSON object of
   name → literal value for host-side scripts, resolved through each harness's
   `env.runner`
   ([setup](../user/bring-your-own-agent.md#pass-secrets-to-host-side-scripts-github))
+
+> **Planned:** delivery of `FULLSEND_TRACE_SIGNING_KEY` to runs
+> ([#9060](https://github.com/fullsend-ai/fullsend/issues/9060)).
+
+Gateway-only repositories (a complete `inference.gateway` block and no `inference.auth`) need no provider secrets and no `FULLSEND_GCP_*` secrets or variables. In the gateway's `api-key` mode, `repos install` and `repos status` check that `FULLSEND_INFERENCE_GATEWAY_API_KEY` exists and, on GitLab, that it is a masked, protected, non-file-type variable available to all environments. Install reports a missing or unusable key before any write. See [Inference gateway route](../../cli/repos.md#inference-gateway-route).
+
+`JIRA_TOKEN`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`,
+and `FULLSEND_GITHUB_RUNNER_SECRETS` can come from HashiCorp Vault instead of a
+forge secret. Fullsend authenticates to Vault with the job's OIDC identity; on
+GitLab the agent job must declare a `FULLSEND_VAULT_ID_TOKEN` ID token. See
+[`connections` and `secrets`](../../reference/config-reference.md#connections).
 
 Repos whose `inference.auth` is `openai-wif` need no fullsend-managed inference secret: they authenticate with the user-managed `FULLSEND_OPENAI_*` identifier variables or `inference.openai` configuration, and the GCP secrets above are written only when Vertex sub-agents are configured.
 
@@ -359,8 +405,14 @@ Repos whose `inference.auth` is `openai-wif` need no fullsend-managed inference 
 - `FULLSEND_GCP_REGION` (value drift is detected and repaired by convergence)
 - `FULLSEND_REVIEW_CLIENT_ID` — OAuth client ID of the review agent's GitHub App (best-effort, conditional on successful lookup)
 - `FULLSEND_APP_SET` — GitHub App set prefix (apps named `{app-set}-{role}`); auto-set by the installer and repaired on convergence
+- `FULLSEND_TRACE_SIGNING_KEY_ID` — key ID of the last seed `repos install`
+  confirmed writing to `FULLSEND_TRACE_SIGNING_KEY`. Install deletes it before
+  it writes a new key and sets it once the write succeeds. Not secret. Deleted
+  by `repos uninstall`
 
 #### GitLab
+
+Agent jobs that resolve Vault secrets must declare a job-level `FULLSEND_VAULT_ID_TOKEN` whose `aud` is the connection's `vault_audience`. The scaffolded agent job (`.gitlab/ci/fullsend-agent.yml`) declares it with the default audience `https://fullsend.sh/vault`, so GitLab connections must keep the default `vault_audience`. See the [`connections` forge support note](../../reference/config-reference.md#connections).
 
 **Target repo CI/CD variables (protected):**
 - `FULLSEND_FORGE_TOKEN` — Project access token for bot identity at Developer (30) access (stored as protected CI/CD variable). Reduced from Maintainer (40) once poller state moved onto unprotected poll-state branches (#7381).
@@ -369,14 +421,22 @@ Ordinary unflagged `repos install` provisions role credentials; it does not remo
 - `FULLSEND_DISPATCH_SECRET` — Shared HMAC secret for signing dispatch variables and poll-state documents. Auto-provisioned by `repos install` (on both fresh installs and re-run/convergence of already-enrolled repos) as a masked, protected CI/CD variable.
 - `FULLSEND_TRIGGER_TOKEN` — GitLab pipeline trigger token for the webhook fast-path dispatcher. Stored as a masked, protected CI/CD variable when the fast-path is enabled, and deleted once the webhook uses the trigger-only account's token (`FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN`). Never logged.
 - `FULLSEND_WEBHOOK_SECRET` — GitLab project-webhook secret (`X-Gitlab-Token`) for the webhook fast-path. Stored as a masked, protected CI/CD variable when the fast-path is enabled. Never logged.
-- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for projects whose effective `tracker.jira.poll.enabled` is `true`. Written by `repos install --jira-token` / `--jira-email` (an omitted flag keeps the existing variable) as masked, protected CI/CD variables; the token is never stored unmasked. The poll and dispatcher jobs clear both before running other code. `repos uninstall` deletes both.
-- `FULLSEND_POLL_MODE` — Job-local variable (`"slash"` or `"events"`), selected by job rules from `CI_PIPELINE_SCHEDULE_DESCRIPTION`; managed schedules do not submit pipeline variables. Typed activation refuses while a legacy schedule-level override remains; remove it manually.
+- `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL` — Jira API token and optional account email for projects whose effective Jira discovery is enabled (`tracker.jira.poll.enabled` is `true`, or a Jira entity source has `discovery` enabled). Written by `repos install --jira-token` / `--jira-email` (an omitted flag keeps the existing variable) as masked, protected CI/CD variables; the token is never stored unmasked. The Jira poller and Jira-originated agent runs use them. The webhook dispatcher job, and the poll job in slash and event mode, clear both before running other code. Only the Jira poll job started by the `fullsend jira poll` schedule keeps them. `repos uninstall` deletes both.
+- `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` — a service account's OAuth 2.0 credential, used instead of the token and email. Written by `repos install --jira-client-id` / `--jira-client-secret` as protected CI/CD variables; the client secret is never stored unmasked. Supplying them removes an existing token and email, and supplying `--jira-token` removes them. They are cleared and kept exactly like the token. `repos uninstall` deletes both.
+- `FULLSEND_TRACE_SIGNING_KEY` — reserved for the trace-context signing key
+  ([ADR 0154](../../ADRs/0154-correlate-work-item-and-behaviour-scenario-traces.md)).
+  Fullsend does not provision it yet. The poll, dispatcher, and agent jobs unset
+  it on the first line of their `before_script`. `fullsend run` keeps it from
+  harnesses. `repos uninstall` deletes it.
+- `FULLSEND_POLL_MODE` — Job-local variable (`"slash"`, `"events"`, or `"jira"` for the `fullsend jira poll` schedule), selected by job rules from `CI_PIPELINE_SCHEDULE_DESCRIPTION`; managed schedules do not submit pipeline variables. Typed activation refuses while a legacy schedule-level override remains; remove it manually.
 - `FULLSEND_GITLAB_DISPATCH_ROUTE` — Job-local variable (`"child-pipeline"` or `"api"`), exported by `pin-ci-job-identity.sh` in the poll and dispatcher jobs and read by `fullsend poll` in both the cron and webhook drivers, and by `fullsend poll --input-driver jira-poll --target-forge gitlab`. `child-pipeline` is selected only when the trigger account ledger is ready, the `FULLSEND_GITLAB_DISPATCH_ACTIVATION` record names that exact ledger generation, the installed CLI reports support for the route (`fullsend poll --print-dispatch-routes`; an older CLI makes the job stop before any dispatch), and both the pipeline creator and the running job's user are the trigger account; otherwise `api` keeps dispatch on the Poller credential. Never a CI/CD variable ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#trigger-only-service-account)).
 - `FULLSEND_GITLAB_ANALYST_USER_ID` — Job-local numeric GitLab user ID of the registered Analyst identity. `pin-ci-job-identity.sh` exports it in the poll and dispatcher jobs, resolving it with the Analyst credential before that credential is blanked. `fullsend poll` reads it in both the cron and webhook drivers. Only a `<!-- fullsend:changes-requested -->` marker note authored by this identity reaches the fix stage. Unset (lookup failed, or an older job script) means no marker is retained, and a malformed value fails the command. Never a CI/CD variable ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#how-a-job-selects-its-credential)).
+- `FULLSEND_GITLAB_CODER_USER_ID` — Job-local numeric GitLab user ID of the registered Coder identity. `pin-ci-job-identity.sh` exports it in the poll and dispatcher jobs, resolving it with the Coder credential before that credential is blanked. `fullsend poll` reads it in both the cron and webhook drivers: the router exempts the fullsend coder — the one MR-author class that may re-enter the fix stage on a bot-triggered changes-requested marker without the `fullsend-fix` opt-in label — only from this ID. Unset (lookup failed, or an older job script) means no author classifies as the coder, so every such marker requires the `fullsend-fix` label (fail closed); a malformed value fails the command. Never a CI/CD variable ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#how-a-job-selects-its-credential)).
 - `FULLSEND_GITLAB_DISPATCH_ACTIVATION` — protected, unmasked activation record for the trigger-account dispatch route (the ledger generation it was recorded for: nonce, account, deploy key, grant and trigger token IDs; no secrets). `repos install` writes it only after the activation gate passes; every install, repair, rotation, containment pass and uninstall deletes it first. It is separate from the ledger because older CLIs reject unknown ledger fields; a record that no longer matches the ledger is ignored ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#trigger-only-service-account)).
 - `FULLSEND_GITLAB_POLLER_TOKEN`, `FULLSEND_GITLAB_ANALYST_TOKEN`, `FULLSEND_GITLAB_CODER_TOKEN`, `FULLSEND_GITLAB_ROLE_<NAME>_TOKEN` — masked, protected role PATs provisioned by `repos install` ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md)). Fresh installs provision these role tokens directly, with no shared token to retire. Existing installs that predate the role-only model and still have the shared token get the missing role tokens provisioned, but `FULLSEND_FORGE_TOKEN` is left in place — an administrator must revoke it manually. GitLab CI poll/agent jobs (`select-gitlab-role-token.sh`) and `fullsend poll` / `fullsend run` authenticate with the matching role token and fail closed if it is missing. Custom `own` roles use `FULLSEND_GITLAB_ROLE_<NAME>_TOKEN`; `reuse` roles share another registered credential.
 - `FULLSEND_GITLAB_ROLE_REGISTRY` — protected, unmasked administrator registry JSON (policy and credential references, never secret values). Written by `repos install`; not repository or merge-request content.
 - `FULLSEND_GITLAB_ROLE_ROTATION` — protected, unmasked per-role rotation state (lock, token IDs, expiry dates, phase; never secret values). Written when `repos install` rotates a role credential ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md)).
+- `FULLSEND_GITLAB_BOT_USER_IDS` — protected, unmasked, comma-separated numeric user IDs of the managed Poller and Analyst accounts (no secrets). `repos install` rewrites it on every run, and `repos uninstall` deletes it. The webhook dispatcher job (`run-dispatcher-job.sh`) reads it to end early, before the CLI install, for a new comment those accounts wrote, unless the comment carries the `<!-- fullsend:changes-requested -->` marker. It is a drop-only hint: a missing, empty or malformed value (any entry that is not a positive integer) drops nothing, and it is never used to admit or route an event ([Configuring GitLab § Verifying the Installation](../getting-started/configuring-gitlab.md#verifying-the-installation)).
 - `FULLSEND_GITLAB_POLLER_GENERATIONS` — protected, unmasked Poller identity-generation state (current, pending, retiring, and abandoned Poller account IDs and the pending generation's handoff phase; never secret values). `repos install` writes it when it creates or rotates the webhook trigger through a fresh Poller generation, and clears `retiring_user_id` once it has retired the superseded generation; an absent variable is an empty state, and a present but blank one fails closed. When a generation is quarantined, the deferral message names the manual cleanup to perform before removing only the `pending` generation from this variable, keeping `version`, `current_user_id`, `retiring_user_id` and `abandoned_user_ids` ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#poller-identity-generations)).
 - `FULLSEND_GITLAB_TRIGGER_ACCOUNT` — protected, unmasked ledger for the trigger-only GitLab service account (lifecycle phase, nonce, branch, and the account, bootstrap PAT, deploy key, branch-grant entry and trigger token IDs, plus the SHA-256 digest of the trigger token and a `publication_pending` marker for an unfinished token replacement; never token values or private keys). `repos install` writes it (including with `--rotate-gitlab-trigger-account`), `repos status` reports it, and `repos uninstall` removes it only after the trigger account's resources are removed. Do not edit or blank it by hand: a blank or malformed ledger fails closed ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#trigger-only-service-account)).
 - `FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN` — masked, protected CI/CD variable (not file-typed, environment scope unrestricted) holding the pipeline trigger token owned by the trigger-only service account. Scheduled polling uses the account's job token, not this variable; while the dispatch activation is recorded, the managed webhook embeds this token instead of `FULLSEND_TRIGGER_TOKEN` ([#8509](https://github.com/fullsend-ai/fullsend/issues/8509)). Job scripts unset it before polling or dispatching, and the harness cannot expand it. Project-wide trigger safety drift removes the variable and revokes its owned trigger before install can publish another. Fullsend writes or deletes it only when the ledger records that fullsend created it, and refuses to overwrite a pre-existing variable of that name that fullsend did not create ([gitlab-role-credentials.md](../../contributing/gitlab-role-credentials.md#trigger-only-service-account)).
@@ -437,12 +497,12 @@ access instead of Maintainer.
 - `FULLSEND_FAILED_KEYS_FAST` — Legacy; superseded by `failed_keys_fast` in `state.json` on `fullsend-poll-state-slash`
 - `FULLSEND_FAILED_KEYS_FULL` — Legacy; superseded by `failed_keys_full` in `state.json` on `fullsend-poll-state-events`
 
-**Inference variables (required when inference is configured):**
+**Inference variables (required when inference is configured; a gateway-only project needs none of the GCP variables below, only `FULLSEND_INFERENCE_GATEWAY_API_KEY` in the `api-key` mode):**
 - `FULLSEND_GCP_PROJECT_ID` — GCP project ID for inference (stored as a CI/CD secret, protected + masked)
 - `FULLSEND_GCP_WIF_PROVIDER` — WIF provider resource name for inference (stored as a CI/CD secret, protected + masked)
 - `FULLSEND_GCP_REGION` — GCP region for inference (e.g., `us-central1`)
 - `FULLSEND_GCP_SERVICE_ACCOUNT` — service account the agent job impersonates when `inference.service_account` is declared (GitLab `vertex-wif` only); install removes it as obsolete when the key is not declared, and uninstall removes it
-- `FULLSEND_OPENAI_API_KEY` — static OpenAI API key for projects whose `inference.auth` is `openai-api-key` (masked CI/CD variable written by `repos install --openai-api-key`; the job maps it to `OPENAI_API_KEY`, and an unprefixed `OPENAI_API_KEY` CI/CD variable is no longer used)
+- `FULLSEND_OPENAI_API_KEY` — static OpenAI API key for projects whose `inference.auth` is or includes `openai-api-key` (masked CI/CD variable written by `repos install --openai-api-key`; the job maps it to `OPENAI_API_KEY`, and an unprefixed `OPENAI_API_KEY` CI/CD variable is no longer used)
 - `FULLSEND_INFERENCE_GATEWAY_API_KEY` — inference gateway API key for projects whose `inference.gateway.auth` is `api-key` (masked CI/CD variable set by the project admin; the job passes it to the runner under its own name)
 
 Per-repo installation (`internal/repos`) writes the inference secrets and variables directly rather than through layer orchestration.

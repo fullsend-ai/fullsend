@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"regexp"
 	"slices"
@@ -18,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/inference/openaiwif"
+	"github.com/fullsend-ai/fullsend/internal/randutil"
 	"github.com/fullsend-ai/fullsend/internal/runtime"
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
@@ -130,6 +130,12 @@ type openAIProviderHandle struct {
 	// launch seed will pick up the current placeholder); after it a refresh
 	// must also re-seed the runtime's credential file.
 	sandboxUp *atomic.Bool
+	// refreshMu is held for the whole of a refresh (refreshOpenAIProvider),
+	// from its readiness check to the end of its hand-off. A sandbox
+	// replacement takes it before deleting the sandbox, so no refresh is
+	// still reading the old sandbox when it goes (#10474). Nil in tests
+	// that build a handle by hand.
+	refreshMu *sync.Mutex
 	// authFile is that credential file inside the sandbox
 	// (runtime.OpenAICredentialSeeder.OpenAIAuthFile), checked after a
 	// re-seed.
@@ -675,6 +681,12 @@ func ensureEmbeddedProfile(ctx context.Context, profileID string, printer *ui.Pr
 	if err != nil {
 		return fmt.Errorf("provider profile %q is not shipped by this fullsend build: %w", profileID, err)
 	}
+	// On a GitHub server other than github.com, the GitHub profiles also
+	// name that server (bindGitHubForgeHost); others are unchanged.
+	data, err = bindGitHubForgeHostBytes(data, os.Getenv)
+	if err != nil {
+		return fmt.Errorf("adding the GitHub server to provider profile %q: %w", profileID, err)
+	}
 	return importProfileBytes(ctx, profileID, data, printer)
 }
 
@@ -885,8 +897,9 @@ func (e openAICredentialError) Unwrap() error { return e.error }
 // refresh can hand the new placeholder to the running agent. A backend
 // without one (Claude Code, or a seeder still stubbed out) leaves both
 // empty and sandboxReady() stays false, so a refresh only updates the
-// provider.
-func ensureOpenAIProvider(ctx context.Context, pd harness.ProviderDef, sandboxName string, ids config.OpenAIWIFConfig, backend runtime.Backend, printer *ui.Printer) (openAIProviderHandle, error) {
+// provider. ciCreds selects the static-key notice: on GitLab it is the
+// CI/CD-variable credential line, elsewhere the WIF recommendation.
+func ensureOpenAIProvider(ctx context.Context, pd harness.ProviderDef, sandboxName string, ids config.OpenAIWIFConfig, backend runtime.Backend, ciCreds ciVariableCredentialPolicy, printer *ui.Printer) (openAIProviderHandle, error) {
 	name := runScopedProviderName(pd.Name, sandboxName)
 	printer.StepStart("Resolving OpenAI credential for provider: " + pd.Name)
 	cred, err := resolveOpenAICredential(ctx, os.Getenv, ids)
@@ -918,7 +931,12 @@ func ensureOpenAIProvider(ctx context.Context, pd harness.ProviderDef, sandboxNa
 		printer.StepWarn(fmt.Sprintf("provider %q: config keys %s are ignored — the run-scoped OpenAI provider carries only the credential", pd.Name, strings.Join(keys, ", ")))
 	}
 	if cred.source == "static" {
-		if os.Getenv("GITHUB_ACTIONS") == "true" || os.Getenv("CI") != "" {
+		if ciCreds.gitLab() {
+			// The WIF variables below are GitHub Actions only.
+			if ciCreds.reports() && fromCIVariable(openAIStaticKeyEnv, os.Getenv) {
+				reportCIVariableLine(ciCreds, ciVariableCredentialLine(pd.Name, pd.Type, openAIDefaultCredentialKey, openAIStaticKeyEnv, os.Getenv), printer)
+			}
+		} else if os.Getenv("GITHUB_ACTIONS") == "true" || os.Getenv("CI") != "" {
 			printer.StepWarn("OpenAI credential is a static OPENAI_API_KEY in CI; prefer Workload Identity Federation (FULLSEND_OPENAI_AUDIENCE, FULLSEND_OPENAI_IDENTITY_PROVIDER_ID, FULLSEND_OPENAI_SERVICE_ACCOUNT_ID) so no long-lived key is stored")
 		}
 		cred.expiresAt = time.Now().Add(openAIStaticKeyLifetime)
@@ -970,6 +988,7 @@ func ensureOpenAIProvider(ctx context.Context, pd harness.ProviderDef, sandboxNa
 		authSeed:   authSeed,
 		ids:        ids,
 		sandboxUp:  &atomic.Bool{},
+		refreshMu:  &sync.Mutex{},
 		authFile:   authFile,
 		unrecorded: &seedGenerations{},
 		name:       name, keys: keys, source: cred.source, expiresAt: cred.expiresAt}, nil
@@ -1053,6 +1072,9 @@ func openAIRefreshRoundDelay(failedRounds int) time.Duration {
 // through the credential file its backend named. It returns the new expiry
 // and the placeholder the agent now holds.
 func refreshOpenAIProvider(ctx context.Context, h openAIProviderHandle, placeholder string, budget time.Duration, printer *ui.Printer) (time.Time, string, error) {
+	// A sandbox replacement waits for this refresh to finish, and a refresh
+	// that starts during one waits for the new sandbox.
+	defer lockRefresh(h.refreshMu)()
 	// The exchange and the provider update are bounded by what is left of
 	// the credential being renewed; the re-seed is not, because it waits
 	// for the sandbox to observe the new generation (~20 s measured, up to
@@ -1151,7 +1173,7 @@ func runOpenAIRefresh(ctx context.Context, h openAIProviderHandle, printer *ui.P
 	for {
 		jitter := time.Duration(0)
 		if openAIRefreshJitter > 0 {
-			jitter = time.Duration(rand.Int64N(int64(openAIRefreshJitter)))
+			jitter = time.Duration(randutil.Int64N(int64(openAIRefreshJitter)))
 		}
 		now := wallNowFn()
 		delay := openAIRefreshDelay(expiresAt, now, jitter)

@@ -34,6 +34,31 @@ const PerRepoGuardVar = "FULLSEND_PER_REPO_INSTALL"
 // silently diverge.
 const ChangesRequestedMarker = "<!-- fullsend:changes-requested -->"
 
+// Log-note markers the forge clients embed in the text returned by
+// GetWorkflowRunLogs (the behaviour-test ci.Driver exposes the same
+// call as GetRunLogs), in band and without an error, when a single job's log (or
+// the whole aggregate) could not be fetched in full. The GitHub and
+// GitLab clients write these prefixes and pkg/behaviourtest/steps
+// matches them (partialLogNotes) to tell a fetch failure or size cap
+// from a complete snapshot, so the markers live in this package — the
+// one both the writers and the reader import — to keep them from
+// drifting apart: a renamed marker is a compile error, not a silent
+// misdiagnosis of a run's logs.
+const (
+	// GitHub job-log notes.
+	LogNoteFailedToFetchLogs = "[failed to fetch logs:" // a job's logs could not be fetched
+	LogNoteLogsUnavailable   = "[logs unavailable:"     // the log endpoint answered non-200
+	LogNoteFailedToReadLogs  = "[failed to read logs:"  // the fetched body could not be read
+	LogNoteJobListTruncated  = "[job list truncated:"   // only one page of jobs was read
+	LogNoteLogTruncated      = "[log truncated:"        // a job log was cut at the byte cap
+
+	// GitLab trace notes.
+	LogNoteErrorFetchingTrace  = "error fetching trace:" // a job's trace could not be fetched
+	LogNoteErrorReadingTrace   = "error reading trace:"  // the fetched trace could not be read
+	LogNoteAggregateTraceLimit = "aggregate trace limit" // the aggregate byte cap was reached
+	LogNoteTraceTruncated      = "trace truncated at"    // a trace was cut at the remaining budget
+)
+
 // Repo management variable and secret names.
 //
 // These constants cover every FULLSEND_* name used by repos install,
@@ -101,6 +126,9 @@ const (
 	// auto-provisions it as a masked, protected CI/CD variable so
 	// signing is on by default; see poll.EnsureDispatchSecret.
 	SecretDispatch = "FULLSEND_DISPATCH_SECRET"
+	// VarDispatchSecretCreatedAt records when Fullsend created the GitHub
+	// dispatch secret. Uninstall compares it with the live secret metadata.
+	VarDispatchSecretCreatedAt = "FULLSEND_DISPATCH_SECRET_CREATED_AT"
 
 	// SecretTriggerToken is the GitLab pipeline trigger token used by
 	// the webhook fast-path dispatcher. Provisioned as a masked,
@@ -128,16 +156,42 @@ const (
 	// masked CI/CD variable (GitLab) the runner reads under this name.
 	// Setup does not write it; the repository admin sets it.
 	SecretInferenceGatewayAPIKey = "FULLSEND_INFERENCE_GATEWAY_API_KEY"
+	// SecretGitHubRunnerSecrets carries runner secrets to host-side scripts on
+	// GitHub (ADR 0136): a JSON object of name → value that the shim forwards
+	// and the composite action stages for the run step. It is optional; setup
+	// does not write it, and an admin sets it as a repository or organization
+	// secret.
+	SecretGitHubRunnerSecrets = "FULLSEND_GITHUB_RUNNER_SECRETS"
 
 	// Jira credentials (#9076). `fullsend repos install` writes them on
 	// GitHub and GitLab from --jira-token and --jira-email for
-	// repositories whose effective tracker.jira.poll.enabled is true. An
+	// repositories whose effective Jira discovery is enabled (a Jira
+	// entity source with discovery enabled, including
+	// tracker.jira.poll.enabled: true normalized in memory). An
 	// omitted flag preserves the existing secret. Disabling polling does
 	// not delete them, since other Jira consumers may still need them.
 	// The token is a bearer credential and is never stored unmasked; the
 	// account email is optional.
 	SecretJiraToken = "FULLSEND_JIRA_TOKEN"
 	SecretJiraEmail = "FULLSEND_JIRA_EMAIL"
+	// Jira OAuth 2.0 client credentials of an Atlassian service account
+	// (#9176), written by `fullsend repos install` from --jira-client-id
+	// and --jira-client-secret instead of the token. The client secret is
+	// never stored unmasked.
+	SecretJiraClientID     = "FULLSEND_JIRA_CLIENT_ID"
+	SecretJiraClientSecret = "FULLSEND_JIRA_CLIENT_SECRET"
+
+	// SecretTraceSigningKey is the trace-context signing key (ADR 0154).
+	// config.TraceSigningKeySecret is the same literal.
+	SecretTraceSigningKey = "FULLSEND_TRACE_SIGNING_KEY"
+	// VarTraceSigningKeyID is the repository variable in which repos install
+	// records which key SecretTraceSigningKey holds, because a secret cannot
+	// be read back: the key ID (tracecontext.FormatKeyID) of the seed install
+	// last confirmed writing (ADR 0154). Install deletes it before a seed
+	// write and sets it after, so it never names a key whose seed the secret
+	// no longer holds, apart from overlapping installs. It holds no key
+	// material. Install writes it on GitHub only.
+	VarTraceSigningKeyID = "FULLSEND_TRACE_SIGNING_KEY_ID"
 
 	// Legacy uninstall-only variables — GitLab.
 	VarLegacyBotTokenSecret = "FULLSEND_BOT_TOKEN_SECRET"
@@ -171,6 +225,25 @@ const (
 	// Unset means unknown: no changes-requested marker reaches the fix
 	// stage.
 	VarGitLabAnalystUserID = "FULLSEND_GITLAB_ANALYST_USER_ID"
+
+	// VarGitLabBotUserIDs is the protected, unmasked, comma-separated list of
+	// numeric GitLab user IDs of the managed accounts whose notes the
+	// dispatcher driver always ignores as bot-authored: the Poller (the job's
+	// own credential) and the Analyst. `repos install` writes it on every run
+	// (#10174). The dispatcher job script reads it before the CLI install to
+	// end the job early for such a note create. It is a drop-only hint, never
+	// a routing or admission input: a missing, empty or malformed value drops
+	// nothing, and a trigger or pipeline variable can override it.
+	VarGitLabBotUserIDs = "FULLSEND_GITLAB_BOT_USER_IDS"
+
+	// VarGitLabCoderUserID is the job-local numeric GitLab user ID of the
+	// registered Coder identity, which the GitLab poll and dispatcher job
+	// scripts resolve with the Coder credential before blanking it and
+	// export for `fullsend poll` (#7421). It is never a CI/CD variable.
+	// Unset means unknown: the poller classifies no MR author as the
+	// coder, so every bot-triggered changes-requested marker requires the
+	// fullsend-fix opt-in label (fail closed).
+	VarGitLabCoderUserID = "FULLSEND_GITLAB_CODER_USER_ID"
 
 	// VarGitLabRoleRegistry is the administrator-controlled GitLab role
 	// registry (JSON policy and credential *references*, never raw
@@ -264,6 +337,19 @@ func IsNotFound(err error) bool {
 	return errors.Is(err, ErrNotFound)
 }
 
+// ErrJobsListingNotFoundFirstPage reports that a workflow run's jobs
+// listing returned not found on its first page. Forges have been observed
+// to do this for runs that have not started; the cause is unverified (see
+// https://github.com/fullsend-ai/fullsend/issues/9124). The sentinel
+// describes the response shape only and does not establish that the
+// listing — or the run — is absent: callers may treat it as absence only
+// when the run status independently shows the run has not started.
+//
+// Adapters attach it only to first-page not-founds. A not-found on a later
+// page means the listing was already partially readable and may hold a
+// completed job, so it never carries this sentinel.
+var ErrJobsListingNotFoundFirstPage = errors.New("workflow run jobs listing not found on first page")
+
 // ErrAlreadyExists indicates that the resource already exists.
 var ErrAlreadyExists = errors.New("already exists")
 
@@ -284,6 +370,8 @@ func IsConflict(err error) bool {
 // GitBlobSHA returns the Git blob object ID (SHA-1) of content: the
 // expectedSHA UpdateFileIfMatch compares against the stored file.
 func GitBlobSHA(content []byte) string {
+	// Git blob IDs use SHA-1 for compatibility with forge APIs.
+	// nosemgrep: go.lang.security.audit.crypto.use-of-sha1
 	h := sha1.New() //nolint:gosec // Git's blob hash algorithm, not used for security
 	fmt.Fprintf(h, "blob %d\x00", len(content))
 	h.Write(content)
@@ -368,6 +456,16 @@ func IsTreeTruncated(err error) bool {
 	return errors.Is(err, ErrTreeTruncated)
 }
 
+// ErrDiffListingTruncated indicates that a forge returned a safety-capped
+// file-diff listing. Callers that need a complete diff must fail open, while
+// callers that only need the available hunks may still use the returned
+// entries.
+var ErrDiffListingTruncated = errors.New("pull request file diff listing truncated")
+
+// ErrPaginationLimit indicates that a listing reached its safety page cap
+// before the complete result could be retrieved.
+var ErrPaginationLimit = errors.New("pagination limit reached")
+
 // ErrNoChanges indicates that a change proposal could not be created
 // because there are no differences between the head and base branches.
 var ErrNoChanges = errors.New("no changes between branches")
@@ -434,6 +532,27 @@ func IsTransient(err error) bool {
 	return false
 }
 
+// IsDefinitiveRejection reports whether err shows the forge rejected a
+// request before acting on it (for example an HTTP 4xx response), so the
+// operation certainly did not happen. Any other failure of a mutating call
+// (a timeout, a dropped connection, a 5xx, an undecodable response) is
+// ambiguous: the forge may have completed the operation before the caller
+// lost the answer. Forge-specific error types implement
+// IsDefinitiveRejection() bool to report this.
+func IsDefinitiveRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	type rejectionReporter interface {
+		IsDefinitiveRejection() bool
+	}
+	var re rejectionReporter
+	if errors.As(err, &re) {
+		return re.IsDefinitiveRejection()
+	}
+	return false
+}
+
 // ErrNotSupported indicates that the forge implementation does not
 // support the requested operation.
 var ErrNotSupported = errors.New("operation not supported by this forge")
@@ -480,6 +599,15 @@ type SecretProtection struct {
 	// environments, so jobs that declare no environment do not receive
 	// it. Forges without environment scopes always report false.
 	EnvironmentScoped bool
+	// CreatedAt and UpdatedAt are the forge's timestamps when available.
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// RepoSecretCreationReporter is implemented by forges that distinguish a
+// new secret from an update in the write response.
+type RepoSecretCreationReporter interface {
+	CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (created bool, err error)
 }
 
 // Repository represents a repository on a git forge.
@@ -491,6 +619,12 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// Visibility is the forge's own visibility level. GitLab reports
+	// "private", "internal" or "public", and its adapter sets Private for
+	// internal projects too, so a caller that needs members-only access must
+	// check Visibility. Populated by the GitLab adapter; other forges leave
+	// it empty.
+	Visibility string
 	// Description is the repository description. Populated by CreateRepo
 	// and GetRepo; list operations may leave it empty.
 	Description string
@@ -505,10 +639,17 @@ type Repository struct {
 
 // ChangeProposal represents a pull request or merge request.
 type ChangeProposal struct {
-	URL    string
-	Title  string
+	URL   string
+	Title string
+	// Number is the display number: GitHub's per-repo PR number or
+	// GitLab's per-project MR IID. It is not a stable identity.
 	Number int
-	Head   string
+	// ID is the immutable forge database ID of the change proposal:
+	// GitHub's REST pull-request id or GitLab's database merge-request
+	// id (not the IID). It is 0 when the adapter did not capture one.
+	// A GitHub PR's issue-space id is not its change-proposal identity.
+	ID   int64
+	Head string
 	// HeadRepo identifies the repository the head branch lives in, as
 	// "owner/repo" on both GitHub and GitLab (GitLab resolves a fork's
 	// numeric source project ID to its path_with_namespace). Empty when
@@ -529,24 +670,34 @@ type PullRequestInfo struct {
 	HeadRef  string
 	BaseRef  string
 	HeadSHA  string
-	AuthorID string
-	IsFork   bool
+	BaseSHA  string
+	// ChangedFiles is the forge-reported total used to prove that a paginated
+	// file-diff listing is complete. Zero means the forge did not report it.
+	ChangedFiles int
+	AuthorID     string
+	IsFork       bool
 }
 
 // WorkflowRun represents a CI/CD workflow execution.
 type WorkflowRun struct {
 	ID         int
+	RunAttempt int // Attempt number for a rerunnable execution; zero when unavailable.
 	Name       string
 	Event      string // GitHub trigger event, e.g. "issues", "issue_comment"
 	Status     string // "queued", "in_progress", "completed"
 	Conclusion string // "success", "failure", "cancelled", etc.
 	HTMLURL    string
 	CreatedAt  string
+	// Path is the run's workflow file, e.g. ".github/workflows/fullsend.yaml".
+	// Only populated by ListRecentWorkflowRuns, which lists runs of every
+	// workflow; other run reads leave it empty.
+	Path string
 }
 
 // WorkflowJob represents a job within a workflow run.
 type WorkflowJob struct {
 	ID         int
+	RunAttempt int // Execution attempt containing this job; zero when unavailable.
 	Name       string
 	Status     string // "queued", "in_progress", "completed"
 	Conclusion string // "success", "failure", "cancelled", etc.
@@ -583,28 +734,133 @@ type Annotation struct {
 
 // Issue represents a forge issue.
 type Issue struct {
+	// IsPullRequest identifies pull requests returned by GitHub's issues
+	// endpoint. Populated by GetIssue; issue lifecycle operations must reject them.
+	IsPullRequest bool
+	// Number is the display number: GitHub's per-repo issue number or
+	// GitLab's per-project IID. It is not a stable identity.
 	Number int
+	// ID is the immutable forge database ID of the issue: GitHub's REST
+	// id or GitLab's database id (not the IID). It is 0 when the adapter
+	// did not capture one; trace admission treats that as unresolved
+	// identity rather than guessing.
+	// For a GitHub PR number, GetIssue returns the issue-space id, not the
+	// pull-request id. Never use it as KindChangeProposal identity; resolve
+	// the pull-request id through a trusted pull-request read instead.
+	ID     int64
 	Title  string
 	Body   string
 	URL    string
 	Labels []string
-	// State is "open" or "closed". It is only populated by GetIssue;
-	// other issue reads leave it empty.
+	// State is "open" or "closed". It is only populated by GetIssue and
+	// SearchIssuesByTitle; other issue reads leave it empty.
 	State string
 	// StateReason is GitHub's state_reason: "completed", "not_planned"
 	// or "duplicate" for a closed issue, "reopened" or empty otherwise.
 	// GitLab does not report one. Only populated by GetIssue.
 	StateReason string
+	// CreatedAt is the issue's creation time as the forge reports it
+	// (RFC 3339). Only populated by GetIssue.
+	CreatedAt string
+	// Confidential is GitLab's per-issue restriction. GitHub issues
+	// follow repository visibility, so this is always false there.
+	// Populated by GetIssue.
+	Confidential bool
+	// UpdatedAt is the issue's last update time as the forge reports it
+	// (RFC 3339). Only populated by GetIssue.
+	UpdatedAt string
+	// Author is the login (GitHub) or username (GitLab) of the account
+	// that opened the issue; empty when the forge did not report one.
+	// Only populated by GetIssue.
+	Author string
+	// Assignees are the logins (GitHub) or usernames (GitLab) of the
+	// issue's assignees. Only populated by GetIssue.
+	Assignees []string
+}
+
+// Issue states accepted by IssueTitleQuery.State.
+const (
+	IssueStateOpen   = "open"
+	IssueStateClosed = "closed"
+	IssueStateAll    = "all"
+)
+
+// IssueTitleQuery describes a bounded issue search by title words (see
+// Client.SearchIssuesByTitle). It carries plain words, never provider
+// query syntax: implementations build, quote, and escape the provider
+// query themselves.
+type IssueTitleQuery struct {
+	// Terms are words every candidate's title must contain. Callers pass
+	// lowercase words made only of letters and digits, so no provider
+	// tokenizes them differently from the title it indexed. An empty
+	// Terms lists every issue in State.
+	Terms []string
+	// State is IssueStateOpen, IssueStateClosed, or IssueStateAll.
+	State string
+	// MaxResults bounds the candidates read. It must be positive.
+	MaxResults int
+}
+
+// IssueSearchResult is the outcome of Client.SearchIssuesByTitle.
+type IssueSearchResult struct {
+	// Issues are the candidates read, excluding pull and merge requests,
+	// with Number, ID, Title, URL, and State populated. They are
+	// candidates, not matches: callers compare titles themselves.
+	Issues []Issue
+	// Complete is true only when the forge reported that no candidate
+	// exists beyond Issues. A search stopped by MaxResults, by a
+	// provider result cap, or reported incomplete by the provider is not
+	// complete, and its Issues cannot prove that a title is absent.
+	Complete bool
+}
+
+// LabelDefinition describes a repository (GitHub) or project (GitLab) label
+// for CreateLabel.
+type LabelDefinition struct {
+	Name string
+	// Color is six hexadecimal digits without a leading "#" (e.g.
+	// "0e8a16"). Empty uses the forge's default label color.
+	Color string
+	// Description is the label's description. Empty sets none.
+	Description string
+}
+
+// PullRequestAuthorizationContext carries PR fields used by the e2e CI
+// authorization gate (author identity, label set, frozen updated_at).
+type PullRequestAuthorizationContext struct {
+	AuthorLogin string
+	UpdatedAt   string
+	Labels      []string
+}
+
+// IssueLabelEvent is a labeled timeline event on an issue or pull request.
+type IssueLabelEvent struct {
+	LabelName  string
+	ActorLogin string
+	CreatedAt  string
+}
+
+// GitHubCollaboratorPermissionDetail is the raw collaborator permission API
+// subset used by the e2e gate's strict role_name/permission cross-check.
+type GitHubCollaboratorPermissionDetail struct {
+	RoleName   string
+	Permission string
 }
 
 // IssueComment represents a comment on an issue.
 type IssueComment struct {
-	ID        int
-	NodeID    string
-	HTMLURL   string
-	Body      string
-	Author    string
-	CreatedAt string
+	ID      int
+	NodeID  string
+	HTMLURL string
+	Body    string
+	Author  string
+	// AppClientID is populated when the forge identifies the GitHub App that
+	// authored the comment. It is empty for other forges or ordinary users.
+	AppClientID string
+	CreatedAt   string
+	// IssueNumber is the issue or pull request number the comment belongs to.
+	// GitHub populates this from the comment's issue_url field.
+	IssueNumber int
 }
 
 // Reaction represents an emoji reaction on an issue, pull request,
@@ -623,6 +879,9 @@ type PullRequestReview struct {
 	State       string // "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"
 	Body        string
 	SubmittedAt string
+	// CommitID is the commit the review was submitted against, when the forge
+	// reports it.
+	CommitID string
 }
 
 // ReviewComment represents an inline comment on a specific line of a
@@ -719,9 +978,22 @@ type ReviewThreadPage struct {
 
 // PullRequestFileDiff represents a file changed in a pull request along
 // with its unified diff patch. The patch may be empty for binary files,
-// rename-only changes, or when GitHub truncates large diffs.
+// rename-only changes, or when the forge cannot represent the full diff.
+// PreviousPath is populated only for renames. Status is normalized across
+// forges to added, removed, renamed, or modified.
 type PullRequestFileDiff struct {
-	Path  string
+	Path string
+	// PreviousPath is set only when the file was renamed.
+	PreviousPath string
+	// Status is normalized across forges to added, removed, renamed, or modified.
+	Status string
+	// OldMode and NewMode are the Git tree modes for the old and new paths.
+	// ModesVerified is false when the forge could not provide mode metadata;
+	// hash consumers must fail open in that case.
+	OldMode       string
+	NewMode       string
+	ModesVerified bool
+	// Patch is the unified diff, when the forge can represent it.
 	Patch string
 }
 
@@ -760,6 +1032,59 @@ type RateLimitReporter interface {
 	RateLimit() (state RateLimit, ok bool)
 }
 
+// APICallerOther is the caller name of API calls made with a context that
+// carries no WithAPICaller label.
+const APICallerOther = "other"
+
+type apiCallerKey struct{}
+
+// WithAPICaller returns a context whose forge API calls are counted under
+// caller by clients that implement APICallReporter. An inner label replaces
+// an outer one, so a shared client can tell apart the parts of a program
+// that spend its quota.
+func WithAPICaller(ctx context.Context, caller string) context.Context {
+	return context.WithValue(ctx, apiCallerKey{}, caller)
+}
+
+// APICaller returns ctx's WithAPICaller label, or APICallerOther.
+func APICaller(ctx context.Context) string {
+	if caller, ok := ctx.Value(apiCallerKey{}).(string); ok {
+		return caller
+	}
+	return APICallerOther
+}
+
+// APICallReporter is implemented by clients that count their API calls by
+// caller (see WithAPICaller). APICalls returns a copy of the counts. A key
+// of the form "caller/resource" holds calls charged to a quota other than
+// the client's main one.
+type APICallReporter interface {
+	APICalls() map[string]int64
+}
+
+// APIQuotaCounter is one group of core rate-limit readings a client saw,
+// identified by reset time. GitHub processes requests in multiple regions and
+// its rate-limit values can vary between responses, so a token can show more
+// than one reset time at once, and one remaining value describes only the
+// response that answered last.
+type APIQuotaCounter struct {
+	// Reset identifies the group within a client.
+	Reset time.Time
+	Limit int
+	// Highest and Lowest bound the remaining values seen. Their difference
+	// is a spread of readings, not a measure of quota spent.
+	Highest int
+	Lowest  int
+	// Calls counts this client's responses in the group by "caller/METHOD".
+	Calls map[string]int64
+}
+
+// APIQuotaReporter is implemented by clients that attribute their core API
+// calls to quota counters. APIQuotaCounters returns a copy, ordered by Reset.
+type APIQuotaReporter interface {
+	APIQuotaCounters() []APIQuotaCounter
+}
+
 // Installation represents an app installation on an org.
 type Installation struct {
 	ID            int
@@ -773,6 +1098,9 @@ type Installation struct {
 type RepoVariable struct {
 	Value    string
 	FileType bool
+	// Masked reports whether the forge hides the value from job logs
+	// (GitLab CI/CD masked flag). GitHub variables are never masked.
+	Masked bool
 }
 
 // OrgVariable is a GitHub organization variable or an inherited GitLab group variable.
@@ -995,6 +1323,26 @@ type Client interface {
 	// Returns forge.ErrNotFound if the file or ref does not exist.
 	GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 
+	// ReadVersionedFile reads a file and the revision of its last modification.
+	// The revision binds the complete file, not the repository's current head.
+	// GitLab supports this contract; other backends may return ErrNotSupported.
+	ReadVersionedFile(ctx context.Context, owner, repo, branch, path string) (content []byte, revision string, err error)
+
+	// WriteFileIfRevision replaces the whole file once, guarded by the
+	// supplied revision. An empty revision creates only if absent; otherwise
+	// the revision must match the file's last modification. Conflicts wrap
+	// ErrConflict. The request is never retried after an ambiguous result.
+	// Callers authorize the control repository and path before invoking this
+	// operation.
+	//
+	// The guard is only as strong as the backend's own check: this method
+	// does not promise an atomic compare-and-swap. GitLab compares the
+	// revision before, and separately from, the branch update, so a
+	// concurrent write that lands between the two can be overwritten
+	// without a conflict. Callers must serialize every writer of a file
+	// outside the forge, under one lock per file.
+	WriteFileIfRevision(ctx context.Context, owner, repo, branch, path, revision, message string, content []byte) error
+
 	// CommitFiles atomically commits multiple files to the repository's
 	// default branch in a single commit. It is idempotent: if all files
 	// already have the expected content and mode, no commit is created
@@ -1047,7 +1395,13 @@ type Client interface {
 	// this allows the caller to specify an explicit starting point — for
 	// example, an upstream HEAD when creating a branch on a stale fork.
 	// Returns forge.ErrAlreadyExists if the branch already exists,
-	// and forge.ErrForbidden on insufficient permissions.
+	// and forge.ErrForbidden on insufficient permissions. Returns
+	// forge.ErrNotFound when the target repository is missing or
+	// inaccessible (HTTP 404), and, on GitLab, when the commit SHA does not
+	// exist in the target project (a 400 "invalid reference name", as seen
+	// for an upstream commit on a fork that has not been synced). Other
+	// implementations, such as GitHub, are not guaranteed to return
+	// ErrNotFound for an unknown commit SHA.
 	CreateBranchFromSHA(ctx context.Context, owner, repo, branchName, sha string) error
 
 	// DeleteBranch deletes the named git branch.
@@ -1137,8 +1491,9 @@ type Client interface {
 	// GetRepoVariable reads the wildcard definition on GitLab; a variable
 	// present only in a named environment is reported absent.
 	GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error)
-	// GetRepoVariableInfo returns stored contents and file-type metadata.
-	// On GitLab it uses the same wildcard lookup as GetRepoVariable.
+	// GetRepoVariableInfo returns stored contents, file-type metadata, and
+	// whether the forge masks the value from job logs. On GitLab it uses
+	// the same wildcard lookup as GetRepoVariable.
 	GetRepoVariableInfo(ctx context.Context, owner, repo, name string) (RepoVariable, bool, error)
 	// ListRepoVariables inventories all repository-variable scopes on GitLab.
 	// Wildcard values win duplicate names, but a listed name alone does not
@@ -1182,9 +1537,41 @@ type Client interface {
 	// Issue operations
 	CreateIssue(ctx context.Context, owner, repo, title, body string, labels ...string) (*Issue, error)
 	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// AddMergeRequestLabels appends labels to a change proposal (PR/MR).
+	// It exists separately from AddIssueLabels because a forge's issue
+	// label endpoint may not address change proposals: on GitLab, MR
+	// labels are a different API resource from issue labels.
+	AddMergeRequestLabels(ctx context.Context, owner, repo string, number int, labels ...string) error
+	// EnsureLabel creates a repository label with the given name. It
+	// returns nil when a label with that name already exists. Unlike
+	// creating an issue that carries the label, it fires no issue event.
+	EnsureLabel(ctx context.Context, owner, repo, name string) error
+	// LabelExists reports whether the repository (GitHub) or project
+	// (GitLab, including labels inherited from its groups) has a label
+	// named name. GitHub matches the name without regard to case; GitLab
+	// matches it exactly.
+	LabelExists(ctx context.Context, owner, repo, name string) (bool, error)
+	// CreateLabel creates a repository (GitHub) or project (GitLab) label
+	// with def's name, color, and description. When a label with that
+	// name already exists it returns an error wrapping ErrAlreadyExists
+	// and leaves the existing label unchanged.
+	CreateLabel(ctx context.Context, owner, repo string, def LabelDefinition) error
 	GetIssue(ctx context.Context, owner, repo string, number int) (*Issue, error)
 	CloseIssue(ctx context.Context, owner, repo string, number int) error
+	// UpdateIssueBody replaces the body (description) of an existing issue.
+	UpdateIssueBody(ctx context.Context, owner, repo string, number int, body string) error
 	ListOpenIssues(ctx context.Context, owner, repo string, labels ...string) ([]Issue, error)
+	// SearchIssuesByTitle returns the issues (never pull or merge
+	// requests) in owner/repo whose titles contain every word in q.Terms
+	// and whose state matches q.State, reading at most q.MaxResults
+	// candidates. The forge's search index can lag recent writes, so a
+	// just-created issue may be missing. Returns an error wrapping
+	// ErrNotSupported when the forge has no issue search.
+	SearchIssuesByTitle(ctx context.Context, owner, repo string, q IssueTitleQuery) (*IssueSearchResult, error)
+	// ListIssueComments returns all comments, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListIssueComments(ctx context.Context, owner, repo string, number int) ([]IssueComment, error)
 	CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*IssueComment, error)
 	// GetIssueComment fetches a single comment by ID. Returns ErrNotFound if
@@ -1194,6 +1581,12 @@ type Client interface {
 	UpdateIssueComment(ctx context.Context, owner, repo string, commentID int, body string) error
 	DeleteIssueComment(ctx context.Context, owner, repo string, commentID int) error
 	MinimizeComment(ctx context.Context, nodeID, reason string) error
+	// ListCommentMinimizedStates reports, for every conversation comment
+	// on an issue or pull request, whether it is minimized (folded),
+	// keyed by IssueComment.NodeID. A missing issue or pull request
+	// returns an error. Forges that cannot minimize comments return an
+	// error wrapping ErrNotSupported.
+	ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error)
 
 	// AddIssueReaction adds an emoji reaction to an issue or pull request.
 	// content must be one of the values accepted by the forge: on GitHub,
@@ -1226,9 +1619,18 @@ type Client interface {
 	// pull request. Returns forge.ErrNotSupported if the forge has no
 	// equivalent concept.
 	ListIssueReactions(ctx context.Context, owner, repo string, number int) ([]Reaction, error)
+	// ListIssueLabelEvents returns labeled events on an issue or pull request.
+	// GitHub does not document event ordering; callers must not rely on slice order.
+	ListIssueLabelEvents(ctx context.Context, owner, repo string, number int) ([]IssueLabelEvent, error)
+	// RemoveIssueLabel removes a single label from an issue or pull request.
+	// Returns forge.ErrNotFound when the label is already absent.
+	RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error
 
 	// Pull request operations
 	GetPullRequestInfo(ctx context.Context, owner, repo string, number int) (*PullRequestInfo, error)
+	// GetPullRequestAuthorizationContext returns author login, updated_at, and
+	// label names for a pull request. Used by the e2e CI authorization gate.
+	GetPullRequestAuthorizationContext(ctx context.Context, owner, repo string, number int) (*PullRequestAuthorizationContext, error)
 	GetPullRequestHeadSHA(ctx context.Context, owner, repo string, number int) (string, error)
 	// ListPullRequestFiles returns the relative file paths changed by a pull
 	// request. On GitHub, the API caps results at 3000 files total.
@@ -1244,6 +1646,10 @@ type Client interface {
 	// ListPullRequestFileDiffs returns the files changed by a pull request
 	// along with their unified diff patches. Use this when you need to
 	// determine which lines are within diff hunks (e.g. for inline comments).
+	// When a forge reaches its safety cap, it returns the entries collected so
+	// far together with forge.ErrDiffListingTruncated; callers that require a
+	// complete listing must fail open, while callers that can use partial hunks
+	// may continue with the returned entries.
 	ListPullRequestFileDiffs(ctx context.Context, owner, repo string, number int) ([]PullRequestFileDiff, error)
 
 	// Pull request review operations.
@@ -1251,6 +1657,10 @@ type Client interface {
 	// GitHub rejects the request if the commit is not the PR's current HEAD.
 	// comments, when non-nil, attaches inline diff comments to the review.
 	CreatePullRequestReview(ctx context.Context, owner, repo string, number int, event, body, commitSHA string, comments []ReviewComment) error
+	// ListPullRequestReviews returns all reviews, or an error wrapping
+	// ErrPaginationLimit if the implementation reaches its pagination safety
+	// cap before the listing is complete. Callers that require a complete
+	// listing must fail open on that error.
 	ListPullRequestReviews(ctx context.Context, owner, repo string, number int) ([]PullRequestReview, error)
 	// ListPullRequestReviewThreads returns review threads, including their
 	// resolution state and comments. It returns ErrNotSupported when the forge
@@ -1290,7 +1700,8 @@ type Client interface {
 	ListRepositoryArtifacts(ctx context.Context, owner, repo string, perPage int) ([]RepositoryArtifact, error)
 
 	// GetWorkflowRunLogs downloads the logs for a workflow run as plain text.
-	// On GitHub, this fetches job logs for each job in the run.
+	// It fetches the log of each job in the run that was not skipped; a
+	// skipped job never ran and has no log to fetch.
 	GetWorkflowRunLogs(ctx context.Context, owner, repo string, runID int) (string, error)
 
 	// GetWorkflowRunAnnotations returns annotations (::notice::, ::warning::,
@@ -1554,20 +1965,39 @@ func (v PipelineInputValue) MarshalJSON() ([]byte, error) {
 // one); it lets a caller remove exactly this entry later.
 // GitLab access levels: 0 (No one), 30 (Developer), 40 (Maintainer),
 // 60 (Admin). A role-based grant of N allows identities at N or above.
+//
+// UnresolvedPrincipal is set when the forge reported a grant to a principal
+// (a group, deploy key, or user) it did not identify by ID, for example
+// because it withholds the ID from the caller. Such a grant carries no
+// UserID/GroupID/DeployKeyID, and its AccessLevel (often 0) says nothing
+// about who it admits, so callers must not read it as a role grant or as
+// "No one". GitLab reports a hidden principal with a generic label ("Group"
+// or "Deploy key") rather than its own name, so a role grant is told apart by
+// its exact role label.
 type ProtectedBranchAccess struct {
-	ID          int
-	AccessLevel int
-	UserID      int
-	GroupID     int
-	DeployKeyID int
+	ID                  int
+	AccessLevel         int
+	UserID              int
+	GroupID             int
+	DeployKeyID         int
+	MemberRoleID        int
+	UnresolvedPrincipal bool
 }
 
 // ProtectedBranchRule is the protection configuration for a branch.
 // A nil value from GetProtectedBranch means the branch is not protected.
+//
+// PushAccessLevelsMissing and MergeAccessLevelsMissing are set when the forge
+// response omitted the list (or reported it as null) rather than reporting
+// it empty, so the rule was only partly read. An explicitly empty list is
+// readable and leaves the flag false.
 type ProtectedBranchRule struct {
-	Name              string
-	PushAccessLevels  []ProtectedBranchAccess
-	MergeAccessLevels []ProtectedBranchAccess
+	Name                     string
+	PushAccessLevels         []ProtectedBranchAccess
+	MergeAccessLevels        []ProtectedBranchAccess
+	UnprotectAccessLevels    []ProtectedBranchAccess
+	PushAccessLevelsMissing  bool
+	MergeAccessLevelsMissing bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.
@@ -1651,6 +2081,26 @@ type OrgMembership struct {
 	Role  string // "admin" or "member"
 }
 
+// CommentActor is a comment's current-revision actor and the issue or pull
+// request it is on (#9602). ActorType is the actor's type (Bot, User, …)
+// and ActorLogin its login as the forge spells it (a GitHub Bot without
+// the REST "[bot]" suffix); both are empty for a deleted account.
+type CommentActor struct {
+	OnPullRequest bool
+	EntityNodeID  string
+	ActorType     string
+	ActorLogin    string
+}
+
+// IssueOrPullRequestNode is the GraphQL type ("Issue" or "PullRequest") and
+// node ID of an issue or pull request: the value type the fake records for
+// GetIssueOrPullRequestNodeID lookups. The interface method itself returns the
+// typename and node ID as strings.
+type IssueOrPullRequestNode struct {
+	Typename string
+	NodeID   string
+}
+
 // GitHubExtensions provides GitHub-specific operations that are not
 // part of the cross-forge Client interface. Callers should type-assert
 // to this interface when they need GitHub App installation features.
@@ -1660,11 +2110,39 @@ type GitHubExtensions interface {
 	// GetAppClientID returns the OAuth client ID for the named GitHub App.
 	GetAppClientID(ctx context.Context, slug string) (string, error)
 
+	// GetIssueOrPullRequestNodeID returns the GraphQL type ("Issue" or
+	// "PullRequest") and node ID of issue or pull request number in
+	// owner/repo. The node ID is in GitHub's new global-ID format, which
+	// GitHub documents for github.com — on GitHub Enterprise Server the
+	// ID format follows the server — so on github.com long-lived issues
+	// and pull requests report the same ID from this
+	// lookup as newly created ones. REST honours the header too (observed
+	// on github.com, not documented), so a REST producer can request the
+	// new format by sending it; without the header a REST response on an
+	// older object still returns the legacy format, and webhook payloads,
+	// which cannot carry a request header, are fixed to whatever format
+	// GitHub sends. Which canonical format every producer can emit is not
+	// settled (see the normalized-entity spec,
+	// docs/normative/normalized-entity/v1/README.md).
+	// Returns forge.ErrNotFound when no such issue or pull request exists.
+	GetIssueOrPullRequestNodeID(ctx context.Context, owner, repo string, number int) (typename, nodeID string, err error)
+
+	// GetCommentActor reads a comment's current-revision actor and the
+	// issue or pull request it is on, failing closed when the actor cannot
+	// be attributed. Returns forge.ErrNotFound when no such comment exists.
+	GetCommentActor(ctx context.Context, commentID string) (CommentActor, error)
+
 	// GetCollaboratorPermission returns the effective GitHub base role
 	// (admin, maintain, write, triage, read or none) for username on
 	// owner/repo, resolving custom role names from effective permissions.
 	// Returns forge.ErrNotFound when the user has no explicit permission.
 	GetCollaboratorPermission(ctx context.Context, owner, repo, username string) (role string, err error)
+
+	// GetCollaboratorPermissionDetail returns role_name and permission from
+	// the GitHub collaborator permission API without resolving custom roles.
+	// Used by the e2e CI gate, which applies a stricter built-in cross-check
+	// than GetCollaboratorPermission. Returns forge.ErrNotFound for HTTP 404.
+	GetCollaboratorPermissionDetail(ctx context.Context, owner, repo, username string) (GitHubCollaboratorPermissionDetail, error)
 
 	// AddCollaborator grants username a direct collaborator permission
 	// (pull, triage, push, maintain, admin) on owner/repo. It returns an
@@ -1676,6 +2154,49 @@ type GitHubExtensions interface {
 	// Returns forge.ErrNotFound when the user is not a member and has
 	// no pending invitation.
 	GetOrgMembership(ctx context.Context, org, username string) (OrgMembership, error)
+}
+
+// GitHub issue close reasons: the REST API's state_reason values accepted by
+// IssueCloseReasoner.CloseIssueWithReason.
+const (
+	IssueCloseReasonCompleted  = "completed"
+	IssueCloseReasonNotPlanned = "not_planned"
+	IssueCloseReasonDuplicate  = "duplicate"
+)
+
+// IssueCloseReasoner closes an issue with a forge-native close reason.
+// Callers type-assert to it before any write; only the GitHub client
+// implements it, because GitLab and Forgejo have no close reason.
+type IssueCloseReasoner interface {
+	// CloseIssueWithReason closes issue number in owner/repo and records
+	// reason, one of IssueCloseReasonCompleted, IssueCloseReasonNotPlanned
+	// or IssueCloseReasonDuplicate. Any other reason is rejected without a
+	// request. A duplicate reason does not link the canonical issue.
+	CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error
+}
+
+// ValidIssueCloseReason reports whether reason is one of the
+// IssueCloseReason values.
+func ValidIssueCloseReason(reason string) bool {
+	switch reason {
+	case IssueCloseReasonCompleted, IssueCloseReasonNotPlanned, IssueCloseReasonDuplicate:
+		return true
+	}
+	return false
+}
+
+// GitLabRunnerInspector reports whether a GitLab project has a runner that
+// can pick up untagged jobs. Callers type-assert to it; only the GitLab
+// client implements it.
+type GitLabRunnerInspector interface {
+	// ProjectHasUntaggedRunner reports whether an online, unpaused runner
+	// that accepts untagged jobs (run_untagged) is available to the
+	// project. Instance runners count only while the project has shared
+	// runners enabled, and group runners only while it has group runners
+	// enabled. It needs only project Maintainer access. Any lookup failure
+	// (API error, 403) is returned as an error so the caller can fall back
+	// to an advisory, not a verdict.
+	ProjectHasUntaggedRunner(ctx context.Context, owner, repo string) (bool, error)
 }
 
 // GitLabExtensions provides GitLab-specific operations that are not part
