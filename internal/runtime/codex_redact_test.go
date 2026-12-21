@@ -93,12 +93,26 @@ func TestCodexRedactJSONLine_KeepsTrailingContent(t *testing.T) {
 	assert.Equal(t, `{"type":"message"}`, string(codexRedactJSONLine([]byte(`{"type":"message"}`+" \r"))))
 }
 
+// registerTestSecret registers an opaque runtime secret whose text is unique
+// to t. The registry is process-wide and has no unregister, so two tests
+// sharing a value make results depend on run order: a generic "12345678"
+// here once masked a token another test asserted on. prefix keeps a shape a
+// test needs, such as a digit or literal prefix. A reset hook is deliberately
+// not exported from internal/security: a function that empties the registry
+// would be callable from production code, where it would switch redaction off.
+func registerTestSecret(t *testing.T, prefix string) string {
+	t.Helper()
+	name := strings.NewReplacer("/", "-", " ", "-", "_", "-").Replace(t.Name())
+	secret := prefix + "opaque-" + name
+	require.True(t, security.RegisterRuntimeSecret(secret))
+	return secret
+}
+
 // A registered secret written with JSON escapes is matched in every JSON
 // value on a line, not only when the line holds one value: each value is
 // decoded before it is redacted.
 func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
-	const secret = "opaque-escaped-codex-line-value"
-	require.True(t, security.RegisterRuntimeSecret(secret))
+	secret := registerTestSecret(t, "")
 	escaped := `\u006f` + secret[1:]
 	for name, line := range map[string]string{
 		"first value, trailing text": `{"text":"` + escaped + `"} kept`,
@@ -118,10 +132,14 @@ func TestCodexRedactJSONLine_RedactsEscapedSecretsInEveryValue(t *testing.T) {
 // A registered secret that starts like a JSON number or literal is not split
 // by the decoder: the text scan sees it whole, alone or after an object.
 func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
-	secrets := []string{"123opaque-split-codex-line-value", "trueopaque-split-codex-line-value", "nullopaque-split-codex-line-value"}
-	for _, secret := range secrets {
-		require.True(t, security.RegisterRuntimeSecret(secret))
+	var secrets []string
+	for _, prefix := range []string{"123", "true", "null"} {
+		secrets = append(secrets, registerTestSecret(t, prefix))
 	}
+	// The shared tail is deliberately NOT registered: if it were, the text
+	// scan would mask it on its own and the test would pass even when the
+	// decoder split the prefix off.
+	tail := strings.TrimPrefix(secrets[0], "123")
 	for _, secret := range secrets {
 		for name, line := range map[string]string{
 			"alone":                 secret,
@@ -132,7 +150,7 @@ func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
 			t.Run(secret[:4]+"/"+name, func(t *testing.T) {
 				got := string(codexRedactJSONLine([]byte(line)))
 				assert.NotContains(t, got, secret)
-				assert.NotContains(t, got, "opaque-split-codex-line-value")
+				assert.NotContains(t, got, tail, "the decoder did not take the prefix off and leave the tail")
 			})
 		}
 	}
@@ -141,8 +159,7 @@ func TestCodexRedactJSONLine_DoesNotSplitSecretsAtPrimitives(t *testing.T) {
 // A registered secret in an object key, written plainly or with JSON
 // escapes, is masked too: codexRedactValue redacts values only.
 func TestCodexRedactJSONLine_MasksSecretsInKeys(t *testing.T) {
-	const secret = "opaque-key-codex-line-value"
-	require.True(t, security.RegisterRuntimeSecret(secret))
+	secret := registerTestSecret(t, "")
 	for name, line := range map[string]string{
 		"plain key":   `{"` + secret + `":1}`,
 		"escaped key": `{"\u006f` + secret[1:] + `":1}`,
@@ -186,8 +203,23 @@ func TestCodexRedactJSONLine_MasksValuesUnderSensitiveKeys(t *testing.T) {
 			assert.Contains(t, got, "***")
 		})
 	}
+	// The shared rule matches a word anywhere in the name, so a prefixed
+	// credential field counts too.
+	for name, line := range map[string]string{
+		"github_token":           `{"github_token":"opaque-github-value"}`,
+		"aws_secret_access_key":  `{"aws_secret_access_key":"opaque-aws-value"}`,
+		"database_password":      `{"database_password":"opaque-db-value"}`,
+		"x-authorization header": `{"x-authorization":"opaque-auth-value"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := string(codexRedactJSONLine([]byte(line)))
+			assert.NotContains(t, got, "opaque-")
+			assert.Contains(t, got, "***")
+		})
+	}
 	for name, line := range map[string]string{
 		"author is not sensitive": `{"author":"somebody-long"}`,
+		"authors is not either":   `{"authors":"several-people"}`,
 		"short value":             `{"password":"short"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -241,8 +273,7 @@ func TestCodexRedactJSONLine_RedactsAnOversizeLineWithoutDecoding(t *testing.T) 
 // A line that is one value of any type is still redacted as JSON: a secret
 // written with JSON escapes in a top-level string is matched.
 func TestCodexRedactJSONLine_RedactsASingleTopLevelString(t *testing.T) {
-	const secret = "opaque-top-level-string-value"
-	require.True(t, security.RegisterRuntimeSecret(secret))
+	secret := registerTestSecret(t, "")
 	got := string(codexRedactJSONLine([]byte(`"\u006f` + secret[1:] + `"`)))
 	assert.NotContains(t, got, secret[1:])
 }

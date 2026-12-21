@@ -647,7 +647,7 @@ func (r ClaudeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, pr
 		}
 		localName := fmt.Sprintf("%s-%s", agentLabel, filepath.Base(remotePath))
 		if !transcriptNameIsSafe(localName) {
-			rep.skip("Skipping transcript (the name carries a secret): %s", redactSummary(localName))
+			rep.skip("Skipping transcript (the name carries a secret): %s", QuoteForLog(redactSummary(localName)))
 			continue
 		}
 

@@ -129,7 +129,7 @@ func (r PiRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progre
 		}
 		localName := piSubagentTranscriptName(agentLabel, remotePath)
 		if !transcriptNameIsSafe(localName) {
-			rep.skip("Skipping transcript (the name carries a secret): %s", redactSummary(localName))
+			rep.skip("Skipping transcript (the name carries a secret): %s", QuoteForLog(redactSummary(localName)))
 			continue
 		}
 		localPath, createErr := reserveContainedFile(root, outputDir, localName)

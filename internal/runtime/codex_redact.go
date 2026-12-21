@@ -9,9 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/sandbox"
+	"github.com/fullsend-ai/fullsend/internal/security"
 )
 
 // Artifact-side redaction for codex runs.
@@ -109,7 +110,9 @@ func (c *codexRedactingWriter) flushBuffer() error {
 //
 // A line longer than the parsers' own line limit is redacted as text without
 // being decoded: decoding bounds neither the element count nor the memory it
-// takes, and the disallowed paths are agent-writable.
+// takes (an agent can write the input). codexRedactFile refuses such a line
+// instead, so an artifact cannot carry one; only the live writer, which cannot
+// drop a line, takes the text path.
 func codexRedactJSONLine(line []byte) []byte {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return line
@@ -128,12 +131,20 @@ func codexRedactJSONLine(line []byte) []byte {
 	return codexRedactJSONValues([]byte(redactSummary(string(line))))
 }
 
-// sensitiveTranscriptKeyRe matches a key that names a credential, so its
-// value is masked even when it has no recognizable shape. It is a deliberate
-// list rather than the shared sensitiveKeyAlternation: that one matches any
-// key containing "auth", which includes "author", and masking an author
-// field loses the sender a transcript parser reads (fullsend#9944).
-var sensitiveTranscriptKeyRe = regexp.MustCompile(`(?i)^(?:authorization|proxy-authorization|x-api-key|x-goog-api-key|x-amz-security-token|api[-_]?key|apikey|password|passwd|passphrase|secret|client[-_]?secret|token|access[-_]?token|refresh[-_]?token|id[-_]?token|credential|credentials|cookie|set-cookie|private[-_]?key)$`)
+// sensitiveTranscriptKey reports whether a transcript key names a credential,
+// so its value is masked even when it has no recognizable shape. It applies
+// the shared rule (security.SensitiveKey), which matches a word anywhere in
+// the name, so "github_token" and "database_password" count. The one
+// exemption is an author field: "author" contains "auth", and masking it
+// loses the sender a transcript parser reads (fullsend#9944), so a key with
+// "author" in it is skipped unless it also names an authorization.
+func sensitiveTranscriptKey(k string) bool {
+	lower := strings.ToLower(k)
+	if strings.Contains(lower, "author") && !strings.Contains(lower, "authorization") {
+		return false
+	}
+	return security.SensitiveKey(k)
+}
 
 // sensitiveTranscriptValueLen is the shortest value masked under a sensitive
 // key, matching json_field's {8,} quantifier.
@@ -204,7 +215,7 @@ func codexRedactValue(v any) any {
 				key = fmt.Sprintf("%s-%d", redactSummary(k), i)
 			}
 			redacted := codexRedactValue(val)
-			if v, ok := redacted.(string); ok && len(v) >= sensitiveTranscriptValueLen && sensitiveTranscriptKeyRe.MatchString(k) {
+			if v, ok := redacted.(string); ok && len(v) >= sensitiveTranscriptValueLen && sensitiveTranscriptKey(k) {
 				redacted = "***"
 			}
 			out[key] = redacted
@@ -233,10 +244,21 @@ func codexRedactFile(path string) error {
 	for rest := data; len(rest) > 0; {
 		i := bytes.IndexByte(rest, '\n')
 		if i < 0 {
-			out.Write(codexRedactJSONLine(rest))
-			break
+			i = len(rest)
+		}
+		// A line past the parsers' limit is dropped rather than redacted as
+		// text: the text scan does not decode JSON escapes, so padding one
+		// past the limit would let an escaped secret through. The live-stream
+		// writer takes the text path instead, because it cannot drop a line
+		// from a stream the agent is still writing.
+		if i > maxTranscriptLineSize {
+			return fmt.Errorf("%s line of %d bytes is past the %d-byte limit",
+				filepath.Base(path), i, maxTranscriptLineSize)
 		}
 		out.Write(codexRedactJSONLine(rest[:i]))
+		if i == len(rest) {
+			break
+		}
 		out.WriteByte('\n')
 		rest = rest[i+1:]
 	}

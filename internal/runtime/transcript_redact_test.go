@@ -313,24 +313,52 @@ func TestClaudeExtractTranscripts_RejectsATraversingLabel(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
+// A transcript with a line past the parsers' limit is not kept: the text path
+// does not decode JSON escapes, so padding a line past the limit would let an
+// escaped secret through.
+func TestExtractTranscripts_DropsATranscriptWithAnOversizeLine(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"text":"\u0067` + codexTestSecret[1:] + `",`)
+	for b.Len() <= maxTranscriptLineSize {
+		b.WriteString(`"pad",`)
+	}
+	b.WriteString(`"pad"}` + "\n")
+	remote := ClaudeRuntime{}.ConfigDir() + "/projects/wide.jsonl"
+	fakeOpenshellTranscriptBodies(t,
+		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: remote + "\x00"}},
+		map[string]string{"wide.jsonl": b.String()},
+	)
+	logBuf := captureTranscriptLog(t)
+	out := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, ClaudeRuntime{}.ExtractTranscripts("sb", "triage", out, ""))
+
+	entries, err := os.ReadDir(out)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "an oversized line means the transcript is dropped")
+	assert.Contains(t, logBuf.String(), "past the")
+}
+
 // A transcript whose name carries a credential is not kept: the artifact
 // name and the report line would leak it even with the body redacted.
 func TestExtractTranscripts_SkipsASecretInTheName(t *testing.T) {
+	// The name also carries a legacy workflow command: masking the secret
+	// half must not leave the marker behind in the skip line.
+	const marker = "##[warning]"
 	claude := ClaudeRuntime{}
-	claudeRemote := claude.ConfigDir() + "/projects/" + codexTestSecret + ".jsonl"
+	claudeRemote := claude.ConfigDir() + "/projects/" + marker + codexTestSecret + ".jsonl"
 	fakeOpenshellTranscriptBodies(t,
 		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: claudeRemote + "\x00"}},
-		map[string]string{codexTestSecret + ".jsonl": transcriptTestBody},
+		map[string]string{marker + codexTestSecret + ".jsonl": transcriptTestBody},
 	)
 	claudeLog := captureTranscriptLog(t)
 	claudeOut := filepath.Join(t.TempDir(), "out")
 	require.NoError(t, claude.ExtractTranscripts("sb", "triage", claudeOut, ""))
 
 	pi := PiRuntime{}
-	piRemote := pi.piSessionsDir() + "/" + codexTestSecret + ".jsonl"
+	piRemote := pi.piSessionsDir() + "/" + marker + codexTestSecret + ".jsonl"
 	fakeOpenshellTranscriptBodies(t,
 		[]transcriptFakeExec{{pattern: `"find "*"-print0"*`, output: piRemote + "\x00"}},
-		map[string]string{codexTestSecret + ".jsonl": transcriptTestBody},
+		map[string]string{marker + codexTestSecret + ".jsonl": transcriptTestBody},
 	)
 	piLog := captureTranscriptLog(t)
 	piOut := filepath.Join(t.TempDir(), "out")
@@ -344,6 +372,7 @@ func TestExtractTranscripts_SkipsASecretInTheName(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, entries, "%s: nothing is saved under a name carrying a secret", name)
 		assert.NotContains(t, c.log, codexTestSecret, "%s: the secret is not printed", name)
+		assert.NotContains(t, c.log, marker, "%s: the workflow marker is broken up", name)
 		assert.Contains(t, c.log, "the name carries a secret")
 	}
 }
