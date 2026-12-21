@@ -1504,7 +1504,24 @@ func (c *LiveClient) GetUserGroups(ctx context.Context, accountID string) ([]Use
 func (c *LiveClient) GetMyself(ctx context.Context) (*User, error) {
 	var user User
 	if err := c.do(ctx, http.MethodGet, "/myself", nil, &user); err != nil {
-		return nil, fmt.Errorf("get myself: %w", err)
+		return nil, fmt.Errorf("get myself: %w", c.hintMissingUserScope(err))
 	}
 	return &user, nil
+}
+
+// hintMissingUserScope names read:jira-user when a client-credentials
+// preflight is refused. A token's 401 stays unchanged: it is a bad secret,
+// and the same status from the token endpoint is a different error.
+func (c *LiveClient) hintMissingUserScope(err error) error {
+	if c == nil || c.oauth == nil || err == nil {
+		return err
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	if apiErr.StatusCode != http.StatusUnauthorized && apiErr.StatusCode != http.StatusForbidden {
+		return err
+	}
+	return fmt.Errorf("%w: the OAuth app needs the read:jira-user scope", err)
 }
