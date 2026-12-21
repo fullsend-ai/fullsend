@@ -121,15 +121,7 @@ func (f trustedPinFixture) stub(t *testing.T, dir, name, content string) string 
 // exit code.
 func (f trustedPinFixture) run(t *testing.T, shell, path, script string) (string, int) {
 	t.Helper()
-	c := exec.Command(shell, "-c", protectedDirsShell(t, f.protected)+script)
-	c.Env = []string{"PATH=" + path, "HOME=" + f.writable}
-	out, err := c.CombinedOutput()
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return string(out), exitErr.ExitCode()
-	}
-	require.NoError(t, err, string(out))
-	return string(out), 0
+	return runShellExitCode(t, []string{"PATH=" + path, "HOME=" + f.writable}, shell, protectedDirsShell(t, f.protected)+script)
 }
 
 // A CLI in an agent-writable directory earlier on PATH is not pinned: the

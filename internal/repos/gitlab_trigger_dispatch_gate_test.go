@@ -59,7 +59,7 @@ func commitDispatchRouteScripts(t *testing.T, e *trigEnv) {
 			"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(nil),
 		).Replace(string(content)))
 		// Installs render the runner image tag from fullsend_ref (#8865).
-		content = []byte(scaffold.RenderRunnerImageTag(string(content), "0.50.0"))
+		content = []byte(scaffold.RenderRunnerImageTag(string(content), "0.60.0", false))
 		e.state.FileContents[prefix+path] = content
 	}
 }
@@ -135,6 +135,65 @@ func TestCheckGitLabTriggerDispatchGate_RunnerTagsMatchManifest(t *testing.T) {
 	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
 	require.False(t, gate.Ready)
 	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
+}
+
+// The installer merges gitlab.control_runner_variables into the control jobs,
+// so the gate renders them too: a committed job with the configured variables
+// passes and one without them defers (#9726).
+func TestCheckGitLabTriggerDispatchGate_ControlRunnerVariablesMatchManifest(t *testing.T) {
+	vars := map[string]string{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}
+	manifest := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: vars}}
+	prefix := trigOwner + "/" + trigRepo + "/"
+
+	e := readyTriggerDispatchEnv(t)
+	gate := CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.False(t, gate.Ready, "committed control jobs without the configured variables must defer")
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
+
+	for _, path := range []string{fullsendPollTemplatePath, fullsendDispatcherTemplatePath} {
+		key := prefix + path
+		rendered, err := scaffold.RenderControlRunnerVariables(path, string(e.state.FileContents[key]), vars)
+		require.NoError(t, err)
+		e.state.FileContents[key] = []byte(rendered)
+	}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.True(t, gate.Ready, gate.Deferred)
+
+	conflicting := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: map[string]string{"FULLSEND_FORGE": "x"}}}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, conflicting)
+	require.False(t, gate.Ready)
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "would override the FULLSEND_FORGE variable")
+}
+
+// When every control tag is also an agent tag, control jobs can land on the
+// sandbox runners, whose executor accepts only runner images, so the
+// installer renders the runner image for them (#9527). The gate expects the
+// same image: the runner image passes and the control image defers.
+func TestCheckGitLabTriggerDispatchGate_ControlJobsOnAgentRunnersRunRunnerImage(t *testing.T) {
+	hub := []string{"fullsend-gitlab-runner"}
+	manifest := &Manifest{GitLab: &PlatformConfig{AgentRunnerTags: hub, ControlRunnerTags: hub}}
+	prefix := trigOwner + "/" + trigRepo + "/"
+	commit := func(e *trigEnv, image string) {
+		for _, path := range []string{fullsendPollTemplatePath, fullsendAgentTemplatePath, fullsendDispatcherTemplatePath} {
+			key := prefix + path
+			content := strings.Replace(string(e.state.FileContents[key]), "tags: []", "tags: "+scaffold.FormatRunnerTags(hub), 1)
+			if path != fullsendAgentTemplatePath {
+				content = strings.ReplaceAll(content, scaffold.ControlImageRepository+":0.60.0", image)
+			}
+			e.state.FileContents[key] = []byte(content)
+		}
+	}
+
+	e := readyTriggerDispatchEnv(t)
+	commit(e, scaffold.RunnerImageRepository+":0.60.0")
+	gate := CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.True(t, gate.Ready, gate.Deferred)
+
+	e = readyTriggerDispatchEnv(t)
+	commit(e, scaffold.ControlImageRepository+":0.60.0")
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.False(t, gate.Ready)
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "under the shipped job configuration")
 }
 
 func TestCheckGitLabTriggerDispatchGate_RejectsManagedJobOverrides(t *testing.T) {
@@ -372,32 +431,56 @@ func TestCheckGitLabTriggerDispatchGate_JobTokenPushMustBeDisabled(t *testing.T)
 // The installer renders the runner image tag from fullsend_ref (#8865), so
 // the gate accepts any tag form it renders (and the legacy ":dev") in the
 // committed poll, agent, and dispatcher jobs, but defers on another image.
+// Control jobs (poll, dispatcher) run the control image at that tag, or the
+// runner image for a dev pin or as the legacy form (#9527); the agent job
+// runs the runner image.
 func TestCheckGitLabTriggerDispatchGate_RunnerImage(t *testing.T) {
 	prefix := trigOwner + "/" + trigRepo + "/"
+	runner, control := scaffold.RunnerImageRepository, scaffold.ControlImageRepository
 	for _, tc := range []struct {
-		image string
-		ready bool
+		image                    string
+		agentReady, controlReady bool
 	}{
-		{scaffold.RunnerImageRepository + ":1.2.3-rc.1", true},
-		{scaffold.RunnerImageRepository + ":latest", true},
-		{scaffold.RunnerImageRepository + ":dev", true},
-		{scaffold.RunnerImageRepository + ":abc1234", false},
-		{scaffold.RunnerImageRepository + ":$TAG", false},
-		{scaffold.RunnerImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__", false},
-		{"ghcr.io/example/fullsend-runner:0.50.0", false},
+		// The runner image in a control job is the legacy form committed
+		// before the control image existed; the gate still accepts it.
+		{runner + ":1.2.3-rc.1", true, true},
+		// A pin that predates the control image renders the runner image
+		// into the control jobs.
+		{runner + ":0.50.0", true, true},
+		{control + ":0.50.0", false, false},
+		{runner + ":latest", true, true},
+		{runner + ":dev", true, true},
+		{control + ":1.2.3-rc.1", false, true},
+		// No release has published control:latest yet, so an unset pin
+		// renders the runner image into the control jobs (#10503).
+		{control + ":latest", false, false},
+		{control + ":dev", false, false},
+		{runner + ":abc1234", false, false},
+		{control + ":abc1234", false, false},
+		{runner + ":$TAG", false, false},
+		{control + ":$TAG", false, false},
+		{runner + ":__FULLSEND_RUNNER_IMAGE_TAG__", false, false},
+		{control + ":__FULLSEND_RUNNER_IMAGE_TAG__", false, false},
+		{"ghcr.io/example/fullsend-runner:0.60.0", false, false},
+		{"ghcr.io/example/fullsend-control:0.60.0", false, false},
 	} {
 		for _, path := range []string{fullsendPollTemplatePath, fullsendAgentTemplatePath, fullsendDispatcherTemplatePath} {
 			t.Run(tc.image+" "+path, func(t *testing.T) {
 				e := readyTriggerDispatchEnv(t)
 				key := prefix + path
 				committed := string(e.state.FileContents[key])
-				rendered := scaffold.RunnerImageRepository + ":0.50.0"
+				rendered := control + ":0.60.0"
+				ready := tc.controlReady
+				if path == fullsendAgentTemplatePath {
+					rendered = runner + ":0.60.0"
+					ready = tc.agentReady
+				}
 				require.Contains(t, committed, rendered)
 				e.state.FileContents[key] = []byte(strings.ReplaceAll(committed, rendered, tc.image))
 
 				gate := e.dispatchGate()
-				assert.Equal(t, tc.ready, gate.Ready, gate.Deferred)
-				if !tc.ready {
+				assert.Equal(t, ready, gate.Ready, gate.Deferred)
+				if !ready {
 					require.Len(t, gate.Deferred, 1)
 					assert.Contains(t, gate.Deferred[0], "under the shipped job configuration")
 				}
@@ -413,16 +496,20 @@ func TestGitLabCommittedRunnerImageTag(t *testing.T) {
 		tag      string
 		ok       bool
 	}{
-		"mapping name":      {"job:\n  image:\n    name: " + repo + ":0.50.0\n", "0.50.0", true},
+		"mapping name":      {"job:\n  image:\n    name: " + repo + ":0.60.0\n", "0.60.0", true},
 		"scalar image":      {"job:\n  image: " + repo + ":latest\n", "latest", true},
 		"aliased image":     {"x: &img\n  name: " + repo + ":dev\njob:\n  image: *img\n", "dev", true},
-		"missing job":       {"other:\n  image: " + repo + ":0.50.0\n", "", false},
+		"missing job":       {"other:\n  image: " + repo + ":0.60.0\n", "", false},
 		"missing image":     {"job:\n  script: [true]\n", "", false},
 		"mapping no name":   {"job:\n  image:\n    entrypoint: [\"\"]\n", "", false},
 		"untagged":          {"job:\n  image: " + repo + "\n", "", false},
 		"digest":            {"job:\n  image: " + repo + "@sha256:abc\n", "", false},
 		"variable":          {"job:\n  image: " + repo + ":$TAG\n", "", false},
 		"unrendered marker": {"job:\n  image: " + repo + ":__FULLSEND_RUNNER_IMAGE_TAG__\n", "", false},
+		"control image":     {"job:\n  image:\n    name: " + scaffold.ControlImageRepository + ":0.60.0\n", "0.60.0", true},
+		"control untagged":  {"job:\n  image: " + scaffold.ControlImageRepository + "\n", "", false},
+		"control marker":    {"job:\n  image: " + scaffold.ControlImageRepository + ":__FULLSEND_RUNNER_IMAGE_TAG__\n", "", false},
+		"other repository":  {"job:\n  image: ghcr.io/fullsend-ai/fullsend-code:0.60.0\n", "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tag, ok := gitlabCommittedRunnerImageTag([]byte(tc.template), "job")
@@ -632,6 +719,9 @@ func TestCheckGitLabTriggerDispatchGate_AgentAndDispatcherJobsMustRunShippedScri
 	const agentScript = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-agent-job.sh"`
 	const dispatcherScript = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/run-dispatcher-job.sh"`
 	const installLine = `    - . "${CI_PROJECT_DIR:-.}/.gitlab/ci/scripts/install-fullsend-cli.sh"`
+	// The dispatcher installs the CLI inside run-dispatcher-job.sh (#10174),
+	// so its before_script only clears the trace signing key.
+	const dispatcherBeforeLine = `    - unset FULLSEND_TRACE_SIGNING_KEY`
 	cases := map[string]struct {
 		mutate func(e *trigEnv)
 		want   string
@@ -657,7 +747,7 @@ func TestCheckGitLabTriggerDispatchGate_AgentAndDispatcherJobsMustRunShippedScri
 			want:   "the committed dispatcher job in " + fullsendDispatcherTemplatePath + " does not run " + gitlabDispatcherJobScriptPath,
 		},
 		"dispatcher before_script replaced": {
-			mutate: replaceIn(fullsendDispatcherTemplatePath, installLine, "    - echo replaced"),
+			mutate: replaceIn(fullsendDispatcherTemplatePath, dispatcherBeforeLine, "    - echo replaced"),
 			want:   "the committed dispatcher job in " + fullsendDispatcherTemplatePath + " does not run " + gitlabDispatcherJobScriptPath,
 		},
 	}
@@ -1348,7 +1438,7 @@ func TestGitLabScheduleReactivationDeferral(t *testing.T) {
 		e := newTrigEnv()
 		seedTypedScheduleTemplates(t, e)
 		e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo] = forge.PipelineVarOverrideDeveloper
-		assert.Equal(t, "the pipeline-variable override restriction is not verified as no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables",
+		assert.Equal(t, `ci_pipeline_variables_minimum_override_role is "developer", not no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables; to apply the restriction, `+gitlabPipelineVarRestrictionHint,
 			GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo))
 	})
 	t.Run("weak override role with the ADR 0175 opt-in", func(t *testing.T) {
@@ -1364,6 +1454,99 @@ func TestGitLabScheduleReactivationDeferral(t *testing.T) {
 		e.state.Errors["GetFileContent"] = errors.New("boom")
 		assert.NotEmpty(t, GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo))
 	})
+}
+
+// TestGitLabRestrictionDiagnostics_NameTheCause pins that the schedule
+// reactivation deferral and the delivery gate report the actual reason the
+// pipeline-variable restriction is not satisfied (#9794), instead of blaming
+// the manifest opt-in for every failure, and that the allow/deny decision is
+// unchanged.
+func TestGitLabRestrictionDiagnostics_NameTheCause(t *testing.T) {
+	const optInDetail = "accepts only a reported weaker setting, not an unreported one"
+	cases := map[string]struct {
+		env      string
+		role     string
+		readErr  error
+		optIn    bool
+		accepted bool
+		want     []string
+		notWant  []string
+	}{
+		"invalid restriction env": {
+			env:     "bogus",
+			role:    forge.PipelineVarOverrideNoOneAllowed,
+			want:    []string{GitLabPipelineVarRestrictionEnv + `="bogus" is not a recognized value`},
+			notWant: []string{"allow_insecure_pipeline_variables", "ci_pipeline_variables_minimum_override_role is"},
+		},
+		"read failed": {
+			readErr: fmt.Errorf("upstream said: secret-server-text: %w", forge.ErrForbidden),
+			want:    []string{"reading ci_pipeline_variables_minimum_override_role: forbidden (server error text withheld)"},
+			notWant: []string{"secret-server-text", "allow_insecure_pipeline_variables"},
+		},
+		"role unreported without opt-in": {
+			role:    "",
+			want:    []string{"GitLab did not report ci_pipeline_variables_minimum_override_role, so it cannot be verified as no_one_allowed", gitlabPipelineVarRestrictionHint},
+			notWant: []string{"allow_insecure_pipeline_variables", "(unset)"},
+		},
+		"role unreported with opt-in": {
+			role:    "",
+			optIn:   true,
+			want:    []string{"GitLab did not report ci_pipeline_variables_minimum_override_role", "allow_insecure_pipeline_variables is set, but it " + optInDetail, gitlabPipelineVarRestrictionHint},
+			notWant: []string{"the manifest does not set", "(unset)"},
+		},
+		"weaker role without opt-in": {
+			role:    forge.PipelineVarOverrideDeveloper,
+			want:    []string{`ci_pipeline_variables_minimum_override_role is "developer", not no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables`, gitlabPipelineVarRestrictionHint},
+			notWant: []string{optInDetail},
+		},
+		"weaker role with opt-in": {
+			role:     forge.PipelineVarOverrideDeveloper,
+			optIn:    true,
+			accepted: true,
+		},
+		"no_one_allowed": {
+			role:     forge.PipelineVarOverrideNoOneAllowed,
+			accepted: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(GitLabPipelineVarRestrictionEnv, tc.env)
+			ctx := context.Background()
+			if tc.optIn {
+				ctx = optInCtx(trigOwner + "/" + trigRepo)
+			}
+			e := newTrigEnv()
+			seedTypedScheduleTemplates(t, e)
+			e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo] = tc.role
+			if tc.readErr != nil {
+				e.state.Errors["GetPipelineVariablesMinimumOverrideRole"] = tc.readErr
+			}
+
+			deliveryErr := requireGitLabRestrictionBeforeDelivery(ctx, e.state, trigOwner, trigRepo)
+			deferral := GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo)
+			if tc.accepted {
+				require.NoError(t, deliveryErr)
+				assert.NotContains(t, deferral, "ci_pipeline_variables_minimum_override_role")
+				assert.NotContains(t, deferral, "override restriction")
+				return
+			}
+			require.Error(t, deliveryErr)
+			require.NotEmpty(t, deferral)
+			for _, want := range tc.want {
+				assert.Contains(t, deliveryErr.Error(), want)
+				assert.Contains(t, deferral, want)
+			}
+			for _, notWant := range tc.notWant {
+				assert.NotContains(t, deliveryErr.Error(), notWant)
+				assert.NotContains(t, deferral, notWant)
+			}
+			if tc.readErr != nil {
+				assert.ErrorIs(t, deliveryErr, tc.readErr, "the redacted error still unwraps to the cause")
+			}
+			assert.Equal(t, tc.role, e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo], "diagnostics never change the setting")
+		})
+	}
 }
 
 // The agent child pipeline includes the agent template, not the dispatcher

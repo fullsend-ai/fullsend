@@ -34,6 +34,9 @@ type ManagedConfigWritebackConfig struct {
 	// manifest edit, such as repositories install skips because their
 	// overlay needs adoption (#8511).
 	ExcludeRepos []string
+	// RecordEdit, when set, receives each edit of a repository's manifest
+	// entry, or the new entry copied from a glob.
+	RecordEdit ManifestEditFunc
 }
 
 // selectManifestRepos returns the manifest repositories selected by filter:
@@ -243,7 +246,7 @@ func preflightManagedConfigRepos(ctx context.Context, m *Manifest, clients Forge
 			case readErr != nil:
 				repoErrs = append(repoErrs, fmt.Errorf("%s: reading %s: %w", name, preset.BasePath, readErr))
 			case found:
-				if validErr := validateExistingBase(existing); validErr != nil {
+				if validErr := validateInstalledBase(resolved.Owner, resolved.Repo, existing); validErr != nil {
 					repoErrs = append(repoErrs, fmt.Errorf("%s: %w", name, validErr))
 				}
 			}
@@ -282,7 +285,7 @@ func preflightOverlay(ctx context.Context, store *presetCache, client forge.Clie
 	if !found {
 		return "", nil
 	}
-	if err := validateExistingOverlay(existing, resolved.Forge); err != nil {
+	if err := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); err != nil {
 		return "", fmt.Errorf("%s: %w: fix or remove it, then re-run; nothing was written", name, err)
 	}
 	if !overlayNeedsAdoption(found, existing) {
@@ -417,7 +420,11 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 			}
 			entry, globs[i] = carved, glob
 		}
+		before := *entry
 		entry.Config = p.cfg
+		if err := recordEntryEdits(cfg.RecordEdit, p.rr.Forge, p.rr.Owner, p.rr.Repo, needsNewEntry[name], before, *entry); err != nil {
+			return nil, err
+		}
 		names = append(names, name)
 	}
 	if err := validateManifestManaged(m); err != nil {

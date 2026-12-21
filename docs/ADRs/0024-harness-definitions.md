@@ -781,6 +781,9 @@ intentionally deferred to keep scope manageable:
   field. Decided in [ADR 0127](0127-harness-schema-versioning-and-field-types.md):
   a planned `schema_version` field (absent = `1`) with field-level semantic
   types. Type-violation checks in `Harness.Lint()` are not yet implemented.
+  *(Now implemented for path-typed fields: `Harness.Lint()` flags values that
+  are not path-shaped at SeverityError; see
+  [#8723](https://github.com/fullsend-ai/fullsend/issues/8723).)*
 - **Protected vs. freely overridable fields
   ([#236](https://github.com/fullsend-ai/fullsend/issues/236)).** At each
   inheritance layer (fullsend defaults → org `.fullsend` → per-repo), which

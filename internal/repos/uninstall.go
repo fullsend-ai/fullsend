@@ -29,12 +29,15 @@ var uninstallVariables = slices.Concat([]string{forge.PerRepoGuardVar}, required
 // It also deletes the Jira polling credentials (FULLSEND_JIRA_TOKEN,
 // FULLSEND_JIRA_EMAIL, FULLSEND_JIRA_CLIENT_ID and
 // FULLSEND_JIRA_CLIENT_SECRET) that `repos install` provisions for repositories
-// whose effective tracker.jira.poll.enabled is true. Install deliberately
+// whose effective Jira discovery is enabled (a Jira entity source with
+// discovery enabled, including tracker.jira.poll.enabled: true normalized in
+// memory). Install deliberately
 // keeps them while polling is disabled, but teardown must not leave a
 // long-lived Jira credential behind.
 //
 // It also deletes the trace signing key (FULLSEND_TRACE_SIGNING_KEY,
-// ADR 0154), so a torn-down repository keeps no private key.
+// ADR 0154), so a torn-down repository keeps no private key. The GitHub
+// dispatch signing key has its own ownership check.
 var uninstallSecrets = slices.Concat(managedInferenceSecrets(), jiraManagedSecrets, []string{forge.SecretTraceSigningKey})
 
 // jiraManagedSecrets are the Jira polling credentials written by install
@@ -64,6 +67,7 @@ var gitlabUninstallVars = []string{
 	forge.VarLegacyWIFProvider,
 	forge.VarGitLabRoleRegistry,
 	forge.VarGitLabRoleRotation,
+	forge.VarGitLabBotUserIDs,
 	forge.SecretGitLabPollerToken,
 	forge.SecretGitLabAnalystToken,
 	forge.SecretGitLabCoderToken,
@@ -628,13 +632,19 @@ func uninstallRepoResources(ctx context.Context, cfg ResolvedConfig, direct bool
 	result.SecretsDeleted = secretsDeleted
 
 	var branchErr error
+	var dispatchKeyErr error
 	if cfg.Forge == ForgeGitLab {
 		branchErr = deleteGitLabPollStateBranches(ctx, client, owner, repo)
+	} else if cfg.Forge == ForgeGitHub || cfg.Forge == "" {
+		keys, markers, err := removeOwnedGitHubDispatchSecret(ctx, client, owner, repo)
+		result.SecretsDeleted += keys
+		result.VarsDeleted += markers
+		dispatchKeyErr = err
 	}
 
 	// Release the project lease only after every GitLab resource deletion;
 	// a failed release is reported with the cleanup result.
-	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, unlockProject()); joined != nil {
+	if joined := errors.Join(identityErr, varErr, secretErr, branchErr, dispatchKeyErr, unlockProject()); joined != nil {
 		result.Error = joined
 		progress(fullName, "cleanup", fmt.Sprintf("Failed: %v", joined))
 		return result

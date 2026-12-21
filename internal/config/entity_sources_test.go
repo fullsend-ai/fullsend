@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // parseEntityConfig parses one config.yaml layer.
@@ -39,6 +40,7 @@ entity_sources:
     connection: jira1
     projects: [PROJ1, PROJ2]
     query: ''
+    discovery: false
 agents:
   - name: code
     entities:
@@ -76,13 +78,27 @@ func TestResolveEntityConfig_ContractExample(t *testing.T) {
 	assert.Equal(t, "github", triage["target"].Sources[0].Name)
 	assert.Equal(t, "jira_work", triage["target"].Sources[1].Name)
 
-	// Only jira_work is bound to a primary source slot.
+	// The jira-poll event driver selects every Jira source with discovery
+	// enabled, bound or not. The lookup-only jira_related source sets
+	// discovery: false, so only jira_work is polled.
 	scope, err := ec.JiraDiscoveryScope()
 	require.NoError(t, err)
 	assert.True(t, scope.Enabled)
 	assert.Equal(t, []string{"jira_work"}, scope.Sources)
 	assert.Equal(t, []string{"PROJ1"}, scope.Projects)
+	assert.Equal(t, "statusCategory != Done", scope.Query)
 	assert.Equal(t, "https://example.atlassian.net", scope.Connection.BaseURL)
+
+	// Omitting discovery on the lookup-only source defaults it to true. Its
+	// empty query differs from jira_work's, so the one-query driver refuses
+	// the scope until discovery: false is set (the upgrade step).
+	omitted := strings.Replace(contractExample, "    discovery: false\n", "", 1)
+	require.NotEqual(t, contractExample, omitted)
+	ec, err = ResolveEntityConfig(parseEntityConfig(t, omitted), githubOrigin)
+	require.NoError(t, err)
+	_, err = ec.JiraDiscoveryScope()
+	require.ErrorIs(t, err, ErrEntityUnsupported)
+	assert.Contains(t, err.Error(), "set discovery: false on the sources it must not poll")
 }
 
 func TestAgentBindings_Defaults(t *testing.T) {
@@ -332,6 +348,13 @@ func TestValidateSecretConnection_EntityKinds(t *testing.T) {
 		"start label with space":  {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", JiraAgentStartLabel: "my label"}, connKey: "jira", wantErr: "jira_agent_start_label must not contain whitespace"},
 		"start label only jira":   {conn: SecretConnection{Kind: "github", JiraAgentStartLabel: "x"}, connKey: "github", wantErr: "jira_agent_start_label is valid only with kind: jira"},
 		"start label on vault":    {conn: SecretConnection{Kind: "vault", VaultAddress: "https://vault.example.com", JiraAgentStartLabel: "x"}, connKey: "v", wantErr: "valid only with an entity connection kind"},
+		"jira poll limits":        {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(250), BackfillWindowHours: intPtr(MaxJiraPollBackfillWindowHours)}}, connKey: "jira"},
+		"poll limit too low":      {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(0)}}, connKey: "jira", wantErr: "connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 0)"},
+		"poll limit too high":     {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(251)}}, connKey: "jira", wantErr: "(got 251)"},
+		"poll window too short":   {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{BackfillWindowHours: intPtr(0)}}, connKey: "jira", wantErr: "connections.jira: poll.backfill_window_hours must be a whole number of hours from 1 to 2562047 (got 0)"},
+		"poll window too long":    {conn: SecretConnection{Kind: "jira", BaseURL: "https://example.atlassian.net", Poll: &JiraConnectionPoll{BackfillWindowHours: intPtr(MaxJiraPollBackfillWindowHours + 1)}}, connKey: "jira", wantErr: "(got 2562048)"},
+		"poll only jira":          {conn: SecretConnection{Kind: "github", Poll: &JiraConnectionPoll{}}, connKey: "github", wantErr: "connections.github: poll is valid only with kind: jira"},
+		"poll on vault":           {conn: SecretConnection{Kind: "vault", VaultAddress: "https://vault.example.com", Poll: &JiraConnectionPoll{}}, connKey: "v", wantErr: "valid only with an entity connection kind"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := validateSecretConnection(tc.connKey, tc.conn)
@@ -347,6 +370,105 @@ func TestValidateSecretConnection_EntityKinds(t *testing.T) {
 		map[string]SecretSource{"JIRA_TOKEN": {Connection: "j"}}, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not a secret service")
+}
+
+func intPtr(v int) *int { return &v }
+
+// connections.<name>.poll sets the Jira poller's per-cycle limit and
+// backfill window, with the defaults and bounds of tracker.jira.poll (ADR
+// 0085, Decision items 2 to 4).
+func TestJiraConnectionPoll(t *testing.T) {
+	const jira = "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n"
+	t.Run("set and default", func(t *testing.T) {
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, jira+"    poll:\n      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"), nil)
+		require.NoError(t, err)
+		limit, hours := ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, [2]int{40, 72}, [2]int{limit, hours})
+
+		ec, err = ResolveEntityConfig(parseEntityConfig(t, jira), nil)
+		require.NoError(t, err)
+		limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}, [2]int{limit, hours})
+
+		for _, empty := range []string{"~", ""} {
+			ec, err = ResolveEntityConfig(parseEntityConfig(t, jira+"    poll:\n      max_dispatches_per_cycle: "+empty+"\n      backfill_window_hours: "+empty+"\n"), nil)
+			require.NoError(t, err, empty)
+			limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+			assert.Equal(t, [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}, [2]int{limit, hours}, empty)
+		}
+	})
+	t.Run("out of range", func(t *testing.T) {
+		cfg, err := ParsePerRepoConfigWriter([]byte(jira + "    poll:\n      max_dispatches_per_cycle: 251\n"))
+		require.NoError(t, err)
+		const want = "connections.jira: poll.max_dispatches_per_cycle must be a whole number from 1 to 250 (got 251)"
+		require.ErrorContains(t, cfg.Validate(), want)
+		require.ErrorContains(t, ValidateManagedLayer(cfg), want)
+		require.ErrorContains(t, ValidateRuntimeSecretSources(cfg), want)
+		_, err = ResolveEntityConfig(cfg, nil)
+		require.ErrorContains(t, err, want)
+	})
+	t.Run("whole numbers only", func(t *testing.T) {
+		for _, key := range []string{"max_dispatches_per_cycle", "backfill_window_hours"} {
+			for _, value := range []string{"2.5", "3.0", "1e2", "many", `"7"`} {
+				_, err := ParsePerRepoConfig([]byte(jira + "    poll:\n      " + key + ": " + value + "\n"))
+				require.Error(t, err, value)
+				assert.Contains(t, err.Error(), "connections: poll."+key+" must be a whole number", value)
+			}
+		}
+	})
+	t.Run("unknown key", func(t *testing.T) {
+		body := jira + "    poll:\n      enabled: true\n"
+		_, err := ParsePerRepoConfig([]byte(body))
+		require.ErrorContains(t, err, `connections: poll: unknown field "enabled"`)
+		var managed ManagedConfig
+		require.ErrorContains(t, yaml.Unmarshal([]byte(body), &managed), `connections: poll: unknown field "enabled"`)
+	})
+	t.Run("shapes", func(t *testing.T) {
+		defaults := [2]int{DefaultJiraPollMaxDispatchesPerCycle, DefaultJiraPollBackfillWindowHours}
+		limit, hours := (*JiraConnectionPoll)(nil).limits()
+		assert.Equal(t, defaults, [2]int{limit, hours})
+		assert.Nil(t, (*JiraConnectionPoll)(nil).clone())
+		assert.Equal(t, &JiraConnectionPoll{}, (&JiraConnectionPoll{}).clone())
+
+		// yaml.v3 does not call UnmarshalYAML for a null node, so a null
+		// poll stays nil and is accepted on any connection.
+		const github = "connections:\n  github:\n    kind: github\n"
+		for _, body := range []string{jira + "    poll: ~\n", jira + "    poll:\n", github + "    poll: ~\n"} {
+			ec, err := ResolveEntityConfig(parseEntityConfig(t, body), nil)
+			require.NoError(t, err, body)
+			for _, c := range ec.Connections {
+				assert.Nil(t, c.Poll, body)
+			}
+		}
+
+		// An empty mapping is a poll with both defaults: it shows in the
+		// effective view and is refused on a connection that is not kind: jira.
+		r := parseEntityConfig(t, jira+"    poll: {}\n")
+		ec, err := ResolveEntityConfig(r, nil)
+		require.NoError(t, err)
+		assert.Equal(t, &JiraConnectionPoll{}, ec.Connections[ConnectionKindJira].Poll)
+		limit, hours = ec.Connections[ConnectionKindJira].JiraPollLimits()
+		assert.Equal(t, defaults, [2]int{limit, hours})
+		out, err := EffectiveYAML(r)
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "        poll: {}\n")
+		_, err = ResolveEntityConfig(parseEntityConfig(t, github+"    poll: {}\n"), nil)
+		require.ErrorContains(t, err, "connections.github: poll is valid only with kind: jira")
+
+		// A scalar or a list fails yaml's own type check, which names the line.
+		for _, value := range []string{"5", "true", "[1]"} {
+			_, err := ParsePerRepoConfig([]byte(jira + "    poll: " + value + "\n"))
+			require.ErrorContains(t, err, "line 5: cannot unmarshal", value)
+		}
+	})
+	t.Run("clone", func(t *testing.T) {
+		in := map[string]SecretConnection{"jira": {Kind: "jira", Poll: &JiraConnectionPoll{MaxDispatchesPerCycle: intPtr(40), BackfillWindowHours: intPtr(72)}}}
+		out := cloneSecretConnections(in)
+		require.Equal(t, in, out)
+		*out["jira"].Poll.MaxDispatchesPerCycle, *out["jira"].Poll.BackfillWindowHours = 1, 1
+		assert.Equal(t, 40, *in["jira"].Poll.MaxDispatchesPerCycle)
+		assert.Equal(t, 72, *in["jira"].Poll.BackfillWindowHours)
+	})
 }
 
 func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
@@ -401,6 +523,23 @@ func TestResolveEntityConfig_LegacyTracker(t *testing.T) {
 		assert.False(t, scope.Enabled)
 		assert.Equal(t, []string{"PROJ"}, scope.Projects)
 		assert.Equal(t, DefaultJiraPollQuery, scope.Query)
+	})
+	t.Run("poll limits move to the connection", func(t *testing.T) {
+		for _, tc := range []struct {
+			poll string
+			want [2]int
+		}{
+			{"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n", [2]int{40, 72}},
+			{"      max_dispatches_per_cycle: 40\n", [2]int{40, DefaultJiraPollBackfillWindowHours}},
+			{"      backfill_window_hours: 72\n", [2]int{DefaultJiraPollMaxDispatchesPerCycle, 72}},
+		} {
+			ec, err := ResolveEntityConfig(parseEntityConfig(t, enabledLegacyJira+tc.poll), nil)
+			require.NoError(t, err, tc.poll)
+			scope, err := ec.JiraDiscoveryScope()
+			require.NoError(t, err, tc.poll)
+			limit, hours := scope.Connection.JiraPollLimits()
+			assert.Equal(t, tc.want, [2]int{limit, hours}, tc.poll)
+		}
 	})
 	t.Run("run_label becomes jira_agent_start_label", func(t *testing.T) {
 		r := parseEntityConfig(t, "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    project: PROJ\n    run_label: fullsend-run\n")
@@ -582,7 +721,7 @@ func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
             connection: jira
             projects:
                 - PROJ
-            query: statusCategory != Done ORDER BY updated DESC
+            query: statusCategory != Done
             discovery: true
             origin: translated
     command_default:
@@ -590,6 +729,16 @@ func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
         project: PROJ
 `)
 
+	t.Run("poll limits", func(t *testing.T) {
+		out, err := EffectiveYAML(parseEntityConfig(t, enabledLegacyJira+"      max_dispatches_per_cycle: 40\n      backfill_window_hours: 72\n"))
+		require.NoError(t, err)
+		assert.Contains(t, string(out), `
+            poll:
+                max_dispatches_per_cycle: 40
+                backfill_window_hours: 72
+            origin: translated
+`)
+	})
 	t.Run("policy-only github", func(t *testing.T) {
 		out, err := EffectiveYAML(parseEntityConfig(t, "tracker:\n  github:\n    allowed_targets:\n      repos: [a/b]\n"))
 		require.NoError(t, err)
@@ -605,8 +754,66 @@ func TestEffectiveYAML_NormalizedTracker(t *testing.T) {
 	})
 }
 
-func TestJiraDiscoveryScope_Selection(t *testing.T) {
+func TestEffectiveYAML_ExplicitEntryProvenance(t *testing.T) {
 	base := `connections:
+  jira:
+    kind: jira
+    base_url: https://base.atlassian.net
+    api_url: https://gateway.example.com
+  vault:
+    kind: vault
+    vault_address: https://vault.example.com
+entity_sources:
+  inherited:
+    connection: jira
+    projects: [BASE]
+    query: ''
+  replaced:
+    connection: jira
+    projects: [OLD]
+    query: ''
+`
+	overlay := `entity_sources:
+  replaced:
+    connection: jira
+    projects: [NEW]
+    query: ''
+    discovery: false
+  local:
+    connection: jira
+    projects: [LOCAL]
+    query: ''
+    discovery: false
+`
+	out, err := EffectiveYAML(layeredEntityConfig(t, overlay, base))
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `provenance:
+    connections:
+        jira: 1
+        vault: 1
+    entity_sources:
+        inherited: 1
+        local: 0
+        replaced: 0
+`)
+	assert.Contains(t, string(out), "- NEW", "the more-specific entry replaces the inherited one")
+	assert.NotContains(t, string(out), "normalized_tracker:")
+
+	t.Run("legacy tracker reports its layer under normalized_tracker only", func(t *testing.T) {
+		out, err := EffectiveYAML(layeredEntityConfig(t, "kill_switch: false\n", enabledLegacyJira))
+		require.NoError(t, err)
+		assert.NotContains(t, string(out), "provenance:")
+		assert.Contains(t, string(out), "layer: 1")
+	})
+	t.Run("no explicit entries", func(t *testing.T) {
+		assert.Nil(t, explicitEntryLayers(parseEntityConfig(t, "kill_switch: false\n")))
+		assert.Nil(t, explicitEntryLayers(&perRepoDefaults{}), "code defaults are not a layered configuration")
+	})
+}
+
+// jiraScopeTestConnections declares two Jira connections for the
+// JiraDiscoveryScope selection tests.
+const jiraScopeTestConnections = `connections:
   jira1:
     kind: jira
     base_url: https://example.atlassian.net
@@ -614,67 +821,88 @@ func TestJiraDiscoveryScope_Selection(t *testing.T) {
     kind: jira
     base_url: https://other.atlassian.net
 entity_sources:
-  a:
-    connection: jira1
-    projects: [A, B]
-    query: 'statusCategory != Done'
-  b:
-    connection: jira1
-    projects: [B, C]
-    query: 'statusCategory != Done'
-  c:
-    connection: jira2
-    projects: [D]
-    query: 'statusCategory != Done'
-  d:
-    connection: jira1
-    projects: [E]
-    query: 'labels = x'
-  quiet:
-    connection: jira1
-    projects: [F]
-    query: 'statusCategory != Done'
-    discovery: false
 `
-	scopeFor := func(t *testing.T, agents string) (*JiraDiscoveryScope, error) {
-		ec, err := ResolveEntityConfig(parseEntityConfig(t, base+agents), nil)
+
+// jiraScopeTestSource returns one entity_sources entry on conn. discovery
+// is "true", "false", or "" to omit it.
+func jiraScopeTestSource(name, conn, projects, query, discovery string) string {
+	s := "  " + name + ":\n    connection: " + conn + "\n    projects: [" + projects + "]\n    query: '" + query + "'\n"
+	if discovery != "" {
+		s += "    discovery: " + discovery + "\n"
+	}
+	return s
+}
+
+func TestJiraDiscoveryScope_Selection(t *testing.T) {
+	const q = "statusCategory != Done"
+	scopeFor := func(t *testing.T, body string) (*JiraDiscoveryScope, error) {
+		t.Helper()
+		ec, err := ResolveEntityConfig(parseEntityConfig(t, jiraScopeTestConnections+body), nil)
 		require.NoError(t, err)
 		return ec.JiraDiscoveryScope()
 	}
-	t.Run("projects union across sources", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [b]\n")
+	a := jiraScopeTestSource("a", "jira1", "A, B", q, "")
+	b := jiraScopeTestSource("b", "jira1", "B, C", q, "true")
+	quiet := jiraScopeTestSource("quiet", "jira1", "F", q, "false")
+
+	// The jira-poll driver is an event poller: agent entity bindings never
+	// select or exclude a source, whatever the agents bind.
+	for name, agents := range map[string]string{
+		"no agents":                      "",
+		"agents without bindings":        "agents:\n  - name: triage\n  - name: code\n",
+		"mixed bound and unbound":        "agents:\n  - name: triage\n    entities:\n      source: [a]\n",
+		"bindings on another source":     "agents:\n  - name: triage\n    entities:\n      source: [native]\n",
+		"differing agent bindings":       "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [b]\n  - name: review\n    entities:\n      source: []\n",
+		"binding only in another slot":   "agents:\n  - name: code\n    entities:\n      related: [a]\n",
+		"bound only by a disabled agent": "agents:\n  - name: code\n    enabled: false\n    entities:\n      source: [a]\n",
+		"discovery-false source bound":   "agents:\n  - name: triage\n    entities:\n      source: [quiet]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			scope, err := scopeFor(t, a+b+quiet+agents)
+			require.NoError(t, err)
+			assert.True(t, scope.Enabled)
+			assert.Equal(t, []string{"a", "b"}, scope.Sources, "discovery omitted (default true) and true are selected; false is not")
+			assert.Equal(t, []string{"A", "B", "C"}, scope.Projects, "projects union across sources")
+			assert.Equal(t, q, scope.Query)
+			assert.Equal(t, "https://example.atlassian.net", scope.Connection.BaseURL)
+		})
+	}
+	t.Run("one unbound source with one project", func(t *testing.T) {
+		scope, err := scopeFor(t, jiraScopeTestSource("only", "jira1", "PROJ", q, ""))
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a", "b"}, scope.Sources)
-		assert.Equal(t, []string{"A", "B", "C"}, scope.Projects)
+		assert.True(t, scope.Enabled)
+		assert.Equal(t, []string{"only"}, scope.Sources)
+		assert.Equal(t, []string{"PROJ"}, scope.Projects)
 	})
-	t.Run("other slots add no scheduled work", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      related: [a]\n")
+	t.Run("one unbound source with several projects", func(t *testing.T) {
+		scope, err := scopeFor(t, jiraScopeTestSource("only", "jira1", "P1, P2, P3", q, "true"))
 		require.NoError(t, err)
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      related: [a]\n")
+		assert.True(t, scope.Enabled)
+		assert.Equal(t, []string{"P1", "P2", "P3"}, scope.Projects)
+	})
+	t.Run("every source discovery false", func(t *testing.T) {
+		scope, err := scopeFor(t, quiet+"agents:\n  - name: triage\n    entities:\n      source: [quiet]\n")
 		require.NoError(t, err)
 		assert.False(t, scope.Enabled)
-	})
-	t.Run("disabled agent", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    enabled: false\n    entities:\n      source: [a]\n")
-		require.NoError(t, err)
-		assert.False(t, scope.Enabled)
-	})
-	t.Run("discovery false", func(t *testing.T) {
-		scope, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [quiet]\n")
-		require.NoError(t, err)
-		assert.False(t, scope.Enabled)
+		assert.Empty(t, scope.Sources)
 	})
 	t.Run("different connections are unsupported", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [a, c]\n")
+		_, err := scopeFor(t, a+jiraScopeTestSource("c", "jira2", "D", q, ""))
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrEntityUnsupported)
 		assert.Contains(t, err.Error(), "one Jira connection")
+		assert.Contains(t, err.Error(), "set discovery: false")
 	})
 	t.Run("different queries are unsupported", func(t *testing.T) {
-		_, err := scopeFor(t, "agents:\n  - name: code\n    entities:\n      source: [a, d]\n")
+		_, err := scopeFor(t, a+jiraScopeTestSource("d", "jira1", "E", "labels = x", ""))
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrEntityUnsupported)
 		assert.Contains(t, err.Error(), "one query")
+	})
+	t.Run("a discovery-false source with another query or connection is ignored", func(t *testing.T) {
+		scope, err := scopeFor(t, a+jiraScopeTestSource("d", "jira1", "E", "labels = x", "false")+jiraScopeTestSource("c", "jira2", "D", q, "false"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a"}, scope.Sources)
 	})
 	t.Run("no jira scope", func(t *testing.T) {
 		ec, err := ResolveEntityConfig(parseEntityConfig(t, ""), nil)
@@ -746,42 +974,59 @@ func TestResolveEntityConfig_ForgeConnectionWithoutBaseURL(t *testing.T) {
 	assert.Equal(t, "https://github.com", ec.Sources["s"].Connection.BaseURL)
 }
 
-func TestCheckUniformSourceBindings(t *testing.T) {
-	base := `connections:
-  jira1:
-    kind: jira
-    base_url: https://example.atlassian.net
-entity_sources:
-  a:
-    connection: jira1
-    projects: [A]
-    query: ''
-`
-	check := func(t *testing.T, agents string) error {
-		ec, err := ResolveEntityConfig(parseEntityConfig(t, base+agents), nil)
-		require.NoError(t, err)
-		scope, err := ec.JiraDiscoveryScope()
-		require.NoError(t, err)
-		return ec.CheckUniformSourceBindings(scope.Sources)
+// TestJiraDiscoveryScope_LegacyExplicitParity checks that a legacy
+// tracker.jira block (normalized in memory) and its explicit canonical
+// equivalent, connections.jira plus entity_sources.jira without any agent
+// binding, give the same poll scope for each poll setting.
+func TestJiraDiscoveryScope_LegacyExplicitParity(t *testing.T) {
+	const query = "labels = fullsend ORDER BY updated DESC"
+	legacy := func(poll string) string {
+		return "tracker:\n  jira:\n    base_url: https://example.atlassian.net\n    api_url: https://gateway.example.com\n    project: PROJ\n" +
+			"    poll:\n      query: '" + query + "'\n" + poll
 	}
-	t.Run("same binding", func(t *testing.T) {
-		require.NoError(t, check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [a]\n"))
-	})
-	t.Run("disabled agent is ignored", func(t *testing.T) {
-		require.NoError(t, check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    enabled: false\n"))
-	})
-	t.Run("agent bound to another source set", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: [native, a]\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
-	t.Run("agent without binding defaults to native", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
-	t.Run("explicitly empty binding", func(t *testing.T) {
-		err := check(t, "agents:\n  - name: triage\n    entities:\n      source: [a]\n  - name: code\n    entities:\n      source: []\n")
-		require.ErrorIs(t, err, ErrEntityUnsupported)
-	})
+	explicit := func(discovery string) string {
+		return "connections:\n  jira:\n    kind: jira\n    base_url: https://example.atlassian.net\n    api_url: https://gateway.example.com\n" +
+			"entity_sources:\n  jira:\n    projects: [PROJ]\n    query: '" + query + "'\n" + discovery
+	}
+	agents := "agents:\n  - name: triage\n    runtime: claude\n  - name: code\n    runtime: claude\n"
+	for _, tc := range []struct {
+		name, legacy, explicit string
+		enabled                bool
+	}{
+		{name: "enabled", legacy: legacy("      enabled: true\n"), explicit: explicit("    discovery: true\n"), enabled: true},
+		{name: "disabled", legacy: legacy("      enabled: false\n"), explicit: explicit("    discovery: false\n")},
+		// Legacy poll.enabled defaults to false; discovery defaults to true.
+		{name: "legacy omitted is explicit false", legacy: legacy(""), explicit: explicit("    discovery: false\n")},
+		{name: "explicit omitted is legacy true", legacy: legacy("      enabled: true\n"), explicit: explicit(""), enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scopes := map[string]*JiraDiscoveryScope{}
+			for form, body := range map[string]string{"legacy": tc.legacy + agents, "explicit": tc.explicit + agents} {
+				r := parseEntityConfig(t, body)
+				require.NoError(t, r.(interface{ Validate() error }).Validate(), form)
+				ec, err := ResolveEntityConfig(r, nil)
+				require.NoError(t, err, form)
+				scope, err := ec.JiraDiscoveryScope()
+				require.NoError(t, err, form)
+				scopes[form] = scope
+				for _, a := range r.AgentEntries() {
+					assert.Empty(t, a.Entities, "%s: no agent bindings", form)
+				}
+			}
+			l, e := scopes["legacy"], scopes["explicit"]
+			assert.Equal(t, tc.enabled, l.Enabled)
+			assert.Equal(t, tc.enabled, e.Enabled)
+			if tc.enabled {
+				assert.Equal(t, []string{"jira"}, e.Sources)
+				assert.Equal(t, l.Sources, e.Sources)
+				assert.Equal(t, l.Projects, e.Projects)
+				assert.Equal(t, l.Query, e.Query)
+				assert.Equal(t, l.Connection.Name, e.Connection.Name)
+				assert.Equal(t, l.Connection.BaseURL, e.Connection.BaseURL)
+				assert.Equal(t, l.Connection.EffectiveAPIURL(), e.Connection.EffectiveAPIURL())
+			}
+		})
+	}
 }
 
 func TestEntitySources_LayerPrecedence(t *testing.T) {

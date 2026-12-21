@@ -27,7 +27,7 @@ func TestPost_SecondRunAddsNewCommentAtEnd(t *testing.T) {
 	}
 	printer := ui.New(io.Discard)
 
-	cfg := Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := Config{Marker: "<!-- test -->"}
 	commentURL, err := Post(context.Background(), client, "o", "r", 1, "Second result.", cfg, printer)
 	require.NoError(t, err)
 
@@ -47,7 +47,7 @@ func TestPost_EveryRunAppendsNewComment(t *testing.T) {
 	client.AuthenticatedUser = "bot"
 	printer := ui.New(io.Discard)
 
-	cfg := Config{Marker: "<!-- test -->", KeepHistory: true}
+	cfg := Config{Marker: "<!-- test -->"}
 	for _, body := range []string{"Run 1.", "Run 2.", "Run 3."} {
 		_, err := Post(context.Background(), client, "o", "r", 1, body, cfg, printer)
 		require.NoError(t, err)

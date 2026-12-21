@@ -85,6 +85,9 @@ phase() { # phase NAME: close the previous phase and record its wall time
   phase_start=$now
 }
 
+# The port uvicorn listens on; see step 1.
+EMU_LISTEN_PORT=9443
+
 # shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 stop_all() {
   if [ -n "${sampler_pid:-}" ]; then
@@ -198,12 +201,18 @@ if [ -n "${runner_prefetch_pid:-}" ]; then
 fi
 
 # 1. Emulator + one real actions/runner over TLS on ghemu.localhost:443.
+# uvicorn listens on 9443, and NAT rules forward port 443 there, so a process
+# that already holds a port-443 socket on the runner can't stop the emulator
+# from starting. Every URL stays on 443. ci-stack.sh adds the rules for this
+# VM's address, RAW_ADDR and 127.0.0.1, where curl and git send any
+# *.localhost name themselves. Not 8443: gateway-stub.sh listens there.
 sudo sysctl -qw net.ipv4.ip_unprivileged_port_start=80
 (
   cd "$EMULATOR_DIR"
   CI_STACK_DIR="$STATE/stack" CI_STACK_PYTHON="$EMULATOR_PY" \
   CI_STACK_RUNNER_KIND=upstream CI_STACK_RUNNERS="${EMULATOR_RUNNERS:-2}" \
-  CI_STACK_TLS=1 CI_STACK_HOST="$EMU_HOST" CI_STACK_PORT=443 CI_STACK_SYSTEM_TRUST=1 \
+  CI_STACK_TLS=1 CI_STACK_HOST="$EMU_HOST" CI_STACK_PORT=443 CI_STACK_LISTEN_PORT="$EMU_LISTEN_PORT" \
+  CI_STACK_SYSTEM_TRUST=1 \
   CI_STACK_LOCALHOST_DNS=1 CI_STACK_BIND=0.0.0.0 \
   CI_STACK_RAW_HOST=1 CI_STACK_RAW_ADDR="$RAW_ADDR" \
   CI_STACK_DNS_EXTRA="$([ "$GATEWAY" = 1 ] && echo "$GW_HOST=$GW_IP")" \

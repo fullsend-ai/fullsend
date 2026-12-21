@@ -42,17 +42,50 @@ func requireGitLabPipelineVariableRestriction(ctx context.Context, client forge.
 // changing it or schedules. A proposed setting update is not sufficient to
 // deliver runnable jobs, including when delivery falls back to an unmerged MR.
 func requireGitLabRestrictionBeforeDelivery(ctx context.Context, client forge.Client, owner, repo string) error {
-	if err := ValidateGitLabPipelineVarRestrictionEnv(); err != nil {
-		return err
-	}
-	role, err := client.GetPipelineVariablesMinimumOverrideRole(ctx, owner, repo)
+	refusal, err := gitlabRestrictionDeliveryProblem(ctx, client, owner, repo)
 	if err != nil {
 		return fmt.Errorf("verifying GitLab restriction before scaffold delivery: %w", err)
 	}
-	if !gitlabPipelineVarRoleAccepted(ctx, owner, repo, role) {
-		return fmt.Errorf("refusing to deliver runnable typed GitLab jobs: ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed; to apply the restriction, %s, then retry the installation", displayPipelineVarRole(role), gitlabPipelineVarRestrictionHint)
+	if refusal != "" {
+		return fmt.Errorf("refusing to deliver runnable typed GitLab jobs: %s, then retry the installation", refusal)
 	}
 	return nil
+}
+
+// gitlabRestrictionDeliveryProblem reads the live restriction for
+// requireGitLabRestrictionBeforeDelivery and GitLabScheduleReactivationDeferral.
+// It returns an error when the restriction cannot be checked (a malformed
+// GitLabPipelineVarRestrictionEnv or a failed read, redacted with
+// safeAPIError), or a refusal naming why the reported role is not accepted.
+// Both are empty when the role is accepted.
+func gitlabRestrictionDeliveryProblem(ctx context.Context, client forge.Client, owner, repo string) (string, error) {
+	if err := ValidateGitLabPipelineVarRestrictionEnv(); err != nil {
+		return "", err
+	}
+	role, err := client.GetPipelineVariablesMinimumOverrideRole(ctx, owner, repo)
+	if err != nil {
+		return "", safeAPIError("reading ci_pipeline_variables_minimum_override_role", err)
+	}
+	if gitlabPipelineVarRoleAccepted(ctx, owner, repo, role) {
+		return "", nil
+	}
+	return gitlabPipelineVarRoleRefusal(ctx, owner, repo, role), nil
+}
+
+// gitlabPipelineVarRoleRefusal explains why role, which
+// gitlabPipelineVarRoleAccepted rejected, does not satisfy the restriction:
+// GitLab did not report the setting (which the ADR 0175 opt-in never
+// accepts), or it reported a weaker role and the manifest does not opt in.
+// The text ends with the action that applies the restriction.
+func gitlabPipelineVarRoleRefusal(ctx context.Context, owner, repo, role string) string {
+	if role == "" {
+		optIn := ""
+		if gitlabPipelineVarOptedIn(ctx, owner, repo) {
+			optIn = "; allow_insecure_pipeline_variables is set, but it accepts only a reported weaker setting, not an unreported one"
+		}
+		return fmt.Sprintf("GitLab did not report ci_pipeline_variables_minimum_override_role, so it cannot be verified as no_one_allowed%s; to verify the restriction, use a GitLab instance that reports the setting and %s", optIn, gitlabPipelineVarRestrictionHint)
+	}
+	return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables; to apply the restriction, %s", displayPipelineVarRole(role), gitlabPipelineVarRestrictionHint)
 }
 
 // ActivateGitLabTypedDispatch is the shared repository and CLI activation

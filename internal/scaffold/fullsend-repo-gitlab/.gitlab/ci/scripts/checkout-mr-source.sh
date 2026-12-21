@@ -234,20 +234,37 @@ EOF
 
 fullsend_git_fetch_mr_source() {
   _fs_refspec=$1
-  # Ordinary, overridable CI/CD variables (GIT_CURL_VERBOSE, GIT_TRACE,
-  # GIT_TRACE_PACKET, GIT_TRACE2*, GIT_TRACE_SETUP) are the same threat
-  # class as CI_MERGE_REQUEST_SOURCE_* elsewhere in this script: with
-  # GIT_TRACE_REDACT=false and GIT_CURL_VERBOSE set, git prints the HTTP
-  # Basic Authorization header (base64 of oauth2:<token>) to job output,
-  # which would not match GitLab's raw-token log masking. Force these
-  # off for every fetch this helper performs, credentialed or not,
-  # regardless of what the ambient environment sets. GIT_SSL_NO_VERIFY,
-  # GIT_ASKPASS, and SSLKEYLOGFILE are the same threat class: an
-  # ordinary project/group CI/CD variable setting GIT_SSL_NO_VERIFY=true
-  # would disable TLS verification for the credentialed fetch, letting
-  # an on-path proxy read that same Authorization header; force those
-  # off and pin http.sslVerify=true too. GIT_SSL_CAINFO is left alone —
-  # trust-ci-server-ca.sh sets it legitimately for private CAs.
+  # Ordinary, overridable CI/CD variables that turn on git tracing are the
+  # same threat class as CI_MERGE_REQUEST_SOURCE_* elsewhere in this
+  # script. With GIT_TRACE_REDACT=false, a curl trace (GIT_CURL_VERBOSE,
+  # GIT_TRACE_CURL) prints the HTTP Basic Authorization header (base64 of
+  # oauth2:<token>), which would not match GitLab's raw-token log masking;
+  # GIT_TRACE2_PERF with GIT_TRACE2_ENV_VARS naming _FS_GIT_PASSWORD or
+  # FULLSEND_JOB_TOKEN prints the token itself; GIT_TRACE_PACKFILE writes
+  # the received pack to the job log. Force off every trace target that can
+  # carry the token, the headers or the pack, for every fetch this helper
+  # performs, credentialed or not, regardless of what the ambient
+  # environment sets: GIT_TRACE, GIT_TRACE_PACKET, GIT_TRACE_PACKFILE,
+  # GIT_TRACE_CURL, GIT_TRACE_SETUP, GIT_TRACE_PERFORMANCE (it logs each
+  # child's argv, including the remote URL) and the three trace2 targets
+  # (GIT_TRACE2, GIT_TRACE2_EVENT, GIT_TRACE2_PERF).
+  # GIT_SSL_NO_VERIFY, GIT_SSL_CAPATH, GIT_ASKPASS and SSLKEYLOGFILE are
+  # the same threat class: an ordinary project/group CI/CD variable
+  # setting GIT_SSL_NO_VERIFY=true, or pointing GIT_SSL_CAPATH at a
+  # directory holding an attacker's CA, would let an on-path proxy pass
+  # TLS verification for the credentialed fetch and read that same
+  # Authorization header; force those off and pin http.sslVerify=true
+  # too. GIT_SSL_CAINFO is left alone: trust-ci-server-ca.sh sets it
+  # legitimately for private CAs, after pin-ci-job-identity.sh clears it.
+  #
+  # git reads GIT_SSL_NO_VERIFY and GIT_CURL_VERBOSE by presence, whatever
+  # the value (checked on git 2.56.0): GIT_SSL_NO_VERIFY='' turns
+  # certificate verification off (overriding -c http.sslVerify=true) and
+  # GIT_CURL_VERBOSE=0 turns the curl trace on. They, and GIT_SSL_CAPATH,
+  # GIT_TRACE2_ENV_VARS and SSLKEYLOGFILE, are unset (env -u, in
+  # _FS_GIT_ENV and in the credentialed branch's env below), never
+  # assigned. The trace targets are read by value, so assigning 0 turns
+  # each one off.
   if [ -z "${_FS_CRED_HELPER:-}" ]; then
     # Reuse the caller's _FS_GIT_ENV prefix (GIT_CONFIG_NOSYSTEM/
     # GIT_CONFIG_GLOBAL plus the GIT_DIR/GIT_WORK_TREE/
@@ -258,9 +275,10 @@ fullsend_git_fetch_mr_source() {
     # only the credentialed branch below.
     "${_FS_GIT_ENV[@]}" \
       GIT_TERMINAL_PROMPT=0 \
-      GIT_CURL_VERBOSE=0 GIT_TRACE=0 GIT_TRACE_PACKET=0 GIT_TRACE2=0 \
-      GIT_TRACE2_EVENT=0 GIT_TRACE_SETUP=0 GIT_TRACE_REDACT=true \
-      GIT_SSL_NO_VERIFY='' GIT_ASKPASS='' SSLKEYLOGFILE='' \
+      GIT_TRACE=0 GIT_TRACE_PACKET=0 GIT_TRACE_PACKFILE=0 GIT_TRACE_CURL=0 \
+      GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0 GIT_TRACE_SETUP=0 \
+      GIT_TRACE_PERFORMANCE=0 \
+      GIT_TRACE_REDACT=true GIT_ASKPASS='' \
       git -C "${FIX_TARGET_REPO}" -c http.sslVerify=true "${_FS_GIT_HOOK_ARGS[@]}" fetch --no-tags --prune -- \
       "${_FS_SOURCE_FETCH_URL}" "${_fs_refspec}"
   else
@@ -286,11 +304,14 @@ fullsend_git_fetch_mr_source() {
     env -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG \
       -u GIT_DIR -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY \
       -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+      -u GIT_SSL_NO_VERIFY -u GIT_SSL_CAPATH -u GIT_CURL_VERBOSE \
+      -u GIT_TRACE2_ENV_VARS -u SSLKEYLOGFILE \
       GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
       _FS_GIT_PASSWORD="${FULLSEND_JOB_TOKEN}" _FS_CRED_HOST="${_FS_CRED_HOST}" GIT_TERMINAL_PROMPT=0 \
-      GIT_CURL_VERBOSE=0 GIT_TRACE=0 GIT_TRACE_PACKET=0 GIT_TRACE2=0 \
-      GIT_TRACE2_EVENT=0 GIT_TRACE_SETUP=0 GIT_TRACE_REDACT=true \
-      GIT_SSL_NO_VERIFY='' GIT_ASKPASS='' SSLKEYLOGFILE='' \
+      GIT_TRACE=0 GIT_TRACE_PACKET=0 GIT_TRACE_PACKFILE=0 GIT_TRACE_CURL=0 \
+      GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0 GIT_TRACE_SETUP=0 \
+      GIT_TRACE_PERFORMANCE=0 \
+      GIT_TRACE_REDACT=true GIT_ASKPASS='' \
       http_proxy='' HTTP_PROXY='' https_proxy='' HTTPS_PROXY='' all_proxy='' ALL_PROXY='' GIT_PROXY_COMMAND='' \
       git -C "${FIX_TARGET_REPO}" \
       -c credential.helper= \
@@ -512,8 +533,19 @@ fullsend_checkout_mr_source() {
   # fetch branch below, which now reuses this same prefix — the same
   # protection.
   unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_TEMPLATE_DIR
+  # The TLS, curl-trace and trace2-variable unsets match the credentialed
+  # fetch's env (see fullsend_git_fetch_mr_source); the trace-target
+  # assignments there are not repeated here. pin-ci-job-identity.sh already
+  # clears these names job-wide, so here they are defence in depth for a
+  # standalone run or a future caller. No _FS_GIT_ENV call reaches the
+  # network today; -u GIT_TRACE2_ENV_VARS would still matter on its own,
+  # because under an ambient GIT_TRACE2_PERF the local git init and
+  # rev-parse calls print the values of the variables it names, the token
+  # among them.
   _FS_GIT_ENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_OBJECT_DIRECTORY \
     -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    -u GIT_SSL_NO_VERIFY -u GIT_SSL_CAPATH -u GIT_CURL_VERBOSE \
+    -u GIT_TRACE2_ENV_VARS -u SSLKEYLOGFILE \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null)
   _FS_EMPTY_HOOKS=$(mktemp -d)
   # The RETURN trap fires on every return from this function — success

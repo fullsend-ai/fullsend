@@ -74,6 +74,47 @@ func gitlabYAMLEquivalent(a, b []byte) bool {
 	return bytes.Equal(encA, encB)
 }
 
+// stabilizeFoldedScalars switches every folded (">") scalar under node
+// whose value yaml.v3 cannot encode faithfully in folded style to literal
+// ("|") style, which represents the same value exactly.
+//
+// yaml.v3's folded-scalar emitter writes an extra line break after a line
+// that is followed by a more-indented line. A more-indented line in a
+// folded scalar keeps its preceding line break, so the extra break adds a
+// newline to the value: every decode/encode round trip grew such a scalar
+// by one blank line, and converge re-delivered .gitlab-ci.yml on every
+// run (#10261). Folded scalars that round-trip are left as they are.
+func stabilizeFoldedScalars(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.ScalarNode && node.Style&yaml.FoldedStyle != 0 && !foldedScalarRoundTrips(node) {
+		node.Style = node.Style&^yaml.FoldedStyle | yaml.LiteralStyle
+	}
+	for _, child := range node.Content {
+		stabilizeFoldedScalars(child)
+	}
+}
+
+// foldedScalarRoundTrips reports whether encoding node's value as a
+// folded scalar and decoding it again yields the same value.
+func foldedScalarRoundTrips(node *yaml.Node) bool {
+	encoded, err := yaml.Marshal(&yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Style: yaml.FoldedStyle,
+		Tag:   node.Tag,
+		Value: node.Value,
+	})
+	if err != nil {
+		return false
+	}
+	var decoded yaml.Node
+	if err := yaml.Unmarshal(encoded, &decoded); err != nil || len(decoded.Content) != 1 {
+		return false
+	}
+	return decoded.Content[0].Value == node.Value
+}
+
 // splitYAMLLines splits content into lines without their terminators,
 // accepting both LF and CRLF line endings.
 func splitYAMLLines(content []byte) []string {

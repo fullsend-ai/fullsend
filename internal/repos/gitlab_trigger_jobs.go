@@ -65,6 +65,16 @@ const triggerExtraWorkRemedy = "; add rules to it that reject $CI_PIPELINE_SOURC
 // pipeline either. Only the agent template include, which the Fullsend
 // wrapper admits for exactly api and pipeline sources, is allowed there.
 //
+// The same check runs for source=api (#9727): the poll job and the dispatcher
+// start the agent pipeline through the Poller-credential pipelines API
+// whenever the trigger-account child-pipeline route is not selected, which
+// includes every project that keeps polling as the dispatch path. GitLab
+// records source=api on the protected default branch and the Fullsend wrapper
+// admits the agent template include there too, so a user job that an api
+// pipeline would admit runs inside every dispatched agent pipeline with the
+// protected credentials. As for source=pipeline, only the agent template
+// include is allowed there.
+//
 // The same check runs for source=schedule (#8508): the managed polling
 // schedules move to the trigger-only account once dispatch activation is
 // recorded, so a job that a scheduled pipeline would admit runs as that
@@ -73,16 +83,19 @@ const triggerExtraWorkRemedy = "; add rules to it that reject $CI_PIPELINE_SOURC
 // which the Fullsend wrapper admits for exactly source=schedule, is allowed
 // there.
 //
-// agentChild selects whether the source=pipeline and source=schedule checks
-// also run. It is set for the trigger-dispatch activation gate, which is what
-// makes agent child pipelines reachable and moves schedule ownership; the
-// webhook fast path alone does neither, so a job that only a source=pipeline
-// or source=schedule pipeline would run does not defer it.
+// agentChild selects whether the source=pipeline, source=api and
+// source=schedule checks also run. It is set for the trigger-dispatch
+// activation gate, which is what makes agent child pipelines reachable and
+// moves schedule ownership, and for the install-time scan that runs when the
+// trigger account defers (#9708), which is where a polling-only project's
+// source=api finding is reported. The webhook fast path alone does none of
+// this, so a job that only a source=pipeline, source=api or source=schedule
+// pipeline would run does not defer it.
 //
 // Each source is evaluated independently and every source's problem is
 // returned (#9708), so a source=trigger finding does not hide the
-// source=pipeline or source=schedule finding for the same file. A problem that
-// reads the same for several sources is reported once.
+// source=pipeline, source=api or source=schedule finding for the same file. A
+// problem that reads the same for several sources is reported once.
 func triggerExtraWorkProblems(content []byte, file, defaultBranch string, agentChild bool, allowInclude func(*yaml.Node) bool, allowJob func(string) bool, sharedKey func(string) bool) []string {
 	var problems []string
 	add := func(problem string) {
@@ -98,6 +111,7 @@ func triggerExtraWorkProblems(content []byte, file, defaultBranch string, agentC
 		return (allowInclude != nil && allowInclude(n)) || namesAgentInclude(n)
 	}
 	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "pipeline", pipelineInclude, allowJob, nil, sharedKey))
+	add(triggerExtraWorkProblemForSource(content, file, defaultBranch, "api", pipelineInclude, allowJob, nil, sharedKey))
 	scheduleInclude := func(n *yaml.Node) bool {
 		return (allowInclude != nil && allowInclude(n)) || namesPollInclude(n)
 	}
@@ -185,6 +199,9 @@ func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, sourc
 	case "pipeline":
 		kind, alongside = "agent child pipelines (source=pipeline)", "an agent child pipeline (source=pipeline) would run alongside the agent job"
 		remedy = "; add rules to it that reject $CI_PIPELINE_SOURCE == \"pipeline\" pipelines (Fullsend does not edit user-owned jobs)"
+	case "api":
+		kind, alongside = "API-dispatched agent pipelines (source=api)", "an API-dispatched agent pipeline (source=api) would run alongside the agent job"
+		remedy = "; add rules to it that reject $CI_PIPELINE_SOURCE == \"api\" pipelines (Fullsend does not edit user-owned jobs)"
 	case "schedule":
 		kind, alongside = "scheduled pipelines (source=schedule)", "a scheduled pipeline (source=schedule) would run alongside the poll job as the trigger-only account"
 		remedy = "; add rules to it that reject $CI_PIPELINE_SOURCE == \"schedule\" pipelines (Fullsend does not edit user-owned jobs)"
@@ -211,15 +228,6 @@ func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, sourc
 	if source == "schedule" {
 		overrideEnv["CI_PIPELINE_SCHEDULE_DESCRIPTION"] = nil
 	}
-	if problem := triggerVariableOverrideProblem(root, overrideEnv, allowJobRaw); problem != "" {
-		return file + ": " + problem
-	}
-	unevaluable := func(what string) string {
-		return fmt.Sprintf("%s has %s that cannot be evaluated, so its exclusion from %s cannot be established%s", file, what, kind, remedy)
-	}
-	admitted := func(what string) string {
-		return fmt.Sprintf("%s has %s that %s%s", file, what, alongside, remedy)
-	}
 	// rulesExclude reports whether rules reject or never match a trigger
 	// pipeline. evaluable is false when that cannot be established.
 	rulesExclude := func(rules *yaml.Node) (isExcluded, evaluable bool) {
@@ -243,6 +251,30 @@ func triggerExtraWorkProblemForSource(content []byte, file, defaultBranch, sourc
 		return rulesExclude(rules)
 	}
 	scope := newCITemplateScope(root, sharedKey)
+	// A job's own variables: apply only to that job (#10625), so in a job
+	// this source's pipelines never run they cannot reach the Fullsend jobs
+	// or their checkout. Only overrides of the variables the exclusion was
+	// evaluated with are still reported there.
+	jobExcluded := func(adm jobAdmission) bool {
+		if isExcluded, evaluable := rulesExclude(adm.rules); evaluable && isExcluded {
+			return true
+		}
+		if adm.rules == nil && adm.when != nil {
+			w, lit := isLiteralScalarValue(adm.when)
+			return lit && w == "never"
+		}
+		return false
+	}
+	scoped := excludedJobVariables(root, scope, jobExcluded, allowJob, allowJobRaw, sharedKey)
+	if problem := triggerVariableOverrideProblemScoped(root, overrideEnv, allowJobRaw, scoped, env); problem != "" {
+		return file + ": " + problem
+	}
+	unevaluable := func(what string) string {
+		return fmt.Sprintf("%s has %s that cannot be evaluated, so its exclusion from %s cannot be established%s", file, what, kind, remedy)
+	}
+	admitted := func(what string) string {
+		return fmt.Sprintf("%s has %s that %s%s", file, what, alongside, remedy)
+	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		name, ok := classifyTopLevelKey(root.Content[i])
 		if !ok {
@@ -572,14 +604,16 @@ func gitlabTriggerExtraWorkProblem(ctx context.Context, client forge.Client, own
 }
 
 // GitLabDispatchExtraWorkProblems is gitlabTriggerExtraWorkProblem plus the
-// source=pipeline and source=schedule checks (#8438, #8508): the
-// trigger-dispatch activation gate uses it so an unrelated user job cannot run
-// in an agent child or scheduled pipeline. It returns bare problem text (no
-// webhook fast-path prefix), one entry per problem, for the gate's reason list.
+// source=pipeline, source=api and source=schedule checks (#8438, #9727,
+// #8508): the trigger-dispatch activation gate uses it so an unrelated user
+// job cannot run in an agent child, API-dispatched agent or scheduled
+// pipeline. It returns bare problem text (no webhook fast-path prefix), one
+// entry per problem, for the gate's reason list.
 // Install also runs it when the trigger account defers and the gate is not
 // reached (#9708): the managed polling schedules keep running on the protected
 // default branch whatever the dispatch route, so the source=schedule findings
-// matter on the polling route too. repos status reports it for the same reason
+// matter on the polling route too, and that route dispatches the agent as
+// source=api pipelines (#9727). repos status reports it for the same reason
 // (DiagnoseGitLabUnrelatedCIWork). It only reads.
 func GitLabDispatchExtraWorkProblems(ctx context.Context, client forge.Client, owner, repo, defaultBranch string) ([]string, error) {
 	return gitlabExtraWorkProblems(ctx, client, owner, repo, defaultBranch, true)
@@ -602,10 +636,10 @@ func gitlabExtraWorkProblems(ctx context.Context, client forge.Client, owner, re
 	} else if !forge.IsNotFound(err) {
 		return nil, safeAPIError("reading "+fullsendDispatcherTemplatePath, err)
 	}
-	// The agent template is read once when the source=pipeline check runs: it
-	// is both scanned for unrelated work below and consulted here, because the
-	// agent job inherits global defaults unless it disables them, independently
-	// of the dispatcher's own inherit setting.
+	// The agent template is read once when the source=pipeline and source=api
+	// checks run: it is both scanned for unrelated work below and consulted
+	// here, because the agent job inherits global defaults unless it disables
+	// them, independently of the dispatcher's own inherit setting.
 	var agentContent []byte
 	if agentChild {
 		content, err := client.GetFileContent(ctx, owner, repo, fullsendAgentTemplatePath)
@@ -692,11 +726,14 @@ func gitlabExtraWorkProblems(ctx context.Context, client forge.Client, owner, re
 	// include or job and no execution surface outside run-agent-job.sh's
 	// checks: the agent include is admitted by name in the files above, so a
 	// job or include committed here would otherwise run in the agent child
-	// pipeline with the protected agent credentials unguarded (#8438).
+	// pipeline with the protected agent credentials unguarded (#8438). The
+	// wrapper admits the same include for source=api agent pipelines, so the
+	// template is scanned for that source too (#9727).
 	if agentContent != nil {
 		agentFile := "the committed " + fullsendAgentTemplatePath
 		allowAgentJob := func(n string) bool { return n == fullsendAgentJobName }
 		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "pipeline", nil, nil, allowAgentJob, sharedKey))
+		add(triggerExtraWorkProblemForSource(agentContent, agentFile, defaultBranch, "api", nil, nil, allowAgentJob, sharedKey))
 		add(triggerAgentExecProblem(agentContent, agentFile))
 		// Only the agent job's own inherit setting governs the agent template's
 		// global defaults; the dispatcher is not part of the agent child pipeline.
@@ -822,14 +859,26 @@ func gitlabDispatcherTemplateProblem(template []byte, defaultBranch string) stri
 
 // Reject overrides wherever they occur, including workflow rules and hidden
 // templates. Their applicability cannot safely be inferred using the very
-// predefined variables they can replace. allowKeyRaw, when set, tolerates a
+// predefined variables they can replace. The one exception is the own
+// variables: of a job the scanned source never runs (see
+// triggerVariableOverrideProblemScoped). allowKeyRaw, when set, tolerates a
 // specific interpolated key (the agent job name) whose subtree is still
 // walked; any other interpolated key is still unverifiable.
 func triggerVariableOverrideProblem(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool) string {
-	return triggerVariableOverrideProblemSeen(node, env, allowKeyRaw, map[*yaml.Node]bool{})
+	return triggerVariableOverrideProblemScoped(node, env, allowKeyRaw, nil, nil)
 }
 
-func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, seen map[*yaml.Node]bool) string {
+// triggerVariableOverrideProblemScoped is triggerVariableOverrideProblem with
+// one exception (#10625): in a variables: mapping listed in jobScoped, only
+// the keys of jobEnv are reported, and the keys of env otherwise pass.
+// excludedJobVariables lists there the own variables: of jobs the scanned
+// pipeline source never runs; jobEnv is the environment their exclusion was
+// evaluated with, which an override in the job could change.
+func triggerVariableOverrideProblemScoped(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, jobScoped map[*yaml.Node]bool, jobEnv map[string]*string) string {
+	return triggerVariableOverrideProblemSeen(node, env, allowKeyRaw, jobScoped, jobEnv, map[*yaml.Node]bool{})
+}
+
+func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string, allowKeyRaw func(string) bool, jobScoped map[*yaml.Node]bool, jobEnv map[string]*string, seen map[*yaml.Node]bool) string {
 	if node == nil {
 		return ""
 	}
@@ -838,7 +887,7 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 	}
 	seen[node] = true
 	if node.Kind == yaml.AliasNode {
-		return triggerVariableOverrideProblemSeen(node.Alias, env, allowKeyRaw, seen)
+		return triggerVariableOverrideProblemSeen(node.Alias, env, allowKeyRaw, jobScoped, jobEnv, seen)
 	}
 	if node.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(node.Content); i += 2 {
@@ -861,12 +910,16 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 				if vars.Kind != yaml.MappingNode {
 					return fmt.Sprintf("variable overrides cannot be verified (variables: at line %d is not a mapping)", vars.Line)
 				}
+				reservedEnv := env
+				if jobScoped[vars] {
+					reservedEnv = jobEnv
+				}
 				for j := 0; j+1 < len(vars.Content); j += 2 {
 					key, keyOK := classifyTopLevelKey(vars.Content[j])
 					if !keyOK || hasInterpolationSyntax(key) {
 						return "variable names cannot be verified, so predefined-variable overrides cannot be ruled out"
 					}
-					if _, reserved := env[key]; reserved || key == "<<" {
+					if _, reserved := reservedEnv[key]; reserved || key == "<<" {
 						return "predefined-variable override prevents trigger isolation: " + key
 					}
 				}
@@ -874,11 +927,106 @@ func triggerVariableOverrideProblemSeen(node *yaml.Node, env map[string]*string,
 		}
 	}
 	for _, child := range node.Content {
-		if problem := triggerVariableOverrideProblemSeen(child, env, allowKeyRaw, seen); problem != "" {
+		if problem := triggerVariableOverrideProblemSeen(child, env, allowKeyRaw, jobScoped, jobEnv, seen); problem != "" {
 			return problem
 		}
 	}
 	return ""
+}
+
+// excludedJobVariables returns the variables: mappings of the top-level jobs
+// in root that excluded reports the scanned pipeline source never runs
+// (#10625). A job's own variables: apply only to that job, so an override
+// there cannot reach the Fullsend jobs or their checkout. Only a mapping that
+// no other job can inherit is returned, so the scan stays closed where it
+// cannot tell:
+//
+//   - hidden templates (.name) are never returned, whoever extends them;
+//   - a job that another entry names in extends: or a !reference tag, a job
+//     another loaded file also defines (GitLab merges the definitions), and
+//     an allowed Fullsend job are skipped;
+//   - a job or variables: mapping that is anchored or aliased is skipped,
+//     because a merge key or alias elsewhere could reuse it;
+//   - a job whose effective rules cannot be resolved or evaluated is skipped.
+//
+// If any extends: value or !reference path in the document is not literal,
+// nothing is returned. A job's rules:variables are not returned either.
+func excludedJobVariables(root *yaml.Node, scope ciTemplateScope, excluded func(jobAdmission) bool, allowJob, allowJobRaw, sharedKey func(string) bool) map[*yaml.Node]bool {
+	inherited := map[string]bool{}
+	if !collectInheritedNames(root, inherited, map[*yaml.Node]bool{}) {
+		return nil
+	}
+	scoped := map[*yaml.Node]bool{}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		name, ok := classifyTopLevelKey(root.Content[i])
+		if !ok || name == "" || hasInterpolationSyntax(name) || name == "<<" || name == "spec" || name[0] == '.' || nonJobTopLevelKeys[name] {
+			continue
+		}
+		if inherited[name] ||
+			(allowJob != nil && allowJob(name)) ||
+			(allowJobRaw != nil && allowJobRaw(name)) ||
+			(sharedKey != nil && sharedKey(name)) {
+			continue
+		}
+		job := root.Content[i+1]
+		if job.Kind != yaml.MappingNode || job.Anchor != "" || hasNonCoreTag(job) {
+			continue
+		}
+		vars := findMappingValue(job, "variables")
+		if vars == nil || vars.Kind != yaml.MappingNode || vars.Anchor != "" || hasNonCoreTag(vars) {
+			continue
+		}
+		adm, why := effectiveJobAdmission(job, scope)
+		if why != "" || !excluded(adm) {
+			continue
+		}
+		scoped[vars] = true
+	}
+	return scoped
+}
+
+// collectInheritedNames adds to names every extends: target and the first key
+// of every !reference path anywhere under node. It returns false when one of
+// them is not literal, so the names other entries inherit from cannot be
+// listed.
+func collectInheritedNames(node *yaml.Node, names map[string]bool, seen map[*yaml.Node]bool) bool {
+	if node == nil || seen[node] {
+		return true
+	}
+	seen[node] = true
+	if node.Kind == yaml.AliasNode {
+		return collectInheritedNames(node.Alias, names, seen)
+	}
+	if node.Tag == "!reference" {
+		if node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
+			return false
+		}
+		target, ok := isLiteralScalarValue(node.Content[0])
+		if !ok {
+			return false
+		}
+		names[target] = true
+	}
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			if key, ok := classifyTopLevelKey(node.Content[i]); !ok || key != "extends" {
+				continue
+			}
+			targets, ok := extendsNames(node.Content[i+1])
+			if !ok {
+				return false
+			}
+			for _, target := range targets {
+				names[target] = true
+			}
+		}
+	}
+	for _, child := range node.Content {
+		if !collectInheritedNames(child, names, seen) {
+			return false
+		}
+	}
+	return true
 }
 
 // duplicateMappingKeyProblem reports a mapping key that occurs twice in the

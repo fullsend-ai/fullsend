@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	reusableJiraPollWorkflowPath = ".github/workflows/reusable-poll-jira.yml"
-	reusableDispatchWorkflowPath = ".github/workflows/reusable-dispatch.yml"
+	reusableJiraPollWorkflowPath       = ".github/workflows/reusable-poll-jira.yml"
+	reusableJiraDirectPollWorkflowPath = ".github/workflows/" + scaffold.JiraPollDirectWorkflow
+	reusableDispatchWorkflowPath       = ".github/workflows/reusable-dispatch.yml"
 )
 
 // githubJiraPollReconciler manages the GitHub Jira poll resource (#9109):
@@ -33,10 +34,12 @@ type githubJiraPollReconciler struct{}
 // checkGitHubJiraPollWorkflow verifies that the upstream ref the managed
 // caller will use contains its reusable poll workflow. It runs before
 // credential or scaffold writes. A user-owned caller is left to its owner
-// and does not depend on this workflow.
-func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg ConvergeConfig, refResolver *RefResolver) error {
+// and does not depend on this workflow. direct reports that the pin has
+// the direct poll workflow and that its read-only workflow can check a
+// record (#9746). Older pins keep the dispatch matrix.
+func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg ConvergeConfig, refResolver *RefResolver) (direct bool, err error) {
 	if !d.jira.enabled || d.resolved.Forge != ForgeGitHub {
-		return nil
+		return false, nil
 	}
 
 	resolved := d.resolved
@@ -46,24 +49,24 @@ func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg C
 		Repo:   resolved.Repo,
 	})
 	if err != nil {
-		return fmt.Errorf("%s/%s: checking the managed Jira poll caller before install: %w",
+		return false, fmt.Errorf("%s/%s: checking the managed Jira poll caller before install: %w",
 			resolved.Owner, resolved.Repo, err)
 	}
 	if exists && !scaffold.IsManagedJiraPollCaller(caller) {
 		// The user-owned caller is never rewritten, so an OAuth install
 		// would strand it on the token credentials it is about to remove.
 		if !jiraUsesOAuth(d.jira, cfg) {
-			return nil
+			return false, nil
 		}
 		uses, forwards := userJiraCallerOAuthUses(caller)
 		if !forwards {
-			return fmt.Errorf("%s/%s: %s is not managed by fullsend and does not forward the %s secrets required for Jira OAuth credentials; migrate it to pass them (or remove it to let repos install manage it) before switching to OAuth (existing Jira credentials were left unchanged)",
+			return false, fmt.Errorf("%s/%s: %s is not managed by fullsend and does not forward the %s secrets required for Jira OAuth credentials; migrate it to pass them (or remove it to let repos install manage it) before switching to OAuth (existing Jira credentials were left unchanged)",
 				resolved.Owner, resolved.Repo, scaffold.JiraPollCallerPath, strings.Join(jiraOAuthSecrets, "/"))
 		}
 		// Forwarding the secrets does not prove the reusable workflows the
 		// caller actually pins declare them; check each before credentials
 		// are replaced.
-		return requireUserJiraCallerWorkflowsOAuth(ctx, resolved, refResolver, uses)
+		return false, requireUserJiraCallerWorkflowsOAuth(ctx, resolved, refResolver, uses)
 	}
 
 	target := resolveTargetRef(ctx, resolved.FullsendRef, cfg.UpstreamRef, cfg.UpstreamTag, refResolver)
@@ -76,62 +79,134 @@ func checkGitHubJiraPollWorkflow(ctx context.Context, d convergeDiscovery, cfg C
 	}
 	if refResolver == nil {
 		if target.manifestRef != "" {
-			return fmt.Errorf("%s/%s: cannot verify pinned fullsend_ref %q contains %s without an upstream GitHub client; use a ref that includes the Jira poll workflow",
+			return false, fmt.Errorf("%s/%s: cannot verify pinned fullsend_ref %q contains %s without an upstream GitHub client; use a ref that includes the Jira poll workflow",
 				resolved.Owner, resolved.Repo, target.manifestRef, reusableJiraPollWorkflowPath)
 		}
-		return nil
+		return false, nil
 	}
 
 	pollWorkflow, err := refResolver.getFileAtRef(ctx, reusableJiraPollWorkflowPath, ref)
 	if err != nil {
 		if forge.IsNotFound(err) {
-			return fmt.Errorf("%s/%s: %s %s does not include %s required by Jira polling; upgrade fullsend_ref to a ref that includes it (existing Jira credentials were left unchanged)",
+			return false, fmt.Errorf("%s/%s: %s %s does not include %s required by Jira polling; upgrade fullsend_ref to a ref that includes it (existing Jira credentials were left unchanged)",
 				resolved.Owner, resolved.Repo, source, ref, reusableJiraPollWorkflowPath)
 		}
-		return fmt.Errorf("%s/%s: checking %s at %s %s before install: %w",
+		return false, fmt.Errorf("%s/%s: checking %s at %s %s before install: %w",
 			resolved.Owner, resolved.Repo, reusableJiraPollWorkflowPath, source, ref, err)
 	}
+	// A direct caller needs a record checker and a separate poll workflow
+	// with actions: write. Only look for that workflow at pins with a checker.
+	var wf workflowYAML
+	var directWorkflow []byte
+	if yaml.Unmarshal(pollWorkflow, &wf) == nil && wf.workflowCallHasInputs("record", "signature") {
+		var directErr error
+		directWorkflow, directErr = refResolver.getFileAtRef(ctx, reusableJiraDirectPollWorkflowPath, ref)
+		if directErr != nil && !forge.IsNotFound(directErr) {
+			return false, fmt.Errorf("%s/%s: checking %s at %s %s before install: %w",
+				resolved.Owner, resolved.Repo, reusableJiraDirectPollWorkflowPath, source, ref, directErr)
+		}
+		direct = directErr == nil
+	}
 	if !jiraUsesOAuth(d.jira, cfg) {
-		return nil
+		return direct, nil
 	}
 
 	// OAuth installs write the client credentials and the managed caller
 	// forwards them by name. A workflow that does not declare them rejects
-	// the caller, so verify both reusable workflows before any write.
+	// the caller, so verify the reusable workflows before any write.
 	if err := requireJiraOAuthSecrets(resolved, source, ref, reusableJiraPollWorkflowPath, pollWorkflow); err != nil {
-		return err
+		return false, err
+	}
+	if direct {
+		if err := requireJiraOAuthSecrets(resolved, source, ref, reusableJiraDirectPollWorkflowPath, directWorkflow); err != nil {
+			return false, err
+		}
 	}
 	dispatchWorkflow, err := refResolver.getFileAtRef(ctx, reusableDispatchWorkflowPath, ref)
 	if err != nil {
 		if forge.IsNotFound(err) {
-			return fmt.Errorf("%s/%s: %s %s does not include %s; upgrade fullsend_ref to a ref that supports Jira OAuth credentials (existing Jira credentials were left unchanged)",
+			return false, fmt.Errorf("%s/%s: %s %s does not include %s; upgrade fullsend_ref to a ref that supports Jira OAuth credentials (existing Jira credentials were left unchanged)",
 				resolved.Owner, resolved.Repo, source, ref, reusableDispatchWorkflowPath)
 		}
-		return fmt.Errorf("%s/%s: checking %s at %s %s before install: %w",
+		return false, fmt.Errorf("%s/%s: checking %s at %s %s before install: %w",
 			resolved.Owner, resolved.Repo, reusableDispatchWorkflowPath, source, ref, err)
 	}
-	return requireJiraOAuthSecrets(resolved, source, ref, reusableDispatchWorkflowPath, dispatchWorkflow)
+	return direct, requireJiraOAuthSecrets(resolved, source, ref, reusableDispatchWorkflowPath, dispatchWorkflow)
+}
+
+// workflowCallHasInputs reports whether the workflow's workflow_call trigger
+// declares all the named inputs.
+func (w workflowYAML) workflowCallHasInputs(names ...string) bool {
+	if w.On.Kind != yaml.MappingNode {
+		return false
+	}
+	var on struct {
+		WorkflowCall struct {
+			Inputs map[string]yaml.Node `yaml:"inputs"`
+		} `yaml:"workflow_call"`
+	}
+	if err := w.On.Decode(&on); err != nil {
+		return false
+	}
+	for _, name := range names {
+		if _, ok := on.WorkflowCall.Inputs[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// usesJiraPollWorkflow recognizes both Jira poll entry points in a caller.
+func usesJiraPollWorkflow(uses string) bool {
+	path, _, _ := strings.Cut(uses, "@")
+	return strings.HasSuffix(path, "/reusable-poll-jira.yml") || strings.HasSuffix(path, "/"+scaffold.JiraPollDirectWorkflow)
+}
+
+type jiraCallerWorkflow struct {
+	Jobs map[string]jiraCallerJob `yaml:"jobs"`
+}
+
+type jiraCallerJob struct {
+	Uses    string    `yaml:"uses"`
+	If      string    `yaml:"if"`
+	With    yaml.Node `yaml:"with"`
+	Secrets yaml.Node `yaml:"secrets"`
+}
+
+// checksJiraRecord recognizes the managed caller's check job when copied into
+// a user-owned caller. Its guard and input must refer to the same record so
+// the called workflow cannot fall back to polling Jira with no credentials.
+func (j jiraCallerJob) checksJiraRecord() bool {
+	path, _, _ := strings.Cut(j.Uses, "@")
+	if !strings.HasSuffix(path, "/"+reusableJiraPollWorkflowPath) ||
+		strings.TrimSpace(j.If) != "${{ inputs.record != '' }}" ||
+		j.Secrets.Kind != yaml.MappingNode || len(j.Secrets.Content) != 2 ||
+		j.Secrets.Content[0].Value != forge.SecretDispatch {
+		return false
+	}
+	var with struct {
+		Record string `yaml:"record"`
+	}
+	return j.With.Kind == yaml.MappingNode && j.With.Decode(&with) == nil &&
+		strings.TrimSpace(with.Record) == "${{ inputs.record }}"
 }
 
 // userJiraCallerOAuthUses returns the sorted, de-duplicated `uses` references
-// of a user-owned Jira poll caller's jobs that call Fullsend's reusable poll or
-// dispatch workflow, and reports whether every such job hands the OAuth client
-// credentials to it: the job inherits all secrets or names both. A caller that
-// does not parse, or has no such job, cannot be verified and reports false.
+// of a user-owned caller's Jira poll and dispatch jobs. It reports whether
+// every such job inherits secrets or names both OAuth credentials. A job that
+// only verifies a dispatch record uses the signing key instead.
 func userJiraCallerOAuthUses(caller []byte) ([]string, bool) {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses    string    `yaml:"uses"`
-			Secrets yaml.Node `yaml:"secrets"`
-		} `yaml:"jobs"`
-	}
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil, false
 	}
 	seen := map[string]bool{}
 	var uses []string
 	for _, job := range wf.Jobs {
-		if !strings.Contains(job.Uses, "reusable-poll-jira.yml") && !strings.Contains(job.Uses, "reusable-dispatch.yml") {
+		if !usesJiraPollWorkflow(job.Uses) && !strings.Contains(job.Uses, "reusable-dispatch.yml") {
+			continue
+		}
+		if job.checksJiraRecord() {
 			continue
 		}
 		if !jiraJobForwardsOAuth(job.Secrets) {
@@ -189,7 +264,7 @@ func readUserJiraCallerWorkflow(ctx context.Context, resolved ResolvedConfig, re
 }
 
 // checkUserJiraCallerAuthorizationEnv fails when a user-owned Jira poll caller
-// calls a reusable-poll-jira.yml that predates groups_from and accounts_from.
+// calls a reusable Jira poll workflow that predates groups_from and accounts_from.
 // That workflow installs the CLI at its own ref, and an older CLI cannot load
 // the config, so every poll would fail. A vendored install runs its own
 // binary there, so it is not checked. Neither is a reference that cannot be
@@ -229,20 +304,16 @@ func checkUserJiraCallerAuthorizationEnv(ctx context.Context, d convergeDiscover
 }
 
 // userJiraCallerPollUses returns the sorted, de-duplicated `uses` references
-// of a user-owned caller's jobs that call the reusable Jira poll workflow. A
-// caller that does not parse returns none.
+// of a user-owned caller's jobs that poll Jira. Record checks do not load the
+// authorization lists. A caller that does not parse returns none.
 func userJiraCallerPollUses(caller []byte) []string {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses string `yaml:"uses"`
-		} `yaml:"jobs"`
-	}
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil
 	}
 	var uses []string
 	for _, job := range wf.Jobs {
-		if strings.Contains(job.Uses, "reusable-poll-jira.yml") && !slices.Contains(uses, job.Uses) {
+		if usesJiraPollWorkflow(job.Uses) && !job.checksJiraRecord() && !slices.Contains(uses, job.Uses) {
 			uses = append(uses, job.Uses)
 		}
 	}
@@ -315,17 +386,12 @@ func jiraJobUnforwarded(secrets yaml.Node, names []string) []string {
 // or does not parse, returns none: only its owner knows what its
 // environment sets.
 func userJiraCallerUnforwarded(caller []byte, names []string) (missing []string, calls bool) {
-	var wf struct {
-		Jobs map[string]struct {
-			Uses    string    `yaml:"uses"`
-			Secrets yaml.Node `yaml:"secrets"`
-		} `yaml:"jobs"`
-	}
+	var wf jiraCallerWorkflow
 	if err := yaml.Unmarshal(caller, &wf); err != nil {
 		return nil, false
 	}
 	for _, job := range wf.Jobs {
-		if !strings.Contains(job.Uses, "reusable-poll-jira.yml") {
+		if !usesJiraPollWorkflow(job.Uses) || job.checksJiraRecord() {
 			continue
 		}
 		calls = true
@@ -352,7 +418,11 @@ func requireJiraOAuthSecrets(resolved ResolvedConfig, source, ref, workflowPath 
 // Ensure makes the managed caller present and current.
 func (githubJiraPollReconciler) Ensure(ctx context.Context, req jiraPollRequest) ([]ComponentAction, error) {
 	forwarded, unforwarded := splitJiraAuthorizationEnv(req.AuthorizationEnv)
-	want, err := scaffold.RenderJiraPollCaller(req.Render, req.EmailConfigured, req.OAuthConfigured, forwarded)
+	mode := scaffold.JiraPollMatrix
+	if req.DirectDispatch {
+		mode = scaffold.JiraPollDirect
+	}
+	want, err := scaffold.RenderJiraPollCaller(req.Render, req.EmailConfigured, req.OAuthConfigured, forwarded, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -365,11 +435,11 @@ func (githubJiraPollReconciler) Ensure(ctx context.Context, req jiraPollRequest)
 		// the poll workflow accepts only the fixed names.
 		missing, calls := userJiraCallerUnforwarded(have, forwarded)
 		if len(missing) > 0 && req.Warn != nil {
-			req.Warn(fmt.Sprintf("authorization: jira groups_from/accounts_from reads %s, which %s does not pass to reusable-poll-jira.yml; add it to that job's secrets, or that list grants no one",
+			req.Warn(fmt.Sprintf("authorization: jira groups_from/accounts_from reads %s, which %s does not pass to the reusable Jira poll workflow; add it to that job's secrets, or that list grants no one",
 				strings.Join(missing, ", "), scaffold.JiraPollCallerPath))
 		}
 		if calls && len(unforwarded) > 0 && req.Warn != nil {
-			req.Warn(fmt.Sprintf("authorization: jira groups_from/accounts_from reads %s, which reusable-poll-jira.yml does not pass to the poller; rename it to one of %s, or run the poller in your own job",
+			req.Warn(fmt.Sprintf("authorization: jira groups_from/accounts_from reads %s, which the reusable Jira poll workflow does not pass to the poller; rename it to one of %s, or run the poller in your own job",
 				strings.Join(unforwarded, ", "), strings.Join(scaffold.JiraAuthorizationSecrets, ", ")))
 		}
 		return []ComponentAction{{
