@@ -119,6 +119,10 @@ func TestFoldBody(t *testing.T) {
 			testMarker + "\n<!-- open",
 			testMarker + "\n" + open + "<!-- open\n\n</details>\n",
 		},
+		"an indented first line keeps its indentation": {
+			testMarker + "\n\n    code\n\nText.\n",
+			testMarker + "\n\n" + open + "    code\n\nText.\n\n</details>\n",
+		},
 		"marker only": {
 			testMarker,
 			testMarker + "\n" + open + "\n\n</details>\n",

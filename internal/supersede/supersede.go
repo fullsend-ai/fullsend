@@ -115,9 +115,11 @@ func foldBody(body, newestURL string) string {
 	if newestURL != "" {
 		newer = `<a href="` + html.EscapeString(newestURL) + `">` + newer + `</a>`
 	}
-	// The blank lines around text keep it rendered as Markdown.
+	// The blank lines around text keep it rendered as Markdown. Leading
+	// blank lines are already in markers, so trimming only the end keeps
+	// the indentation of an indented code block on the first line.
 	return markers + foldedMarker + "\n<details>\n<summary>Superseded by " + newer + "</summary>\n\n" +
-		strings.TrimSpace(text) + "\n\n</details>\n"
+		strings.TrimRight(text, " \t\r\n") + "\n\n</details>\n"
 }
 
 // isFolded reports whether foldBody produced body. Only the leading marker
