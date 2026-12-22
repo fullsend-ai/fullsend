@@ -701,7 +701,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
-	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before install's first write, a repository whose default branch no active ruleset protects with a required code owner review, at least one approving review and dismissal of stale approvals, that declares no code_owners, or whose default branch carries no current fullsend managed code owners entries (ADR 0101 privileged apply; GitHub only; the GitLab trigger-account recovery of an interrupted bootstrap still runs first)")
+	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before install's first write, a repository whose default branch rulesets the caller cannot bypass do not together protect with a required code owner review, at least one approving review, dismissal of stale approvals and approval of the most recent push, or whose default branch carries no current fullsend managed code owners entries; a repository out of scope for the check — one that declares no code_owners or lives on a forge without rulesets — is skipped with a report line instead of failing the run (ADR 0101 privileged apply; GitHub only; the GitLab trigger-account recovery of an interrupted bootstrap still runs first)")
 	cmd.Flags().BoolVar(&opts.reactivateSchedules, "reactivate-schedules", false, "reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted)")
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
@@ -1061,17 +1061,19 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	}
 
 	// ADR 0101: with --require-manifest-protection, refuse every selected
-	// repository whose default branch no active ruleset protects before
-	// install plans any manifest edit or writes to the forge. The preflight
-	// runs after the trigger-account recovery above, which still repairs an
+	// repository the manifest protection check covers, before install
+	// plans any manifest edit or writes to the forge. The preflight runs
+	// after the trigger-account recovery above, which still repairs an
 	// interrupted GitLab bootstrap first (#8437), and before every later
-	// preflight, the manifest write-back and the GitLab schedule repair, so
-	// a refused repository sees no write at all. A refused repository is
+	// preflight, the manifest write-back and the GitLab schedule repair,
+	// so a refused repository sees no write at all. A refused repository is
 	// skipped and reported as failed, like adoption, so the other repos
-	// still converge.
+	// still converge. A repository the check does not cover — a forge
+	// without rulesets, or an entry that declares no code_owners — is
+	// skipped and reported without failing the run.
 	protectionRefused := make(map[string]bool)
 	if opts.requireManifestProtection {
-		refused, err := repos.PreflightManifestProtection(ctx, manifest, preflightClients, opts.repoFilter)
+		refused, outOfScope, err := repos.PreflightManifestProtection(ctx, manifest, preflightClients, opts.repoFilter)
 		if err != nil {
 			return fmt.Errorf("manifest protection preflight: %w", err)
 		}
@@ -1093,6 +1095,20 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			}
 			adoptionSkip = append(adoptionSkip, name)
 			skippedRepos = append(skippedRepos, r)
+		}
+		for _, r := range outOfScope {
+			name := r.Owner + "/" + r.Repo
+			printer.StepFail(fmt.Sprintf("[%s] skipped: out of scope for manifest protection: %v", name, r.Error))
+			protectionRefused[name] = true
+			if alreadySkipped[name] {
+				// Already excluded and counted as failed by an earlier
+				// stage.
+				continue
+			}
+			adoptionSkip = append(adoptionSkip, name)
+			if report != nil {
+				report.noteSkipped(r)
+			}
 		}
 	}
 

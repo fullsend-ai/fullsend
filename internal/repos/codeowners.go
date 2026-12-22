@@ -322,15 +322,18 @@ func checkResolvedManifestProtection(ctx context.Context, resolved ResolvedConfi
 // PreflightManifestProtection checks every selected repository's manifest
 // protection (ADR 0101) before install plans a manifest edit or writes to
 // the forge. It runs the same check convergence runs per repository, so a
-// refusal names the same prerequisites. A refused repository is returned
-// as a ConvergeResult whose Error is the refusal; a client configuration
-// error fails the run.
-func PreflightManifestProtection(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter []string) ([]ConvergeResult, error) {
+// refusal names the same prerequisites. A repository the check does not
+// cover — a forge without rulesets, or an entry that declares no
+// code_owners — is returned in skipped: install skips and reports it
+// without failing the run. Every other refusal is returned in refused; a
+// client configuration error fails the run.
+func PreflightManifestProtection(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter []string) ([]ConvergeResult, []ConvergeResult, error) {
 	selected, err := selectManifestRepos(ctx, m, clients, filter)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var refused []ConvergeResult
+	var skipped []ConvergeResult
 	var errs []error
 	for _, rr := range selected {
 		resolved := m.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
@@ -343,10 +346,15 @@ func PreflightManifestProtection(ctx context.Context, m *Manifest, clients Forge
 		resolved.ForgeConfig = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
 		p := checkResolvedManifestProtection(ctx, resolved)
 		if !p.Satisfied() {
-			refused = append(refused, ConvergeResult{Owner: rr.Owner, Repo: rr.Repo, Error: RequireManifestProtection(name, p)})
+			r := ConvergeResult{Owner: rr.Owner, Repo: rr.Repo, Error: RequireManifestProtection(name, p)}
+			if p.OutOfScope() {
+				skipped = append(skipped, r)
+			} else {
+				refused = append(refused, r)
+			}
 		}
 	}
-	return refused, errors.Join(errs...)
+	return refused, skipped, errors.Join(errs...)
 }
 
 // ManifestProtection is the result of CheckManifestProtection.
@@ -357,9 +365,10 @@ type ManifestProtection struct {
 	Reason    string
 	// CodeOwnersDeclared reports whether repos.yaml declares code_owners.
 	CodeOwnersDeclared bool
-	// Ruleset is the ruleset that satisfies the requirement; nil when
-	// none does.
-	Ruleset *forge.BranchRuleset
+	// Rulesets are the active rulesets the caller cannot bypass that
+	// together satisfy the pull request prerequisites; empty when they
+	// do not.
+	Rulesets []*forge.BranchRuleset
 	// Problems lists each missing prerequisite, in words a reviewer can
 	// act on. Empty when Supported and every prerequisite holds.
 	Problems []string
@@ -370,13 +379,29 @@ func (p ManifestProtection) Satisfied() bool {
 	return p.Supported && len(p.Problems) == 0
 }
 
+// OutOfScope reports whether the manifest protection check does not cover
+// the repository: the forge has no ruleset check (ADR 0101 decides
+// privileged apply for GitHub only) or repos.yaml declares no code_owners,
+// so no code owner review can cover the manifest files. Install skips and
+// reports an out-of-scope repository instead of failing the run.
+func (p ManifestProtection) OutOfScope() bool {
+	return !p.Supported || !p.CodeOwnersDeclared
+}
+
 // Summary returns a one-line description of the result.
 func (p ManifestProtection) Summary() string {
 	switch {
 	case !p.Supported:
 		return "not checked: " + p.Reason
 	case len(p.Problems) == 0:
-		return fmt.Sprintf("ruleset %q (id %d) requires code owner review on the default branch", p.Ruleset.Name, p.Ruleset.ID)
+		labels := make([]string, len(p.Rulesets))
+		for i, rs := range p.Rulesets {
+			labels[i] = fmt.Sprintf("%q (id %d)", rs.Name, rs.ID)
+		}
+		if len(labels) == 1 {
+			return fmt.Sprintf("ruleset %s requires code owner review on the default branch", labels[0])
+		}
+		return fmt.Sprintf("rulesets %s together require code owner review on the default branch", strings.Join(labels, " and "))
 	default:
 		return strings.Join(p.Problems, "; ")
 	}
@@ -395,17 +420,21 @@ func RequireManifestProtection(repoFullName string, p ManifestProtection) error 
 	return fmt.Errorf("%w in %s: %s", ErrManifestUnprotected, repoFullName, p.Summary())
 }
 
-// CheckManifestProtection reports whether an active ruleset on the default
-// branch requires a pull request with a code owner review, at least one
-// approving review and dismissal of stale approvals, whether the calling
-// identity can bypass it, and whether the default branch's effective code
-// owners file already carries the managed entries for codeOwners (ADR
-// 0101). Classic branch protection needs the
+// CheckManifestProtection reports whether the active rulesets on the
+// default branch that the calling identity cannot bypass together require
+// a pull request with a code owner review, at least one approving review,
+// dismissal of stale approvals and approval of the most recent push, and
+// whether the default branch's effective code owners file already carries
+// the managed entries for codeOwners (ADR 0101). GitHub composes every
+// active ruleset that targets the branch, most restrictive winning, so the
+// prerequisites are evaluated once on the union of those rulesets; a
+// ruleset the caller can bypass contributes nothing, because the caller
+// could push around its rules. Classic branch protection needs the
 // Administration permission, which the installer levels do not have, so
 // a repository with only classic protection is reported as unprotected.
 //
 // A ruleset can only require a code owner's approval for paths that have
-// owners, so a qualifying ruleset is not met while the live code owners
+// owners, so the prerequisites are not met while the live code owners
 // file is missing, holds no fullsend managed entries, or names other
 // owners than codeOwners: a planned or unmerged update does not count.
 //
@@ -434,48 +463,56 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 	}
 
 	var bypassable []string
-	var weak []string
+	var contributing []*forge.BranchRuleset
+	var agg forge.PullRequestRule
 	for i := range rulesets {
-		rs := rulesets[i]
+		rs := &rulesets[i]
 		if rs.Enforcement != "active" || rs.PullRequest == nil {
 			continue
 		}
 		label := fmt.Sprintf("ruleset %q (id %d)", rs.Name, rs.ID)
-		var missing []string
-		if !rs.PullRequest.RequireCodeOwnerReview {
-			missing = append(missing, "code owner review")
-		}
-		if !rs.PullRequest.DismissStaleReviewsOnPush {
-			missing = append(missing, "dismissal of stale approvals")
-		}
-		if rs.PullRequest.RequiredApprovingReviewCount < 1 {
-			missing = append(missing, "at least one approving review")
-		}
-		if len(missing) > 0 {
-			weak = append(weak, fmt.Sprintf("%s does not require %s", label, strings.Join(missing, " or ")))
+		if rs.CurrentUserCanBypass != "never" {
+			// A ruleset the caller can bypass contributes nothing: the
+			// caller could push around its rules.
+			if rs.CurrentUserCanBypass == "" {
+				bypassable = append(bypassable, label+" does not say whether the caller can bypass it")
+			} else {
+				bypassable = append(bypassable, fmt.Sprintf("the caller can bypass %s (current_user_can_bypass: %s)", label, rs.CurrentUserCanBypass))
+			}
 			continue
 		}
-		switch rs.CurrentUserCanBypass {
-		case "never":
-			p.Ruleset = &rs
-		case "":
-			bypassable = append(bypassable, label+" does not say whether the caller can bypass it")
-		default:
-			bypassable = append(bypassable, fmt.Sprintf("the caller can bypass %s (current_user_can_bypass: %s)", label, rs.CurrentUserCanBypass))
-		}
-		if p.Ruleset != nil {
-			break
-		}
+		contributing = append(contributing, rs)
+		agg.RequiredApprovingReviewCount = max(agg.RequiredApprovingReviewCount, rs.PullRequest.RequiredApprovingReviewCount)
+		agg.RequireCodeOwnerReview = agg.RequireCodeOwnerReview || rs.PullRequest.RequireCodeOwnerReview
+		agg.DismissStaleReviewsOnPush = agg.DismissStaleReviewsOnPush || rs.PullRequest.DismissStaleReviewsOnPush
+		agg.RequireLastPushApproval = agg.RequireLastPushApproval || rs.PullRequest.RequireLastPushApproval
 	}
-	if p.Ruleset != nil {
-		checkLiveCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners, &p)
+	if len(contributing) > 0 {
+		var missing []string
+		if !agg.RequireCodeOwnerReview {
+			missing = append(missing, "code owner review")
+		}
+		if !agg.DismissStaleReviewsOnPush {
+			missing = append(missing, "dismissal of stale approvals")
+		}
+		if agg.RequiredApprovingReviewCount < 1 {
+			missing = append(missing, "at least one approving review")
+		}
+		if !agg.RequireLastPushApproval {
+			missing = append(missing, "approval of the most recent push")
+		}
+		if len(missing) == 0 {
+			p.Rulesets = contributing
+			checkLiveCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners, &p)
+			return p
+		}
+		p.Problems = append(p.Problems, fmt.Sprintf("the active rulesets on %s the caller cannot bypass do not together require %s", defaultBranch, strings.Join(missing, " or ")))
+		p.Problems = append(p.Problems, bypassable...)
 		return p
 	}
 	switch {
 	case len(bypassable) > 0:
 		p.Problems = append(p.Problems, bypassable...)
-	case len(weak) > 0:
-		p.Problems = append(p.Problems, weak...)
 	default:
 		p.Problems = append(p.Problems, fmt.Sprintf("no active ruleset on %s requires a pull request with code owner review; an admin must add one (classic branch protection is not checked)", defaultBranch))
 	}

@@ -216,14 +216,18 @@ defaults:
 // manifest is persisted or the forge is written to: the preflight runs
 // after the GitLab trigger-account recovery (#8437) but before every later
 // stage, the manifest write-back and the GitLab schedule repair, so a
-// refused repository — a GitHub repository without a protecting ruleset,
-// one without code_owners, or any GitLab repository (ADR 0101) — sees no
-// write at all and repos.yaml stays byte-identical.
+// refused repository — a GitHub repository whose rulesets do not together
+// protect the default branch — sees no write at all, fails the run, and
+// repos.yaml stays byte-identical. A repository the check does not cover —
+// one without code_owners, or any GitLab repository (ADR 0101) — is
+// likewise skipped before any write, but is reported as out of scope and
+// does not fail the run.
 func TestRunReposInstall_ManifestProtectionRefusalLeavesManifestByteIdentical(t *testing.T) {
 	scenarios := []struct {
 		name         string
 		manifestYAML string
 		gitlab       bool
+		wantFail     bool
 		want         string
 	}{
 		{
@@ -240,7 +244,8 @@ github:
       code_owners:
         - "@acme/admins"
 `,
-			want: "no active ruleset on main requires a pull request with code owner review",
+			wantFail: true,
+			want:     "no active ruleset on main requires a pull request with code owner review",
 		},
 		{
 			name: "github repository without code owners",
@@ -257,7 +262,7 @@ github:
 			want: "declares no code_owners",
 		},
 		{
-			name: "gitlab repository is refused for privileged apply",
+			name: "gitlab repository is skipped out of scope for privileged apply",
 			manifestYAML: `version: 1
 defaults:
   inference:
@@ -309,8 +314,12 @@ gitlab:
 			var err error
 			out := captureStdout(t, func() { err = runReposInstall(context.Background(), opts) })
 
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "repos failed")
+			if sc.wantFail {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "repos failed")
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Contains(t, out, sc.want)
 			// Compared without printing: a seed the refused run generated is
 			// never written, so none can be checked for first.
@@ -325,4 +334,63 @@ gitlab:
 			}
 		})
 	}
+}
+
+// With --require-manifest-protection, a manifest that mixes a protected
+// GitHub repository with an out-of-scope GitLab repository keeps the run
+// green: the GitLab repository is skipped and reported as out of scope
+// instead of failing the run, and the GitHub repository still converges.
+func TestRunReposInstall_ManifestProtectionOutOfScopeSkipKeepsRunGreen(t *testing.T) {
+	manifestYAML := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+      code_owners:
+        - "@acme/admins"
+gitlab:
+  url: https://gitlab.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: group/project
+      code_owners:
+        - "@acme/admins"
+`
+	manifestPath := writeTestManifest(t, manifestYAML)
+	fc := newInstallFakeClient("acme/api", "group/project")
+	fc.BranchRulesets["acme/api/main"] = []forge.BranchRuleset{{
+		ID:                   7,
+		Name:                 "protect manifest",
+		Enforcement:          "active",
+		CurrentUserCanBypass: "never",
+		PullRequest: &forge.PullRequestRule{
+			RequiredApprovingReviewCount: 1,
+			RequireCodeOwnerReview:       true,
+			DismissStaleReviewsOnPush:    true,
+			RequireLastPushApproval:      true,
+		},
+	}}
+
+	// Phase one installs the GitHub repository without the flag so the
+	// managed code owners file lands on the default branch; the GitLab
+	// repository is filtered out and stays untouched.
+	first := githubManagedInstallOpts(manifestPath, fc)
+	first.repoFilter = []string{"acme/api"}
+	require.NoError(t, runReposInstall(context.Background(), first))
+
+	// Phase two runs with the flag over both repositories: the GitHub
+	// repository converges and the GitLab repository is skipped.
+	second := githubManagedInstallOpts(manifestPath, fc)
+	second.requireManifestProtection = true
+	var err error
+	out := captureStdout(t, func() { err = runReposInstall(context.Background(), second) })
+	require.NoError(t, err)
+	assert.Contains(t, out, "[group/project] skipped: out of scope for manifest protection")
+	assert.Contains(t, out, "privileged apply is decided for GitHub only (ADR 0101)")
+	assert.NotContains(t, out, "repos failed")
+	assert.NotContains(t, out, "FAILED: group/project")
 }

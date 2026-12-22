@@ -221,7 +221,7 @@ func TestPlanCodeOwnersFile(t *testing.T) {
 func protectedRuleset() forge.BranchRuleset {
 	return forge.BranchRuleset{
 		ID: 7, Name: "protect manifest", Enforcement: "active", CurrentUserCanBypass: "never",
-		PullRequest: &forge.PullRequestRule{RequiredApprovingReviewCount: 1, RequireCodeOwnerReview: true, DismissStaleReviewsOnPush: true},
+		PullRequest: &forge.PullRequestRule{RequiredApprovingReviewCount: 1, RequireCodeOwnerReview: true, DismissStaleReviewsOnPush: true, RequireLastPushApproval: true},
 	}
 }
 
@@ -240,6 +240,12 @@ func TestCheckManifestProtection(t *testing.T) {
 		wantSupported bool
 		wantOK        bool
 		wantProblem   string
+		wantProblems  []string
+		// wantRulesetIDs and wantSummary override the default satisfied
+		// expectations: a single ruleset with id 7 and the single-ruleset
+		// summary wording.
+		wantRulesetIDs []int64
+		wantSummary    string
 	}{
 		{name: "satisfied", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantOK: true},
@@ -279,14 +285,14 @@ func TestCheckManifestProtection(t *testing.T) {
 				r.PullRequest.DismissStaleReviewsOnPush = false
 				return r
 			}()},
-			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals`},
+			wantSupported: true, wantProblem: `the active rulesets on main the caller cannot bypass do not together require code owner review or dismissal of stale approvals`},
 		{name: "zero approving reviews", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
 				r := protectedRuleset()
 				r.PullRequest.RequiredApprovingReviewCount = 0
 				return r
 			}()},
-			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require at least one approving review`},
+			wantSupported: true, wantProblem: `the active rulesets on main the caller cannot bypass do not together require at least one approving review`},
 		{name: "zero approving reviews with other prerequisites missing", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
 				r := protectedRuleset()
@@ -295,7 +301,7 @@ func TestCheckManifestProtection(t *testing.T) {
 				r.PullRequest.DismissStaleReviewsOnPush = false
 				return r
 			}()},
-			wantSupported: true, wantProblem: `ruleset "protect manifest" (id 7) does not require code owner review or dismissal of stale approvals or at least one approving review`},
+			wantSupported: true, wantProblem: `the active rulesets on main the caller cannot bypass do not together require code owner review or dismissal of stale approvals or at least one approving review`},
 		{name: "caller can bypass", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = "always"; return r }()},
 			wantSupported: true, wantProblem: "the caller can bypass ruleset \"protect manifest\" (id 7) (current_user_can_bypass: always)"},
@@ -313,6 +319,67 @@ func TestCheckManifestProtection(t *testing.T) {
 				protectedRuleset(),
 			},
 			wantSupported: true, wantOK: true},
+		{name: "two rulesets together satisfy", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets: []forge.BranchRuleset{
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.ID = 8
+					r.Name = "guard pushes"
+					r.PullRequest.RequireCodeOwnerReview = false
+					r.PullRequest.RequiredApprovingReviewCount = 0
+					return r
+				}(),
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.PullRequest.DismissStaleReviewsOnPush = false
+					r.PullRequest.RequireLastPushApproval = false
+					return r
+				}(),
+			},
+			wantSupported: true, wantOK: true,
+			wantRulesetIDs: []int64{8, 7},
+			wantSummary:    "rulesets \"guard pushes\" (id 8) and \"protect manifest\" (id 7) together require code owner review on the default branch"},
+		{name: "two rulesets still missing one prerequisite", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.ID = 8
+					r.PullRequest.RequireCodeOwnerReview = false
+					r.PullRequest.RequireLastPushApproval = false
+					return r
+				}(),
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.PullRequest.RequireCodeOwnerReview = false
+					return r
+				}(),
+			},
+			wantSupported: true,
+			wantProblem:   "the active rulesets on main the caller cannot bypass do not together require code owner review"},
+		{name: "bypassable ruleset contributes nothing", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.ID = 3
+					r.CurrentUserCanBypass = "always"
+					return r
+				}(),
+				func() forge.BranchRuleset {
+					r := protectedRuleset()
+					r.PullRequest.RequireCodeOwnerReview = false
+					return r
+				}(),
+			},
+			wantSupported: true,
+			wantProblem:   "the active rulesets on main the caller cannot bypass do not together require code owner review",
+			wantProblems:  []string{"the caller can bypass ruleset \"protect manifest\" (id 3) (current_user_can_bypass: always)"}},
+		{name: "last push approval missing", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			rulesets: []forge.BranchRuleset{func() forge.BranchRuleset {
+				r := protectedRuleset()
+				r.PullRequest.RequireLastPushApproval = false
+				return r
+			}()},
+			wantSupported: true, wantProblem: "the active rulesets on main the caller cannot bypass do not together require approval of the most recent push"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -332,9 +399,20 @@ func TestCheckManifestProtection(t *testing.T) {
 			assert.Equal(t, tt.wantSupported, p.Supported)
 			assert.Equal(t, tt.wantOK, p.Satisfied())
 			if tt.wantOK {
-				require.NotNil(t, p.Ruleset)
-				assert.Equal(t, int64(7), p.Ruleset.ID)
-				assert.Contains(t, p.Summary(), `ruleset "protect manifest" (id 7) requires code owner review`)
+				require.NotEmpty(t, p.Rulesets)
+				wantIDs := tt.wantRulesetIDs
+				if wantIDs == nil {
+					wantIDs = []int64{7}
+				}
+				require.Len(t, p.Rulesets, len(wantIDs))
+				for i, id := range wantIDs {
+					assert.Equal(t, id, p.Rulesets[i].ID)
+				}
+				wantSummary := tt.wantSummary
+				if wantSummary == "" {
+					wantSummary = `ruleset "protect manifest" (id 7) requires code owner review`
+				}
+				assert.Contains(t, p.Summary(), wantSummary)
 				require.NoError(t, RequireManifestProtection("acme/app", p))
 				return
 			}
@@ -346,6 +424,9 @@ func TestCheckManifestProtection(t *testing.T) {
 				return
 			}
 			assert.Contains(t, p.Summary(), tt.wantProblem)
+			for _, want := range tt.wantProblems {
+				assert.Contains(t, p.Summary(), want)
+			}
 		})
 	}
 }
