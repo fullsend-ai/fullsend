@@ -3,6 +3,7 @@ package cf
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -524,4 +525,149 @@ func TestCfAPIRequest_ErrorResponseTruncated(t *testing.T) {
 	assert.Contains(t, err.Error(), "…[truncated]")
 	// Error message should not contain the full 1000-char body.
 	assert.Less(t, len(err.Error()), 700)
+}
+
+// --- APIError / IsCustomDomainDNSConflict ---
+
+func TestAttachCustomDomain_DNSConflictIsTyped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"success":false,"errors":[{"code":100117,"message":"Hostname already has externally managed DNS records"}]}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	err := client.AttachCustomDomain(context.Background(), "acc-123", "my-worker", "zone-456", "mint.example.com")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Cloudflare API returned 409")
+	assert.True(t, IsCustomDomainDNSConflict(err))
+}
+
+func TestIsCustomDomainDNSConflict(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"conflict", http.StatusConflict, `{"errors":[{"code":100117}]}`, true},
+		{"repeated conflict code", http.StatusConflict, `{"errors":[{"code":100117},{"code":100117}]}`, true},
+		{"other code", http.StatusConflict, `{"errors":[{"code":100116}]}`, false},
+		{"extra code", http.StatusConflict, `{"errors":[{"code":100117},{"code":10000}]}`, false},
+		{"no codes", http.StatusConflict, `{"errors":[]}`, false},
+		{"unparseable body", http.StatusConflict, `conflict 100117`, false},
+		{"wrong status", http.StatusBadRequest, `{"errors":[{"code":100117}]}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := fmt.Errorf("wrapped: %w", newAPIError(tt.status, []byte(tt.body)))
+			assert.Equal(t, tt.want, IsCustomDomainDNSConflict(err))
+		})
+	}
+	assert.False(t, IsCustomDomainDNSConflict(nil))
+	assert.False(t, IsCustomDomainDNSConflict(fmt.Errorf("Cloudflare API returned 409: 100117")))
+}
+
+// --- ListDNSRecords ---
+
+func TestListDNSRecords_FiltersExactHostname(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/zones/zone-1/dns_records", r.URL.Path)
+		assert.Equal(t, "mint.example.com", r.URL.Query().Get("name"))
+		assert.Equal(t, "100", r.URL.Query().Get("per_page"))
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"success":true,"result":[
+			{"id":"r1","name":"mint.example.com","type":"CNAME","content":"old.example.net"},
+			{"id":"r2","name":"Mint.Example.com.","type":"TXT","content":"keep"},
+			{"id":"r3","name":"other.example.com","type":"A","content":"192.0.2.1"},
+			{"id":"r4","name":"x.mint.example.com","type":"A","content":"192.0.2.2"}
+		],"result_info":{"page":1,"total_pages":1}}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	records, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	assert.Equal(t, DNSRecord{ID: "r1", Name: "mint.example.com", Type: "CNAME", Content: "old.example.net"}, records[0])
+	assert.Equal(t, "r2", records[1].ID)
+}
+
+func TestListDNSRecords_MultiplePagesFailsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"result":[{"id":"r1","name":"mint.example.com","type":"A"}],"result_info":{"page":1,"total_pages":2}}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to act on a partial list")
+}
+
+func TestListDNSRecords_APIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"errors":[{"code":10000,"message":"Authentication error"}]}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "listing DNS records for mint.example.com")
+	assert.Contains(t, err.Error(), "403")
+}
+
+func TestListDNSRecords_InvalidJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`not json`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	_, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "parsing DNS records response")
+}
+
+// --- DeleteDNSRecord ---
+
+func TestDeleteDNSRecord_Success(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		assert.Equal(t, http.MethodDelete, r.Method)
+		assert.Equal(t, "/zones/zone-1/dns_records/rec-9", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"success":true,"result":{"id":"rec-9"}}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	require.NoError(t, client.DeleteDNSRecord(context.Background(), "zone-1", "rec-9"))
+	assert.True(t, called)
+}
+
+func TestDeleteDNSRecord_APIError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"errors":[{"code":10000}]}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	err := client.DeleteDNSRecord(context.Background(), "zone-1", "rec-9")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "deleting DNS record rec-9")
+}
+
+func TestDeleteDNSRecord_EmptyIDRejected(t *testing.T) {
+	client := &LiveCloudflareAPIClient{}
+	err := client.DeleteDNSRecord(context.Background(), "zone-1", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty record ID")
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,8 +46,70 @@ func truncateErrorBody(s string) string {
 	return s[:maxErrorBodyLen] + "…[truncated]"
 }
 
+// APIError is returned by the Cloudflare API client when the API
+// responds with a non-2xx status. Codes holds the numeric error codes
+// from the response's "errors" array, when the body could be parsed.
+type APIError struct {
+	StatusCode int
+	Codes      []int
+	// Body is the response body, truncated to maxErrorBodyLen.
+	Body string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("Cloudflare API returned %d: %s", e.StatusCode, e.Body)
+}
+
+// newAPIError builds an APIError from a non-2xx response, extracting
+// the error codes from the standard Cloudflare v4 envelope.
+func newAPIError(statusCode int, body []byte) *APIError {
+	apiErr := &APIError{StatusCode: statusCode, Body: truncateErrorBody(string(body))}
+	var envelope struct {
+		Errors []struct {
+			Code int `json:"code"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(body, &envelope) == nil {
+		for _, e := range envelope.Errors {
+			apiErr.Codes = append(apiErr.Codes, e.Code)
+		}
+	}
+	return apiErr
+}
+
+// customDomainDNSConflictCode is the Cloudflare error code returned
+// (with HTTP 409) when a Workers Custom Domain cannot be attached
+// because the hostname already has externally managed DNS records.
+const customDomainDNSConflictCode = 100117
+
+// IsCustomDomainDNSConflict reports whether err is Cloudflare's
+// DNS-conflict response to a Workers Custom Domain attachment: HTTP 409
+// whose errors all carry code 100117. Any other status, a missing code,
+// or an additional unrelated code returns false so callers fail closed.
+func IsCustomDomainDNSConflict(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict || len(apiErr.Codes) == 0 {
+		return false
+	}
+	for _, code := range apiErr.Codes {
+		if code != customDomainDNSConflictCode {
+			return false
+		}
+	}
+	return true
+}
+
+// DNSRecord is a Cloudflare DNS record, as returned by ListDNSRecords.
+type DNSRecord struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Content string `json:"content"`
+}
+
 // CloudflareAPIClient abstracts direct Cloudflare API calls for
-// operations not covered by wrangler: custom domain attachment.
+// operations not covered by wrangler: custom domain attachment and
+// the DNS record cleanup that can precede it.
 // Implementations must be safe for concurrent use from multiple
 // goroutines.
 type CloudflareAPIClient interface {
@@ -65,6 +128,14 @@ type CloudflareAPIClient interface {
 	// until a matching zone is found. Returns an error if the zone is
 	// not in the account.
 	LookupZoneID(ctx context.Context, domain string) (string, error)
+
+	// ListDNSRecords returns the DNS records in zoneID whose name is
+	// hostname. It returns an error instead of a partial list when the
+	// records do not fit in a single page.
+	ListDNSRecords(ctx context.Context, zoneID, hostname string) ([]DNSRecord, error)
+
+	// DeleteDNSRecord deletes one DNS record from zoneID by ID.
+	DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error
 }
 
 // --- LiveCloudflareAPIClient ---
@@ -182,7 +253,7 @@ func (c *LiveCloudflareAPIClient) cfAPIRequest(ctx context.Context, method, reqU
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Cloudflare API returned %d: %s", resp.StatusCode, truncateErrorBody(string(respBody)))
+		return nil, newAPIError(resp.StatusCode, respBody)
 	}
 	return respBody, nil
 }
@@ -305,6 +376,67 @@ func (c *LiveCloudflareAPIClient) lookupZoneByName(ctx context.Context, name str
 		}
 	}
 	return "", nil
+}
+
+// dnsRecordsPageSize is the page size requested when listing DNS
+// records for one hostname. A single name holds only a handful of
+// records, so more than one page indicates unexpected state.
+const dnsRecordsPageSize = 100
+
+// ListDNSRecords lists the DNS records named hostname in zoneID via
+// GET /zones/{zone_id}/dns_records?name=<hostname>. Records whose name
+// does not exactly match hostname are dropped, so a server-side match
+// that is broader than expected cannot widen the result.
+func (c *LiveCloudflareAPIClient) ListDNSRecords(ctx context.Context, zoneID, hostname string) ([]DNSRecord, error) {
+	params := url.Values{
+		"name":     {hostname},
+		"per_page": {fmt.Sprintf("%d", dnsRecordsPageSize)},
+	}
+	reqURL := fmt.Sprintf("%s/zones/%s/dns_records?%s", c.cfBaseURL(), url.PathEscape(zoneID), params.Encode())
+	respBody, err := c.cfAPIRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("listing DNS records for %s: %w", hostname, err)
+	}
+
+	var result struct {
+		Result     []DNSRecord `json:"result"`
+		ResultInfo struct {
+			TotalPages int `json:"total_pages"`
+		} `json:"result_info"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, fmt.Errorf("parsing DNS records response: %w", err)
+	}
+	if result.ResultInfo.TotalPages > 1 {
+		return nil, fmt.Errorf("listing DNS records for %s: response spans %d pages; refusing to act on a partial list", hostname, result.ResultInfo.TotalPages)
+	}
+
+	var records []DNSRecord
+	for _, r := range result.Result {
+		if sameHostname(r.Name, hostname) {
+			records = append(records, r)
+		}
+	}
+	return records, nil
+}
+
+// DeleteDNSRecord deletes a DNS record via
+// DELETE /zones/{zone_id}/dns_records/{record_id}.
+func (c *LiveCloudflareAPIClient) DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error {
+	if recordID == "" {
+		return fmt.Errorf("deleting DNS record: empty record ID")
+	}
+	reqURL := fmt.Sprintf("%s/zones/%s/dns_records/%s", c.cfBaseURL(), url.PathEscape(zoneID), url.PathEscape(recordID))
+	if _, err := c.cfAPIRequest(ctx, http.MethodDelete, reqURL, nil); err != nil {
+		return fmt.Errorf("deleting DNS record %s: %w", recordID, err)
+	}
+	return nil
+}
+
+// sameHostname reports whether two DNS names are the same hostname,
+// ignoring ASCII case and a trailing root dot.
+func sameHostname(a, b string) bool {
+	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
 }
 
 // ResolveZoneIDForDomain is a convenience function that creates a
