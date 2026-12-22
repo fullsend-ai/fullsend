@@ -902,6 +902,20 @@ The existing design principle is that [the repo is the coordinator](problems/age
   each workload is to own its own discovery query (decided; the caller
   supplies it today)
   ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Each epic's Jira project resolved from its repository: a workload either
+  names one project, as before, or looks the project up in a
+  repository-to-project map supplied by the group as a pinned source. The
+  lookup fails closed on a resolved repository the map does not cover; the
+  fallback project a workload may name covers only work items with no
+  resolved repository. Whatever the tracker scopes to a project follows the
+  project, components included, so the destination is known before any
+  project-scoped field is chosen. Every project is checked before the first
+  epic is created; the commit the run resolved the map at is recorded in
+  pipeline state and re-checked at submission, which the existing boundary
+  check does not cover for declared resolver sources; and a lookup requires
+  repository mode because without a resolved repository there is nothing to
+  look up
+  ([ADR 0181](ADRs/0181-submission-destination-resolution.md)).
 - Default-agent label naming convention: default-agent-owned
   labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
   parameter, up to 50 characters, no whitespace, commas, or `::`) with one
