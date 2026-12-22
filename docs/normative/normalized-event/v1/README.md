@@ -120,8 +120,9 @@ The new optional fields are additive, but consumers that vendor this
 schema with `additionalProperties: false` must refresh their copy before an
 adapter emits `actor.bot_role`, `actor.role_verified`,
 `actor.is_entity_assignee`, `state.issue_type`,
-`state.change_proposal.author_kind` or
-`state.change_proposal.author_role`; otherwise
+`state.change_proposal.author_kind`,
+`state.change_proposal.author_role`, `source.event_id` or
+`source.occurred_at`; otherwise
 their local validator may reject an otherwise valid v1 event. Fullsend controls the supported
 NormalizedEvent producers and consumers, so the bundled validator and other
 supported consumers MUST be updated to this v1 schema before any adapter emits

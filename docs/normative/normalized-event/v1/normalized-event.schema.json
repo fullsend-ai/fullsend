@@ -629,7 +629,7 @@
         "event_id": {
           "type": "string",
           "maxLength": 255,
-          "description": "Optional provider-native event identity, scoped to the entity; Jira label events use the changelog entry ID."
+          "description": "Optional provider-native event identity, scoped to the entity; Jira label events use the changelog entry ID, which every label change in that entry shares."
         },
         "occurred_at": {
           "type": "string",

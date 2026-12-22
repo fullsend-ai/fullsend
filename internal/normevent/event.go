@@ -227,13 +227,15 @@ const (
 
 // Source describes the native forge event.
 type Source struct {
+	System    SourceSystem `json:"system"`
+	RawType   string       `json:"raw_type"`
+	RawAction string       `json:"raw_action,omitempty"`
 	// EventID is the provider-native event identity, scoped to its entity.
+	// Several events can share it: one Jira changelog entry can change
+	// several labels.
 	EventID string `json:"event_id,omitempty"`
 	// OccurredAt is the provider event time in RFC3339Nano, when available.
-	OccurredAt string       `json:"occurred_at,omitempty"`
-	System     SourceSystem `json:"system"`
-	RawType    string       `json:"raw_type"`
-	RawAction  string       `json:"raw_action,omitempty"`
+	OccurredAt string `json:"occurred_at,omitempty"`
 }
 
 // ParseJSON unmarshals and validates a NormalizedEvent from JSON.
