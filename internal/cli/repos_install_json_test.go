@@ -729,3 +729,52 @@ func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
 	assert.NotContains(t, string(doc), secret)
 	assert.NotContains(t, string(doc), url.QueryEscape(secret))
 }
+
+func TestReposPreviewMissingSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		dryRun    bool
+		want      []string
+	}{
+		{"confirmed", nil, true, []string{"missing-secret:FULLSEND_GCP_PROJECT_ID", "missing-secret:FULLSEND_GCP_WIF_PROVIDER"}},
+		{"unreadable", forge.ErrForbidden, true, nil},
+		{"live install", nil, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newInstallFakeClient("acme/api")
+			if tc.lookupErr != nil {
+				fc.Errors["RepoSecretExists"] = tc.lookupErr
+			}
+			doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+				manifest: writeTestManifest(t, testManifestYAML), concurrency: 1, dryRun: tc.dryRun, testClient: fc,
+			})
+			require.Error(t, err)
+			report := decodeInstallReport(t, doc)
+			require.False(t, report.Success)
+			if tc.lookupErr != nil {
+				// Secret inspection can fail during preflight, before a
+				// repository result exists. Never label that as absence.
+				assert.NotContains(t, string(doc), "missing-secret:")
+				assert.NotEmpty(t, report.Error)
+				checkInstallDocumentSchema(t, doc)
+				return
+			}
+			require.Len(t, report.Repos, 1)
+			require.Equal(t, installOutcomeFailed, report.Repos[0].Outcome)
+			var got []string
+			for _, action := range report.Repos[0].Actions {
+				if strings.HasPrefix(action.Component, "missing-secret:") {
+					assert.Equal(t, "error", action.Action)
+					assert.Nil(t, action.Current)
+					assert.Nil(t, action.New)
+					got = append(got, action.Component)
+				}
+			}
+			assert.ElementsMatch(t, tc.want, got)
+			assert.Empty(t, fc.CreatedSecrets)
+			assert.Empty(t, fc.CommittedFilesToBranch)
+			checkInstallDocumentSchema(t, doc)
+		})
+	}
+}

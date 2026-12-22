@@ -1,0 +1,47 @@
+name: Plan fullsend repository changes
+description: Preview the calling repository and export a value-free report for the PR comment.
+outputs:
+  report:
+    description: Compact dry-run summary, including prerequisites when planning fails.
+    value: ${{ steps.plan.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: plan
+      if: >-
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.state == 'open' &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      run: |
+        set -euo pipefail
+        : "${GH_TOKEN:?Supply the short-lived installer read token}"
+        : "${GITHUB_REPOSITORY:?Missing calling repository}"
+        if [[ ! -f repos.yaml || -L repos.yaml ]]; then
+          echo "::error::Expected a regular repos.yaml at the repository root"
+          exit 1
+        fi
+
+        # Keep diagnostics and values out of both the output and the job log.
+        # A nonzero exit can still carry the prerequisites a reviewer needs.
+        result=$(mktemp)
+        trap 'rm -f "$result"' EXIT
+        status=0
+        fullsend repos install --dry-run --json -f repos.yaml "$GITHUB_REPOSITORY" >"$result" 2>/dev/null || status=$?
+        if ! report=$(jq -ces '
+          if length != 1 or .[0].schema_version != 1 or .[0].dry_run != true
+          then error("invalid report") else .[0] end |
+          {schema_version, dry_run, success, repos: [.repos[] | {
+            forge, owner, name, outcome,
+            actions: [(.actions // [])[] | {component, action}]
+          }]}
+        ' "$result" 2>/dev/null); then
+          echo "::error::The CLI did not return a valid dry-run report"
+          exit 1
+        fi
+        if (( ${#report} > 60000 )); then
+          echo "::error::The preview is too large to publish"
+          exit 1
+        fi
+        printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
+        exit "$status"

@@ -1,0 +1,194 @@
+package scaffold
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
+)
+
+// Run the actual github-script body with a recording client, without any
+// credentials, checkouts or network access.
+func TestReposPreviewWorkflow(t *testing.T) {
+	contents, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-repos-preview.yml"))
+	require.NoError(t, err)
+	var flow struct {
+		On   map[string]any `yaml:"on"`
+		Jobs map[string]struct {
+			If          string            `yaml:"if"`
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				Uses string            `yaml:"uses"`
+				Env  map[string]string `yaml:"env"`
+				With map[string]string `yaml:"with"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(contents, &flow))
+	require.Len(t, flow.On, 1)
+	require.Contains(t, flow.On, "workflow_call")
+	require.Len(t, flow.Jobs, 1)
+	job := flow.Jobs["comment"]
+	assert.Contains(t, job.If, "github.event_name == 'pull_request'")
+	assert.Contains(t, job.If, "github.event.pull_request.head.repo.full_name == github.repository")
+	assert.Equal(t, map[string]string{"pull-requests": "write"}, job.Permissions)
+	require.Len(t, job.Steps, 1)
+	step := job.Steps[0]
+	assert.Regexp(t, "^actions/github-script@[a-f0-9]{40}$", step.Uses)
+	assert.Equal(t, "${{ inputs.report }}", step.Env["PREVIEW_REPORT"])
+	assert.Equal(t, "${{ inputs.installer_access }}", step.Env["INSTALLER_ACCESS"])
+	script := step.With["script"]
+	require.NotEmpty(t, script)
+	assert.NotContains(t, script, "${{")
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is required to run the preview publisher")
+	}
+	cmd := exec.Command(node, "--input-type=module", "-e", "async function publish(github, context, core, process) {\n"+script+"\n}\n"+previewChecks)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+}
+
+const previewChecks = `
+import assert from 'node:assert/strict';
+const repo = { owner: 'acme', repo: 'api' };
+const head = { sha: 'abcdef1', repo: { full_name: 'acme/api' } };
+const context = { repo, payload: { pull_request: { number: 7, head } } };
+const row = {
+  owner: 'acme', name: 'api', forge: 'github', outcome: 'updated',
+  actions: [
+    { component: 'workflow', action: 'update', detail: 'private', new: 'private' },
+    { component: 'var:ENV', action: 'none' },
+  ],
+};
+const plan = { schema_version: 1, dry_run: true, success: true, repos: [row] };
+const bot = { type: 'Bot', login: 'github-actions[bot]' };
+async function run({report = plan, access = 'available', comments = [], changed = true, latest = head} = {}) {
+  const writes = [];
+  const failures = [];
+  const pulls = {listFiles: 'files', get: async () => ({data:{state: 'open', head: latest}})};
+  const issues = {
+    listComments: 'comments',
+    createComment: async arg => writes.push({create:true,...arg}),
+    updateComment: async arg => writes.push({create:false,...arg}),
+  };
+  const github = {rest:{pulls, issues}, paginate: async call => call === 'files' ?
+    [{filename: changed ? 'repos.yaml' : 'README.md'}] : comments};
+  await publish(github,context,{setFailed: msg=>failures.push(msg)},{env:{
+    PREVIEW_REPORT: typeof report === 'string' ? report : JSON.stringify(report),
+    INSTALLER_ACCESS: access,
+  }});
+  return {writes,failures};
+}
+const first = await run();
+assert.equal(first.writes.length,1);
+assert.equal(first.failures.length,0);
+const comment = first.writes[0];
+assert.equal(comment.issue_number,7);
+assert.equal(comment.create,true);
+assert.match(comment.body,/update .workflow/);
+assert.doesNotMatch(comment.body,/private|var:ENV/);
+const prior = {id:12,user:bot,body:comment.body};
+assert.equal((await run({comments:[prior]})).writes.length,0);
+assert.equal((await run({changed:false})).writes.length,0);
+assert.equal((await run({latest:{...head,sha:'new'}})).writes.length,0);
+assert.equal((await run({latest:{...head,repo:{full_name:'other/api'}}})).writes.length,0);
+const spoof = {...prior,id:5,user:{login:'author',type:'User'}};
+const failed = {...plan,success:false,repos:[{...row,outcome:'failed',error:'private',actions:[
+  {component:'missing-secret:FULLSEND_OPENAI_API_KEY',action:'error'},
+  {component:'prerequisite:cli-version',action:'pending'},
+  {component:'@unexpected/mention',action:'add'},
+]}]};
+const update = await run({comments:[spoof,prior],report:failed,access:'missing'});
+assert.equal(update.writes.length,1);
+assert.equal(update.writes[0].comment_id,12);
+assert.equal(update.failures.length,1);
+assert.match(update.writes[0].body,/FULLSEND_OPENAI_API_KEY/);
+assert.match(update.writes[0].body,/older than/);
+assert.match(update.writes[0].body,/grant it access/);
+assert.doesNotMatch(update.writes[0].body,/private|@unexpected/);
+for (const report of ['invalid', {...plan,dry_run:false}, {...plan,schema_version:2},
+    {...plan,repos:[]}, {...plan,repos:[row,row]}, {...plan,repos:[{...row,owner:'elsewhere'}]}]) {
+  const result = await run({report,access:'unknown'});
+  assert.equal(result.failures.length,1);
+  assert.match(result.writes[0].body,/No usable dry-run/);
+  assert.match(result.writes[0].body,/inconclusive/);
+  assert.doesNotMatch(result.writes[0].body,/Planned changes|elsewhere/);
+}
+`
+
+func TestReposPreviewPlan(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "actions", "repos-preview", "action.yml"))
+	require.NoError(t, err)
+	var action struct {
+		Runs struct {
+			Steps []struct {
+				If  string `yaml:"if"`
+				Run string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"runs"`
+	}
+	require.NoError(t, yaml.Unmarshal(raw, &action))
+	require.Len(t, action.Runs.Steps, 1)
+	step := action.Runs.Steps[0]
+	assert.Contains(t, step.If, "github.event_name == 'pull_request'")
+	assert.Contains(t, step.If, "github.event.pull_request.head.repo.full_name == github.repository")
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required for the planning action", tool)
+		}
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "repos.yaml"), []byte("version: 1"), 0o600))
+	output := filepath.Join(dir, "output")
+	// Emulate the CLI on PATH, including a failing dry run with a usable report.
+	const cli = `#!/usr/bin/env bash
+set -eu
+[[ "$*" == "repos install --dry-run --json -f repos.yaml acme/api" ]] || exit 99
+echo 'private error text' >&2
+echo "$FIXTURE"
+exit "$STATUS"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(cli), 0o700))
+	for _, tc := range []struct {
+		name, fixture, status string
+		wantReport            bool
+	}{
+		{"success", `{"schema_version":1,"dry_run":true,"success":true,"repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated","actions":[{"component":"workflow","action":"update","new":"private"}],"manifest_edits":[{"value":"private"}]}]}`, "0", true},
+		{"failed", `{"schema_version":1,"dry_run":true,"success":false,"error":"private","repos":[]}`, "7", true},
+		{"invalid", "private", "1", false},
+		{"multiple documents", "{} {}", "1", false},
+		{"live install", `{"schema_version":1,"dry_run":false,"success":true,"repos":[]}`, "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(output, nil, 0o600))
+			cmd := exec.Command("bash", "-c", step.Run)
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "GITHUB_REPOSITORY=acme/api", "GH_TOKEN=test", "GITHUB_OUTPUT=" + output, "FIXTURE=" + tc.fixture, "STATUS=" + tc.status}
+			logs, err := cmd.CombinedOutput()
+			if tc.status == "0" {
+				require.NoError(t, err, "%s", logs)
+			} else {
+				require.Error(t, err)
+				assert.Equal(t, "exit status "+tc.status, err.Error())
+			}
+			result, readErr := os.ReadFile(output)
+			require.NoError(t, readErr)
+			assert.NotContains(t, string(result)+string(logs), "private")
+			if tc.wantReport {
+				require.Regexp(t, "^report=.+\\n$", string(result))
+				assert.True(t, json.Valid(result[len("report="):]))
+				if tc.status == "0" {
+					assert.Contains(t, string(result), `"component":"workflow"`)
+				}
+			} else {
+				assert.Empty(t, result)
+			}
+		})
+	}
+}

@@ -1267,6 +1267,17 @@ For example, a change to a visible variable can include
 | `adoption-required` | `.fullsend/config.yaml` lacks the ownership marker and was left untouched (ADR-0122) |
 | `safety-rejected` | The managed configuration would relax a safety setting and was not written |
 
+Two component names let a dry-run consumer report prerequisites without
+parsing an error message.
+
+- **`missing-secret:NAME`** with action `error` means the probe confirmed
+  a required inference secret was absent and the run had no input for it.
+  A failed lookup does not establish absence.
+- **`prerequisite:cli-version`** with action `pending` means the CLI release
+  is older than the repository's effective `fullsend_ref`. The comparison
+  requires two semantic versions. A commit SHA or a development build
+  gives no ordering information.
+
 Install reports secrets by name and never prints the trace signing seed.
 A `trace_context` edit holds the installation ID, the public verification
 keys and the name of the signing key secret.

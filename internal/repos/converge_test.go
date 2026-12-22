@@ -6779,3 +6779,47 @@ func TestConverge_PerRepoPresetOverrideAndDisable(t *testing.T) {
 		t.Error("disabled repo with an undeclared base must not be written")
 	}
 }
+
+func TestReposPreviewVersionPrerequisite(t *testing.T) {
+	for _, tc := range []struct {
+		cli            string
+		dryRun, behind bool
+	}{
+		{"v0.9.0", true, true},
+		{"v1.0.0", true, false},
+		{"v1.0.1", true, false},
+		{"", true, false},
+		{"v0.9.0", false, false},
+	} {
+		t.Run(fmt.Sprintf("%s/dry=%t", tc.cli, tc.dryRun), func(t *testing.T) {
+			m := newConvergeManifest("acme/api")
+			m.Defaults.Inference.Auth = ""
+			m.Defaults.Config = mustManagedConfig(t, gatewayAPIKeyYAML)
+			require.NoError(t, m.Validate())
+			fc := newFakeClientForBatch("acme/api")
+			cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
+			cfg.UpstreamTag = tc.cli
+			cfg.DryRun = tc.dryRun
+			sc := &fakeScaffoldCommit{}
+			batch, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+			require.NoError(t, err)
+			failed := batch.Failed()
+			require.Len(t, failed, 1)
+			actions := make(map[string]string)
+			for _, a := range failed[0].Actions {
+				actions[a.Component] = a.Action
+			}
+			if tc.behind {
+				assert.Equal(t, "pending", actions["prerequisite:cli-version"])
+			} else {
+				assert.NotContains(t, actions, "prerequisite:cli-version")
+			}
+			if tc.dryRun {
+				assert.Equal(t, "error", actions["missing-secret:"+forge.SecretInferenceGatewayAPIKey])
+			} else {
+				assert.Empty(t, actions)
+			}
+			assert.False(t, sc.called)
+		})
+	}
+}
