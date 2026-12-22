@@ -120,8 +120,9 @@ The new optional fields are additive, but consumers that vendor this
 schema with `additionalProperties: false` must refresh their copy before an
 adapter emits `actor.bot_role`, `actor.role_verified`,
 `actor.is_entity_assignee`, `state.issue_type`,
-`state.change_proposal.author_kind` or
-`state.change_proposal.author_role`; otherwise
+`state.change_proposal.author_kind`,
+`state.change_proposal.author_role`, `source.event_id` or
+`source.occurred_at`; otherwise
 their local validator may reject an otherwise valid v1 event. Fullsend controls the supported
 NormalizedEvent producers and consumers, so the bundled validator and other
 supported consumers MUST be updated to this v1 schema before any adapter emits
@@ -529,7 +530,7 @@ contract):
 | `event_payload.issue` | `entity` when `entity.kind == "work_item"`: `{number: entity.id, html_url: entity.url}` |
 | `event_payload.pull_request` | See below |
 | `event_payload.comment` | `transition.comment` when present: `{body: transition.comment.body}` |
-| `event_payload._normalized_event` | Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107), and `state.change_proposal.author_kind` and `state.change_proposal.author_role` only when the GitLab adapters resolved the MR author (#7421) |
+| `event_payload._normalized_event` | Optional `source.event_id` and `source.occurred_at` preserve Jira label changelog identity and occurrence time without a separate legacy field; consumers must guard missing provenance. Complete `NormalizedEvent` embedded by `buildEventPayload` for CEL overlay resolution during `fullsend run` (#6748); includes optional `state.issue_type` (`id`, `name`, `is_subtask`) from Jira snapshots and `actor.bot_role` and `actor.role_verified` only when the adapter set them (ADR 0107), and `state.change_proposal.author_kind` and `state.change_proposal.author_role` only when the GitLab adapters resolved the MR author (#7421) |
 | `trigger_source` (fix agent only) | See below |
 | `status-repo` | `repo` |
 | `status-number` | `entity.id` |

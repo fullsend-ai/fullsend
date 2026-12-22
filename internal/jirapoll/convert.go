@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -88,6 +89,15 @@ func (p *Poller) toNormalizedEvent(event JiraEvent) normevent.Event {
 			Instruction: truncate(instruction, 4096),
 		}
 	case "label_changed":
+		// Preserve the exact changelog admission, not an identity synthesized from
+		// current labels or a poll timestamp. Legacy events leave provenance absent.
+		if utf8.RuneCountInString(event.ChangelogID) <= 255 {
+			ne.Source.EventID = event.ChangelogID
+		}
+		if !event.UpdatedAt.IsZero() {
+			ne.Source.OccurredAt = event.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+
 		ne.Transition.Label = &normevent.LabelChange{
 			Name:   event.ChangedLabel,
 			Action: event.LabelAction,

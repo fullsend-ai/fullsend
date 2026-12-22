@@ -53,6 +53,8 @@ versioning note in [README.md](README.md)).
 | `source.system` | `jira` |
 | `source.raw_type` | Native Jira object: `issue`, `changelog` |
 | `source.raw_action` | Native action when applicable: `created`, `updated`, `deleted` |
+| `source.event_id` | Label transitions only: exact Jira changelog entry ID, when available (maximum 255 characters); every label changed in that entry carries the same ID |
+| `source.occurred_at` | Label transitions only: changelog occurrence time from `JiraEvent.UpdatedAt`, UTC RFC3339 with nanosecond precision, when available |
 | `entity.kind` | `work_item` |
 | `entity.id` | Jira numeric issue id (`fields` or search result `id`) |
 | `entity.key` | Issue key (`PROJ-123`) |
@@ -263,3 +265,17 @@ To accept only a person's label, add `&& event.actor.kind == 'human'`.
 
 Routing logic lives on harness files per
 [ADR 0061](../../../ADRs/0061-harness-cel-dispatch.md), not in poll config.
+
+### Label event provenance
+
+Label transitions preserve the native changelog identity and occurrence time as
+optional `source.event_id` and `source.occurred_at`. With the label name and
+action, these identify the observed label addition or removal even when a
+label is later removed and added again. One changelog entry can add or remove
+several labels, and each resulting event carries the same `source.event_id`.
+The adapter does not substitute a poll timestamp or synthesize an event ID.
+Legacy inputs without either value omit that field. Consumers that authorize an
+exact label request must require both fields and match them, the issue identity,
+`transition.label.name`, label action and actor against their protected
+admission; current labels alone
+cannot identify the request. These metadata fields do not supply authorization.

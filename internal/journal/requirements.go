@@ -15,7 +15,7 @@ import (
 type Requirement struct {
 	ID      string
 	Binding string
-	// DataDigest hashes json.Marshal(record.Data), matching CLI JSON output.
+	// DataDigest is computed by RecordDataDigest.
 	DataDigest string
 }
 
@@ -48,18 +48,29 @@ func (b *requiredBackend) validateMutation(d Document) error {
 	if !ok || r.Binding != b.requirement.Binding {
 		return ErrBinding
 	}
-	// Match the compact, HTML-escaped RawMessage representation emitted by
-	// encoding/json (including the CLI), independent of document indentation.
-	data, err := json.Marshal(r.Data)
+	digest, err := RecordDataDigest(r.Data)
 	if err != nil {
-		return ErrBinding
+		return err
 	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != b.requirement.DataDigest {
+	if digest != b.requirement.DataDigest {
 		return ErrBinding
 	}
 	if parent, ok := b.Backend.(interface{ validateMutation(Document) error }); ok {
 		return parent.validateMutation(d)
 	}
 	return nil
+}
+
+// RecordDataDigest hashes the compact, HTML-escaped encoding/json representation
+// of record data, preserving object key order and number spellings. Consumers
+// should use the CLI metadata envelope rather than reserialize decoded JSON.
+// Malformed record data returns ErrIntegrity; a valid parent whose digest differs
+// from its required inputs is rejected separately with ErrBinding.
+func RecordDataDigest(data json.RawMessage) (string, error) {
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return "", ErrIntegrity
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
 }
