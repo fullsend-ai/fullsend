@@ -373,6 +373,137 @@ administrator, and links to the detailed steps. Each change listed is in the
 release's tag. Releases with no entry, such as v0.56.1 and v0.57.1, need no
 action beyond the [upgrade procedure](#upgrade-procedure).
 
+### v0.60.0
+
+Released 2026-12-22.
+
+- **Agent labels.** The default agents and `/fs-fix-stop` now write labels
+  named `fs:<agent>:<purpose>`, for example `fs:code:ready` instead of
+  `ready-to-code` and `fs:fix:no-fix` instead of `fullsend-no-fix`. Fullsend
+  still reads the old names. v0.60.0 is the first release of fullsend and
+  fullsend-ai/agents that reads the new ones. Before you upgrade, make your
+  custom triggers, scripts, dashboards and Jira filters accept both names,
+  and create the new label definitions in each repository. Upgrade every
+  workflow, poller and pinned agent before you add a new label by hand. See
+  [Migrating default-agent labels](../user/migrating-agent-labels.md).
+- **Labels in CEL triggers.** A custom trigger that checks for a stop label
+  must check both `fullsend-no-fix` and `fs:fix:no-fix`. On GitLab and Jira,
+  an event carries at most 1024 bytes of labels. When the list is longer,
+  fullsend now keeps the stop, opt-in and fix budget labels first, so do not
+  rely on other labels in a long list. See
+  [CEL triggers reference](../user/cel-triggers-reference.md).
+- **Jira comments.** A comment on a Jira issue no longer starts an agent.
+  This includes typed commands such as `/fs-code` and custom triggers that
+  read comment text. Before you upgrade, give each such agent a label
+  trigger. See
+  [Ask for an agent with a label](../user/jira-integration.md#ask-for-an-agent-with-a-label).
+- **Jira request labels.** Fullsend removes the label that asked for a run
+  when the run starts or when it refuses the request. This release needs the
+  upgrade order in the
+  [Jira exception of step 2](#2-check-version-compatibility): pause polling,
+  re-pin code agents to fullsend-ai/agents v0.60.0 or later, upgrade every
+  repository that polls the same issues, then resume. Change poll queries
+  and filters that find worked issues by the request label to use the run
+  label. See
+  [The label that asks for a run comes off](../user/jira-integration.md#the-label-that-asks-for-a-run-comes-off).
+- **Jira labels that bots add.** A label that the poller's own Jira account
+  adds can now start an agent, so triage can start the code agent. Check each
+  trigger that matches a Jira label: an agent that adds a label its own
+  trigger matches starts itself again and again. To accept only a person's
+  label, add `&& event.actor.kind == "human"` to the label clause. See
+  [Labels that bots add](../user/jira-integration.md#labels-that-bots-add).
+- **Jira poll workflow on GitHub.** `repos install` moves a managed Jira poll
+  workflow to `reusable-poll-jira-direct.yml`. The poll job needs
+  `actions: write`, and install creates the `FULLSEND_DISPATCH_SECRET`
+  repository secret when it is missing. If your Actions policy allows only
+  listed workflows, allow the new workflow before you upgrade. See
+  [Scheduled workflow](../user/jira-integration.md#scheduled-workflow).
+- **`poll` under a connection.** Fullsend used to ignore a `poll` key under an
+  entry of `connections` in `.fullsend/config.yaml` and
+  `.fullsend/config.base.yaml`. It now accepts the key only on a
+  `kind: jira` connection, with only `max_dispatches_per_cycle` and
+  `backfill_window_hours` in it. Any other use fails validation and stops
+  agent runs and polling. Before you upgrade, remove or correct the key in
+  every repository and `config_base` preset. See
+  [Upgrading the Jira poller](../user/jira-integration.md#upgrading-the-jira-poller).
+- **Jira URL and credentials in harnesses.** The workflows no longer export
+  an empty `JIRA_BASE_URL`, and they reject a value that contains a line
+  break. If a harness references `${JIRA_BASE_URL}`, set the `jira_base_url`
+  input or the `JIRA_BASE_URL` repository variable to a single-line value. A
+  harness that sets `FULLSEND_TRACKER: jira` must map
+  `JIRA_TOKEN: "${FULLSEND_JIRA_TOKEN}"`, or both `FULLSEND_JIRA_CLIENT_ID`
+  and `FULLSEND_JIRA_CLIENT_SECRET`, in `env.runner`. See
+  [Jira repository secrets in agent runs](../user/jira-integration.md#jira-repository-secrets-in-agent-runs).
+- **Draft pull requests.** On GitHub, opening or pushing to a draft pull
+  request no longer starts a review. Mark it ready for review, add
+  `fs:review:ready` (same-repository pull requests only) or comment
+  `/fs-review`. See [Review agent](../../agents/review.md).
+- **Kill switch.** `fullsend run` now stops when `kill_switch` is `true`. On
+  GitHub, agent jobs also read the switch from the default branch, and stop
+  when they cannot read it. Before you upgrade, check that the job token has
+  `contents: read` and that `.fullsend` on the default branch is a real
+  directory with valid YAML. The CLI in the job must be v0.60.0 or later:
+  update a `fullsend_version` pin or a vendored binary together with the
+  workflow ref. See [Kill switch](../../cli/run.md#kill-switch).
+- **GitLab control image.** The poll and dispatcher jobs now run
+  `ghcr.io/fullsend-ai/fullsend-control`. If your runners restrict images or
+  use a registry mirror, allow the image before you upgrade. Use CLI v0.60.0
+  or later to install this release: an older CLI writes an invalid tag for
+  the image. See
+  [Runner image version](configuring-gitlab.md#runner-image-version).
+- **GitLab git settings.** Agent, poll and dispatcher jobs clear variables
+  that change git's TLS checks, config files, helper programs or tracing, for
+  example `GIT_SSL_NO_VERIFY` and `GIT_CONFIG_GLOBAL`. If a runner needs one
+  to reach a self-signed GitLab, set `tls-ca-file` on the runner before you
+  upgrade. See
+  [Git settings every job clears](operations.md#git-settings-every-job-clears).
+- **Pinned GitHub installs.** `repos install` and `repos status` can now fail
+  when they cannot fetch the workflow template at the pinned `fullsend_ref`.
+  Restore read access to that ref and run the command again. See
+  [Pinned workflow templates](../../cli/repos.md#pinned-workflow-templates).
+- **Self-hosted runners.** The action no longer installs `jsonschema` for one
+  user only. A non-root runner that cannot write to the system
+  `site-packages` and has no passwordless `sudo` fails the "Install
+  validation dependencies" step. Install `jsonschema` 4.18.0 or later in the
+  runner image as root. See
+  [Advanced setup](../infrastructure/advanced-setup.md#runners-that-use-a-remote-openshell-gateway).
+- **Stricter command checks.** These commands now exit non-zero where they
+  used to pass, so a CI job that runs them can start to fail:
+  - `fullsend lint`, when a harness field that takes a path holds a command.
+    Move the command into a script file. See
+    [Diagnostics](../../cli/lint.md#diagnostics).
+  - `fullsend lock --all`, when an `agents:` entry cannot be resolved. It
+    leaves `lock.yaml` unchanged. See
+    [Lock files](../user/running-agents-locally.md#lock-files).
+  - `fullsend scan context`, when a context file that you name, such as
+    `AGENTS.md`, cannot be read.
+- **`api_servers` scripts.** When a harness `base:` URL declares
+  `api_servers[].script`, list each script in `allowed_remote_resources`.
+  Otherwise `fullsend run` and `fullsend lock` fail. See
+  [`allowed_remote_resources`](../../reference/config-reference.md#allowed_remote_resources).
+- **Pi tool names.** An unknown name in an agent's `tools:` now fails setup
+  unless a vetted extension registers that exact name. An extension tool name
+  with arguments, such as `WebFetch(domain:example.com)`, also fails. Remove
+  names that no extension supplies. An empty list (`tools: []`) now also
+  excludes extension tools. See
+  [Extension tools and `tools:`](../../runtimes/pi.md#extension-tools-and-tools).
+- **OpenCode.** The runtime now requires OpenCode 1.19.1 and
+  `security.enabled: true`. Remove a `security.enabled: false` workaround and
+  any extra `plugin` entries in `OPENCODE_CONFIG_CONTENT`. Move `host_files`
+  destinations out of `/sandbox/opencode-config`. In Bash allowlists, use
+  bare program names such as `Bash(gh,jq)`: entries with arguments, patterns
+  or paths, and most shell builtins, are rejected. `OPENCODE_EXPERIMENTAL*`
+  variables have no effect. See
+  [OpenCode troubleshooting](../../runtimes/opencode.md#troubleshooting).
+- **Redacted output.** Fullsend masks more credential formats in agent
+  output. When it cannot locate a secret inside a JSON record, it replaces
+  the whole record with `{"error":"output removed because …"}`. Update
+  tooling that parses these files to accept the marker.
+- **Before you roll back.** v0.59.0 cannot load `backfill_window_hours` under
+  `tracker.jira.poll`, a `poll` block under `connections` in `repos.yaml`, or
+  `gitlab.control_runner_variables` in `repos.yaml`. Remove these keys before
+  you use a v0.59.0 CLI or workflow ref.
+
 ### v0.59.0
 
 Released 2026-12-09.
