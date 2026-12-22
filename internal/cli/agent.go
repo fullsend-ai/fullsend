@@ -30,6 +30,24 @@ func loadAgentConfig(configPath string) (config.ConfigWriter, error) {
 	return config.LoadConfigWriter(filepath.Dir(configPath), config.LoadOpts{MissingOK: false})
 }
 
+// writeAgentConfig writes cfg to configPath as a minimal edit of the
+// existing file, so comments, key order, indentation and quoting outside
+// the changed agents: and allowed_remote_resources: entries survive.
+func writeAgentConfig(configPath string, cfg config.ConfigWriter) error {
+	orig, err := os.ReadFile(configPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reading config: %w", err)
+	}
+	data, err := config.MarshalPreservingLayout(orig, cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(configPath, data, 0o644); err != nil {
+		return fmt.Errorf("writing config: %w", err)
+	}
+	return nil
+}
+
 // validateAgentConfig validates a config the agent-editing commands are
 // about to write, resolving the allowlist the way the commands that run
 // agents do: perRepoConfig.Validate ensures fullsend's default prefixes
@@ -308,12 +326,8 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 	msg := fmt.Sprintf("Set agent %q: runtime=%q model=%q effort=%q (empty = inherit)", agentName, runtimeName, model, effort)
 	if s := formatSubagents(subagents); s != "" {
@@ -449,12 +463,8 @@ func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeCli
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 
 	printer.StepDone(fmt.Sprintf("Added agent %q", derivedName))
@@ -699,12 +709,8 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 			return fmt.Errorf("config validation failed: %w", err)
 		}
 
-		data, err := cfg.Marshal()
-		if err != nil {
+		if err := writeAgentConfig(configPath, cfg); err != nil {
 			return err
-		}
-		if err := os.WriteFile(configPath, data, 0o644); err != nil {
-			return fmt.Errorf("writing config: %w", err)
 		}
 
 		printer.StepDone(fmt.Sprintf("Updated agent %q to %s", agentName, newSHA[:12]))
@@ -962,12 +968,8 @@ func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 
 	printer.StepDone(fmt.Sprintf("Removed agent %q", agentName))
