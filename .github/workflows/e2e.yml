@@ -267,8 +267,10 @@ jobs:
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
           # Shadow scenario selection: the suite reports which scenarios this
           # change can affect (change-selection.json) and still runs them all.
-          # The changes step writes the list; a push to main has none.
+          # The changes step writes the list; a push to main has none. The seed
+          # picks the part of the emulator's scenarios the baseline rotates in.
           BEHAVIOUR_CHANGED_FILES: ${{ runner.temp }}/behaviour-changed-files.txt
+          BEHAVIOUR_ROTATION_SEED: ${{ github.run_number }}
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
           INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"

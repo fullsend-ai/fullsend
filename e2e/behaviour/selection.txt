@@ -21,3 +21,14 @@
 
 # A feature file affects its own scenarios.
 ^e2e/behaviour/(features/.+\.feature)$    $1
+
+# The baseline: what an environment runs in place of every scenario when a
+# change selects everything.
+#   always [@environment,...] <list file>          every feature path listed
+#   rotate [@environment,...] <parts> <list file>  one part in <parts> of them,
+#                                                  chosen by BEHAVIOUR_ROTATION_SEED
+# A pull request already ran the shards.txt scenarios on the emulator, so the
+# merge queue would run those the emulator does not run, and a third of the
+# rest each time.
+always @dev    github-emulator/not-sharded.txt
+rotate @dev 3  github-emulator/shards.txt

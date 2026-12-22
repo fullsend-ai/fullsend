@@ -1156,7 +1156,7 @@ reports: every scenario still runs. The reports show how much a run could
 skip, and whether a failure ever falls outside the selection, before any
 scenario is skipped.
 
-`e2e/behaviour/selection.txt` holds the rules, one per line:
+`e2e/behaviour/selection.txt` holds the rules. A change rule is one line:
 
 ```
 <path regexp> [@environment,...] <effect>
@@ -1196,9 +1196,51 @@ change can affect; an empty list means none. A missing change list, or a
 change list or rules file that cannot be read, skips the report and never
 fails the run. An infra retry does not report.
 
-In CI the live `behaviour` job passes the change list on `merge_group` and
-`/ok-to-test <sha> live` runs. A push to `main` and the emulator job do not
-pass one yet.
+#### The baseline
+
+Most changes touch shared code, and no rule can narrow them: they select
+every scenario. A baseline says what an environment runs in place of every
+scenario for such a change. The rules file sets it with two kinds of line:
+
+```
+always [@environment,...] <list file>
+rotate [@environment,...] <parts> <list file>
+```
+
+- `always` takes every feature path in the list file.
+- `rotate` takes one part in `<parts>` of them. `BEHAVIOUR_ROTATION_SEED`, a
+  whole number that differs from run to run, picks the part. Any `<parts>`
+  seeds in a row take every listed path once.
+- A list file is any text file. Its feature paths are the fields that start
+  with `features/`, up to a `#` comment, so `shards.txt` and
+  `not-sharded.txt` both serve.
+
+The merge queue's baseline is the scenarios the emulator does not run
+(`not-sharded.txt`) and a third of those it does (`shards.txt`), because the
+pull request already ran `shards.txt` on the emulator. Stage and the emulator
+have no baseline.
+
+When a change selects every scenario and the environment has a baseline, the
+report adds it:
+
+```json
+{
+  "all": true,
+  "reason": "no rule matches internal/cli/run.go",
+  "baseline": {
+    "always": ["features/runtime/pi.feature:17"],
+    "rotation": ["features/triage/triage.feature:6"]
+  }
+}
+```
+
+A baseline that cannot be worked out, for example because a list file is
+missing or a rotation has no seed, is left out, and `baseline_note` says why.
+A partial baseline never stands in for every scenario.
+
+In CI the live `behaviour` job passes the change list, and the run number as
+the rotation seed, on `merge_group` and `/ok-to-test <sha> live` runs. A push
+to `main` and the emulator job do not pass a change list yet.
 
 ### Repo allocation via the shared slot driver
 

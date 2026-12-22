@@ -5,9 +5,11 @@ package behaviourtest
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -28,6 +30,16 @@ type changeSelectionRecord struct {
 	All          bool     `json:"all"`
 	Reason       string   `json:"reason,omitempty"`
 	Paths        []string `json:"paths"`
+
+	// Baseline is what the environment would run in place of every
+	// scenario when All is true; nil when it has none.
+	Baseline     *changeSelectionBaseline `json:"baseline,omitempty"`
+	BaselineNote string                   `json:"baseline_note,omitempty"`
+}
+
+type changeSelectionBaseline struct {
+	Always   []string `json:"always"`
+	Rotation []string `json:"rotation"`
 }
 
 // shadowChangeSelection reports which of the run's feature paths the
@@ -62,25 +74,40 @@ func shadowChangeSelection(t *testing.T, featurePaths []string) {
 		return
 	}
 
-	environment := env.LoadRunnerConfig().Environment
-	sel := changeselect.Select(os.DirFS("."), featurePaths, changed, rules, environment)
-	switch {
-	case sel.All:
-		t.Logf("[change-select] shadow: %d changed file(s) select every scenario (%s)", len(changed), sel.Reason)
-	case len(sel.Paths) == 0:
-		t.Logf("[change-select] shadow: %d changed file(s) select no scenario of this run; every scenario still runs", len(changed))
-	default:
-		t.Logf("[change-select] shadow: %d changed file(s) select only %s; every scenario still runs", len(changed), strings.Join(sel.Paths, " "))
+	run := changeselect.Run{Environment: env.LoadRunnerConfig().Environment}
+	if raw := strings.TrimSpace(os.Getenv(changeselect.SeedEnvVar)); raw != "" {
+		if seed, err := strconv.Atoi(raw); err == nil {
+			run.RotationSeed = &seed
+		} else {
+			t.Logf("[change-select] ignoring %s=%q: not a whole number", changeselect.SeedEnvVar, raw)
+		}
 	}
+	sel := rules.Select(os.DirFS("."), featurePaths, changed, run)
+	record := changeSelectionRecord{
+		Mode: "shadow", Environment: run.Environment, ChangedFiles: len(changed),
+		All: sel.All, Reason: sel.Reason, Paths: sel.Paths, BaselineNote: sel.BaselineNote,
+	}
+	summary := "no scenario of this run"
+	switch {
+	case sel.HasBaseline:
+		record.Baseline = &changeSelectionBaseline{Always: sel.Always, Rotation: sel.Rotation}
+		summary = fmt.Sprintf("every scenario (%s); the %s baseline is %d always-run and %d rotating feature paths",
+			sel.Reason, run.Environment, len(sel.Always), len(sel.Rotation))
+	case sel.All:
+		summary = fmt.Sprintf("every scenario (%s)", sel.Reason)
+		if sel.BaselineNote != "" {
+			summary += "; no baseline: " + sel.BaselineNote
+		}
+	case len(sel.Paths) > 0:
+		summary = "only " + strings.Join(sel.Paths, " ")
+	}
+	t.Logf("[change-select] shadow: %d changed file(s) select %s; every scenario still runs", len(changed), summary)
 
 	dir := strings.TrimSpace(os.Getenv(artifactDirEnv))
 	if dir == "" {
 		return
 	}
-	data, err := json.MarshalIndent(changeSelectionRecord{
-		Mode: "shadow", Environment: environment, ChangedFiles: len(changed),
-		All: sel.All, Reason: sel.Reason, Paths: sel.Paths,
-	}, "", "  ")
+	data, err := json.MarshalIndent(record, "", "  ")
 	if err == nil {
 		err = writeReportFile(filepath.Join(dir, changeSelectionFile), string(data)+"\n")
 	}
