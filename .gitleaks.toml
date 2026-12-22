@@ -19,8 +19,8 @@ regexes = ['''(?m)^ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}[ \t\r]*$''']
 # Made-up credentials in tests and docs. They also carry inline
 # gitleaks:allow comments, but scans run with --ignore-gitleaks-allow skip
 # those. An entry applies only when both the file and the value match.
-# targetRules is required: without it, gitleaks skips any file listed in
-# paths entirely and ignores condition and regexes.
+# targetRules is needed for folder scans: without it, `gitleaks dir` skips the
+# listed files completely instead of allowing only the listed values.
 [[allowlists]]
 description = "Synthetic credentials in tests and docs"
 condition = "AND"
