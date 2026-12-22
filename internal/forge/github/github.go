@@ -6223,6 +6223,7 @@ func (c *LiveClient) ListBranchRulesets(ctx context.Context, owner, repo, branch
 			RequiredApprovingReviewCount int  `json:"required_approving_review_count"`
 			RequireCodeOwnerReview       bool `json:"require_code_owner_review"`
 			DismissStaleReviewsOnPush    bool `json:"dismiss_stale_reviews_on_push"`
+			RequireLastPushApproval      bool `json:"require_last_push_approval"`
 		} `json:"parameters"`
 	}
 
@@ -6257,6 +6258,7 @@ func (c *LiveClient) ListBranchRulesets(ctx context.Context, owner, repo, branch
 			pr.RequiredApprovingReviewCount = max(pr.RequiredApprovingReviewCount, r.Parameters.RequiredApprovingReviewCount)
 			pr.RequireCodeOwnerReview = pr.RequireCodeOwnerReview || r.Parameters.RequireCodeOwnerReview
 			pr.DismissStaleReviewsOnPush = pr.DismissStaleReviewsOnPush || r.Parameters.DismissStaleReviewsOnPush
+			pr.RequireLastPushApproval = pr.RequireLastPushApproval || r.Parameters.RequireLastPushApproval
 		}
 		if len(rules) < perPage {
 			complete = true

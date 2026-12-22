@@ -2033,6 +2033,7 @@ type PullRequestRule struct {
 	RequiredApprovingReviewCount int
 	RequireCodeOwnerReview       bool
 	DismissStaleReviewsOnPush    bool
+	RequireLastPushApproval      bool
 }
 
 // PipelineSchedule represents a scheduled pipeline trigger.
