@@ -737,6 +737,14 @@ var newJiraBuiltinResolverFn = func() harnessdispatch.BuiltinResolver {
 	// agree, as for fullsend run, so the token never follows GITHUB_API_URL
 	// alone.
 	printer := ui.New(os.Stderr)
+	// A configured Forgejo agent-definition source reads built-ins from
+	// that instance and never from GitHub, so no GitHub token or client is
+	// needed and the anonymous-access warning below would mislead. An
+	// invalid source is not a reason to look for a token either: the
+	// resolver returns its error on first use, which fails the poll.
+	if src, srcErr := forgejoAgentsSourceFn(); src != nil || srcErr != nil {
+		return agentsRepoBuiltinResolver(nil, printer)
+	}
 	token, err := resolveToken()
 	if err != nil {
 		printer.StepWarn("Git token not available; resolving built-in agents anonymously, which the API rate limit may refuse")
@@ -784,7 +792,12 @@ func agentsRepoBuiltinResolver(forgeClient forge.Client, printer *ui.Printer) ha
 				return "", opts, false, err
 			}
 			// Relative resources resolve against the harness URL, through
-			// the Forgejo source at its pinned commit.
+			// the Forgejo source at its pinned commit. The fetch policy is
+			// deliberately left as is, not extended with
+			// withAgentsRepoHostAllowed (which names a GitHub host): as in
+			// fullsend run, a base or other URL outside the source's pinned
+			// prefix is refused by the default policy, so a Forgejo-sourced
+			// harness fails closed instead of reaching other repositories.
 			opts.SourceURL = dep.URL
 			useForgejoAgentsRepoFetch(&opts, src)
 			return path, opts, true, nil

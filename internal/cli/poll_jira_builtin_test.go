@@ -25,6 +25,19 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
+// clearFullsendForgejoEnv blanks every FULLSEND_FORGEJO_* variable, so a
+// test that expects the default GitHub resolver does not depend on whether
+// the host or CI job configures a Forgejo agent-definition source or
+// per-instance Forgejo tokens. t.Setenv restores each at test cleanup.
+func clearFullsendForgejoEnv(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "FULLSEND_FORGEJO_") {
+			t.Setenv(k, "")
+		}
+	}
+}
+
 // jiraBuiltinTestRoles are the harness roles of the built-in agents.
 var jiraBuiltinTestRoles = map[string]string{
 	"triage": "triage", "code": "coder", "review": "review",
@@ -341,10 +354,7 @@ func (c *countingRefClient) GetRef(ctx context.Context, owner, repo, refPath str
 // the one commit the ref resolves to.
 func TestAgentsRepoBuiltinResolver_VersionPinned(t *testing.T) {
 	const sha = "abcdef1234567890abcdef1234567890abcdef12"
-	// The default path: no Forgejo agent-definition source is configured.
-	t.Setenv(forgejoURLEnv, "")
-	t.Setenv(forgejoAgentsRepoEnv, "")
-	t.Setenv(forgejoAgentsRefEnv, "")
+	clearFullsendForgejoEnv(t)
 	var served atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
@@ -407,6 +417,7 @@ func TestAgentsRepoBuiltinResolver_VersionPinned(t *testing.T) {
 }
 
 func TestAgentsRepoBuiltinResolver_Unresolvable(t *testing.T) {
+	clearFullsendForgejoEnv(t)
 	opts := harness.ComposeOpts{WorkspaceRoot: t.TempDir()}
 
 	t.Run("unknown agent or no client", func(t *testing.T) {
@@ -433,6 +444,7 @@ func TestAgentsRepoBuiltinResolver_Unresolvable(t *testing.T) {
 }
 
 func TestNewJiraBuiltinResolver_Default(t *testing.T) {
+	clearFullsendForgejoEnv(t)
 	assert.NotNil(t, newJiraBuiltinResolverFn())
 }
 
@@ -542,6 +554,7 @@ func TestNewCELMatcher_UnrelatedBuiltinsCannotBlockPoll(t *testing.T) {
 // and with allowed_remote_resources: [], using a controlled fixture instead
 // of the network.
 func TestNewCELMatcher_RestrictedAgentSourceAccess(t *testing.T) {
+	clearFullsendForgejoEnv(t)
 	const sha = "abcdef1234567890abcdef1234567890abcdef12"
 	useResolver := func(t *testing.T, client forge.Client) {
 		t.Helper()
@@ -604,6 +617,7 @@ func TestNewCELMatcher_RestrictedAgentSourceAccess(t *testing.T) {
 // configured GitHub token on the agents-ref lookup, and falls back to an
 // anonymous lookup only when no token is available.
 func TestNewJiraBuiltinResolver_TokenAuth(t *testing.T) {
+	clearFullsendForgejoEnv(t)
 	var auth atomic.Value
 	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
