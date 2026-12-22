@@ -16,24 +16,15 @@ paths = ['''images/.*/Containerfile$''']
 regexTarget = "line"
 regexes = ['''(?m)^ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}[ \t\r]*$''']
 
-# Made-up credentials in tests and docs. They also carry inline
-# gitleaks:allow comments, but scans run with --ignore-gitleaks-allow skip
-# those. An entry applies only when both the file and the value match.
-# targetRules is needed for folder scans: without it, `gitleaks dir` skips the
-# listed files completely instead of allowing only the listed values.
+# Made-up credentials in tests and docs. Each regex matches one whole value.
+# There are no paths, because some scans have no file names to match.
 [[allowlists]]
-description = "Synthetic credentials in tests and docs"
-condition = "AND"
+description = "Made-up credentials in tests and docs"
 targetRules = ["generic-api-key", "curl-auth-header"]
-paths = [
-  '''^internal/telemetry/telemetry_test\.go$''',
-  '''^internal/security/hooks/secret_redact_posttool_test\.py$''',
-  '''^docs/guides/infrastructure/inference-gateway-operator\.md$''',
-]
 regexes = [
-  '''^CANARY_SECRET_''',
-  '''^Tr0ub4dor''',
+  '''^CANARY_SECRET_dXNlcjpwYXNzMTIzNDU=$''',
+  '''^Tr0ub4dor3xyz$''',
   '''^ZXlKaGJHY2lPaUpJVXpJMU5pSjk$''',
-  '''^not-a-google-token$''',
   '''^eyJhbGciOiJIUzI1NiJ9$''',
+  '''^not-a-google-token$''',
 ]
