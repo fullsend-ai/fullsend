@@ -414,6 +414,8 @@ func printStatusTable(cmd *cobra.Command, result *repos.StatusResult) {
 // controls are command-line inputs (#8219).
 type reposInstallConfig struct {
 	// Core flags
+	scaffoldOnly        bool
+	scaffoldFork        string
 	manifest            string
 	dryRun              bool
 	repoFilter          []string
@@ -530,6 +532,12 @@ disabled GitLab pipeline schedules (reported as drift; reactivated only when
 --reactivate-schedules is passed), declared configuration-preset drift
 against .fullsend/config.base.yaml, managed .fullsend/config.yaml drift,
 and upgrades scaffold refs to match the manifest.
+
+For an existing GitHub installation, --scaffold-only proposes the target
+release's workflow files from a fork. It leaves repos.yaml, configuration,
+variables and secrets alone. Use --scaffold-fork owner/repo to select an
+existing fork, including one owned by an organization. After merging, ask
+an administrator to run 'fullsend repos status'.
 
 Positional arguments select repositories already declared in repos.yaml:
 exact entry names, repositories covered by a glob entry (e.g. "acme/api"
@@ -655,6 +663,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
   fullsend repos install --changed-from /tmp/repos.before.yaml`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("scaffold-fork") && (!opts.scaffoldOnly || opts.scaffoldFork == "") {
+				return fmt.Errorf("--scaffold-fork requires --scaffold-only and an existing owner/repo")
+			}
 			if cmd.Flags().Changed("changed-from") && opts.changedFrom == "" {
 				return fmt.Errorf("--changed-from requires a path to an older repos.yaml; an empty value would select every declared repository")
 			}
@@ -670,6 +681,8 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 		},
 	}
 	cmd.SetFlagErrorFunc(removedReposInstallFlagError)
+	cmd.Flags().BoolVar(&opts.scaffoldOnly, "scaffold-only", false, "propose workflow upgrades for existing GitHub installs from a fork without changing settings or credentials")
+	cmd.Flags().StringVar(&opts.scaffoldFork, "scaffold-fork", "", "existing GitHub fork (owner/repo) for one --scaffold-only upgrade")
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().StringVar(&opts.changedFrom, "changed-from", "", "path to an older version of repos.yaml; select only the repositories whose resolved configuration differs from it, or that it does not declare (intersected with any positional repositories)")
@@ -695,6 +708,15 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().BoolVar(&opts.rotateGitLabTriggerAccount, "rotate-gitlab-trigger-account", false, "replace the GitLab trigger-only service account's deploy key, protected-branch push entry, and trigger token (FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN); requires a ready trigger account, otherwise install finishes it instead")
 	cmd.Flags().StringVar(&opts.fullsendBinary, "fullsend-binary", "", "path to a Linux fullsend binary to upload for repos whose repos.yaml settings resolve vendor: true (default: auto-resolve)")
 	cmd.Flags().StringVar(&opts.fullsendSource, "fullsend-source", "", "fullsend source checkout for vendored content and cross-compile, for repos whose repos.yaml settings resolve vendor: true (default: auto-detect or GitHub fetch)")
+
+	for _, flag := range []string{
+		"direct", "reactivate-schedules", "vertex-project", "vertex-wif-provider", "openai-api-key",
+		"jira-token", "jira-email", "jira-client-id", "jira-client-secret", "rotate-trace-signing-key",
+		"gitlab-role-registry", "gitlab-role-token", "rotate-gitlab-roles", "rotate-gitlab-role",
+		"rotate-gitlab-trigger-token", "rotate-gitlab-trigger-account", "fullsend-binary", "fullsend-source",
+	} {
+		cmd.MarkFlagsMutuallyExclusive("scaffold-only", flag)
+	}
 
 	return cmd
 }
@@ -854,6 +876,17 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		if err != nil {
 			return err
 		}
+	}
+	// Branch before *any* install side effect, including containment,
+	// trace-key provisioning, managed defaults and manifest writeback.
+	if opts.scaffoldOnly {
+		if changedErr != nil {
+			return changedErr
+		}
+		if len(sel.Targets) > 0 {
+			return fmt.Errorf("--scaffold-only supports existing GitHub installations only")
+		}
+		return runScaffoldOnly(ctx, opts, manifest, clients, printer, report)
 	}
 	installForgejo := func() error {
 		if len(sel.Targets) == 0 {

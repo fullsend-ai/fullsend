@@ -619,6 +619,8 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// ParentFullName is the immediate upstream owner/repo for a GitHub fork returned by GetRepo.
+	ParentFullName string
 	// Visibility is the forge's own visibility level. GitLab reports
 	// "private", "internal" or "public", and its adapter sets Private for
 	// internal projects too, so a caller that needs members-only access must

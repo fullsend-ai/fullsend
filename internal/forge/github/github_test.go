@@ -143,6 +143,8 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 			"name":        "slot",
 			"full_name":   "myorg/slot",
 			"description": "lease marker",
+			"fork":        true,
+			"parent":      map[string]string{"full_name": "upstream/slot"},
 		})
 	}))
 	defer srv.Close()
@@ -150,6 +152,8 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 	repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
 	require.NoError(t, err)
 	assert.Equal(t, int64(99), repo.ID)
+	assert.True(t, repo.Fork)
+	assert.Equal(t, "upstream/slot", repo.ParentFullName)
 	assert.Equal(t, "lease marker", repo.Description)
 	assert.True(t, repo.CreatedAt.IsZero(), "created_at absent from the response")
 }
@@ -1274,6 +1278,7 @@ func TestCreateCrossRepoChangeProposal(t *testing.T) {
 				input, _ := vars["input"].(map[string]any)
 				assert.Equal(t, "NODE_org_repo", input["repositoryId"])
 				assert.Equal(t, "NODE_org_repo-fork", input["headRepositoryId"])
+				assert.NotContains(t, input, "maintainerCanModify", "organization forks cannot grant maintainer edits")
 				assert.Equal(t, "feature-branch", input["headRefName"])
 				assert.Equal(t, "main", input["baseRefName"])
 				assert.Equal(t, "PR title", input["title"])

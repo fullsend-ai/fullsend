@@ -121,6 +121,13 @@ v0.55.0. On an older CLI, download the release from
 
 ### 4. Preview the change
 
+For an existing GitHub install without vendoring, a contributor with a fork
+can [propose just the workflow upgrade](../../cli/repos.md#upgrade-workflows-from-a-fork).
+Run `fullsend repos install --scaffold-only --dry-run` with the target pin,
+then remove `--dry-run` to open the PR. After merge, ask an administrator
+to check `fullsend repos status`. Use the regular procedure below for
+changes to settings or credentials.
+
 Choose the route first. On GitLab, use the manifest route
 (`fullsend repos install`); there is no `gitlab setup` command. On GitHub,
 `fullsend github setup` updates the main GitHub
