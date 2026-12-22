@@ -241,6 +241,8 @@ func TestJournalCLIReadMetadata(t *testing.T) {
 		_, err = runJournal(t, opener, `{}`, "admit", "--id", fmt.Sprintf("child-%d", i), "--binding", "plan", "--require-record", id, "--require-binding", "manifest", "--require-data-digest", envelope.DataDigest)
 		require.NoError(t, err)
 	}
-	_, err := runJournal(t, opener, "", "initialize", "--with-metadata")
-	require.Error(t, err)
+	for _, action := range []string{"initialize", "admit", "claim", "renew", "release", "update", "rebind", "intent", "effect", "spend"} {
+		_, err := runJournal(t, opener, "", action, "--id", "parent-0", "--with-metadata")
+		require.EqualError(t, err, "--with-metadata requires read", action)
+	}
 }
