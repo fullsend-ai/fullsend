@@ -90,6 +90,9 @@ func newJournalCmdWithHost(openHost journalHostOpener) *cobra.Command {
 				}
 				digest, err := journal.RecordDataDigest(record.Data)
 				if err != nil {
+					// Read validates stored JSON before this point. Keep the
+					// helper error check defensive: never emit a successful
+					// metadata envelope if digest construction ever fails.
 					return nil, err
 				}
 				return struct {

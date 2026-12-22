@@ -138,6 +138,8 @@ A lost acknowledgement or failed checkpoint verification returns
 `journal checkpoint outcome uncertain` and is never automatically retried. Mixed
 conflict/unknown errors, invalid readback, and changes to the target record stay
 uncertain. Ownership, binding, integrity and budget failures do not retry either.
+Malformed stored record data is an integrity failure. A valid parent that no
+longer matches the required binding or data digest is a binding failure.
 Reads and write verification resolve the configured branch through GitLab’s
 branch API and read the file at the reported commit. This avoids ambiguity
 when a tag has the same name.

@@ -49,7 +49,10 @@ func (b *requiredBackend) validateMutation(d Document) error {
 		return ErrBinding
 	}
 	digest, err := RecordDataDigest(r.Data)
-	if err != nil || digest != b.requirement.DataDigest {
+	if err != nil {
+		return err
+	}
+	if digest != b.requirement.DataDigest {
 		return ErrBinding
 	}
 	if parent, ok := b.Backend.(interface{ validateMutation(Document) error }); ok {
@@ -61,10 +64,12 @@ func (b *requiredBackend) validateMutation(d Document) error {
 // RecordDataDigest hashes the compact, HTML-escaped encoding/json representation
 // of record data, preserving object key order and number spellings. Consumers
 // should use the CLI metadata envelope rather than reserialize decoded JSON.
+// Malformed record data returns ErrIntegrity; a valid parent whose digest differs
+// from its required inputs is rejected separately with ErrBinding.
 func RecordDataDigest(data json.RawMessage) (string, error) {
 	encoded, err := json.Marshal(data)
 	if err != nil {
-		return "", ErrBinding
+		return "", ErrIntegrity
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
