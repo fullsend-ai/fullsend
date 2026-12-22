@@ -400,15 +400,23 @@ func (c *LiveCloudflareAPIClient) ListDNSRecords(ctx context.Context, zoneID, ho
 
 	var result struct {
 		Result     []DNSRecord `json:"result"`
-		ResultInfo struct {
-			TotalPages int `json:"total_pages"`
+		ResultInfo *struct {
+			TotalPages *int `json:"total_pages"`
 		} `json:"result_info"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, fmt.Errorf("parsing DNS records response: %w", err)
 	}
-	if result.ResultInfo.TotalPages > 1 {
-		return nil, fmt.Errorf("listing DNS records for %s: response spans %d pages; refusing to act on a partial list", hostname, result.ResultInfo.TotalPages)
+	// A nonempty list is only trusted when the response states that it
+	// is exactly one page. Missing or null pagination metadata is
+	// ambiguous, so fail closed rather than act on a possibly partial list.
+	if len(result.Result) > 0 {
+		if result.ResultInfo == nil || result.ResultInfo.TotalPages == nil {
+			return nil, fmt.Errorf("listing DNS records for %s: response has no pagination metadata; refusing to act on a possibly partial list", hostname)
+		}
+		if pages := *result.ResultInfo.TotalPages; pages != 1 {
+			return nil, fmt.Errorf("listing DNS records for %s: response spans %d pages; refusing to act on a partial list", hostname, pages)
+		}
 	}
 
 	var records []DNSRecord

@@ -607,6 +607,48 @@ func TestListDNSRecords_MultiplePagesFailsClosed(t *testing.T) {
 	assert.Contains(t, err.Error(), "refusing to act on a partial list")
 }
 
+func TestListDNSRecords_AmbiguousPaginationFailsClosed(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{"missing result_info", `{"result":[{"id":"r1","name":"mint.example.com","type":"A"}]}`, "no pagination metadata"},
+		{"null result_info", `{"result":[{"id":"r1","name":"mint.example.com","type":"A"}],"result_info":null}`, "no pagination metadata"},
+		{"missing total_pages", `{"result":[{"id":"r1","name":"mint.example.com","type":"A"}],"result_info":{"page":1}}`, "no pagination metadata"},
+		{"null total_pages", `{"result":[{"id":"r1","name":"mint.example.com","type":"A"}],"result_info":{"total_pages":null}}`, "no pagination metadata"},
+		{"zero total_pages", `{"result":[{"id":"r1","name":"mint.example.com","type":"A"}],"result_info":{"total_pages":0}}`, "refusing to act on a partial list"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			client := newTestClient(t, srv)
+			records, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+			require.Error(t, err)
+			assert.Nil(t, records)
+			assert.Contains(t, err.Error(), tt.wantMsg)
+		})
+	}
+}
+
+func TestListDNSRecords_EmptyResultWithoutPaginationIsComplete(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"success":true,"result":[]}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, srv)
+	records, err := client.ListDNSRecords(context.Background(), "zone-1", "mint.example.com")
+	require.NoError(t, err)
+	assert.Empty(t, records)
+}
+
 func TestListDNSRecords_APIError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
