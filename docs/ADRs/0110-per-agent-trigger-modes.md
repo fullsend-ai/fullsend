@@ -44,11 +44,19 @@ agents:
       bot: false
 ```
 
-Each request falls into one mode per agent. A command that asks the agent to
-run counts as `manual`. With `manual: false`, a person's `/fs-review` stays
-blocked even if `human` is on. For other events, dispatch uses the actor's
-kind (`human` or `bot`) from the
-[normalized event](../normative/normalized-event/v1/README.md).
+A command that asks an agent to run counts only as `manual`. With
+`manual: false`, a person's `/fs-review` stays blocked even if `human` is on.
+
+For automatic events, each adapter uses the provider's record of the change
+to identify who made it. Dispatch reads `actor.kind` (`human` or `bot`) from
+the [normalized event](../normative/normalized-event/v1/README.md). Checking
+whether a bot has a registered role is a separate authorization step.
+
+When only one of `human` and `bot` is on, dispatch skips the run if the
+adapter cannot verify who made that change or reliably classify the account.
+The issue or PR author's identity alone is insufficient. With both modes on,
+the existing routing and authorization rules apply unchanged. With both off,
+dispatch skips all automatic events.
 
 For example, when Triage adds [`fs:code:ready`](0103-default-agent-label-naming-convention.md)
 to an issue a person opened, Code sees a bot event. If a maintainer adds the
