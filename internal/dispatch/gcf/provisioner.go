@@ -509,7 +509,14 @@ type MintDiscovery struct {
 func (p *Provisioner) DiscoverMint(ctx context.Context) (*MintDiscovery, error) {
 	fn, cfErr := p.gcpAPI.GetFunction(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
 	if cfErr == nil && fn != nil && fn.URI != "" {
-		return mintDiscoveryFromEnvVars(fn.URI, fn.EnvVars), nil
+		// Cloud Run serves the function and may have env vars updated directly
+		// without updating Cloud Functions metadata. Treat the traffic-serving
+		// revision as authoritative; stale metadata is unsafe for discovery.
+		envVars, err := p.readTrafficServingEnvVars(ctx, nil)
+		if err != nil {
+			return nil, err
+		}
+		return mintDiscoveryFromEnvVars(fn.URI, envVars), nil
 	}
 	if cfErr != nil && !isCloudFunctionsPermissionDenied(cfErr) {
 		return nil, fmt.Errorf("checking mint function: %w", cfErr)
@@ -536,11 +543,32 @@ func (p *Provisioner) discoverMintFromCloudRun(ctx context.Context) (*MintDiscov
 			ErrFunctionNotFound, functionName, p.cfg.ProjectID, p.cfg.Region)
 	}
 
-	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	envVars, err := p.readTrafficServingEnvVars(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("reading mint Cloud Run env vars: %w", err)
 	}
 	return mintDiscoveryFromEnvVars(uri, envVars), nil
+}
+
+// readTrafficServingEnvVars centralizes the authority and recovery rules for
+// existing mint configuration. Cloud Functions metadata is only a recovery
+// source when the function is non-ACTIVE and Cloud Run confirms the service is
+// absent; all other read failures and empty results fail closed.
+func (p *Provisioner) readTrafficServingEnvVars(ctx context.Context, fallback map[string]string) (map[string]string, error) {
+	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		if !errors.Is(err, ErrCloudRunServiceNotFound) {
+			return nil, fmt.Errorf("reading traffic-serving env vars: %w", err)
+		}
+		if len(fallback) == 0 {
+			return nil, fmt.Errorf("reading traffic-serving env vars: Cloud Run service is absent and no last-known environment is available: %w", err)
+		}
+		envVars = fallback
+	}
+	if len(envVars) == 0 {
+		return nil, fmt.Errorf("reading traffic-serving env vars: empty environment")
+	}
+	return envVars, nil
 }
 
 func mintDiscoveryFromEnvVars(uri string, envVars map[string]string) *MintDiscovery {
@@ -592,11 +620,8 @@ func (p *Provisioner) GetExistingRoleAppIDs(ctx context.Context) (map[string]str
 
 // validateMintDeployMode rejects deploy runs that would convert a mint between
 // public and tight mode. Same-mode redeploys are allowed.
-func (p *Provisioner) validateMintDeployMode(ctx context.Context) error {
-	existingPublic, err := p.isTrafficMintPublic(ctx)
-	if err != nil {
-		return err
-	}
+func (p *Provisioner) validateMintDeployMode(envVars map[string]string) error {
+	existingPublic := isPublicMintEnv(envVars)
 	switch {
 	case p.cfg.PublicMint && !existingPublic:
 		return fmt.Errorf("cannot deploy public mint: existing mint is in tight mode (PER_REPO_WIF_REPOS does not contain *)")
@@ -821,6 +846,54 @@ func (p *Provisioner) provisionWithExistingMint(ctx context.Context) (map[string
 	}, nil
 }
 
+// reconcileExistingMintRoleAppIDs applies requested App ID changes to the
+// traffic-serving revision without uploading or rebuilding function source.
+// This keeps no-code-deploy and skip-deploy runs consistent with fresh deploys.
+func (p *Provisioner) reconcileExistingMintRoleAppIDs(ctx context.Context) error {
+	if len(p.cfg.AgentAppIDs) == 0 {
+		return nil
+	}
+
+	envVars, err := p.gcpAPI.GetServiceTrafficEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		return fmt.Errorf("reading traffic-serving env vars for App ID reconciliation: %w", err)
+	}
+	updated := make(map[string]string, len(envVars)+2)
+	for key, value := range envVars {
+		updated[key] = value
+	}
+
+	merged, err := mergeRoleAppIDsJSON(updated["ROLE_APP_IDS"], p.cfg.AgentAppIDs)
+	if err != nil {
+		return fmt.Errorf("merging ROLE_APP_IDS: %w", err)
+	}
+	updated["ROLE_APP_IDS"] = merged
+	updated["ALLOWED_ROLES"] = deriveAllowedRoles(merged)
+	if updated["ROLE_APP_IDS"] == envVars["ROLE_APP_IDS"] && updated["ALLOWED_ROLES"] == envVars["ALLOWED_ROLES"] {
+		return nil
+	}
+
+	revisionInfo, err := p.gcpAPI.GetServiceRevisionInfo(ctx, p.cfg.ProjectID, p.cfg.Region, functionName)
+	if err != nil {
+		return fmt.Errorf("reading service revisions for App ID reconciliation: %w", err)
+	}
+	if revisionInfo == nil || revisionInfo.TemplateImage == "" || revisionInfo.TrafficImage == "" {
+		return fmt.Errorf("refusing App ID reconciliation: could not confirm template and traffic-serving images")
+	}
+	if revisionInfo.TemplateImage != revisionInfo.TrafficImage {
+		return fmt.Errorf("refusing App ID reconciliation: template image differs from traffic-serving image")
+	}
+
+	revision, err := p.gcpAPI.UpdateServiceEnvVars(ctx, p.cfg.ProjectID, p.cfg.Region, functionName, updated)
+	if err != nil {
+		if revision != "" {
+			return fmt.Errorf("updating mint App IDs (revision %s created but traffic routing may have failed): %w", revision, err)
+		}
+		return fmt.Errorf("updating mint App IDs: %w", err)
+	}
+	return nil
+}
+
 // provisionSelfManaged deploys the full mint infrastructure.
 func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]string, error) {
 	if p.cfg.ProjectID == "" {
@@ -865,13 +938,31 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		return nil, fmt.Errorf("checking existing function: %w", err)
 	}
 
-	// Early guard: --skip-mint-deploy requires an existing function.
+	// --skip-mint-deploy requires an existing active function with a usable
+	// URL. Check this before infrastructure changes or source preparation.
 	if existing == nil && p.cfg.DeployMode == DeploySkip {
 		return nil, fmt.Errorf("function %s not found — cannot use --skip-mint-deploy without an existing deployment", functionName)
 	}
+	if existing != nil && p.cfg.DeployMode == DeploySkip {
+		if existing.State != "ACTIVE" {
+			return nil, fmt.Errorf("mint function exists but is in %s state; cannot proceed with --skip-mint-deploy", existing.State)
+		}
+		if existing.URI == "" {
+			return nil, fmt.Errorf("mint function exists but has no URI; cannot proceed with --skip-mint-deploy")
+		}
+	}
 
+	var existingTrafficEnvVars map[string]string
 	if existing != nil {
-		if err := p.validateMintDeployMode(ctx); err != nil {
+		var fallbackEnvVars map[string]string
+		if existing.State != "ACTIVE" {
+			fallbackEnvVars = existing.EnvVars
+		}
+		existingTrafficEnvVars, err = p.readTrafficServingEnvVars(ctx, fallbackEnvVars)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.validateMintDeployMode(existingTrafficEnvVars); err != nil {
 			return nil, err
 		}
 	}
@@ -911,11 +1002,11 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 	var earlySourceZip []byte
 
 	if existing != nil && existing.URI != "" {
-		if existing.State != "ACTIVE" && p.cfg.DeployMode == DeploySkip {
-			return nil, fmt.Errorf("mint function exists but is in %s state; cannot proceed with --skip-mint-deploy", existing.State)
-		}
 
 		if existing.State == "ACTIVE" {
+			// Cloud Run is the serving source of truth. Cloud Functions metadata
+			// can lag behind direct env-var updates, so use serving env vars for
+			// both source-hash comparison and preserving configuration on redeploy.
 			switch {
 			case p.cfg.DeployMode == DeploySkip:
 				needsDeploy = false
@@ -929,7 +1020,7 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 				if err != nil {
 					return nil, fmt.Errorf("validating function source: %w", err)
 				}
-				needsDeploy = existing.EnvVars["FULLSEND_SOURCE_HASH"] != sha256Hex(earlySourceZip)
+				needsDeploy = existingTrafficEnvVars["FULLSEND_SOURCE_HASH"] != sha256Hex(earlySourceZip)
 			}
 
 			if !needsDeploy {
@@ -937,7 +1028,14 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 					return nil, fmt.Errorf("setting function invoker policy: %w", err)
 				}
 				p.cfg.MintURL = existing.URI
-				return p.provisionWithExistingMint(ctx)
+				vars, err := p.provisionWithExistingMint(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if err := p.reconcileExistingMintRoleAppIDs(ctx); err != nil {
+					return nil, err
+				}
+				return vars, nil
 			}
 		}
 	}
@@ -1030,12 +1128,12 @@ func (p *Provisioner) provisionSelfManaged(ctx context.Context) (map[string]stri
 		if existing == nil || existing.URI == "" {
 			return nil, fmt.Errorf("function %s deployed but not found or has no URI", functionName)
 		}
-	} else if p.needsCodeDeploy(existing, sourceHash) {
+	} else if needsDeploy {
 		// Code changed: start from existing env vars (preserves
 		// PER_REPO_WIF_REPOS, ROLE_APP_IDS, etc.), then override
 		// infrastructure keys with current config values.
-		deployEnvVars := make(map[string]string, len(existing.EnvVars)+6)
-		for k, v := range existing.EnvVars {
+		deployEnvVars := make(map[string]string, len(existingTrafficEnvVars)+6)
+		for k, v := range existingTrafficEnvVars {
 			deployEnvVars[k] = v
 		}
 		for _, k := range []string{"GCP_PROJECT_NUMBER", "WIF_POOL_NAME", "WIF_PROVIDER_NAME"} {
@@ -2244,22 +2342,4 @@ func writeStatusGitHubFileToZip(w *zip.Writer, data []byte, zipPath string) erro
 func sha256Hex(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
-}
-
-// needsCodeDeploy determines whether the Cloud Function code needs (re)deployment.
-// Only checks the source hash — enrollment env vars (PER_REPO_WIF_REPOS,
-// ROLE_APP_IDS) are handled separately. Infrastructure env vars set during
-// initial deploy (FULLSEND_SOURCE_HASH, GCP_PROJECT_ID) are NOT reconciled on
-// subsequent runs; a code redeploy is required to update them.
-func (p *Provisioner) needsCodeDeploy(existing *FunctionInfo, sourceHash string) bool {
-	if p.cfg.DeployMode == DeploySkip {
-		return false
-	}
-	if existing == nil {
-		return true
-	}
-	if existing.State != "ACTIVE" || existing.URI == "" {
-		return true
-	}
-	return existing.EnvVars["FULLSEND_SOURCE_HASH"] != sourceHash
 }

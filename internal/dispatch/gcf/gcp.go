@@ -33,6 +33,11 @@ var secretVersionPattern = regexp.MustCompile(`^projects/[0-9]+/secrets/[a-zA-Z0
 // ErrSecretNotFound is returned when a Secret Manager secret does not exist.
 var ErrSecretNotFound = errors.New("secret not found")
 
+// ErrCloudRunServiceNotFound is returned when a Gen2 function's Cloud Run
+// service does not exist. It distinguishes confirmed absence from transient or
+// permission errors when a caller is recovering a failed deployment.
+var ErrCloudRunServiceNotFound = errors.New("Cloud Run service not found")
+
 // OIDCProviderConfig holds configuration for a WIF OIDC provider.
 type OIDCProviderConfig struct {
 	IssuerURI          string
@@ -120,6 +125,10 @@ type ServiceRevisionInfo struct {
 	RecentRevisions []RevisionSummary
 	// TrafficEnvVars holds the env vars from the traffic-serving revision.
 	TrafficEnvVars map[string]string
+	// TemplateImage and TrafficImage identify the images configured for the
+	// service template and traffic-serving revision, respectively.
+	TemplateImage string
+	TrafficImage  string
 	// TrafficEnvVarsFromTemplate is true when TrafficEnvVars were taken from
 	// the service template because the traffic-serving revision could not be
 	// read. Such values may not reflect what the mint is actually serving.
@@ -1709,6 +1718,9 @@ func (c *LiveGCFClient) GetServiceTrafficEnvVars(ctx context.Context, projectID,
 
 	if getResp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(getResp.Body, 1<<20))
+		if getResp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("getting Cloud Run service: %w", ErrCloudRunServiceNotFound)
+		}
 		return nil, fmt.Errorf("unexpected status %d getting Cloud Run service: %s", getResp.StatusCode, gcp.ExtractErrorMessage(body))
 	}
 
@@ -1879,7 +1891,8 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 		Template struct {
 			Revision   string `json:"revision"`
 			Containers []struct {
-				Env []struct {
+				Image string `json:"image"`
+				Env   []struct {
 					Name  string `json:"name"`
 					Value string `json:"value"`
 				} `json:"env"`
@@ -1902,6 +1915,9 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 
 	info := &ServiceRevisionInfo{
 		TemplateRevision: service.Template.Revision,
+	}
+	if len(service.Template.Containers) > 0 {
+		info.TemplateImage = service.Template.Containers[0].Image
 	}
 
 	// Find the revision currently serving the most traffic. Uses
@@ -2013,7 +2029,8 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 			if revResp.StatusCode == http.StatusOK {
 				var revision struct {
 					Containers []struct {
-						Env []struct {
+						Image string `json:"image"`
+						Env   []struct {
 							Name  string `json:"name"`
 							Value string `json:"value"`
 						} `json:"env"`
@@ -2023,6 +2040,7 @@ func (c *LiveGCFClient) GetServiceRevisionInfo(ctx context.Context, projectID, r
 				if err := json.Unmarshal(revBody, &revision); err == nil {
 					envVars := make(map[string]string)
 					if len(revision.Containers) > 0 {
+						info.TrafficImage = revision.Containers[0].Image
 						for _, e := range revision.Containers[0].Env {
 							envVars[e.Name] = e.Value
 						}

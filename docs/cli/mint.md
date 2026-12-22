@@ -151,12 +151,13 @@ Example: `--per-repo-wif-repos=` clears `PER_REPO_WIF_REPOS` without requiring `
 | `--pem-dir` | | Directory containing `{role}.pem` files for PEM bootstrap |
 | `--app-set` | `fullsend-ai` | App set name for PEM bootstrap |
 | `--roles` | _(default roles)_ | Comma-separated role names to bootstrap with `--pem-dir`. Overrides the default set. Example: `--roles=fullsend,triage,coder,review,retro,prioritize`. The `e2e` role is internal-only and not intended for user configuration |
+| `--app-id` | | For `mint deploy`, known GitHub App ID as `role=id`. Repeat for each role whose slug lookup you want to skip. Requires `--pem-dir`; roles without an explicit ID use lookup. Each supplied ID is verified against its PEM and expected app slug |
 | `--public` | `false` | Deploy public mint (`PER_REPO_WIF_REPOS=*`). Mutually exclusive with `--per-repo-wif-repos` on Cloudflare |
 | `--status-auth` | `oidc` | Comma-separated status auth modes. Each non-oidc mode selects a Go build tag. Modes: `oidc`, `github`. `oidc` is always compiled in; `github` requires `--status-github-group` |
 | `--status-github-group` | | `ORG/TEAM` slug for GitHub status auth (required when `github` mode enabled). Example: `--status-github-group=acme/platform-team` |
 | `--source-dir` | | Path to local mint source (default: checkout path when present, embedded otherwise) |
 | `--dry-run` | `false` | Preview changes without making them |
-| `--skip-deploy` | `false` | Skip code upload, reuse existing function (GCP only) |
+| `--skip-deploy` | `false` | Skip code upload, reuse existing function; supplied PEM-bootstrap App IDs are still reconciled (GCP only) |
 | `--worker-name` | `fullsend-mint` | Cloudflare Worker script name (Cloudflare only) |
 | `--preview` | `""` | Preview alias for `wrangler versions upload` (Cloudflare only). Example: `--preview=bt-run-42` |
 | `--per-repo-wif-repos` | | Comma-separated per-repo WIF repos (Cloudflare only, sets `PER_REPO_WIF_REPOS`). Mutually exclusive with `--public` |
@@ -250,7 +251,7 @@ fullsend mint delete --platform cloudflare --preview bt-run-42
 
 ## `mint add-role`
 
-Registers a GitHub App role on the mint by uploading its PEM key and recording the app ID.
+Registers a GitHub App role on the mint by uploading its PEM key and recording the app ID. Here `--app-id` is a single numeric ID; it is distinct from `mint deploy`'s repeatable `--app-id role=id` option.
 
 ```bash
 fullsend mint add-role <role> \

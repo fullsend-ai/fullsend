@@ -64,6 +64,7 @@ fullsend
 │   ├── --verbose                            #   Show scrubbed API error text; log GitLab requests to stderr
 │   ├── install      [repos...]              # Converge declared repos to repos.yaml (provision, repair drift, upgrade); positional args only filter declared entries
 │   │   ├── -f, --manifest <path>            #   Path or URL to repos.yaml (default: repos.yaml; must exist)
+│   │   ├── --changed-from <path>            #   Select only repos whose resolved config differs from an older repos.yaml, or that it does not declare
 │   │   ├── --dry-run                        #   Preview without making changes
 │   │   ├── --json                           #   Write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
