@@ -3514,7 +3514,7 @@ func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, n
 		return forge.SecretProtection{}, nil
 	}
 	if err != nil {
-		return forge.SecretProtection{}, err
+		return forge.SecretProtection{}, secretReadError(err)
 	}
 	var metadata struct {
 		CreatedAt time.Time `json:"created_at"`
@@ -6112,6 +6112,25 @@ func (c *LiveClient) ListOrgVariables(ctx context.Context, org string) ([]forge.
 	return all, nil
 }
 
+// isPersonalRepo confirms the owner before treating an unsupported
+// organization endpoint as an empty set of inherited credentials.
+func (c *LiveClient) isPersonalRepo(ctx context.Context, owner, repo string) (bool, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
+	if err != nil {
+		return false, err
+	}
+	var metadata struct {
+		Owner struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"owner"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return false, err
+	}
+	return metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner), nil
+}
+
 // ListInheritedRepoVariables lists the organization variables available to
 // a repository, honoring each variable's repository visibility (paginated).
 func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo string) ([]forge.OrgVariable, error) {
@@ -6127,19 +6146,10 @@ func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo
 				// inherit organization variables. Verify ownership before
 				// treating this as empty: an organization error must not hide
 				// inherited credentials from the caller's safety checks.
-				var metadata struct {
-					Owner struct {
-						Login string `json:"login"`
-						Type  string `json:"type"`
-					} `json:"owner"`
-				}
-				ownerResp, ownerErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
-				if ownerErr == nil {
-					ownerErr = decodeJSON(ownerResp, &metadata)
-				}
+				personal, ownerErr := c.isPersonalRepo(ctx, owner, repo)
 				if ownerErr != nil {
 					err = errors.Join(err, fmt.Errorf("verify repository owner: %w", ownerErr))
-				} else if metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner) {
+				} else if personal {
 					return nil, nil
 				}
 			}

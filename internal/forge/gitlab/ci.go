@@ -542,6 +542,11 @@ func (c *LiveClient) OrgSecretExists(_ context.Context, _, _ string) (bool, erro
 	return false, forge.ErrNotSupported
 }
 
+// InheritedRepoSecretExists is not supported for GitLab CI/CD variables.
+func (c *LiveClient) InheritedRepoSecretExists(_ context.Context, _, _, _ string) (bool, error) {
+	return false, forge.ErrNotSupported
+}
+
 // DeleteOrgSecret is not supported on GitLab (per-repo mode).
 func (c *LiveClient) DeleteOrgSecret(_ context.Context, _, _ string) error {
 	return forge.ErrNotSupported

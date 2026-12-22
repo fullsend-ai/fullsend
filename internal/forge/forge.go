@@ -1503,6 +1503,11 @@ type Client interface {
 	// preserving same-named variables in named environments.
 	DeleteRepoVariable(ctx context.Context, owner, repo, name string) error
 
+	// InheritedRepoSecretExists reports whether workflows can use a named
+	// organization secret shared with this repository. RepoSecretExists
+	// and GetRepoSecretProtection only inspect repository-owned secrets.
+	InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error)
+
 	// Org-level secrets (cleanup of legacy dispatch tokens)
 	OrgSecretExists(ctx context.Context, org, name string) (bool, error)
 	DeleteOrgSecret(ctx context.Context, org, name string) error

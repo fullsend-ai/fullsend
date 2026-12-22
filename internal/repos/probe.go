@@ -23,6 +23,10 @@ type ComponentStatus struct {
 	// Present is true when the component exists on the forge.
 	Present bool
 
+	// Inherited components can satisfy a requirement before any Fullsend
+	// resources have been installed in the repository.
+	Inherited bool
+
 	// Expected is the manifest's desired value. Empty when value
 	// checking does not apply (e.g., secrets whose values cannot be
 	// read back, or when no expected value was provided).
@@ -79,7 +83,7 @@ func DriftFieldName(componentName string) string {
 // expectedVarValues maps variable names to their expected values for
 // value-level drift detection. Pass nil for presence-only checking.
 func ProbeComponents(ctx context.Context, client forge.Client, owner, repo, forgeName string, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
-	return probeComponents(ctx, client, owner, repo, forgeName, "", false, false, fc, expectedVarValues)
+	return probeComponents(ctx, client, owner, repo, forgeName, "", credentialProbe{}, fc, expectedVarValues)
 }
 
 // ProbeComponentsForAuth is ProbeComponents for a repository whose
@@ -97,7 +101,7 @@ func ProbeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 // mix probes the secrets of every selected method; the GCP pair is
 // required only when vertex-wif is among them.
 func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
-	return probeComponents(ctx, client, owner, repo, forgeName, auth, auth == "", false, fc, expectedVarValues)
+	return probeComponents(ctx, client, owner, repo, forgeName, auth, credentialProbe{gatewayOnly: auth == ""}, fc, expectedVarValues)
 }
 
 // ProbeComponentsForConfig is ProbeComponentsForAuth for a resolved
@@ -107,14 +111,30 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 // then probed and must be present to match, because runs fail without it.
 // An oidc gateway-only repository needs no secret.
 func ProbeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
-	return probeComponents(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.InferenceAuth, cfg.InferenceAuth == "", cfg.requiresGatewayAPIKey(), fc, expectedVarValues)
+	return probeComponentsForConfig(ctx, client, cfg, fc, expectedVarValues, false)
+}
+
+// A supplied key is a repository write. Probe only its local destination
+// so install can plan an add without depending on organization access.
+func probeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string, openAIKeySupplied bool) ([]ComponentStatus, error) {
+	creds := credentialProbe{
+		gatewayOnly:       cfg.InferenceAuth == "",
+		gatewayAPIKey:     cfg.requiresGatewayAPIKey(),
+		openAIKeySupplied: openAIKeySupplied,
+	}
+	return probeComponents(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.InferenceAuth, creds, fc, expectedVarValues)
+}
+
+type credentialProbe struct {
+	gatewayOnly       bool
+	gatewayAPIKey     bool
+	openAIKeySupplied bool
 }
 
 // probeComponents implements ProbeComponents, ProbeComponentsForAuth, and
-// ProbeComponentsForConfig. gatewayOnly skips the provider-secret
-// components entirely; gatewayAPIKey then probes the gateway API key
-// secret in their place.
-func probeComponents(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, gatewayOnly, gatewayAPIKey bool, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
+// ProbeComponentsForConfig. A gateway-only probe skips provider secrets
+// and checks the gateway key only when the gateway requires it.
+func probeComponents(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, creds credentialProbe, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
 	var results []ComponentStatus
 
 	// Workflow presence is the current carrier (WorkflowPaths).
@@ -315,15 +335,15 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 	if auth != "" {
 		probedSecrets = inferenceSecretsForAuth(auth)
 	}
-	if gatewayOnly {
+	if creds.gatewayOnly {
 		probedSecrets = nil
-		if gatewayAPIKey {
+		if creds.gatewayAPIKey {
 			probedSecrets = []string{forge.SecretInferenceGatewayAPIKey}
 		}
 	}
 	for _, secretName := range probedSecrets {
 		if (inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) && secretName == forge.SecretOpenAIAPIKey) ||
-			(gatewayOnly && secretName == forge.SecretInferenceGatewayAPIKey) {
+			(creds.gatewayOnly && secretName == forge.SecretInferenceGatewayAPIKey) {
 			// Existence alone is not readiness: jobs only get a masked,
 			// protected, wildcard-scoped environment variable. Present
 			// keeps meaning "exists"; Match reports usability.
@@ -335,6 +355,17 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 				Name:    "secret:" + secretName,
 				Present: prot.Exists,
 				Match:   prot.Exists,
+			}
+			if !prot.Exists && !creds.openAIKeySupplied && forgeName == ForgeGitHub && secretName == forge.SecretOpenAIAPIKey {
+				// Only the effective credential check may inherit a key.
+				// Cleanup and orphan detection must stay repository-local.
+				shared, err := client.InheritedRepoSecretExists(ctx, owner, repo, secretName)
+				if err != nil {
+					return nil, fmt.Errorf("checking %s shared with %s/%s: %w", secretName, owner, repo, err)
+				}
+				cs.Inherited = shared
+				cs.Present = shared
+				cs.Match = shared
 			}
 			if defect := openAIKeyDefect(prot); defect != "" {
 				cs.Expected = "masked, protected environment variable"
@@ -382,7 +413,7 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 		results = append(results, conflict...)
 		return results, nil
 	}
-	if gatewayOnly || (auth != "" && (!inferenceAuthHas(auth, InferenceAuthOpenAIWIF) || inferenceAuthHas(auth, InferenceAuthVertexWIF))) {
+	if creds.gatewayOnly || (auth != "" && (!inferenceAuthHas(auth, InferenceAuthOpenAIWIF) || inferenceAuthHas(auth, InferenceAuthVertexWIF))) {
 		// The selected methods' credentials are required; a gateway-only
 		// repository has none to probe.
 		return results, nil
