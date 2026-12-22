@@ -218,6 +218,9 @@ jobs:
               exit 0
             }
           fi
+          # The complete change list, for the suite's shadow scenario selection
+          # (BEHAVIOUR_CHANGED_FILES below). The early exits above leave no list.
+          printf '%s\n' "$FILES" > "${RUNNER_TEMP}/behaviour-changed-files.txt"
           # Any Go change runs the suite: shared dependencies extend beyond
           # the explicit non-Go paths. Keep both filters in sync and covered
           # by scripts/check-live-test-relevance-test.sh.
@@ -262,6 +265,10 @@ jobs:
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
+          # Shadow scenario selection: the suite reports which scenarios this
+          # change can affect (change-selection.json) and still runs them all.
+          # The changes step writes the list; a push to main has none.
+          BEHAVIOUR_CHANGED_FILES: ${{ runner.temp }}/behaviour-changed-files.txt
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
           INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"

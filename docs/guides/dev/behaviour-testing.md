@@ -169,6 +169,7 @@ pkg/behaviourtest/   # RunSuite public entry (build tag: behaviour);
   suite/             # InitScenario (tags, hooks, step registration)
   failclass/         # Failure classification: infrastructure vs scenario
   retryselect/       # Feature paths for an infra retry: the failed scenarios
+  changeselect/      # Feature paths a change can affect (shadow mode)
 ```
 
 In-repo live-test infrastructure (not a public API):
@@ -1147,6 +1148,57 @@ still gets its own wait. Once the budget is spent, a new wait ends where its
 uncovered time would exceed the budget, or is skipped if none is left. A
 wait cut short keeps the time it reserved. A scenario whose context is
 already cancelled skips the wait and uses none of the time.
+
+### Scenario selection by change (shadow mode)
+
+The suite can report which scenarios a change can affect. Today it only
+reports: every scenario still runs. The reports show how much a run could
+skip, and whether a failure ever falls outside the selection, before any
+scenario is skipped.
+
+`e2e/behaviour/selection.txt` holds the rules, one per line:
+
+```
+<path regexp> [@environment,...] <effect>
+```
+
+- The regexp matches changed paths, relative to the repository root.
+- `@dev,stage` limits a rule to those `ENVIRONMENT` values. Without it the
+  rule applies everywhere.
+- The effect is `none` (a change there cannot affect the suite), `all`, or
+  one or more feature paths relative to `e2e/behaviour`. A feature path can
+  use the regexp's capture groups, such as `$1`.
+
+The first rule that matches a changed file decides for that file. The
+selection fails open: a file that no rule matches selects every scenario, and
+so do an empty change list and a rule that names a feature path that does not
+exist. Add a rule only when its answer is certain. `TestSelectionRules` in
+`e2e/behaviour/selection_test.go` pins what the rules answer.
+
+Set `BEHAVIOUR_CHANGED_FILES` to a file that lists the changed paths, one per
+line. The suite (`pkg/behaviourtest/changeselect`) then logs a
+`[change-select] shadow:` line and, when `BEHAVIOUR_ARTIFACT_DIR` is set,
+writes `change-selection.json` there:
+
+```json
+{
+  "mode": "shadow",
+  "environment": "dev",
+  "changed_files": 3,
+  "all": false,
+  "paths": ["features/triage/triage.feature"]
+}
+```
+
+`all` is true when the change selects every scenario, and `reason` then names
+the file that decided it. Otherwise `paths` lists the run's feature paths the
+change can affect; an empty list means none. A missing change list, or a
+change list or rules file that cannot be read, skips the report and never
+fails the run. An infra retry does not report.
+
+In CI the live `behaviour` job passes the change list on `merge_group` and
+`/ok-to-test <sha> live` runs. A push to `main` and the emulator job do not
+pass one yet.
 
 ### Repo allocation via the shared slot driver
 

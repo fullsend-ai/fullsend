@@ -1,0 +1,23 @@
+# Which behaviour scenarios a change can affect: <path regexp> [@environment,...] <effect>
+# Read by pkg/behaviourtest/changeselect. Paths are relative to the repository
+# root. The first rule that matches a changed file decides for that file. The
+# effect is "none", "all", or feature paths relative to this directory, which
+# may use the regexp's capture groups. A file that no rule matches selects
+# every scenario, so add a rule only when its answer is certain.
+#
+# Shadow mode: the suite reports the selection (change-selection.json) and
+# still runs every scenario.
+
+# Unit tests outside this suite are compiled into neither the suite nor the
+# fullsend binary it drives.
+^(cmd|internal|pkg)/.*_test\.go$          none
+
+# The emulator workflow and the files only it reads.
+^\.github/workflows/behaviour-github-emulator\.yml$  @dev,stage none
+^e2e/behaviour/github-emulator/           @dev,stage none
+
+# The documentation site.
+^docs/                                    none
+
+# A feature file affects its own scenarios.
+^e2e/behaviour/(features/.+\.feature)$    $1
