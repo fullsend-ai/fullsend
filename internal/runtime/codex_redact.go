@@ -132,14 +132,22 @@ func codexRedactJSONLine(line []byte) []byte {
 // sensitiveTranscriptKey reports whether a transcript key names a credential,
 // so its value is masked even when it has no recognizable shape. It applies
 // the shared rule (security.SensitiveKey), which matches a word anywhere in
-// the name, so "github_token" and "database_password" count. The one
-// exemption is an author field: "author" contains "auth", and masking it
-// loses the sender a transcript parser reads (fullsend#9944), so a key with
-// "author" in it is skipped unless it also names an authorization.
+// the name, so "github_token" and "database_password" count.
+//
+// An author field is exempt: "author" contains "auth", and masking it loses
+// the sender a transcript parser reads (fullsend#9944). The exemption has to
+// be narrow, though. It applies only when "author" is the whole reason the
+// key looks sensitive, which is why the name is tested again with "author"
+// removed: "authorizer_token" and "author_secret" name a credential on their
+// own and stay masked, while "author" and "authors" do not. "authorization"
+// is a credential whatever else it contains, so it never reaches that test.
 func sensitiveTranscriptKey(k string) bool {
 	lower := strings.ToLower(k)
-	if strings.Contains(lower, "author") && !strings.Contains(lower, "authorization") {
-		return false
+	if strings.Contains(lower, "authorization") {
+		return true
+	}
+	if withoutAuthor := strings.ReplaceAll(lower, "author", ""); withoutAuthor != lower {
+		return security.SensitiveKey(withoutAuthor)
 	}
 	return security.SensitiveKey(k)
 }

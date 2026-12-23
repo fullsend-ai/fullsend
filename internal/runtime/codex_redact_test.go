@@ -228,6 +228,34 @@ func TestCodexRedactJSONLine_MasksValuesUnderSensitiveKeys(t *testing.T) {
 	}
 }
 
+// The author exemption is narrow: it applies only when "author" is the whole
+// reason a key looks sensitive. A key that names a credential on its own
+// keeps its value masked, and a sender field keeps its value readable.
+func TestSensitiveTranscriptKey_AuthorExemptionIsNarrow(t *testing.T) {
+	t.Parallel()
+	for _, k := range []string{
+		"authorizer_token", "author_secret", "author_api_key", "authorization",
+		"proxy-authorization", "password", "github_token", "database_password",
+	} {
+		assert.True(t, sensitiveTranscriptKey(k), "%s names a credential", k)
+	}
+	for _, k := range []string{"author", "authors", "author_id", "authored_by", "message", "role"} {
+		assert.False(t, sensitiveTranscriptKey(k), "%s is not a credential", k)
+	}
+}
+
+// End to end on a line: a credential-naming author key is masked while the
+// sender field beside it survives. The values are opaque and unregistered,
+// so only the key can drive the masking.
+func TestCodexRedactJSONLine_MasksAuthorNamedCredentialKeys(t *testing.T) {
+	t.Parallel()
+	line := `{"author":"somebody-long-name","authorizer_token":"opaque-authorizer-value","author_secret":"opaque-authsec-value"}`
+	got := string(codexRedactJSONLine([]byte(line)))
+	assert.NotContains(t, got, "opaque-authorizer-value")
+	assert.NotContains(t, got, "opaque-authsec-value")
+	assert.Contains(t, got, "somebody-long-name", "the sender field is still readable")
+}
+
 // A registered secret that happens to be part of a JSON number is not
 // replaced there: rewriting a number would leave invalid JSON, and the number
 // is not a credential a reader can use.
