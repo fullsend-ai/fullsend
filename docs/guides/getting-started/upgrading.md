@@ -121,12 +121,20 @@ v0.55.0. On an older CLI, download the release from
 
 ### 4. Preview the change
 
-For an existing GitHub install without vendoring, a contributor with a fork
-can [propose just the workflow upgrade](../../cli/repos.md#upgrade-workflows-from-a-fork).
-Run `fullsend repos install --scaffold-only --dry-run` with the target pin,
-then remove `--dry-run` to open the PR. After merge, ask an administrator
-to check `fullsend repos status`. Use the regular procedure below for
-changes to settings or credentials.
+For an existing non-vendored GitHub install, you can
+[propose just the workflow upgrade](../../cli/repos.md#upgrade-workflows-from-a-fork).
+Use a user token that can read the target's contents and Actions variables,
+write workflows to your fork and open a pull request.
+
+1. Set `fullsend_ref` for the target in `repos.yaml` to a release tag or commit SHA.
+2. Preview the changes with `fullsend repos install acme/api --scaffold-only --dry-run`.
+   To use an existing team fork, add `--scaffold-fork my-team/api-fork` to this command.
+3. Review the list of workflow files. Repeat the same command without
+   `--dry-run` to open the PR. By default the CLI reuses or creates your personal fork.
+4. After merge, ask an administrator to run `fullsend repos status --repo acme/api`
+   with the same manifest to check credentials, variables and settings.
+
+Use the regular procedure below for changes to settings or credentials.
 
 Choose the route first. On GitLab, use the manifest route
 (`fullsend repos install`); there is no `gitlab setup` command. On GitHub,

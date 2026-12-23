@@ -3596,7 +3596,7 @@ func (c *LiveClient) RepoVariableExists(ctx context.Context, owner, repo, name s
 func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error) {
 	resp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/variables/%s", owner, repo, name), nil)
 	if err != nil {
-		return "", false, fmt.Errorf("get variable %s: %w", name, err)
+		return "", false, fmt.Errorf("get variable %s: %w", name, wrapForbidden(err))
 	}
 	defer resp.Body.Close()
 
@@ -3604,7 +3604,7 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 		return "", false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", false, &APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"}
+		return "", false, wrapForbidden(&APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"})
 	}
 
 	var result struct {

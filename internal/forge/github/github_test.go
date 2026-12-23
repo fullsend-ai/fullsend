@@ -158,6 +158,19 @@ func TestGetRepo_ReportsIDAndDescription(t *testing.T) {
 	assert.True(t, repo.CreatedAt.IsZero(), "created_at absent from the response")
 }
 
+func TestGetRepo_NonFork(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/repos/myorg/slot", r.URL.Path)
+		fmt.Fprint(w, `{"full_name":"myorg/slot","fork":false}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	repo, err := newTestClient(t, srv).GetRepo(context.Background(), "myorg", "slot")
+	require.NoError(t, err)
+	assert.False(t, repo.Fork)
+	assert.Empty(t, repo.ParentFullName)
+}
+
 func TestGetRepo_Visibility(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -2054,6 +2067,25 @@ func TestRepoSecretExists(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, exists)
 	})
+}
+
+func TestGetRepoVariableAccess(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/acme/api/actions/variables/VAR", r.URL.Path)
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(srv.Close)
+			_, exists, err := newTestClient(t, srv).GetRepoVariable(context.Background(), "acme", "api", "VAR")
+			assert.False(t, exists)
+			if status == http.StatusForbidden {
+				require.ErrorIs(t, err, forge.ErrForbidden)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestCreateOrUpdateRepoVariable_Patch(t *testing.T) {

@@ -138,6 +138,9 @@ func checkUpgradeDirection(ctx context.Context, resolver *RefResolver, current, 
 func checkScaffoldVariables(ctx context.Context, rc ResolvedConfig) error {
 	for _, name := range requiredVarsForForge(rc.Forge) {
 		value, exists, err := rc.ForgeConfig.Client.GetRepoVariable(ctx, rc.Owner, rc.Repo, name)
+		if forge.IsForbidden(err) {
+			return fmt.Errorf("cannot read %s: check the token's Variables read permission on %s/%s: %w", name, rc.Owner, rc.Repo, err)
+		}
 		if err != nil {
 			return fmt.Errorf("checking required variable %s: %w", name, err)
 		}
@@ -149,7 +152,11 @@ func checkScaffoldVariables(ctx context.Context, rc ResolvedConfig) error {
 		if name == forge.VarAppSet && rc.AppSet == appsetup.DefaultAppSet {
 			continue
 		}
-		return fmt.Errorf("required variable %s is missing and has no usable fallback; ask an administrator to run fullsend repos install", name)
+		if !exists {
+			// GitHub may hide a variable from a token that cannot read it.
+			return fmt.Errorf("required variable %s is missing or inaccessible; check Variables read permission or ask an administrator to run fullsend repos install", name)
+		}
+		return fmt.Errorf("required variable %s is empty; ask an administrator to run fullsend repos install", name)
 	}
 	return nil
 }

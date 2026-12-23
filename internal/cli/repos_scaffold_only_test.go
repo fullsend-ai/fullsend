@@ -33,6 +33,31 @@ func scaffoldOnlyFixture(t *testing.T) (*reposInstallConfig, *forge.FakeClient) 
 	return &reposInstallConfig{manifest: writeTestManifest(t, testManifestYAML), testClient: fc, concurrency: 1, scaffoldOnly: true}, fc
 }
 
+type scaffoldProposalRecorder struct {
+	*forge.FakeClient
+	body string
+}
+
+func (c *scaffoldProposalRecorder) CreateCrossRepoChangeProposal(ctx context.Context, owner, repo, headOwner, headRepo, title, body, head, base string) (*forge.ChangeProposal, error) {
+	c.body = body
+	return c.FakeClient.CreateCrossRepoChangeProposal(ctx, owner, repo, headOwner, headRepo, title, body, head, base)
+}
+
+func TestScaffoldOnlyFirstFork(t *testing.T) {
+	opts, fc := scaffoldOnlyFixture(t)
+	fc.ExistingForks = nil
+	recorder := &scaffoldProposalRecorder{FakeClient: fc}
+	opts.testClient = recorder
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Equal(t, []string{"acme/api"}, fc.CreatedForks)
+	require.Len(t, fc.CreatedProposals, 1)
+	pr := fc.CreatedProposals[0]
+	assert.Equal(t, "contributor/api", pr.HeadRepo)
+	assert.Equal(t, "chore: bump fullsend from v0.9.0 to v1.0.0", pr.Title)
+	assert.Equal(t, "contributor:fullsend/bump-v1.0.0", pr.Head)
+	assert.Contains(t, recorder.body, "After merge, ask an administrator to run fullsend repos status")
+}
+
 func TestScaffoldOnlyForkUpgrade(t *testing.T) {
 	for _, fork := range []string{"", "teams/api-fork"} {
 		t.Run("fork="+fork, func(t *testing.T) {
@@ -83,7 +108,9 @@ func TestScaffoldOnlyForkUpgrade(t *testing.T) {
 			for _, f := range commit.Files {
 				fc.FileContents["acme/api/"+f.Path] = f.Content
 			}
-			require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+			progress.Reset()
+			require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, &progress))
+			assert.Contains(t, progress.String(), "acme/api: workflows already current")
 			assert.Len(t, fc.CreatedProposals, 1)
 		})
 	}
@@ -121,6 +148,30 @@ func TestScaffoldOnlyRefusals(t *testing.T) {
 		{"custom app set", "FULLSEND_APP_SET", func(o *reposInstallConfig, _ *forge.FakeClient) {
 			o.manifest = writeTestManifest(t, strings.Replace(testManifestYAML, "github:", "github:\n  app_set: custom", 1))
 		}},
+		{"signoff identity", "signoff requires a GitHub user identity", func(o *reposInstallConfig, fc *forge.FakeClient) {
+			o.manifest = writeTestManifest(t, signoffManifest("true", "", ""))
+			fc.AuthenticatedUserIdentity = nil
+		}},
+		{"multiple targets", "--scaffold-fork requires exactly one selected repository", func(o *reposInstallConfig, fc *forge.FakeClient) {
+			o.scaffoldFork = "teams/api"
+			o.manifest = writeTestManifest(t, testManifestYAML+"    - name: acme/web\n")
+			fc.FileContents["acme/web/.github/workflows/fullsend.yml"] = fc.FileContents[oldScaffoldPath]
+			fc.VariableValues["acme/web/FULLSEND_MINT_URL"] = "https://mint.example.com"
+		}},
+		{"forgejo", "supports existing GitHub installations only", func(o *reposInstallConfig, _ *forge.FakeClient) {
+			o.manifest = writeTestManifest(t, testManifestYAML+`forgejo:
+  instances:
+    - alias: home
+      url: https://forgejo.example.com
+      repos:
+        - name: acme/api
+`)
+			o.repoFilter = []string{"forgejo:home/acme/api"}
+		}},
+		{"not a fork", "must be a fork", func(o *reposInstallConfig, fc *forge.FakeClient) {
+			o.scaffoldFork = "teams/api"
+			fc.Repos = append(fc.Repos, forge.Repository{FullName: o.scaffoldFork, ParentFullName: "acme/api"})
+		}},
 		{"wrong parent", "must be a fork", func(o *reposInstallConfig, fc *forge.FakeClient) {
 			o.scaffoldFork = "teams/api"
 			fc.Repos = append(fc.Repos, forge.Repository{FullName: o.scaffoldFork, Fork: true, ParentFullName: "someone/api"})
@@ -139,6 +190,11 @@ func TestScaffoldOnlyRefusals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			opts, fc := scaffoldOnlyFixture(t)
 			tt.setup(opts, fc)
+			if tt.name != "fork lookup" { // Automatic fork discovery runs only during delivery.
+				opts.dryRun = true
+				require.ErrorContains(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard), tt.want)
+				opts.dryRun = false
+			}
 			err := runReposInstallWithReport(context.Background(), opts, nil, io.Discard)
 			require.ErrorContains(t, err, tt.want)
 			assert.Empty(t, fc.CreatedForks)

@@ -23,9 +23,27 @@ func runScaffoldOnly(ctx context.Context, opts *reposInstallConfig, manifest *re
 	if opts.scaffoldFork != "" && len(plans) != 1 {
 		return fmt.Errorf("--scaffold-fork requires exactly one selected repository")
 	}
+	var fork layers.ScaffoldFork
+	if opts.scaffoldFork != "" {
+		fc, err := clients.ConfigFor(repos.ForgeGitHub)
+		if err != nil {
+			return err
+		}
+		target := plans[0].Result
+		fork, err = layers.CheckScaffoldFork(ctx, fc.Client, target.Owner, target.Repo, opts.scaffoldFork)
+		if err != nil {
+			return err
+		}
+	}
 	trailers, err := resolveRepoSignOffTrailers(ctx, clients, printer, manifest, opts.repoFilter, nil, opts.dryRun)
 	if err != nil {
 		return err
+	}
+	trailer := trailers[repos.ForgeGitHub]
+	for _, plan := range plans {
+		if plan.Signoff && len(plan.Files) > 0 && trailer == "" {
+			return fmt.Errorf("signoff requires a GitHub user identity")
+		}
 	}
 	var results []repos.ConvergeResult
 	var failures []error
@@ -40,7 +58,7 @@ func runScaffoldOnly(ctx context.Context, opts *reposInstallConfig, manifest *re
 			}
 			printer.StepWarn(scaffoldOnlyWarning)
 			if !opts.dryRun {
-				url, err := deliverScaffoldUpgrade(ctx, clients, printer, plan, opts.scaffoldFork, trailers[repos.ForgeGitHub])
+				url, err := deliverScaffoldUpgrade(ctx, clients, printer, plan, fork, trailer)
 				if err != nil {
 					result.Error = fmt.Errorf("%s: %w", name, err)
 					failures = append(failures, result.Error)
@@ -58,7 +76,7 @@ func runScaffoldOnly(ctx context.Context, opts *reposInstallConfig, manifest *re
 }
 
 func deliverScaffoldUpgrade(ctx context.Context, clients repos.ForgeClientFactory, printer *ui.Printer,
-	plan repos.ScaffoldUpgrade, fork, trailer string) (string, error) {
+	plan repos.ScaffoldUpgrade, fork layers.ScaffoldFork, trailer string) (string, error) {
 	owner, repo := plan.Result.Owner, plan.Result.Repo
 	fc, err := clients.ConfigFor(repos.ForgeGitHub)
 	if err != nil {
@@ -75,9 +93,6 @@ func deliverScaffoldUpgrade(ctx context.Context, clients repos.ForgeClientFactor
 	})
 	meta.PRBody += "\n\n" + scaffoldOnlyWarning
 	if plan.Signoff {
-		if trailer == "" {
-			return "", fmt.Errorf("signoff requires a GitHub user identity")
-		}
 		meta.CommitMsg += "\n\n" + trailer
 	}
 	return layers.CommitScaffoldFromFork(ctx, fc.Client, printer, owner, repo, target.DefaultBranch, fork, meta, plan.Files)
