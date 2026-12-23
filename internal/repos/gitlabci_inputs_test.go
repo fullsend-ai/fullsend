@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -617,4 +618,38 @@ func TestGitLabAgentBridgeRequiresExplicitNoExpand(t *testing.T) {
 	variables := doc.Content[0]
 	assert.True(t, gitlabVariableBridgesInput(variables, "STAGE", "stage"))
 	assert.True(t, gitlabVariableBridgesInput(variables, "OTHER", "stage"))
+}
+
+func TestMergeGitLabCIPreservesExistingExtendedContract(t *testing.T) {
+	current, err := MergeGitLabCI([]byte("job: {script: echo keep}\n"))
+	require.NoError(t, err)
+	docs, err := decodeGitLabDocuments(current)
+	require.NoError(t, err)
+	inputs := findMappingValue(findMappingValue(docs[0].Content[0], "spec"), "inputs")
+	require.Len(t, inputs.Content, 40)
+	for i := 0; i < 15; i++ {
+		name := fmt.Sprintf("cve_extension_%d", i)
+		inputs.Content = append(inputs.Content, scalarNode(name), inputTestMapping(t, "type: string\ndefault: keep\n"))
+	}
+	extended, err := marshalGitLabDocuments(docs)
+	require.NoError(t, err)
+	merged, err := MergeGitLabCI(extended)
+	require.NoError(t, err)
+	assert.Equal(t, string(extended), string(merged))
+	// Existing extension inputs are not permission to grow an over-limit contract.
+	inputs.Content = inputs.Content[2:]
+	incomplete, err := marshalGitLabDocuments(docs)
+	require.NoError(t, err)
+	_, err = MergeGitLabCI(incomplete)
+	require.ErrorContains(t, err, "maximum is 20")
+}
+
+func TestMergeSpecInputsRefusesGrowingPastDefaultLimit(t *testing.T) {
+	existing := inputTestMapping(t, "spec:\n  inputs: {}\n")
+	inputs := findMappingValue(findMappingValue(existing, "spec"), "inputs")
+	for i := 0; i < 19; i++ {
+		inputs.Content = append(inputs.Content, scalarNode(fmt.Sprintf("custom_%d", i)), inputTestMapping(t, "default: keep\n"))
+	}
+	fixture := inputTestMapping(t, "spec:\n  inputs:\n    new_one: {default: ''}\n    new_two: {default: ''}\n")
+	require.ErrorContains(t, mergeSpecInputs(existing, fixture), "maximum is 20")
 }
