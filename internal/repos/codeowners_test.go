@@ -239,6 +239,8 @@ func TestCheckManifestProtection(t *testing.T) {
 		seedBlockFor  []string
 		seedRaw       string
 		fileErr       bool
+		ineligible    []string
+		eligibleErr   bool
 		wantSupported bool
 		wantOK        bool
 		wantProblem   string
@@ -273,6 +275,19 @@ func TestCheckManifestProtection(t *testing.T) {
 		{name: "satisfied with a code owners read error", forgeName: ForgeGitHub, branch: "main", owners: owners, fileErr: true,
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
 			wantProblem: "checking the code owners file on the default branch"},
+		{name: "satisfied with no eligible owner", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, ineligible: []string{"@acme/admins"},
+			wantSupported: true,
+			wantProblem:   "none of the declared code owners (@acme/admins) is recognized as eligible to approve a required code owner review"},
+		{name: "eligibility lookup error", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, eligibleErr: true, wantSupported: true,
+			wantProblem: "verifying the declared code owners on the default branch"},
+		{name: "satisfied with one ineligible owner", forgeName: ForgeGitHub, branch: "main",
+			owners:        []string{"@acme/admins", "@acme/other"},
+			seedBlockFor:  []string{"@acme/admins", "@acme/other"},
+			rulesets:      []forge.BranchRuleset{protectedRuleset()},
+			ineligible:    []string{"@acme/other"},
+			wantSupported: true, wantOK: true},
 		{name: "gitlab not checked", forgeName: ForgeGitLab, branch: "main", owners: owners},
 		{name: "no code owners", forgeName: ForgeGitHub, branch: "main",
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true, wantProblem: "declares no code_owners"},
@@ -400,6 +415,12 @@ func TestCheckManifestProtection(t *testing.T) {
 			}
 			if tt.fileErr {
 				fc.GetFileContentErrors = map[string]error{"acme/app/.github/CODEOWNERS": errors.New("500")}
+			}
+			for _, o := range tt.ineligible {
+				fc.CodeOwnersIneligible[o] = true
+			}
+			if tt.eligibleErr {
+				fc.Errors["EligibleCodeOwners"] = errors.New("500")
 			}
 			seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, tt.seedBlockFor)
 			if tt.seedRaw != "" {

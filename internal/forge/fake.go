@@ -51,6 +51,7 @@ func NewFakeClient() *FakeClient {
 		ProtectedBranches:        make(map[string]bool),
 		ProtectedBranchRules:     make(map[string]*ProtectedBranchRule),
 		BranchRulesets:           make(map[string][]BranchRuleset),
+		CodeOwnersIneligible:     make(map[string]bool),
 		ProtectedTags:            make(map[string]bool),
 		PipelineSchedules:        make(map[string][]PipelineSchedule),
 		ForceReachableCommits:    make(map[string]int),
@@ -292,6 +293,12 @@ type FakeClient struct {
 	CollaboratorPermissionDetails map[string]GitHubCollaboratorPermissionDetail
 	// CollaboratorPermissionErrors maps "owner/repo/username" → injected errors.
 	CollaboratorPermissionErrors map[string]error
+	// CodeOwnersIneligible names declared code owners EligibleCodeOwners
+	// treats as ineligible to approve a required code owner review. Owners
+	// absent from the map are eligible when their shape qualifies: a user
+	// or team handle matches, an email address or nested team handle
+	// never does, mirroring the GitHub client.
+	CodeOwnersIneligible map[string]bool
 	// PullRequestAuthContexts maps "owner/repo/number" → authorization context.
 	PullRequestAuthContexts map[string]PullRequestAuthorizationContext
 	// IssueLabelEvents maps "owner/repo/number" → labeled timeline events.
@@ -2971,6 +2978,37 @@ func (f *FakeClient) ListBranchRulesets(_ context.Context, owner, repo, branch s
 		}
 	}
 	return out, nil
+}
+
+// EligibleCodeOwners filters owners to those the fake treats as eligible
+// to approve a required code owner review, mirroring the GitHub client:
+// a user or team handle is eligible unless CodeOwnersIneligible names it,
+// an email address or nested team handle never is.
+func (f *FakeClient) EligibleCodeOwners(_ context.Context, _, _ string, owners []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("EligibleCodeOwners"); e != nil {
+		return nil, e
+	}
+
+	eligible := make([]string, 0, len(owners))
+	for _, o := range owners {
+		if f.codeOwnerEligible(o) {
+			eligible = append(eligible, o)
+		}
+	}
+	return eligible, nil
+}
+
+// codeOwnerEligible reports whether o counts as an eligible code owner
+// under the fake's rules. An empty CodeOwnersIneligible map leaves every
+// well-shaped owner eligible, so satisfied-path fixtures keep passing.
+func (f *FakeClient) codeOwnerEligible(o string) bool {
+	if !strings.HasPrefix(o, "@") {
+		return false
+	}
+	return strings.Count(strings.TrimPrefix(o, "@"), "/") <= 1 && !f.CodeOwnersIneligible[o]
 }
 
 func (f *FakeClient) IsProtectedBranch(_ context.Context, owner, repo, branch string) (bool, error) {

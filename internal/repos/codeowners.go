@@ -532,7 +532,11 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 // only enforce an approval for paths that have owners, so a missing,
 // stale or unmanaged file leaves the privileged apply prerequisites not
 // met even when a ruleset qualifies. A planned or unmerged update never
-// satisfies the gate; only the file on the default branch does.
+// satisfies the gate; only the file on the default branch does. When the
+// managed block is current, the forge must also recognize at least one
+// declared owner as eligible to approve a required code owner review:
+// a byte-for-byte current block whose owners GitHub cannot act on still
+// leaves the approval requirement unenforceable (#10704).
 func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, codeOwners []string, p *ManifestProtection) {
 	if len(codeOwners) == 0 {
 		return
@@ -545,12 +549,24 @@ func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, re
 	switch {
 	case plan == nil:
 		p.Problems = append(p.Problems, "no code owners file is in use, so no path requires a code owner review; run repos install and merge its code owners change before enabling privileged apply")
+		return
 	case plan.Created:
 		p.Problems = append(p.Problems, "the default branch has no code owners file, so repos.yaml and the managed workflow files have no owners; run repos install and merge its code owners change before enabling privileged apply")
+		return
 	case plan.Changed && !plan.HadBlock:
 		p.Problems = append(p.Problems, "the code owners file on the default branch has no fullsend managed entries, so repos.yaml and the managed workflow files have no owners; run repos install and merge its code owners change before enabling privileged apply")
+		return
 	case plan.Changed:
 		p.Problems = append(p.Problems, "the fullsend managed code owners entries on the default branch are not current with the declared owners; run repos install and merge its code owners change before enabling privileged apply")
+		return
+	}
+	eligible, err := client.EligibleCodeOwners(ctx, owner, repo, codeOwners)
+	if err != nil {
+		p.Problems = append(p.Problems, safeAPIError("verifying the declared code owners on the default branch", err).Error())
+		return
+	}
+	if len(eligible) == 0 {
+		p.Problems = append(p.Problems, fmt.Sprintf("none of the declared code owners (%s) is recognized as eligible to approve a required code owner review, so the approval requirement cannot be enforced; an admin must grant one of them write access, or repos.yaml must declare a user or team that has it", strings.Join(codeOwners, ", ")))
 	}
 }
 

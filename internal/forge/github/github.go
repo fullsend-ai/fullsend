@@ -5862,6 +5862,92 @@ func (c *LiveClient) GetCollaboratorPermissionDetail(ctx context.Context, owner,
 	}, nil
 }
 
+// EligibleCodeOwners returns the subset of owners that GitHub recognizes
+// as eligible to approve a required code owner review in owner/repo: a
+// user with write, maintain or admin access, or a team with push access
+// to the repository. Email addresses never qualify, because GitHub cannot
+// request a review from them, and neither do handles it cannot resolve.
+// An owner GitHub reports as missing is left out; a lookup failure is
+// returned as an error so callers fail closed.
+func (c *LiveClient) EligibleCodeOwners(ctx context.Context, owner, repo string, owners []string) ([]string, error) {
+	eligible := make([]string, 0, len(owners))
+	for _, o := range owners {
+		ok, err := c.codeOwnerEligible(ctx, owner, repo, o)
+		if err != nil {
+			return nil, fmt.Errorf("checking code owner %s in %s/%s: %w", o, owner, repo, err)
+		}
+		if ok {
+			eligible = append(eligible, o)
+		}
+	}
+	return eligible, nil
+}
+
+// codeOwnerEligible reports whether GitHub can request a required code
+// owner review from o and count its approval: a user with write, maintain
+// or admin access, or a team with push access to the repository.
+func (c *LiveClient) codeOwnerEligible(ctx context.Context, owner, repo, codeOwner string) (bool, error) {
+	handle := strings.TrimPrefix(codeOwner, "@")
+	if handle == codeOwner {
+		// An email address: GitHub cannot request a review from it.
+		return false, nil
+	}
+	user, team, found := strings.Cut(handle, "/")
+	if !found {
+		return c.userCanApprove(ctx, owner, repo, user)
+	}
+	if strings.Contains(team, "/") {
+		// A nested team handle (@org/team/sub) is not a GitHub team.
+		return false, nil
+	}
+	return c.teamCanApprove(ctx, owner, repo, user, team)
+}
+
+// userCanApprove reports whether user has write, maintain or admin access
+// to owner/repo, the least access GitHub counts toward a required review.
+func (c *LiveClient) userCanApprove(ctx context.Context, owner, repo, user string) (bool, error) {
+	perm, err := c.fetchCollaboratorPermission(ctx, owner, repo, user)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	switch perm.baseRole() {
+	case "admin", "maintain", "write":
+		return true, nil
+	}
+	return false, nil
+}
+
+// teamCanApprove reports whether org/team has push access or better to
+// owner/repo. GitHub returns 404 for a team it cannot see or one with no
+// access, so both count as ineligible rather than as a lookup failure.
+func (c *LiveClient) teamCanApprove(ctx context.Context, owner, repo, org, team string) (bool, error) {
+	path := fmt.Sprintf("/orgs/%s/teams/%s/repos/%s/%s",
+		url.PathEscape(org), url.PathEscape(team), url.PathEscape(owner), url.PathEscape(repo))
+	resp, err := c.get(ctx, path)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	var tr struct {
+		Permissions *struct {
+			Admin    bool `json:"admin"`
+			Maintain bool `json:"maintain"`
+			Push     bool `json:"push"`
+		} `json:"permissions"`
+	}
+	if err := decodeJSON(resp, &tr); err != nil {
+		return false, fmt.Errorf("decode team %s: %w", team, err)
+	}
+	return tr.Permissions != nil && (tr.Permissions.Admin || tr.Permissions.Maintain || tr.Permissions.Push), nil
+}
+
 // fetchCollaboratorPermission returns the decoded collaborator permission
 // response without interpreting it.
 func (c *LiveClient) fetchCollaboratorPermission(ctx context.Context, owner, repo, username string) (collaboratorPermission, error) {

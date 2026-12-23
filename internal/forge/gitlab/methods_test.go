@@ -6602,3 +6602,11 @@ func TestListBranchRulesets_NotSupported(t *testing.T) {
 	require.ErrorIs(t, err, forge.ErrNotSupported)
 	require.Nil(t, rulesets)
 }
+
+func TestEligibleCodeOwners_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	eligible, err := client.EligibleCodeOwners(context.Background(), "myorg", "myrepo", []string{"@myorg/team"})
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, eligible)
+}

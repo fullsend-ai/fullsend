@@ -1721,6 +1721,16 @@ type Client interface {
 	// no rulesets.
 	ListBranchRulesets(ctx context.Context, owner, repo, branch string) ([]BranchRuleset, error)
 
+	// EligibleCodeOwners returns the subset of owners that the forge
+	// recognizes as eligible to approve a required code owner review in
+	// owner/repo. GitHub counts a user with write, maintain or admin
+	// access and a team with push access to the repository; email
+	// addresses and handles it cannot resolve do not qualify. An owner
+	// the forge reports as missing is left out of the result; a lookup
+	// failure is returned as an error so callers fail closed. Returns
+	// ErrNotSupported when the forge cannot verify code owner eligibility.
+	EligibleCodeOwners(ctx context.Context, owner, repo string, owners []string) ([]string, error)
+
 	// GetProtectedBranch returns who may push or merge the given branch.
 	// A nil rule with a nil error means the branch is not protected.
 	// GitLab uses these access levels to decide who may create pipelines

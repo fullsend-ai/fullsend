@@ -1037,8 +1037,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"GetWorkflowRunAnnotations": func(fc *FakeClient) []any {
 			return pack(fc.GetWorkflowRunAnnotations(ctx, "o", "r", 1))
 		},
-		"IsProtectedBranch":     func(fc *FakeClient) []any { return pack(fc.IsProtectedBranch(ctx, "o", "r", "main")) },
-		"ListBranchRulesets":    func(fc *FakeClient) []any { return pack(fc.ListBranchRulesets(ctx, "o", "r", "main")) },
+		"IsProtectedBranch":  func(fc *FakeClient) []any { return pack(fc.IsProtectedBranch(ctx, "o", "r", "main")) },
+		"ListBranchRulesets": func(fc *FakeClient) []any { return pack(fc.ListBranchRulesets(ctx, "o", "r", "main")) },
+		"EligibleCodeOwners": func(fc *FakeClient) []any {
+			return pack(fc.EligibleCodeOwners(ctx, "o", "r", []string{"@u"}))
+		},
 		"GetProtectedBranch":    func(fc *FakeClient) []any { return pack(fc.GetProtectedBranch(ctx, "o", "r", "main")) },
 		"ListProtectedBranches": func(fc *FakeClient) []any { return pack(fc.ListProtectedBranches(ctx, "o", "r")) },
 		"ListProtectedTags":     func(fc *FakeClient) []any { return pack(fc.ListProtectedTags(ctx, "o", "r")) },
