@@ -459,17 +459,14 @@ func upsertAgentSource(agents []config.AgentEntry, name, newSource string) []con
 // Ref fields: an empty value leaves that field as it is, so an override-
 // only entry carries just the fields that changed.
 func upsertAgentPin(agents []config.AgentEntry, name, newSource, newRef string) []config.AgentEntry {
-	lower := strings.ToLower(name)
-	for i := range agents {
-		if strings.ToLower(agents[i].DerivedName()) == lower {
-			if newSource != "" {
-				agents[i].Source = newSource
-			}
-			if newRef != "" {
-				agents[i].Ref = newRef
-			}
-			return agents
+	if i, ok := findRegisteredAgent(agents, name); ok {
+		if newSource != "" {
+			agents[i].Source = newSource
 		}
+		if newRef != "" {
+			agents[i].Ref = newRef
+		}
+		return agents
 	}
 	return append(agents, config.AgentEntry{Name: name, Source: newSource, Ref: newRef})
 }
@@ -859,7 +856,7 @@ func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, 
 	}
 
 	agents := cfg.AgentEntries()
-	idx, found := findAgentByName(agents, agentName)
+	idx, found := findRegisteredAgent(agents, agentName)
 	if !found {
 		return agentUpdateResult{}, fmt.Errorf("agent %q not found in config", agentName)
 	}
@@ -1470,6 +1467,20 @@ func (l *lazyForgeClient) GetBranchRef(ctx context.Context, owner, repo, branch 
 
 func buildRawURL(owner, repo, sha, path string) string {
 	return "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + sha + "/" + path
+}
+
+// findRegisteredAgent returns the entry that registers name: the last
+// enabled entry, so a suppression entry (enabled: false) ahead of the
+// enabled registration is left alone. It falls back to the first entry
+// of that name when none is enabled.
+func findRegisteredAgent(agents []config.AgentEntry, name string) (int, bool) {
+	lower := strings.ToLower(name)
+	for i := len(agents) - 1; i >= 0; i-- {
+		if agents[i].IsEnabled() && strings.ToLower(agents[i].DerivedName()) == lower {
+			return i, true
+		}
+	}
+	return findAgentByName(agents, name)
 }
 
 func findAgentByName(agents []config.AgentEntry, name string) (int, bool) {

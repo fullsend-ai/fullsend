@@ -409,6 +409,38 @@ allowed_remote_resources:
 	assert.Contains(t, out, "review  skipped (nothing to pin)")
 }
 
+func TestRunAgentUpdateAll_DisableThenEnablePairUpdatesEnabledEntry(t *testing.T) {
+	triage := []byte("role: triage\n")
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/triage.yaml"): triage,
+	})
+
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - name: triage
+    enabled: false
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+
+	cfg, err := loadAgentConfig(filepath.Join(dir, "config.yaml"))
+	require.NoError(t, err)
+	agents := cfg.AgentEntries()
+	require.Len(t, agents, 2, "the suppression entry is preserved")
+	assert.False(t, agents[0].IsEnabled())
+	assert.Empty(t, agents[0].Source)
+	assert.Empty(t, agents[0].Ref)
+	assert.Equal(t, refTestPinned("agents", refTestTagSHA, "harness/triage.yaml", fetch.ComputeSHA256(triage)), agents[1].Source)
+	assert.Equal(t, "tag:v1", agents[1].Ref)
+	assert.Contains(t, buf.String(), "triage  "+refTestOldSHA[:12]+" -> "+refTestTagSHA[:12])
+	assert.NotContains(t, buf.String(), "skipped")
+}
+
 func TestRunAgentUpdateAll_PartialFailureUpdatesOthers(t *testing.T) {
 	content := []byte("role: triage\n")
 	stubRepinFetch(t, map[string][]byte{
