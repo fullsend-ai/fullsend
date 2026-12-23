@@ -56,7 +56,12 @@ a push that changed `repos.yaml`.
 1. **The mint checks the caller.** For `installer`/`write`, the `workflow_ref`
    claim must name the managed caller file of the calling repository at the
    default branch ref, and the `workflow_sha` claim must be equal to the `sha`
-   claim. A check of the reusable workflow alone is not sufficient. When the
+   claim. The mint compares the repository owner and name case-insensitively.
+   It requires an exact, case-sensitive match for the full repository-relative
+   workflow path and for the full default-branch ref. A comparison of the
+   basename alone, or a case-insensitive (`EqualFold`) comparison of the path,
+   is not sufficient. A check of the reusable workflow alone is not
+   sufficient either. When the
    `workflow_ref` or `workflow_sha` claim is missing, or when it names a
    different workflow or commit, the mint rejects the issuance. This is part
    of the mandatory policy of ADR 0101: a claim that the mint cannot validate
