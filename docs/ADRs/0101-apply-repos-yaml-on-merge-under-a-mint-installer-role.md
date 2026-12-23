@@ -115,7 +115,11 @@ repository to other repositories.
     `repos install --dry-run`. It writes the result in a comment. The result
     also shows missing prerequisites.
   - On a push to the default branch that changes `repos.yaml`, it runs
-    `repos install`.
+    `repos install`. GitHub reads the workflow files from the pushed commit.
+    Thus the caller must already be on the default branch, or arrive in the
+    same push, when GitHub evaluates the first push that changes
+    `repos.yaml`. A merge that adds only `repos.yaml` to a repository
+    without the caller starts no apply and no write-back pull request.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
   - It installs the CLI release that agrees with `fullsend_ref`, and it
@@ -340,11 +344,13 @@ then shows each difference from `repos.yaml`.
   installation lookup, a `metadata: read` token, a repository read and the
   `installer` token. Apply runs only after a merge, so the cost is small.
 - A first install takes two merges: the change that adds `repos.yaml`, and
-  then the write-back pull request from apply. Between the two merges, an
-  apply of the repository fails. Experiment 0033 found this: the second apply
-  refused the repository until a person restored `trace_context` in
-  `repos.yaml`. A person can restore it from the `.fullsend/config.yaml` of
-  the scaffold pull request.
+  then the write-back pull request from apply. The first merge starts an
+  apply only when the managed caller is already on the default branch or
+  arrives in the same merge (see the managed workflow in the decision).
+  Between the two merges, an apply of the repository fails. Experiment 0033
+  found this: the second apply refused the repository until a person restored
+  `trace_context` in `repos.yaml`. A person can restore it from the
+  `.fullsend/config.yaml` of the scaffold pull request.
 - The write-back pull request does not start a loop. Experiment 0033 merged a
   write-back pull request, and the next apply did not change `repos.yaml`.
   Install writes the file only when it changes an entry. Thus the date in the
