@@ -291,24 +291,31 @@ jobs:
           # Keep one variable/--app-id pair for every --roles entry. This is a
           # workaround for #10650 pending root-cause resolution; the CLI still
           # verifies each PEM against its supplied ID and expected app slug.
-          go run ./cmd/fullsend mint deploy \
-            --platform cloudflare \
-            --worker-name "$WORKER_NAME" \
-            --custom-domain "$CUSTOM_DOMAIN" \
-            --pem-dir "$pem_dir" \
-            --app-set fullsend-ai \
-            --roles fullsend,triage,coder,review,retro,prioritize,e2e,scribe \
-            --app-id "fullsend=${FULLSEND_FULLSEND_APP_ID}" \
-            --app-id "triage=${FULLSEND_TRIAGE_APP_ID}" \
-            --app-id "coder=${FULLSEND_CODER_APP_ID}" \
-            --app-id "review=${FULLSEND_REVIEW_APP_ID}" \
-            --app-id "retro=${FULLSEND_RETRO_APP_ID}" \
-            --app-id "prioritize=${FULLSEND_PRIORITIZE_APP_ID}" \
-            --app-id "e2e=${FULLSEND_E2E_APP_ID}" \
-            --app-id "scribe=${FULLSEND_SCRIBE_APP_ID}" \
-            --public \
-            --workflow-host-repos fullsend-ai/fullsend \
+          mint_deploy_args=(
+            --platform cloudflare
+            --worker-name "$WORKER_NAME"
+            --custom-domain "$CUSTOM_DOMAIN"
+            --pem-dir "$pem_dir"
+            --app-set fullsend-ai
+            --roles "fullsend,triage,coder,review,retro,prioritize,e2e,scribe"
+            --app-id "fullsend=${FULLSEND_FULLSEND_APP_ID}"
+            --app-id "triage=${FULLSEND_TRIAGE_APP_ID}"
+            --app-id "coder=${FULLSEND_CODER_APP_ID}"
+            --app-id "review=${FULLSEND_REVIEW_APP_ID}"
+            --app-id "retro=${FULLSEND_RETRO_APP_ID}"
+            --app-id "prioritize=${FULLSEND_PRIORITIZE_APP_ID}"
+            --app-id "e2e=${FULLSEND_E2E_APP_ID}"
+            --app-id "scribe=${FULLSEND_SCRIBE_APP_ID}"
+            --public
+            --workflow-host-repos fullsend-ai/fullsend
             --allowed-workflow-files '*'
+          )
+          # Replace the legacy DNS records only for the approved pre-prod
+          # hostname. Production remains fail-closed unless separately approved.
+          if [[ "$CUSTOM_DOMAIN" == "pre-prod-mint.fullsend.sh" ]]; then
+            mint_deploy_args+=(--replace-conflicting-dns-records)
+          fi
+          go run ./cmd/fullsend mint deploy "${mint_deploy_args[@]}"
 
   smoke:
     name: Smoke-test the deployed mint against the workflow repository
