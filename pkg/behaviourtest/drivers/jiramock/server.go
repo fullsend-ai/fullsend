@@ -6,6 +6,7 @@ package jiramock
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -579,18 +580,23 @@ func handleGetIssue(w http.ResponseWriter, s *State, key string) {
 // changelog entry per request and none when the labels stay the same. Any
 // other edit gets a 400, so a test cannot pass on an edit the mock ignored.
 func handleEditIssue(w http.ResponseWriter, r *http.Request, s *State, key string) {
+	type labelOp struct {
+		Add    string `json:"add"`
+		Remove string `json:"remove"`
+	}
 	var req struct {
 		Update struct {
-			Labels []struct {
-				Add    string `json:"add"`
-				Remove string `json:"remove"`
-			} `json:"labels"`
+			Labels []labelOp `json:"labels"`
 		} `json:"update"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		http.Error(w, "jiramock applies only update.labels add and remove: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Update.Labels) == 0 || slices.Contains(req.Update.Labels, labelOp{}) || !errors.Is(dec.Decode(new(any)), io.EOF) {
+		http.Error(w, "jiramock needs update.labels operations that each add or remove a label, and nothing after them", http.StatusBadRequest)
 		return
 	}
 

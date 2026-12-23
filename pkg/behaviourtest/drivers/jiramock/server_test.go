@@ -493,6 +493,11 @@ func TestEditIssue_LabelOperations(t *testing.T) {
 		{"unknown issue", http.MethodPut, "PROJ-404", `{"update":{"labels":[{"add":"a"}]}}`, 404, 0, []string{"bug"}},
 		{"unsupported operation", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"set":["a"]}]}}`, 400, 0, []string{"bug"}},
 		{"unsupported field", http.MethodPut, "PROJ-1", `{"fields":{"labels":["a"]}}`, 400, 0, []string{"bug"}},
+		{"no operation", http.MethodPut, "PROJ-1", `{}`, 400, 0, []string{"bug"}},
+		{"empty operation", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"},{}]}}`, 400, 0, []string{"bug"}},
+		{"extra closing brace", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}}`, 400, 0, []string{"bug"}},
+		{"second edit", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}{"update":{"labels":[{"add":"b"}]}}`, 400, 0, []string{"bug"}},
+		{"text past the size limit", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}` + strings.Repeat(" ", 1<<20) + "x", 400, 0, []string{"bug"}},
 		{"unsupported method", http.MethodDelete, "PROJ-1", "", 405, 0, []string{"bug"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
