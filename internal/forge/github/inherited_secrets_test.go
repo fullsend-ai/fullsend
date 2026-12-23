@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -39,7 +41,7 @@ func TestInheritedRepoSecretExists_VisibilityAndLimit(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 101, "secrets": secrets})
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	client := newTestClient(t, srv)
 	for _, tc := range []struct {
 		repo, name string
@@ -74,6 +76,7 @@ func TestInheritedRepoSecretExists_Errors(t *testing.T) {
 		{"missing name", 200, `{"total_count":1,"secrets":[{}]}`, "", "missing organization secret name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var called atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/repos/alice/repo" {
 					assert.NotEmpty(t, tc.owner)
@@ -81,13 +84,17 @@ func TestInheritedRepoSecretExists_Errors(t *testing.T) {
 					return
 				}
 				assert.Equal(t, "/repos/alice/repo/actions/organization-secrets", r.URL.Path)
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "1", r.URL.Query().Get("page"))
+				called.Store(true)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 			client := newTestClient(t, srv)
 			client.afterFunc = noWaitAfter
 			found, err := client.InheritedRepoSecretExists(context.Background(), "alice", "repo", forge.SecretOpenAIAPIKey)
+			require.True(t, called.Load())
 			assert.False(t, found)
 			if tc.want == "" {
 				require.NoError(t, err)
@@ -95,6 +102,44 @@ func TestInheritedRepoSecretExists_Errors(t *testing.T) {
 			}
 			require.ErrorContains(t, err, tc.want)
 			assert.Equal(t, tc.want == "Secrets: read", forge.IsForbidden(err))
+		})
+	}
+}
+
+func TestInheritedRepoSecretExists_PaginationErrors(t *testing.T) {
+	page := `{"total_count":10001,"secrets":[` + strings.Repeat(`{"name":"KEY"},`, 99) + `{"name":"LAST"}]}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		pages  int32
+		want   string
+	}{
+		{"limit", http.StatusOK, 100, "pagination exceeded 100 pages"},
+		{"page two not found", http.StatusNotFound, 2, "page 2"},
+		{"page two unprocessable", http.StatusUnprocessableEntity, 2, "page 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				assert.Equal(t, "/repos/acme/api/actions/organization-secrets", r.URL.Path, "no owner fallback after page one")
+				assert.Equal(t, fmt.Sprint(n), r.URL.Query().Get("page"))
+				if n == 2 && tc.status != http.StatusOK {
+					w.WriteHeader(tc.status)
+					return
+				}
+				_, _ = io.WriteString(w, page)
+			}))
+			t.Cleanup(srv.Close)
+			found, err := newTestClient(t, srv).InheritedRepoSecretExists(context.Background(), "acme", "api", "KEY")
+			require.Equal(t, tc.pages, calls.Load())
+			require.ErrorContains(t, err, tc.want)
+			assert.False(t, found)
+			if tc.status != http.StatusOK {
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, tc.status, apiErr.StatusCode)
+			}
 		})
 	}
 }

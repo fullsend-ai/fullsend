@@ -23,8 +23,8 @@ type ComponentStatus struct {
 	// Present is true when the component exists on the forge.
 	Present bool
 
-	// Inherited components can satisfy a requirement before any Fullsend
-	// resources have been installed in the repository.
+	// Inherited is true when an organization secret shared with the
+	// repository satisfies the requirement without a repository secret.
 	Inherited bool
 
 	// Expected is the manifest's desired value. Empty when value
@@ -114,8 +114,8 @@ func ProbeComponentsForConfig(ctx context.Context, client forge.Client, cfg Reso
 	return probeComponentsForConfig(ctx, client, cfg, fc, expectedVarValues, false)
 }
 
-// A supplied key is a repository write. Probe only its local destination
-// so install can plan an add without depending on organization access.
+// probeComponentsForConfig checks the credentials selected by the manifest.
+// For a supplied OpenAI key, check only the local destination of the write.
 func probeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string, openAIKeySupplied bool) ([]ComponentStatus, error) {
 	creds := credentialProbe{
 		gatewayOnly:       cfg.InferenceAuth == "",

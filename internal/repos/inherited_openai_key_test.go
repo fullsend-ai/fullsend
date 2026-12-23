@@ -2,6 +2,8 @@ package repos
 
 import (
 	"context"
+	"maps"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -110,4 +112,96 @@ func TestConverge_SharedOpenAIKeyExplicitOverride(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, testOpenAIAPIKey, value)
 	assert.Empty(t, fc.DeletedOrgSecrets)
+}
+
+func TestProbeComponentsForAuth_SharedOpenAIKey(t *testing.T) {
+	const key = "acme/api/" + forge.SecretOpenAIAPIKey
+	for _, tc := range []struct {
+		name, forgeName          string
+		local, shared, inherited bool
+	}{
+		{"shared", ForgeGitHub, false, true, true},
+		{"absent", ForgeGitHub, false, false, false},
+		{"local takes precedence", ForgeGitHub, true, true, false},
+		{"GitLab skips inheritance", ForgeGitLab, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeClientForBatch("acme/api")
+			fc.Secrets[key] = tc.local
+			fc.InheritedRepoSecrets = map[string]bool{key: tc.shared}
+			if tc.forgeName == ForgeGitLab || tc.local {
+				fc.Errors["InheritedRepoSecretExists"] = forge.ErrNotSupported
+			}
+			components, err := ProbeComponentsForAuth(context.Background(), fc, "acme", "api", tc.forgeName, InferenceAuthOpenAIAPIKey, defaultForgeConfig, nil)
+			require.NoError(t, err)
+			for _, c := range components {
+				if c.Name == "secret:"+forge.SecretOpenAIAPIKey {
+					assert.Equal(t, tc.inherited, c.Inherited)
+					assert.Equal(t, tc.local || tc.inherited, c.Present)
+					assert.Equal(t, tc.local || tc.inherited, c.Match)
+					return
+				}
+			}
+			t.Fatal("missing OpenAI key probe")
+		})
+	}
+}
+
+func TestUninstall_SharedOpenAIKey(t *testing.T) {
+	fc := newInstalledFakeClient("acme/api")
+	fc.OrgSecrets = map[string]bool{"acme/" + forge.SecretOpenAIAPIKey: true}
+	fc.InheritedRepoSecrets = map[string]bool{
+		"acme/api/" + forge.SecretOpenAIAPIKey: true,
+		"acme/web/" + forge.SecretOpenAIAPIKey: true,
+	}
+	org, access := maps.Clone(fc.OrgSecrets), maps.Clone(fc.InheritedRepoSecrets)
+	fc.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	results, err := Uninstall(context.Background(), UninstallConfig{
+		Manifest: openAIConvergeCfg("acme/api").Manifest,
+		Repos:    []string{"acme/api"}, Direct: true, MaxConcurrency: 1,
+	}, newTestClientFactory(fc), uninstallCommitFn(fc), nil)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.True(t, results[0].Success, "%v", results[0].Error)
+	assert.NotEmpty(t, fc.DeletedSecrets, "the repository cleanup must run")
+	assert.Empty(t, fc.DeletedOrgSecrets)
+	assert.Equal(t, org, fc.OrgSecrets)
+	assert.Equal(t, access, fc.InheritedRepoSecrets)
+}
+
+func TestManagedConfig_SharedOpenAIKey(t *testing.T) {
+	for _, denied := range []bool{false, true} {
+		name := "shared key keeps a fresh install pristine"
+		if denied {
+			name = "lookup failure stops writeback"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			m := openAIConvergeCfg("acme/api").Manifest
+			path := writebackManifestFile(t, m)
+			before, err := os.ReadFile(path)
+			require.NoError(t, err)
+			fc := newFakeClientForBatch("acme/api")
+			fc.InheritedRepoSecrets = map[string]bool{"acme/api/" + forge.SecretOpenAIAPIKey: true}
+			if denied {
+				fc.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+			}
+			factory := newTestClientFactory(fc)
+			preflight := PreflightProposedManagedSafety(ctx, m, factory, nil, nil)
+			names, err := EnsureManagedConfigDefaults(ctx, ManagedConfigWritebackConfig{
+				Manifest: m, ManifestPath: path,
+			}, factory, noopProgress)
+			if denied {
+				require.ErrorIs(t, preflight, forge.ErrForbidden)
+				require.ErrorIs(t, err, forge.ErrForbidden)
+				after, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				assert.Equal(t, before, after)
+				return
+			}
+			require.NoError(t, preflight)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"acme/api"}, names)
+		})
+	}
 }

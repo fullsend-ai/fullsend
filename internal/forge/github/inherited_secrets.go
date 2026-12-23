@@ -63,11 +63,15 @@ func (c *LiveClient) InheritedRepoSecretExists(ctx context.Context, owner, repo,
 	return false, fmt.Errorf("list shared organization secrets: pagination exceeded %d pages", maxPages)
 }
 
-// The repository and shared-secret endpoints require the same permission.
+// secretReadError identifies authorization failures on both Actions secret
+// endpoints and leaves rate-limit errors for the caller to handle.
 func secretReadError(err error) error {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && !IsRateLimitError(err) &&
 		(apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusUnauthorized) {
+		if apiErr.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("check that the GitHub token is valid and has repository Secrets: read permission: %w: %w", forge.ErrForbidden, err)
+		}
 		return fmt.Errorf("reading Actions secrets requires repository Secrets: read permission: %w: %w", forge.ErrForbidden, err)
 	}
 	return err
