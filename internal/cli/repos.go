@@ -905,11 +905,30 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		printer.StepDone(fmt.Sprintf("Converged %d Forgejo repos", len(results)))
 		return nil
 	}
+	// Manifest protection is decided for GitHub only (ADR 0101), so a
+	// Forgejo repository is out of scope for the check: with the flag set,
+	// the run reports each selected Forgejo repository as skipped before
+	// its installer, so no Forgejo write happens ahead of the preflight.
+	skipForgejoForManifestProtection := func() {
+		for _, target := range sel.Targets {
+			selector := target.Selector()
+			reason := fmt.Errorf("%w in %s: not checked: forgejo has no rulesets; privileged apply is decided for GitHub only (ADR 0101)",
+				repos.ErrManifestUnprotected, selector)
+			printer.StepFail(fmt.Sprintf("[%s] skipped: out of scope for manifest protection: %v", selector, reason))
+			if report != nil {
+				report.noteSkippedForgejo(target, reason)
+			}
+		}
+	}
 	if !sel.RunOthers {
 		// No github or gitlab repository is left to contain, so a held
 		// changed-selection failure stops the install before Forgejo writes.
 		if changedErr != nil {
 			return changedErr
+		}
+		if opts.requireManifestProtection {
+			skipForgejoForManifestProtection()
+			return nil
 		}
 		return installForgejo()
 	}
@@ -948,7 +967,14 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// leave an interrupted GitLab bootstrap's elevated access in place.
 	var forgejoErr error
 	if selectionMatchErr == nil && changedErr == nil {
-		forgejoErr = installForgejo()
+		if opts.requireManifestProtection {
+			// Out of scope for the check: report the Forgejo repositories
+			// as skipped instead of letting their installer write ahead
+			// of the preflight.
+			skipForgejoForManifestProtection()
+		} else {
+			forgejoErr = installForgejo()
+		}
 	}
 
 	// Containment-only recovery of an interrupted GitLab trigger-account
@@ -1095,6 +1121,12 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			}
 			adoptionSkip = append(adoptionSkip, name)
 			skippedRepos = append(skippedRepos, r)
+			if report != nil {
+				// The refusal fails the run, so --json reports the
+				// repository with a failed outcome instead of dropping
+				// it while the text summary still counts it.
+				report.noteFailed(r)
+			}
 		}
 		for _, r := range outOfScope {
 			name := r.Owner + "/" + r.Repo
@@ -1213,10 +1245,24 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// written.
 	if migrations := manifest.LegacyTrackingMigrations(); len(migrations) > 0 {
 		writable := opts.manifest != "" && !repos.ManifestReadOnly(manifest, opts.manifest)
-		if writable {
+		persist := writable
+		if persist {
+			// The conversion rewrites repos.yaml; a run that refuses or
+			// skips every selected repository must leave the manifest
+			// byte-identical, so convert only when a selected repository
+			// survives the skip set.
+			survivors, err := repos.SelectionSurvivesSkip(ctx, manifest, preflightClients, opts.repoFilter, skipped)
+			if err != nil {
+				return fmt.Errorf("selecting repositories for the legacy tracker migration: %w", err)
+			}
+			persist = survivors
+		}
+		if persist {
 			manifestChanged = true
 		}
-		deferOutput(func() { reportLegacyTrackingMigrations(printer, opts.manifest, migrations, writable, opts.dryRun) })
+		deferOutput(func() {
+			reportLegacyTrackingMigrations(printer, opts.manifest, migrations, writable, persist, opts.dryRun)
+		})
 	}
 
 	// Compare the proposed layered configuration (manifest edits and declared
@@ -1872,7 +1918,10 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 // legacy tracker/create_issues keys were converted to the tracker mapping
 // (#9075). writable reports whether install persists the converted manifest;
 // otherwise the operator is asked to apply the same edits to its source.
-func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, migrations []repos.LegacyTrackingMigration, writable, dryRun bool) {
+// persist narrows writable further: a run that refuses or skips every
+// selected repository leaves the manifest unchanged, and the conversion
+// persists with the next run that reaches a repository.
+func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, migrations []repos.LegacyTrackingMigration, writable, persist, dryRun bool) {
 	var b strings.Builder
 	for _, mig := range migrations {
 		fmt.Fprintf(&b, "\n  %s: %s", mig.Path, mig.Result)
@@ -1881,6 +1930,10 @@ func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, mi
 	case !writable:
 		printer.StepWarn(fmt.Sprintf("Manifest %s uses the legacy tracker/create_issues configuration and cannot be written; "+
 			"this run uses the converted values. Replace them in the manifest source with:%s", manifestPath, b.String()))
+	case !persist:
+		printer.StepWarn(fmt.Sprintf("Manifest %s uses the legacy tracker/create_issues configuration, and this run refuses or "+
+			"skips every selected repository, so it leaves the manifest unchanged. The conversion persists with the next run "+
+			"that reaches a repository:%s", manifestPath, b.String()))
 	case dryRun:
 		printer.StepInfo("Would convert the legacy tracker/create_issues configuration in " + manifestPath + " to the tracker mapping:" + b.String())
 	default:

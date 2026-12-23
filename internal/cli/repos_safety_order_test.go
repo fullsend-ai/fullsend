@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -278,6 +279,25 @@ gitlab:
 			gitlab: true,
 			want:   "privileged apply is decided for GitHub only (ADR 0101)",
 		},
+		{
+			name: "github repository with legacy tracker config is not migrated",
+			manifestYAML: `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+github:
+  mint_url: https://mint.example.com
+  fullsend_ref: v1.0.0
+  repos:
+    - name: acme/api
+      code_owners:
+        - "@acme/admins"
+      config:
+        tracker: github
+`,
+			wantFail: true,
+			want:     "no active ruleset on main requires a pull request with code owner review",
+		},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
@@ -393,4 +413,100 @@ gitlab:
 	assert.Contains(t, out, "privileged apply is decided for GitHub only (ADR 0101)")
 	assert.NotContains(t, out, "repos failed")
 	assert.NotContains(t, out, "FAILED: group/project")
+}
+
+// A Forgejo selection under --require-manifest-protection is out of scope
+// for the check, so the run reports each Forgejo repository as skipped
+// before its installer instead of letting it write ahead of the preflight.
+func TestRunReposInstall_ForgejoManifestProtectionSkipsBeforeInstaller(t *testing.T) {
+	manifestYAML := `version: 1
+defaults:
+  inference:
+    auth: vertex-wif
+forgejo:
+  instances:
+    - alias: home
+      url: https://forgejo.example.com
+      repos:
+        - name: org/lib
+          vendor: true
+`
+	for _, tt := range []struct {
+		name      string
+		flag      bool
+		wantErr   bool
+		wantBuilt bool
+	}{
+		{name: "flag on skips before the installer", flag: true},
+		{name: "flag off reaches the installer", wantErr: true, wantBuilt: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manifestPath := writeTestManifest(t, manifestYAML)
+			clientBuilt := false
+			opts := &reposInstallConfig{
+				manifest:    manifestPath,
+				concurrency: 4,
+				repoFilter:  []string{"forgejo:home/org/lib"},
+				testForgejo: &forgejoTestHooks{
+					newClient: func(baseURL, token string) (repos.ForgejoFileClient, error) {
+						clientBuilt = true
+						return failingForgejo{}, nil
+					},
+					lookupEnv: func(string) (string, bool) { return "token", true },
+				},
+			}
+			opts.requireManifestProtection = tt.flag
+
+			var runErr error
+			out := captureStdout(t, func() { runErr = runReposInstall(context.Background(), opts) })
+
+			if tt.wantErr {
+				require.Error(t, runErr)
+				assert.ErrorContains(t, runErr, "forgejo install")
+			} else {
+				require.NoError(t, runErr)
+				assert.Contains(t, out, "[forgejo:home/org/lib] skipped: out of scope for manifest protection")
+				assert.Contains(t, out, "privileged apply is decided for GitHub only (ADR 0101)")
+			}
+			assert.Equal(t, tt.wantBuilt, clientBuilt)
+		})
+	}
+}
+
+// In a mixed selection under --require-manifest-protection, the GitLab
+// containment recovery still runs and the GitLab repository is reported
+// out of scope, while the Forgejo repositories are reported skipped
+// before their installer instead of writing ahead of the preflight.
+func TestRunReposInstall_ForgejoManifestProtectionMixedSelectionSkipsForgejo(t *testing.T) {
+	manifestPath := writeTestManifest(t, triggerForgejoMixedManifest)
+	fc := newTriggerInstallFake(t)
+
+	clientBuilt := false
+	opts := gitlabInstallOpts(manifestPath, fc)
+	opts.repoFilter = []string{"group/project", "forgejo:home/org/lib"}
+	opts.testForgejo = &forgejoTestHooks{
+		newClient: func(baseURL, token string) (repos.ForgejoFileClient, error) {
+			clientBuilt = true
+			return failingForgejo{}, nil
+		},
+		lookupEnv: func(string) (string, bool) { return "token", true },
+	}
+	opts.requireManifestProtection = true
+	var contained []string
+	opts.testContainTriggerAccount = func(_ context.Context, _ forge.Client, owner, repo string) error {
+		contained = append(contained, owner+"/"+repo)
+		return nil
+	}
+
+	var runErr error
+	out := captureStdout(t, func() { runErr = runReposInstall(context.Background(), opts) })
+
+	require.NoError(t, runErr)
+	assert.Equal(t, []string{"group/project"}, contained,
+		"the interrupted-bootstrap recovery still runs before the skip")
+	assert.Contains(t, out, "[forgejo:home/org/lib] skipped: out of scope for manifest protection")
+	assert.Contains(t, out, "[group/project] skipped: out of scope for manifest protection")
+	assert.False(t, clientBuilt, "no Forgejo client is built under the flag")
+	assert.Empty(t, fc.CommittedFilesToBranch, "no scaffold is committed")
+	assert.Empty(t, fc.CreatedFiles, "no file is written")
 }

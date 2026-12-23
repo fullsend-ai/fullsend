@@ -111,16 +111,18 @@ func TestReportLegacyTrackingMigrations(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		writable bool
+		persist  bool
 		dryRun   bool
 		want     string
 	}{
-		{name: "written", writable: true, want: "Converted the legacy tracker/create_issues configuration in repos.yaml"},
-		{name: "dry run", writable: true, dryRun: true, want: "Would convert the legacy tracker/create_issues configuration in repos.yaml"},
+		{name: "written", writable: true, persist: true, want: "Converted the legacy tracker/create_issues configuration in repos.yaml"},
+		{name: "dry run", writable: true, persist: true, dryRun: true, want: "Would convert the legacy tracker/create_issues configuration in repos.yaml"},
 		{name: "read-only", want: "cannot be written; this run uses the converted values"},
+		{name: "refused", writable: true, want: "refuses or skips every selected repository, so it leaves the manifest unchanged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			reportLegacyTrackingMigrations(ui.New(&buf), "repos.yaml", migrations, tc.writable, tc.dryRun)
+			reportLegacyTrackingMigrations(ui.New(&buf), "repos.yaml", migrations, tc.writable, tc.persist, tc.dryRun)
 			assert.Contains(t, buf.String(), tc.want)
 			assert.Contains(t, buf.String(), "github.repos[acme/api].config: tracker.github.allowed_targets: orgs=[acme] repos=unset")
 		})
