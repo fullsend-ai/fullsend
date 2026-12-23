@@ -130,8 +130,8 @@ repository to other repositories.
       that commit. The managed workflow must add that verification, or build
       from source. A tag lookup alone does not satisfy this bullet.
     - A fall back to the latest release, or to a release of a different
-      commit, does not satisfy this bullet. An unverified vendored binary does
-      not satisfy it either.
+      commit, does not satisfy this bullet. A vendored binary does not satisfy
+      it either.
   - Apply and the two checks are in different reusable workflows. GitHub
     examines the permissions of each job in a called workflow, also of a job
     that does not run. If one reusable workflow holds all the jobs, each caller
