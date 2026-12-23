@@ -5924,10 +5924,12 @@ func (c *LiveClient) userCanApprove(ctx context.Context, owner, repo, user strin
 // teamCanApprove reports whether org/team has push access or better to
 // owner/repo. GitHub returns 404 for a team it cannot see or one with no
 // access, so both count as ineligible rather than as a lookup failure.
+// Without the repository media type GitHub answers 204 No Content with no
+// permissions, so the request asks for it to read the team's access level.
 func (c *LiveClient) teamCanApprove(ctx context.Context, owner, repo, org, team string) (bool, error) {
 	path := fmt.Sprintf("/orgs/%s/teams/%s/repos/%s/%s",
 		url.PathEscape(org), url.PathEscape(team), url.PathEscape(owner), url.PathEscape(repo))
-	resp, err := c.get(ctx, path)
+	resp, err := c.get(ctx, path, withHeader("Accept", "application/vnd.github.v3.repository+json"))
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
