@@ -444,6 +444,81 @@ func TestRemoveLabelChange(t *testing.T) {
 	require.Equal(t, []jira.ChangeItem{{Field: "labels", FromString: "bug ready-to-code", ToString: "bug"}}, removal.Items)
 }
 
+// A label edit sent to the API changes the issue's labels and records one
+// changelog entry by the /myself account, as Jira does for fullsend's edits.
+func TestEditIssue_AppliesClientLabelEdits(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	t.Cleanup(srv.Close)
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+	at := time.Now().Add(-10 * time.Minute).Truncate(time.Millisecond)
+	state.SetEditClock(func() time.Time { return at })
+
+	state.AddIssue("PROJ-1", []string{"bug"})
+	require.NoError(t, client.AddIssueLabel(ctx, "PROJ-1", "ready-to-code"))
+	require.Equal(t, []string{"bug", "ready-to-code"}, state.Labels("PROJ-1"))
+	require.NoError(t, client.RemoveIssueLabel(ctx, "PROJ-1", "bug"))
+	require.Equal(t, []string{"ready-to-code"}, state.Labels("PROJ-1"))
+
+	me, err := client.GetMyself(ctx)
+	require.NoError(t, err)
+	entries, err := client.ListChangelog(ctx, "PROJ-1")
+	require.NoError(t, err)
+	created := at.Format(jiraTimeLayout)
+	require.Equal(t, []jira.ChangelogEntry{
+		{ID: "1", Author: *me, Created: created, Items: []jira.ChangeItem{{Field: "labels", FromString: "bug", ToString: "bug ready-to-code"}}},
+		{ID: "2", Author: *me, Created: created, Items: []jira.ChangeItem{{Field: "labels", FromString: "bug ready-to-code", ToString: "ready-to-code"}}},
+	}, entries)
+	issue, err := client.GetIssue(ctx, "PROJ-1")
+	require.NoError(t, err)
+	require.Equal(t, created, issue.Fields.Updated)
+
+	require.ErrorContains(t, client.AddIssueLabel(ctx, "PROJ-404", "bug"), "404")
+}
+
+// The client sends no edit that would change nothing, so these requests go
+// to the server directly.
+func TestEditIssue_LabelOperations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, key, body string
+		status, entries         int
+		labels                  []string
+	}{
+		{"several operations, one entry", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"},{"remove":"bug"},{"add":"b"}]}}`, 204, 1, []string{"a", "b"}},
+		{"label already on", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"bug"}]}}`, 204, 0, []string{"bug"}},
+		{"label already off", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"remove":"a"}]}}`, 204, 0, []string{"bug"}},
+		{"unknown issue", http.MethodPut, "PROJ-404", `{"update":{"labels":[{"add":"a"}]}}`, 404, 0, []string{"bug"}},
+		{"unsupported operation", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"set":["a"]}]}}`, 400, 0, []string{"bug"}},
+		{"unsupported field", http.MethodPut, "PROJ-1", `{"fields":{"labels":["a"]}}`, 400, 0, []string{"bug"}},
+		{"unsupported method", http.MethodDelete, "PROJ-1", "", 405, 0, []string{"bug"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, state := NewServer()
+			t.Cleanup(srv.Close)
+			state.AddIssue("PROJ-1", []string{"bug"})
+
+			req, err := http.NewRequest(tc.method, srv.URL+"/rest/api/3/issue/"+tc.key, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer test-token")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.labels, state.Labels("PROJ-1"))
+
+			client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+			require.NoError(t, err)
+			entries, err := client.ListChangelog(context.Background(), "PROJ-1")
+			require.NoError(t, err)
+			require.Len(t, entries, tc.entries)
+		})
+	}
+}
+
 // The served updated value follows the issue's activity forward, as Jira's
 // does, and entity property writes leave it alone (ADR 0160 relies on
 // both).
