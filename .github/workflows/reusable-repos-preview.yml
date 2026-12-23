@@ -81,6 +81,7 @@ jobs:
             const usable = row && row.forge === 'github' &&
               (row.owner + '/' + row.name).toLowerCase() === target &&
               outcomes.has(row.outcome) && Array.isArray(actions);
+            const failed = !usable || !report.success || ['failed', 'skipped'].includes(row.outcome);
             if (usable) {
               lines.push(outcomes.get(row.outcome));
               const verbs = new Set(['add', 'update', 'upgrade', 'delete', 'remove', 'orphan', 'pending']);
@@ -92,17 +93,24 @@ jobs:
                   needs.add('Provide `' + missing[1] + '` to this repository.');
                 } else if (key === 'prerequisite:cli-version' && item.action === 'pending') {
                   needs.add('Upgrade the CLI. It is older than `fullsend_ref`.');
+                } else if (key === 'prerequisite:cli-version-unknown' && item.action === 'pending') {
+                  needs.add('Could not verify the CLI version. Run the preview with a released CLI.');
                 } else if (verbs.has(item.action) && /^[a-zA-Z0-9._:/-]{1,160}$/.test(key)) {
                   changes.add(item.action + ' `' + key + '`');
                 } else {
                   needs.add('Review the dry-run job for additional findings.');
                 }
               }
-              if (!report.success || ['failed', 'skipped'].includes(row.outcome)) {
-                needs.add('Review the dry-run job before merging.');
-              }
+            } else if (!process.env.PREVIEW_REPORT) {
+              lines.push('No dry-run report was received. Check the planning job.');
+            } else if (valid && !report.success && report.repos.length === 0) {
+              lines.push('Planning failed before the CLI could report on this repository.');
             } else {
-              lines.push('No usable dry-run report for this repository. Check the planning job.');
+              lines.push('No usable dry-run report for this repository.');
+            }
+            if (failed) {
+              lines.push('', 'For details, review the proposed manifest and run ' +
+                '`fullsend repos install --dry-run -f repos.yaml ' + repo.owner + '/' + repo.repo + '` locally.');
             }
             if (changes.size) {
               lines.push('', '### Planned changes', '');
@@ -140,6 +148,6 @@ jobs:
                 return;
               }
             }
-            if (!usable || !report.success || ['failed', 'skipped'].includes(row.outcome)) {
+            if (failed) {
               core.setFailed('The installation preview is incomplete.');
             }

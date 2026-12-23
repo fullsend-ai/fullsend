@@ -731,6 +731,7 @@ func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
 }
 
 func TestRunReposInstallJSON_PreviewCLIPrerequisite(t *testing.T) {
+	// Keep this test sequential. It temporarily overrides the process-wide build metadata.
 	originalSHA, originalVersion, override := commitSHA, version, upstreamRefOverride
 	t.Cleanup(func() { commitSHA, version, upstreamRefOverride = originalSHA, originalVersion, override })
 	commitSHA, version, upstreamRefOverride = strings.Repeat("a", 40), "v0.9.0", ""
@@ -762,6 +763,24 @@ func TestRunReposInstallJSON_PreviewCLIPrerequisite(t *testing.T) {
 	}
 	assert.Equal(t, map[string]string{"api": installOutcomeAlreadyCurrent, "web": installOutcomeUpdated}, outcomes)
 	checkInstallDocumentSchema(t, doc)
+
+	// A version string alone does not identify a release build.
+	commitSHA = "dev"
+	doc, _, err = runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	report = decodeInstallReport(t, doc)
+	require.Len(t, report.Repos, 2)
+	for _, row := range report.Repos {
+		assert.Equal(t, outcomes[row.Name], row.Outcome)
+		var prerequisites []string
+		for _, action := range row.Actions {
+			if strings.HasPrefix(action.Component, "prerequisite:") {
+				prerequisites = append(prerequisites, action.Component)
+				assert.Equal(t, repos.ActionPending, action.Action)
+			}
+		}
+		assert.Equal(t, []string{"prerequisite:cli-version-unknown"}, prerequisites, row.Name)
+	}
 }
 
 func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {

@@ -28,7 +28,8 @@ func TestReposPreviewWorkflow(t *testing.T) {
 				Default *string `yaml:"default"`
 			} `yaml:"inputs"`
 		} `yaml:"on"`
-		Jobs map[string]struct {
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
 			If          string            `yaml:"if"`
 			Permissions map[string]string `yaml:"permissions"`
 			Concurrency struct {
@@ -51,6 +52,8 @@ func TestReposPreviewWorkflow(t *testing.T) {
 		require.NotNil(t, inputs[name].Default)
 		assert.Equal(t, fallback, *inputs[name].Default)
 	}
+	require.NotNil(t, flow.Permissions)
+	assert.Empty(t, flow.Permissions)
 	require.Len(t, flow.Jobs, 1)
 	job := flow.Jobs["comment"]
 	assert.Equal(t, "fullsend-repos-preview-${{ github.repository }}-${{ github.event.pull_request.number }}", job.Concurrency.Group)
@@ -155,6 +158,12 @@ assert.equal(current.failures.length,0);
 assert.match(current.writes[0].body,/No repository changes detected/);
 assert.match(current.writes[0].body,/Upgrade the CLI/);
 assert.doesNotMatch(current.writes[0].body,/Planned changes/);
+const unknown = await run({report:{...plan,repos:[{...row,outcome:'already-current',actions:[
+  {component:'prerequisite:cli-version-unknown',action:'pending'},
+]}]}});
+assert.equal(unknown.failures.length,0);
+assert.match(unknown.writes[0].body,/Could not verify the CLI version/);
+assert.doesNotMatch(unknown.writes[0].body,/Planned changes|Upgrade the CLI/);
 const spoof = {...prior,id:5,user:{login:'author',type:'User'}};
 const failed = {...plan,success:false,repos:[{...row,outcome:'failed',error:'private',actions:[
   {component:'missing-secret:FULLSEND_OPENAI_API_KEY',action:'error'},
@@ -170,6 +179,17 @@ assert.match(update.writes[0].body,/older than/);
 assert.match(update.writes[0].body,/grant it access/);
 assert.match(update.writes[0].body,/Review the dry-run job for additional findings/);
 assert.doesNotMatch(update.writes[0].body,/private|@unexpected/);
+for (const [report, expected] of [
+  ['', /No dry-run report was received/],
+  [{...plan,success:false,error:'private',repos:[]}, /Planning failed before/],
+  ['invalid', /No usable dry-run report/],
+]) {
+  const failedPlan = await run({report});
+  assert.equal(failedPlan.failures.length,1);
+  assert.match(failedPlan.writes[0].body,expected);
+  assert.match(failedPlan.writes[0].body,/fullsend repos install --dry-run -f repos.yaml acme\/api/);
+  assert.doesNotMatch(failedPlan.writes[0].body,/private|Planned changes/);
+}
 for (const report of ['invalid', {...plan,dry_run:false}, {...plan,schema_version:2},
     {...plan,repos:[]}, {...plan,repos:[row,row]}, {...plan,repos:[{...row,owner:'elsewhere'}]}]) {
   const result = await run({report,access:'unknown'});

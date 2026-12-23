@@ -30,13 +30,23 @@ to check that they agree.
 `reusable-repos-preview.yml` publishes the result of a separate read-only
 planning job. It has no checkout, installer token or identity token. The
 caller must skip both jobs on fork pull requests and select only changes
-to the root `repos.yaml`. Pin the reusable workflow to a reviewed commit.
-The publisher also checks the event, changed files and current PR head.
+to the root `repos.yaml`. The publisher also checks the event, changed
+files and current PR head.
 
-Use the `.github/actions/repos-preview` composite action in the planning
-job. Install the CLI from the same reviewed fullsend commit, supply the
-short-lived installer read token as `GH_TOKEN` for this step only and make
-the proposed `repos.yaml` available as a regular file at the workspace root.
+The installer vendors the workflow only. The planning job must reference
+the action in fullsend. Pin both references to the same reviewed release
+commit, replacing `<reviewed-sha>` with its full SHA.
+
+- Planning step: `fullsend-ai/fullsend/.github/actions/repos-preview@<reviewed-sha>`
+- Comment job: `fullsend-ai/fullsend/.github/workflows/reusable-repos-preview.yml@<reviewed-sha>`
+
+Install the released CLI for that commit. If the manifest pins a semantic
+version and the CLI cannot identify its version, the preview reports that
+it could not verify the CLI version.
+
+Supply the short-lived installer read token as `GH_TOKEN` for the planning
+step only and make the proposed `repos.yaml` available as a regular file
+at the workspace root.
 Keep the action and CLI outside the pull request's control. The job needs
 no permission to write comments. The action runs only a dry run for
 `GITHUB_REPOSITORY`. It preserves the command's exit status and exposes its
@@ -50,7 +60,10 @@ can establish that result. Use `unknown` for a failed access check.
 If a missing App prevents the dry run, leave `report` empty and set
 `installer_access` to `missing`. Allow the comment job to run on a failed
 plan so the reviewer sees the prerequisites. A failed or unusable report
-also fails the comment job after posting.
+also fails the comment job after posting. The comment distinguishes an
+empty input, a failure before any repository result and an unusable
+report. It shows the local dry-run command for troubleshooting and omits
+raw diagnostics.
 
 The publisher updates its own comment with the calling repository's
 `GITHUB_TOKEN` and needs only `pull-requests: write`. It runs only when

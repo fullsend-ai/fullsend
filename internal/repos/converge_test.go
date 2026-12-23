@@ -6801,6 +6801,7 @@ func TestConverge_PreviewVersionPrerequisiteOnSuccess(t *testing.T) {
 		for _, action := range result.Actions {
 			if action.Component == "prerequisite:cli-version" {
 				pending = append(pending, action.Action)
+				assert.Equal(t, "CLI v0.9.0 is older than fullsend_ref v1.0.0", action.Detail)
 			}
 		}
 		assert.Equal(t, []string{ActionPending}, pending, result.Repo)
@@ -6810,19 +6811,27 @@ func TestConverge_PreviewVersionPrerequisiteOnSuccess(t *testing.T) {
 }
 
 func TestConverge_PreviewVersionPrerequisite(t *testing.T) {
+	const (
+		older   = "prerequisite:cli-version"
+		unknown = "prerequisite:cli-version-unknown"
+	)
 	for _, tc := range []struct {
-		cli, pin       string
-		dryRun, behind bool
+		cli, pin            string
+		dryRun              bool
+		wantAPI, wantWorker string
 	}{
-		{"v0.9.0", "v1.0.0", true, true},
-		{"v1.0.0", "v1.0.0", true, false},
-		{"v1.0.1", "v1.0.0", true, false},
-		{"v1.0.0-rc.1", "v1.0.0", true, true},
-		{"v1.0.0", "v1.0.0-rc.1", true, false},
-		{"v0.9.0", "main", true, false},
-		{"v0.9.0", "0123456789abcdef0123456789abcdef01234567", true, false},
-		{"", "v1.0.0", true, false},
-		{"v0.9.0", "v1.0.0", false, false},
+		{"v0.9.0", "v1.0.0", true, older, ""},
+		{"v1.0.0", "v1.0.0", true, "", ""},
+		{"v1.0.1", "v1.0.0", true, "", ""},
+		{"v1.0.0-rc.1", "v1.0.0", true, older, ""},
+		{"v1.0.0", "v1.0.0-rc.1", true, "", ""},
+		{"v0.9.0", "main", true, "", ""},
+		{"v0.9.0", "0123456789abcdef0123456789abcdef01234567", true, "", ""},
+		{"", "v1.0.0", true, unknown, unknown},
+		{"dev", "v1.0.0", true, unknown, unknown},
+		{"", "main", true, "", unknown},
+		{"", "v1.0.0", false, "", ""},
+		{"v0.9.0", "v1.0.0", false, "", ""},
 	} {
 		t.Run(fmt.Sprintf("%s/%s/dry=%t", tc.cli, tc.pin, tc.dryRun), func(t *testing.T) {
 			m := newConvergeManifest("acme/api", "acme/worker")
@@ -6844,10 +6853,14 @@ func TestConverge_PreviewVersionPrerequisite(t *testing.T) {
 				for _, a := range result.Actions {
 					actions[a.Component] = a.Action
 				}
-				if tc.behind && result.Repo == "api" {
-					assert.Equal(t, ActionPending, actions["prerequisite:cli-version"])
-				} else {
-					assert.NotContains(t, actions, "prerequisite:cli-version", result.Repo)
+				want := map[string]string{"api": tc.wantAPI, "worker": tc.wantWorker}
+				require.Contains(t, want, result.Repo)
+				for _, key := range []string{older, unknown} {
+					if key == want[result.Repo] {
+						assert.Equal(t, ActionPending, actions[key], result.Repo)
+					} else {
+						assert.NotContains(t, actions, key, result.Repo)
+					}
 				}
 				if tc.dryRun {
 					assert.Equal(t, "error", actions["missing-secret:"+forge.SecretInferenceGatewayAPIKey])

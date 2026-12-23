@@ -1558,11 +1558,20 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	wg2.Wait()
 
-	if cfg.DryRun && isSemver(cfg.UpstreamTag) {
+	if cfg.DryRun {
 		for i, d := range discoveries {
 			pin := d.resolved.FullsendRef
-			if isSemver(pin) && compareSemver(cfg.UpstreamTag, pin) < 0 {
-				r := &result.Results[i]
+			if !isSemver(pin) {
+				continue
+			}
+			r := &result.Results[i]
+			switch {
+			case !isSemver(cfg.UpstreamTag):
+				r.Actions = append(r.Actions, ComponentAction{
+					Component: "prerequisite:cli-version-unknown", Action: ActionPending,
+					Detail: fmt.Sprintf("Could not verify the CLI version against fullsend_ref %s", pin),
+				})
+			case compareSemver(cfg.UpstreamTag, pin) < 0:
 				r.Actions = append(r.Actions, ComponentAction{
 					Component: "prerequisite:cli-version", Action: ActionPending,
 					Detail: fmt.Sprintf("CLI %s is older than fullsend_ref %s", cfg.UpstreamTag, pin),
