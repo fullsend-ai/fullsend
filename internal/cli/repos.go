@@ -1309,7 +1309,11 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			if !ok {
 				return fmt.Errorf("signoff is enabled for %s/%s but no %s user identity was resolved", owner, repo, rc.Forge)
 			}
-			meta.CommitMsg += "\n\n" + trailer
+			// An empty trailer means the forge runs under a GitHub App
+			// installation token, which has no identity to sign off as.
+			if trailer != "" {
+				meta.CommitMsg += "\n\n" + trailer
+			}
 		}
 		if report == nil {
 			_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
@@ -2237,6 +2241,15 @@ func checkAllForgeScopes(ctx context.Context, clients repos.ForgeClientFactory, 
 // user's identity is resolved once per forge and a missing or incomplete
 // identity is an error. In a dry run the trailer that would be added is
 // reported for each forge.
+//
+// The one exception is a GitHub App installation token, which cannot read
+// /user and so has no identity to sign off as. The DCO GitHub App
+// (https://github.com/apps/dco) exempts bot-authored commits, so the forge
+// maps to an empty trailer and a notice is printed instead of failing the
+// install. A repository that enforces DCO with another check or a ruleset
+// may still require a Signed-off-by trailer on these commits. User tokens
+// whose profile has no name or email, and lookup failures other than "not
+// found", still fail.
 func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFactory, printer *ui.Printer,
 	manifest *repos.Manifest, filter, skip []string, dryRun bool) (map[string]string, error) {
 	forges, err := manifest.SignoffForgesFor(filter, skip)
@@ -2256,7 +2269,23 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 		}
 		trailer, err := resolveSignOffTrailer(ctx, fc.Client, "signoff", label)
 		if err != nil {
-			return nil, err
+			if forgeName != repos.ForgeGitHub || !errors.Is(err, forge.ErrNotFound) {
+				return nil, err
+			}
+			isInstallation, instErr := fc.Client.IsInstallationToken(ctx)
+			if instErr != nil {
+				return nil, fmt.Errorf("%w (detecting installation token: %v)", err, instErr)
+			}
+			if !isInstallation {
+				return nil, err
+			}
+			trailers[forgeName] = ""
+			verb := "Skipping"
+			if dryRun {
+				verb = "Would skip"
+			}
+			printer.StepWarn(fmt.Sprintf("%s Signed-off-by trailer on %s scaffold commits: a GitHub App installation token has no user identity to sign off as. The DCO GitHub App exempts bot-authored commits, but a repository that enforces DCO with another check or a ruleset may still require a Signed-off-by trailer", verb, label))
+			continue
 		}
 		trailers[forgeName] = trailer
 		if dryRun {
