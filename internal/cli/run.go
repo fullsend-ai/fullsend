@@ -286,6 +286,11 @@ type aggregateMetrics struct {
 	// at the same index (see agentruntime.RunMetrics.FallbackReasons), from
 	// the same iteration. Absent when none fell back.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// Stalled records that the stall watchdog killed an iteration — the
+	// event stream went silent for FULLSEND_STALL_TIMEOUT — rather than the
+	// agent failing on its own. The run can still pass if that iteration's
+	// output validates. Omitted when false.
+	Stalled bool `json:"stalled,omitempty"`
 }
 
 func writeMetricsJSON(dir string, m aggregateMetrics) error {
@@ -294,6 +299,39 @@ func writeMetricsJSON(dir string, m aggregateMetrics) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, metricsFile), append(data, '\n'), 0o644)
+}
+
+// noteStalledRun records a stall verdict on an iteration that failed. A
+// wedged agent is killed on evidence of silence rather than billed for the
+// rest of the global timeout, so the failure is annotated both in the console
+// and in metrics.json — the cheap failure has to be a legible one, and it
+// otherwise looks like any other non-zero exit. Any other error is left
+// alone.
+func noteStalledRun(runErr error, stallTimeout time.Duration, agg *aggregateMetrics, printer *ui.Printer) {
+	if !errors.Is(runErr, agentruntime.ErrStalled) {
+		return
+	}
+	agg.Stalled = true
+	printer.StepFail(fmt.Sprintf(
+		"Agent produced no events for %s and was terminated as stalled (FULLSEND_STALL_TIMEOUT, 0 disables)", stallTimeout))
+}
+
+// isPlainStall reports whether err is a stall and nothing else: ErrStalled,
+// wrapped or not, or a join whose every part is one. errors.Is alone would
+// also match a failed check that a runtime joined to the stall, which must
+// stay fatal.
+func isPlainStall(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		parts := joined.Unwrap()
+		for _, part := range parts {
+			if !isPlainStall(part) {
+				return false
+			}
+		}
+		return len(parts) > 0
+	}
+	return errors.Is(err, agentruntime.ErrStalled)
 }
 
 var (
@@ -2687,9 +2725,12 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 
 	// lastIterElapsed is the wall-clock duration of the most recent agent
 	// iteration; lastIterTimedOut records whether that iteration spent its
-	// budget (agentTimedOut) and exited non-zero. See #5075, #7042.
+	// budget (agentTimedOut) and exited non-zero, or stalled. See #5075, #7042.
+	// lastIterStallErr is the stall when it stalled; the run reports it in
+	// place of the timeout error.
 	var lastIterElapsed time.Duration
 	var lastIterTimedOut bool
+	var lastIterStallErr error
 
 	// Download-dir cleanup is registered first so LIFO runs it last —
 	// after the post-script defer has finished using it.
@@ -3222,6 +3263,8 @@ bootstrapSandbox:
 
 	timeout := time.Duration(effectiveTimeoutMinutes(h)) * time.Minute
 
+	stallTimeout := runStallTimeout(os.Getenv, timeout, rt.Name(), printer)
+
 	maxIterations := 1
 	if h.ValidationLoop != nil && h.ValidationLoop.MaxIterations > 0 {
 		maxIterations = h.ValidationLoop.MaxIterations
@@ -3411,6 +3454,7 @@ bootstrapSandbox:
 			Debug:             debug,
 			HooksSettingsPath: hooksSettings,
 			Timeout:           timeout,
+			StallTimeout:      stallTimeout,
 			OutputPath:        filepath.Join(iterDir, "output.jsonl"),
 			// Beside output.jsonl, so the artifact rules (ADR 0161) treat
 			// the quiet-level stderr file as they treat the stream.
@@ -3456,9 +3500,11 @@ bootstrapSandbox:
 			return cancelledErr
 		}
 
+		var fatalStallErr error
 		if runErr != nil {
 			attachIterationContent("error")
 			finalizeAgentSpan(agentSpan, runErr, iteration, exitCode, genAISystem, rt.Name(), &metrics, "", toolSpans)
+			noteStalledRun(runErr, stallTimeout, &aggMetrics, printer)
 			printer.StepFail("Agent execution failed")
 			// Record the real exit code (rt.Run returns -1 when the agent never
 			// started) so the telemetry summary reports the failure faithfully
@@ -3469,77 +3515,94 @@ bootstrapSandbox:
 			if err := writeMetricsJSON(runDir, aggMetrics); err != nil {
 				printer.StepWarn("Failed to write metrics.json: " + err.Error())
 			}
-			return fmt.Errorf("running agent (iteration %d): %w", iteration, runErr)
-		}
-		lastExitCode = exitCode
-
-		// Check the tee'd output.jsonl for is_error:true result events.
-		// The transcript is checked regardless of exit code to catch both:
-		// 1. API/infra failures where Claude exits 0 but reports errors
-		//    (is_error:true) — these count as exit 1 (#2786), which skips
-		//    the post-script unless postScriptGate lets a result through.
-		// 2. Behavioral limits (error_max_turns, error_max_budget_usd) where
-		//    Claude exits non-zero mid-work — these pass the reason to
-		//    the post-script so it can report accurately (#6877).
-		// This runs before the agent span is finalized so the span's
-		// status reflects the transcript-reported failure (#5361).
-		var transcriptErrMsg string
-		outputJSONL := filepath.Join(iterDir, "output.jsonl")
-		if te, ok := tx.ParseTranscriptFile(outputJSONL); ok && te.IsError {
-			transcriptErrMsg = transcriptErrorMessage(te)
-			outcome := classifyTranscriptError(transcriptErrMsg, te.Subtype, exitCode)
-			if outcome.exitReason != "" {
-				agentExitReason = outcome.exitReason
-				iterExitReasons[iteration] = outcome.exitReason
+			if !errors.Is(runErr, agentruntime.ErrStalled) {
+				return fmt.Errorf("running agent (iteration %d): %w", iteration, runErr)
 			}
-			if outcome.overrideExitCode {
-				lastExitCode = 1
-				transcriptErrorOverride = true
+			// A stall ends the iteration the way its budget does: it is not
+			// retried, and its output is still extracted and validated, so a
+			// result the agent wrote before it went silent can still pass.
+			// stallKill already swept the sandbox from the runtime layer, so
+			// the budget-end sweep below is skipped.
+			lastIterTimedOut = true
+			lastIterStallErr = fmt.Errorf("running agent (iteration %d): %w", iteration, runErr)
+			// A runtime can join a failed check to the stall (codex does, so a
+			// guard bypass does not read as a plain hang). That check stays
+			// fatal: the artifacts below are pulled as evidence, but the repo
+			// is not extracted and nothing is validated.
+			if !isPlainStall(runErr) {
+				fatalStallErr = lastIterStallErr
 			}
-			// transcriptErrMsg still reaches the agent span below; at quiet
-			// the console line names the error type only.
-			warnMsg := outcome.warnMsg
-			if config.ProgressIsQuiet(progressVerbosity) {
-				warnMsg = classifyTranscriptError(te.QuietDisplayMessage(), te.Subtype, exitCode).warnMsg
-			}
-			printer.StepWarn(warnMsg)
-		}
-
-		// finish_reason reflects how the generation ended: a clean exit is
-		// "stop"; a non-zero exit or a transcript-reported error is "error"
-		// (both are schema enum values). Budget cuts are NOT "length" —
-		// that enum value means a model-side length stop, and telemetry
-		// cuts are marked by fullsend.content.truncated instead.
-		contentFinishReason := "stop"
-		if exitCode != 0 || transcriptErrMsg != "" {
-			contentFinishReason = "error"
-		}
-		attachIterationContent(contentFinishReason)
-		finalizeAgentSpan(agentSpan, nil, iteration, exitCode, genAISystem, rt.Name(), &metrics, transcriptErrMsg, toolSpans)
-
-		printer.Blank()
-		// Non-zero exit is a warning here, not a failure — with a loop, validation is
-		// the success gate; without one, runTerminalError fails the run (#8305).
-		if lastExitCode == 0 {
-			printer.StepDone(fmt.Sprintf("Agent exited with code %d (%.1fs)", exitCode, time.Since(agentStart).Seconds()))
 		} else {
-			printer.StepWarn(fmt.Sprintf("Agent exited with code %d", lastExitCode))
-		}
-		lastIterTimedOut = iterationTimedOutUnlessBehavioral(lastExitCode, lastIterElapsed, timeout, agentExitReason)
-		if lastIterTimedOut {
-			// The exec ended at the budget but the agent's processes did
-			// not (OpenShell has no per-exec kill). Terminate them before
-			// extraction so the output below is final and no inference is
-			// spent past the budget (#7042).
-			printer.StepInfo("Agent exceeded its budget; terminating its processes in the sandbox")
-			if lockErr := withSandboxLock(ctx, func(waited time.Duration) {
-				printer.StepInfo(fmt.Sprintf(
-					"Waiting %s for a credential refresh to finish before terminating agent processes", waited))
-			}, func() error {
-				agentruntime.TerminateStrayProcesses(sandboxName, os.Stderr)
-				return nil
-			}); lockErr != nil {
-				printer.StepWarn("Could not terminate agent processes: " + lockErr.Error())
+			lastExitCode = exitCode
+
+			// Check the tee'd output.jsonl for is_error:true result events.
+			// The transcript is checked regardless of exit code to catch both:
+			// 1. API/infra failures where Claude exits 0 but reports errors
+			//    (is_error:true) — these count as exit 1 (#2786), which skips
+			//    the post-script unless postScriptGate lets a result through.
+			// 2. Behavioral limits (error_max_turns, error_max_budget_usd) where
+			//    Claude exits non-zero mid-work — these pass the reason to
+			//    the post-script so it can report accurately (#6877).
+			// This runs before the agent span is finalized so the span's
+			// status reflects the transcript-reported failure (#5361).
+			var transcriptErrMsg string
+			outputJSONL := filepath.Join(iterDir, "output.jsonl")
+			if te, ok := tx.ParseTranscriptFile(outputJSONL); ok && te.IsError {
+				transcriptErrMsg = transcriptErrorMessage(te)
+				outcome := classifyTranscriptError(transcriptErrMsg, te.Subtype, exitCode)
+				if outcome.exitReason != "" {
+					agentExitReason = outcome.exitReason
+					iterExitReasons[iteration] = outcome.exitReason
+				}
+				if outcome.overrideExitCode {
+					lastExitCode = 1
+					transcriptErrorOverride = true
+				}
+				// transcriptErrMsg still reaches the agent span below; at quiet
+				// the console line names the error type only.
+				warnMsg := outcome.warnMsg
+				if config.ProgressIsQuiet(progressVerbosity) {
+					warnMsg = classifyTranscriptError(te.QuietDisplayMessage(), te.Subtype, exitCode).warnMsg
+				}
+				printer.StepWarn(warnMsg)
+			}
+
+			// finish_reason reflects how the generation ended: a clean exit is
+			// "stop"; a non-zero exit or a transcript-reported error is "error"
+			// (both are schema enum values). Budget cuts are NOT "length" —
+			// that enum value means a model-side length stop, and telemetry
+			// cuts are marked by fullsend.content.truncated instead.
+			contentFinishReason := "stop"
+			if exitCode != 0 || transcriptErrMsg != "" {
+				contentFinishReason = "error"
+			}
+			attachIterationContent(contentFinishReason)
+			finalizeAgentSpan(agentSpan, nil, iteration, exitCode, genAISystem, rt.Name(), &metrics, transcriptErrMsg, toolSpans)
+
+			printer.Blank()
+			// Non-zero exit is a warning here, not a failure — with a loop, validation is
+			// the success gate; without one, runTerminalError fails the run (#8305).
+			if lastExitCode == 0 {
+				printer.StepDone(fmt.Sprintf("Agent exited with code %d (%.1fs)", exitCode, time.Since(agentStart).Seconds()))
+			} else {
+				printer.StepWarn(fmt.Sprintf("Agent exited with code %d", lastExitCode))
+			}
+			lastIterTimedOut = iterationTimedOutUnlessBehavioral(lastExitCode, lastIterElapsed, timeout, agentExitReason)
+			if lastIterTimedOut {
+				// The exec ended at the budget but the agent's processes did
+				// not (OpenShell has no per-exec kill). Terminate them before
+				// extraction so the output below is final and no inference is
+				// spent past the budget (#7042).
+				printer.StepInfo("Agent exceeded its budget; terminating its processes in the sandbox")
+				if lockErr := withSandboxLock(ctx, func(waited time.Duration) {
+					printer.StepInfo(fmt.Sprintf(
+						"Waiting %s for a credential refresh to finish before terminating agent processes", waited))
+				}, func() error {
+					agentruntime.TerminateStrayProcesses(sandboxName, os.Stderr)
+					return nil
+				}); lockErr != nil {
+					printer.StepWarn("Could not terminate agent processes: " + lockErr.Error())
+				}
 			}
 		}
 
@@ -3587,6 +3650,18 @@ bootstrapSandbox:
 			sweepDownloadLeftovers()
 		}
 
+		if fatalStallErr != nil {
+			// This return skips the post-agent output scan (9f), so run it on
+			// the output files just pulled before they are kept.
+			if h.SecurityEnabled() {
+				printer.StepStart("Running post-agent output scan")
+				if err := scanOutputFiles(runDir, securityTraceID, progressVerbosity, printer); err != nil {
+					printer.StepWarn(failureLine("Output scan error", err, progressVerbosity))
+				}
+			}
+			return fatalStallErr
+		}
+
 		// 9d. Extract target repo back to host. SafeDownload sanitizes the
 		// downloaded tree: dangerous symlinks, Git hooks and per-worktree
 		// config, and ancestry overrides are removed, and the Git
@@ -3616,7 +3691,7 @@ bootstrapSandbox:
 				printer.StepWarn(failureLine(fmt.Sprintf("Failed to clear local repo %s (skipping repo extraction this iteration)", hostRepositoryDownloadDir), clearErr, progressVerbosity))
 				repoExtractedOK = false
 				if lastIterTimedOut {
-					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout))
+					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout, lastIterStallErr != nil))
 					break
 				}
 				continue
@@ -3666,7 +3741,7 @@ bootstrapSandbox:
 					continue
 				}
 				if lastIterTimedOut {
-					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout))
+					printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout, lastIterStallErr != nil))
 					break
 				}
 				continue
@@ -3717,7 +3792,7 @@ bootstrapSandbox:
 		// same run with the same budget; the sweep still checks its output (#7042).
 		if lastIterTimedOut {
 			if iteration < maxIterations {
-				printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout))
+				printer.StepWarn(timeoutNoRetryMessage(lastIterElapsed, timeout, lastIterStallErr != nil))
 			}
 			break
 		}
@@ -3819,7 +3894,13 @@ bootstrapSandbox:
 	}
 	printer.Blank()
 
-	return runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	termErr := runTerminalError(h.ValidationLoop != nil, validationPassed, lastIterTimedOut, lastExitCode, agentExitReason, runCount, lastIterElapsed, timeout)
+	if termErr != nil && lastIterStallErr != nil {
+		// A stalled iteration ends the run as a timed-out one does, but the
+		// error says that it stalled.
+		return lastIterStallErr
+	}
+	return termErr
 }
 
 func bootstrapCommon(sandboxName, fullsendBinary string, h *harness.Harness) error {
@@ -4986,8 +5067,12 @@ func clearIterationEnv(exec sandboxExecFunc, sandboxName string) error {
 }
 
 // timeoutNoRetryMessage is the console line printed when a killed iteration
-// forgoes a retry it was configured for.
-func timeoutNoRetryMessage(elapsed, timeout time.Duration) string {
+// forgoes a retry it was configured for. A stall kill names the stall, since
+// it ends the iteration well before its budget.
+func timeoutNoRetryMessage(elapsed, timeout time.Duration, stalled bool) string {
+	if stalled {
+		return "Agent stalled — not retrying"
+	}
 	return fmt.Sprintf("Agent timed out (used %s of %s budget) — not retrying", elapsed.Round(time.Second), timeout)
 }
 

@@ -6167,7 +6167,9 @@ func TestWriteIterationEnv(t *testing.T) {
 func TestTimeoutNoRetryMessage(t *testing.T) {
 	t.Parallel()
 	assert.Equal(t, "Agent timed out (used 20m0s of 20m0s budget) — not retrying",
-		timeoutNoRetryMessage(20*time.Minute+400*time.Millisecond, 20*time.Minute))
+		timeoutNoRetryMessage(20*time.Minute+400*time.Millisecond, 20*time.Minute, false))
+	assert.Equal(t, "Agent stalled — not retrying",
+		timeoutNoRetryMessage(3*time.Minute, 20*time.Minute, true))
 }
 
 // TestRunTerminalError covers the retry contract of #7042: a killed

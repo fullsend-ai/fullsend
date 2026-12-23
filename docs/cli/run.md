@@ -240,6 +240,119 @@ Progress display depends on the selected runtime. See
 [Claude Workflow progress](../runtimes/claude.md#live-claude-workflow-progress)
 for Claude background tasks, agent lifecycle metadata and display limits.
 
+## Stall watchdog
+
+The stall watchdog is opt-in: a run has one only when `FULLSEND_STALL_TIMEOUT`
+is set to a non-zero duration. It covers claude, pi, codex and opencode, the
+runtimes that stream. The scripted `dummy` runtimes ignore it.
+
+The run timeout counts wall-clock time. A wedged agent looks like a thinking
+one until that timeout ends, and the run is billed for the difference. The
+watchdog watches the runtime's output stream instead.
+
+### Liveness
+
+Every well-formed line the runtime writes counts as liveness. That includes
+lines that map to no agent event, such as pi's `tool_execution_update`, which
+pi writes while a tool streams output, and codex's `item.started` and
+`item.updated`. A tool that keeps writing output is not killed as stalled.
+
+A pi sub-agent's output stays inside the Agent tool. While a child runs, the
+tool writes a progress update every 30s, so a long-running persona is not
+killed as stalled either. A child that is itself wedged is bounded by its own
+budget (`timeoutSeconds`, 15 minutes), not by the watchdog.
+
+### Silent stretches
+
+Some healthy work writes no line for a long time, and the watchdog reads it
+as silence:
+
+- **Claude model turns.** Claude Code runs without
+  `--include-partial-messages`, so it writes each content block only when the
+  model has finished it. A long thinking block or a large `Write` call is
+  silent while the model generates it.
+- **Codex commands.** Codex writes nothing between a command's
+  `item.started` and `item.completed`. Its `item.updated` is a plan update,
+  not command output, and its polls of a running command write no line. A
+  codex command is one silent stretch.
+- **OpenCode tool calls.** OpenCode writes a tool's line only when the call
+  completes or fails.
+- **pi commands.** pi's bash tool writes progress only when output arrives.
+
+A silent stretch longer than `FULLSEND_STALL_TIMEOUT` is killed as stalled.
+
+### What a stall does
+
+After half of `FULLSEND_STALL_TIMEOUT` of stream silence the watchdog warns
+once. At `15m` the warning is `::warning::no agent events for 7m30s` in CI.
+After the full duration it kills the agent in two steps:
+
+1. It ends the agent inside the sandbox with the TERM-then-KILL sweep that
+   clears stray processes between iterations.
+2. It ends the local `openshell sandbox exec` client. That step alone
+   signals nothing inside the sandbox.
+
+The run then treats the iteration as one that ran out of its budget (see
+[Budget and deadline](#budget-and-deadline)), except that it does not sweep
+the sandbox again. It extracts the output files, the transcripts and the
+repository, and runs `validation_loop` on them, so a result the agent wrote
+before it went silent can still pass. It does not retry the iteration. The
+run records `"stalled": true` in `metrics.json`. When no iteration validates,
+or the harness has no `validation_loop`, the run fails with `agent stalled`
+instead of the timeout error (see [How a run ends](#how-a-run-ends)).
+
+A runtime can report a failed check together with the stall: codex does when
+its config or hooks were tampered with or a spawn check fails. That run still
+gets its output files and transcripts extracted, then fails with both errors;
+the repository is not extracted and nothing is validated.
+
+The between-iteration sweep waits for a host-side credential refresher to
+finish its write; the stall sweep does not. A sandbox kept with
+`--keep-sandbox` after a stall kill may hold a truncated `.gcp-oidc-token` on
+top of an expired one. The refreshers stop with the run and the token lives
+five minutes, so re-seed credentials before you reuse that sandbox.
+
+### Choosing a value
+
+`FULLSEND_STALL_TIMEOUT` takes a Go duration and has no default. When it is
+unset, or `0`, the run has no stall watchdog and only the run timeout bounds
+it. A value that is not a duration is reported in the run log and ignored, so
+that run has no watchdog.
+
+No value is backed yet by measured gaps between stream lines in real runs.
+Pick one above the longest silent stretch a healthy run of the agent has.
+
+On Claude, a value above 10 minutes clears Claude Code's bash ceiling.
+`BASH_MAX_TIMEOUT_MS` defaults to 600000ms (10 minutes), and the model can
+request the whole ceiling for a test suite. Above it, a quiet foreground bash
+command is not killed as stalled. A repo that raises `BASH_MAX_TIMEOUT_MS`
+should raise the stall timeout with it. The ceiling does not bound Claude's
+own silent model turns, and no measurement bounds those yet.
+
+The bash ceiling does not cover a background command either. After its turn,
+Claude Code keeps the run open and writes nothing until a background command
+the agent started exits, and no 10-minute limit ends that wait. The watchdog
+therefore stops watching a Claude run once the run reports its result. From
+then on, only the run timeout bounds it.
+
+The 10-minute bound is Claude-only. pi's bash tool has no default timeout,
+and codex and opencode write nothing while a command runs. On those runtimes,
+raise the value for agents that run long quiet commands.
+
+The value must clear the harness `timeout_minutes` by more than the
+watchdog's polling interval: a twentieth of the stall timeout, capped at 30s.
+Any closer and the run timeout wins the race, so the watchdog is not armed
+and the run logs that stall protection is inactive. For example, a `15m`
+stall timeout protects only harnesses whose `timeout_minutes` is 16 or more,
+since 15m plus its 30s interval is 15m30s. For shorter harnesses, set a lower
+`FULLSEND_STALL_TIMEOUT`, or accept the run timeout as the only bound.
+
+A non-zero value below the floor is raised to it, and the run logs so. The
+floor is `1m` on every runtime: a pi sub-agent feeds the watchdog only every
+30s while a child runs, so a shorter timeout would kill a parent waiting on a
+healthy child. On codex the floor is `6m`, because one poll of a running
+command can be silent for 5 minutes.
+
 ## Output artifacts
 
 Each run produces artifacts in the output directory. Relative `--output-dir`
@@ -273,6 +386,7 @@ depend on the process cwd.
 | `per_model_usage` | Per-model breakdown, present only when a runtime reports one (today: `pi` with the `Agent` tool enabled, `claude` when Claude Code's result carries `modelUsage`, and `codex` for an agent with registered sub-agent roles or a spawn in its stream). See below |
 | `fallback_from` | Models the run moved off, in the order tried, before `model` took over: models the Vertex project did not serve, and on `claude` any model Claude Code's own `--fallback-model` handling left, for example on overload (`claude` and `pi`; see [Claude Code](../runtimes/claude.md#models)). Absent when the first model ran |
 | `fallback_reasons` | Why the run moved off each `fallback_from` entry, at the same index: `not_served` when the runner retried because the Vertex project does not serve the model, `claude_code:<trigger>` when Claude Code switched models itself (its `model_fallback` trigger, for example `claude_code:last_resort`). Absent when the first model ran |
+| `stalled` | Present (`true`) only when the stall watchdog killed an iteration. The run still passes when that iteration's output validates |
 
 #### Per-model usage
 
@@ -577,8 +691,10 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 
 | Harness | Run fails when | Error |
 |---|---|---|
+| With `validation_loop` | No iteration validated and the last one stalled ([Stall watchdog](#stall-watchdog)) | `running agent (iteration <n>): agent stalled: no runtime events for <stall timeout> (FULLSEND_STALL_TIMEOUT)` |
 | With `validation_loop` | No iteration validated and the last one was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
 | With `validation_loop` | No iteration validated | `validation failed after N iteration(s)` |
+| Without `validation_loop` | The iteration stalled | `running agent (iteration <n>): agent stalled: no runtime events for <stall timeout> (FULLSEND_STALL_TIMEOUT)` |
 | Without `validation_loop` | The iteration was killed at the budget | `agent timed out after <elapsed> without completing (timeout: <budget>)` |
 | Without `validation_loop` | The agent exited non-zero, or exited 0 with an error reported in its transcript | `agent failed with exit code <code>` |
 
