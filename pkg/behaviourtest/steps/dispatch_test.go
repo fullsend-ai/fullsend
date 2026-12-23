@@ -10,7 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -332,12 +334,54 @@ func TestGivenDisabledCustomHarness_EmptyIdentity(t *testing.T) {
 	assert.Contains(t, err.Error(), "no repo configured")
 }
 
-func TestCommitLocalHarnessResources_EmptyIdentity(t *testing.T) {
-	t.Parallel()
-	w := &world.World{SCM: &fakeDispatchSCM{}}
-	err := commitLocalHarnessResources(context.Background(), w, "test", "role: triage")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no repo configured")
+// commitLocalHarnessResources commits what localHarnessResources returns, so
+// the tests below can check the resulting repository files.
+func commitLocalHarnessResources(ctx context.Context, w *world.World, name, doc string) error {
+	files, err := localHarnessResources(name, doc)
+	if err != nil {
+		return err
+	}
+	return scm.CommitFiles(ctx, w.SCM, w.Org, w.RepoName, "msg", files)
+}
+
+// batchSCM is a driver that can commit several files at once.
+type batchSCM struct {
+	fakeURLSCM
+	commits [][]string
+}
+
+func (b *batchSCM) CommitFiles(ctx context.Context, owner, repo, message string, files []forge.TreeFile) error {
+	var paths []string
+	for _, f := range files {
+		paths = append(paths, f.Path)
+		if err := b.CommitFile(ctx, owner, repo, f.Path, message, f.Content); err != nil {
+			return err
+		}
+	}
+	b.commits = append(b.commits, paths)
+	return nil
+}
+
+// Each commit costs four core API reads on GitHub, so adding a harness must
+// stay one commit, with the config that activates it included.
+func TestGivenCustomHarness_OneCommit(t *testing.T) {
+	const cfg = "org/repo/.fullsend/config.yaml"
+	doc := "agent: agents/triage.md\npolicy: policies/base.yaml\nrole: triage"
+	for name, add := range map[string]func(*world.World, string, string) error{
+		"enabled": givenCustomHarness, "disabled": givenDisabledCustomHarness,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := &batchSCM{fakeURLSCM: fakeURLSCM{files: map[string][]byte{cfg: []byte("version: \"1\"\nagents: []\n")}}}
+			w := &world.World{Org: "org", RepoName: "repo", SCM: b}
+			require.NoError(t, add(w, "one", doc))
+			require.NoError(t, add(w, "two", doc))
+			require.Len(t, b.commits, 2)
+			assert.Equal(t, []string{".fullsend/harness/one.yaml", ".fullsend/agents/triage.md", ".fullsend/policies/base.yaml", ".fullsend/config.yaml"}, b.commits[0])
+			parsed, err := config.ParsePerRepoConfig(b.files[cfg])
+			require.NoError(t, err)
+			assert.Len(t, parsed.AgentEntries(), 2, "the second harness keeps the first registered")
+		})
+	}
 }
 
 // fakeDispatchSCM implements scm.Driver for dispatch step tests.

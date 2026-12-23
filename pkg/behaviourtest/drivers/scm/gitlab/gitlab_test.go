@@ -5,7 +5,11 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm"
 )
 
 func TestEnsureLabel(t *testing.T) {
@@ -418,4 +422,14 @@ func TestListOpenIssues(t *testing.T) {
 	if len(issues) != 1 || issues[0].Number != 1 {
 		t.Fatalf("expected only issue #1, got %+v", issues)
 	}
+}
+
+func TestCommitFiles_OneCommit(t *testing.T) {
+	fc := forge.NewFakeClient()
+	d := New(fc)
+	require.Implements(t, (*scm.FilesCommitter)(nil), d)
+	files := []forge.TreeFile{{Path: "a", Content: []byte("1"), Mode: "100644"}, {Path: "b", Content: []byte("2"), Mode: "100644"}}
+	require.NoError(t, scm.CommitFiles(context.Background(), d, "org", "repo", "msg", files))
+	require.Len(t, fc.CommittedFiles, 1)
+	assert.Equal(t, files, fc.CommittedFiles[0].Files)
 }

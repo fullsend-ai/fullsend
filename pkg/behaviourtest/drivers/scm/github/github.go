@@ -55,6 +55,12 @@ func (d *Driver) CommitFile(ctx context.Context, owner, repo, path, message stri
 	return err
 }
 
+// CommitFiles implements scm.FilesCommitter.
+func (d *Driver) CommitFiles(ctx context.Context, owner, repo, message string, files []forge.TreeFile) error {
+	_, err := d.Client.CommitFiles(ctx, owner, repo, message, files)
+	return err
+}
+
 func (d *Driver) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
 	return d.Client.GetIssue(ctx, owner, repo, number)
 }
