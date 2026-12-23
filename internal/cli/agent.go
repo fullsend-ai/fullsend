@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -26,6 +27,10 @@ import (
 )
 
 var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// looksLikeHexSHA matches an abbreviated or uppercase commit SHA, which
+// agent update treats as a ref name rather than a SHA.
+var looksLikeHexSHA = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 func loadAgentConfig(configPath string) (config.ConfigWriter, error) {
 	return config.LoadConfigWriter(filepath.Dir(configPath), config.LoadOpts{MissingOK: false})
@@ -194,11 +199,18 @@ Examples:
 			printer := ui.New(os.Stdout)
 			var forgeClient forge.Client
 			if !commitSHAPattern.MatchString(requested) {
-				fc, err := defaultForgeClient()
-				if err != nil {
-					return err
+				if all {
+					// Resolve the token only when an agent has a GitHub
+					// source to resolve, so a config with nothing to pin
+					// needs no credentials.
+					forgeClient = &lazyForgeClient{}
+				} else {
+					fc, err := defaultForgeClient()
+					if err != nil {
+						return err
+					}
+					forgeClient = fc
 				}
-				forgeClient = fc
 			}
 			if all {
 				return runAgentUpdateAll(cmd.Context(), requested, fullsendDir, forgeClient, printer)
@@ -905,7 +917,21 @@ func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, 
 			return agentUpdateResult{}, err
 		}
 	}
+	var origHarness []byte
+	var origMode os.FileMode
 	if newBase != h.Base {
+		if newRef != entry.Ref {
+			// Keep the original so the harness can be restored if the
+			// config write below fails.
+			if origHarness, err = os.ReadFile(harnessPath); err != nil {
+				return agentUpdateResult{}, fmt.Errorf("reading harness file: %w", err)
+			}
+			info, err := os.Stat(harnessPath)
+			if err != nil {
+				return agentUpdateResult{}, fmt.Errorf("reading harness file: %w", err)
+			}
+			origMode = info.Mode().Perm()
+		}
 		if err := rewriteHarnessBaseURL(harnessPath, h.Base, newBase); err != nil {
 			return agentUpdateResult{}, err
 		}
@@ -914,6 +940,13 @@ func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, 
 		// Record the requested ref so a later update without an argument
 		// re-resolves it, as for URL agents.
 		if err := writeAgentConfig(configPath, cfg); err != nil {
+			if origHarness != nil {
+				// A failed agent keeps its entry unchanged: put the
+				// harness back so it does not move without its ref.
+				if rerr := os.WriteFile(harnessPath, origHarness, origMode); rerr != nil {
+					return agentUpdateResult{}, fmt.Errorf("%w (restoring harness %s also failed: %v)", err, harnessPath, rerr)
+				}
+			}
 			return agentUpdateResult{}, err
 		}
 	}
@@ -990,7 +1023,11 @@ func repinSourceURL(ctx context.Context, source, requested, storedRef string, fo
 		if resolveErr != nil {
 			if forge.IsNotFound(resolveErr) {
 				printer.StepFail(fmt.Sprintf("Ref %q not found", requested))
-				return "", "", "", fmt.Errorf("ref %q not found as a branch or tag in %s/%s: %w", requested, info.Owner, info.Repo, resolveErr)
+				hint := ""
+				if looksLikeHexSHA.MatchString(requested) {
+					hint = " (did you mean a full 40-character lowercase commit SHA?)"
+				}
+				return "", "", "", fmt.Errorf("ref %q not found as a branch or tag in %s/%s%s: %w", requested, info.Owner, info.Repo, hint, resolveErr)
 			}
 			return "", "", "", fmt.Errorf("resolving ref %q: %w", requested, resolveErr)
 		}
@@ -1039,7 +1076,7 @@ func repinSourceURL(ctx context.Context, source, requested, storedRef string, fo
 	}
 
 	printer.StepStart("Fetching content at new SHA")
-	content, err := fetchRepinContent(ctx, newURL)
+	content, err := fetchRepinContentFn(ctx, newURL)
 	if err != nil {
 		printer.StepFail("Failed to fetch content")
 		return "", "", "", fmt.Errorf("fetching content: %w", err)
@@ -1050,9 +1087,9 @@ func repinSourceURL(ctx context.Context, source, requested, storedRef string, fo
 	return newURL + "#sha256=" + hash, newSHA, newRef, nil
 }
 
-// fetchRepinContent fetches the content agent update hashes. Tests
-// replace it to serve raw.githubusercontent.com URLs offline.
-var fetchRepinContent = func(ctx context.Context, url string) ([]byte, error) {
+// fetchRepinContentFn fetches the content agent update hashes. Override
+// in tests to serve raw.githubusercontent.com URLs offline.
+var fetchRepinContentFn = func(ctx context.Context, url string) ([]byte, error) {
 	return fetch.FetchURL(ctx, url, fetch.DefaultPolicy)
 }
 
@@ -1388,6 +1425,47 @@ func defaultForgeClient() (forge.Client, error) {
 		return nil, fmt.Errorf("URL agents require a GitHub token: %w", err)
 	}
 	return gh.New(token), nil
+}
+
+// lazyForgeClient is a forge.Client that resolves the GitHub token on
+// first use. agent update --all uses it so that a config with no
+// pinnable GitHub source succeeds without credentials. It implements
+// only the lookups repinSourceURL makes; any other method panics on the
+// nil embedded interface.
+type lazyForgeClient struct {
+	forge.Client
+	once sync.Once
+	fc   forge.Client
+	err  error
+}
+
+func (l *lazyForgeClient) client() (forge.Client, error) {
+	l.once.Do(func() { l.fc, l.err = defaultForgeClient() })
+	return l.fc, l.err
+}
+
+func (l *lazyForgeClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Repository, error) {
+	fc, err := l.client()
+	if err != nil {
+		return nil, err
+	}
+	return fc.GetRepo(ctx, owner, repo)
+}
+
+func (l *lazyForgeClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
+	fc, err := l.client()
+	if err != nil {
+		return "", err
+	}
+	return fc.GetRef(ctx, owner, repo, refPath)
+}
+
+func (l *lazyForgeClient) GetBranchRef(ctx context.Context, owner, repo, branch string) (string, error) {
+	fc, err := l.client()
+	if err != nil {
+		return "", err
+	}
+	return fc.GetBranchRef(ctx, owner, repo, branch)
 }
 
 func buildRawURL(owner, repo, sha, path string) string {

@@ -29,14 +29,14 @@ const (
 // keyed by full URL, and fails any other URL.
 func stubRepinFetch(t *testing.T, contents map[string][]byte) {
 	t.Helper()
-	orig := fetchRepinContent
-	fetchRepinContent = func(_ context.Context, url string) ([]byte, error) {
+	orig := fetchRepinContentFn
+	fetchRepinContentFn = func(_ context.Context, url string) ([]byte, error) {
 		if data, ok := contents[url]; ok {
 			return data, nil
 		}
 		return nil, fmt.Errorf("no content for %s", url)
 	}
-	t.Cleanup(func() { fetchRepinContent = orig })
+	t.Cleanup(func() { fetchRepinContentFn = orig })
 }
 
 // refTestRaw is the raw.githubusercontent.com URL of path in owner/repo
@@ -520,15 +520,111 @@ func TestAgentUpdateCmd_RefRequiresToken(t *testing.T) {
 	stubMissingGitHubToken(t)
 	dir := t.TempDir()
 	writePerRepoConfig(t, dir, "")
-	for _, args := range [][]string{{"triage", "v1"}, {"--all", "v1"}, {"--all"}} {
-		cmd := newAgentUpdateCmd()
-		cmd.SetArgs(append(args, "--fullsend-dir", dir))
-		cmd.SetOut(&strings.Builder{})
-		cmd.SetErr(&strings.Builder{})
-		err := cmd.Execute()
-		require.Error(t, err, "args %v", args)
-		assert.Contains(t, err.Error(), "GitHub token")
+	cmd := newAgentUpdateCmd()
+	cmd.SetArgs([]string{"triage", "v1", "--fullsend-dir", dir})
+	cmd.SetOut(&strings.Builder{})
+	cmd.SetErr(&strings.Builder{})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "GitHub token")
+}
+
+func TestAgentUpdateCmd_AllNothingToPinNeedsNoToken(t *testing.T) {
+	stubMissingGitHubToken(t)
+	for name, extra := range map[string]string{
+		"no agents": "",
+		"only non-pinnable agents": `agents:
+  - harness/lint.yaml
+  - name: review
+    model: opus
+`,
+	} {
+		for _, args := range [][]string{{"--all"}, {"--all", "v1"}} {
+			t.Run(name+" "+strings.Join(args, " "), func(t *testing.T) {
+				dir := t.TempDir()
+				writePerRepoConfig(t, dir, extra)
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "harness"), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "harness", "lint.yaml"), []byte("role: coder\n"), 0o644))
+
+				cmd := newAgentUpdateCmd()
+				cmd.SetArgs(append(append([]string(nil), args...), "--fullsend-dir", dir))
+				cmd.SetOut(&strings.Builder{})
+				cmd.SetErr(&strings.Builder{})
+				require.NoError(t, cmd.Execute())
+			})
+		}
 	}
+}
+
+func TestAgentUpdateCmd_AllPinnableAgentNeedsToken(t *testing.T) {
+	stubMissingGitHubToken(t)
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+	cmd := newAgentUpdateCmd()
+	cmd.SetArgs([]string{"--all", "v1", "--fullsend-dir", dir})
+	cmd.SetOut(&strings.Builder{})
+	cmd.SetErr(&strings.Builder{})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1 of 1 agents failed to update")
+}
+
+func TestRunAgentUpdate_AbbreviatedSHAHint(t *testing.T) {
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+	err := runAgentUpdate(context.Background(), "triage", "A0A1A2A", dir, refTestClient("agents"), ui.New(&strings.Builder{}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "did you mean a full 40-character lowercase commit SHA?")
+
+	err = runAgentUpdate(context.Background(), "triage", "nosuchref", dir, refTestClient("agents"), ui.New(&strings.Builder{}))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "did you mean")
+}
+
+func TestRunAgentUpdate_LocalHarnessConfigWriteFailureRestoresHarness(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	content := []byte("role: coder\n")
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/code.yaml"): content,
+	})
+
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - name: code
+    source: code.yaml
+`)
+	oldBase := refTestPinned("agents", refTestOldSHA, "harness/code.yaml", refTestOldHash)
+	harnessYAML := "# keep\nbase: " + oldBase + "\nrole: coder\n"
+	harnessPath := filepath.Join(dir, "code.yaml")
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harnessYAML), 0o644))
+	// A read-only config.yaml next to a writable harness: the harness
+	// rewrite succeeds and the config write then fails.
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Chmod(cfgPath, 0o444))
+	t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o644) })
+	configBefore, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+
+	err = runAgentUpdate(context.Background(), "code", "v1", dir, refTestClient("agents"), ui.New(&strings.Builder{}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "writing config")
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got), "the harness is restored when the ref cannot be saved")
+	configAfter, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, configBefore, configAfter)
 }
 
 func TestAgentUpdateCmd_AllWithTokenSkipsLocalHarness(t *testing.T) {
