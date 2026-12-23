@@ -78,15 +78,19 @@ entry's lists or from a Jira project role.
    for its removal still shows that it was set, but counting it from there would
    repeat an answered request each time the issue's checkpoint (`lastCheck`) is
    reset inside the window. A label taken off and added again is an ordinary
-   addition by whoever added it. If the changelog is too long to read in full,
-   no label counts. The window does not change, so enabling polling on an
-   existing project does not turn the labels its older issues were created with
-   into requests.
+   addition by whoever added it. When reading the changelog fails, nothing
+   starts, the poll log has a warning, and the next poll reads the issue again,
+   as today. When the changelog is longer than the poller reads (10,000
+   entries), no label counts, and the poll log says so. The window does not
+   change, so enabling polling on an existing project does not turn the labels
+   its older issues were created with into requests.
 2. **Whose permission.** The creator's, not the reporter's, because the creator
    is the account that made the issue
    ([Atlassian docs](https://support.atlassian.com/jira-software-cloud/docs/jql-fields/)).
    A label copied to a cloned issue counts the same way, for the account that
-   made the clone. The creator needs the role that each matched harness
+   made the clone. When Jira returns no ID for the creator, there is no account
+   to check, so the label starts nothing and stays on, and the poll log has a
+   warning. Otherwise the creator needs the role that each matched harness
    requires, and the repository's `jira` entry decides where the role comes
    from:
    - `jira_editors` (the default) and `allowlist`: the `write` and `triage`
@@ -113,11 +117,15 @@ entry's lists or from a Jira project role.
    page to match.
 5. **How the request is answered.** As ADR 0096 decides, the label comes off
    when the run starts or when a person's request is refused, and it no longer
-   counts after that. A label that stays on, for example because removing it
-   failed, counts again whenever the first poll repeats inside the window. That
-   can happen when someone resets the checkpoint, which anyone with Edit Issues
-   can do, or when the poller could not send one of the issue's runs. When a bot
-   may not start the agent, its label stays on, as a label it adds later does.
+   counts after that. While the label is still on, because the run has not
+   started yet or removing it failed, it counts again whenever the first poll
+   repeats inside the window. One request can then start an agent more than
+   once, as a label added later can today, and
+   [ADR 0063](0063-polling-based-work-discovery.md) leaves such repeats to the
+   agent's concurrency group. The first poll repeats when someone resets the
+   checkpoint, which anyone with Edit Issues can do, or when the poller could
+   not send one of the issue's runs or save the checkpoint. When a bot may not
+   start the agent, its label stays on, as a label it adds later does.
 6. **The opened event.** The poller still emits it. When it and the label start
    the same agent, one run starts, for the label. When they start different
    agents, both run. The label's run is sent first, so that if sending it fails,
