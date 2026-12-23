@@ -36,7 +36,10 @@ managing fullsend across many repositories and organizations.`,
 	}
 	cmd.PersistentFlags().String("gitlab-token", "", "GitLab personal or project access token (overrides GITLAB_TOKEN env var)")
 	cmd.PersistentFlags().Bool(reposVerboseFlag, false, "show the underlying API error text (HTTP status and server message, with credentials redacted) instead of withholding it, and log each GitLab API request (method, path, status) to stderr")
-	cmd.AddCommand(newReposInstallCmd())
+	install := newReposInstallCmd()
+	cmd.AddCommand(install)
+	// The parent token is visible to Cobra only after attaching install.
+	install.MarkFlagsMutuallyExclusive("scaffold-only", "gitlab-token")
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())

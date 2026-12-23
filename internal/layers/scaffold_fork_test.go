@@ -83,3 +83,26 @@ func TestCommitScaffoldFromFork(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitScaffoldFromFork_ExistingProposal(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.AuthenticatedUser = "contributor"
+	client.ExistingForks = map[string]string{"acme/widget": "contributor"}
+	client.BranchRefs["acme/widget/main"] = "upstream-sha"
+	const branch = "fullsend/bump-v1.0.0"
+	const existing = "https://forge.example.com/acme/widget/pull/9"
+	client.PullRequests = map[string][]forge.ChangeProposal{
+		"acme/widget": {
+			{Number: 8, URL: "https://forge.example.com/acme/widget/pull/8", Head: branch, HeadRepo: "other/widget", Base: "main"},
+			{Number: 9, URL: existing, Head: branch, HeadRepo: "contributor/widget", Base: "main"},
+		},
+	}
+	client.Errors["CreateCrossRepoChangeProposal"] = forge.ErrAlreadyExists
+	printer, _ := newTestPrinter()
+	url, err := CommitScaffoldFromFork(context.Background(), client, printer,
+		"acme", "widget", "main", ScaffoldFork{}, testMeta("msg", "upgrade", "body", branch), testFiles)
+	require.NoError(t, err)
+	assert.Equal(t, existing, url)
+	assert.Empty(t, client.CreatedProposals)
+	assert.Empty(t, client.CreatedForks)
+}

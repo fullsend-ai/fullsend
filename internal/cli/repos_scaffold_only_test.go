@@ -207,12 +207,70 @@ func TestScaffoldOnlyRefusals(t *testing.T) {
 }
 
 func TestScaffoldOnlyFlags(t *testing.T) {
-	for _, args := range [][]string{{"--scaffold-only", "--direct"}, {"--scaffold-only", "--openai-api-key=example"}, {"--scaffold-only", "--rotate-trace-signing-key"}, {"--scaffold-fork=foo/bar"}} {
-		cmd := newReposInstallCmd()
-		cmd.SetArgs(args)
-		cmd.SetOut(io.Discard)
-		cmd.SetErr(io.Discard)
-		require.ErrorContains(t, cmd.Execute(), "scaffold-only")
+	for _, flag := range []string{
+		"--direct", "--reactivate-schedules", "--vertex-project=test", "--vertex-wif-provider=test",
+		"--openai-api-key=test", "--jira-token=test", "--jira-email=test", "--jira-client-id=test",
+		"--jira-client-secret=test", "--rotate-trace-signing-key", "--gitlab-token=test",
+		"--gitlab-role-registry=test", "--gitlab-role-token=role=test", "--rotate-gitlab-roles",
+		"--rotate-gitlab-role=role", "--rotate-gitlab-trigger-token", "--rotate-gitlab-trigger-account",
+		"--fullsend-binary=test", "--fullsend-source=test",
+	} {
+		name, _, _ := strings.Cut(strings.TrimPrefix(flag, "--"), "=")
+		t.Run(name, func(t *testing.T) {
+			cmd := newReposCmd()
+			cmd.SetArgs([]string{"install", "--scaffold-only", flag, "--manifest", "missing.yaml"})
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			err := cmd.Execute()
+			require.ErrorContains(t, err, "scaffold-only")
+			require.ErrorContains(t, err, name)
+		})
+	}
+	cmd := newReposInstallCmd()
+	cmd.SetArgs([]string{"--scaffold-fork=foo/bar"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	require.ErrorContains(t, cmd.Execute(), "--scaffold-fork requires --scaffold-only")
+}
+
+func TestScaffoldOnlyPartialDelivery(t *testing.T) {
+	// Only the successful target has a readable upstream branch. Try both
+	// orders to catch aborting early as well as losing an earlier success.
+	for _, success := range []string{"api", "web"} {
+		t.Run(success+" succeeds", func(t *testing.T) {
+			opts, _ := scaffoldOnlyFixture(t)
+			opts.manifest = writeTestManifest(t, testManifestYAML+"    - name: acme/web\n")
+			fc := newInstalledFakeClientCLI("acme/api", "acme/web")
+			fc.AuthenticatedUser = "contributor"
+			fc.InstallationToken = false
+			fc.ExistingForks = map[string]string{"acme/api": "contributor", "acme/web": "contributor"}
+			for _, repo := range []string{"api", "web"} {
+				fc.FileContents["acme/"+repo+"/.github/workflows/fullsend.yml"] = []byte("uses: fullsend-ai/fullsend/.github/workflows/dispatch.yml@v0.9.0")
+				delete(fc.BranchRefs, "acme/"+repo+"/main")
+			}
+			fc.BranchRefs["acme/"+success+"/main"] = strings.Repeat("a", 40)
+			opts.testClient = fc
+			var out bytes.Buffer
+			err := runReposInstallJSON(context.Background(), opts, &out, io.Discard)
+			require.ErrorContains(t, err, "getting upstream branch ref")
+			require.Len(t, fc.CreatedProposals, 1)
+			var report installJSONReport
+			require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+			assert.False(t, report.Success)
+			require.Len(t, report.Repos, 2)
+			assert.Equal(t, 1, report.Summary.Updated)
+			assert.Equal(t, 1, report.Summary.Failed)
+			for _, result := range report.Repos {
+				if result.Name == success {
+					assert.Equal(t, "updated", result.Outcome)
+					assert.Equal(t, fc.CreatedProposals[0].URL, result.PullRequestURL)
+				} else {
+					assert.Equal(t, "failed", result.Outcome)
+					assert.Empty(t, result.PullRequestURL)
+					assert.Contains(t, err.Error(), "acme/"+result.Name)
+				}
+			}
+		})
 	}
 }
 
