@@ -730,7 +730,7 @@ func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
 	assert.NotContains(t, string(doc), url.QueryEscape(secret))
 }
 
-func TestReposPreviewMissingSecrets(t *testing.T) {
+func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		lookupErr error

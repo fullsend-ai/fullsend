@@ -16,6 +16,15 @@
 
 **When reviewing PRs:** If a diff adds or renames a `secrets:` or `inputs:` entry in a reusable workflow, check that all callers have been updated. Flag a missing forwarding hop as a medium-severity or higher finding. New secrets/inputs must be forwarded only to the hop(s)/stage(s) that need them — do not use `secrets: inherit` as a substitute for explicit forwarding (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, for example, is explicitly forwarded to every inline stage job in `reusable-dispatch.yml` because each stage runs an agent that emits traces). `workflow_call_alignment_test.go` already automates much of this verification — see `TestWorkflowCallInputAlignment` (validates required inputs/secrets are threaded through the scaffold thin callers) and `TestOTELHeadersSecretThreading` (bespoke test for optional secrets). For new optional secrets/inputs, extend those tests or add a similar one rather than relying solely on manual tracing.
 
+## Vendored reusable workflows
+
+When adding or removing a `.github/workflows/reusable-*.yml` file, update
+`vendoredReusableWorkflows` in `internal/scaffold/vendormanifest.go`.
+The checkout collector discovers these files by name. The embedded path
+list and cleanup use the manifest. Run
+`go test ./internal/scaffold -run 'TestVendoredReusableWorkflowsMatchRepo|TestEnumerateVendoredPathsMatchesCollectInCheckout'`
+to check that they agree.
+
 ## Repository preview comments
 
 `reusable-repos-preview.yml` publishes the result of a separate read-only

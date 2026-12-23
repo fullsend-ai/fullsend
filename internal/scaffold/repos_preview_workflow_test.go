@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,9 @@ import (
 // Run the actual github-script body with a recording client, without any
 // credentials, checkouts or network access.
 func TestReposPreviewWorkflow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the preview workflow in a subprocess")
+	}
 	contents, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-repos-preview.yml"))
 	require.NoError(t, err)
 	var flow struct {
@@ -68,17 +72,17 @@ const row = {
 };
 const plan = { schema_version: 1, dry_run: true, success: true, repos: [row] };
 const bot = { type: 'Bot', login: 'github-actions[bot]' };
-async function run({report = plan, access = 'available', comments = [], changed = true, latest = head} = {}) {
+async function run({report = plan, access = 'available', comments = [], file = {filename:'repos.yaml'}, latest = head, state = 'open'} = {}) {
   const writes = [];
   const failures = [];
-  const pulls = {listFiles: 'files', get: async () => ({data:{state: 'open', head: latest}})};
+  const pulls = {listFiles: 'files', get: async () => ({data:{state, head: latest}})};
   const issues = {
     listComments: 'comments',
     createComment: async arg => writes.push({create:true,...arg}),
     updateComment: async arg => writes.push({create:false,...arg}),
   };
   const github = {rest:{pulls, issues}, paginate: async call => call === 'files' ?
-    [{filename: changed ? 'repos.yaml' : 'README.md'}] : comments};
+    [file] : comments};
   await publish(github,context,{setFailed: msg=>failures.push(msg)},{env:{
     PREVIEW_REPORT: typeof report === 'string' ? report : JSON.stringify(report),
     INSTALLER_ACCESS: access,
@@ -95,7 +99,20 @@ assert.match(comment.body,/update .workflow/);
 assert.doesNotMatch(comment.body,/private|var:ENV/);
 const prior = {id:12,user:bot,body:comment.body};
 assert.equal((await run({comments:[prior]})).writes.length,0);
-assert.equal((await run({changed:false})).writes.length,0);
+assert.equal((await run({file:{filename:'README.md'}})).writes.length,0);
+assert.equal((await run({file:{filename:'moved.yaml',previous_filename:'repos.yaml'}})).writes.length,1);
+assert.equal((await run({state:'closed'})).writes.length,0);
+const crowded = [
+  ...Array.from({length:81}, (_,i)=>({component:'workflow-'+i,action:'add'})),
+  ...Array.from({length:31}, (_,i)=>({component:'missing-secret:FULLSEND_KEY_'+i,action:'error'})),
+];
+const clipped = await run({report:{...plan,repos:[{...row,actions:crowded}]}});
+const clippedBody = clipped.writes[0].body;
+assert.match(clippedBody,/workflow-79/);
+assert.match(clippedBody,/FULLSEND_KEY_29/);
+assert.doesNotMatch(clippedBody,/workflow-80|FULLSEND_KEY_30/);
+assert.match(clippedBody,/More changes/);
+assert.match(clippedBody,/More prerequisites/);
 assert.equal((await run({latest:{...head,sha:'new'}})).writes.length,0);
 assert.equal((await run({latest:{...head,repo:{full_name:'other/api'}}})).writes.length,0);
 const spoof = {...prior,id:5,user:{login:'author',type:'User'}};
@@ -123,6 +140,9 @@ for (const report of ['invalid', {...plan,dry_run:false}, {...plan,schema_versio
 `
 
 func TestReposPreviewPlan(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the preview plan in a subprocess")
+	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "actions", "repos-preview", "action.yml"))
 	require.NoError(t, err)
 	var action struct {
@@ -144,7 +164,7 @@ func TestReposPreviewPlan(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "repos.yaml"), []byte("version: 1"), 0o600))
+	manifest := filepath.Join(dir, "repos.yaml")
 	output := filepath.Join(dir, "output")
 	// Emulate the CLI on PATH, including a failing dry run with a usable report.
 	const cli = `#!/usr/bin/env bash
@@ -161,16 +181,36 @@ exit "$STATUS"
 	}{
 		{"success", `{"schema_version":1,"dry_run":true,"success":true,"repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated","actions":[{"component":"workflow","action":"update","new":"private"}],"manifest_edits":[{"value":"private"}]}]}`, "0", true},
 		{"failed", `{"schema_version":1,"dry_run":true,"success":false,"error":"private","repos":[]}`, "7", true},
+		{"missing manifest", "private", "1", false},
+		{"symlink", "private", "1", false},
+		{"oversized", `{"schema_version":1,"dry_run":true,"success":true,"repos":[{"name":"` + strings.Repeat("x", 60001) + `"}]}`, "1", false},
 		{"invalid", "private", "1", false},
 		{"multiple documents", "{} {}", "1", false},
 		{"live install", `{"schema_version":1,"dry_run":false,"success":true,"repos":[]}`, "1", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			switch tc.name {
+			case "missing manifest":
+				require.NoFileExists(t, manifest)
+			case "symlink":
+				require.NoError(t, os.Symlink(filepath.Join(dir, "fullsend"), manifest))
+			default:
+				require.NoError(t, os.WriteFile(manifest, []byte("version: 1"), 0o600))
+			}
+			if tc.name != "missing manifest" {
+				t.Cleanup(func() { require.NoError(t, os.Remove(manifest)) })
+			}
 			require.NoError(t, os.WriteFile(output, nil, 0o600))
 			cmd := exec.Command("bash", "-c", step.Run)
 			cmd.Dir = dir
 			cmd.Env = []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"), "GITHUB_REPOSITORY=acme/api", "GH_TOKEN=test", "GITHUB_OUTPUT=" + output, "FIXTURE=" + tc.fixture, "STATUS=" + tc.status}
 			logs, err := cmd.CombinedOutput()
+			switch tc.name {
+			case "missing manifest", "symlink":
+				assert.Contains(t, string(logs), "Expected a regular repos.yaml")
+			case "oversized":
+				assert.Contains(t, string(logs), "too large")
+			}
 			if tc.status == "0" {
 				require.NoError(t, err, "%s", logs)
 			} else {

@@ -1564,7 +1564,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 			if isSemver(pin) && compareSemver(cfg.UpstreamTag, pin) < 0 {
 				r := &result.Results[i]
 				r.Actions = append(r.Actions, ComponentAction{
-					Component: "prerequisite:cli-version", Action: "pending",
+					Component: "prerequisite:cli-version", Action: ActionPending,
 					Detail: fmt.Sprintf("CLI %s is older than fullsend_ref %s", cfg.UpstreamTag, pin),
 				})
 			}

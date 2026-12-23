@@ -6780,44 +6780,51 @@ func TestConverge_PerRepoPresetOverrideAndDisable(t *testing.T) {
 	}
 }
 
-func TestReposPreviewVersionPrerequisite(t *testing.T) {
+func TestConverge_PreviewVersionPrerequisite(t *testing.T) {
 	for _, tc := range []struct {
-		cli            string
+		cli, pin       string
 		dryRun, behind bool
 	}{
-		{"v0.9.0", true, true},
-		{"v1.0.0", true, false},
-		{"v1.0.1", true, false},
-		{"", true, false},
-		{"v0.9.0", false, false},
+		{"v0.9.0", "v1.0.0", true, true},
+		{"v1.0.0", "v1.0.0", true, false},
+		{"v1.0.1", "v1.0.0", true, false},
+		{"v1.0.0-rc.1", "v1.0.0", true, true},
+		{"v1.0.0", "v1.0.0-rc.1", true, false},
+		{"v0.9.0", "main", true, false},
+		{"v0.9.0", "0123456789abcdef0123456789abcdef01234567", true, false},
+		{"", "v1.0.0", true, false},
+		{"v0.9.0", "v1.0.0", false, false},
 	} {
-		t.Run(fmt.Sprintf("%s/dry=%t", tc.cli, tc.dryRun), func(t *testing.T) {
-			m := newConvergeManifest("acme/api")
+		t.Run(fmt.Sprintf("%s/%s/dry=%t", tc.cli, tc.pin, tc.dryRun), func(t *testing.T) {
+			m := newConvergeManifest("acme/api", "acme/worker")
 			m.Defaults.Inference.Auth = ""
 			m.Defaults.Config = mustManagedConfig(t, gatewayAPIKeyYAML)
+			m.GitHub.FullsendRef = tc.pin
+			m.GitHub.Repos[1].FullsendRef = "v0.8.0"
 			require.NoError(t, m.Validate())
-			fc := newFakeClientForBatch("acme/api")
+			fc := newFakeClientForBatch("acme/api", "acme/worker")
 			cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
 			cfg.UpstreamTag = tc.cli
 			cfg.DryRun = tc.dryRun
 			sc := &fakeScaffoldCommit{}
 			batch, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
 			require.NoError(t, err)
-			failed := batch.Failed()
-			require.Len(t, failed, 1)
-			actions := make(map[string]string)
-			for _, a := range failed[0].Actions {
-				actions[a.Component] = a.Action
-			}
-			if tc.behind {
-				assert.Equal(t, "pending", actions["prerequisite:cli-version"])
-			} else {
-				assert.NotContains(t, actions, "prerequisite:cli-version")
-			}
-			if tc.dryRun {
-				assert.Equal(t, "error", actions["missing-secret:"+forge.SecretInferenceGatewayAPIKey])
-			} else {
-				assert.Empty(t, actions)
+			require.Len(t, batch.Failed(), 2)
+			for _, result := range batch.Results {
+				actions := make(map[string]string)
+				for _, a := range result.Actions {
+					actions[a.Component] = a.Action
+				}
+				if tc.behind && result.Repo == "api" {
+					assert.Equal(t, ActionPending, actions["prerequisite:cli-version"])
+				} else {
+					assert.NotContains(t, actions, "prerequisite:cli-version", result.Repo)
+				}
+				if tc.dryRun {
+					assert.Equal(t, "error", actions["missing-secret:"+forge.SecretInferenceGatewayAPIKey])
+				} else {
+					assert.Empty(t, actions)
+				}
 			}
 			assert.False(t, sc.called)
 		})

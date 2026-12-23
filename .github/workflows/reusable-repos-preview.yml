@@ -73,7 +73,7 @@ jobs:
             const outcomes = new Map([
               ['installed', 'Would install fullsend.'],
               ['updated', 'Would update the existing installation.'],
-              ['already-current', 'The installation is current.'],
+              ['already-current', 'No repository changes detected.'],
               ['failed', 'The preview could not complete.'],
               ['skipped', 'The preview skipped this repository.'],
             ]);
