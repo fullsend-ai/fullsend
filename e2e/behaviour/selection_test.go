@@ -87,6 +87,24 @@ func TestSelectionRules(t *testing.T) {
 	}
 }
 
+// TestSelectionBasics checks that the scenarios on selection.txt's basic
+// line exist and join a run's picks, and that a change to the suite itself
+// still selects every scenario.
+func TestSelectionBasics(t *testing.T) {
+	rules := selectionRules(t)
+	if len(rules.Basics) == 0 {
+		t.Fatal("selection.txt has no basic scenario")
+	}
+	run := changeselect.Run{Environment: "dev", Picks: rules.Basics[:1]}
+	got := rules.Select(os.DirFS("."), []string{"features"}, []string{"internal/cli/run.go"}, run)
+	if !got.Picked || !reflect.DeepEqual(got.Paths, rules.Basics) {
+		t.Errorf("Select = picked %v (%s), paths %v; want the basics %v", got.Picked, got.Reason, got.Paths, rules.Basics)
+	}
+	if got := rules.Select(os.DirFS("."), []string{"features"}, []string{"pkg/behaviourtest/run.go"}, run); !got.All {
+		t.Errorf("a change to the suite selects %v, want every scenario", got.Paths)
+	}
+}
+
 // TestSelectionBaseline checks the baseline selection.txt gives the merge
 // queue (dev) against the shard lists: three runs in a row cover every
 // scenario in shards.txt exactly once, and each run has every scenario in

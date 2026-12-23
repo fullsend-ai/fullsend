@@ -24,6 +24,14 @@
 // "always" takes every feature path in the list file, and "rotate" one part
 // in <parts> of them, chosen by the run's rotation seed. A list file is any
 // text file; its feature paths are the fields that start with "features/".
+//
+// Most changes touch files no rule can answer for. When the run has Picks,
+// the scenarios chosen by comparing the change with the scenario texts,
+// those run in place of every scenario, together with the scenarios of the
+//
+//	basic <feature path>...
+//
+// lines, which run for every such change.
 package changeselect
 
 import (
@@ -57,6 +65,8 @@ const (
 	baselineAlways = "always"
 	baselineRotate = "rotate"
 
+	basicKeyword = "basic"
+
 	featurePrefix = "features/"
 )
 
@@ -67,6 +77,9 @@ type Rules struct {
 
 	// Baselines say what runs in place of every scenario.
 	Baselines []Baseline
+
+	// Basics are the scenarios that run whenever a run's picks are used.
+	Basics []string
 }
 
 // Rule is one change rule.
@@ -115,6 +128,10 @@ type Run struct {
 	// RotationSeed picks the part a "rotate" baseline runs; nil when the
 	// run has none.
 	RotationSeed *int
+
+	// Picks are the scenarios picked for the change; empty when the run
+	// has none.
+	Picks []string
 }
 
 // Selection is what a change can affect in one run.
@@ -124,6 +141,10 @@ type Selection struct {
 
 	// Reason says what decided All; it is empty otherwise.
 	Reason string
+
+	// Picked is true when the run's picks and the basics stand in for
+	// every scenario; they are then part of Paths.
+	Picked bool
 
 	// Paths are the run's feature paths the change can affect when All
 	// is false. Empty means the change affects none of them.
@@ -167,6 +188,13 @@ func ParseRules(r io.Reader) (Rules, error) {
 			}
 			baseline.Environments, baseline.Line = environments, n
 			rules.Baselines = append(rules.Baselines, baseline)
+			continue
+		}
+		if fields[0] == basicKeyword {
+			if len(rest) == 0 || environments != nil {
+				return Rules{}, fmt.Errorf("line %d: want %s <feature path>...", n, basicKeyword)
+			}
+			rules.Basics = append(rules.Basics, rest...)
 			continue
 		}
 		pattern, err := regexp.Compile(fields[0])
@@ -243,10 +271,14 @@ func (rules Rules) Select(fsys fs.FS, featurePaths, changed []string, run Run) S
 		return all("the change list is empty")
 	}
 	var wanted []string
+	unmatched := ""
 	for _, file := range changed {
 		rule, ok := rules.match(file, run.Environment)
 		if !ok {
-			return all("no rule matches " + file)
+			if unmatched == "" {
+				unmatched = file
+			}
+			continue
 		}
 		if rule.All {
 			return all(fmt.Sprintf("%s matches the rule on line %d", file, rule.Line))
@@ -259,7 +291,19 @@ func (rules Rules) Select(fsys fs.FS, featurePaths, changed []string, run Run) S
 			wanted = append(wanted, p)
 		}
 	}
-	return Selection{Paths: intersect(featurePaths, wanted)}
+	if unmatched == "" {
+		return Selection{Paths: intersect(featurePaths, wanted)}
+	}
+	if len(run.Picks) == 0 {
+		return all("no rule matches " + unmatched)
+	}
+	picked := append(append([]string(nil), run.Picks...), rules.Basics...)
+	for _, p := range picked {
+		if err := checkScenario(fsys, p); err != nil {
+			return all(fmt.Sprintf("no rule matches %s, and a pick cannot be used: %v", unmatched, err))
+		}
+	}
+	return Selection{Paths: intersect(featurePaths, append(wanted, picked...)), Picked: true}
 }
 
 // match returns the first change rule that matches file in environment.
@@ -383,6 +427,24 @@ func intersect(run, wanted []string) []string {
 			case wantLine == "" && under(runFile, wantFile):
 				add(runPath)
 			}
+		}
+	}
+	return dropCovered(out)
+}
+
+// dropCovered removes the paths that lie in another one, such as a scenario
+// of a file that is also selected whole: godog would run it twice.
+func dropCovered(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		file, _ := cutLine(p)
+		covered := false
+		for _, other := range paths {
+			_, line := cutLine(other)
+			covered = covered || other != p && line == "" && under(file, path.Clean(other))
+		}
+		if !covered {
+			out = append(out, p)
 		}
 	}
 	return out

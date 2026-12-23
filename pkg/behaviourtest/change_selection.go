@@ -31,6 +31,10 @@ type changeSelectionRecord struct {
 	Reason       string   `json:"reason,omitempty"`
 	Paths        []string `json:"paths"`
 
+	// Picked is true when no rule could narrow the change and the picks
+	// made for it stand in for every scenario.
+	Picked bool `json:"picked"`
+
 	// Baseline is what the environment would run in place of every
 	// scenario when All is true; nil when it has none.
 	Baseline     *changeSelectionBaseline `json:"baseline,omitempty"`
@@ -82,10 +86,17 @@ func shadowChangeSelection(t *testing.T, featurePaths []string) {
 			t.Logf("[change-select] ignoring %s=%q: not a whole number", changeselect.SeedEnvVar, raw)
 		}
 	}
+	if picksPath := strings.TrimSpace(os.Getenv(changeselect.PicksEnvVar)); picksPath != "" {
+		if picks, err := changeselect.ReadPicks(picksPath); err == nil {
+			run.Picks = picks.Paths()
+		} else {
+			t.Logf("[change-select] no picks: %v", err)
+		}
+	}
 	sel := rules.Select(os.DirFS("."), featurePaths, changed, run)
 	record := changeSelectionRecord{
 		Mode: "shadow", Environment: run.Environment, ChangedFiles: len(changed),
-		All: sel.All, Reason: sel.Reason, Paths: sel.Paths, BaselineNote: sel.BaselineNote,
+		All: sel.All, Reason: sel.Reason, Paths: sel.Paths, Picked: sel.Picked, BaselineNote: sel.BaselineNote,
 	}
 	summary := "no scenario of this run"
 	switch {

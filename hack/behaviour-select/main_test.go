@@ -1,0 +1,102 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/changeselect"
+)
+
+const (
+	kill = "features/dispatch/kill.feature:4"
+	jira = "features/dispatch/kill.feature:7"
+)
+
+// testRepo is a repository whose second commit changes the kill switch.
+func testRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(name, "test@example.com")
+	}
+	write := func(name, text string) {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if _, err := git(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(suiteDir+"features/dispatch/kill.feature", "Feature: dispatch\n\n  @tag\n  Scenario: Kill switch blocks a fork\n    Given a fork\n\n  Scenario: Jira poll\n    Given a ticket\n")
+	write("internal/kill.go", "package internal\n")
+	run("init", "-q")
+	run("add", ".")
+	run("commit", "-q", "--no-gpg-sign", "-m", "one")
+	write("internal/kill.go", "package internal\n\n// killSwitch stops a fork.\n")
+	write("internal/kill_test.go", "package internal // ticket\n")
+	run("add", ".")
+	run("commit", "-q", "--no-gpg-sign", "-m", "two")
+	return dir
+}
+
+func TestSelectPicks(t *testing.T) {
+	repo := testRepo(t)
+	seen := filepath.Join(t.TempDir(), "prompt")
+	answer := `Sure: {"scenarios": [{"id": "S002", "why": "polls"}]}`
+
+	picks, err := selectPicks(repo, "HEAD^", "HEAD", "fix: kill switch", "m", "cat > '"+seen+"'; echo '"+answer+"'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{kill}; !reflect.DeepEqual(picks.Words, want) {
+		t.Errorf("Words = %v, want %v", picks.Words, want)
+	}
+	if want := []changeselect.ModelPick{{Path: jira, Why: "polls"}}; !reflect.DeepEqual(picks.Model, want) {
+		t.Errorf("Model = %v, want %v", picks.Model, want)
+	}
+	prompt, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Title: fix: kill switch\n",
+		"names only):\ninternal/kill_test.go\n",
+		"+// killSwitch stops a fork.",
+		"  @tag\n[S001] Scenario: Kill switch blocks a fork\n    Given a fork\n\n[S002] Scenario: Jira poll\n",
+	} {
+		if !strings.Contains(string(prompt), want) {
+			t.Errorf("prompt lacks %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(string(prompt), "// ticket") {
+		t.Error("prompt shows a unit test's content")
+	}
+}
+
+func TestSelectPicksFailsWithoutAUsableAnswer(t *testing.T) {
+	repo := testRepo(t)
+	for name, command := range map[string]string{
+		"command fails":    `echo '{"scenarios": []}'; exit 1`,
+		"no JSON":          `echo sorry`,
+		"no list":          `echo '{"behaviour": "x"}'`,
+		"unknown scenario": `echo '{"scenarios": [{"id": "S003"}]}'`,
+	} {
+		if _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", command); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	if picks, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", `echo '{"scenarios": []}'`); err != nil || len(picks.Words) == 0 {
+		t.Errorf("empty list: picks %v, error %v; want the word matches", picks, err)
+	}
+}

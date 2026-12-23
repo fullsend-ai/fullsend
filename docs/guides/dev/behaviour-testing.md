@@ -1186,7 +1186,8 @@ writes `change-selection.json` there:
   "environment": "dev",
   "changed_files": 3,
   "all": false,
-  "paths": ["features/triage/triage.feature"]
+  "paths": ["features/triage/triage.feature"],
+  "picked": false
 }
 ```
 
@@ -1195,6 +1196,29 @@ the file that decided it. Otherwise `paths` lists the run's feature paths the
 change can affect; an empty list means none. A missing change list, or a
 change list or rules file that cannot be read, skips the report and never
 fails the run. An infra retry does not report.
+
+#### Picks
+
+No rule can say which scenarios a change to shared code needs. For those
+changes, `hack/behaviour-select` compares the change with the text of every
+scenario and saves the ones it picks:
+
+```bash
+go run ./hack/behaviour-select -base origin/main -title "fix: the PR title" -o picks.json
+```
+
+It picks the five scenarios that share the most telling words with the change,
+and adds those a small model names. By default it asks Claude through the
+`claude` CLI, with no tools; `-model-command` takes any command that reads a
+prompt on stdin. The model can only add scenarios. If it fails or gives no
+usable answer, the command fails and writes no file.
+
+Set `BEHAVIOUR_PICKS` to the saved file. When no rule matches a changed file,
+the selection is then the picks, the scenarios other rules selected, and those
+on the `basic` line of `selection.txt`; `picked` is true in the report. Run the
+command once per commit and give every environment the same file. Without a
+usable file, or when a pick no longer points at a scenario, the change selects
+every scenario. So does a change to the suite itself, picks or not.
 
 #### The baseline
 

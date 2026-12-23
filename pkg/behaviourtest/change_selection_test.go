@@ -39,6 +39,7 @@ func shadowSuiteDir(t *testing.T, rules string) string {
 	t.Setenv("ENVIRONMENT", "stage")
 	t.Setenv(retryselect.EnvVar, "")
 	t.Setenv(changeselect.SeedEnvVar, "")
+	t.Setenv(changeselect.PicksEnvVar, "")
 	return artifacts
 }
 
@@ -71,6 +72,26 @@ func TestShadowChangeSelectionRecordsANarrowedSelectionAndRunsEverything(t *test
 	assert.Equal(t, changeSelectionRecord{
 		Mode: "shadow", Environment: "stage", ChangedFiles: 2, Paths: []string{"features/b/two.feature"},
 	}, readChangeSelection(t, artifacts))
+}
+
+func TestShadowChangeSelectionUsesPicks(t *testing.T) {
+	artifacts := shadowSuiteDir(t, shadowRules+"basic features/a/one.feature:2\n")
+	require.NoError(t, os.WriteFile("features/a/one.feature", []byte("Feature: one\n  Scenario: x\n"), 0o600))
+	require.NoError(t, os.WriteFile("features/b/two.feature", []byte("Feature: two\n  Scenario: y\n"), 0o600))
+	picks := filepath.Join(t.TempDir(), "picks.json")
+	t.Setenv(changeselect.PicksEnvVar, picks)
+	writeChangeList(t, "internal/cli/run.go\n")
+
+	require.NoError(t, os.WriteFile(picks, []byte(`{"words": ["features/b/two.feature:2"]}`), 0o600))
+	assert.Equal(t, []string{"features"}, suiteFeaturePaths(t, "behaviour", []string{"features"}), "shadow mode must not narrow the run")
+	assert.Equal(t, changeSelectionRecord{
+		Mode: "shadow", Environment: "stage", ChangedFiles: 1, Picked: true,
+		Paths: []string{"features/b/two.feature:2", "features/a/one.feature:2"},
+	}, readChangeSelection(t, artifacts))
+
+	require.NoError(t, os.WriteFile(picks, []byte("not JSON"), 0o600))
+	suiteFeaturePaths(t, "behaviour", []string{"features"})
+	assert.True(t, readChangeSelection(t, artifacts).All, "an unreadable picks file must select everything")
 }
 
 func TestShadowChangeSelectionRecordsTheBaselineForAnUnknownFile(t *testing.T) {
