@@ -81,6 +81,14 @@ a push that changed `repos.yaml`.
 `workflow_dispatch` and `schedule` events stay rejected for
 `installer`/`write` under the `push`-only event rule of ADR 0101.
 
+### Bootstrap prerequisite: the caller must be present at the first manifest push
+
+GitHub reads the workflow files from the pushed commit. For the first push to
+the default branch that changes `repos.yaml` to trigger an apply, the managed
+caller must already be on the default branch, or must arrive in the same push.
+When a fresh repository merges only `repos.yaml` without the managed caller, no
+apply starts and no write-back pull request is opened (#10381).
+
 ### Why `workflow_sha` should equal `sha` here
 
 The GitHub documentation for OIDC claims describes `sha` as the commit of the
@@ -143,6 +151,14 @@ open, and this ADR does the same.
 - The mint must change before this workflow can operate. It must also parse
   and validate the `workflow_ref` and `workflow_sha` claims, which it does not
   do today.
+- The first install of a fresh repository follows the bootstrap prerequisite
+  above (#10708). The bootstrap pull request includes `repos.yaml`, the managed
+  caller and the generated `CODEOWNERS` block, so that the caller arrives in the
+  same push as the manifest. Its merge triggers the workflow. When the installer
+  App has not been granted access to the repository yet, that run receives no
+  `installer`/`write` token and makes no privileged writes. After access is
+  granted, the re-run must pass the mint checks of rule 1 before apply can
+  open the separate write-back pull request.
 - Acceptance test: a re-run of the apply workflow of the original merge, the
   push that changed `repos.yaml`, still gets its token. The token request
   carries the same `sha` and `workflow_sha` as the first run, and the run
