@@ -902,6 +902,14 @@ The existing design principle is that [the repo is the coordinator](problems/age
   each workload is to own its own discovery query (decided; the caller
   supplies it today)
   ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- One configuration group, one declaration: a group's identity, declared
+  sources, repository data, consumer settings and workloads are declared
+  together rather than split between a resolver configuration file and a
+  separate workload registry. The resolver is passed only the
+  consumer-agnostic source and repository-data portion, so its contract is an
+  interface rather than a file it owns, and a workload can no longer name a
+  group that is missing or inconsistent
+  ([ADR 0183](ADRs/0183-one-configuration-group-one-declaration.md)).
 - Default-agent label naming convention: default-agent-owned
   labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
   parameter, up to 50 characters, no whitespace, commas, or `::`) with one
