@@ -4220,10 +4220,20 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 // any credential can change: vendored WIF preflight must establish usable
 // delivery, and stale vendored asset cleanup must complete its caller reads,
 // rendering and planning so a failure there leaves variables and secrets
-// untouched. The one plan is then reused for the scaffold commit.
+// untouched. The one plan is then reused for the scaffold commit. Code
+// owners planning always runs before credentials, for the same reason.
 func convergeEstablishedPhases(ctx context.Context, d convergeDiscovery, wifProvider string, cfg ConvergeConfig, refResolver *RefResolver, progress ProgressFunc, vendoredWIFSource bool) ([]forge.TreeFile, []ComponentAction, []ComponentAction, error) {
 	var orderedActions []ComponentAction
 	resolved := d.resolved
+	// Code owners planning reads and parses the live code owners file. Run
+	// it before any credential changes, so a file install cannot update
+	// stops the repository with variables and secrets untouched. The
+	// scaffold phase plans it again and uses that result.
+	if _, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners); err != nil {
+		detail := "planning code owners: " + err.Error()
+		actions := []ComponentAction{{Component: codeOwnersComponent, Action: "error", Detail: detail}}
+		return nil, actions, actions, fmt.Errorf("convergence errors: %s", detail)
+	}
 	planFirst := vendoredWIFSource || (d.staleVendored != nil && len(d.staleVendored.Paths) > 0)
 	if !planFirst {
 		actions, err := convergeRepoCredentials(ctx, d, wifProvider, cfg, progress)

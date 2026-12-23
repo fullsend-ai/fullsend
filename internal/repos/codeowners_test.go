@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
 func TestValidateCodeOwners(t *testing.T) {
@@ -645,4 +646,36 @@ func TestCheckCodeOwnersStatus(t *testing.T) {
 		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@a"}), &st)
 		assert.Contains(t, st.Error, "checking code owners for acme/app")
 	})
+}
+
+// A code owners file install cannot update stops an installed repository
+// before any variable or secret changes.
+func TestConverge_CodeOwnersPlanningFailsBeforeCredentialWrites(t *testing.T) {
+	repoNames := []string{"acme/api"}
+	fc := newFakeClientForBatch(repoNames...)
+	markFullyInstalled(fc, "acme", "api")
+	fc.VariableValues["acme/api/FULLSEND_MINT_URL"] = "https://old-mint.example.com"
+	fc.FileContents["acme/api/.github/workflows/fullsend.yaml"] = makeWorkflow("v1.0.0")
+	for _, tcPath := range scaffold.PerRepoThinCallerPaths() {
+		fc.FileContents["acme/api/"+tcPath] = makeWorkflow("v1.0.0")
+	}
+	// An end marker with no start marker cannot be merged.
+	fc.FileContents["acme/api/.github/CODEOWNERS"] = []byte(codeOwnersBlockEnd + "\n")
+
+	m := newConvergeManifest(repoNames...)
+	m.GitHub.Repos[0].CodeOwners = []string{"@acme/admins"}
+
+	sc := &fakeScaffoldCommit{}
+	result, err := Converge(context.Background(), convergeCfgWithDefaults(m), newTestClientFactory(fc), sc.fn(), noopProgress)
+	require.NoError(t, err)
+	failed := result.Failed()
+	require.Len(t, failed, 1)
+	require.Error(t, failed[0].Error)
+	assert.Contains(t, failed[0].Error.Error(), "planning code owners")
+	assert.Equal(t, "https://old-mint.example.com", fc.VariableValues["acme/api/FULLSEND_MINT_URL"],
+		"no variable may change when code owners planning fails")
+	for _, a := range failed[0].Actions {
+		assert.False(t, strings.HasPrefix(a.Component, "var:") || strings.HasPrefix(a.Component, "secret:"),
+			"unexpected credential action %+v", a)
+	}
 }
