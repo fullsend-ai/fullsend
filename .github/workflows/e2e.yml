@@ -265,6 +265,9 @@ jobs:
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
           INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
+          # DEV has 264 slots, so run more than the default 12 at once. STAGE
+          # (push) has 12 slots in all; extra workers there would only wait.
+          GODOG_CONCURRENCY: ${{ github.event_name != 'push' && '16' || '' }}
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # Inference gateway BTs (#8280): the E2E test gateway URL (embeds

@@ -625,7 +625,9 @@ make behaviour-test-unit
 
 The suite runs scenarios in parallel by default. The default concurrency
 equals the slots per org (12), not the total pool capacity, and
-`GODOG_CONCURRENCY` overrides it. Each scenario gets its own `World` clone
+`GODOG_CONCURRENCY` overrides it. CI sets it to 16 for live DEV runs (the merge
+queue). Features with a long scenario start first (`slowFirst` in
+[`paths_test.go`](../../../e2e/behaviour/paths_test.go)). Each scenario gets its own `World` clone
 and leases a unique `(org, test-repo-NN)` slot from the pool, so no
 cross-scenario state is shared. The `behaviour-test` Make target includes `-race` to catch
 data races under concurrent execution.
