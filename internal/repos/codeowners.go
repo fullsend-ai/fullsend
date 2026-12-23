@@ -108,6 +108,13 @@ func managedCodeOwnersPatterns(forgeName string, scaffold []forge.TreeFile) []st
 	if forgeName == ForgeGitLab {
 		set["/.gitlab-ci.yml"] = true
 	}
+	// The managed workflow entries cover every shim path the forge
+	// supports, not only the one the freshly rendered scaffold carries:
+	// a repository may run another supported extension, and the
+	// protected file is the one it actually runs (#10701).
+	for _, p := range ForgeConfigFor(forgeName).WorkflowPaths {
+		set["/"+p] = true
+	}
 	for _, f := range scaffold {
 		if f.Delete {
 			continue

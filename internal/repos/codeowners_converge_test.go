@@ -28,6 +28,7 @@ func TestInstall_WritesCodeOwnersFile(t *testing.T) {
 	assert.True(t, strings.HasPrefix(content, "* @acme/all\n\n"+codeOwnersBlockBegin))
 	assert.Contains(t, content, "repos.yaml @acme/admins\n")
 	assert.Contains(t, content, "/.github/workflows/fullsend.yaml @acme/admins\n")
+	assert.Contains(t, content, "/.github/workflows/fullsend.yml @acme/admins\n")
 }
 
 func TestInstall_CodeOwnersErrorStopsBeforeWrites(t *testing.T) {

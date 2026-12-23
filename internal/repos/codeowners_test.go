@@ -87,13 +87,13 @@ func TestManagedCodeOwnersPatterns(t *testing.T) {
 		{Path: ".fullsend/config.yaml"},
 		{Path: ".github/workflows/old.yaml", Delete: true},
 	})
-	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gh)
+	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml", "/.github/workflows/fullsend.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gh)
 
 	gl := managedCodeOwnersPatterns(ForgeGitLab, []forge.TreeFile{
 		{Path: ".gitlab/ci/fullsend-agent.yml"},
 		{Path: ".fullsend/config.yaml"},
 	})
-	assert.Equal(t, []string{"repos.yaml", "/.gitlab-ci.yml", "/.gitlab/CODEOWNERS", "/.gitlab/ci/fullsend-agent.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gl)
+	assert.Equal(t, []string{"repos.yaml", "/.gitlab-ci.yml", "/.gitlab/CODEOWNERS", "/.gitlab/ci/fullsend-agent.yml", "/.gitlab/ci/fullsend-pipeline.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gl)
 }
 
 func TestManagedScaffoldFilesCoverWorkflows(t *testing.T) {
@@ -101,6 +101,7 @@ func TestManagedScaffoldFilesCoverWorkflows(t *testing.T) {
 	require.NoError(t, err)
 	patterns := managedCodeOwnersPatterns(ForgeGitHub, files)
 	assert.Contains(t, patterns, "/.github/workflows/fullsend.yaml")
+	assert.Contains(t, patterns, "/.github/workflows/fullsend.yml")
 	assert.NotContains(t, patterns, "/.fullsend/config.yaml")
 }
 
@@ -169,6 +170,7 @@ func TestPlanCodeOwnersFile(t *testing.T) {
 		assert.Contains(t, string(plan.Content), "repos.yaml @acme/admins\n")
 		assert.Contains(t, string(plan.Content), "/.github/CODEOWNERS @acme/admins\n")
 		assert.Contains(t, string(plan.Content), "/.github/workflows/fullsend.yaml @acme/admins\n")
+		assert.Contains(t, string(plan.Content), "/.github/workflows/fullsend.yml @acme/admins\n")
 	})
 	t.Run("github uses existing root CODEOWNERS", func(t *testing.T) {
 		fc := forge.NewFakeClient()
@@ -255,6 +257,14 @@ func TestCheckManifestProtection(t *testing.T) {
 		{name: "satisfied with stale managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			seedBlockFor: []string{"@acme/other"},
 			rulesets:     []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "not current with the declared owners"},
+		{name: "stale block misses the yml shim", forgeName: ForgeGitHub, branch: "main", owners: owners,
+			seedRaw: codeOwnersBlockBegin + "\n" +
+				"repos.yaml @acme/admins\n" +
+				"/.github/CODEOWNERS @acme/admins\n" +
+				"/.github/workflows/fullsend.yaml @acme/admins\n" +
+				codeOwnersBlockEnd + "\n",
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
 			wantProblem: "not current with the declared owners"},
 		{name: "satisfied with no managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			seedRaw:  "README.md @acme/admins\n",
