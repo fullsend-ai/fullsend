@@ -478,6 +478,7 @@ type Harness struct {
 	// harness: block while the block is composed with no forge selected;
 	// restoreUnresolvedForge puts them back.
 	unresolvedForge           map[string]*ForgeConfig `yaml:"-"`
+	agentDefinitionSource     string                  `yaml:"-"` // declared agent path before URL resource resolution
 	inheritedAgentDefinitions []string                `yaml:"-"` // retained before child overrides the agent definition
 	baseForgePlatforms        map[string]bool         `yaml:"-"` // forge keys the base chain declared before composition consumed them; see BaseForgePlatforms
 }
@@ -499,12 +500,16 @@ func ValidInputSource(s string) bool {
 
 // AgentDefinitions returns the effective agent definition and definitions from
 // its base chain, including definitions overridden by a child harness.
-// Composition records these after each base's resource resolution, so a URL
-// resource may appear as a local cache path. The result is a fresh slice;
-// changing it does not update the harness. These paths are not authenticated
-// agent identities.
+// Composition retains the declared agent path before URL resources are
+// rewritten to local cache paths. The result is a fresh slice; changing it
+// does not update the harness. These paths are not authenticated agent
+// identities.
 func (h *Harness) AgentDefinitions() []string {
-	return append([]string{h.Agent}, h.inheritedAgentDefinitions...)
+	current := h.Agent
+	if h.agentDefinitionSource != "" {
+		current = h.agentDefinitionSource
+	}
+	return append([]string{current}, h.inheritedAgentDefinitions...)
 }
 
 // BaseForgePlatforms returns the sorted forge platform keys declared by any

@@ -1094,8 +1094,7 @@ func mergeBaseIntoChild(base, child *Harness) error {
 
 	// Retain base definitions even when a child replaces its prompt. Runtime
 	// eligibility checks must not disappear when a derived agent is renamed.
-	child.inheritedAgentDefinitions = append(child.inheritedAgentDefinitions, base.Agent)
-	child.inheritedAgentDefinitions = append(child.inheritedAgentDefinitions, base.inheritedAgentDefinitions...)
+	child.inheritedAgentDefinitions = append(child.inheritedAgentDefinitions, base.AgentDefinitions()...)
 
 	// Scalars: child overrides if non-zero
 	if child.Agent == "" {
@@ -1544,6 +1543,9 @@ func resolveBaseResources(ctx context.Context, base *Harness, baseURL string, al
 	baseURLDir := urlParentDirPrefix(baseURL)
 	if baseURLDir == "" {
 		return nil, fmt.Errorf("cannot determine directory from base URL")
+	}
+	if base.agentDefinitionSource == "" && base.Agent != "" {
+		base.agentDefinitionSource = base.Agent
 	}
 
 	var deps []Dependency
