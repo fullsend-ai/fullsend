@@ -292,7 +292,7 @@ if failed:
 	sys.exit(1)
 for path, line, name in bare:
 	if name not in exported:
-		sys.stderr.write("fullsend: %r line %d: %s is set without export, so it is not exported to the agent\n" % (path, line, name))
+		sys.stderr.write("fullsend: %s line %d: %s is set without export, so it is not exported to the agent\n" % (repr(path).replace("##[", "#\\#["), line, name))
 for n in order:
 	if n in values and "\0" not in values[n]:
 		sys.stdout.buffer.write(os.fsencode("%s%s='\''%s'\''\n" % ("export " if n in exported else "", n, values[n].replace("'\''", "'\''\\'\'''\''"))))

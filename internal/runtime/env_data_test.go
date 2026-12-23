@@ -375,6 +375,23 @@ func TestEnvDataLoad_WarnsOnUnexportedDropInAssignments(t *testing.T) {
 	}, "\n")+"\n", stdout.String())
 }
 
+// The warning names the drop-in file like QuoteForLog does: Python's %r
+// escapes newlines and control characters, and the legacy "##[" workflow
+// command marker, which the runner matches anywhere in a line, is broken up.
+func TestEnvDataLoad_UnexportedWarningEscapesWorkflowCommandMarker(t *testing.T) {
+	f := newEnvDataFixture(t)
+	control := envDataControlLines(f.ws)
+	f.write(t, ".env", strings.Join(control[:4], "\n")+"\n")
+	f.write(t, ".env.d/a##[error]b.env", "PLAIN=1\n")
+
+	_, stderr, err := f.load(t, "true")
+	require.NoError(t, err, stderr)
+	path := filepath.Join(f.ws, ".env.d", "a##[error]b.env")
+	assert.Equal(t, "fullsend: "+strings.ReplaceAll("'"+path+"'", "##[", `#\#[`)+
+		" line 1: PLAIN is set without export, so it is not exported to the agent\n", stderr)
+	assert.NotContains(t, stderr, "##[")
+}
+
 // A missing .env fails the launch, as sourcing a missing file did.
 func TestEnvDataLoad_MissingEnvFails(t *testing.T) {
 	f := newEnvDataFixture(t)
