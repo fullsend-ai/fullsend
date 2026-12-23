@@ -118,8 +118,14 @@ repository to other repositories.
     `repos install`.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
-  - It installs the CLI release that agrees with `fullsend_ref`, and it
-    verifies the CLI asset against the same immutable commit.
+  - It installs a CLI built from the same immutable commit as the reusable
+    workflow. When a release tag points at that commit, it installs the asset
+    of that release and verifies the asset against the commit. Otherwise, for
+    example when `fullsend_ref` is a branch such as `main`, no release agrees
+    with the commit, and the workflow builds the CLI from source at that
+    commit. It never installs the latest release, or a release of a different
+    commit, in place of it. When it cannot get a CLI for that commit, the run
+    fails before any write.
   - Apply and the two checks are in different reusable workflows. GitHub
     examines the permissions of each job in a called workflow, also of a job
     that does not run. If one reusable workflow holds all the jobs, each caller
