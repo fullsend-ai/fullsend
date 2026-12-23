@@ -103,9 +103,9 @@ and the `github.workflow_ref` and `github.workflow_sha` context properties
 A `push` run starts the workflow files as they are at the pushed commit, and
 that commit is also the `sha` of the event. For a push to the default branch,
 the managed caller file that starts the run is thus at the same commit as the
-event, and `workflow_sha` equals `sha`. When another event or another
-workflow file starts the run, `workflow_ref` names a different file, and the
-`workflow_ref` check rejects it. When the `workflow_sha` claim names a
+event, and `workflow_sha` equals `sha`. The caller check rejects a different
+workflow file. The push-only event check rejects pull-request and scheduled
+runs for `installer`/`write`. When the `workflow_sha` claim names a
 different commit than `sha`, the caller is not the file at the triggering
 commit, and the mint rejects it. The two checks together reject a call from
 any other workflow, and a call whose caller file is not the file at the
@@ -152,18 +152,25 @@ open, and this ADR does the same.
   and validate the `workflow_ref` and `workflow_sha` claims, which it does not
   do today.
 - The first install of a fresh repository follows the bootstrap prerequisite
-  above (#10708). The bootstrap pull request includes `repos.yaml`, the managed
+  above. The bootstrap pull request includes `repos.yaml`, the managed
   caller and the generated `CODEOWNERS` block, so that the caller arrives in the
-  same push as the manifest. Its merge triggers the workflow. When the installer
-  App has not been granted access to the repository yet, that run receives no
-  `installer`/`write` token and makes no privileged writes. After access is
-  granted, the re-run must pass the mint checks of rule 1 before apply can
-  open the separate write-back pull request.
+  same push as the manifest. The order is explicit. The bootstrap pull request
+  merges before the installer App has access to the repository. Its merge
+  triggers the workflow, and that first run receives no `installer`/`write`
+  token and makes no privileged writes. The repo admin then verifies the merged
+  `code_owners`, the generated `CODEOWNERS` block, and the applicable ruleset
+  bypass lists. Only then does the org admin grant the App access to that
+  repository. After access is granted, the re-run must pass the mint checks of
+  rule 1 before apply can open the separate write-back pull request. See
+  [#10708](https://github.com/fullsend-ai/fullsend/issues/10708) for the full
+  bootstrap procedure.
 - Acceptance test: a re-run of the apply workflow of the original merge, the
-  push that changed `repos.yaml`, still gets its token. The token request
-  carries the same `sha` and `workflow_sha` as the first run, and the run
-  stops at the superseded-snapshot check when a newer commit has changed
-  `repos.yaml` since. The negative cases need tests as well: a call from a
+  push that changed `repos.yaml`, still gets its token only when all issuance
+  checks pass again, including the caller identity, the repository scope, and
+  the current protections. The token request carries the same `sha` and
+  `workflow_sha` as the first run, and the run stops at the
+  superseded-snapshot check when a newer commit has changed `repos.yaml`
+  since. The negative cases need tests as well: a call from a
   different workflow, a push that did not change `repos.yaml`, and a missing
   or mismatched `workflow_ref` or `workflow_sha` claim must all fail without a
   token.
