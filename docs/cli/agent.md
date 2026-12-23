@@ -491,7 +491,7 @@ Update a URL-based agent, or a local-path agent's `base:` URL, to a new commit S
 The optional argument is a commit SHA, a branch or a tag:
 
 - **A 40-character lowercase hex commit SHA** pins that commit. The stored `ref` stays as it is.
-- **A branch or tag name** is resolved to its commit. The command looks for a branch first and then for a tag, as `agent add` does. It records the name in the entry's `ref`: a branch by name, a tag as `tag:<name>` (for example, `ref: tag:v0.59.0`). A later `agent update` without an argument then resolves the same branch or tag. If the name exists as neither a branch nor a tag, the command fails and writes nothing. It does not fall back to the default branch.
+- **A branch or tag name** is resolved to its commit. The command looks for a branch first and then for a tag, as `agent add` does. It records the name in the entry's `ref`: a branch by name, a tag as `tag:<name>` (for example, `ref: tag:v0.59.0`). A later `agent update` without an argument then resolves the same branch or tag. If the name exists as neither a branch nor a tag, the command fails and writes nothing. It does not fall back to the default branch. An abbreviated or uppercase hex string is not treated as a SHA: it is looked up as a branch or tag name.
 - **No argument** resolves the stored branch or tag. If it no longer exists, the command fails. Only entries without a stored ref use the default branch HEAD. `agent add` never stores a ref for local-path sources, so without a stored ref an `agent update` on a local-path agent's `base:` URL resolves the base repo's default branch. Pass a SHA, branch or tag if the `base:` URL was originally pinned to a different branch.
 
 ```bash
@@ -506,7 +506,7 @@ fullsend agent update --all v0.59.0
 
 `agent update --all [sha-or-ref]` updates every agent that has something to pin: URL agents and local-path agents whose harness has a `base:` URL. The argument works as for a single agent and applies to every agent. The command skips agents with nothing to pin, such as built-in agents and local harnesses without a `base:` URL.
 
-When one agent fails, the command leaves that agent's entry unchanged and still updates the others. For example, an agent fails when its source repository has no branch or tag with the given name, or when it is a non-GitHub URL agent and the argument is not a commit SHA. When agents share one local harness file but resolve to different pins, the file can hold only one of them. The command leaves that harness unchanged and reports each of those agents as failed.
+When one agent fails, the command leaves that agent's entry unchanged and still updates the others. For example, an agent fails when its source repository has no branch or tag with the given name, or when it is a non-GitHub URL agent and the argument is not a commit SHA. When agents share one local harness file but resolve to different pins, the file can hold only one of them. The command leaves that harness unchanged and reports each of those agents as failed. Agents that share a harness are also applied together: if writing the harness or `config.yaml` fails for one of them, the command restores both files and reports every agent on that harness as failed.
 
 The command ends with one line per agent:
 

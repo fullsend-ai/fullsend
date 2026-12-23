@@ -28,9 +28,9 @@ import (
 
 var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// looksLikeHexSHA matches an abbreviated or uppercase commit SHA, which
-// agent update treats as a ref name rather than a SHA.
-var looksLikeHexSHA = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
+// looksLikeHexSHAPattern matches an abbreviated or uppercase commit SHA,
+// which agent update treats as a ref name rather than a SHA.
+var looksLikeHexSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 func loadAgentConfig(configPath string) (config.ConfigWriter, error) {
 	return config.LoadConfigWriter(filepath.Dir(configPath), config.LoadOpts{MissingOK: false})
@@ -859,13 +859,19 @@ func runAgentUpdateAll(ctx context.Context, requested, fullsendDir string, forge
 	}
 	markConflictingHarnesses(plans, planErrs)
 
+	groupErrs := applySharedHarnessGroups(plans, planErrs)
+
 	summary := make([]string, len(names))
 	failed := 0
 	for i, name := range names {
 		var res agentUpdateResult
 		err := planErrs[i]
 		if err == nil {
-			err = applyAgentUpdate(plans[i])
+			if groupErr, inGroup := groupErrs[i]; inGroup {
+				err = groupErr
+			} else {
+				err = applyAgentUpdate(plans[i])
+			}
 			res = plans[i].res
 		}
 		var nothing *nothingToPinError
@@ -984,6 +990,82 @@ func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
 			errs[i] = fmt.Errorf("harness %s is shared with agent %s, which resolves to a different pin; harness left unchanged", path, quote(group, i))
 		}
 	}
+}
+
+// applySharedHarnessGroups applies the agents that share a local harness
+// as one transaction. Each agent of the group needs the shared file and
+// its own stored ref written, so a write that fails for one agent must
+// not leave the others' changes behind: the harness and config.yaml are
+// restored to their state before the group and every member is reported
+// failed. The result maps the plan index of each member of a group of two
+// or more to its outcome (nil on success). Agents that are not in such a
+// group are not in the map.
+func applySharedHarnessGroups(plans []*agentUpdatePlan, errs []error) map[int]error {
+	byPath := make(map[string][]int)
+	for i, p := range plans {
+		if p != nil && errs[i] == nil && p.harnessPath != "" {
+			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
+		}
+	}
+	out := make(map[int]error)
+	for _, group := range byPath {
+		if len(group) < 2 {
+			continue
+		}
+		err := applyHarnessGroup(plans, group)
+		for _, i := range group {
+			out[i] = err
+		}
+	}
+	return out
+}
+
+// fileSnapshot is a file's contents and permissions, for restoring it.
+type fileSnapshot struct {
+	path string
+	data []byte
+	mode os.FileMode
+}
+
+func snapshotFile(path string) (fileSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return fileSnapshot{path: path, data: data, mode: info.Mode().Perm()}, nil
+}
+
+// applyHarnessGroup applies the plans at group (indices into plans, all
+// sharing one harness and config file) and restores both files if any of
+// them fails.
+func applyHarnessGroup(plans []*agentUpdatePlan, group []int) error {
+	first := plans[group[0]]
+	harnessSnap, err := snapshotFile(first.harnessPath)
+	if err != nil {
+		return err
+	}
+	configSnap, err := snapshotFile(first.configPath)
+	if err != nil {
+		return err
+	}
+	for _, i := range group {
+		applyErr := applyAgentUpdate(plans[i])
+		if applyErr == nil {
+			continue
+		}
+		err := fmt.Errorf("harness %s is shared with other agents and the group was rolled back: %w", first.harnessPath, applyErr)
+		for _, snap := range []fileSnapshot{harnessSnap, configSnap} {
+			if rerr := writeFileAtomic(snap.path, snap.data, snap.mode); rerr != nil {
+				err = fmt.Errorf("%w (restoring %s also failed: %v)", err, snap.path, rerr)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // planAgentUpdate resolves one agent's new pin without writing anything.
@@ -1202,7 +1284,7 @@ func repinSourceURL(ctx context.Context, source, requested, storedRef string, fo
 			if forge.IsNotFound(resolveErr) {
 				printer.StepFail(fmt.Sprintf("Ref %q not found", requested))
 				hint := ""
-				if looksLikeHexSHA.MatchString(requested) {
+				if looksLikeHexSHAPattern.MatchString(requested) {
 					hint = " (did you mean a full 40-character lowercase commit SHA?)"
 				}
 				return "", "", "", fmt.Errorf("ref %q not found as a branch or tag in %s/%s%s: %w", requested, info.Owner, info.Repo, hint, resolveErr)

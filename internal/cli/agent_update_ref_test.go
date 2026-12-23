@@ -911,6 +911,44 @@ func TestRunAgentUpdateAll_SharedHarnessSameTargetUpdatesBoth(t *testing.T) {
 	assert.Contains(t, buf.String(), "code-tag   "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
 }
 
+func TestRunAgentUpdateAll_SharedHarnessConfigWriteFailureRollsBackGroup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	content := []byte("role: coder\n")
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): content,
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+
+	dir := t.TempDir()
+	harnessPath, harnessYAML := sharedHarnessConfig(t, dir)
+	// code-main already tracks main, so only code-tag needs a config
+	// write; a read-only config.yaml makes that write fail.
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.Chmod(cfgPath, 0o444))
+	t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o644) })
+	configBefore, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+
+	var buf strings.Builder
+	err = runAgentUpdateAll(context.Background(), "main", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got), "the harness is restored when any agent on it fails")
+	configAfter, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, configBefore, configAfter)
+
+	out := buf.String()
+	assert.Contains(t, out, "code-main  failed: harness ")
+	assert.Contains(t, out, "code-tag   failed: harness ")
+	assert.Contains(t, out, "writing config")
+	assert.NotContains(t, out, "code-main  "+refTestOldSHA[:12], "a rolled-back agent is not reported as updated")
+}
+
 func TestRunAgentUpdate_LocalHarnessRewritePreservesPermissions(t *testing.T) {
 	content := []byte("role: coder\n")
 	stubRepinFetch(t, map[string][]byte{
