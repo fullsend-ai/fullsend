@@ -1489,11 +1489,10 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
                  ║ │                                                           │ ║
                  ║ │ Post-script (scripts/post-code.sh, with PUSH_TOKEN):      │ ║
                  ║ │   1. Verify feature branch (not main/master)              │ ║
-                 ║ │   2. Protected-path check                                 │ ║
-                 ║ │   3. gitleaks secret scan                                 │ ║
-                 ║ │   4. pre-commit hooks                                     │ ║
-                 ║ │   5. git push --force-with-lease                          │ ║
-                 ║ │   6. Create/update PR with fs:review:ready label         │ ║
+                 ║ │   2. gitleaks secret scan                                 │ ║
+                 ║ │   3. pre-commit hooks                                     │ ║
+                 ║ │   4. git push --force-with-lease                          │ ║
+                 ║ │   5. Create/update PR with fs:review:ready label         │ ║
                  ║ │                                                           │ ║
                  ║ └───────────────────────────────────────────────────────────┘ ║
                  ║                                                               ║
@@ -1516,7 +1515,7 @@ GitHub event ──► SHIM WORKFLOW (.github/workflows/fullsend.yaml in the rep
 | Sandbox image | `ghcr.io/fullsend-ai/fullsend-code:latest` (pre-built with tools, runtimes, security scanners) | |
 | Credential isolation | Read-only GitHub App token inside sandbox; write token only in post-script | [ADR 0017](ADRs/0017-credential-isolation-for-sandboxed-agents.md) |
 | Validation | Host-side schema validation script with retry loop | [ADR 0022](ADRs/0022-harness-level-output-schema-enforcement.md) |
-| Post-script | `post-code.sh` (in `fullsend-ai/agents`): protected-path check, gitleaks scan, pre-commit, push, PR creation | |
+| Post-script | `post-code.sh` (in `fullsend-ai/agents`): gitleaks scan, pre-commit, push, PR creation. `post-review.sh` enforces protected paths at review time | |
 | Observability | JSONL transcript extraction, security findings, trace ID correlation | [ADR 0021](ADRs/0021-jsonl-reasoning-trace-exposure.md) |
 
 ### Two runtimes inside the same sandbox
