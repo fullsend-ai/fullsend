@@ -1,5 +1,51 @@
 # Workflow Contracts
 
+## Daily installation drift
+
+The managed GitHub caller schedules `reusable-repos-drift.yml` once a day
+on the default branch. The caller supplies no token or report. Pin the
+workflow to the reviewed fullsend commit for the repository's `fullsend_ref`.
+The following example shows the schedule and permissions for that job.
+Replace `<reviewed-sha>` with the full commit SHA.
+
+```yaml
+on:
+  schedule:
+    - cron: '23 5 * * *'
+
+permissions: {}
+
+jobs:
+  drift:
+    if: github.event_name == 'schedule' && github.event.repository.fork == false
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml@<reviewed-sha>
+```
+
+This is the caller contract. Install does not generate the schedule yet.
+Enable it only after the mint supports `installer/read` for the scheduled
+workflow on the calling repository. The repository needs Issues enabled,
+`FULLSEND_MINT_URL` and a root `repos.yaml` that selects the repository.
+
+The scan builds the CLI from the reusable workflow's commit. It reads
+the scheduled commit in a separate checkout, requests a short-lived
+read token for this repository and runs `repos status --json` with
+`--repo`. A nonzero exit can mean drift, a missing installation or a
+failed read. A failed read or incomplete report fails the check and
+leaves any existing issue alone.
+
+Only the publisher can write issues. It uses `GITHUB_TOKEN` to check
+the current branch tip and maintain one **Fullsend installation drift**
+issue. It publishes counts by category and a local command to inspect the
+differences. Values, diagnostics and the installer token stay out of the
+issue. A clean check closes the issue. If drift returns, the publisher
+reopens it. Runs are serialized per repository.
+
+## Dispatch and credentials
+
 **Dispatch routing:** GitHub stage routing lives in the repo's `reusable-dispatch.yml` (at `.github/workflows/reusable-dispatch.yml`), which per-repo shims call. The per-org scaffold `dispatch.yml` was removed with per-org mode ([#8067](https://github.com/fullsend-ai/fullsend/issues/8067)), so there is no second copy to keep in sync. The GitLab scaffold no longer uses a native `merge_request_event` dispatch path (see [#7322](https://github.com/fullsend-ai/fullsend/issues/7322)); the leftover `fullsend-dispatch.yml` stub was dropped in [#7707](https://github.com/fullsend-ai/fullsend/issues/7707) and the version marker now lives in `fullsend-pipeline.yml`. GitLab events use a hybrid dispatch model. Where the webhook fast path is provisioned, a project webhook delivers issue, merge-request, and note events conditionally through a pipeline-trigger URL to `fullsend-dispatcher.yml`; the cron poller (`fullsend-poll.yml`) remains the backstop for every event, including MR open, merge, and closed-unmerged. Provisioning is deferred, and polling is the active path, whenever a readiness gate is unmet (for example the dispatcher, wrapper, or default-branch protection is not ready, or the project has other jobs or dispatcher execution configuration a trigger pipeline would run) or the trigger token's owner would hold more than Developer access. Either way the agent pipelines run on the protected default branch: as API-triggered pipelines (`source=api`) when the Poller credential dispatches them, or as `source=pipeline` pipelines when a poll or dispatcher job running as the trigger-only account starts them with its `CI_JOB_TOKEN` (only after the install-recorded dispatch activation, [#8438](https://github.com/fullsend-ai/fullsend/issues/8438)). Protected CI/CD variables are unavailable on unprotected MR refs, which is why native MR pipelines cannot run agent stages. When built-in harness triggers land (#2896-2901), poller routing can be replaced by `fullsend dispatch --input-driver json`.
 
 **Secret threading:** GHA reusable workflows do not inherit secrets — they must be explicitly forwarded by every caller. (Repository and organization-level `vars` are automatically visible inside called reusable workflows and do not need forwarding.) When any reusable workflow (`.github/workflows/reusable-*.yml`) adds a new `secrets:` or `inputs:` (`workflow_call`) entry, trace the caller chains and ensure every hop forwards the new entry:

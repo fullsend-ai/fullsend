@@ -1,0 +1,198 @@
+# Called on the daily schedule of the adopting repository. Only the scan
+# can request an installer token. Only the publisher can write issues.
+name: Report fullsend installation drift
+
+on:
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: fullsend-repos-drift-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: >-
+      github.event_name == 'schedule' &&
+      github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      report: ${{ steps.status.outputs.report }}
+    steps:
+      - name: Check out the reusable workflow's source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: fullsend
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: fullsend/go.mod
+          cache: false
+
+      - name: Build the CLI from the same commit as the workflow
+        working-directory: fullsend
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+          go build -mod=readonly -ldflags "-X github.com/fullsend-ai/fullsend/internal/cli.upstreamRefOverride=$WORKFLOW_SHA" \
+            -o "$RUNNER_TEMP/fullsend" ./cmd/fullsend
+
+      - name: Check out the scheduled manifest and its local presets
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: adopter
+          persist-credentials: false
+
+      - name: Request installer read access for this repository
+        id: installer
+        uses: ./fullsend/.github/actions/mint-token
+        with:
+          role: installer
+          level: read
+          repos: ${{ github.event.repository.name }}
+          mint_url: ${{ vars.FULLSEND_MINT_URL }}
+
+      - name: Compare the installation with repos.yaml
+        id: status
+        working-directory: adopter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.installer.outputs.token }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Supply the short-lived installer read token}"
+          : "${GITHUB_REPOSITORY:?Missing calling repository}"
+          : "${GITHUB_SHA:?Missing scheduled commit}"
+          if [[ ! -f repos.yaml || -L repos.yaml ]]; then
+            echo "::error::Expected a regular repos.yaml at the repository root"
+            exit 1
+          fi
+
+          # Status exits 1 for drift, a missing installation, or a failed probe.
+          # Only a complete result for this repository can open or close an issue.
+          result=$(mktemp)
+          trap 'rm -f "$result"' EXIT
+          rc=0
+          "$RUNNER_TEMP/fullsend" repos status --json -f repos.yaml --repo "$GITHUB_REPOSITORY" >"$result" 2>/dev/null || rc=$?
+          if ! report=$(jq -ces --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --argjson rc "$rc" '
+            select(length == 1) | .[0] |
+            select((.repos | type) == "array" and (.repos | length) == 1 and
+                   (has("forgejo") | not) and .summary.total == 1 and .summary.errored == 0) |
+            .repos[0] as $r |
+            select($r.forge == "github" and (($r.owner + "/" + $r.repo) | ascii_downcase) == ($repo | ascii_downcase)
+                   and ($r.installed | type) == "boolean" and ($r | has("error") | not)) |
+            (if $r | has("drifts") then $r.drifts else [] end) as $d |
+            select(($d | type) == "array" and all($d[]; (.field | type) == "string" and (.field | length) > 0)) |
+            select(.summary.installed == (if $r.installed then 1 else 0 end)
+                   and .summary.not_installed == (if $r.installed then 0 else 1 end)
+                   and .summary.drifted == (if ($d | length) > 0 then 1 else 0 end)
+                   and $rc == (if $r.installed and ($d | length) == 0 then 0 else 1 end)) |
+            # Field names, error messages and values can contain arbitrary text.
+            # Publish only counts under fixed headings.
+            reduce $d[].field as $key (
+              {version: 0, workflows: 0, settings: 0, other: 0};
+              if $key == "fullsend_ref" then .version += 1
+              elif $key == "workflow" or ($key | startswith(".github/workflows/")) then .workflows += 1
+              elif ($key | startswith("FULLSEND_") or startswith(".fullsend/")) then .settings += 1
+              else .other += 1 end
+            ) | {repository: $repo, sha: $sha, installed: $r.installed, counts: .}
+          ' "$result" 2>/dev/null); then
+            echo "::error::Could not verify fullsend status for the calling repository"
+            exit 1
+          fi
+          printf 'report=%s\n' "$report" >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Reconcile the repository's drift issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DRIFT_REPORT: ${{ needs.scan.outputs.report }}
+        with:
+          script: |
+            const repo = context.repo;
+            const target = repo.owner + '/' + repo.repo;
+            let report;
+            try {
+              report = JSON.parse(process.env.DRIFT_REPORT);
+            } catch {
+              return core.setFailed('Missing or invalid fullsend status report.');
+            }
+            const headings = {
+              version: 'Release pin',
+              workflows: 'Workflows',
+              settings: 'Settings and configuration',
+              other: 'Other checks',
+            };
+            const counts = report?.counts;
+            if (report?.repository !== target || report.sha !== context.sha ||
+                typeof report.installed !== 'boolean' || !counts ||
+                Object.keys(counts).length !== Object.keys(headings).length ||
+                !Object.keys(headings).every(k => Number.isSafeInteger(counts[k]) && counts[k] >= 0)) {
+              return core.setFailed('Incomplete or mismatched fullsend status report.');
+            }
+
+            const marker = '<!-- fullsend:repos-drift:v1 -->';
+            const bot = 'github-actions[bot]';
+            const drift = !report.installed || Object.values(counts).some(n => n > 0);
+            const title = 'Fullsend installation drift';
+            const lines = [marker, 'The installation differs from `repos.yaml`.', ''];
+            if (!report.installed) lines.push('- Fullsend is not installed.');
+            for (const [key, label] of Object.entries(headings)) {
+              if (counts[key]) lines.push('- ' + label + ': ' + counts[key]);
+            }
+            lines.push('', 'To inspect the differences locally, run ' +
+              '`fullsend repos status -f repos.yaml --repo ' + target + '` on the default branch.',
+              '', 'The daily check closes this issue when the installation matches again.');
+            const body = lines.join('\n');
+
+            // Include closed issues so a recurrence reuses the same discussion.
+            // The issues endpoint also returns pull requests.
+            let existing;
+            for await (const page of github.paginate.iterator(github.rest.issues.listForRepo, {
+              ...repo, creator: bot, state: 'all', per_page: 100,
+            })) {
+              for (const issue of page.data) {
+                if (issue.pull_request || issue.user?.login !== bot || issue.user.type !== 'Bot' ||
+                    !issue.body?.startsWith(marker + '\n')) continue;
+                if (issue.state === 'open' || !existing) existing = issue;
+                if (existing.state === 'open') break;
+              }
+              if (existing?.state === 'open') break;
+            }
+            if (!drift && existing?.state !== 'open') return;
+            if (drift && existing?.state === 'open' && existing.body === body && existing.title === title) return;
+
+            // A run can wait for an earlier publisher while the manifest changes.
+            const {data: head} = await github.rest.git.getRef({
+              ...repo, ref: 'heads/' + context.payload.repository.default_branch,
+            });
+            if (head.object.sha !== context.sha) {
+              return core.setFailed('The default branch moved. Leaving the drift issue unchanged.');
+            }
+            if (!existing) {
+              await github.rest.issues.create({...repo, title, body});
+            } else if (drift) {
+              await github.rest.issues.update({...repo, issue_number: existing.number, title, body, state: 'open'});
+            } else {
+              await github.rest.issues.update({...repo, issue_number: existing.number, state: 'closed', state_reason: 'completed'});
+            }
