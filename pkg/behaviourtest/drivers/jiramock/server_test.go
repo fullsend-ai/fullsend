@@ -348,8 +348,8 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 }
 
-// A GET of an issue runs alongside the helpers that write its fields
-// (here updated, via comments) without a data race under -race.
+// GETs and label edits of an issue run alongside the helpers that write its
+// fields (here updated, via comments) without a data race under -race.
 func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	t.Parallel()
 	srv, state := NewServer()
@@ -360,7 +360,7 @@ func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	ctx := context.Background()
 	state.AddIssue("PROJ-1", nil)
 
-	// The writer runs until every GET has returned, so the two overlap.
+	// The writer runs until every request has returned, so the two overlap.
 	stop := make(chan struct{})
 	writerDone := make(chan struct{})
 	go func() {
@@ -382,6 +382,8 @@ func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	for range 50 {
 		_, err := client.GetIssue(ctx, "PROJ-1")
 		require.NoError(t, err)
+		require.NoError(t, client.AddIssueLabel(ctx, "PROJ-1", "ready-to-code"))
+		require.NoError(t, client.RemoveIssueLabel(ctx, "PROJ-1", "ready-to-code"))
 	}
 }
 
@@ -505,6 +507,8 @@ func TestEditIssue_LabelOperations(t *testing.T) {
 			srv, state := NewServer()
 			t.Cleanup(srv.Close)
 			state.AddIssue("PROJ-1", []string{"bug"})
+			clockCalls := 0
+			state.SetEditClock(func() time.Time { clockCalls++; return time.Now() })
 
 			req, err := http.NewRequest(tc.method, srv.URL+"/rest/api/3/issue/"+tc.key, strings.NewReader(tc.body))
 			require.NoError(t, err)
@@ -520,6 +524,7 @@ func TestEditIssue_LabelOperations(t *testing.T) {
 			entries, err := client.ListChangelog(context.Background(), "PROJ-1")
 			require.NoError(t, err)
 			require.Len(t, entries, tc.entries)
+			require.Equal(t, tc.entries, clockCalls, "SetEditClock promises one call per edit that changes the issue")
 		})
 	}
 }

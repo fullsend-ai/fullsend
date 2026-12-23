@@ -250,8 +250,9 @@ func (s *State) RemoveLabelChangeAt(issueKey, label string, at time.Time) {
 
 // SetEditClock replaces time.Now as the time source for label edits sent to
 // the API, for tests that place their activity in the past. now is called
-// once per edit that changes the issue, while the state is locked, so it
-// must not call State methods.
+// once per edit that changes the issue, on the goroutine that serves the
+// request and before the client gets the answer. The state is locked during
+// the call, so calls never overlap and now must not call State methods.
 func (s *State) SetEditClock(now func() time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
