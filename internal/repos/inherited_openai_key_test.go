@@ -201,6 +201,17 @@ func TestManagedConfig_SharedOpenAIKey(t *testing.T) {
 			require.NoError(t, preflight)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"acme/api"}, names)
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotEqual(t, before, after)
+			reloaded, err := LoadManifest(ctx, path)
+			require.NoError(t, err)
+			resolved, ok := reloaded.ResolveConfig("acme", "api")
+			require.True(t, ok)
+			policy := resolved.Managed.IssueTracking()
+			require.NotNil(t, policy)
+			require.NotNil(t, policy.GitHub)
+			assert.Equal(t, []string{"fullsend-ai/fullsend", "fullsend-ai/agents"}, policy.GitHub.AllowedTargets.Repos)
 		})
 	}
 }

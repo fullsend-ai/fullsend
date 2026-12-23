@@ -402,7 +402,8 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 			}
 			results = append(results, contract)
 		}
-	} else if usesOpenAIKeyRoute(auth) && anyComponentPresent(results) {
+	} else if usesOpenAIKeyRoute(auth) && (anyComponentPresent(results) || hasComponent(results, "secret:"+forge.SecretOpenAIAPIKey)) {
+		// A shared key can conflict with WIF even before the first install.
 		// Check inherited identifiers and unread scopes on both forges.
 		// Layered configuration overrides the key only on GitHub; the
 		// residual probe ignores that source on GitLab.

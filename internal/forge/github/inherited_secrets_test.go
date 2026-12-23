@@ -72,6 +72,9 @@ func TestInheritedRepoSecretExists_Errors(t *testing.T) {
 		{"inaccessible", 404, "", `{"owner":{"type":"Organization","login":"alice"}}`, "404"},
 		{"owner unknown", 422, "", "{", "verify repository owner"},
 		{"invalid JSON", 200, "{", "", "decode"},
+		{"missing total", 200, `{"secrets":[]}`, "", "incomplete"},
+		{"missing list", 200, `{"total_count":0}`, "", "incomplete"},
+		{"over count", 200, `{"total_count":1,"secrets":[{"name":"A"},{"name":"B"}]}`, "", "incomplete"},
 		{"incomplete", 200, `{"total_count":1,"secrets":[]}`, "", "incomplete"},
 		{"missing name", 200, `{"total_count":1,"secrets":[{}]}`, "", "missing organization secret name"},
 	} {

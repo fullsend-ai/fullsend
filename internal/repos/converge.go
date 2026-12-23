@@ -749,7 +749,7 @@ func shouldWarnRemotePreset(source, hash string, warned map[string]bool) bool {
 // inherited configuration and is not evidence of a Fullsend installation.
 func anyComponentPresent(components []ComponentStatus) bool {
 	for _, c := range components {
-		if c.Present && !c.Inherited && c.Name != openAIWIFComponent {
+		if c.Present && !c.Inherited && c.Name != openAIWIFComponent && c.Name != openAIWIFResidualComponent {
 			return true
 		}
 	}
