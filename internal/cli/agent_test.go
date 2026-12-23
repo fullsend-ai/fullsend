@@ -795,7 +795,7 @@ func TestRunAgentUpdate_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 }
 
-func TestRunAgentUpdate_InvalidSHA(t *testing.T) {
+func TestRunAgentUpdate_NonSHAArgIsResolvedAsRef(t *testing.T) {
 	dir := t.TempDir()
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	writePerRepoConfig(t, dir, `agents:
@@ -804,10 +804,11 @@ allowed_remote_resources:
   - "https://raw.githubusercontent.com/org/repo/"
 `)
 
+	// A non-SHA argument names a branch or tag, which needs the forge.
 	printer := ui.New(os.Stdout)
 	err := runAgentUpdate(context.Background(), "triage", "not-a-sha", dir, nil, printer)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid commit SHA")
+	assert.Contains(t, err.Error(), "forge client for branch resolution")
 }
 
 // --- agent remove tests ---
