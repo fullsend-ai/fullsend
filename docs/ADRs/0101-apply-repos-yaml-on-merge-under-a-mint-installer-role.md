@@ -20,6 +20,10 @@ Date: 2026-12-03
 
 Accepted
 
+*Amended by [ADR 0184](0184-bind-installer-write-to-the-caller-and-the-manifest-push.md):
+the `installer`/`write` policy also checks the calling workflow, and apply
+verifies that the push changed `repos.yaml`.*
+
 <!-- ADRs are point-in-time records, but not fully frozen after acceptance.
      Minor annotations are welcome: cross-references to related ADRs, short
      notes linking to newer decisions, or clarifying remarks. However, do not
@@ -166,26 +170,6 @@ repository to other repositories.
   - The policy can require that the `ref` claim is the default branch of the
     calling repository. The OIDC token does not contain the default branch.
     Thus the mint reads it from the GitHub API with the role's App.
-  - The policy can name the calling workflow. For `installer`/`write`, the
-    `workflow_ref` claim must name the managed caller file of the calling
-    repository at the default branch ref, and the `workflow_sha` claim must
-    be equal to the `sha` claim. A check of the reusable workflow alone is
-    not sufficient: another workflow in the calling repository can call the
-    reusable apply workflow on a push to the default branch, also on a push
-    that did not change `repos.yaml`. When the `workflow_ref` or
-    `workflow_sha` claim is missing, or when it names a different workflow
-    or commit, the mint rejects the issuance.
-  - The claims do not show which files a push changed. Thus the reusable
-    apply workflow verifies the manifest change before it requests the
-    `installer`/`write` token. It takes the `before` and `after` commits of
-    the push from the event, not from caller inputs. When the push did not
-    change `repos.yaml`, or when the workflow cannot compare the two
-    commits, the run stops without a token. The workflow then checks out
-    the exact triggering commit (the `sha` claim), not a branch head that it
-    resolves again, and applies only that commit. When the checked-out
-    commit is not the triggering commit, the run stops. The
-    superseded-snapshot check (see the managed workflow) then compares this
-    commit with the current default branch.
   - For `installer`/`write`, the policy resolves the reusable workflow to an
     immutable commit and rejects the issuance when the revision is unresolved,
     unapproved, or mutable. A branch or tag name in `fullsend_ref` authorizes
@@ -351,8 +335,8 @@ then shows each difference from `repos.yaml`.
   grant cannot change this, because the mint refuses foreign grants for the
   `installer` role.
 - The mint must change before this workflow can operate. It must bind a role
-  and level to workflow files, the calling workflow, events and the default
-  branch. It must also refuse foreign grants for one role. Experiment 0033 in
+  and level to workflow files, events and the default branch. It must also
+  refuse foreign grants for one role. Experiment 0033 in
   `fullsend-ai/experiments` found that the mint today gives `installer`/`write`
   to other workflows, on pull requests and other branches, and to other
   repositories through a foreign grant.
