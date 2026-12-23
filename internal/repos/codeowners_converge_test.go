@@ -47,7 +47,7 @@ func TestInstall_CodeOwnersErrorStopsBeforeWrites(t *testing.T) {
 
 func TestConverge_GitHub_CodeOwnersAndManifestProtection(t *testing.T) {
 	fc, m := installedWithDeclaredRegion(t, "us-central1")
-	m.GitHub.CodeOwners = []string{"@acme/admins"}
+	m.GitHub.CodeOwners = []string{"@alice"}
 	fc.Repos = append(fc.Repos, forge.Repository{FullName: "acme/api", Name: "api", DefaultBranch: "main"})
 
 	var lines []string

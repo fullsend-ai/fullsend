@@ -235,7 +235,7 @@ func protectedRuleset() forge.BranchRuleset {
 }
 
 func TestCheckManifestProtection(t *testing.T) {
-	owners := []string{"@acme/admins"}
+	owners := []string{"@alice"}
 	tests := []struct {
 		name          string
 		forgeName     string
@@ -269,31 +269,40 @@ func TestCheckManifestProtection(t *testing.T) {
 			wantProblem: "not current with the declared owners"},
 		{name: "stale block misses the yml shim", forgeName: ForgeGitHub, branch: "main", owners: owners,
 			seedRaw: codeOwnersBlockBegin + "\n" +
-				"repos.yaml @acme/admins\n" +
-				"/.github/CODEOWNERS @acme/admins\n" +
-				"/.github/workflows/fullsend.yaml @acme/admins\n" +
+				"repos.yaml @alice\n" +
+				"/.github/CODEOWNERS @alice\n" +
+				"/.github/workflows/fullsend.yaml @alice\n" +
 				codeOwnersBlockEnd + "\n",
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
 			wantProblem: "not current with the declared owners"},
 		{name: "satisfied with no managed entries", forgeName: ForgeGitHub, branch: "main", owners: owners,
-			seedRaw:  "README.md @acme/admins\n",
+			seedRaw:  "README.md @alice\n",
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
 			wantProblem: "no fullsend managed entries"},
 		{name: "satisfied with a code owners read error", forgeName: ForgeGitHub, branch: "main", owners: owners, fileErr: true,
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
 			wantProblem: "checking the code owners file on the default branch"},
 		{name: "satisfied with no eligible owner", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
-			rulesets: []forge.BranchRuleset{protectedRuleset()}, ineligible: []string{"@acme/admins"},
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, ineligible: []string{"@alice"},
 			wantSupported: true,
-			wantProblem:   "none of the declared code owners (@acme/admins) is recognized as eligible to approve a required code owner review"},
+			wantProblem:   "none of the declared code owners (@alice) is a user recognized as eligible to approve a required code owner review"},
+		{name: "team owner alone is not verified", forgeName: ForgeGitHub, branch: "main",
+			owners: []string{"@acme/admins"}, seedBlockFor: []string{"@acme/admins"},
+			rulesets: []forge.BranchRuleset{protectedRuleset()}, wantSupported: true,
+			wantProblem: "team owners are not verified yet (#10719)"},
+		{name: "team owner with an eligible user", forgeName: ForgeGitHub, branch: "main",
+			owners:        []string{"@acme/admins", "@alice"},
+			seedBlockFor:  []string{"@acme/admins", "@alice"},
+			rulesets:      []forge.BranchRuleset{protectedRuleset()},
+			wantSupported: true, wantOK: true},
 		{name: "eligibility lookup error", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
 			rulesets: []forge.BranchRuleset{protectedRuleset()}, eligibleErr: true, wantSupported: true,
 			wantProblem: "verifying the declared code owners on the default branch"},
 		{name: "satisfied with one ineligible owner", forgeName: ForgeGitHub, branch: "main",
-			owners:        []string{"@acme/admins", "@acme/other"},
-			seedBlockFor:  []string{"@acme/admins", "@acme/other"},
+			owners:        []string{"@alice", "@bob"},
+			seedBlockFor:  []string{"@alice", "@bob"},
 			rulesets:      []forge.BranchRuleset{protectedRuleset()},
-			ineligible:    []string{"@acme/other"},
+			ineligible:    []string{"@bob"},
 			wantSupported: true, wantOK: true},
 		{name: "gitlab not checked", forgeName: ForgeGitLab, branch: "main", owners: owners},
 		{name: "no code owners", forgeName: ForgeGitHub, branch: "main",
@@ -502,7 +511,7 @@ func TestConvergeManifestProtection(t *testing.T) {
 	assert.Nil(t, convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitLab, []string{"@g"}), ConvergeConfig{}, progress))
 	assert.Empty(t, lines)
 
-	p := convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	p := convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), ConvergeConfig{}, progress)
 	require.NotNil(t, p)
 	assert.False(t, p.Satisfied())
 	require.Len(t, lines, 1)
@@ -512,14 +521,14 @@ func TestConvergeManifestProtection(t *testing.T) {
 
 	// A qualifying ruleset alone is not met: the default branch has no
 	// live code owners file, so no path has an owner to approve it.
-	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), ConvergeConfig{}, progress)
 	require.NotNil(t, p)
 	assert.False(t, p.Satisfied())
 	require.Len(t, lines, 2)
 	assert.Contains(t, lines[1], "privileged apply prerequisites not met: the default branch has no code owners file")
 
-	seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
-	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, []string{"@alice"})
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), ConvergeConfig{}, progress)
 	assert.True(t, p.Satisfied())
 	require.Len(t, lines, 3)
 	assert.Contains(t, lines[2], "privileged apply prerequisites met: ruleset")
@@ -530,7 +539,7 @@ func TestConvergeManifestProtection(t *testing.T) {
 	assert.False(t, p.Satisfied())
 
 	fc.Errors = map[string]error{"GetRepo": errors.New("boom")}
-	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), ConvergeConfig{}, progress)
+	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), ConvergeConfig{}, progress)
 	assert.False(t, p.Satisfied())
 	assert.Contains(t, p.Summary(), "reading the default branch")
 }
@@ -607,7 +616,7 @@ func TestCheckCodeOwnersStatus(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
 		var st RepoStatus
-		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), &st)
 		require.Len(t, st.Drifts, 1)
 		assert.Equal(t, Drift{Field: "code-owners", Expected: "managed entries in .github/CODEOWNERS", Actual: "no code owners file"}, st.Drifts[0])
 		require.NotNil(t, st.ManifestProtection)
@@ -618,11 +627,11 @@ func TestCheckCodeOwnersStatus(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
 		fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
-		plan, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"})
+		plan, err := planCodeOwnersFile(ctx, fc, "acme", "app", ForgeGitHub, []string{"@alice"})
 		require.NoError(t, err)
 		fc.FileContents["acme/app/.github/CODEOWNERS"] = plan.Content
 		var st RepoStatus
-		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), &st)
 		assert.Empty(t, st.Drifts)
 		require.NotNil(t, st.ManifestProtection)
 		assert.True(t, st.ManifestProtection.Satisfied)
@@ -641,7 +650,7 @@ func TestCheckCodeOwnersStatus(t *testing.T) {
 		fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
 		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte(codeOwnersBlockBegin + "\nrepos.yaml @old\n" + codeOwnersBlockEnd + "\n")
 		var st RepoStatus
-		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@acme/admins"}), &st)
+		checkCodeOwners(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), &st)
 		require.Len(t, st.Drifts, 1)
 		assert.Equal(t, "managed entries out of date", st.Drifts[0].Actual)
 	})

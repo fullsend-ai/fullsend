@@ -1724,8 +1724,8 @@ type Client interface {
 	// EligibleCodeOwners returns the subset of owners that the forge
 	// recognizes as eligible to approve a required code owner review in
 	// owner/repo. GitHub counts a user with write, maintain or admin
-	// access and a team with push access to the repository; email
-	// addresses and handles it cannot resolve do not qualify. An owner
+	// access; team owners are not verified yet (#10719) and never count,
+	// and email addresses and handles it cannot resolve do not qualify. An owner
 	// the forge reports as missing is left out of the result; a lookup
 	// failure is returned as an error so callers fail closed. Returns
 	// ErrNotSupported when the forge cannot verify code owner eligibility.

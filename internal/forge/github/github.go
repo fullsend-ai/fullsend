@@ -5864,11 +5864,13 @@ func (c *LiveClient) GetCollaboratorPermissionDetail(ctx context.Context, owner,
 
 // EligibleCodeOwners returns the subset of owners that GitHub recognizes
 // as eligible to approve a required code owner review in owner/repo: a
-// user with write, maintain or admin access, or a visible team with push
-// access to the repository. Email addresses never qualify, because GitHub cannot
-// request a review from them, and neither do handles it cannot resolve.
-// An owner GitHub reports as missing is left out; a lookup failure is
-// returned as an error so callers fail closed.
+// user with write, maintain or admin access. Team owners are not verified
+// yet (#10719): checking a team's access and visibility needs organization
+// Members read, which the installer credential does not have, so a team
+// never counts here. Email addresses never qualify either, and neither do
+// handles GitHub cannot resolve. An owner GitHub reports as missing is
+// left out; a lookup failure is returned as an error so callers fail
+// closed.
 func (c *LiveClient) EligibleCodeOwners(ctx context.Context, owner, repo string, owners []string) ([]string, error) {
 	eligible := make([]string, 0, len(owners))
 	for _, o := range owners {
@@ -5885,22 +5887,19 @@ func (c *LiveClient) EligibleCodeOwners(ctx context.Context, owner, repo string,
 
 // codeOwnerEligible reports whether GitHub can request a required code
 // owner review from o and count its approval: a user with write, maintain
-// or admin access, or a visible team with push access to the repository.
+// or admin access to the repository. A team handle is not verified yet
+// (#10719) and is never looked up.
 func (c *LiveClient) codeOwnerEligible(ctx context.Context, owner, repo, codeOwner string) (bool, error) {
 	handle := strings.TrimPrefix(codeOwner, "@")
 	if handle == codeOwner {
 		// An email address: GitHub cannot request a review from it.
 		return false, nil
 	}
-	user, team, found := strings.Cut(handle, "/")
-	if !found {
-		return c.userCanApprove(ctx, owner, repo, user)
-	}
-	if strings.Contains(team, "/") {
-		// A nested team handle (@org/team/sub) is not a GitHub team.
+	if strings.Contains(handle, "/") {
+		// A team handle (@org/team): not verified yet (#10719).
 		return false, nil
 	}
-	return c.teamCanApprove(ctx, owner, repo, user, team)
+	return c.userCanApprove(ctx, owner, repo, handle)
 }
 
 // userCanApprove reports whether user has write, maintain or admin access
@@ -5919,71 +5918,6 @@ func (c *LiveClient) userCanApprove(ctx context.Context, owner, repo, user strin
 		return true, nil
 	}
 	return false, nil
-}
-
-// teamCanApprove reports whether org/team is visible and has push access
-// or better to owner/repo. GitHub ignores a secret team in a code owners
-// file, so a team qualifies only when its privacy is "closed" (visible).
-// GitHub returns 404 for a team it cannot see or one with no access, so
-// both count as ineligible rather than as a lookup failure. Without the
-// repository media type GitHub answers 204 No Content with no permissions,
-// so the request asks for it to read the team's access level.
-func (c *LiveClient) teamCanApprove(ctx context.Context, owner, repo, org, team string) (bool, error) {
-	canPush, err := c.teamCanPush(ctx, owner, repo, org, team)
-	if err != nil || !canPush {
-		return false, err
-	}
-	return c.teamVisible(ctx, org, team)
-}
-
-// teamVisible reports whether org/team is a visible team. GitHub reports a
-// team's privacy as "closed" (visible to every organization member) or
-// "secret". A team GitHub reports as missing is not visible.
-func (c *LiveClient) teamVisible(ctx context.Context, org, team string) (bool, error) {
-	resp, err := c.get(ctx, fmt.Sprintf("/orgs/%s/teams/%s", url.PathEscape(org), url.PathEscape(team)))
-	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-	var t struct {
-		Privacy string `json:"privacy"`
-	}
-	if err := decodeJSON(resp, &t); err != nil {
-		return false, fmt.Errorf("decode team %s: %w", team, err)
-	}
-	if t.Privacy == "" {
-		return false, fmt.Errorf("decode team %s: missing privacy field", team)
-	}
-	return t.Privacy == "closed", nil
-}
-
-// teamCanPush reports whether org/team has push access or better to
-// owner/repo.
-func (c *LiveClient) teamCanPush(ctx context.Context, owner, repo, org, team string) (bool, error) {
-	path := fmt.Sprintf("/orgs/%s/teams/%s/repos/%s/%s",
-		url.PathEscape(org), url.PathEscape(team), url.PathEscape(owner), url.PathEscape(repo))
-	resp, err := c.get(ctx, path, withHeader("Accept", "application/vnd.github.v3.repository+json"))
-	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-	var tr struct {
-		Permissions *struct {
-			Admin    bool `json:"admin"`
-			Maintain bool `json:"maintain"`
-			Push     bool `json:"push"`
-		} `json:"permissions"`
-	}
-	if err := decodeJSON(resp, &tr); err != nil {
-		return false, fmt.Errorf("decode team %s: %w", team, err)
-	}
-	return tr.Permissions != nil && (tr.Permissions.Admin || tr.Permissions.Maintain || tr.Permissions.Push), nil
 }
 
 // fetchCollaboratorPermission returns the decoded collaborator permission

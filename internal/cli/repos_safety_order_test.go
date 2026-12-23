@@ -371,7 +371,7 @@ github:
   repos:
     - name: acme/api
       code_owners:
-        - "@acme/admins"
+        - "@alice"
 gitlab:
   url: https://gitlab.example.com
   fullsend_ref: v1.0.0

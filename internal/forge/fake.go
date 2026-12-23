@@ -296,8 +296,8 @@ type FakeClient struct {
 	// CodeOwnersIneligible names declared code owners EligibleCodeOwners
 	// treats as ineligible to approve a required code owner review. Owners
 	// absent from the map are eligible when their shape qualifies: a user
-	// or team handle matches, an email address or nested team handle
-	// never does, mirroring the GitHub client.
+	// handle matches, while a team handle (not verified yet, #10719) or
+	// an email address never does, mirroring the GitHub client.
 	CodeOwnersIneligible map[string]bool
 	// PullRequestAuthContexts maps "owner/repo/number" → authorization context.
 	PullRequestAuthContexts map[string]PullRequestAuthorizationContext
@@ -2982,8 +2982,8 @@ func (f *FakeClient) ListBranchRulesets(_ context.Context, owner, repo, branch s
 
 // EligibleCodeOwners filters owners to those the fake treats as eligible
 // to approve a required code owner review, mirroring the GitHub client:
-// a user or team handle is eligible unless CodeOwnersIneligible names it,
-// an email address or nested team handle never is.
+// a user handle is eligible unless CodeOwnersIneligible names it, a team
+// handle (not verified yet, #10719) or an email address never is.
 func (f *FakeClient) EligibleCodeOwners(_ context.Context, _, _ string, owners []string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3008,7 +3008,7 @@ func (f *FakeClient) codeOwnerEligible(o string) bool {
 	if !strings.HasPrefix(o, "@") {
 		return false
 	}
-	return strings.Count(strings.TrimPrefix(o, "@"), "/") <= 1 && !f.CodeOwnersIneligible[o]
+	return !strings.Contains(o, "/") && !f.CodeOwnersIneligible[o]
 }
 
 func (f *FakeClient) IsProtectedBranch(_ context.Context, owner, repo, branch string) (bool, error) {

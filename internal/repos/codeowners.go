@@ -587,7 +587,7 @@ func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, re
 		return
 	}
 	if len(eligible) == 0 {
-		p.Problems = append(p.Problems, fmt.Sprintf("none of the declared code owners (%s) is recognized as eligible to approve a required code owner review, so the approval requirement cannot be enforced; an admin must grant one of them write access, or repos.yaml must declare a user or team that has it", strings.Join(codeOwners, ", ")))
+		p.Problems = append(p.Problems, fmt.Sprintf("none of the declared code owners (%s) is a user recognized as eligible to approve a required code owner review, so the approval requirement cannot be enforced; team owners are not verified yet (#10719), so repos.yaml must declare at least one user with write, maintain or admin access", strings.Join(codeOwners, ", ")))
 	}
 }
 
