@@ -2417,4 +2417,16 @@ does. The Jira poller reads the issue again before it removes the label of
 a refused request, and removes it only while the issue is in a project it
 polls. A non-breaking addition.
 
+**`jiramock` label edits and `State.SetEditClock` addition:** a PUT on
+`/rest/api/3/issue/{key}` now applies the `add` and `remove` operations of
+`update.labels` to the issue. It records one changelog entry by the account
+`/myself` returns, or none when the labels stay the same, and moves `updated`
+forward. It answers 204 with no body; before, it answered 200 with the issue
+and changed nothing. Any other edit gets a 400, and any other method on that
+path a 405. An edit is recorded at the current time unless
+`SetEditClock(now func() time.Time)` sets another time source, which a test
+that places its activity in the past needs. This is deliberately not treated
+as a breaking change: no external suite is known to rely on the old
+behaviour.
+
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.
