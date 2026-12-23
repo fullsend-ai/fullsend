@@ -1348,6 +1348,10 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
+
+		Parent struct {
+			FullName string `json:"full_name"`
+		} `json:"parent"`
 	}
 	if err := decodeJSON(resp, &r); err != nil {
 		return nil, fmt.Errorf("decode repo: %w", err)
@@ -1364,6 +1368,8 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
+
+		ParentFullName: r.Parent.FullName,
 	}, nil
 }
 
@@ -3590,7 +3596,7 @@ func (c *LiveClient) RepoVariableExists(ctx context.Context, owner, repo, name s
 func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error) {
 	resp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/variables/%s", owner, repo, name), nil)
 	if err != nil {
-		return "", false, fmt.Errorf("get variable %s: %w", name, err)
+		return "", false, fmt.Errorf("get variable %s: %w", name, wrapForbidden(err))
 	}
 	defer resp.Body.Close()
 
@@ -3598,7 +3604,7 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 		return "", false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", false, &APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"}
+		return "", false, wrapForbidden(&APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"})
 	}
 
 	var result struct {

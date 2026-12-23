@@ -483,9 +483,46 @@ fullsend repos install --changed-from /tmp/repos.before.yaml
 
 No equivalent configuration flags were added to `github setup` or elsewhere. Declare `config.inference.region` in `repos.yaml` to make the region managed. Until you do, install keeps the existing `FULLSEND_GCP_REGION` (for example one set with the removed `--vertex-region`) and writes `global` only where the variable is missing; see [Effective infrastructure values](#effective-infrastructure-values). See [Migrating to manifest-driven `repos install`](../guides/getting-started/migrating-from-github-setup.md) for step-by-step migration.
 
+### Upgrade workflows from a fork
+
+Use `--scaffold-only` to propose a release upgrade for an existing,
+non-vendored GitHub installation. This first version uses GitHub's fork
+and pull request APIs. Other forges and vendored installs are follow-up work.
+
+Set the effective `fullsend_ref` in
+`repos.yaml` to the target release tag or commit SHA. When it is unset, use
+a release build of the CLI. Check the plan before opening the pull request.
+
+```bash
+fullsend repos install acme/api --scaffold-only --dry-run
+fullsend repos install acme/api --scaffold-only
+fullsend repos install acme/api --scaffold-only --scaffold-fork my-team/api-fork
+```
+
+The last two commands are alternatives. By default, the command uses your
+personal fork or creates one. Supply an existing fork with `--scaffold-fork`
+to use a different name or an organization-owned fork. Select one target
+for that option. The fork must have that target as its parent. Include
+`--scaffold-fork` in the dry run to check the fork and its parent. If signoff
+is enabled, the dry run also checks your GitHub name and email. The PR does
+not request maintainer edits. Use a user token that can read the upstream
+contents and Actions variables, write workflows to the fork and open a PR.
+
+The command compares the target release's workflows with the default
+branch and proposes only changed or missing workflow files. It checks all
+selected repositories before delivery. A missing `FULLSEND_MINT_URL` stops
+the upgrade. An older installation can omit `FULLSEND_APP_SET` when it uses
+the default app set. A failure to inspect a variable stops the upgrade.
+
+This mode leaves `repos.yaml`, managed configuration, poll state, variables
+and credentials untouched. It cannot be combined with `--direct`, credential
+inputs, rotation, schedule repair or vendoring options. After merge, ask an
+administrator to run `fullsend repos status` against the same manifest and
+address any remaining drift.
+
 ### Scaffold PR delivery
 
-Without `--direct`, install delivers scaffold changes as a pull request. On
+For regular installs without `--direct`, install delivers scaffold changes as a pull request. On
 GitHub, a token that owns the repository or has write access pushes a
 `fullsend/scaffold-install` branch to the repository and opens the PR there.
 Any other user token delivers from a fork: install reuses an existing fork, or
@@ -1128,6 +1165,8 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--changed-from` | | Path to an older version of `repos.yaml`. Selects only the repositories whose resolved configuration differs from that file, or that it does not declare; with positional arguments, only those in both. See [Selecting changed repositories](#selecting-changed-repositories) |
 | `--dry-run` | `false` | Preview what would change without making modifications |
 | `--json` | `false` | Write one JSON document with the outcome per repository to stdout, with or without `--dry-run`; progress goes to stderr. See [JSON output](#json-output) |
+| `--scaffold-only` | `false` | [Propose a workflow upgrade from a fork](#upgrade-workflows-from-a-fork) for an existing GitHub installation. Incompatible with `--direct`, credentials (including `--gitlab-token`), rotation, schedule repair and vendoring flags |
+| `--scaffold-fork` | | Existing GitHub fork (`owner/repo`) for one `--scaffold-only` target |
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |
 | `--force` | `false` | Allow scaffold ref downgrades |
