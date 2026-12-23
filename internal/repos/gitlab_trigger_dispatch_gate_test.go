@@ -137,6 +137,34 @@ func TestCheckGitLabTriggerDispatchGate_RunnerTagsMatchManifest(t *testing.T) {
 	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
 }
 
+// The installer merges gitlab.control_runner_variables into the control jobs,
+// so the gate renders them too: a committed job with the configured variables
+// passes and one without them defers (#9726).
+func TestCheckGitLabTriggerDispatchGate_ControlRunnerVariablesMatchManifest(t *testing.T) {
+	vars := map[string]string{"KUBERNETES_CPU_REQUEST": "0.5", "KUBERNETES_MEMORY_LIMIT": "1Gi"}
+	manifest := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: vars}}
+	prefix := trigOwner + "/" + trigRepo + "/"
+
+	e := readyTriggerDispatchEnv(t)
+	gate := CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.False(t, gate.Ready, "committed control jobs without the configured variables must defer")
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "poll job")
+
+	for _, path := range []string{fullsendPollTemplatePath, fullsendDispatcherTemplatePath} {
+		key := prefix + path
+		rendered, err := scaffold.RenderControlRunnerVariables(path, string(e.state.FileContents[key]), vars)
+		require.NoError(t, err)
+		e.state.FileContents[key] = []byte(rendered)
+	}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, manifest)
+	require.True(t, gate.Ready, gate.Deferred)
+
+	conflicting := &Manifest{GitLab: &PlatformConfig{ControlRunnerVariables: map[string]string{"FULLSEND_FORGE": "x"}}}
+	gate = CheckGitLabTriggerDispatchGate(context.Background(), e.state, e.f, trigOwner, trigRepo, trigBranch, conflicting)
+	require.False(t, gate.Ready)
+	assert.Contains(t, strings.Join(gate.Deferred, "\n"), "would override the FULLSEND_FORGE variable")
+}
+
 // When every control tag is also an agent tag, control jobs can land on the
 // sandbox runners, whose executor accepts only runner images, so the
 // installer renders the runner image for them (#9527). The gate expects the
@@ -1410,7 +1438,7 @@ func TestGitLabScheduleReactivationDeferral(t *testing.T) {
 		e := newTrigEnv()
 		seedTypedScheduleTemplates(t, e)
 		e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo] = forge.PipelineVarOverrideDeveloper
-		assert.Equal(t, "the pipeline-variable override restriction is not verified as no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables",
+		assert.Equal(t, `ci_pipeline_variables_minimum_override_role is "developer", not no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables; to apply the restriction, `+gitlabPipelineVarRestrictionHint,
 			GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo))
 	})
 	t.Run("weak override role with the ADR 0175 opt-in", func(t *testing.T) {
@@ -1426,6 +1454,99 @@ func TestGitLabScheduleReactivationDeferral(t *testing.T) {
 		e.state.Errors["GetFileContent"] = errors.New("boom")
 		assert.NotEmpty(t, GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo))
 	})
+}
+
+// TestGitLabRestrictionDiagnostics_NameTheCause pins that the schedule
+// reactivation deferral and the delivery gate report the actual reason the
+// pipeline-variable restriction is not satisfied (#9794), instead of blaming
+// the manifest opt-in for every failure, and that the allow/deny decision is
+// unchanged.
+func TestGitLabRestrictionDiagnostics_NameTheCause(t *testing.T) {
+	const optInDetail = "accepts only a reported weaker setting, not an unreported one"
+	cases := map[string]struct {
+		env      string
+		role     string
+		readErr  error
+		optIn    bool
+		accepted bool
+		want     []string
+		notWant  []string
+	}{
+		"invalid restriction env": {
+			env:     "bogus",
+			role:    forge.PipelineVarOverrideNoOneAllowed,
+			want:    []string{GitLabPipelineVarRestrictionEnv + `="bogus" is not a recognized value`},
+			notWant: []string{"allow_insecure_pipeline_variables", "ci_pipeline_variables_minimum_override_role is"},
+		},
+		"read failed": {
+			readErr: fmt.Errorf("upstream said: secret-server-text: %w", forge.ErrForbidden),
+			want:    []string{"reading ci_pipeline_variables_minimum_override_role: forbidden (server error text withheld)"},
+			notWant: []string{"secret-server-text", "allow_insecure_pipeline_variables"},
+		},
+		"role unreported without opt-in": {
+			role:    "",
+			want:    []string{"GitLab did not report ci_pipeline_variables_minimum_override_role, so it cannot be verified as no_one_allowed", gitlabPipelineVarRestrictionHint},
+			notWant: []string{"allow_insecure_pipeline_variables", "(unset)"},
+		},
+		"role unreported with opt-in": {
+			role:    "",
+			optIn:   true,
+			want:    []string{"GitLab did not report ci_pipeline_variables_minimum_override_role", "allow_insecure_pipeline_variables is set, but it " + optInDetail, gitlabPipelineVarRestrictionHint},
+			notWant: []string{"the manifest does not set", "(unset)"},
+		},
+		"weaker role without opt-in": {
+			role:    forge.PipelineVarOverrideDeveloper,
+			want:    []string{`ci_pipeline_variables_minimum_override_role is "developer", not no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables`, gitlabPipelineVarRestrictionHint},
+			notWant: []string{optInDetail},
+		},
+		"weaker role with opt-in": {
+			role:     forge.PipelineVarOverrideDeveloper,
+			optIn:    true,
+			accepted: true,
+		},
+		"no_one_allowed": {
+			role:     forge.PipelineVarOverrideNoOneAllowed,
+			accepted: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(GitLabPipelineVarRestrictionEnv, tc.env)
+			ctx := context.Background()
+			if tc.optIn {
+				ctx = optInCtx(trigOwner + "/" + trigRepo)
+			}
+			e := newTrigEnv()
+			seedTypedScheduleTemplates(t, e)
+			e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo] = tc.role
+			if tc.readErr != nil {
+				e.state.Errors["GetPipelineVariablesMinimumOverrideRole"] = tc.readErr
+			}
+
+			deliveryErr := requireGitLabRestrictionBeforeDelivery(ctx, e.state, trigOwner, trigRepo)
+			deferral := GitLabScheduleReactivationDeferral(ctx, e.state, trigOwner, trigRepo)
+			if tc.accepted {
+				require.NoError(t, deliveryErr)
+				assert.NotContains(t, deferral, "ci_pipeline_variables_minimum_override_role")
+				assert.NotContains(t, deferral, "override restriction")
+				return
+			}
+			require.Error(t, deliveryErr)
+			require.NotEmpty(t, deferral)
+			for _, want := range tc.want {
+				assert.Contains(t, deliveryErr.Error(), want)
+				assert.Contains(t, deferral, want)
+			}
+			for _, notWant := range tc.notWant {
+				assert.NotContains(t, deliveryErr.Error(), notWant)
+				assert.NotContains(t, deferral, notWant)
+			}
+			if tc.readErr != nil {
+				assert.ErrorIs(t, deliveryErr, tc.readErr, "the redacted error still unwraps to the cause")
+			}
+			assert.Equal(t, tc.role, e.state.PipelineVarOverrideRoles[trigOwner+"/"+trigRepo], "diagnostics never change the setting")
+		})
+	}
 }
 
 // The agent child pipeline includes the agent template, not the dispatcher

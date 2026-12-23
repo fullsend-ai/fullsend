@@ -94,7 +94,7 @@ func givenRepositoryRuntime(w *world.World, name string) error {
 		return fmt.Errorf("runtime %q is not one of %s", name, strings.Join(config.ValidRuntimes(), ", "))
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfg, err := readPerRepoConfig(w, cfgPath)
+	cfg, err := readPerRepoConfig(context.Background(), w, cfgPath)
 	if err != nil {
 		return err
 	}
@@ -177,9 +177,12 @@ func givenRuntimeAgent(w *world.World, name, doc string) error {
 }
 
 // readPerRepoConfig loads the enrolled repo's config.yaml as the per-repo
-// writer (the generic ConfigWriter has no runtime accessors).
-func readPerRepoConfig(w *world.World, cfgPath string) (config.PerRepoConfigWriter, error) {
-	cfgData, err := w.SCM.GetFileContent(context.Background(), w.Org, w.RepoName, cfgPath)
+// writer (the generic ConfigWriter has no runtime accessors). The read
+// runs on ctx: cleanup passes its own bounded context so a hung forge
+// read is cut at the cleanup ceiling instead of holding the After
+// hook, while step-time callers pass context.Background().
+func readPerRepoConfig(ctx context.Context, w *world.World, cfgPath string) (config.PerRepoConfigWriter, error) {
+	cfgData, err := w.SCM.GetFileContent(ctx, w.Org, w.RepoName, cfgPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
@@ -225,7 +228,7 @@ func givenRepositoryAgentSettings(w *world.World, doc string) error {
 		}
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfg, err := readPerRepoConfig(w, cfgPath)
+	cfg, err := readPerRepoConfig(context.Background(), w, cfgPath)
 	if err != nil {
 		return err
 	}
@@ -279,13 +282,16 @@ func setAgentTrigger(agents []config.AgentEntry, name, trigger string) {
 }
 
 // RestoreRuntime puts the install-time runtime back. Exported so
-// CleanupScenario can call it during scenario teardown.
+// CleanupScenario can call it during scenario teardown. Its
+// preparatory config read runs on ctx — cleanup's own bounded
+// context — so a hung forge read is cut at the cleanup ceiling
+// instead of holding the After hook.
 func RestoreRuntime(ctx context.Context, w *world.World) error {
 	if w.Org == "" || w.RepoName == "" {
 		return fmt.Errorf("no repo configured; call 'Given the enrolled test repository' before runtime operations")
 	}
 	cfgPath := filepath.Join(".fullsend", "config.yaml")
-	cfg, err := readPerRepoConfig(w, cfgPath)
+	cfg, err := readPerRepoConfig(ctx, w, cfgPath)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ package jiramock
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,6 +33,24 @@ type State struct {
 	nextID     int
 	roleGroups map[string]string   // role name → group ID, for roles backed by a group actor (in addition to the canned "Developers" direct-user role)
 	userGroups map[string][]string // accountID → group IDs, backing GET /user/groups
+	editClock  func() time.Time    // when a label edit sent to the API is recorded
+}
+
+// testChanger is the author of the label changes tests make through State.
+var testChanger = jira.User{
+	AccountID:   "changer-001",
+	DisplayName: "Test Changer",
+	AccountType: "atlassian",
+	Active:      true,
+}
+
+// apiUser is the account /myself reports, and so the author of the label
+// edits sent to the API.
+var apiUser = jira.User{
+	AccountID:   "bot-001",
+	DisplayName: "Fullsend Bot",
+	AccountType: "app",
+	Active:      true,
 }
 
 // jiraTimeLayout is the timestamp format Jira Cloud serves.
@@ -46,7 +65,8 @@ var updatedOrderRe = regexp.MustCompile(`(?i)^order\s+by\s+updated(?:\s+(asc|des
 // starts equal to created; the activity helpers move it forward as Jira
 // does, while entity property calls leave it alone. An issue without
 // labels is served with an empty list, as Jira Cloud was observed serving it
-// (checked 2026-11-01).
+// (checked 2026-11-01). The issue reports the project its key names, as
+// Jira reports an issue's project.
 func (s *State) AddIssue(key string, labels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,12 +78,14 @@ func (s *State) AddIssue(key string, labels []string) {
 	s.nextID++
 	id := strconv.Itoa(s.nextID + 10000)
 	created := time.Now().Add(-1 * time.Hour).Format(jiraTimeLayout)
+	project, _, _ := strings.Cut(key, "-")
 
 	s.issues[key] = &jira.Issue{
 		ID:  id,
 		Key: key,
 		Fields: jira.IssueFields{
 			Summary: "Test issue " + key,
+			Project: &jira.ProjectRef{Key: project},
 			Status: jira.Status{
 				Name:           "Open",
 				StatusCategory: jira.StatusCategory{Key: "new"},
@@ -203,32 +225,62 @@ func (s *State) AddLabelChangeAt(issueKey, label string, at time.Time) {
 		return
 	}
 
-	// Build from/to strings from current labels.
-	fromLabels := strings.Join(issue.Fields.Labels, " ")
-	issue.Fields.Labels = append(issue.Fields.Labels, label)
-	toLabels := strings.Join(issue.Fields.Labels, " ")
+	s.recordLabels(issue, append(issue.Fields.Labels, label), testChanger, at)
+}
 
-	id := strconv.Itoa(len(s.changelog[issueKey]) + 1)
-	now := at.Format(jiraTimeLayout)
+// RemoveLabelChange appends a changelog entry representing a label removal
+// and updates the issue's label list.
+func (s *State) RemoveLabelChange(issueKey, label string) {
+	s.RemoveLabelChangeAt(issueKey, label, time.Now())
+}
+
+// RemoveLabelChangeAt is RemoveLabelChange with an explicit changelog time.
+// It records nothing when the issue does not carry label.
+func (s *State) RemoveLabelChangeAt(issueKey, label string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	issue, ok := s.issues[issueKey]
+	if !ok || !slices.Contains(issue.Fields.Labels, label) {
+		return
+	}
+
+	s.recordLabels(issue, withoutLabel(issue.Fields.Labels, label), testChanger, at)
+}
+
+// SetEditClock replaces time.Now as the time source for label edits sent to
+// the API, for tests that place their activity in the past. now is called
+// once per edit that changes the issue, on the goroutine that serves the
+// request and before the client gets the answer. The state is locked during
+// the call, so calls never overlap and now must not call State methods.
+func (s *State) SetEditClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.editClock = now
+}
+
+// recordLabels replaces the issue's labels and appends the changelog entry
+// Jira writes for the change. The caller holds s.mu.
+func (s *State) recordLabels(issue *jira.Issue, labels []string, author jira.User, at time.Time) {
 	touch(issue, at)
-
-	s.changelog[issueKey] = append(s.changelog[issueKey], jira.ChangelogEntry{
-		ID: id,
-		Author: jira.User{
-			AccountID:   "changer-001",
-			DisplayName: "Test Changer",
-			AccountType: "atlassian",
-			Active:      true,
-		},
-		Created: now,
+	s.changelog[issue.Key] = append(s.changelog[issue.Key], jira.ChangelogEntry{
+		ID:      strconv.Itoa(len(s.changelog[issue.Key]) + 1),
+		Author:  author,
+		Created: at.Format(jiraTimeLayout),
 		Items: []jira.ChangeItem{
 			{
 				Field:      "labels",
-				FromString: fromLabels,
-				ToString:   toLabels,
+				FromString: strings.Join(issue.Fields.Labels, " "),
+				ToString:   strings.Join(labels, " "),
 			},
 		},
 	})
+	issue.Fields.Labels = labels
+}
+
+// withoutLabel returns a copy of labels without label.
+func withoutLabel(labels []string, label string) []string {
+	return slices.DeleteFunc(slices.Clone(labels), func(l string) bool { return l == label })
 }
 
 // touch moves the issue's updated value forward to at, never back. The
@@ -248,6 +300,7 @@ func NewServer() (*httptest.Server, *State) {
 		comments:   make(map[string][]jira.Comment),
 		changelog:  make(map[string][]jira.ChangelogEntry),
 		properties: make(map[string]map[string]json.RawMessage),
+		editClock:  time.Now,
 	}
 
 	mux := http.NewServeMux()
@@ -346,12 +399,7 @@ func handleSearch(w http.ResponseWriter, r *http.Request, s *State) {
 }
 
 func handleMyself(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, jira.User{
-		AccountID:   "bot-001",
-		DisplayName: "Fullsend Bot",
-		AccountType: "app",
-		Active:      true,
-	})
+	writeJSON(w, http.StatusOK, apiUser)
 }
 
 func handleAPIRoute(w http.ResponseWriter, r *http.Request, s *State, path string) {
@@ -482,7 +530,14 @@ func handleIssueRoute(w http.ResponseWriter, r *http.Request, s *State, parts []
 	issueKey := parts[1]
 
 	if len(parts) == 2 {
-		handleGetIssue(w, s, issueKey)
+		switch r.Method {
+		case http.MethodGet:
+			handleGetIssue(w, s, issueKey)
+		case http.MethodPut:
+			handleEditIssue(w, r, s, issueKey)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
 		return
 	}
 
@@ -515,12 +570,63 @@ func handleGetIssue(w http.ResponseWriter, s *State, key string) {
 	s.mu.Unlock()
 
 	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"errorMessages": []string{"Issue does not exist"},
-		})
+		writeIssueNotFound(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, issue)
+}
+
+// handleEditIssue applies the add and remove operations of update.labels,
+// which AddIssueLabel and RemoveIssueLabel send. Like Jira, it writes one
+// changelog entry per request and none when the labels stay the same. Any
+// other edit gets a 400, so a test cannot pass on an edit the mock ignored.
+func handleEditIssue(w http.ResponseWriter, r *http.Request, s *State, key string) {
+	type labelOp struct {
+		Add    string `json:"add"`
+		Remove string `json:"remove"`
+	}
+	var req struct {
+		Update struct {
+			Labels []labelOp `json:"labels"`
+		} `json:"update"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, "jiramock applies only update.labels add and remove: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Update.Labels) == 0 || slices.Contains(req.Update.Labels, labelOp{}) || !errors.Is(dec.Decode(new(any)), io.EOF) {
+		http.Error(w, "jiramock needs update.labels operations that each add or remove a label, and nothing after them", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	issue, ok := s.issues[key]
+	if !ok {
+		writeIssueNotFound(w)
+		return
+	}
+	labels := slices.Clone(issue.Fields.Labels)
+	for _, op := range req.Update.Labels {
+		if op.Remove != "" {
+			labels = withoutLabel(labels, op.Remove)
+		}
+		if op.Add != "" && !slices.Contains(labels, op.Add) {
+			labels = append(labels, op.Add)
+		}
+	}
+	if !slices.Equal(labels, issue.Fields.Labels) {
+		s.recordLabels(issue, labels, apiUser, s.editClock())
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeIssueNotFound(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"errorMessages": []string{"Issue does not exist"},
+	})
 }
 
 func handleComments(w http.ResponseWriter, s *State, issueKey string) {

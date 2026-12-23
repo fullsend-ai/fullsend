@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -20,6 +23,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
@@ -200,7 +204,7 @@ type fakeEventPipelineDispatcher struct {
 	err   error
 }
 
-func (f *fakeEventPipelineDispatcher) DispatchJiraEvent(_ context.Context, stage string, event *normevent.Event) error {
+func (f *fakeEventPipelineDispatcher) DispatchJiraEvent(_ context.Context, _ time.Time, stage string, event *normevent.Event) error {
 	f.stage = stage
 	f.event = event
 	return f.err
@@ -227,6 +231,125 @@ func TestGitLabDispatcher_ForwardsNormalizedEvent(t *testing.T) {
 	fake.err = errors.New("pipeline rejected")
 	err := d.Dispatch(context.Background(), record)
 	assert.ErrorIs(t, err, fake.err)
+	assert.NotErrorIs(t, err, jirapoll.ErrDiscardRecord)
+}
+
+func TestGitLabDispatcher_MarksBudgetRefusalDiscardable(t *testing.T) {
+	pipeline := &fakeEventPipelineDispatcher{err: dispatch.ErrTransportBudget}
+	var dispatcher jirapoll.RecordDispatcher = GitLabDispatcher{Poller: pipeline}
+	_, preflights := dispatcher.(jirapoll.RecordBudgetChecker)
+	assert.False(t, preflights, "the GitLab transport checks each record when sending")
+
+	err := dispatcher.Dispatch(context.Background(), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
+	assert.ErrorIs(t, err, jirapoll.ErrDiscardRecord)
+}
+
+// creationLimitErr is the error the GitLab client returns for GitLab's
+// pipeline creation limit.
+var creationLimitErr = fmt.Errorf("create pipeline with inputs: %w", &gitlab.APIError{
+	StatusCode: http.StatusBadRequest,
+	Message:    "base: Too many pipelines created in the last minute. Try again later.",
+})
+
+// limitedPipelines is a GitLab that creates at most perWindow pipelines in
+// each window and refuses the rest with the pipeline creation limit. A
+// window of zero never resets.
+type limitedPipelines struct {
+	perWindow int
+	window    time.Duration
+
+	windowStart time.Time
+	inWindow    int
+	created     int
+	refused     int
+	deadlines   []time.Time
+}
+
+func (l *limitedPipelines) DispatchJiraEvent(_ context.Context, deadline time.Time, _ string, _ *normevent.Event) error {
+	l.deadlines = append(l.deadlines, deadline)
+	if l.window > 0 && time.Since(l.windowStart) >= l.window {
+		l.windowStart, l.inWindow = time.Now(), 0
+	}
+	if l.inWindow >= l.perWindow {
+		l.refused++
+		return creationLimitErr
+	}
+	l.inWindow++
+	l.created++
+	return nil
+}
+
+// An issue with more records than GitLab's pipeline creation limit allows
+// in one window finishes in one cycle: the record refused by the limit is
+// tried again after the window resets, and every record's pipeline is
+// created exactly once.
+func TestGitLabDispatcher_WaitsOutPipelineCreationLimit(t *testing.T) {
+	record := dispatchRecord(t, "triage")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		pipelines := &limitedPipelines{perWindow: 25, window: time.Minute, windowStart: start}
+		d := GitLabDispatcher{Poller: pipelines}
+		deadline := start.Add(2 * time.Minute)
+		for i := range 30 {
+			require.NoError(t, d.DispatchBy(t.Context(), deadline, record), "record %d", i+1)
+		}
+		assert.Equal(t, time.Minute, time.Since(start), "one retry wait")
+		assert.Equal(t, 30, pipelines.created, "pipelines created")
+		assert.Equal(t, 1, pipelines.refused, "creates refused by the limit: record 26, once")
+		for i, got := range pipelines.deadlines {
+			assert.True(t, got.Equal(deadline), "create %d had deadline %s, want %s", i+1, got, deadline)
+		}
+	})
+}
+
+// When GitLab's pipeline creation limit would not reset before the
+// deadline, or there is no deadline, the dispatcher stops the cycle's
+// dispatching at once instead of waiting.
+func TestGitLabDispatcher_CreationLimitStopsWithoutTimeToWait(t *testing.T) {
+	record := dispatchRecord(t, "triage")
+	for name, call := range map[string]func(GitLabDispatcher) error{
+		"deadline before the wait ends": func(d GitLabDispatcher) error {
+			return d.DispatchBy(context.Background(), time.Now().Add(time.Second), record)
+		},
+		"no deadline": func(d GitLabDispatcher) error {
+			return d.Dispatch(context.Background(), record)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pipelines := &limitedPipelines{perWindow: 0}
+			start := time.Now()
+			err := call(GitLabDispatcher{Poller: pipelines})
+			assert.ErrorIs(t, err, jirapoll.ErrStopDispatch)
+			assert.True(t, gitlab.IsPipelineCreationLimit(err), "the GitLab error stays in the chain: %v", err)
+			assert.Contains(t, err.Error(), "would not reset before the dispatch deadline")
+			assert.Equal(t, 1, pipelines.refused, "creates sent")
+			assert.Less(t, time.Since(start), 5*time.Second, "the dispatcher waited")
+		})
+	}
+}
+
+// A caller that cancels while the dispatcher waits out the creation limit
+// ends the wait, and dispatching stops.
+func TestGitLabDispatcher_CreationLimitWaitEndsWithTheCaller(t *testing.T) {
+	pipelines := &limitedPipelines{perWindow: 0}
+	d := GitLabDispatcher{Poller: pipelines, CreationLimitWait: time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := d.DispatchBy(ctx, time.Now().Add(time.Hour), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, jirapoll.ErrStopDispatch)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, 1, pipelines.refused, "creates sent")
+}
+
+// A 400 that is not the pipeline creation limit fails only its record:
+// the dispatcher neither waits nor stops the cycle.
+func TestGitLabDispatcher_OtherValidationErrorFailsTheRecord(t *testing.T) {
+	rejected := &gitlab.APIError{StatusCode: http.StatusBadRequest, Message: "Reference not found"}
+	pipelines := &fakeEventPipelineDispatcher{err: rejected}
+	err := GitLabDispatcher{Poller: pipelines}.DispatchBy(context.Background(), time.Now().Add(time.Hour), dispatchRecord(t, "triage"))
+	assert.ErrorIs(t, err, rejected)
+	assert.NotErrorIs(t, err, jirapoll.ErrStopDispatch)
 }
 
 func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
@@ -249,6 +372,80 @@ func TestGitLabDispatcher_RejectsBadPayloads(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 			assert.Nil(t, fake.event, "no pipeline dispatch for an invalid payload")
+		})
+	}
+}
+
+// TestMatcher_RefusedAgents pins which label adds are refused requests
+// (ADR 0096): a person's Jira label add that matches an agent the person
+// may not start. A label no trigger matches, a removed label, a bot's
+// label, a failed role lookup, the labels-by-edit-permission policy, an
+// empty candidate list (the kill switch) and other forges refuse nothing.
+// Match skips an agent whose trigger fails to evaluate, so a failed trigger
+// of an agent the person may start leaves the refusal unproven, while one
+// of an agent they may not start changes nothing.
+func TestMatcher_RefusedAgents(t *testing.T) {
+	// The trigger does not check the label's action, so the removed-label
+	// row shows that RefusedAgents does.
+	codeTrigger := `event.transition.kind == "label_changed" && event.transition.label.name == "ready-to-code"`
+	candidates := []harnessdispatch.TriggeredHarness{
+		{Name: "triage", Harness: &harness.Harness{Role: "triage", Trigger: `event.transition.kind == "opened"`}},
+		{Name: "code", Harness: &harness.Harness{Role: "coder", Trigger: codeTrigger}},
+	}
+	// state.issue_type is optional, and the event has none, so this
+	// trigger fails to evaluate.
+	failing := `event.transition.label.name == "ready-to-code" && event.state.issue_type.name == "Story"`
+	withFailing := func(role string) []harnessdispatch.TriggeredHarness {
+		return append([]harnessdispatch.TriggeredHarness{{Name: "custom", Harness: &harness.Harness{Role: role, Trigger: failing}}}, candidates...)
+	}
+	verified, notVerified := true, false
+	tests := []struct {
+		name    string
+		role    normevent.ActorRole
+		edit    func(*normevent.Event)
+		auth    harnessdispatch.AuthOptions
+		noCand  bool
+		cands   []harnessdispatch.TriggeredHarness
+		want    []string
+		wantErr string
+	}{
+		{name: "below the matching agent's threshold", role: normevent.RoleTriage, want: []string{"code"}},
+		{name: "below every threshold", role: normevent.RoleRead, want: []string{"code"}},
+		{name: "may start the matching agent", role: normevent.RoleWrite},
+		{name: "label no trigger matches", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition.Label.Name = "bug" }},
+		{name: "label removed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition.Label.Action = "removed" }},
+		{name: "not a label change", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Transition = normevent.Transition{Kind: normevent.TransitionOpened} }},
+		{name: "bot", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.Kind = normevent.ActorBot }},
+		{name: "verified role below threshold", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &verified }, want: []string{"code"}},
+		{name: "role lookup failed", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Actor.RoleVerified = &notVerified }},
+		{name: "labels by edit permission", role: normevent.RoleNone, auth: harnessdispatch.AuthOptions{JiraLabelsByEditPermission: true}},
+		{name: "kill switch", role: normevent.RoleRead, noCand: true},
+		{name: "GitLab", role: normevent.RoleRead, edit: func(e *normevent.Event) { e.Source.System = normevent.SystemGitLab }},
+		{name: "trigger fails for an agent the actor may start", role: normevent.RoleTriage, cands: withFailing("triage"), wantErr: `agent "custom", which the actor may start, failed to evaluate`},
+		{name: "trigger fails for an agent the actor may not start", role: normevent.RoleTriage, cands: withFailing("coder"), want: []string{"code"}},
+		{name: "trigger fails and nothing else matches", role: normevent.RoleTriage, cands: withFailing("triage")[:1]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := jiraLabelAddedEvent(t, "ready-to-code", tt.role)
+			if tt.edit != nil {
+				tt.edit(ev)
+			}
+			m := &Matcher{Candidates: candidates, Auth: tt.auth}
+			if tt.noCand {
+				m.Candidates = nil
+			}
+			if tt.cands != nil {
+				m.Candidates = tt.cands
+			}
+			got, err := m.RefusedAgents(ev)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -297,7 +494,7 @@ func TestGitHubDispatcher_SendsSignedRecord(t *testing.T) {
 
 	// The signature verifies until RecordValidity after the send, to the
 	// second, and no longer.
-	assert.Equal(t, 25*time.Hour, RecordValidity, "docs/cli/README.md states this window")
+	assert.Equal(t, 25*time.Hour, RecordValidity, "docs/cli/poll.md states this window")
 	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], before.Add(RecordValidity-time.Second))
 	assert.NoError(t, err, "the signature verifies until RecordValidity after the send")
 	_, err = VerifyRecord("s3cret", "acme/widgets", fake.inputs[RecordInput], fake.inputs[SignatureInput], after.Add(RecordValidity+time.Second))
@@ -308,38 +505,42 @@ func TestGitHubDispatcher_SendsSignedRecord(t *testing.T) {
 // a record whose inputs take exactly GitHub's limit is sent, and one byte
 // more is refused with dispatch.ErrTransportBudget before any call.
 func TestGitHubDispatcher_InputBudgetBoundary(t *testing.T) {
-	padded := func(n int) jirapoll.DispatchRecord {
-		return jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("x", n), EventPayload: json.RawMessage(`{}`)}
+	padded := func(padding string) jirapoll.DispatchRecord {
+		return jirapoll.DispatchRecord{Agent: "triage", StatusNumber: padding, EventPayload: json.RawMessage(`{}`)}
 	}
-	size := func(r jirapoll.DispatchRecord) int {
+	encode := func(r jirapoll.DispatchRecord) []byte {
 		raw, err := json.Marshal(r)
 		require.NoError(t, err)
 		encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now().Add(RecordValidity), raw)})
 		require.NoError(t, err)
-		return len(encoded)
+		return encoded
 	}
-	n := maxDispatchInputs - size(padded(0))
-	require.Equal(t, maxDispatchInputs, size(padded(n)))
+	n := maxDispatchInputs - len(encode(padded("")))
+	for name, char := range map[string]string{"ASCII": "x", "multibyte": "é"} {
+		t.Run(name, func(t *testing.T) {
+			padding := strings.Repeat(char, n/len(char)) + strings.Repeat("x", n%len(char))
+			fits, over := padded(padding), padded(padding+"x")
+			require.Len(t, encode(fits), maxDispatchInputs)
+			encoded := encode(over)
+			require.Len(t, encoded, maxDispatchInputs+1)
+			if len(char) > 1 {
+				assert.Less(t, utf8.RuneCount(encoded), maxDispatchInputs)
+			}
 
-	fake := &fakeWorkflowDispatcher{}
-	require.NoError(t, githubDispatcher(fake).Dispatch(context.Background(), padded(n)))
-	assert.Equal(t, 1, fake.calls)
+			fake := &fakeWorkflowDispatcher{}
+			d := githubDispatcher(fake)
+			require.NoError(t, d.CheckRecordBudget(fits))
+			err := d.CheckRecordBudget(over)
+			require.ErrorIs(t, err, dispatch.ErrTransportBudget)
+			assert.ErrorContains(t, err, "65536 bytes")
+			assert.Zero(t, fake.calls, "checking the budget makes no calls")
 
-	err := githubDispatcher(fake).Dispatch(context.Background(), padded(n+1))
-	assert.ErrorIs(t, err, dispatch.ErrTransportBudget)
-	assert.Equal(t, 1, fake.calls, "a refused record makes no call")
-
-	// The budget counts bytes: a record of two-byte characters is refused
-	// with far fewer than 65,535 characters in its inputs.
-	wide := jirapoll.DispatchRecord{Agent: "triage", StatusNumber: strings.Repeat("é", 33000), EventPayload: json.RawMessage(`{}`)}
-	raw, err := json.Marshal(wide)
-	require.NoError(t, err)
-	encoded, err := json.Marshal(map[string]string{RecordInput: string(raw), SignatureInput: SignRecord("s3cret", "acme/widgets", time.Now(), raw)})
-	require.NoError(t, err)
-	require.Less(t, utf8.RuneCount(encoded), maxDispatchInputs)
-	require.Greater(t, len(encoded), maxDispatchInputs)
-	assert.ErrorIs(t, githubDispatcher(fake).Dispatch(context.Background(), wide), dispatch.ErrTransportBudget)
-	assert.Equal(t, 1, fake.calls)
+			require.NoError(t, d.Dispatch(context.Background(), fits))
+			assert.Equal(t, 1, fake.calls)
+			assert.ErrorIs(t, d.Dispatch(context.Background(), over), dispatch.ErrTransportBudget)
+			assert.Equal(t, 1, fake.calls, "a refused record makes no call")
+		})
+	}
 }
 
 func TestGitHubDispatcher_StopsOnRateLimitAndDeadline(t *testing.T) {
@@ -358,9 +559,8 @@ func TestGitHubDispatcher_StopsOnRateLimitAndDeadline(t *testing.T) {
 		"rate limit":      {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusTooManyRequests, Message: "slow down"}, stop: true, calls: 1},
 		"deadline passed": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), stop: true},
 		"cycle cancelled": {ctx: cancelled, stop: true},
-		// The deadline comes first: past it, an oversized record stops the
-		// cycle, which holds its issue, rather than being refused, which
-		// would let the issue's lastCheck advance.
+		// The deadline comes first: past it, even an oversized record
+		// stops sending for the cycle.
 		"deadline passed, oversized": {ctx: context.Background(), deadline: time.Now().Add(-time.Second), record: &oversized, stop: true},
 		"workflow missing":           {ctx: context.Background(), err: &gh.APIError{StatusCode: http.StatusNotFound, Message: "Not Found"}, calls: 1},
 	} {
@@ -506,4 +706,37 @@ func TestVerifyRecord(t *testing.T) {
 	notJSON := "{"
 	_, err = VerifyRecord("s3cret", "acme/widgets", notJSON, SignRecord("s3cret", "acme/widgets", expires, []byte(notJSON)), before)
 	assert.ErrorContains(t, err, "parse signed record")
+}
+
+// TestDocsStateTheLimits checks that the relevant sections state the
+// implementation's limits without imposing a particular sentence.
+func TestDocsStateTheLimits(t *testing.T) {
+	require.Zero(t, RecordValidity%time.Hour, "the documents state RecordValidity in whole hours")
+	bytes := fmt.Sprintf("%d,%03d", maxDispatchInputs/1000, maxDispatchInputs%1000)
+	hours := fmt.Sprint(int(RecordValidity / time.Hour))
+	byteLimit := regexp.MustCompile(`\b` + regexp.QuoteMeta(bytes) + `\s+bytes\b`)
+	validity := regexp.MustCompile(`\b` + regexp.QuoteMeta(hours) + `\s+hours\b`)
+	nextSection := regexp.MustCompile(`(?m)^#{1,2} `)
+	cli := filepath.Join("..", "..", "docs", "cli", "poll.md")
+	guide := filepath.Join("..", "..", "docs", "guides", "user", "jira-integration.md")
+	for _, tc := range []struct {
+		doc, heading string
+		limit        *regexp.Regexp
+		count        int
+	}{
+		{cli, "### Direct Jira polling", byteLimit, 1},
+		{cli, "### Direct Jira polling", validity, 1},
+		{guide, "## Poll coordination", byteLimit, 1},
+		{guide, "## Scheduled workflow", validity, 2},
+		{guide, "## Upgrading the Jira poller", validity, 1},
+	} {
+		raw, err := os.ReadFile(tc.doc)
+		require.NoError(t, err)
+		_, section, found := strings.Cut(string(raw), "\n"+tc.heading+"\n")
+		require.True(t, found, "%s has no section %q", tc.doc, tc.heading)
+		if end := nextSection.FindStringIndex(section); end != nil {
+			section = section[:end[0]]
+		}
+		assert.Len(t, tc.limit.FindAllString(section, -1), tc.count, "%s %q should state %s", tc.doc, tc.heading, tc.limit)
+	}
 }

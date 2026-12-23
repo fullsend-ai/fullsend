@@ -553,7 +553,7 @@ var unsafeTriggerProjects = map[string]struct {
 	},
 	"other protected branch": {
 		apply:  func(f *handoffFake) { f.c.ProtectedBranches[handoffOwner+"/"+handoffRepo+"/release"] = true },
-		reason: "protected-branch rules other than the default branch",
+		reason: `protected branch "release"`,
 	},
 	"protected tag": {
 		apply:  func(f *handoffFake) { f.c.ProtectedTags[handoffOwner+"/"+handoffRepo+"/v*"] = true },

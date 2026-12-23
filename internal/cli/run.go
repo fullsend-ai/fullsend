@@ -208,6 +208,13 @@ type resolveFlags struct {
 	maxResources int
 	treeFetcher  gitfetch.TreeFetchFunc // injected by tests; nil means use default
 	gitToken     string                 // injected by tests; empty means resolve from env
+
+	// checkDefaultBranchKillSwitch also reads kill_switch at the head of
+	// the default branch of GITHUB_REPOSITORY (#10393).
+	checkDefaultBranchKillSwitch bool
+	// defaultBranchClient builds the client for that read; injected by
+	// tests, nil means newConfiguredHostGitHubClient.
+	defaultBranchClient func(token string) forge.Client
 }
 
 // statusOpts holds the optional status notification parameters for a run.
@@ -506,6 +513,8 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVar(&forgeFlag, "forge", "", `forge platform to use (e.g. "github", "gitlab", "forgejo"); auto-detected from CI env vars when omitted`)
 	cmd.Flags().StringVar(&eventFile, "event-file", "", "path to a normalized event JSON file for CEL overlay resolution (ADR 0088)")
 	cmd.Flags().BoolVar(&rFlags.offline, "offline", false, "reject network fetches; only use cached remote resources")
+	cmd.Flags().BoolVar(&rFlags.checkDefaultBranchKillSwitch, "check-default-branch-kill-switch", false, "GitHub only: also stop when kill_switch is on in .fullsend/ at the head of the default branch of $GITHUB_REPOSITORY, or when it cannot be read there")
+	cmd.MarkFlagsMutuallyExclusive("offline", "check-default-branch-kill-switch")
 	cmd.Flags().IntVar(&rFlags.maxDepth, "max-depth", resolve.DefaultMaxDepth, "maximum dependency depth for transitive resolution (0 disables)")
 	cmd.Flags().IntVar(&rFlags.maxResources, "max-resources", resolve.DefaultMaxResources, "maximum total remote resources per harness")
 	cmd.Flags().StringVar(&sOpts.runURL, "run-url", "", "URL of the CI/CD run for status comments")
@@ -714,6 +723,36 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 			return rcErr
 		}
 		killSwitch = rc.perRepo != nil && rc.perRepo.IsKillSwitchActive()
+	}
+	// A switch merged after a job was queued is not in its checkout, so a
+	// shipped GitHub agent job also reads the default branch (#10393). A
+	// read that fails stops the run too, reported apart from a switch that
+	// is on.
+	if !killSwitch && rFlags.checkDefaultBranchKillSwitch {
+		if forgePlatform != repos.ForgeGitHub {
+			return fmt.Errorf("--check-default-branch-kill-switch reads the default branch through the GitHub API; this run's forge is %q", forgePlatform)
+		}
+		newClient := rFlags.defaultBranchClient
+		if newClient == nil {
+			newClient = func(token string) forge.Client { return newConfiguredHostGitHubClient(token) }
+		}
+		active, readErr := readDefaultBranchKillSwitch(ctx, composeGitToken, newClient)
+		if readErr != nil {
+			printer.StepFail("Could not read the kill switch from the default branch")
+			// A run cancelled during the read did not fail to read the
+			// switch, so it posts no failure comment.
+			if ctx.Err() == nil {
+				// The detail lands on the issue or PR, where Actions log
+				// masking does not apply, so it gets the same redaction as
+				// a config load failure. Best effort: the native bundle
+				// only feeds redaction here.
+				failureSecrets, _ := nativeBundle.parse()
+				detail := redactFeedback(readErr.Error(), failureSecrets)
+				reportRunStoppedEarly(ctx, agentName, absFullsendDir, forgePlatform, sOpts, detail, "Kill switch read failure", printer)
+			}
+			return readErr
+		}
+		killSwitch = active
 	}
 	if killSwitch {
 		printer.StepFail("Kill switch is active — all agent dispatch halted")
@@ -2891,7 +2930,14 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		}
 	}
 
+	// sandboxReplacements counts the sandboxes replaced after a GitHub API
+	// pre-flight DNS failure (step 9b-2). Each replacement jumps back to
+	// bootstrapSandbox, so steps 7 to 9b-2 run again on the new sandbox.
+	// Nothing in those steps registers a defer.
+	sandboxReplacements := 0
+
 	// 7. Bootstrap sandbox.
+bootstrapSandbox:
 	bootstrapStart := time.Now()
 	printer.StepStart("Bootstrapping sandbox")
 	// Resolve the forge egress entry for the sandbox SSRF allowlist.
@@ -3137,9 +3183,23 @@ func runAgent(ctx context.Context, agentName, fullsendDir, outputBase, targetRep
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
 		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
+		if shouldReplaceSandboxAfterPreflight(connectErr, sandboxReplacements, keepSandbox) {
+			// A DNS fault can last as long as the sandbox does. Replace it
+			// and repeat the setup from step 7 (#10474). The credential
+			// egress checks after step 4a still hold for the replacement
+			// (see newRunSandboxReplacement).
+			sandboxReplacements++
+			r := newRunSandboxReplacement(ctx, sandboxName, allProviderNames, h.Image, h.Policy, readyTimeout,
+				openAIHandles, gatewayHandles, jiraHandles, printer)
+			if err := replaceRunSandbox(sandboxName, runDir, sandboxReplacements, r, printer); err != nil {
+				printer.StepFail("Failed to replace the sandbox")
+				return preflightReplacementFailure(connectErr, sandboxReplacements, err)
+			}
+			goto bootstrapSandbox
+		}
 		if connectErr != nil {
 			printer.StepFail("GitHub API unreachable from sandbox")
-			return fmt.Errorf("pre-flight connectivity check: %w", connectErr)
+			return preflightGitHubFailure(connectErr, sandboxReplacements)
 		}
 		if result.Skipped {
 			printer.StepInfo("GitHub API check skipped: " + result.SkipReason)
@@ -7720,12 +7780,14 @@ func injectClaudeMDPointer(sandboxName, remoteRepositoryDir string, printer *ui.
 
 // doInjectClaudeMDPointer is the testable core of injectClaudeMDPointer.
 func doInjectClaudeMDPointer(sandboxName, remoteRepositoryDir string, printer *ui.Printer, execFn sandboxExecFunc) {
-	writeCmd := fmt.Sprintf("printf '%%s' %q > %s/CLAUDE.md", claudeMDPointerContent, remoteRepositoryDir)
+	// Single-quote the content so the shell passes its bytes through
+	// unchanged; %q would emit the trailing newline as a literal "\n".
+	writeCmd := fmt.Sprintf("printf '%%s' %s > %s", shellQuote(claudeMDPointerContent), shellQuote(remoteRepositoryDir+"/CLAUDE.md"))
 	if _, _, _, err := execFn(sandboxName, writeCmd, 5*time.Second); err != nil {
 		printer.StepWarn("Could not inject CLAUDE.md: " + err.Error())
 		return
 	}
-	excludeCmd := fmt.Sprintf("echo 'CLAUDE.md' >> %s/.git/info/exclude", remoteRepositoryDir)
+	excludeCmd := fmt.Sprintf("echo 'CLAUDE.md' >> %s", shellQuote(remoteRepositoryDir+"/.git/info/exclude"))
 	if _, _, _, err := execFn(sandboxName, excludeCmd, 5*time.Second); err != nil {
 		printer.StepWarn("Could not add CLAUDE.md to git exclude: " + err.Error())
 	}
@@ -9439,8 +9501,9 @@ func withAgentsRepoHostAllowed(policy fetch.FetchPolicy, forgeClient forge.Clien
 
 // rawFileContentReader is implemented by forge clients that can read a
 // file in full through the contents API's raw media type
-// (gh.LiveClient.GetRawFileContentAtRef). It is kept local to the
-// agents-repo host path rather than added to forge.Client.
+// (gh.LiveClient.GetRawFileContentAtRef). It is kept local to this package,
+// for the agents-repo host path and the default-branch kill switch read,
+// rather than added to forge.Client.
 type rawFileContentReader interface {
 	GetRawFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error)
 }

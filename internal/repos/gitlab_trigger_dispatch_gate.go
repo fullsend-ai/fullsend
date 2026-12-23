@@ -317,8 +317,12 @@ func GitLabScheduleReactivationDeferral(ctx context.Context, client forge.Client
 	if !landed {
 		return "compatible agent and poll templates have not landed on the default branch"
 	}
-	if err := requireGitLabRestrictionBeforeDelivery(ctx, client, owner, repo); err != nil {
-		return "the pipeline-variable override restriction is not verified as no_one_allowed, and the manifest does not set allow_insecure_pipeline_variables"
+	refusal, err := gitlabRestrictionDeliveryProblem(ctx, client, owner, repo)
+	if err != nil {
+		return "could not verify the pipeline-variable override restriction: " + err.Error()
+	}
+	if refusal != "" {
+		return refusal
 	}
 	project, err := client.GetRepo(ctx, owner, repo)
 	if err != nil || project == nil || project.DefaultBranch == "" {
@@ -639,6 +643,13 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 		"__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabAgentRunnerTags(manifest)),
 		"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabControlRunnerTags(manifest)),
 	).Replace(string(shipped)))
+	// The installer merges gitlab.control_runner_variables into the control
+	// jobs' variables: block, so compare against the same rendering.
+	renderedVars, err := scaffold.RenderControlRunnerVariables(job.templatePath, string(shipped), gitlabControlRunnerVariables(manifest))
+	if err != nil {
+		return "could not verify the shipped " + job.templatePath + " " + job.label + " contract: " + err.Error()
+	}
+	shipped = []byte(renderedVars)
 	// The installer also renders the runner image tag from fullsend_ref
 	// (#8865). The tag only selects which Fullsend-published runner image
 	// runs the job, and the gate does not know the effective ref, so it

@@ -1054,7 +1054,71 @@ func (op *gitLabTriggerAccountOp) webhookSafetyDeferral(ctx context.Context) (st
 	if branch == "" {
 		branch = op.st.Branch
 	}
-	return gitlabTriggerProjectSafetyProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch)
+	reason, err := gitlabTriggerProjectSafetyProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch)
+	if reason != "" || err != nil {
+		return reason, err
+	}
+	// The account's trigger is project-wide and acts at Developer access, so
+	// another protected branch whose rule may admit the account defers (and,
+	// for a published trigger, contains) as the project invariants do. An
+	// account not created yet has ID 0, which no per-user grant names.
+	who := "the GitLab trigger account"
+	if op.st.AccountID != 0 {
+		who = fmt.Sprintf("the GitLab trigger account (user ID %d)", op.st.AccountID)
+	}
+	reason, err = gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(op.st.AccountID), who)
+	if reason != "" || err != nil {
+		return reason, err
+	}
+	// An interrupted rotation can leave a retired generation's trigger
+	// published, and its bearer acts at Developer access as its own account.
+	// That account is judged against the other protected branches too: a rule
+	// that grants it directly is not caught by the current account's check.
+	// A generation whose trigger revocation is confirmed (not marked published
+	// and no owned trigger left) is no longer a bearer and is skipped, so a
+	// grant that still names it cannot block convergence from retiring it.
+	for _, old := range op.st.Retired {
+		if !old.PublishStarted || old.AccountID == 0 {
+			continue
+		}
+		if !old.TriggerPublished {
+			sub := &gitLabTriggerAccountOp{opts: op.opts, st: old, exists: true, retired: true}
+			live, liveErr := sub.ownedTriggerLive(ctx)
+			if liveErr != nil {
+				return "", liveErr
+			}
+			if !live {
+				continue
+			}
+		}
+		oldWho := fmt.Sprintf("the retired GitLab trigger account (user ID %d)", old.AccountID)
+		reason, err = gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(old.AccountID), oldWho)
+		if reason != "" || err != nil {
+			return reason, err
+		}
+	}
+	return "", nil
+}
+
+// ownedTriggerLive reports whether the generation still has a pipeline trigger
+// that is recorded for it or carries its recorded description and is owned by
+// its account. It distinguishes an unresolved publication (the trigger may
+// have left this process) from a revocation that has been confirmed, since
+// both leave PublishStarted set and TriggerPublished cleared.
+func (op *gitLabTriggerAccountOp) ownedTriggerLive(ctx context.Context) (bool, error) {
+	toks, err := op.opts.API.ListPipelineTriggerTokens(ctx, op.opts.Owner, op.opts.Repo)
+	if err != nil {
+		return false, safeAPIError("listing pipeline trigger tokens", err)
+	}
+	for _, t := range toks {
+		if op.st.TriggerTokenID != 0 && t.ID == op.st.TriggerTokenID {
+			return true, nil
+		}
+		if t.Description == op.st.triggerDescription() && t.OwnerID == int64(op.st.AccountID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // containBySinkState removes the sink and revokes the owned triggers when the
@@ -1346,6 +1410,23 @@ func (op *gitLabTriggerAccountOp) findOwnedAccount(ctx context.Context) (GitLabS
 	return GitLabServiceAccount{}, false, nil
 }
 
+// accountOtherBranchDeferral judges the account's resolved ID against the
+// protected branches other than the target branch. webhookSafetyDeferral runs
+// before the account is known, when the ID is 0 and no direct user grant can
+// match, so this repeats the check once the ID is resolved. Nothing is checked
+// when webhook safety is not enforced or the ID is still unknown.
+func (op *gitLabTriggerAccountOp) accountOtherBranchDeferral(ctx context.Context) (string, error) {
+	if !op.opts.EnforceWebhookSafety || op.st.AccountID == 0 {
+		return "", nil
+	}
+	branch := op.opts.Branch
+	if branch == "" {
+		branch = op.st.Branch
+	}
+	who := fmt.Sprintf("the GitLab trigger account (user ID %d)", op.st.AccountID)
+	return gitlabOtherProtectedBranchProblem(ctx, op.opts.State, op.opts.Owner, op.opts.Repo, branch, int64(op.st.AccountID), who)
+}
+
 func (op *gitLabTriggerAccountOp) ensureAccount(ctx context.Context) error {
 	acct, found, err := op.findOwnedAccount(ctx)
 	if err != nil {
@@ -1354,7 +1435,19 @@ func (op *gitLabTriggerAccountOp) ensureAccount(ctx context.Context) error {
 	if found {
 		if op.st.AccountID == 0 {
 			op.st.AccountID = acct.ID
-			return op.save(ctx)
+			if err := op.save(ctx); err != nil {
+				return err
+			}
+			// A recovered account was not part of the project check that ran
+			// before it was known, so its ID is judged against the other
+			// protected branches before anything is bootstrapped for it.
+			reason, err := op.accountOtherBranchDeferral(ctx)
+			if err != nil {
+				return err
+			}
+			if reason != "" {
+				return &triggerDeferral{reason: reason}
+			}
 		}
 		return nil
 	}
@@ -1753,6 +1846,22 @@ func (op *gitLabTriggerAccountOp) bootstrap(ctx context.Context, keyOK, triggerO
 	}
 	if pending == nil {
 		return nil
+	}
+	// The minted trigger acts as this account at Developer access on every ref,
+	// so the other protected branches are judged against its resolved ID once
+	// more before the value can leave this process. When the check fails or
+	// cannot run, the unpublished trigger is revoked instead of published.
+	if reason, err := op.accountOtherBranchDeferral(ctx); reason != "" || err != nil {
+		cctx, cancel := gitlabCleanupContext(ctx)
+		defer cancel()
+		revokeErr := op.revokeUnpublishedTriggers(cctx)
+		switch {
+		case err != nil:
+			return errors.Join(err, revokeErr)
+		case revokeErr != nil:
+			return fmt.Errorf("%s; revoking the unpublished pipeline trigger token also failed: %w", reason, revokeErr)
+		}
+		return &triggerDeferral{reason: reason}
 	}
 	// Record that the value may leave this process before it is written, and
 	// clear whatever a previous generation left in the sink so the new value

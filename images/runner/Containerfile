@@ -71,7 +71,7 @@ RUN case "$TARGETARCH" in \
       "https://github.com/daulet/tokenizers/releases/download/${TOKENIZERS_VERSION}/libtokenizers.linux-${TARGETARCH}.tar.gz" \
       -o /tmp/tokenizers.tar.gz \
     && echo "${TOK_SHA}  /tmp/tokenizers.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/tokenizers.tar.gz -C /usr/lib/ \
+    && tar --no-same-owner -xzf /tmp/tokenizers.tar.gz -C /usr/lib/ \
     && rm /tmp/tokenizers.tar.gz \
     && test -f /usr/lib/libtokenizers.a
 
@@ -157,6 +157,9 @@ RUN mkdir -p "${PROTECTAI_MODEL_DIR}" \
 # scaffold scripts; openssh-clients covers ssh git remotes; gzip and
 # findutils back the tar.gz extraction steps below. --allowerasing lets
 # full curl replace the base image's curl-minimal.
+# Every tar extraction of a downloaded archive passes --no-same-owner:
+# running as root, tar otherwise keeps the archive's recorded uid/gid,
+# leaving installed tools owned by a non-root user (#10667).
 RUN dnf install -y --allowerasing --setopt=install_weak_deps=False \
       ca-certificates \
       curl \
@@ -193,7 +196,7 @@ RUN case "$TARGETARCH" in \
       "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${GCLOUD_VERSION}-linux-${GC_ARCH}.tar.gz" \
       -o /tmp/gcloud.tar.gz \
     && echo "${GC_SHA}  /tmp/gcloud.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/gcloud.tar.gz -C /opt \
+    && tar --no-same-owner -xzf /tmp/gcloud.tar.gz -C /opt \
     && rm -rf /opt/google-cloud-sdk/platform/bundledpythonunix \
       /opt/google-cloud-sdk/bin/anthoscli \
       /opt/google-cloud-sdk/platform/anthoscli_licenses \
@@ -219,7 +222,7 @@ RUN case "$TARGETARCH" in \
       "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TARGETARCH}.tar.gz" \
       -o /tmp/gh.tar.gz \
     && echo "${GH_SHA}  /tmp/gh.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/gh.tar.gz -C /tmp \
+    && tar --no-same-owner -xzf /tmp/gh.tar.gz -C /tmp \
     && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${TARGETARCH}/bin/gh" /usr/local/bin/gh \
     && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${TARGETARCH}"
 
@@ -241,7 +244,7 @@ RUN case "$TARGETARCH" in \
       "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz" \
       -o /tmp/gitleaks.tar.gz \
     && echo "${GL_SHA}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
+    && tar --no-same-owner -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
     && rm /tmp/gitleaks.tar.gz
 
 # ---------------------------------------------------------------------------
@@ -264,7 +267,7 @@ RUN case "$TARGETARCH" in \
     && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" \
       -o /tmp/go.tar.gz \
     && echo "${GO_SHA}  /tmp/go.tar.gz" | sha256sum -c - \
-    && tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && tar --no-same-owner -C /usr/local -xzf /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz
 
 # ---------------------------------------------------------------------------
@@ -279,11 +282,19 @@ ARG JSONSCHEMA_VERSION=4.23.0
 # PyYAML is pinned explicitly because the GitLab scaffold templates use
 # python3 -c "import yaml" for config parsing (kill switch, roles).
 ARG PYYAML_VERSION=6.0.2
+# jsonschema and PyYAML must be importable by an isolated python3
+# (python3 -I). On this RHEL-family Python, a root pip install lands in
+# /usr/local/lib{,64}/python3.X. Because python3 -I leaves this off sys.path,
+# install them and their dependencies under /usr instead
+# (/usr/lib{,64}/python3.X/site-packages). Install them first so other
+# packages (pre-commit needs PyYAML) find their dependencies already there.
+RUN pip install --no-cache-dir --break-system-packages --prefix=/usr \
+      "jsonschema==${JSONSCHEMA_VERSION}" \
+      "pyyaml==${PYYAML_VERSION}" \
+    && python3 -I -c "import jsonschema, yaml; jsonschema.Draft202012Validator; yaml.safe_load('a: 1')"
 RUN pip install --no-cache-dir --break-system-packages \
       "pre-commit==${PRECOMMIT_VERSION}" \
-      "gitlint-core==${GITLINT_VERSION}" \
-      "jsonschema==${JSONSCHEMA_VERSION}" \
-      "pyyaml==${PYYAML_VERSION}"
+      "gitlint-core==${GITLINT_VERSION}"
 
 # ---------------------------------------------------------------------------
 # ONNX Runtime shared library — dlopen'd by hugot at runtime from the
@@ -346,7 +357,7 @@ RUN OPENSHELL_VERSION="$(sed -n 's/^OPENSHELL_VERSION=//p' /tmp/openshell-versio
       | sed "s| openshell-${OS_TRIPLE}.tar.gz\$| /tmp/openshell.tar.gz|" \
       | sha256sum -c - \
     && mkdir -p /tmp/openshell \
-    && tar xzf /tmp/openshell.tar.gz -C /tmp/openshell \
+    && tar --no-same-owner -xzf /tmp/openshell.tar.gz -C /tmp/openshell \
     && install -m 0755 "$(find /tmp/openshell -type f -name openshell | head -1)" /usr/local/bin/openshell \
     && rm -rf /tmp/openshell /tmp/openshell.tar.gz /tmp/openshell-checksums.txt /tmp/openshell-version.sh \
     && openshell --version

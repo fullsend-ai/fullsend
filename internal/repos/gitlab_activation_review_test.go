@@ -31,7 +31,11 @@ func TestTypedDeliveryRequiresVerifiedRestriction(t *testing.T) {
 					return nil
 				}, noopProgress)
 				require.ErrorContains(t, err, "refusing to deliver runnable typed GitLab jobs")
-				require.ErrorContains(t, err, "not no_one_allowed")
+				if role == "" {
+					require.ErrorContains(t, err, "GitLab did not report ci_pipeline_variables_minimum_override_role")
+				} else {
+					require.ErrorContains(t, err, "not no_one_allowed")
+				}
 				require.ErrorContains(t, err, `Settings > CI/CD > Variables and set "Minimum role to use pipeline variables" to "No one allowed"`)
 				assert.False(t, committed)
 				assert.Equal(t, role, fc.PipelineVarOverrideRoles["acme/widgets"])
@@ -149,7 +153,7 @@ func TestExpectedGitLabScaffoldForRecordedReleaseDefault(t *testing.T) {
 			// the release tag (matchingReleaseRefTag); only the release
 			// tag keeps the (SHA, tag) pair.
 			installRef, installTag := matchingReleaseRefTag(ref, dcfg.UpstreamRef, dcfg.UpstreamTag)
-			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, installRef, installTag)
+			installed, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, installRef, installTag)
 			require.NoError(t, err)
 			require.NotEmpty(t, installed)
 
@@ -219,7 +223,7 @@ func TestStatusWithoutGitHubUsesRecordedReleaseDefault(t *testing.T) {
 	// only the release tag. Without a GitHub resolver, comparing that
 	// recorded SHA against the manifest's tag must not report false
 	// fullsend_ref drift (#7850 review).
-	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, "release-sha", "v1.0.0")
+	files, err := scaffold.CollectGitLabPerRepoInstallFiles(nil, nil, nil, "release-sha", "v1.0.0")
 	require.NoError(t, err)
 	var wrapper []byte
 	for _, f := range files {

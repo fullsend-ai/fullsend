@@ -696,6 +696,7 @@ type issuesPostCommentConfig struct {
 	project      string
 	number       int
 	fromURL      string
+	mergeRequest bool
 	marker       string
 	result       string
 	token        string
@@ -716,13 +717,22 @@ func newIssuesPostCommentCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "post-comment",
-		Short: "Post a marked comment on an issue",
-		Long: `Posts a comment carrying a hidden marker on an issue. Every run
-adds a new comment at the end of the thread: nothing is edited in
-place and there are no collapsed "Previous run" sections — the thread
-itself is the history.
+		Short: "Post a marked comment on an issue or GitLab merge request",
+		Long: `Posts a comment carrying a hidden marker on an issue, or on a GitLab
+merge request. Every run adds a new comment at the end of the thread:
+nothing is edited in place and there are no collapsed "Previous run"
+sections — the thread itself is the history.
 
 Works across GitHub, GitLab, and Jira via --tracker.
+
+--merge-request posts a note on the GitLab merge request whose IID is
+--number instead of on an issue. It requires --tracker gitlab. Without
+it, --number always names an issue: a merge request with the same IID is
+never addressed, and an issue is never addressed in its place. A GitLab
+merge request --from-url implies it; --merge-request with any other URL
+is an error. GitHub pull requests need no flag, because GitHub's issue
+endpoints share their number. The marker, --only-if-exists and --dry-run
+behave on a merge request exactly as on an issue.
 
 The --marker flag identifies this agent's comments. Each agent
 should use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
@@ -753,7 +763,7 @@ the command fails without posting anything; rerun it.
 pointing at the directory containing it. For Jira, --project defaults
 to tracker.jira.project.
 
-The --result flag accepts a file path or "-" for stdin.` + fromURLHelp(true),
+The --result flag accepts a file path or "-" for stdin.` + fromURLHelpFor(true, true),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesPostComment(cmd.Context(), &cfg)
 		},
@@ -761,7 +771,8 @@ The --result flag accepts a file path or "-" for stdin.` + fromURLHelp(true),
 
 	cmd.Flags().StringVar(&cfg.trackerName, "tracker", "", "tracker backend: github, gitlab, or jira (required unless a default is set via config)")
 	cmd.Flags().StringVar(&cfg.project, "project", "", projectFlagUsage)
-	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number (required unless --from-url is given)")
+	cmd.Flags().IntVar(&cfg.number, "number", 0, "issue number, or merge request IID with --merge-request (required unless --from-url is given)")
+	cmd.Flags().BoolVar(&cfg.mergeRequest, "merge-request", false, "post on the GitLab merge request whose IID is --number, not on an issue (requires --tracker gitlab; implied by a merge request --from-url)")
 	cmd.Flags().StringVar(&cfg.marker, "marker", "", "marker identifying this agent's comments (required)")
 	cmd.Flags().StringVar(&cfg.result, "result", "-", "path to comment body file, or '-' for stdin")
 	cmd.Flags().StringVar(&cfg.token, "token", "", tokenFlagUsage)
@@ -781,14 +792,23 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		printer = ui.New(os.Stdout)
 	}
 
-	if err := applyIssueFromURLFlags(issueURLOptions{
-		command:           "post-comment",
-		fullsendDir:       cfg.fullsendDir,
-		reader:            cfg.testConfigReader,
-		allowPullRequests: true,
-	}, cfg.fromURL, &cfg.trackerName, &cfg.project, &cfg.number); err != nil {
+	target, err := applyIssueFromURL(issueURLOptions{
+		command:            "post-comment",
+		fullsendDir:        cfg.fullsendDir,
+		reader:             cfg.testConfigReader,
+		allowPullRequests:  true,
+		allowMergeRequests: true,
+	}, cfg.fromURL, issueTargetFlags{
+		tracker:      cfg.trackerName,
+		project:      cfg.project,
+		number:       cfg.number,
+		mergeRequest: cfg.mergeRequest,
+	})
+	if err != nil {
 		return err
 	}
+	cfg.trackerName, cfg.project, cfg.number = target.tracker, target.project, target.number
+	mergeRequest := target.mergeRequest
 	if cfg.number <= 0 {
 		return fmt.Errorf("--number must be a positive integer, got %d", cfg.number)
 	}
@@ -800,9 +820,17 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	if err != nil {
 		return err
 	}
+	if mergeRequest && trackerName != trackerGitLab {
+		return &issueOperationUnsupportedError{
+			msg: fmt.Sprintf("--merge-request requires --tracker gitlab, got %s: GitHub pull requests are addressed by --number without it, and Jira has no merge requests", trackerName),
+		}
+	}
 	project, err := resolveIssueProject(trackerName, cfg.project, cfg.fullsendDir, cfg.testConfigReader)
 	if err != nil {
 		return err
+	}
+	if mergeRequest && !validForgeProject(trackerGitLab, project) {
+		return fmt.Errorf("--project %q must be a full project path (group/project) for a GitLab merge request", project)
 	}
 
 	body := cfg.testBody
@@ -815,7 +843,13 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 
 	tc := cfg.testClient
 	if tc == nil {
-		tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		if mergeRequest {
+			// Merge request notes have their own endpoints; the issue
+			// client would address the issue with the same IID.
+			tc, err = newGitLabMergeRequestTrackerClient(cfg.token)
+		} else {
+			tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		}
 		if err != nil {
 			return err
 		}

@@ -168,14 +168,14 @@ func (c slowClient) SetEntityProperty(ctx context.Context, issueKey, propKey str
 }
 
 // timeLimitPoller returns a poller over two issues, PROJ-1 then PROJ-2, each
-// with a fresh triage comment, and the fake clock its time limits run on.
+// with a fresh triage label, and the fake clock its time limits run on.
 // The poller reads the issues in that order.
 func timeLimitPoller(t *testing.T, mc *mockClient, slow map[string]bool, cycle, issue time.Duration) (*Poller, *fakeClock) {
 	now := time.Now().Truncate(time.Second)
 	if len(mc.searchResult) == 0 {
 		for n := 1; n <= 2; n++ {
 			mc.searchResult = append(mc.searchResult, idleTestIssue(n, now.Add(-48*time.Hour), now.Add(-time.Minute)))
-			addTriageComment(mc, fmt.Sprintf("PROJ-%d", n), fmt.Sprintf("50%d", n), now.Add(-time.Minute))
+			addTriageLabel(mc, fmt.Sprintf("PROJ-%d", n), fmt.Sprintf("50%d", n), now.Add(-time.Minute))
 		}
 	}
 	clock := newFakeClock()
@@ -204,7 +204,7 @@ func (c deadlineClient) ListComments(ctx context.Context, key string) ([]jira.Co
 	return c.mockClient.ListComments(ctx, key)
 }
 
-func TestRunDefaultReadTimeouts(t *testing.T) {
+func TestRun_DefaultReadTimeouts(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		cycleLimit  time.Duration
@@ -266,7 +266,7 @@ func TestRunDefaultReadTimeouts(t *testing.T) {
 // failed read: a WARNING names it, none of its records are taken, its
 // lastCheck stays, and the next issue is served (ADR 0085, Decision
 // item 3).
-func TestRunIssueTimeLimit(t *testing.T) {
+func TestRun_IssueTimeLimit(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, _ := timeLimitPoller(t, mc, map[string]bool{"PROJ-1": true}, time.Hour, 250*time.Millisecond)
@@ -302,7 +302,7 @@ func (c stalledRunner) ListComments(ctx context.Context, key string) ([]jira.Com
 // Real time that passes while an issue is read does not count toward the
 // time limits: a runner that stalls for longer than both limits still serves
 // both issues, and no limit is reported.
-func TestRunTimeLimitsIgnoreTheWallClock(t *testing.T) {
+func TestRun_TimeLimitsIgnoreTheWallClock(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, _ := timeLimitPoller(t, mc, nil, 20*time.Millisecond, 10*time.Millisecond)
@@ -349,16 +349,15 @@ func (m *slowMatcher) Match(ctx context.Context, event *normevent.Event) ([]Disp
 // An issue that timed out stays out of the no-match warning. The warning
 // says no agent matched the events of the issues it names, and the events a
 // timed-out issue had left were never tried.
-func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
+func TestRun_TimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
 	annotations := captureAnnotations(t)
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	// Label additions, not comments: a label change counts as a request
-	// with or without ADR 0096, while a /fs- comment stops counting once
-	// Jira comments start nothing. PROJ-1's first label is matched and
-	// its second holds until the issue times out.
+	// Replace timeLimitPoller's labels with named ones the warning can be
+	// checked for. PROJ-1's first label is matched and its second holds
+	// until the issue times out.
 	now := time.Now().Truncate(time.Second)
-	mc.comments = map[string][]jira.Comment{}
+	mc.changelog = map[string][]jira.ChangelogEntry{}
 	addLabel := func(key, id, from, to string, at time.Time) {
 		mc.changelog[key] = append(mc.changelog[key], jira.ChangelogEntry{
 			ID:      id,
@@ -391,11 +390,11 @@ func TestRunTimedOutIssueStaysOutOfNoMatchWarning(t *testing.T) {
 // dropped and the checkpoint advances past it. An issue that ran out of
 // time after its first event contributes none of its records and keeps its
 // lastCheck, so the next cycle serves all of its requests.
-func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
+func TestRun_IssueTimeLimitInsideTheMatcher(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	addTriageLabel(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
 	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, clock: clock, slow: "10001"}
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error: %v", err)
@@ -419,10 +418,10 @@ func TestRunIssueTimeLimitInsideTheMatcher(t *testing.T) {
 // records are taken; the one event of PROJ-2 fails matching. If PROJ-1's
 // matched event still counted, the guard would not fire and PROJ-2's
 // lastCheck would advance past a request that was never dispatched.
-func TestRunTimedOutIssueDoesNotCountTowardAllDroppedGuard(t *testing.T) {
+func TestRun_TimedOutIssueDoesNotCountTowardAllDroppedGuard(t *testing.T) {
 	mc := newMockClient()
 	p, clock := timeLimitPoller(t, mc, nil, time.Hour, 250*time.Millisecond)
-	addTriageComment(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
+	addTriageLabel(mc, "PROJ-1", "503", time.Now().Truncate(time.Second).Add(-30*time.Second))
 	p.matcher = &slowMatcher{stubMatcher: stubMatcher{agents: []string{"triage"}}, clock: clock, slow: "10001", failing: "10002"}
 	err := p.Run(context.Background())
 	if want := "all 1 events this cycle were dropped before dispatch (0 failed normalized-event validation, 1 failed matching)"; err == nil || !strings.Contains(err.Error(), want) {
@@ -441,7 +440,7 @@ func TestRunTimedOutIssueDoesNotCountTowardAllDroppedGuard(t *testing.T) {
 // The cycle limit stops reading mid-issue: the cycle dispatches and commits
 // what it finished and exits normally, and the cut-off issue's request is
 // served by the next cycle.
-func TestRunCycleTimeLimitLeavesRestForNextCycle(t *testing.T) {
+func TestRun_CycleTimeLimitLeavesRestForNextCycle(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, _ := timeLimitPoller(t, mc, map[string]bool{"PROJ-2": true}, 500*time.Millisecond, time.Hour)
@@ -504,7 +503,7 @@ func (c slowMyselfClient) GetMyself(ctx context.Context) (*jira.User, error) {
 // issues shows as a failed run (ADR 0085, Decision item 3). The
 // authentication check is the exception: a check the limit cut off fails the
 // run, as any failed check does.
-func TestRunTimeLimitOutcomes(t *testing.T) {
+func TestRun_TimeLimitOutcomes(t *testing.T) {
 	t.Run("the authentication check uses up the cycle limit: error", func(t *testing.T) {
 		mc := newMockClient()
 		timeLimitPoller(t, mc, nil, time.Hour, time.Hour) // fills mc with the two issues
@@ -615,7 +614,7 @@ func (c cancelOnRead) ListComments(ctx context.Context, key string) ([]jira.Comm
 
 // When the caller's context ends, the cycle stops with that error and does
 // not blame a time limit of its own.
-func TestRunCallerCancelIsNotATimeLimit(t *testing.T) {
+func TestRun_CallerCancelIsNotATimeLimit(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	p, _ := timeLimitPoller(t, mc, map[string]bool{"PROJ-1": true}, time.Hour, time.Hour)
@@ -638,7 +637,7 @@ func TestRunCallerCancelIsNotATimeLimit(t *testing.T) {
 // A job cancelled before the authentication check or the search returns is
 // reported as interrupted, like one cancelled mid-issue, and not as a failed
 // check or search.
-func TestRunCallerCancelBeforeTheIssues(t *testing.T) {
+func TestRun_CallerCancelBeforeTheIssues(t *testing.T) {
 	for name, client := range map[string]func(*mockClient, *fakeClock) JiraClient{
 		"during the authentication check": func(mc *mockClient, clock *fakeClock) JiraClient { return slowMyselfClient{mc, clock} },
 		"during the search":               func(mc *mockClient, clock *fakeClock) JiraClient { return slowSearchClient{mc, clock, false} },
@@ -686,7 +685,7 @@ func (c deafClient) ListComments(ctx context.Context, key string) ([]jira.Commen
 // back only after the cycle limit has passed too. Its deadline came first,
 // so the cycle limit did not cut it off, and a cycle with no other issue
 // fails.
-func TestRunIssueTimeLimitComesFirst(t *testing.T) {
+func TestRun_IssueTimeLimitComesFirst(t *testing.T) {
 	logs := captureLog(t)
 	mc := newMockClient()
 	timeLimitPoller(t, mc, nil, time.Hour, time.Hour) // fills mc with the two issues

@@ -136,7 +136,8 @@ func TestJiraTransitionAlreadyClosed(t *testing.T) {
 	_, err = c.TransitionIssue(context.Background(), "P", 2, TransitionOptions{State: "closed"})
 	require.Error(t, err)
 	assert.True(t, IsNotFound(err))
-	plain, err := NewJiraClient(&FakeJiraClient{}, "https://example.atlassian.net")
+	type noTransitions struct{ jiraClient }
+	plain, err := NewJiraClient(noTransitions{&FakeJiraClient{}}, "https://example.atlassian.net")
 	require.NoError(t, err)
 	_, err = plain.TransitionIssue(context.Background(), "P", 1, TransitionOptions{Name: "Close"})
 	assert.ErrorIs(t, err, ErrNotSupported)
@@ -495,6 +496,139 @@ func TestJiraTransitionIssueType(t *testing.T) {
 			} else {
 				assert.Equal(t, 1, f.calls)
 			}
+		})
+	}
+}
+
+// reasonTransitionForge is a transitionForge that, like the GitHub client,
+// supports close reasons.
+type reasonTransitionForge struct {
+	*transitionForge
+	reasons   []string
+	reasonErr error
+}
+
+func (f *reasonTransitionForge) CloseIssueWithReason(_ context.Context, _, _ string, _ int, reason string) error {
+	f.reasons = append(f.reasons, reason)
+	return f.reasonErr
+}
+
+func TestTransitionOptionsValidateCloseReason(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		opts    TransitionOptions
+		wantErr string
+	}{
+		{name: "completed", opts: TransitionOptions{State: StateClosed, CloseReason: CloseReasonCompleted}},
+		{name: "not planned", opts: TransitionOptions{State: StateClosed, CloseReason: CloseReasonNotPlanned}},
+		{name: "duplicate", opts: TransitionOptions{State: StateClosed, CloseReason: CloseReasonDuplicate}},
+		{name: "no reason", opts: TransitionOptions{State: StateClosed}},
+		{name: "API spelling", opts: TransitionOptions{State: StateClosed, CloseReason: "not_planned"}, wantErr: "unsupported close reason"},
+		{name: "spaced spelling", opts: TransitionOptions{State: StateClosed, CloseReason: "not planned"}, wantErr: "unsupported close reason"},
+		{name: "unknown", opts: TransitionOptions{State: StateClosed, CloseReason: "wontfix"}, wantErr: "unsupported close reason"},
+		{name: "started", opts: TransitionOptions{State: StateStarted, CloseReason: CloseReasonCompleted}, wantErr: "requires lifecycle state"},
+		{name: "transition name", opts: TransitionOptions{Name: "Close", CloseReason: CloseReasonCompleted}, wantErr: "requires lifecycle state"},
+		{name: "target status", opts: TransitionOptions{Status: "Done", CloseReason: CloseReasonDuplicate}, wantErr: "requires lifecycle state"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.opts.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestForgeTransitionCloseReason(t *testing.T) {
+	for reason, want := range map[string]string{
+		CloseReasonCompleted:  forge.IssueCloseReasonCompleted,
+		CloseReasonNotPlanned: forge.IssueCloseReasonNotPlanned,
+		CloseReasonDuplicate:  forge.IssueCloseReasonDuplicate,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			f := &reasonTransitionForge{transitionForge: &transitionForge{}}
+			result, err := NewForgeClient(f).TransitionIssue(context.Background(), "owner/repo", 7, TransitionOptions{State: StateClosed, CloseReason: reason, Comment: "Duplicate of #1"})
+			require.NoError(t, err)
+			assert.Equal(t, &TransitionResult{Changed: true, Status: "closed"}, result)
+			assert.Equal(t, []string{want}, f.reasons)
+			assert.Zero(t, f.closes, "a reason must not fall back to a plain close")
+			assert.Equal(t, 1, f.comments)
+		})
+	}
+
+	t.Run("no reason keeps plain close", func(t *testing.T) {
+		f := &reasonTransitionForge{transitionForge: &transitionForge{}}
+		result, err := NewForgeClient(f).TransitionIssue(context.Background(), "owner/repo", 7, TransitionOptions{State: StateClosed})
+		require.NoError(t, err)
+		assert.True(t, result.Changed)
+		assert.Equal(t, 1, f.closes)
+		assert.Empty(t, f.reasons)
+	})
+
+	t.Run("already closed keeps existing reason", func(t *testing.T) {
+		f := &reasonTransitionForge{transitionForge: &transitionForge{state: "closed"}}
+		result, err := NewForgeClient(f).TransitionIssue(context.Background(), "owner/repo", 7, TransitionOptions{State: StateClosed, CloseReason: CloseReasonDuplicate, Comment: "Duplicate of #1"})
+		require.NoError(t, err)
+		assert.Equal(t, &TransitionResult{Status: "closed"}, result)
+		assert.Empty(t, f.reasons)
+		assert.Zero(t, f.closes)
+		assert.Equal(t, 1, f.comments)
+	})
+
+	t.Run("close fails", func(t *testing.T) {
+		f := &reasonTransitionForge{transitionForge: &transitionForge{}, reasonErr: forge.ErrNotFound}
+		_, err := NewForgeClient(f).TransitionIssue(context.Background(), "owner/repo", 7, TransitionOptions{State: StateClosed, CloseReason: CloseReasonNotPlanned, Comment: "Not planned"})
+		require.Error(t, err)
+		assert.True(t, IsNotFound(err))
+		assert.Zero(t, f.comments)
+	})
+}
+
+func TestForgeTransitionCloseReasonRejectedWithoutWrites(t *testing.T) {
+	for _, state := range []string{"open", "closed"} {
+		t.Run("forge without close reasons/"+state, func(t *testing.T) {
+			f := &transitionForge{state: state}
+			result, err := NewForgeClient(f).TransitionIssue(context.Background(), "group/repo", 7, TransitionOptions{State: StateClosed, CloseReason: CloseReasonDuplicate, Comment: "Duplicate of #1"})
+			require.ErrorIs(t, err, ErrNotSupported)
+			assert.Nil(t, result)
+			assert.Empty(t, f.project, "the issue must not be read")
+			assert.Zero(t, f.closes)
+			assert.Zero(t, f.comments)
+		})
+	}
+	for _, opts := range []TransitionOptions{
+		{State: StateClosed, CloseReason: "wontfix", Comment: "c"},
+		{State: StateStarted, CloseReason: CloseReasonCompleted, Comment: "c"},
+		{Name: "Close", CloseReason: CloseReasonCompleted, Comment: "c"},
+	} {
+		t.Run("invalid/"+opts.State+opts.Name+"/"+opts.CloseReason, func(t *testing.T) {
+			f := &reasonTransitionForge{transitionForge: &transitionForge{}}
+			_, err := NewForgeClient(f).TransitionIssue(context.Background(), "owner/repo", 7, opts)
+			require.Error(t, err)
+			assert.Empty(t, f.project)
+			assert.Empty(t, f.reasons)
+			assert.Zero(t, f.closes)
+			assert.Zero(t, f.comments)
+		})
+	}
+}
+
+func TestJiraTransitionCloseReasonNotSupported(t *testing.T) {
+	for _, category := range []string{"new", "done"} {
+		t.Run(category, func(t *testing.T) {
+			f := &transitionJira{
+				FakeJiraClient: &FakeJiraClient{Issues: map[string]*jira.Issue{"P-1": {Fields: jira.IssueFields{Status: jiraStatus("Status", category)}}}},
+				transitions:    []jira.Transition{{ID: "31", Name: "Done", To: jiraStatus("Done", "done")}},
+			}
+			c, err := NewJiraClient(f, "https://example.atlassian.net")
+			require.NoError(t, err)
+			result, err := c.TransitionIssue(context.Background(), "P", 1, TransitionOptions{State: StateClosed, CloseReason: CloseReasonCompleted, Comment: "Done"})
+			require.ErrorIs(t, err, ErrNotSupported)
+			assert.Nil(t, result)
+			assert.Zero(t, f.calls)
+			assert.Empty(t, f.Comments)
 		})
 	}
 }

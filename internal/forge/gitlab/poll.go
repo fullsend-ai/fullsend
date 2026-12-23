@@ -492,8 +492,8 @@ func (pc *PollClient) GetMergeRequest(ctx context.Context, owner, repo string, m
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
 // typed GitLab CI/CD pipeline inputs instead of user-defined pipeline
 // variables. Returns the pipeline ID and web URL.
-func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
-	p, err := pc.LiveClient.CreatePipelineWithInputs(ctx, owner, repo, ref, inputs)
+func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+	p, err := pc.LiveClient.createPipelineWithInputs(ctx, deadline, owner, repo, ref, inputs)
 	if err != nil {
 		return 0, "", err
 	}
@@ -504,8 +504,8 @@ func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, owner, repo,
 // pipeline on ref, authenticated by jobToken (the running job's
 // CI_JOB_TOKEN) and parameterized by typed pipeline inputs. Returns the
 // pipeline ID and web URL.
-func (pc *PollClient) CreateChildPipelineWithInputs(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
-	p, err := pc.LiveClient.TriggerPipelineWithJobToken(ctx, owner, repo, ref, jobToken, inputs)
+func (pc *PollClient) CreateChildPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+	p, err := pc.LiveClient.TriggerPipelineWithJobToken(ctx, deadline, owner, repo, ref, jobToken, inputs)
 	if err != nil {
 		return 0, "", err
 	}

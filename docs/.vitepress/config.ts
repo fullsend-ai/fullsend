@@ -230,11 +230,14 @@ export default defineConfig({
           items: [
             { text: "Overview", link: "/cli/" },
             { text: "fullsend agent", link: "/cli/agent" },
+            { text: "fullsend dispatch", link: "/cli/dispatch" },
             { text: "fullsend github", link: "/cli/github" },
             { text: "fullsend inference", link: "/cli/inference" },
             { text: "fullsend jira", link: "/cli/jira" },
             { text: "fullsend lint", link: "/cli/lint" },
+            { text: "fullsend lock", link: "/cli/lock" },
             { text: "fullsend mint", link: "/cli/mint" },
+            { text: "fullsend poll", link: "/cli/poll" },
             { text: "fullsend prepare", link: "/cli/prepare" },
             { text: "fullsend repos", link: "/cli/repos" },
             { text: "fullsend run", link: "/cli/run" },
@@ -259,6 +262,7 @@ export default defineConfig({
               link: "/guides/getting-started/migrating-from-github-setup",
             },
             { text: "Operations", link: "/guides/getting-started/operations" },
+            { text: "Upgrading", link: "/guides/getting-started/upgrading" },
           ],
         },
         {
@@ -298,6 +302,7 @@ export default defineConfig({
             },
             { text: "Using an inference gateway", link: "/guides/user/inference-gateway" },
             { text: "Bugfix Workflow", link: "/guides/user/bugfix-workflow" },
+            { text: "Migrating Agent Labels", link: "/guides/user/migrating-agent-labels" },
             { text: "Issue Commands", link: "/guides/user/issues-commands" },
             {
               text: "Customizing Agents",

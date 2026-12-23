@@ -51,11 +51,12 @@ func addJiraRunLabel(ctx context.Context, jc jiraConn, opts statusOpts, printer 
 }
 
 // removeJiraRequestLabel answers a Jira label request as its run starts
-// (ADR 0096): when a person adding a label started this run, that label comes
-// off the issue, so adding it again asks again. Other labels and the run label
-// stay. Like addJiraRunLabel it is best effort: a failure is a warning and the
-// run goes on. A label left on starts no second run, because the poller reacts
-// to a label being added, not to a label being present.
+// (ADR 0096): when adding a label started this run, whether a person or a bot
+// that ADR 0172 admits added it, that label comes off the issue, so adding it
+// again asks again. Other labels and the run label stay. Like addJiraRunLabel
+// it is best effort: a failure is a warning and the run goes on. A label left
+// on starts no second run, because the poller reacts to a label being added,
+// not to a label being present.
 func removeJiraRequestLabel(ctx context.Context, jc jiraConn, opts statusOpts, event map[string]any, printer *ui.Printer) {
 	if extractMapString(event, "source", "system") != string(normevent.SystemJira) ||
 		extractMapString(event, "transition", "kind") != string(normevent.TransitionLabelChanged) ||

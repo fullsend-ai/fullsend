@@ -32,6 +32,13 @@ type ComponentStatus struct {
 	// when the component is not present or its value is opaque.
 	Actual string
 
+	// ActualSensitive is true when the stored value must not be echoed
+	// in human-visible output: the forge marks it masked or delivers it
+	// as a file (GitLab CI/CD masked flag, variable_type "file"). GitHub
+	// managed variables are never masked. The raw value still drives
+	// drift comparison.
+	ActualSensitive bool
+
 	// Match is true when the component meets its requirement. When no
 	// inference.auth is selected, both GCP secrets absent is also a match
 	// because Vertex is optional (see ProbeComponentsForAuth).
@@ -200,20 +207,21 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 	probedVars := make(map[string]bool)
 	for _, varName := range requiredVarsForForge(forgeName) {
 		probedVars[varName] = true
-		val, exists, err := client.GetRepoVariable(ctx, owner, repo, varName)
+		v, exists, err := client.GetRepoVariableInfo(ctx, owner, repo, varName)
 		if err != nil {
 			return nil, fmt.Errorf("checking variable %s: %w", varName, err)
 		}
 		cs := ComponentStatus{
-			Name:    "var:" + varName,
-			Present: exists,
-			Actual:  val,
-			Match:   exists,
+			Name:            "var:" + varName,
+			Present:         exists,
+			Actual:          v.Value,
+			ActualSensitive: v.Masked || v.FileType,
+			Match:           exists,
 		}
 		if expectedVarValues != nil {
 			if expected, hasExpected := expectedVarValues[varName]; hasExpected && expected != "" {
 				cs.Expected = expected
-				cs.Match = exists && val == expected
+				cs.Match = exists && v.Value == expected
 			}
 		}
 		results = append(results, cs)
@@ -233,7 +241,7 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 	sort.Strings(extraVarNames)
 	for _, varName := range extraVarNames {
 		expected := expectedVarValues[varName]
-		val, exists, err := client.GetRepoVariable(ctx, owner, repo, varName)
+		v, exists, err := client.GetRepoVariableInfo(ctx, owner, repo, varName)
 		if err != nil {
 			return nil, fmt.Errorf("checking variable %s: %w", varName, err)
 		}
@@ -256,11 +264,12 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 		}
 		if exists {
 			results = append(results, ComponentStatus{
-				Name:     "var:" + varName,
-				Present:  true,
-				Expected: expected,
-				Actual:   val,
-				Match:    val == expected,
+				Name:            "var:" + varName,
+				Present:         true,
+				Expected:        expected,
+				Actual:          v.Value,
+				ActualSensitive: v.Masked || v.FileType,
+				Match:           v.Value == expected,
 			})
 		}
 	}

@@ -290,7 +290,7 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 		{name: "head moved between list and get", list: []forkPR{open}, pr: &moved, wantSkip: "no longer the pull request head"},
 		{
 			name: "push to an open PR", list: []forkPR{open}, pr: &open,
-			want: map[string]string{"resolved": "true", "number": "7", "state": "open", "action": "synchronize", "author": "contributor", "labeler": "", "closer": ""},
+			want: map[string]string{"resolved": "true", "number": "7", "state": "open", "draft": "false", "action": "synchronize", "author": "contributor", "labeler": "", "closer": ""},
 		},
 		{
 			name: "newly opened PR", list: []forkPR{opened}, pr: &opened,
@@ -302,9 +302,9 @@ func TestResolveForkPullRequestStep(t *testing.T) {
 			want:   map[string]string{"resolved": "true", "action": "ready_for_review"},
 		},
 		{
-			// Drafts route as they do on pull_request today: no draft filter.
+			// The draft flag is passed on; "Determine stage" skips review.
 			name: "draft PR", list: []forkPR{draft}, pr: &draft,
-			want: map[string]string{"resolved": "true", "state": "open", "action": "synchronize"},
+			want: map[string]string{"resolved": "true", "state": "open", "draft": "true", "action": "synchronize"},
 		},
 		{
 			// A ready-for-review label never routes a fork PR: even a
@@ -493,6 +493,15 @@ esac
 func TestDetermineStageWorkflowRun(t *testing.T) {
 	requireBash4(t)
 	requireYQ(t)
+	forkDraft := func(action string) map[string]string {
+		env := forkRouteEnv("open", action, "writer", "", "")
+		env["FORK_PR_DRAFT"] = "true"
+		return env
+	}
+	// Draft state must not suppress retro: an abandoned draft that a
+	// write-authorized closer closes still routes retro.
+	closedDraft := forkRouteEnv("closed", "closed", "outsider", "writer", "")
+	closedDraft["FORK_PR_DRAFT"] = "true"
 	cases := []struct {
 		name       string
 		env        map[string]string
@@ -513,6 +522,13 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		{"closed by a triage user", forkRouteEnv("closed", "closed", "outsider", "triager", ""), "", "closed", "triager"},
 		{"closed by the read-only author", forkRouteEnv("closed", "closed", "outsider", "outsider", ""), "", "closed", "outsider"},
 		{"closer unknown", forkRouteEnv("closed", "closed", "outsider", "", ""), "", "closed", ""},
+		// Opening or pushing to a draft does not route review (#1715).
+		// The draft flag decides even when the action is an inferred
+		// ready_for_review: the author can re-draft after marking ready.
+		{"push to a draft", forkDraft("synchronize"), "", "synchronize", "writer"},
+		{"draft opened", forkDraft("opened"), "", "opened", "writer"},
+		{"re-drafted after being marked ready", forkDraft("ready_for_review"), "", "ready_for_review", "writer"},
+		{"closed draft by a write closer", closedDraft, "retro", "closed", "writer"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -520,6 +536,14 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 			assert.Equal(t, tc.wantStage, got.outputs["stage"])
 			assert.Equal(t, tc.wantAction, got.outputs["event_action"])
 			assert.Equal(t, tc.wantSender, got.outputs["event_sender"])
+			if tc.env["FORK_PR_DRAFT"] == "true" && tc.wantStage == "" {
+				// The fork notice offers mark-ready or /fs-review only: the
+				// ready-for-review label never routes a fork PR.
+				assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review or comment /fs-review to review it.")
+				assert.NotContains(t, got.stdout, "add the ready-for-review label", "the label cannot route a fork PR")
+			} else {
+				assert.NotContains(t, got.stdout, "Draft pull request")
+			}
 		})
 	}
 
@@ -539,6 +563,40 @@ func TestDetermineStageWorkflowRun(t *testing.T) {
 		assert.Empty(t, got.outputs["stage"])
 		assert.NotContains(t, got.outputs, "event_action")
 	})
+
+	// Regression for #1715 spanning both steps: the resolver infers
+	// ready_for_review from the timeline while the API reports the PR is a
+	// draft again (marked ready, re-drafted, pushed within the window). The
+	// draft flag decides even for an authorized author: no review.
+	t.Run("resolver ready_for_review with a draft flag routes no review", func(t *testing.T) {
+		draft := forkPR{number: 7, state: "open", sha: forkHeadSHA, created: oldTime, draft: true}
+		files := map[string]string{
+			"bin/gh":      forkPRGHStub,
+			"pulls.json":  mustJSON(t, []any{draft.json()}),
+			"pr.json":     mustJSON(t, draft.json()),
+			"events.json": mustJSON(t, []map[string]any{{"event": "ready_for_review", "created_at": recentTime, "actor": map[string]any{"login": "contributor"}}}),
+		}
+		resolved := runRouteStep(t, "Resolve fork pull request for workflow_run", forkPRStepEnv(t.TempDir()), files)
+		require.Equal(t, "true", resolved.outputs["draft"])
+		require.Equal(t, "ready_for_review", resolved.outputs["action"])
+
+		env := forkRouteEnv("open", resolved.outputs["action"], "writer", "", "")
+		env["FORK_PR_DRAFT"] = resolved.outputs["draft"]
+		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
+		assert.Empty(t, got.outputs["stage"])
+		assert.Contains(t, got.stdout, "::notice::Draft pull request: default routing does not start a review. Mark it ready for review or comment /fs-review to review it.")
+		assert.NotContains(t, got.stdout, "add the ready-for-review label", "the label cannot route a fork PR")
+	})
+
+	// The inverse timing: a push that happened while the PR was a draft is
+	// reviewed anyway when the author marks it ready before the run
+	// resolves. The fork path reads lookup-time state, not event-time.
+	t.Run("draft push marked ready before resolution reviews", func(t *testing.T) {
+		env := forkRouteEnv("open", "ready_for_review", "writer", "", "")
+		env["FORK_PR_DRAFT"] = "false"
+		got := runRouteStep(t, "Determine stage", env, map[string]string{"bin/gh": permissionGHStub})
+		assert.Equal(t, "review", got.outputs["stage"])
+	})
 }
 
 // Other events route exactly as before and never get the fork PR outputs:
@@ -557,7 +615,7 @@ func TestDetermineStageOtherEventsUnchangedByWorkflowRun(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		{"same-repo opened", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_ACTOR": "writer"}, "review"},
+		{"same-repo opened", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_ACTOR": "writer", "ORG_NAME": "acme"}, "review"},
 		{"same-repo closed by write", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "closed", "PR_USER_LOGIN": "outsider", "PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets", "EVENT_SENDER_LOGIN": "writer", "EVENT_ACTOR": "writer"}, "retro"},
 		{"fork on pull_request is still skipped", map[string]string{"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened", "PR_USER_LOGIN": "writer", "PR_HEAD_REPO": "fork/widgets", "PR_BASE_REPO": "acme/widgets"}, ""},
 		{"/fs-review on a PR", map[string]string{"EVENT_NAME": "issue_comment", "EVENT_ACTION": "created", "COMMENT_BODY": "/fs-review", "COMMENT_USER_LOGIN": "triager", "COMMENT_USER_TYPE": "User", "ISSUE_IS_PR": "true"}, "review"},
@@ -755,6 +813,20 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		case "route":
 			assert.Contains(t, s.Env["CLOSED_PULL_REQUEST"], "(github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'closed')",
 				"a closed fork PR fails closed on a CEL error like a closed pull_request")
+		case "bash-route":
+			assert.Equal(t, "${{ github.event.pull_request.draft && 'true' || 'false' }}", s.Env["PR_DRAFT"],
+				"the direct draft flag reads the webhook pull request's draft state")
+			assert.Equal(t, "${{ steps.fork-pr.outputs.draft }}", s.Env["FORK_PR_DRAFT"],
+				"the fork draft flag reads the resolver's draft output")
+			assert.Equal(t, "${{ github.actor }}", s.Env["EVENT_ACTOR"])
+			assert.Equal(t, "${{ github.repository_owner }}", s.Env["ORG_NAME"])
+			assert.Equal(t, "${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}", s.Env["FULLSEND_APP_SET"])
+		case "review-cli-mode", "review-diff":
+			assert.Equal(t, "steps.review-dedup-guard.outputs.allowed == 'true'", s.If, "step %q", s.Name)
+			assert.Less(t, order["review-dedup-guard"], i, "step %q needs the dedup guard", s.Name)
+			if s.ID == "review-diff" {
+				assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", s.Env["PR_NUMBER"])
+			}
 		case "payload":
 			assert.Equal(t, "${{ steps.pr-head.outputs.pr_json || steps.fork-pr.outputs.pr_json }}", s.Env["PR_HEAD_JSON"])
 		}
@@ -762,8 +834,8 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 	assert.Less(t, order["fork-pr"], order["bash-route"])
 	assert.NotContains(t, route.Permissions, "actions", "the route job reads no Actions run history")
 
-	// A fork push gets the same review dedup and skip note as a same-repo
-	// synchronize, after "Determine stage" rebuilt its action.
+	// Direct and fork pushes deduplicate only after final routing.
+	// An empty Bash route alone can still lead to a CEL review.
 	forkSync := "(github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action == 'synchronize')"
 	var dedupSteps int
 	for i, st := range route.Steps {
@@ -772,12 +844,13 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		}
 		dedupSteps++
 		assert.Contains(t, st.If, forkSync, "step %q", st.Name)
-		assert.Less(t, order["bash-route"], i, "step %q needs the routed action", st.Name)
+		assert.Contains(t, st.If, "steps.route.outputs.stage == 'review'", "step %q", st.Name)
+		assert.Less(t, order["route"], i, "step %q needs the final stage", st.Name)
 		if pr, ok := st.Env["PR_NUMBER"]; ok {
 			assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", pr, "step %q", st.Name)
 		}
 	}
-	assert.Equal(t, 10, dedupSteps)
+	assert.Equal(t, 8, dedupSteps)
 	for _, s := range route.Steps {
 		if strings.Contains(s.Name, "mint") || strings.Contains(s.Name, "Mint") {
 			assert.Less(t, order["fork-pr"], order[s.ID], "the PR is resolved before any token mint")

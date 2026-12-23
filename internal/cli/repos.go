@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -39,6 +40,7 @@ managing fullsend across many repositories and organizations.`,
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
+	cmd.AddCommand(newReposMigrateTrackerCmd())
 	return cmd
 }
 
@@ -420,6 +422,20 @@ type reposInstallConfig struct {
 	force               bool
 	reactivateSchedules bool
 	gitlabToken         string
+	jsonOutput          bool
+
+	// changedFrom is the path of an older repos.yaml; install then selects
+	// only the repositories whose effective configuration differs from it
+	// (#10532). A one-run control: never persisted.
+	changedFrom string
+	// changedForgejo holds the qualified forgejo:<alias>/<owner>/<repo>
+	// selectors --changed-from selected, and changedSelected marks that the
+	// selection was made by it. repoFilter then holds only the bare
+	// github/gitlab names, which are not re-read as Forgejo selectors: the
+	// same path may also be declared on a Forgejo instance, and the caller
+	// supplied no ambiguous selector. Set by selectChangedRepos only.
+	changedForgejo  []string
+	changedSelected bool
 
 	// GCP credentials (install-time only). The region is not an input:
 	// FULLSEND_GCP_REGION comes from the effective configuration (#8220).
@@ -527,6 +543,18 @@ status select the same way. For example:
 When no repos are specified, all manifest repos are converged. Credentials
 are required only for the forges of the selected repos.
 
+--changed-from <older repos.yaml> selects only the repositories whose
+effective configuration differs between that file and the manifest, or that
+the older file does not declare; with positional arguments, only those in
+both. Both files are validated and each repository is resolved in each file
+the way install resolves it (entry, glob entry, forge section, defaults,
+fullsend_ref, config_base), so a change to defaults or a glob entry selects
+only the repositories whose resolved value changes. Repositories removed
+from the manifest are not selected (use 'repos uninstall'). When nothing is
+selected, install says so and exits 0 without a forge call. Organizations
+are listed only when a glob entry's repositories may resolve differently.
+Dry run selects the same way.
+
 Every selected repo must resolve an inference authentication method
 (inference.auth: vertex-wif, openai-api-key or openai-wif, or a list mixing
 them) from its manifest entry, its forge section, or defaults; there is no
@@ -577,7 +605,12 @@ FULLSEND_JIRA_CLIENT_SECRET. A credential set is required when the repo has
 no Jira credentials yet, and an omitted flag keeps the existing secret. The
 two credential sets are mutually exclusive; supplying one removes existing
 secrets of the other. When polling is false or omitted, Fullsend-owned poll
-resources are removed and the Jira secrets are left in place.
+resources are removed and the Jira secrets are left in place. On GitHub, when
+the managed poll workflow sends each dispatch record as a signed
+workflow_dispatch event, install also writes FULLSEND_DISPATCH_SECRET, the key
+that signs and checks the records, if the repo has none. Disabling polling
+keeps that secret. Uninstall deletes the GitHub key only when the recorded
+ownership matches the secret's current timestamps.
 
 Trace signing keys (ADR 0154) are provisioned on GitHub only. A fresh
 install generates a trace installation ID and an Ed25519 key pair,
@@ -615,21 +648,33 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
   fullsend repos install acme/api --vertex-project my-gcp-project
 
   # Converge every declared repository
-  fullsend repos install`,
+  fullsend repos install
+
+  # Converge only the repositories the last commit to repos.yaml changed
+  git show HEAD~1:repos.yaml > /tmp/repos.before.yaml
+  fullsend repos install --changed-from /tmp/repos.before.yaml`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("changed-from") && opts.changedFrom == "" {
+				return fmt.Errorf("--changed-from requires a path to an older repos.yaml; an empty value would select every declared repository")
+			}
 			opts.repoFilter = args
 			opts.gitlabToken = getGitLabToken(cmd)
 			secrets := append([]string{opts.gitlabToken, opts.openAIAPIKey, opts.jiraToken, opts.jiraClientSecret}, roleTokenValues(opts.gitlabRoleTokens)...)
 			ctx, restore := reposVerboseContext(cmd, secrets...)
 			defer restore()
+			if opts.jsonOutput {
+				return runReposInstallJSON(ctx, opts, cmd.OutOrStdout(), cmd.ErrOrStderr(), secrets...)
+			}
 			return runReposInstall(ctx, opts)
 		},
 	}
 	cmd.SetFlagErrorFunc(removedReposInstallFlagError)
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
+	cmd.Flags().StringVar(&opts.changedFrom, "changed-from", "", "path to an older version of repos.yaml; select only the repositories whose resolved configuration differs from it, or that it does not declare (intersected with any positional repositories)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "preview what would change without applying")
+	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr")
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
@@ -687,6 +732,12 @@ func removedReposInstallFlagError(_ *cobra.Command, err error) error {
 }
 
 func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
+	return runReposInstallWithReport(ctx, opts, nil, os.Stdout)
+}
+
+// runReposInstallWithReport keeps the optional JSON recorder local to this
+// run. Text-mode callers pass nil and keep the usual progress stream.
+func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -702,7 +753,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return err
 	}
 
-	printer := ui.New(os.Stdout)
+	printer := ui.New(progress)
 
 	// When no WIF provider is supplied, converge derives the project
 	// number of each repository's effective GCP project (--vertex-project
@@ -731,7 +782,46 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	if err := manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation failed: %w", err)
 	}
+	// Record the manifest immediately after validation. Early failures can
+	// then report any known outcomes, including containment failures.
+	if report != nil {
+		report.setManifest(manifest)
+	}
 	printer.StepDone(fmt.Sprintf("Loaded manifest with %d repo entries", manifest.TotalRepoCount()))
+
+	// The factory creates each forge client lazily, on its first use.
+	var clients repos.ForgeClientFactory
+	switch {
+	case opts.testFactory != nil:
+		clients = opts.testFactory
+	case opts.testClient != nil:
+		clients = newSingleClientFactory(opts.testClient)
+	default:
+		clients = newForgeClientFactoryWithRedaction(opts.gitlabToken, manifest, report.noteCredential)
+	}
+
+	// --changed-from narrows the selection to the repositories whose
+	// effective configuration changed (#10532) before anything else reads
+	// the forge, so live install and dry run converge the same repositories
+	// and an empty selection ends here with no forge call.
+	//
+	// A glob validation or listing error with some resolved targets
+	// leaves changedErr set: like selectionMatchErr below, it is returned
+	// only after containment-only recovery has run for the resolved
+	// repositories, and no installation stage runs.
+	var changedErr error
+	if opts.changedFrom != "" {
+		narrowed, held, err := selectChangedRepos(ctx, opts, manifest, clients, printer)
+		if err != nil {
+			return err
+		}
+		if narrowed == nil {
+			return nil
+		}
+		opts = narrowed
+		changedErr = held
+	}
+
 	// ADR 0175: record the saved allow_insecure_pipeline_variables opt-ins
 	// for every GitLab check this command runs, and warn about each one.
 	ctx = repos.WithGitLabPipelineVarOptIns(ctx, manifest)
@@ -746,17 +836,45 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// undeclared selector fails before any credential lookup or write.
 	// The Forgejo lifecycle then resolves every selected instance's token
 	// before its first write and never contacts an unselected instance.
-	sel, err := manifest.SplitForgejoSelectors(opts.repoFilter)
-	if err != nil {
-		return err
+	var sel repos.ForgejoSelection
+	if opts.changedSelected {
+		// The changed selection is forge-aware already: qualified Forgejo
+		// selectors name one instance each, and the bare names are
+		// github/gitlab repositories.
+		if len(opts.changedForgejo) > 0 {
+			sel, err = manifest.SplitForgejoSelectors(opts.changedForgejo)
+			if err != nil {
+				return err
+			}
+		}
+		sel.Rest = opts.repoFilter
+		sel.RunOthers = len(sel.Rest) > 0
+	} else {
+		sel, err = manifest.SplitForgejoSelectors(opts.repoFilter)
+		if err != nil {
+			return err
+		}
 	}
 	installForgejo := func() error {
 		if len(sel.Targets) == 0 {
 			return nil
 		}
 		printer.StepStart(fmt.Sprintf("Installing %d Forgejo repos", len(sel.Targets)))
-		results, err := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo).Install(ctx, sel.Targets)
-		printForgejoResults(os.Stdout, results)
+		lc := newForgejoLifecycle(manifest, opts.dryRun, opts.testForgejo)
+		if report != nil {
+			// Capture the selected instance's token, whether from its
+			// configured environment variable or the OAuth fallback.
+			newClient := lc.NewClient
+			lc.NewClient = func(baseURL, token string) (repos.ForgejoFileClient, error) {
+				report.noteCredential(token)
+				return newClient(baseURL, token)
+			}
+		}
+		results, err := lc.Install(ctx, sel.Targets)
+		printForgejoResults(progress, results)
+		if report != nil {
+			report.addForgejo(results)
+		}
 		if err != nil {
 			return fmt.Errorf("forgejo install: %w", err)
 		}
@@ -764,6 +882,11 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		return nil
 	}
 	if !sel.RunOthers {
+		// No github or gitlab repository is left to contain, so a held
+		// changed-selection failure stops the install before Forgejo writes.
+		if changedErr != nil {
+			return changedErr
+		}
 		return installForgejo()
 	}
 	if len(opts.repoFilter) > 0 {
@@ -777,16 +900,6 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// manifest or forge write.
 	if err := requireDeclaredSelections(manifest, opts.repoFilter); err != nil {
 		return err
-	}
-
-	var clients repos.ForgeClientFactory
-	switch {
-	case opts.testFactory != nil:
-		clients = opts.testFactory
-	case opts.testClient != nil:
-		clients = newSingleClientFactory(opts.testClient)
-	default:
-		clients = newForgeClientFactory(opts.gitlabToken, manifest)
 	}
 
 	// Every selector must also match a declared repository once glob
@@ -810,7 +923,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// unrelated Forgejo failure (missing token, unreachable instance) must not
 	// leave an interrupted GitLab bootstrap's elevated access in place.
 	var forgejoErr error
-	if selectionMatchErr == nil {
+	if selectionMatchErr == nil && changedErr == nil {
 		forgejoErr = installForgejo()
 	}
 
@@ -858,11 +971,21 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 				Owner: gr.Owner, Repo: gr.Repo,
 				Error: fmt.Errorf("GitLab trigger account recovery: %w", cErr),
 			})
+			if report != nil {
+				report.noteFailed(containFailedRepos[len(containFailedRepos)-1])
+			}
 			continue
 		}
 	}
 	if selectionMatchErr != nil {
-		errs := []error{fmt.Errorf("matching repository selection: %w; repos install only selects repositories the manifest declares; nothing was changed. Declare a missing repository first, for example:\n  fullsend repos set 'github.repos[\"owner/repo\"]' '{}'", selectionMatchErr)}
+		errs := []error{fmt.Errorf("matching repository selection: %w; repos install only selects repositories the manifest declares; nothing was changed. Declare a missing repository first, for example:\n  fullsend repos set 'github.repos[\"owner/repo\"]' '{}'", selectionMatchErr), changedErr}
+		for _, r := range containFailedRepos {
+			errs = append(errs, r.Error)
+		}
+		return errors.Join(errs...)
+	}
+	if changedErr != nil {
+		errs := []error{changedErr}
 		for _, r := range containFailedRepos {
 			errs = append(errs, r.Error)
 		}
@@ -908,6 +1031,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			Owner: a.Owner, Repo: a.Repo,
 			Error: fmt.Errorf("adoption required: %s exists without the managed-configuration ownership marker (ADR-0122); see the guidance above; nothing was written", preset.OverlayPath),
 		})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 
 	// The token-scope check only reads, so it runs before install plans any
@@ -933,6 +1059,13 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	var deferredOutput []func()
 	deferOutput := func(f func()) { deferredOutput = append(deferredOutput, f) }
 	manifestChanged := false
+	// The JSON report lists the per-repository manifest edits planned
+	// below once the manifest holds them.
+	var manifestEdits []repos.ManifestEdit
+	var recordEdit repos.ManifestEditFunc
+	if report != nil {
+		recordEdit = func(e repos.ManifestEdit) { manifestEdits = append(manifestEdits, e) }
+	}
 
 	// Plan trace signing key writes (ADR 0154) and record their public keys
 	// in the manifest entries, under the same deferred-persist contract. It
@@ -947,8 +1080,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		ManifestPath: opts.manifest,
 		Deferred:     !opts.dryRun,
 		RepoFilter:   opts.repoFilter,
-		ExcludeRepos: adoptionSkip,
+		ExcludeRepos: append(containFailedKeys(containFailedRepos), adoptionSkip...),
 		Rotate:       opts.rotateTraceSigningKey,
+		RecordEdit:   recordEdit,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
@@ -965,6 +1099,9 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Err))
 		skipped = append(skipped, name)
 		skippedRepos = append(skippedRepos, repos.ConvergeResult{Owner: r.Owner, Repo: r.Repo, Error: r.Err})
+		if report != nil {
+			report.noteSkipped(skippedRepos[len(skippedRepos)-1])
+		}
 	}
 	if len(traceKeyPlans) > 0 {
 		manifestChanged = true
@@ -982,6 +1119,7 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		Deferred:     !opts.dryRun,
 		RepoFilter:   opts.repoFilter,
 		ExcludeRepos: skipped,
+		RecordEdit:   recordEdit,
 	}, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
@@ -1071,6 +1209,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("writing manifest: %w", err)
 		}
 	}
+	// The manifest now holds the planned edits, or with --dry-run would.
+	if opts.manifest != "" {
+		report.setManifestEdits(manifestEdits)
+	}
 	for _, flush := range deferredOutput {
 		flush()
 	}
@@ -1086,6 +1228,10 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 		if fcErr != nil {
 			return fcErr
 		}
+
+		// The update PR body lists the scaffold files and only counts the
+		// vendored assets appended below.
+		scaffoldFiles := files
 
 		// When the manifest enables vendor for this repo, append vendored
 		// binary and content files to the scaffold commit so they are
@@ -1107,7 +1253,15 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			return fmt.Errorf("getting repo info: %w", repoErr)
 		}
 		meta := repos.BuildScaffoldPRMetadata(ctx, fc.Client, owner, repo, upstreamTag,
-			repos.ScaffoldMetadataOpts{GuardInstalled: &installed, DeliveredFiles: files})
+			repos.ScaffoldMetadataOpts{
+				GuardInstalled: &installed,
+				DeliveredFiles: files,
+				Changes: &repos.ScaffoldChanges{
+					Files:         scaffoldFiles,
+					VendoredFiles: len(files) - len(scaffoldFiles),
+					Actions:       repos.ScaffoldActionsFromContext(ctx),
+				},
+			})
 		if rc.Forge == repos.ForgeGitLab {
 			meta.CommitMsg += " [skip ci]"
 			meta.PRTitle += " [skip ci]"
@@ -1121,8 +1275,14 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 			}
 			meta.CommitMsg += "\n\n" + trailer
 		}
-		_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
+		if report == nil {
+			_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
+				targetRepo.DefaultBranch, meta, files, direct, nil)
+			return commitErr
+		}
+		res, commitErr := layers.CommitScaffoldFilesResult(ctx, fc.Client, printer, owner, repo,
 			targetRepo.DefaultBranch, meta, files, direct, nil)
+		report.notePullRequest(owner, repo, res.ProposalURL)
 		return commitErr
 	}
 
@@ -1588,6 +1748,12 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 	// preserved.
 	reconcileFailedGitLabWebhookSafety(ctx, opts, clients, manifest, printer, webhookSafetyDone,
 		failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos)
+
+	if report != nil {
+		report.addInstallResults(manifest, result.Results,
+			[][]repos.ConvergeResult{failed, postInstallFailedRepos, pollStateFailedRepos, roleFailedRepos},
+			nil)
+	}
 
 	printer.Blank()
 	installedCount := len(installed) - installedPostFail - roleFailInstalledCount
@@ -2062,6 +2228,82 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 		}
 	}
 	return trailers, nil
+}
+
+// selectChangedRepos loads and validates the older manifest named by
+// --changed-from and returns opts with the repository selection narrowed
+// to the repositories whose effective configuration changed (#10532),
+// intersected with the positional selection, which is checked against the
+// manifest first as install checks it. It returns nil, after saying so,
+// when nothing changed: install then ends with no forge call.
+//
+// When some targets resolve but another positional glob is unmatched or a
+// listing fails, return the narrowed options with heldErr. The caller can
+// still contain the resolved GitLab repositories before returning the error.
+// Every other error returns no selection.
+func selectChangedRepos(ctx context.Context, opts *reposInstallConfig, manifest *repos.Manifest, clients repos.ForgeClientFactory, printer *ui.Printer) (narrowed *reposInstallConfig, heldErr, err error) {
+	printer.StepStart(fmt.Sprintf("Comparing with %s", opts.changedFrom))
+	before, err := repos.LoadManifest(ctx, opts.changedFrom)
+	if err != nil {
+		return nil, nil, fmt.Errorf("loading --changed-from manifest: %w", err)
+	}
+	if err := before.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("--changed-from manifest validation failed: %w", err)
+	}
+	sel, err := manifest.SplitForgejoSelectors(opts.repoFilter)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := requireDeclaredSelections(manifest, sel.Rest); err != nil {
+		return nil, nil, err
+	}
+	// Replacing the positional filter with the changed names below would
+	// drop a glob selector no declared repository matches, which ordinary
+	// install rejects. Resolve glob selectors against the manifest first,
+	// before any narrowing or the empty-selection success. Explicit
+	// selectors were just checked locally, so they need no forge call.
+	//
+	// Preserve a selection error until containment has run for the changed
+	// GitLab targets that did resolve. It still blocks ordinary installation.
+	var selectionErr error
+	for _, s := range sel.Rest {
+		if strings.ContainsAny(s, "*?[") {
+			selectionErr = repos.RequireDeclaredSelections(ctx, manifest, clients, sel.Rest)
+			break
+		}
+	}
+	selected, err := repos.ChangedRepoSelectors(ctx, before, manifest, clients, opts.repoFilter)
+	if err != nil {
+		err = fmt.Errorf("selecting the repositories changed since %s: %w", opts.changedFrom, err)
+		var listErr *repos.ChangedListingError
+		if !errors.As(err, &listErr) {
+			return nil, nil, err
+		}
+	}
+	heldErr = errors.Join(selectionErr, err)
+	if len(selected) == 0 {
+		if heldErr != nil {
+			return nil, nil, heldErr
+		}
+		printer.StepDone(fmt.Sprintf("No repository configuration changed since %s; nothing to install", opts.changedFrom))
+		return nil, nil, nil
+	}
+	if heldErr == nil {
+		printer.StepDone(fmt.Sprintf("Selected %d repositories whose configuration changed since %s: %s",
+			len(selected), opts.changedFrom, strings.Join(selected, ", ")))
+	}
+	next := *opts
+	next.repoFilter = nil
+	next.changedForgejo = nil
+	next.changedSelected = true
+	for _, name := range selected {
+		if strings.HasPrefix(name, repos.ForgejoSelectorPrefix) {
+			next.changedForgejo = append(next.changedForgejo, name)
+		} else {
+			next.repoFilter = append(next.repoFilter, name)
+		}
+	}
+	return &next, heldErr, nil
 }
 
 // requireDeclaredSelections rejects positional repository selections that

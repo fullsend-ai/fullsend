@@ -46,13 +46,16 @@ func describeEvent(ne *normevent.Event) string {
 	return desc
 }
 
-// looksLikeRequest reports whether an event reads as a request for an agent:
-// a label change (a trigger label). On Jira only a label asks for an agent
-// (ADR 0096), so other events, such as a comment, typed command or not, are
-// expected to match no agent and are not counted toward the no-match
-// warning.
+// looksLikeRequest reports whether an event reads as a person's request for
+// an agent: a label add (a trigger label) by a human. On Jira only adding a
+// label asks for an agent (ADR 0096), so other events, such as a label
+// removal or a comment, typed command or not, are expected to match no agent
+// and are not counted toward the no-match warning. Nor is a label a bot adds
+// (ADR 0172): most, such as triage's status labels and the run label, match
+// no agent on purpose.
 func looksLikeRequest(ne *normevent.Event) bool {
-	return ne.Transition.Label != nil
+	return ne.Actor.Kind == normevent.ActorHuman &&
+		ne.Transition.Label != nil && ne.Transition.Label.Action == "added"
 }
 
 // warnNoMatch writes a ::warning:: annotation when the cycle served

@@ -71,7 +71,7 @@ repository.
 
 - `/fs-triage` and `/fs-review` slash commands (observation agents)
 - Ability to label, close, and reopen issues. A triage user can apply
-  labels such as `ready-to-code`, but that label only dispatches the code
+  labels such as `fs:code:ready`, but that label only dispatches the code
   agent when applied by a user with `write` access or by an agent bot.
   A `/ok-to-test <sha>` comment from a triage user does not authorize the
   optional Forgejo behaviour suite in this repository. Ask someone with
@@ -502,8 +502,9 @@ Write, Maintainer, and Admin requests follow the same steps:
    then approves and merges the pull request.
 
 An objection counts when a maintainer posts it before the `/fs-code`
-comment. Once a request is approved, it is finished. A concern raised
-after that goes through [Revoking access](#revoking-access).
+comment. A withdrawal counts whenever it is posted. Once a request is
+approved, it is finished. A concern raised after that goes through
+[Revoking access](#revoking-access).
 
 Your own approval does not count toward your request. You do not
 comment `/fs-code` on your own request, and you do not approve its pull

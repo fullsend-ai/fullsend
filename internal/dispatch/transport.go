@@ -8,21 +8,13 @@ import (
 )
 
 // ErrTransportBudget marks a dispatch refused because its payload cannot
-// fit the transport budget (the poller's maxEventPayloadChunks *
-// dispatchPayloadChunkSize base64 characters). The refusal is
-// deterministic — the same event re-marshals to the same oversized
-// payload — so it is permanent for that event: the GitLab poller
-// (internal/poll's dispatch loop) drops the event without spending its
-// retry budget, and the Jira poller (internal/jirapoll's checkpoint
-// commit) advances the issue's checkpoint past the refused record,
-// instead of either wedging the entity behind an endless retry of a
-// refusal that cannot succeed. The webhook dispatcher (internal/poll's
-// webhook dispatch step) is the third consumer: it fails its job with
-// the error — a re-run or payload replay re-refuses the event — instead
-// of dropping or advancing. The refusal sites in internal/poll
-// (dispatch()'s outer budget check, buildEventPayload's command-note
-// fail-closed and encodeJiraEventPayload's budget error) wrap it, so
-// pollers match it with errors.Is.
+// fit the transport budget. The GitLab poller drops the event without
+// spending its retry budget. On a GitLab target the Jira poller advances
+// the issue's checkpoint once its other records dispatch. On the direct
+// GitHub path it holds the issue's checkpoint so the request can be rebuilt
+// from updated Jira data within the backfill window. The webhook dispatcher
+// fails its job. Refusal sites wrap this error so callers can match it with
+// errors.Is.
 var ErrTransportBudget = errors.New("dispatch transport budget exceeded")
 
 // TransportLabelsLimit is the byte bound the GitLab transport
@@ -43,8 +35,9 @@ const TransportLabelsLimit = 1024
 
 // BoundTransportLabels returns labels unchanged when their JSON
 // serialization fits TransportLabelsLimit. On overflow it first reserves
-// one copy of each exact control label (IsControlLabel) and the smallest
-// valid fix budget across both spellings. These finite controls together
+// one copy of each exact control label (IsControlLabel) and one copy of
+// the smallest valid fix budget (either spelling). Mixed lists do not
+// reserve two copies of the same N. These finite controls together
 // use at most 129 JSON bytes (derived from ControlLabels and the longest
 // valid budget spelling, and pinned by
 // TestControlReservationFitsTransportLimit so a longer control label

@@ -18,12 +18,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/dispatch"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
+	"github.com/fullsend-ai/fullsend/internal/forge/gitlab"
+	"github.com/fullsend-ai/fullsend/internal/harness"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch"
 	"github.com/fullsend-ai/fullsend/internal/jirapoll"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
@@ -82,10 +85,54 @@ func (m *Matcher) Match(_ context.Context, event *normevent.Event) ([]jirapoll.D
 	return records, nil
 }
 
+var _ jirapoll.RefusalReporter = (*Matcher)(nil)
+
+// RefusedAgents names the agents whose trigger matches a person's Jira
+// label add but whose role threshold the person does not meet, so the
+// poller can remove the label as its answer to the refused request (ADR
+// 0096). A label that no trigger matches is not a request and stays on, as
+// does a label added by a bot or by an actor whose role lookup failed. It
+// is for an event Match returned no record for: when the actor may start
+// an agent the label matches, the run removes the label instead. Match
+// skips an agent whose trigger fails to evaluate, so when the trigger of
+// an agent the actor may start fails while another agent is refused, the
+// refusal is not proven: RefusedAgents returns an error, and the label
+// stays on.
+func (m *Matcher) RefusedAgents(event *normevent.Event) ([]string, error) {
+	if event.Source.System != normevent.SystemJira ||
+		event.Transition.Label == nil || event.Transition.Label.Action != "added" ||
+		event.Actor.Kind != normevent.ActorHuman ||
+		(event.Actor.RoleVerified != nil && !*event.Actor.RoleVerified) {
+		return nil, nil
+	}
+	allowed, refused := harnessdispatch.PartitionAuthorizedHarnessesWith(m.Candidates, event, m.Auth)
+	// MatchHarnesses also reports a refused agent's trigger that fails to
+	// evaluate, which Match, evaluating only allowed agents, never sees.
+	matched, err := harnessdispatch.MatchHarnesses(refused, event)
+	if err != nil || len(matched) == 0 {
+		return nil, err
+	}
+	eventMap, err := event.ToMap()
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range allowed {
+		if _, err := harness.EvaluateTrigger(h.Harness.Trigger, eventMap); err != nil {
+			return nil, fmt.Errorf("the trigger of agent %q, which the actor may start, failed to evaluate: %w", h.Name, err)
+		}
+	}
+	var names []string
+	for _, h := range matched {
+		names = append(names, h.Name)
+	}
+	return names, nil
+}
+
 // EventPipelineDispatcher is the GitLab dispatch surface the record
-// dispatcher needs; poll.Poller implements it.
+// dispatcher needs. The deadline bounds preflight reads and the start
+// of each attempt. A zero deadline leaves only ctx in effect.
 type EventPipelineDispatcher interface {
-	DispatchJiraEvent(ctx context.Context, stage string, event *normevent.Event) error
+	DispatchJiraEvent(ctx context.Context, deadline time.Time, stage string, event *normevent.Event) error
 }
 
 // GitLabDispatcher is the jirapoll output driver for GitLab targets. It
@@ -94,24 +141,87 @@ type EventPipelineDispatcher interface {
 // record's agent.
 type GitLabDispatcher struct {
 	Poller EventPipelineDispatcher
+
+	// CreationLimitWait is how long to wait after GitLab's pipeline
+	// creation limit before trying the record again (default: 1m). The
+	// limit counts the pipelines a project creates per minute (25 on
+	// GitLab.com), so a minute lets it reset.
+	CreationLimitWait time.Duration
 }
 
-// Dispatch implements jirapoll.RecordDispatcher.
+var _ jirapoll.DeadlineDispatcher = GitLabDispatcher{}
+
+// DefaultCreationLimitWait is GitLabDispatcher's default CreationLimitWait.
+const DefaultCreationLimitWait = time.Minute
+
+// Dispatch implements jirapoll.RecordDispatcher. It is DispatchBy with
+// ctx's deadline, if any, as the dispatch deadline.
 func (d GitLabDispatcher) Dispatch(ctx context.Context, record jirapoll.DispatchRecord) error {
+	deadline, _ := ctx.Deadline()
+	return d.DispatchBy(ctx, deadline, record)
+}
+
+// DispatchBy implements jirapoll.DeadlineDispatcher. Preflight reads, retry
+// waits and the start of each create are bounded by deadline (zero for
+// none); a create GitLab has already received finishes under ctx and the
+// HTTP client's timeout, so its acknowledgement is not lost.
+//
+// When GitLab refuses the create with its pipeline creation limit (HTTP
+// 400, see gitlab.IsPipelineCreationLimit), DispatchBy waits
+// CreationLimitWait and tries the same record again, for as long as the
+// wait ends before deadline. Otherwise, or without a deadline, it wraps
+// jirapoll.ErrStopDispatch, so the poll stops sending for the cycle and the
+// issue is sent again from its first record in the next cycle. A 400 that
+// is not recognized as the creation limit fails only this record.
+func (d GitLabDispatcher) DispatchBy(ctx context.Context, deadline time.Time, record jirapoll.DispatchRecord) error {
+	event, err := recordEvent(record)
+	if err != nil {
+		return err
+	}
+	wait := d.CreationLimitWait
+	if wait <= 0 {
+		wait = DefaultCreationLimitWait
+	}
+	for {
+		err = d.Poller.DispatchJiraEvent(ctx, deadline, record.Agent, event)
+		if !gitlab.IsPipelineCreationLimit(err) {
+			break
+		}
+		if deadline.IsZero() || !time.Now().Add(wait).Before(deadline) {
+			return fmt.Errorf("%w: GitLab's pipeline creation limit would not reset before the dispatch deadline: %w", jirapoll.ErrStopDispatch, err)
+		}
+		log.Printf("GitLab's pipeline creation limit was reached dispatching %s; waiting %s before trying it again", record.Agent, wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: waiting out GitLab's pipeline creation limit: %w", jirapoll.ErrStopDispatch, ctx.Err())
+		}
+	}
+	if errors.Is(err, dispatch.ErrTransportBudget) {
+		return fmt.Errorf("%w: %w", jirapoll.ErrDiscardRecord, err)
+	}
+	return err
+}
+
+// recordEvent recovers the normalized event embedded in record's
+// event_payload.
+func recordEvent(record jirapoll.DispatchRecord) (*normevent.Event, error) {
 	var payload struct {
 		NormalizedEvent json.RawMessage `json:"_normalized_event"`
 	}
 	if err := json.Unmarshal([]byte(record.EventPayload), &payload); err != nil {
-		return fmt.Errorf("parse event payload for %s: %w", record.Agent, err)
+		return nil, fmt.Errorf("parse event payload for %s: %w", record.Agent, err)
 	}
 	if len(payload.NormalizedEvent) == 0 {
-		return fmt.Errorf("event payload for %s has no _normalized_event", record.Agent)
+		return nil, fmt.Errorf("event payload for %s has no _normalized_event", record.Agent)
 	}
 	event, err := normevent.ParseJSON(payload.NormalizedEvent)
 	if err != nil {
-		return fmt.Errorf("event payload for %s: %w", record.Agent, err)
+		return nil, fmt.Errorf("event payload for %s: %w", record.Agent, err)
 	}
-	return d.Poller.DispatchJiraEvent(ctx, record.Agent, event)
+	return event, nil
 }
 
 // WorkflowDispatcher is the GitHub dispatch surface the record dispatcher
@@ -146,6 +256,14 @@ type GitHubDispatcher struct {
 	Deadline time.Time // no dispatch call runs past it; zero means none
 }
 
+// CheckRecordBudget checks the signed inputs locally, before the poller
+// admits the issue's records to the cycle. Dispatch encodes and signs the
+// request again at send time.
+func (d GitHubDispatcher) CheckRecordBudget(record jirapoll.DispatchRecord) error {
+	_, err := d.signedInputs(record)
+	return err
+}
+
 // Dispatch implements jirapoll.RecordDispatcher. Once the deadline or the
 // cycle has passed, a call sends nothing and wraps jirapoll.ErrStopDispatch,
 // whatever the record: every later call would fail the same way. A record
@@ -172,9 +290,21 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
 	}
+	inputs, err := d.signedInputs(record)
+	if err != nil {
+		return err
+	}
+	err = d.Client.DispatchWorkflow(ctx, d.Owner, d.Repo, d.Workflow, d.Ref, inputs)
+	if err != nil && (gh.IsRateLimitError(err) || ctx.Err() != nil) {
+		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
+	}
+	return err
+}
+
+func (d GitHubDispatcher) signedInputs(record jirapoll.DispatchRecord) (map[string]string, error) {
 	raw, err := json.Marshal(record)
 	if err != nil {
-		return fmt.Errorf("encode record: %w", err)
+		return nil, fmt.Errorf("encode record: %w", err)
 	}
 	inputs := map[string]string{
 		RecordInput:    string(raw),
@@ -182,13 +312,9 @@ func (d GitHubDispatcher) Dispatch(ctx context.Context, record jirapoll.Dispatch
 	}
 	encoded, _ := json.Marshal(inputs) // a map of strings always encodes
 	if len(encoded) > maxDispatchInputs {
-		return fmt.Errorf("its inputs take %d bytes, over GitHub's limit of %d: %w", len(encoded), maxDispatchInputs, dispatch.ErrTransportBudget)
+		return nil, fmt.Errorf("its inputs take %d bytes, over GitHub's limit of %d: %w", len(encoded), maxDispatchInputs, dispatch.ErrTransportBudget)
 	}
-	err = d.Client.DispatchWorkflow(ctx, d.Owner, d.Repo, d.Workflow, d.Ref, inputs)
-	if err != nil && (gh.IsRateLimitError(err) || ctx.Err() != nil) {
-		return fmt.Errorf("%w: %w", jirapoll.ErrStopDispatch, err)
-	}
-	return err
+	return inputs, nil
 }
 
 // RecordValidity is how long a record's signature verifies after the poll

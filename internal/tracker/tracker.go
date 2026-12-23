@@ -444,8 +444,7 @@ type LabelCatalog interface {
 	// LabelExists reports whether the tracker knows label for project:
 	// a repository label on GitHub (matched without regard to case), a
 	// project or inherited group label on GitLab (matched exactly), or,
-	// on Jira, a label in the site's label catalog (labels already used
-	// in the site; matched exactly).
+	// on Jira, a label already used on the site (matched exactly).
 	LabelExists(ctx context.Context, project, label string) (bool, error)
 	// EnsureLabel creates label for project with spec's metadata when the
 	// tracker does not know it yet. An existing label is left unchanged,
@@ -524,9 +523,9 @@ type MoveResult struct {
 // callers generally need not care which ran.
 //
 // ForgeClient implements close-and-recreate through forge.Client (create
-// in the destination, provenance comments, close the source). Native
-// transfer is not wired yet. Other tracker clients may still return
-// ErrNotSupported.
+// in the destination, provenance comments, close the source). JiraClient
+// implements the same mechanism, storing provenance in entity properties
+// instead of HTML comments. Native transfer is not wired yet.
 type Mover interface {
 	// MoveIssue relocates the issue (sourceProject, number) into
 	// targetProject and reports where it landed.

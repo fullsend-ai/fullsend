@@ -198,7 +198,7 @@ func TestProbeComponents_VariableCheckError(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.FileContents["acme/api/.github/workflows/fullsend.yaml"] = []byte("name: fullsend")
 	addThinCallerFiles(fc, "acme", "api")
-	fc.Errors["GetRepoVariable"] = fmt.Errorf("API rate limit")
+	fc.Errors["GetRepoVariableInfo"] = fmt.Errorf("API rate limit")
 
 	_, err := ProbeComponents(context.Background(), fc, "acme", "api", ForgeGitHub, defaultForgeConfig, nil)
 	if err == nil {

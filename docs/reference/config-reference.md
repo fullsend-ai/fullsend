@@ -209,7 +209,10 @@ Emergency stop. When set to `true`, all agent dispatch is disabled for the
 repository. Uses pointer semantics in the layered config system — `nil`
 (omitted) falls through to parent; an explicit `false` is a local decision
 that does not fall through. `fullsend run` checks it too and stops before
-the agent starts; see [Kill switch](../cli/run.md#kill-switch).
+the agent starts. On GitHub, the agent jobs in fullsend's reusable workflows
+also read the switch at the head of the default branch, so turning it on
+there stops jobs that are already queued; see
+[Kill switch](../cli/run.md#kill-switch).
 
 **Migration from `keep_history`:** the top-level `keep_history` key is
 removed. A repository's own `.fullsend/config.yaml` (and
@@ -283,8 +286,9 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   (e.g., `triage.yaml` → `triage`). Must start with an alphanumeric character
   and contain only `[a-zA-Z0-9_-]`.
 - **`ref`** — Branch or tag resolved when the agent was adopted via
-  `fullsend agent add`. When present, `fullsend agent update` re-resolves
-  against this ref. Empty for SHA-pinned or legacy entries.
+  `fullsend agent add`. A branch uses its name (`ref: main`). A tag uses
+  `tag:<name>` (`ref: tag:v1.0.0`). `fullsend agent update` resolves only
+  that branch or tag. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
   parent-layer agent by name. The Jira poller evaluates the enabled,
@@ -596,7 +600,10 @@ tracker:
   runs independently of status-comment settings. API failures warn without
   failing the run. The label remains after cancellation or failure.
   Choose a name that does not collide with your poll query's trigger/exclusion
-  labels. See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
+  labels, and that no harness `trigger:` matches: the poller's own account
+  adds the run label, and a label it adds can start agents (see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
+  See [Tracking runs in Jira](../guides/user/jira-integration.md#tracking-runs-with-an-optional-label).
 - **`tracker.jira.poll.enabled`** — Controls the managed poll workflow. `true`
   installs or enables it, `false` removes or disables it. When `poll` or
   `poll.enabled` is omitted, the workflow is not installed. `fullsend poll
@@ -685,7 +692,22 @@ credential types, or only one of the client ID and secret, is an error. The
 client exchanges the credential with the `client_credentials` grant at
 `https://auth.atlassian.com/oauth/token`. It sends the resulting Bearer
 access token to the same `api_url` gateway and refreshes it before it
-expires. Other unknown keys under
+expires. The OAuth app needs a scope for each call fullsend makes. Grant the
+classic scope. Use a granular scope only when the app cannot take the classic
+one. `write:issue.property:jira` passes the poller's property check and does
+not authorize the label edit. See
+[Required OAuth 2.0 scopes](../guides/user/jira-integration.md#required-oauth-20-scopes).
+
+| Call | Classic scope | Granular scope |
+|---|---|---|
+| Poller preflight, `GET /rest/api/3/myself` | `read:jira-user` | `read:user:jira`, `read:application-role:jira`, `read:group:jira`, `read:avatar:jira` |
+| Issue search and read | `read:jira-work` | Use the classic scope |
+| Add a comment | `write:jira-work` | Use the classic scope |
+| Transition an issue | `write:jira-work` | `write:issue:jira`, `write:issue.property:jira` |
+| `GET /rest/api/3/issue/{issueIdOrKey}` before a label change | `read:jira-work` | `read:issue:jira`, plus the other read scopes [Atlassian lists for this call](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issues/#api-rest-api-3-issue-issueidorkey-get) |
+| `PUT /rest/api/3/issue/{issueIdOrKey}` to add or remove a label | `write:jira-work` | `write:issue:jira` |
+
+Other unknown keys under
 `tracker.jira`, `tracker.jira.poll`, and `tracker.jira.allowed_targets` are
 rejected too.
 
@@ -859,8 +881,8 @@ GitLab authorization
 
 | Key | Meaning |
 |---|---|
-| `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role |
-| `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role |
+| `write.groups`, `write.accounts` | Jira groups (by name or group ID) and Jira account IDs granted the fullsend `write` role. A bot's account ID here also lets the labels it adds start agents |
+| `triage.groups`, `triage.accounts` | Jira groups and account IDs granted the fullsend `triage` role. A bot's account ID here also lets the labels it adds start agents |
 | `write.groups_from`, `write.accounts_from`, `triage.groups_from`, `triage.accounts_from` | The name of an environment variable that holds that list as comma-separated values, instead of the inline list |
 | `labels` | How a label-added event is authorized: `jira_editors` (default once the entry is present), `allowlist`, or `project_roles` |
 
@@ -885,11 +907,19 @@ GitLab authorization
   label, which needs Jira's Edit Issues permission. `allowlist` checks the
   label author against the same `write` and `triage` lists. `project_roles`
   uses the Jira project role lookup.
+- **Labels that bots add:** a label added by the poller's own account, or by
+  an account that a list names by account ID, follows the same `labels` rule.
+  Under `allowlist`, only an account entry gives such a bot its role. Other
+  bots' labels start nothing. A listed account that the poller does not
+  recognize as a bot follows the rules for a person. At most 10 labels that
+  bots add to one issue in 24 hours start agents
+  ([ADR 0172](../ADRs/0172-let-bot-added-labels-start-agents-on-jira.md); see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
 - Group entries are resolved with Jira's user-groups API, once per actor per
   poll cycle. That needs the poller account to hold the Browse users and
-  groups global permission. Account entries need no Jira call. Project-role
-  resolution calls the same API for an actor when a project role is granted
-  to a group.
+  groups global permission. Account entries need no Jira call. A group entry
+  never admits a bot or gives it a role. Project-role resolution calls the
+  same API for an actor when a project role is granted to a group.
 
 - **Lists from the environment:** on a public repository, anyone can read
   `config.yaml`, including the lists. `groups_from` and `accounts_from` name
@@ -1085,7 +1115,9 @@ flag is an error). See
   surrounding spaces and no `$`.
 - **`service_account`** — GitLab `vertex-wif` only. The email of a service
   account the agent job impersonates after the federated token exchange
-  (`<name>@<project>.iam.gserviceaccount.com`). `fullsend repos install`
+  (`<name>@<project>.iam.gserviceaccount.com`, where `<name>` is 6-30
+  lowercase letters, digits, and hyphens, starting with a letter and not
+  ending with a hyphen). `fullsend repos install`
   writes it as the `FULLSEND_GCP_SERVICE_ACCOUNT` CI/CD variable. Default:
   unset, which keeps direct federated identity.
 
@@ -1333,7 +1365,8 @@ of the `vault_*` fields:
   contain whitespace or control characters. Jira-sourced runs add it to
   the work item before sandbox setup, on a best-effort basis, from
   `connections.jira` (declared explicitly or translated from
-  `tracker.jira.run_label`).
+  `tracker.jira.run_label`). Keep it out of every harness `trigger:` (see
+  [Labels that bots add](../guides/user/jira-integration.md#labels-that-bots-add)).
 - **`poll`** — Jira only. The `jira-poll` driver's limits, the replacement
   for the same keys under `tracker.jira.poll`, with the same bounds and
   defaults: `max_dispatches_per_cycle`, a whole number from 1 to 250 (default
@@ -1467,6 +1500,54 @@ in memory into provider-named entries. Nothing is rewritten on disk:
   [Harness Reference](harness-reference.md#overlay-config-fields)).
   `config.tracker` is only the raw legacy block and is absent once `tracker`
   is migrated.
+
+**Deprecation warnings.** Every `fullsend` command that loads configuration,
+including read-only commands, warns on stderr about each layer that declares
+a `tracker` block, including a block that a more specific layer replaces. Each
+layer is reported once per process. The warning names the layer and the next
+step. It never changes the configuration, `tracker` keeps working, and
+machine-readable stdout (for example `fullsend lint --format json`) is
+unaffected:
+
+- A repository's `.fullsend/config.yaml` is reported by commands that read a
+  local `.fullsend` directory and by `fullsend github setup` for the target
+  repository. If `repos.yaml` manages the repository, run
+  `fullsend repos migrate-tracker`, apply it with `--write`, and then run
+  `fullsend repos install`. Otherwise, edit the file.
+- A managed `config:` layer in `repos.yaml` is reported by every
+  `fullsend repos` command that loads the manifest. The warning names the
+  layer path, such as `defaults.config` or `github.repos["acme/api"].config`.
+  Run `fullsend repos migrate-tracker -f <manifest>`. For a manifest loaded
+  from a URL, run the command on a local copy and publish the result. The URL
+  is shown without credentials, query, or fragment.
+- A preset can be a `config_base` preset (named by its source), a
+  `fullsend github setup --config` preset, or an installed
+  `.fullsend/config.base.yaml`. `fullsend repos migrate-tracker` does not
+  rewrite presets, so edit the preset source and update the hash that pins
+  it.
+
+Configuration generated by `fullsend github setup`, and by a first
+`fullsend repos install` of a pristine repository, still records the upstream
+issue-creation default as a `tracker` block, so later commands report it too.
+`connections` and `entity_sources` produce no warning. Vault-only
+connections next to `tracker` are not a conflict. A `tracker` block combined
+with entity configuration still fails validation as described above, and the
+error also points to `fullsend repos migrate-tracker`.
+
+**Explicit migration of `repos.yaml`.**
+[`fullsend repos migrate-tracker`](../cli/repos.md#repos-migrate-tracker)
+moves the `tracker` blocks of the managed `config:` layers in `repos.yaml` to
+the same provider-named `connections` entries and `entity_sources.jira`. By
+default it only previews the changes; `--write` applies them atomically. It
+refuses, and leaves the manifest unchanged, when any affected repository would
+behave differently, when a harness overlay condition depends on
+`config.tracker` or on a connection's `origin`, or when a `config_base` preset
+declares `tracker`. Creation `allowed_targets` and enabled Jira polling migrate
+without agent bindings. Before using `--write`, deploy a Fullsend build that
+includes #10133, #10134, and #10135 and agent definitions that include
+fullsend-ai/agents#2324, #2426, and #2459 (no release version is named; v0.59.0
+does not contain all of them); see
+[Prerequisites](../cli/repos.md#prerequisites).
 
 **Compatibility.** `entity_sources`, entity connection kinds, and
 `agents[].entities` need a Fullsend release that reads managed configuration

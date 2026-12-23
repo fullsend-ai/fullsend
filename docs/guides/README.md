@@ -18,6 +18,7 @@ Guides for onboarding organizations and configuring GitHub or GitLab — the fir
 Guides for organization owners and repository administrators who manage fullsend installations.
 
 - [Operations](getting-started/operations.md) — Enrollment, configuration updates, status checks, uninstall, standalone commands, and [private-CA GitLab trust](getting-started/operations.md#private-ca-self-hosted-gitlab)
+- [Upgrading fullsend](getting-started/upgrading.md) — Upgrade procedure, version compatibility, rollback, and migration notes for each release
 - [Advanced setup](infrastructure/advanced-setup.md) — Alternative installation paths, setup flags, custom app sets, and manual WIF configuration
 - [OpenAI Workload Identity](infrastructure/openai-workload-identity.md) — Run GPT models on the pi runtime without a stored OpenAI key: console setup, repository variables, local runs, troubleshooting
 
@@ -43,6 +44,7 @@ Guides for developers working in repositories where fullsend is active.
 - [Using an inference gateway](user/inference-gateway.md) — Reach models through an OpenAI/Anthropic-compatible gateway with direct OIDC trust (no token exchange) or a gateway key
 - [Bugfix workflow](user/bugfix-workflow.md) — End-to-end guide to how fullsend handles a bug report from issue to merge
 - [Issue commands](user/issues-commands.md) — Read, create, move, comment on, and transition issues across GitHub, GitLab, and Jira (`fullsend issues get`, `find-duplicates`, `create`, `move`, `post-comment`, `transition`, `add-label`, `remove-label`, the Jira `list-components`, `add-component`, `remove-component`, and the typed-field `get-fields` and `set-fields`)
+- [Migrating default-agent labels](user/migrating-agent-labels.md) — Move custom triggers, dashboards, and allowlists from legacy default-agent labels to the `fs:<agent>:<purpose>` names
 - [OWNERS file authorization](user/owners-file-authorization.md) — Authorize agent dispatch via Prow-style OWNERS files
 - [Running agents locally](user/running-agents-locally.md) — Run fullsend agents on your machine using released binaries (macOS + Linux)
 - [Tightening command scanning](user/tightening-command-scanning.md) — Commit a `.tirith/policy.yaml` to make sandbox command scanning stricter for your repository

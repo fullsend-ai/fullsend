@@ -122,6 +122,7 @@ const (
 // Compile-time interface checks.
 var _ forge.Client = (*LiveClient)(nil)
 var _ forge.GitHubExtensions = (*LiveClient)(nil)
+var _ forge.IssueCloseReasoner = (*LiveClient)(nil)
 var _ forge.RateLimitReporter = (*LiveClient)(nil)
 var _ forge.APICallReporter = (*LiveClient)(nil)
 var _ forge.APIQuotaReporter = (*LiveClient)(nil)
@@ -1588,7 +1589,7 @@ func (c *LiveClient) CreateOrUpdateFileOnBranch(ctx context.Context, owner, repo
 
 	return c.retryOnRepoRace(ctx, path, func() error {
 		// Try to get existing file on the branch for its SHA.
-		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+branch, nil)
+		existingResp, err := c.do(ctx, http.MethodGet, apiPath+"?ref="+url.QueryEscape(branch), nil)
 		if err != nil {
 			return fmt.Errorf("check existing file on branch: %w", err)
 		}
@@ -1907,7 +1908,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	// the ref may not be materialized yet (async auto_init).
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2114,7 +2115,7 @@ func (c *LiveClient) commitFilesTo(ctx context.Context, owner, repo, branch, mes
 	refPayload := map[string]string{
 		"sha": newCommit.SHA,
 	}
-	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, branch), refPayload)
+	refUpdateResp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, escapePathSegments(branch)), refPayload)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
@@ -2162,7 +2163,7 @@ func (c *LiveClient) DeleteFiles(ctx context.Context, owner, repo, message strin
 func (c *LiveClient) deleteFilesOnce(ctx context.Context, owner, repo, branch, message string, paths []string) (int, error) {
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, branch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(branch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2720,7 +2721,7 @@ func (c *LiveClient) ListRepositoryFiles(ctx context.Context, owner, repo string
 	// 2. Get branch ref → commit SHA.
 	var commitSHA string
 	if err := c.retryOnRepoRace(ctx, "get branch ref", func() error {
-		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+		refResp, refErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 		if refErr != nil {
 			return fmt.Errorf("get branch ref: %w", refErr)
 		}
@@ -2810,8 +2811,10 @@ func (c *LiveClient) DeleteFile(ctx context.Context, owner, repo, path, message 
 }
 
 // GetRef returns the commit SHA for the given ref path (e.g., "heads/main", "tags/v0").
+// Each segment of refPath is escaped: git allows "#" and "%" in a ref name,
+// and unescaped they would cut or break the request path.
 func (c *LiveClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, refPath))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/%s", owner, repo, escapePathSegments(refPath)))
 	if err != nil {
 		return "", fmt.Errorf("get ref %s/%s@%s: %w", owner, repo, refPath, err)
 	}
@@ -2850,7 +2853,7 @@ func (c *LiveClient) GetBranchRef(ctx context.Context, owner, repo, branch strin
 // CompareCommits compares two commits and returns their relationship status:
 // "ahead" (head is ahead of base), "behind", "identical", or "diverged".
 func (c *LiveClient) CompareCommits(ctx context.Context, owner, repo, base, head string) (string, error) {
-	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, base, head))
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", owner, repo, escapePathSegments(base), escapePathSegments(head)))
 	if err != nil {
 		return "", fmt.Errorf("compare commits %s/%s %s...%s: %w", owner, repo, base, head, err)
 	}
@@ -2892,7 +2895,7 @@ func (c *LiveClient) CreateBranch(ctx context.Context, owner, repo, branchName s
 	}
 
 	// Step 2: Get the SHA of the default branch.
-	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, repoInfo.DefaultBranch))
+	refResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/git/ref/heads/%s", owner, repo, escapePathSegments(repoInfo.DefaultBranch)))
 	if err != nil {
 		return fmt.Errorf("get ref for default branch: %w", wrapForbidden(err))
 	}
@@ -2947,7 +2950,7 @@ func (c *LiveClient) DeleteBranch(ctx context.Context, owner, repo, branchName s
 // than 404, so that response is mapped to forge.ErrNotFound here; the
 // generic APIError.Unwrap 422 handling is deliberately left unchanged.
 func (c *LiveClient) DeleteRef(ctx context.Context, owner, repo, refPath string) error {
-	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, refPath)); err != nil {
+	if err := c.delete_(ctx, fmt.Sprintf("/repos/%s/%s/git/refs/%s", owner, repo, escapePathSegments(refPath))); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity &&
 			strings.Contains(lowerAPIErrorText(apiErr), "reference does not exist") {
@@ -3432,11 +3435,17 @@ func (c *LiveClient) GetTokenScopes(ctx context.Context) ([]string, error) {
 
 // CreateRepoSecret creates or updates an encrypted repository secret.
 func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, value string) error {
+	_, err := c.CreateOrUpdateRepoSecret(ctx, owner, repo, name, value)
+	return err
+}
+
+// CreateOrUpdateRepoSecret reports whether GitHub created a repository secret.
+func (c *LiveClient) CreateOrUpdateRepoSecret(ctx context.Context, owner, repo, name, value string) (bool, error) {
 	value = strings.TrimSpace(value)
 	// Step 1: Get the repo's public key for secret encryption.
 	keyResp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/public-key", owner, repo))
 	if err != nil {
-		return fmt.Errorf("get public key: %w", err)
+		return false, fmt.Errorf("get public key: %w", err)
 	}
 
 	var pubKey struct {
@@ -3444,13 +3453,13 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		Key   string `json:"key"`
 	}
 	if err := decodeJSON(keyResp, &pubKey); err != nil {
-		return fmt.Errorf("decode public key: %w", err)
+		return false, fmt.Errorf("decode public key: %w", err)
 	}
 
 	// Step 2: Decode the public key and encrypt the secret value.
 	keyBytes, err := base64.StdEncoding.DecodeString(pubKey.Key)
 	if err != nil {
-		return fmt.Errorf("decode public key base64: %w", err)
+		return false, fmt.Errorf("decode public key base64: %w", err)
 	}
 
 	var recipientKey [32]byte
@@ -3458,7 +3467,7 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 
 	encrypted, err := box.SealAnonymous(nil, []byte(value), &recipientKey, nil)
 	if err != nil {
-		return fmt.Errorf("encrypt secret: %w", err)
+		return false, fmt.Errorf("encrypt secret: %w", err)
 	}
 
 	// Step 3: Upload the encrypted secret. The key lookup above was a
@@ -3468,15 +3477,15 @@ func (c *LiveClient) CreateRepoSecret(ctx context.Context, owner, repo, name, va
 		"key_id":          pubKey.KeyID,
 	}
 	if err := checkMutationGuard(ctx, fmt.Sprintf("create secret %s on %s/%s", name, owner, repo)); err != nil {
-		return err
+		return false, err
 	}
 
 	resp, err := c.put(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name), payload)
 	if err != nil {
-		return fmt.Errorf("create secret %s: %w", name, err)
+		return false, fmt.Errorf("create secret %s: %w", name, err)
 	}
 	resp.Body.Close()
-	return nil
+	return resp.StatusCode == http.StatusCreated, nil
 }
 
 // RepoSecretExists checks if a secret exists in a repository.
@@ -3500,11 +3509,24 @@ func (c *LiveClient) RepoSecretExists(ctx context.Context, owner, repo, name str
 // exists. GitHub encrypts secrets and masks them in logs, and they have no
 // branch-protection scoping, so an existing secret reports both controls.
 func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, name string) (forge.SecretProtection, error) {
-	exists, err := c.RepoSecretExists(ctx, owner, repo, name)
-	if err != nil || !exists {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s/actions/secrets/%s", owner, repo, name))
+	if isNotFound(err) {
+		return forge.SecretProtection{}, nil
+	}
+	if err != nil {
 		return forge.SecretProtection{}, err
 	}
-	return forge.SecretProtection{Exists: true, Masked: true, Protected: true}, nil
+	var metadata struct {
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return forge.SecretProtection{}, err
+	}
+	return forge.SecretProtection{
+		Exists: true, Masked: true, Protected: true,
+		CreatedAt: metadata.CreatedAt, UpdatedAt: metadata.UpdatedAt,
+	}, nil
 }
 
 // CreateOrUpdateRepoVariable creates or updates a repository Actions variable.
@@ -3932,6 +3954,20 @@ func isAlreadyExistsValidationError(err *APIError) bool {
 // CloseIssue closes an issue by number.
 func (c *LiveClient) CloseIssue(ctx context.Context, owner, repo string, number int) error {
 	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed"})
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+// CloseIssueWithReason closes an issue and sets its state_reason. An
+// unsupported reason is rejected before any request.
+func (c *LiveClient) CloseIssueWithReason(ctx context.Context, owner, repo string, number int, reason string) error {
+	if !forge.ValidIssueCloseReason(reason) {
+		return fmt.Errorf("unsupported issue close reason %q", reason)
+	}
+	resp, err := c.patch(ctx, fmt.Sprintf("/repos/%s/%s/issues/%d", owner, repo, number), map[string]string{"state": "closed", "state_reason": reason})
 	if err != nil {
 		return err
 	}

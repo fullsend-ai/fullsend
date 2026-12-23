@@ -318,7 +318,7 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   metrics. It is gated on `runtime-claude-gateway`, which is **not** declared by
   default, skips when `E2E_INFERENCE_GATEWAY_URL` is unset, and should run
   against a sandbox image built from main.
-- **Per-agent (every run):** `Given the repository agents are configured with:` with a YAML docstring (`triage:\n  runtime: dummy`) sets runtime/model/effort/trigger on the leased repo's `agents:` entries (a name-only entry for a built-in, the sourced entry for a custom agent; only the settings given change) — validated the way `fullsend run` validates them — and CleanupScenario restores the pre-scenario `agents:` list. Pair it with `the repository runtime is "<real runtime>"` and pin every agent the scenario can dispatch (triage hands off to `code` via `ready-to-code`) back to `dummy`, then assert `the run selected the "dummy" runtime from "agents.triage"`, which also checks `runtime_source` in `metrics.json` ends with that entry — proof the per-agent entry decided, at dummy cost. The gated second scenario in the same file leaves the repo on `dummy` and puts one custom agent on pi with `model: haiku` from its entry (the harness says `opus`); `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model` checks `requested_model`, `override_source`, the reported `model` and `num_turns` in `metrics.json`. See `features/runtime/agent-settings.feature`.
+- **Per-agent (every run):** `Given the repository agents are configured with:` with a YAML docstring (`triage:\n  runtime: dummy`) sets runtime/model/effort/trigger on the leased repo's `agents:` entries (a name-only entry for a built-in, the sourced entry for a custom agent; only the settings given change) — validated the way `fullsend run` validates them — and CleanupScenario restores the pre-scenario `agents:` list. Pair it with `the repository runtime is "<real runtime>"` and pin every agent the scenario can dispatch (triage hands off to `code` via `fs:code:ready`) back to `dummy`, then assert `the run selected the "dummy" runtime from "agents.triage"`, which also checks `runtime_source` in `metrics.json` ends with that entry — proof the per-agent entry decided, at dummy cost. The gated second scenario in the same file leaves the repo on `dummy` and puts one custom agent on pi with `model: haiku` from its entry (the harness says `opus`); `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model` checks `requested_model`, `override_source`, the reported `model` and `num_turns` in `metrics.json`. See `features/runtime/agent-settings.feature`.
 
 Do not add runtime coverage behind new `fullsend admin` flags. Use the repository config steps above.
 
@@ -861,13 +861,14 @@ everything else stays `scenario` — never retried, never masked.
 | Collaborator invitation pending (access requested, not yet granted) | the `gh.ErrInvitationPending` sentinel |
 | Terminal setup-poll exhaustion — repo never visible after creation, or dispatch workflow never settles | `behaviourfail.Mark` in the install ensure path |
 | A not-dispatched timeout on a repo installed fresh for the scenario, where the [dispatch diagnostics](#dispatch-diagnostics) find, after the full grace wait and an untruncated listing, that the waited-for workflow has no run at all, for any event. GitHub can report the workflow `active` before Actions reacts to events, and the first event is then dropped ([#9779](https://github.com/fullsend-ai/fullsend/issues/9779)). A timeout joined with another error stays `scenario` | `behaviourfail.Mark` in `CollectFailureLogs` (`markFreshRepoNoRun` in `steps/debuglogs.go`), recorded by the After hook |
-| An agent run's GitHub API pre-flight check gives up because its sandbox cannot resolve the API host: the log of any workflow run saved for the scenario that did not succeed contains `GitHub API unreachable from sandbox (DNS resolution failed)`. The fault can outlast the pre-flight's retries on one sandbox; retrying the scenario starts a fresh one ([#10334](https://github.com/fullsend-ai/fullsend/issues/10334)). The HTTP 403 proxy-allowlist and `connection not permitted` variants are policy errors and stay `scenario`, as does a failure joined with another error | `behaviourfail.Mark` in `CollectFailureLogs` (`markSandboxDNSPreflight` in `steps/debuglogs.go`), recorded by the After hook |
+| An agent run's GitHub API pre-flight check gives up because its sandbox cannot resolve the API host: the log of any workflow run saved for the scenario that did not succeed contains `GitHub API unreachable from sandbox (DNS resolution failed)`. The fault can outlast the pre-flight's retries on one sandbox. The run first replaces its sandbox up to twice ([#10474](https://github.com/fullsend-ai/fullsend/issues/10474)), and the message reaches the log only if every replacement fails too (a run that cannot replace its sandbox at all fails with a message without it, so it stays `scenario`). Retrying the scenario then starts a fresh one ([#10334](https://github.com/fullsend-ai/fullsend/issues/10334)). The HTTP 403 proxy-allowlist and `connection not permitted` variants are policy errors and stay `scenario`, as does a failure joined with another error | `behaviourfail.Mark` in `CollectFailureLogs` (`markSandboxDNSPreflight` in `steps/debuglogs.go`), recorded by the After hook |
 | The Cloudflare preview-mint deploy still fails after 3 attempts (10 and 30 seconds apart, each under a new preview alias) with a transient Cloudflare API error: `[code: 10013]`, or no code but a failed Cloudflare API request or network error ([#10309](https://github.com/fullsend-ai/fullsend/issues/10309)). Any other error code (an auth error, for example), a credential problem, and in-repo failures (validation, the mint-wasm build, wrangler bundling) fail at once and stay `scenario` | `behaviourfail.Mark` in `deployCFMint` (`drivers/install/repopool_cfmint_previews.go`) |
 | A preview mint on `*.workers.dev` answers with Cloudflare's own HTML error page and a 5xx status instead of a response from the Worker ([#10471](https://github.com/fullsend-ai/fullsend/issues/10471)): `fullsend mint status` reports `status endpoint returned HTTP 5xx: HTML error page (Cloudflare Error NNNN, ...)`, or the mint probe records such a page for `/v1/token` or `/health`. The page must carry a Cloudflare error code (for example `Cloudflare Error 1101`): every response on `*.workers.dev` passes through Cloudflare, so HTML or a Ray ID alone does not tell Cloudflare's page from the Worker's. The failure message gives the HTTP status, the error code and the Ray ID, from the `cf-ray` header or the page. When the HSTS check finds several mismatches, all are reported, and the failure is `infrastructure` only if every one is such a page. A JSON response from the Worker, an HTML 5xx without a Cloudflare error code, a `text/plain` body, any 4xx, a missing header on a 2xx response, and a mint that is not on `*.workers.dev` stay `scenario` | `behaviourfail.Mark` in `markPreviewMintHTML5xx` (`steps/preview_mint_html.go`), from the mint status and mint probe steps |
 | Post-install validation reads a file setup has just committed and GitHub still answers 404 after every retry (5 attempts, backing off 2, 4, 8 and 16 seconds) | `behaviourfail.Mark` in `getFileWithRetry` (`drivers/install/validate.go`) |
 | GCP WIF quota or rate limit during inference provisioning (provision and status wait) | `behaviourfail.Mark` on matched CLI stderr signatures |
 | `fullsend github setup` fails during repo setup because the forge client gave up on a GitHub 500–504, or GitHub reset the HTTP/2 stream (`stream error: stream ID N; CANCEL; received from peer`), or GitHub answered `github api: 404 Not Found` on the just-created repo during `create blob`, `create tree`, `create commit`, `update ref` or `get public key` ([#10324](https://github.com/fullsend-ai/fullsend/issues/10324)). Setup runs as a subprocess, so `gh.IsServerError` cannot see a typed error. Any other setup failure, a 404 on another step (a repo lookup or an App installation, for example), another 4xx or a validation error, stays `scenario`. A GraphQL server error during setup also stays `scenario`, because none has been observed there (#9497). | `behaviourfail.Mark` on the CLI's final `Error:` line (`markGitHubSetupTransient` in `drivers/install/common/setup.go`) |
-| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap until the server uses a named tunnel ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
+| The Cloudflare quick-tunnel service fails while the OpenBao server for Vault scenarios starts: Cloudflare rate-limits the quick tunnel (`error code: 1015` in the tunnel container's output), or the service returns no tunnel ID (`failed to parse quick Tunnel ID` in the tunnel container's output, after which cloudflared exits; [#10337](https://github.com/fullsend-ai/fullsend/issues/10337)). The tunnel wait stops at once instead of waiting for its timeout. OpenBao removes the tunnel, waits 15 seconds and starts one replacement tunnel, which counts toward its 3 tunnel attempts. If the replacement fails too, however it fails, the start fails as a service failure. With `BEHAVIOUR_OPENBAO=true`, the feature's Vault scenarios then fail as `infrastructure`, so the run can earn the infrastructure retry, which starts a fresh tunnel. In auto mode (unset, what CI uses) this row applies only when the containers cannot be removed: otherwise, as a stopgap for runs without a [named tunnel](#named-tunnel) ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)), the Vault scenarios are skipped instead, with a `::warning title=Vault scenarios skipped::` annotation ([#10375](https://github.com/fullsend-ai/fullsend/issues/10375)); see [Vault (OpenBao) server](#vault-openbao-server). The trace collector runs the same check, but its start failure only logs a warning and tracing is skipped. | `behaviourfail.Mark` in `quickTunnelServiceFailed` (`drivers/install/trace_collector.go`), reached from `openBao.awaitTunnel` |
+| A Cloudflare API call fails while the OpenBao server for Vault scenarios sets up or deletes its [named tunnel](#named-tunnel): a transport error, or a 429 or 5xx response. The start fails, and the feature's Vault scenarios fail as `infrastructure` in auto mode too: the quick-tunnel skip does not apply to a named tunnel. The same applies when the tunnel's connector does not report ready within 2 minutes. Other API errors, such as a 403 from a token that lacks a permission, are not infrastructure. | `behaviourfail.Mark` in `cloudflareTunnelAPI.call` and `openBao.startNamedTunnel` (`drivers/install/openbao_named_tunnel.go`) |
 | e2e auth-token mint or download failure at bootstrap: a transport error, or a 429 or 5xx response | `behaviourfail.Mark` at the e2etest token source |
 | A write that times out ambiguously and is not resent, because the request may already have been applied (`forge.WithoutAmbiguousRetry`, whoever set it — a guarded step-time mutation or an install-path write such as a slot delete alike); the suite retries the scenario, it does not resend the request — the timeout counterpart of the server-error row above, with the same scope | the forge client's `NotRetriedError` (`internal/forge/github`), matched by `failclass` |
 | A step-time mutation blocked by the lease guard because the scenario's leased slot was taken over mid-run; the guard fails closed before any write, and the retried scenario allocates a fresh slot. Provisioning-time lease races (see below) stay `scenario` | `behaviourfail.Mark` on the steps' `errLeaseLost` (`verifyLease` in `pkg/behaviourtest/steps/lease_guard.go`) |
@@ -1237,6 +1238,8 @@ BEHAVIOUR_ARTIFACT_DIR=        # CI upload-artifact root for debug logs and run 
 BEHAVIOUR_FAILURE_CLASS_FILE=  # extra direct path for failure-class.json; the retry wrapper sets it to a private temp file when BEHAVIOUR_ARTIFACT_DIR is unset
 BEHAVIOUR_TRACE_COLLECTOR=     # job-scoped OTel Collector: unset = on in GitHub Actions when BEHAVIOUR_ARTIFACT_DIR is set; true/false to force
 BEHAVIOUR_OPENBAO=             # feature-scoped OpenBao for Vault scenarios: unset = on in GitHub Actions with Podman, else skipped; true = required; false = off
+CLOUDFLARE_TUNNEL_API_TOKEN=   # with CLOUDFLARE_TUNNEL_ZONE: reach OpenBao through a per-run named tunnel; either unset = quick tunnel
+CLOUDFLARE_TUNNEL_ZONE=        # test zone for the named tunnel's bt-openbao-<suffix> hostname
 BEHAVIOUR_CONFIG_PRESET=       # optional local path or HTTPS URL forwarded as github setup --config
 PLAYBACK_RUNTIME=              # unset: normal "dummy" runtime; "dummy-playback": install.PlaybackDriver's installation runtime
 ENVIRONMENT=dev               # mint/infra target: dev (default, local and PRs), stage (push to main), github-emulator (a GitHub emulator), or forgejo-dev (managed local Forgejo stack)
@@ -1256,9 +1259,9 @@ When `BEHAVIOUR_CONFIG_PRESET` is set to a local path or HTTPS URL, install driv
 
 When `ENVIRONMENT=stage`, the suite selects the `RepoPoolCFMintStage` driver which deploys a durable CF Worker mint at `stage-mint.fullsend.sh` and uses the `halfsend` org with a non-vendored per-repo install (referencing main HEAD via `--fullsend-ref=main`). The `halfsend` org uses the same repo pool pattern as the DEV pool orgs.
 
-Triage scenarios apply the `ready-for-triage` label (not `/fs-triage` comments)
-because reusable dispatch filters bot-authored `/fs-triage` comments before
-starting the triage stage, and CI uses minted e2e installation tokens.
+Triage scenarios exercise both `fs:triage:ready` and the legacy
+`ready-for-triage` label. CI uses minted e2e installation tokens, so reusable
+dispatch filters out bot-authored `/fs-triage` comments before starting triage.
 
 ### Repo-slot GC
 
@@ -1364,8 +1367,10 @@ start it.
    issuer. OpenBao fetches the issuer's signing keys through OIDC discovery.
    Then write a policy that grants `read` on `secret/data/fullsend-bt/*` and
    nothing else.
-4. Start a Cloudflare quick tunnel to give the server a public HTTPS address,
-   as Vault connections require. The address goes into trusted base
+4. Start a Cloudflare tunnel to give the server a public HTTPS address, as
+   Vault connections require: a per-run [named tunnel](#named-tunnel) when
+   `CLOUDFLARE_TUNNEL_API_TOKEN` and `CLOUDFLARE_TUNNEL_ZONE` are both set,
+   otherwise a quick tunnel. The address goes into trusted base
    configuration as the connection's `vault_address`.
 5. Enable a stdout audit device and record the `traceparent` and `tracestate`
    request headers unhashed. OpenBao has no OpenTelemetry support, so this
@@ -1402,10 +1407,11 @@ job-issued OIDC token. Otherwise `StartVaultServer` returns a skip reason, so
 local runs skip them. Set it to `true` to make a missing prerequisite an error
 instead of a skip, or `false` to turn the scenarios off.
 
-The Cloudflare quick-tunnel service can be unavailable from GitHub-hosted
-runners for long stretches: it rate-limits the tunnel (`error code: 1015`) or
-returns no tunnel ID. `Start` tries up to 3 quick tunnels in total, each given
-2 minutes:
+The rest of this passage, down to the stopgap note, applies to the quick
+tunnel only. The Cloudflare quick-tunnel service can be unavailable from
+GitHub-hosted runners for long stretches: it rate-limits the tunnel
+(`error code: 1015`) or returns no tunnel ID. `Start` tries up to 3 quick
+tunnels in total, each given 2 minutes:
 
 - A tunnel that stalls without either line is replaced at once.
 - When the tunnel container logs either failure, `Start` removes the tunnel,
@@ -1432,11 +1438,12 @@ When the start fails with a service failure:
   `infrastructure` error, as listed in the
   [infrastructure table](#failure-classification-and-infrastructure-retry).
 
-This skip is a stopgap until the server is reached through a named tunnel
-([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). While it is
-in place, a run whose quick-tunnel service fails can pass without checking
-Vault. The annotation is the only sign on the workflow run summary that the
-Vault scenarios were skipped.
+This skip is a stopgap for runs without a [named tunnel](#named-tunnel)
+([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). In such a
+run, a quick-tunnel service failure lets the run pass without checking Vault.
+The annotation is the only sign on the workflow run summary that the Vault
+scenarios were skipped. With a named tunnel configured, there is no skip: every
+start failure is returned.
 
 `features/platform/vault-runner-secrets.feature` exercises the server. Its
 steps live in `pkg/behaviourtest/steps/vault.go`:
@@ -1470,6 +1477,60 @@ issues no GitHub Actions job OIDC token, so they run only in the live
 behaviour job. To debug a failure, find the run's trace ID in its trace file
 or job log. Then search `openbao/<container>/openbao.log` for that ID in the
 `traceparent` header of each login and read request.
+
+#### Named tunnel
+
+Quick tunnels have no SLA and are limited from GitHub runner egress, so the
+server can instead be reached through a named tunnel on our own Cloudflare
+account ([#10376](https://github.com/fullsend-ai/fullsend/issues/10376)). It
+is used when both of these runner environment variables are set. If either is
+unset, the quick tunnel is used, so local runs and forks work unchanged. When
+only one is set, the server logs which one is missing.
+
+- `CLOUDFLARE_TUNNEL_API_TOKEN`: a Cloudflare API token with
+  `Account › Cloudflare Tunnel › Edit` on the account that owns the test zone,
+  and `Zone › DNS › Edit` and `Zone › Zone › Read` on the test zone only. The
+  zone permission lets the server look up the zone's ID and account. The token
+  is registered with the process secret redactor. Its `_TOKEN` suffix also
+  registers it with the debug-log redactor, and
+  `scripts/redact-behaviour-artifacts.sh` masks it in uploaded artifacts once
+  the workflow passes it to the redaction step.
+- `CLOUDFLARE_TUNNEL_ZONE`: the test zone, for example `bt.example.com`. Each
+  server gets the hostname `bt-openbao-<suffix>.<zone>`.
+
+Behaviour runs from different pull requests and merge groups overlap, and
+Cloudflare spreads one named tunnel's requests across all its connectors. A
+shared tunnel would therefore send one run's Vault logins to another run's
+server, so each server creates its own tunnel instead:
+
+1. Delete stale entries: `bt-openbao-*` tunnels with no live connector, and
+   `bt-openbao-*` CNAMEs under the zone that point at a tunnel, created more
+   than 2 hours ago. These
+   are left behind by cancelled runs. The behaviour job's timeout is shorter
+   than 2 hours, so no running job's entries are deleted. This cleanup has a
+   1-minute limit. A failure only logs a warning.
+2. Create a remotely managed tunnel named `bt-openbao-<run id>-<suffix>`.
+3. Set its ingress to send `bt-openbao-<suffix>.<zone>` to the server's
+   loopback URL, and everything else to a 404.
+4. Add a proxied DNS record: `CNAME bt-openbao-<suffix>` →
+   `<tunnel id>.cfargotunnel.com`.
+5. Read the tunnel's connector token, register it with the redactor, and run
+   `cloudflared tunnel run` with the token in its `TUNNEL_TOKEN` environment
+   variable. The token reaches the container through Podman's environment,
+   never a command line. `Start` waits up to 2 minutes for the connector to
+   report ready. A named tunnel is not replaced: a connector that never gets
+   ready fails the start as `infrastructure`.
+
+`Stop` removes the tunnel container, then deletes the DNS record, then the
+tunnel's connections and the tunnel itself, then stops the server. The same
+cleanup runs when a start fails after the tunnel was created. A deletion that
+fails is retried by the next `Stop` call. A Cloudflare API transport error, 429
+or 5xx is an `infrastructure` failure (see the
+[infrastructure table](#failure-classification-and-infrastructure-retry)).
+
+In CI, `.github/workflows/e2e.yml` sets them from the repository secret
+`TEST_CLOUDFLARE_TUNNEL_API_TOKEN` and the repository variable
+`TEST_CLOUDFLARE_TUNNEL_ZONE`, and passes the token to the redaction step.
 
 ### Rate-limit observability
 
@@ -2349,5 +2410,23 @@ and then bounded on its own by `leaseVerifyTimeout` (two minutes), so a
 check begun just before the cleanup deadline can finish up to that bound
 past it. The only non-test caller, `suite.afterScenario`, calls
 `steps.CleanupScenario` with the scenario's context unchanged.
+
+**`jiramock` project change:** an issue added with `AddIssue` now reports
+`fields.project.key`, the part of its key before the first `-`, as Jira
+does. The Jira poller reads the issue again before it removes the label of
+a refused request, and removes it only while the issue is in a project it
+polls. A non-breaking addition.
+
+**`jiramock` label edits and `State.SetEditClock` addition:** a PUT on
+`/rest/api/3/issue/{key}` now applies the `add` and `remove` operations of
+`update.labels` to the issue. It records one changelog entry by the account
+`/myself` returns, or none when the labels stay the same, and moves `updated`
+forward. It answers 204 with no body; before, it answered 200 with the issue
+and changed nothing. Any other edit gets a 400, and any other method on that
+path a 405. An edit is recorded at the current time unless
+`SetEditClock(now func() time.Time)` sets another time source, which a test
+that places its activity in the past needs. This is deliberately not treated
+as a breaking change: no external suite is known to rely on the old
+behaviour.
 
 Bump the pinned version when behaviour step vocabulary or `pkg/behaviourtest` APIs change.

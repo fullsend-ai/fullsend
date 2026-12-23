@@ -236,6 +236,7 @@ func CheckOrphanVars(ctx context.Context, client forge.Client,
 	// not required.
 	if cfg.Forge != ForgeGitLab {
 		managedNames[forge.VarTraceSigningKeyID] = true
+		managedNames[forge.VarDispatchSecretCreatedAt] = true
 	}
 	// FULLSEND_DISPATCH_SECRET is auto-provisioned by install/converge
 	// to sign poll state. It is managed, not an orphan, but is
