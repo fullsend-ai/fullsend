@@ -269,6 +269,18 @@ func withCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 // codeOwnersComponent names the code owners file in convergence actions.
 const codeOwnersComponent = "code-owners"
 
+// preflightCodeOwners plans the code owners file and discards the plan, so
+// install can stop on a file it cannot update before its first write.
+func preflightCodeOwners(ctx context.Context, resolved ResolvedConfig) error {
+	_, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners)
+	return err
+}
+
+// codeOwnersErrorAction describes a code owners planning failure.
+func codeOwnersErrorAction(err error) ComponentAction {
+	return ComponentAction{Component: codeOwnersComponent, Action: "error", Detail: "planning code owners: " + err.Error()}
+}
+
 // convergeCodeOwnersFile plans the managed code owners block for an
 // already-installed or (in a dry run) a new repository. It returns the
 // file to commit, if any, and the action that describes it.

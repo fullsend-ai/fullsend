@@ -685,3 +685,31 @@ func TestConverge_CodeOwnersPlanningFailsBeforeCredentialWrites(t *testing.T) {
 			"unexpected credential action %+v", a)
 	}
 }
+
+// On a fresh install too, a code owners file install cannot update stops
+// the repository before its first write.
+func TestConverge_FreshCodeOwnersPlanningFailsBeforeWrites(t *testing.T) {
+	fc := newFakeClientForBatch("acme/api")
+	fc.Secrets["acme/api/"+forge.SecretGCPProjectID] = true
+	fc.Secrets["acme/api/"+forge.SecretGCPWIFProvider] = true
+	fc.VariableValues["acme/api/"+forge.VarGCPRegion] = "us-central1"
+	fc.FileContents["acme/api/.github/CODEOWNERS"] = []byte(codeOwnersBlockEnd + "\n")
+	m := newConvergeManifest("acme/api")
+	m.GitHub.Repos[0].CodeOwners = []string{"@acme/admins"}
+	cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
+	// A trace signing key plan makes the fresh path write a secret before
+	// Install, the first write a late code owners check would follow.
+	plans, err := ensureTrace(t, fc, TraceKeysConfig{Manifest: cfg.Manifest})
+	require.NoError(t, err)
+	cfg.TraceKeyPlans = plans
+	sc := &fakeScaffoldCommit{}
+
+	result, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+	require.NoError(t, err)
+	failed := result.Failed()
+	require.Len(t, failed, 1)
+	require.Error(t, failed[0].Error)
+	assert.Contains(t, failed[0].Error.Error(), "planning code owners")
+	assertNoForgeWrites(t, fc)
+	assert.False(t, sc.called, "no scaffold commit may be made")
+}

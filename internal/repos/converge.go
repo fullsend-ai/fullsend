@@ -1918,6 +1918,15 @@ func convergeRepo(ctx context.Context,
 			_, staleVendoredActions = applyStaleVendoredPlan(installFiles, plan, cfg.DryRun, repoFullName, progress)
 		}
 
+		// Code owners planning reads and parses any existing code owners
+		// file. Run it before the first write, so a file install cannot
+		// update stops the repository with nothing written.
+		if err := preflightCodeOwners(ctx, resolved); err != nil {
+			cr.Actions = append(cr.Actions, codeOwnersErrorAction(err))
+			cr.Error = fmt.Errorf("convergence errors: %s", codeOwnersErrorAction(err).Detail)
+			return cr
+		}
+
 		// The trace signing key is written before Install, so the seed never
 		// trails the commit that delivers the config naming its key
 		// (ADR 0154). A dry run reports it; a failure stops the repository
@@ -4229,10 +4238,9 @@ func convergeEstablishedPhases(ctx context.Context, d convergeDiscovery, wifProv
 	// it before any credential changes, so a file install cannot update
 	// stops the repository with variables and secrets untouched. The
 	// scaffold phase plans it again and uses that result.
-	if _, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners); err != nil {
-		detail := "planning code owners: " + err.Error()
-		actions := []ComponentAction{{Component: codeOwnersComponent, Action: "error", Detail: detail}}
-		return nil, actions, actions, fmt.Errorf("convergence errors: %s", detail)
+	if err := preflightCodeOwners(ctx, resolved); err != nil {
+		actions := []ComponentAction{codeOwnersErrorAction(err)}
+		return nil, actions, actions, fmt.Errorf("convergence errors: %s", actions[0].Detail)
 	}
 	planFirst := vendoredWIFSource || (d.staleVendored != nil && len(d.staleVendored.Paths) > 0)
 	if !planFirst {

@@ -183,3 +183,21 @@ func TestEligibleCodeOwners_LookupFailureFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, got)
 }
+
+// A team response without a privacy field cannot show the team is
+// visible, so the check fails closed instead of counting it.
+func TestEligibleCodeOwners_TeamPrivacyMissingFailsClosed(t *testing.T) {
+	repoHandler := teamRepoHandler(t, map[string]string{"owner/writers": "push"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Count(strings.Trim(r.URL.Path, "/"), "/") == 3 {
+			fmt.Fprint(w, `{"slug":"writers"}`)
+			return
+		}
+		repoHandler(w, r)
+	}))
+	defer srv.Close()
+
+	got, err := newTestClient(t, srv).EligibleCodeOwners(context.Background(), "owner", "repo", []string{"@owner/writers"})
+	require.ErrorContains(t, err, "missing privacy")
+	assert.Nil(t, got)
+}
