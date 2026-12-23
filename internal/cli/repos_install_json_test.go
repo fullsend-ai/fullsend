@@ -730,6 +730,40 @@ func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
 	assert.NotContains(t, string(doc), url.QueryEscape(secret))
 }
 
+func TestRunReposInstallJSON_PreviewCLIPrerequisite(t *testing.T) {
+	originalSHA, originalVersion, override := commitSHA, version, upstreamRefOverride
+	t.Cleanup(func() { commitSHA, version, upstreamRefOverride = originalSHA, originalVersion, override })
+	commitSHA, version, upstreamRefOverride = strings.Repeat("a", 40), "v0.9.0", ""
+	fc := newInstallFakeClient("acme/api", "acme/web")
+	opts := &reposInstallConfig{
+		manifest: writeTestManifest(t, deliveryTwoRepoManifestYAML), concurrency: 1, direct: true,
+		inferenceProject: "inf-proj", inferenceProjectNumber: "123456789", testClient: fc,
+	}
+	_, _, err := runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	// Only web has a repository change. Both need a newer CLI.
+	delete(fc.VariableValues, "acme/web/FULLSEND_MINT_URL")
+	opts.inferenceProject, opts.inferenceProjectNumber, opts.dryRun = "", "", true
+	doc, _, err := runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	report := decodeInstallReport(t, doc)
+	require.True(t, report.Success)
+	require.Len(t, report.Repos, 2)
+	outcomes := map[string]string{}
+	for _, row := range report.Repos {
+		outcomes[row.Name] = row.Outcome
+		var pending []string
+		for _, a := range row.Actions {
+			if a.Component == "prerequisite:cli-version" {
+				pending = append(pending, a.Action)
+			}
+		}
+		assert.Equal(t, []string{repos.ActionPending}, pending, row.Name)
+	}
+	assert.Equal(t, map[string]string{"api": installOutcomeAlreadyCurrent, "web": installOutcomeUpdated}, outcomes)
+	checkInstallDocumentSchema(t, doc)
+}
+
 func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -752,6 +786,9 @@ func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {
 			require.Error(t, err)
 			report := decodeInstallReport(t, doc)
 			require.False(t, report.Success)
+			assert.Empty(t, fc.CreatedSecrets)
+			assert.Empty(t, fc.CommittedFiles)
+			assert.Empty(t, fc.CommittedFilesToBranch)
 			if tc.lookupErr != nil {
 				// Secret inspection can fail during preflight, before a
 				// repository result exists. Never label that as absence.
@@ -772,8 +809,6 @@ func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {
 				}
 			}
 			assert.ElementsMatch(t, tc.want, got)
-			assert.Empty(t, fc.CreatedSecrets)
-			assert.Empty(t, fc.CommittedFilesToBranch)
 			checkInstallDocumentSchema(t, doc)
 		})
 	}

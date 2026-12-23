@@ -1276,7 +1276,9 @@ parsing an error message.
 - **`prerequisite:cli-version`** with action `pending` means the CLI release
   is older than the repository's effective `fullsend_ref`. The comparison
   requires two semantic versions. A commit SHA or a development build
-  gives no ordering information.
+  gives no ordering information. The outcome describes repository changes.
+  A successful plan can report `already-current` and still list a pending
+  CLI upgrade. Check prerequisites before applying the plan.
 
 Install reports secrets by name and never prints the trace signing seed.
 A `trace_context` edit holds the installation ID, the public verification

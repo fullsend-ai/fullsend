@@ -6780,6 +6780,35 @@ func TestConverge_PerRepoPresetOverrideAndDisable(t *testing.T) {
 	}
 }
 
+func TestConverge_PreviewVersionPrerequisiteOnSuccess(t *testing.T) {
+	fc := newFakeClientForBatch("acme/api", "acme/web")
+	for _, repo := range []string{"api", "web"} {
+		markFullyInstalled(fc, "acme", repo)
+		populateScaffoldContent(t, fc, "acme", repo, "v1.0.0", "https://mint.example.com")
+	}
+	delete(fc.VariableValues, "acme/web/FULLSEND_MINT_URL")
+	cfg := withoutInferenceInputs(convergeCfgWithDefaults(newConvergeManifest("acme/api", "acme/web")))
+	cfg.DryRun, cfg.UpstreamTag = true, "v0.9.0"
+	sc := &fakeScaffoldCommit{}
+	batch, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+	require.NoError(t, err)
+	require.Empty(t, batch.Failed())
+	require.Len(t, batch.Results, 2)
+	for _, result := range batch.Results {
+		assert.Equal(t, result.Repo == "api", result.AlreadyCurrent, result.Repo)
+		assert.Equal(t, result.Repo == "web", result.Converged, result.Repo)
+		var pending []string
+		for _, action := range result.Actions {
+			if action.Component == "prerequisite:cli-version" {
+				pending = append(pending, action.Action)
+			}
+		}
+		assert.Equal(t, []string{ActionPending}, pending, result.Repo)
+	}
+	assert.False(t, sc.called)
+	assert.Empty(t, fc.Variables)
+}
+
 func TestConverge_PreviewVersionPrerequisite(t *testing.T) {
 	for _, tc := range []struct {
 		cli, pin       string

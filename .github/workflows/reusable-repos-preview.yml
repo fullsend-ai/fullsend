@@ -120,14 +120,25 @@ jobs:
             const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
             const prior = comments.find(c => c.user?.login === 'github-actions[bot]' &&
               c.user.type === 'Bot' && c.body?.startsWith(marker + '\n'));
-            // A rerun for an older head must not replace a newer preview.
-            const { data: latest } = await github.rest.pulls.get(pull);
-            if (latest.state !== 'open' || latest.head.sha !== pr.head.sha ||
-                latest.head.repo?.full_name.toLowerCase() !== target) return;
-            if (!prior) {
-              await github.rest.issues.createComment({ ...issue, body });
-            } else if (prior.body !== body) {
-              await github.rest.issues.updateComment({ ...repo, comment_id: prior.id, body });
+            const isCurrent = async () => {
+              const { data: latest } = await github.rest.pulls.get(pull);
+              return latest.state === 'open' && latest.head.sha === pr.head.sha &&
+                latest.head.repo?.full_name.toLowerCase() === target;
+            };
+            if (!await isCurrent()) return;
+            if (prior?.body !== body) {
+              const { data: written } = prior
+                ? await github.rest.issues.updateComment({ ...repo, comment_id: prior.id, body })
+                : await github.rest.issues.createComment({ ...issue, body });
+              // A push can land during the write. Keep the marker so the
+              // next serialized run can replace this notice in place.
+              if (!await isCurrent()) {
+                await github.rest.issues.updateComment({
+                  ...repo, comment_id: written.id,
+                  body: marker + '\n## Fullsend installation preview\n\nThis preview is outdated. Check the latest run.',
+                });
+                return;
+              }
             }
             if (!usable || !report.success || ['failed', 'skipped'].includes(row.outcome)) {
               core.setFailed('The installation preview is incomplete.');
