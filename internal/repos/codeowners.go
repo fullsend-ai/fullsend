@@ -33,8 +33,9 @@ const (
 	manifestCodeOwnersPattern = "repos.yaml"
 )
 
-// codeOwnerPattern accepts @user, @org/team (GitHub) or @group/subgroup
-// (GitLab) and an email address.
+// codeOwnerHandlePattern accepts @user, @org/team (GitHub) or
+// @group/subgroup (GitLab), and codeOwnerEmailPattern accepts an email
+// address.
 var (
 	codeOwnerHandlePattern = regexp.MustCompile(`^@[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?)*$`)
 	codeOwnerEmailPattern  = regexp.MustCompile(`^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$`)
@@ -67,9 +68,10 @@ func firstNonEmptyList(lists ...[]string) []string {
 	return nil
 }
 
-// codeOwnersLocations returns where forgeName reads a code owners file, in
-// the order the forge looks for it. The first location is where install
-// creates the file when the repository has none.
+// codeOwnersLocations returns where forgeName reads a code owners file.
+// The first location is where install creates the file when the
+// repository has none. On GitHub that is also the first place the forge
+// looks; codeOwnersLookupOrder gives the forge's own order.
 func codeOwnersLocations(forgeName string) []string {
 	switch forgeName {
 	case ForgeGitHub:
@@ -276,18 +278,18 @@ func convergeCodeOwnersFile(ctx context.Context, resolved ResolvedConfig, dryRun
 	if !plan.Changed {
 		return nil, []ComponentAction{{Component: codeOwnersComponent, Action: "none", Detail: "code owners entries in " + plan.Path + " are current"}}, nil
 	}
-	action, verb := "update", "update"
+	action, verb, done, doing := "update", "update", "updated", "Updating"
 	if plan.Created {
-		action, verb = "add", "add"
+		action, verb, done, doing = "add", "add", "added", "Adding"
 	}
 	detail := fmt.Sprintf("code owners entries for repos.yaml and the managed workflow files in %s (%s)", plan.Path, strings.Join(resolved.CodeOwners, " "))
 	if dryRun {
 		progress(repoFullName, "dry-run", "Would "+verb+" "+detail)
 		return nil, []ComponentAction{{Component: codeOwnersComponent, Action: action, Detail: "would " + verb + " " + detail}}, nil
 	}
-	progress(repoFullName, "code-owners", "Updating "+detail)
+	progress(repoFullName, "code-owners", doing+" "+detail)
 	return []forge.TreeFile{{Path: plan.Path, Content: plan.Content, Mode: "100644"}},
-		[]ComponentAction{{Component: codeOwnersComponent, Action: action, Detail: verb + "d " + detail}}, nil
+		[]ComponentAction{{Component: codeOwnersComponent, Action: action, Detail: done + " " + detail}}, nil
 }
 
 // convergeManifestProtection runs CheckManifestProtection for a GitHub

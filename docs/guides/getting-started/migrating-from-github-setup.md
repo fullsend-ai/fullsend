@@ -134,7 +134,7 @@ These inputs are never written to `repos.yaml`:
 | Secrets and sensitive provisioning | `--openai-api-key`, `--jira-token`, `--jira-email`, `--jira-client-id`, `--jira-client-secret`, `--vertex-project`, `--vertex-wif-provider`, `--gitlab-role-token role=token` (repeatable), `--gitlab-role-registry`, `--gitlab-token` (or `GITLAB_TOKEN`) |
 | Repository selection | `--changed-from` compares the manifest with an older file for this run. |
 | Local vendoring artifacts | `--fullsend-binary`, `--fullsend-source`. Valid only when a selected repository resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
-| One-run controls | `-f` / `--manifest`, `--dry-run`, `--json`, `--direct`, `--concurrency`, `--force`, `--reactivate-schedules`, `--rotate-gitlab-roles`, `--rotate-gitlab-role`, `--rotate-gitlab-trigger-token`, `--rotate-gitlab-trigger-account`, `--rotate-trace-signing-key` |
+| One-run controls | `-f` / `--manifest`, `--dry-run`, `--json`, `--direct`, `--concurrency`, `--force`, `--reactivate-schedules`, `--require-manifest-protection`, `--rotate-gitlab-roles`, `--rotate-gitlab-role`, `--rotate-gitlab-trigger-token`, `--rotate-gitlab-trigger-account`, `--rotate-trace-signing-key` |
 
 `--vertex-project` and `--vertex-wif-provider` are optional when the
 effective configuration declares `inference.project` and
@@ -181,7 +181,7 @@ through the inference gateway (`config.inference.gateway`) needs no
 Values resolve the same way on every install, dry run, and status run:
 
 - **Manifest fields** (`fullsend_ref`, `mint_url`, `mint_mode`, `app_set`,
-  `inference.auth`, `vendor`, `signoff`, `config_base`) resolve entry →
+  `inference.auth`, `vendor`, `signoff`, `config_base`, `code_owners`) resolve entry →
   forge section → `defaults`, at the levels each field supports.
 - **Managed configuration** (`config`) resolves field by field, from lowest
   to highest priority: code defaults, the `config_base` preset,

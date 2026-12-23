@@ -550,6 +550,18 @@ func TestConvergeCodeOwnersFile(t *testing.T) {
 		require.Len(t, lines, 1)
 		assert.True(t, strings.HasPrefix(lines[0], "Would add code owners entries"))
 	})
+	t.Run("add", func(t *testing.T) {
+		var lines []string
+		files, actions, err := convergeCodeOwnersFile(ctx, codeOwnersResolved(forge.NewFakeClient(), ForgeGitHub, []string{"@acme/admins"}), false,
+			func(_, _, msg string) { lines = append(lines, msg) })
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		require.Len(t, actions, 1)
+		assert.Equal(t, "add", actions[0].Action)
+		assert.True(t, strings.HasPrefix(actions[0].Detail, "added code owners entries"), actions[0].Detail)
+		require.Len(t, lines, 1)
+		assert.True(t, strings.HasPrefix(lines[0], "Adding code owners entries"), lines[0])
+	})
 	t.Run("update", func(t *testing.T) {
 		fc := forge.NewFakeClient()
 		fc.FileContents["acme/app/.github/CODEOWNERS"] = []byte("* @acme/all\n")
