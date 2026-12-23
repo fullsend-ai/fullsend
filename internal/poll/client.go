@@ -112,8 +112,9 @@ type GitLabClient interface {
 	// not govern pipeline inputs (#7850). dispatch() uses it only for a
 	// target repository whose committed wrapper declares the typed
 	// contract (see usesTypedDispatch); there is no variable-based
-	// fallback.
-	CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
+	// fallback. A nonzero deadline bounds retry waits and the start of
+	// each attempt. Only ctx and the HTTP timeout limit an in-flight POST.
+	CreatePipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
 	// CreateChildPipelineWithInputs starts a downstream pipeline on ref
 	// through the pipeline trigger API, authenticated by the running
 	// job's CI_JOB_TOKEN rather than the client's PAT (#8438). GitLab
@@ -122,8 +123,8 @@ type GitLabClient interface {
 	// user may, independently of the Poller credential's protected-ref
 	// access. Implementations MUST NOT retry: an ambiguous outcome could
 	// otherwise start a duplicate agent pipeline. Returns the pipeline ID
-	// and web URL.
-	CreateChildPipelineWithInputs(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
+	// and web URL. The deadline has the same meaning as for CreatePipelineWithInputs.
+	CreateChildPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error)
 }
 
 // Issue represents a GitLab issue as returned by the API.

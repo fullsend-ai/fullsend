@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +28,24 @@ var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func loadAgentConfig(configPath string) (config.ConfigWriter, error) {
 	return config.LoadConfigWriter(filepath.Dir(configPath), config.LoadOpts{MissingOK: false})
+}
+
+// writeAgentConfig writes cfg to configPath as a minimal edit of the
+// existing file, so comments, key order, indentation and quoting outside
+// the changed agents: and allowed_remote_resources: entries survive.
+func writeAgentConfig(configPath string, cfg config.ConfigWriter) error {
+	orig, err := os.ReadFile(configPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("reading config: %w", err)
+	}
+	data, err := config.MarshalPreservingLayout(orig, cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(configPath, data, 0o644); err != nil {
+		return fmt.Errorf("writing config: %w", err)
+	}
+	return nil
 }
 
 // validateAgentConfig validates a config the agent-editing commands are
@@ -94,17 +114,23 @@ Examples:
 
 func newAgentListCmd() *cobra.Command {
 	var fullsendDir string
+	var jsonOutput bool
 
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered agents",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if jsonOutput {
+				// Stdout holds only the JSON document; warnings go to stderr.
+				return runAgentListJSON(fullsendDir, cmd.OutOrStdout(), ui.New(cmd.ErrOrStderr()))
+			}
 			printer := ui.New(os.Stdout)
 			return runAgentList(fullsendDir, printer)
 		},
 	}
 	addFullsendDirFlag(cmd, &fullsendDir)
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSON output instead of table")
 	return cmd
 }
 
@@ -300,12 +326,8 @@ func runAgentSet(fullsendDir, agentName string, f agentSetFlags, printer *ui.Pri
 	if err := validateAgentConfig(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 	msg := fmt.Sprintf("Set agent %q: runtime=%q model=%q effort=%q (empty = inherit)", agentName, runtimeName, model, effort)
 	if s := formatSubagents(subagents); s != "" {
@@ -441,12 +463,8 @@ func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeCli
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 
 	printer.StepDone(fmt.Sprintf("Added agent %q", derivedName))
@@ -516,6 +534,140 @@ func runAgentList(fullsendDir string, printer *ui.Printer) error {
 	return nil
 }
 
+// agentListJSONSchemaVersion is the schema_version `agent list --json`
+// writes. Keep it in lockstep with docs/cli/agent-list.schema.json.
+const agentListJSONSchemaVersion = 1
+
+// Values of agentListEntry.Kind.
+const (
+	agentListKindBuiltIn = "built-in"
+	agentListKindURL     = "url"
+	agentListKindLocal   = "local"
+)
+
+// agentListJSON is the stdout document of `agent list --json`. It is a
+// dedicated output type so the config types carry no JSON contract.
+type agentListJSON struct {
+	SchemaVersion int              `json:"schema_version"`
+	Agents        []agentListEntry `json:"agents"`
+}
+
+// agentListEntry describes one registered agent.
+type agentListEntry struct {
+	Name      string             `json:"name"`
+	Kind      string             `json:"kind"`
+	Source    string             `json:"source,omitempty"`
+	SHA       string             `json:"sha,omitempty"`
+	Ref       string             `json:"ref,omitempty"`
+	Integrity string             `json:"integrity,omitempty"`
+	Base      *agentListBase     `json:"base,omitempty"`
+	Runtime   string             `json:"runtime,omitempty"`
+	Model     string             `json:"model,omitempty"`
+	Effort    string             `json:"effort,omitempty"`
+	Subagents map[string]*string `json:"subagents,omitempty"`
+	Trigger   string             `json:"trigger,omitempty"`
+	Harness   bool               `json:"harness,omitempty"`
+}
+
+// agentListBase describes the base: reference of a local harness.
+type agentListBase struct {
+	Source    string `json:"source"`
+	SHA       string `json:"sha,omitempty"`
+	Integrity string `json:"integrity,omitempty"`
+}
+
+// splitAgentSource splits a raw source into the source without its
+// #sha256= fragment, the commit SHA in a URL path and the integrity hash.
+// It reads the raw value, so the hash is still present.
+func splitAgentSource(raw string) (source, sha, integrity string) {
+	source, integrity, _ = urlutil.ParseIntegrityHash(raw)
+	if urlutil.IsURL(source) {
+		sha = findSHAInURL(source)
+	}
+	return source, sha, integrity
+}
+
+// runAgentListJSON writes the registered agents as one JSON document to
+// out. Nothing else is written to out; a local harness whose base: cannot
+// be read is reported on warn and listed without base.
+func runAgentListJSON(fullsendDir string, out io.Writer, warn *ui.Printer) error {
+	absDir, err := filepath.Abs(fullsendDir)
+	if err != nil {
+		return fmt.Errorf("resolving fullsend dir: %w", err)
+	}
+
+	dirCfg, err := config.LoadConfig(absDir, config.LoadOpts{MissingOK: false})
+	if err != nil {
+		return err
+	}
+	if _, err := harness.RegisteredAgents(dirCfg); err != nil {
+		return err
+	}
+
+	doc := agentListJSON{
+		SchemaVersion: agentListJSONSchemaVersion,
+		Agents:        []agentListEntry{},
+	}
+	for _, a := range dirCfg.AgentEntries() {
+		e := agentListEntry{
+			Name:      a.DerivedName(),
+			Ref:       a.Ref,
+			Runtime:   a.Runtime,
+			Model:     a.Model,
+			Effort:    a.Effort,
+			Subagents: a.Subagents,
+			Harness:   len(a.HarnessBlocks()) > 0,
+		}
+		if strings.TrimSpace(a.Trigger) != "" {
+			e.Trigger = a.Trigger
+		}
+		e.Source, e.SHA, e.Integrity = splitAgentSource(a.Source)
+		switch {
+		case a.Source == "":
+			e.Kind = agentListKindBuiltIn
+		case urlutil.IsURL(e.Source):
+			e.Kind = agentListKindURL
+		default:
+			e.Kind = agentListKindLocal
+			base, err := localHarnessBase(absDir, a.Source)
+			if err != nil {
+				warn.StepWarn(fmt.Sprintf("agent %q: base not listed: %v", e.Name, err))
+			}
+			e.Base = base
+		}
+		doc.Agents = append(doc.Agents, e)
+	}
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding JSON: %w", err)
+	}
+	data = append(data, '\n')
+	if _, err := out.Write(data); err != nil {
+		return fmt.Errorf("writing JSON: %w", err)
+	}
+	return nil
+}
+
+// localHarnessBase reads the base: reference of the local harness at
+// source. It returns nil when the harness declares no base.
+func localHarnessBase(absDir, source string) (*agentListBase, error) {
+	path, err := containedLocalPath(absDir, source)
+	if err != nil {
+		return nil, err
+	}
+	h, err := harness.LoadRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	if h.Base == "" {
+		return nil, nil
+	}
+	b := &agentListBase{}
+	b.Source, b.SHA, b.Integrity = splitAgentSource(h.Base)
+	return b, nil
+}
+
 func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
 	absDir, err := filepath.Abs(fullsendDir)
 	if err != nil {
@@ -557,12 +709,8 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 			return fmt.Errorf("config validation failed: %w", err)
 		}
 
-		data, err := cfg.Marshal()
-		if err != nil {
+		if err := writeAgentConfig(configPath, cfg); err != nil {
 			return err
-		}
-		if err := os.WriteFile(configPath, data, 0o644); err != nil {
-			return fmt.Errorf("writing config: %w", err)
 		}
 
 		printer.StepDone(fmt.Sprintf("Updated agent %q to %s", agentName, newSHA[:12]))
@@ -640,9 +788,14 @@ func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, 
 			branch = repo.DefaultBranch
 		}
 		printer.StepStart(fmt.Sprintf("Resolving %s/%s@%s", info.Owner, info.Repo, branch))
-		newSHA, err = forgeClient.GetBranchRef(ctx, info.Owner, info.Repo, branch)
+		if storedRef != "" {
+			// The stored ref may name a branch or a tag.
+			newSHA, err = resolveNamedRef(ctx, forgeClient, info.Owner, info.Repo, branch)
+		} else {
+			newSHA, err = forgeClient.GetBranchRef(ctx, info.Owner, info.Repo, branch)
+		}
 		if err != nil {
-			return "", "", fmt.Errorf("resolving branch ref: %w", err)
+			return "", "", fmt.Errorf("resolving ref %q: %w", branch, err)
 		}
 		if !commitSHAPattern.MatchString(newSHA) {
 			return "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", newSHA)
@@ -815,12 +968,8 @@ func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
 
-	data, err := cfg.Marshal()
-	if err != nil {
+	if err := writeAgentConfig(configPath, cfg); err != nil {
 		return err
-	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
-		return fmt.Errorf("writing config: %w", err)
 	}
 
 	printer.StepDone(fmt.Sprintf("Removed agent %q", agentName))
@@ -844,10 +993,6 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 
 	isGH := isGitHubURL(cleanURL)
 
-	// fallbackNote explains a fetch failure after falling back to the
-	// default branch, where the requested ref (and so the path) was lost.
-	var fallbackNote string
-
 	sha := info.Ref
 	if !commitSHAPattern.MatchString(sha) {
 		if !isGH {
@@ -858,29 +1003,22 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 		}
 
 		printer.StepStart(fmt.Sprintf("Resolving %s/%s@%s", info.Owner, info.Repo, sha))
-		branch, branchPath, resolvedSHA, resolveErr := resolveBranchAndPath(ctx, forgeClient, info.Owner, info.Repo, info.Ref, info.Path)
-		if resolveErr == nil {
-			originalRef = branch
-			if branch != info.Ref {
-				printer.StepInfo(fmt.Sprintf("Using branch %q", branch))
-				info.Path = branchPath
+		ref, refPath, resolvedSHA, resolveErr := resolveBranchAndPath(ctx, forgeClient, info.Owner, info.Repo, info.Ref, info.Path)
+		if resolveErr != nil {
+			if forge.IsNotFound(resolveErr) {
+				// The user named this ref explicitly; resolving a different
+				// revision (such as the default branch) would silently pin
+				// something they did not ask for.
+				printer.StepFail(fmt.Sprintf("Ref %q not found", info.Ref))
+				return "", "", fmt.Errorf("ref %q not found as a branch or tag in %s/%s; "+
+					"check the URL or pin it to a commit SHA: %w", info.Ref, info.Owner, info.Repo, resolveErr)
 			}
-		} else {
-			if !forge.IsNotFound(resolveErr) {
-				return "", "", fmt.Errorf("resolving ref %q: %w", branch, resolveErr)
-			}
-			repo, repoErr := forgeClient.GetRepo(ctx, info.Owner, info.Repo)
-			if repoErr != nil {
-				return "", "", fmt.Errorf("looking up repo for ref fallback: %w", repoErr)
-			}
-			printer.StepInfo(fmt.Sprintf("Ref %q not found, falling back to default branch %q", info.Ref, repo.DefaultBranch))
-			originalRef = repo.DefaultBranch
-			fallbackNote = fmt.Sprintf("no branch matching %q was found in %s/%s, so the default branch %q was used; "+
-				"check the URL or pin it to a commit SHA", info.Ref, info.Owner, info.Repo, repo.DefaultBranch)
-			resolvedSHA, resolveErr = forgeClient.GetBranchRef(ctx, info.Owner, info.Repo, repo.DefaultBranch)
-			if resolveErr != nil {
-				return "", "", fmt.Errorf("resolving default branch: %w", resolveErr)
-			}
+			return "", "", fmt.Errorf("resolving ref %q: %w", ref, resolveErr)
+		}
+		originalRef = ref
+		if name := strings.TrimPrefix(ref, storedTagPrefix); name != info.Ref {
+			printer.StepInfo(fmt.Sprintf("Using ref %q", name))
+			info.Path = refPath
 		}
 		if !commitSHAPattern.MatchString(resolvedSHA) {
 			return "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", resolvedSHA)
@@ -898,9 +1036,6 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 	content, err := fetch.FetchURL(ctx, pinnedURL, fetch.DefaultPolicy)
 	if err != nil {
 		printer.StepFail("Failed to fetch content")
-		if fallbackNote != "" {
-			return "", "", fmt.Errorf("fetching %s: %w (%s)", pinnedURL, err, fallbackNote)
-		}
 		return "", "", fmt.Errorf("fetching %s: %w", pinnedURL, err)
 	}
 	hash := fetch.ComputeSHA256(content)
@@ -913,33 +1048,73 @@ func pinAgentURL(ctx context.Context, source string, forgeClient forge.Client, p
 	return pinnedURL + "#sha256=" + hash, originalRef, nil
 }
 
-// resolveBranchAndPath resolves the branch named by a forge URL to a commit
-// SHA. Branch names may contain "/", which makes URLs such as
+// A colon cannot occur in a Git ref. The prefix distinguishes tags from
+// every existing branch name, including branches named "refs/tags/...".
+const storedTagPrefix = "tag:"
+
+// resolveBranchAndPath resolves the branch or tag named by a forge URL to a
+// commit SHA. Ref names may contain "/", which makes URLs such as
 // .../blob/user/feature/dir/agent.yaml ambiguous: URL parsing takes only the
 // first segment ("user") as the ref. When ref is not found, the leading
 // segments of repoPath are appended to it one at a time ("user/feature", ...)
 // and probed, always leaving at least one segment as the file path. Git does
 // not allow one branch name to be a path prefix of another, so at most one
-// candidate can match.
+// branch candidate can match (likewise for tags).
 //
-// It returns the matched branch, the remaining path, and the resolved SHA.
-// On error, branch is the last candidate tried.
-func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, repo, ref, repoPath string) (branch, path, sha string, err error) {
+// All branch candidates are probed before any tag candidate, so branch URLs
+// resolve exactly as they would without tag support even when a tag shares
+// a prefix with a slash-containing branch name.
+//
+// It returns the ref to store (a bare branch name or tag:<name>), the
+// remaining path, and the resolved SHA.
+// On error, matched is the last candidate tried.
+func resolveBranchAndPath(ctx context.Context, forgeClient forge.Client, owner, repo, ref, repoPath string) (matched, path, sha string, err error) {
+	resolveBranch := func(name string) (string, error) {
+		return forgeClient.GetBranchRef(ctx, owner, repo, name)
+	}
+	resolveTag := func(name string) (string, error) {
+		return forgeClient.GetRef(ctx, owner, repo, "tags/"+name)
+	}
+	matched, path, sha, err = probeRefCandidates(resolveBranch, ref, repoPath)
+	if err == nil || !forge.IsNotFound(err) {
+		return matched, path, sha, err
+	}
+	matched, path, sha, err = probeRefCandidates(resolveTag, ref, repoPath)
+	if err == nil {
+		matched = storedTagPrefix + matched
+	}
+	return matched, path, sha, err
+}
+
+// probeRefCandidates tries ref, then ref extended by successive leading
+// segments of repoPath, against resolve until one is found. It stops at the
+// first non-not-found error and always leaves at least one segment of
+// repoPath as the file path.
+func probeRefCandidates(resolve func(string) (string, error), ref, repoPath string) (matched, path, sha string, err error) {
 	var segments []string
 	if repoPath != "" {
 		segments = strings.Split(repoPath, "/")
 	}
-	branch = ref
+	matched = ref
 	for i := 0; ; i++ {
-		sha, err = forgeClient.GetBranchRef(ctx, owner, repo, branch)
+		sha, err = resolve(matched)
 		if err == nil {
-			return branch, strings.Join(segments[i:], "/"), sha, nil
+			return matched, strings.Join(segments[i:], "/"), sha, nil
 		}
 		if !forge.IsNotFound(err) || i >= len(segments)-1 {
-			return branch, "", "", err
+			return matched, "", "", err
 		}
-		branch += "/" + segments[i]
+		matched += "/" + segments[i]
 	}
+}
+
+// resolveNamedRef looks up only the namespace selected by agent add.
+// A new branch must not shadow a stored tag, or vice versa.
+func resolveNamedRef(ctx context.Context, forgeClient forge.Client, owner, repo, ref string) (string, error) {
+	if tag, ok := strings.CutPrefix(ref, storedTagPrefix); ok {
+		return forgeClient.GetRef(ctx, owner, repo, "tags/"+tag)
+	}
+	return forgeClient.GetBranchRef(ctx, owner, repo, ref)
 }
 
 // parseAgentSourceURL parses an agent source URL. githubURL is the configured

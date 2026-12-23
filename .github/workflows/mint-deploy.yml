@@ -236,12 +236,31 @@ jobs:
           FULLSEND_PRIORITIZE_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_PRIORITIZE_APP_PRIVATE_KEY }}
           FULLSEND_E2E_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_E2E_APP_PRIVATE_KEY }}
           FULLSEND_SCRIBE_APP_PRIVATE_KEY: ${{ secrets.FULLSEND_SCRIBE_APP_PRIVATE_KEY }}
+          FULLSEND_FULLSEND_APP_ID: ${{ vars.FULLSEND_FULLSEND_APP_ID }}
+          FULLSEND_TRIAGE_APP_ID: ${{ vars.FULLSEND_TRIAGE_APP_ID }}
+          FULLSEND_CODER_APP_ID: ${{ vars.FULLSEND_CODER_APP_ID }}
+          FULLSEND_REVIEW_APP_ID: ${{ vars.FULLSEND_REVIEW_APP_ID }}
+          FULLSEND_RETRO_APP_ID: ${{ vars.FULLSEND_RETRO_APP_ID }}
+          FULLSEND_PRIORITIZE_APP_ID: ${{ vars.FULLSEND_PRIORITIZE_APP_ID }}
+          FULLSEND_E2E_APP_ID: ${{ vars.FULLSEND_E2E_APP_ID }}
+          FULLSEND_SCRIBE_APP_ID: ${{ vars.FULLSEND_SCRIBE_APP_ID }}
         run: |
           set -euo pipefail
           umask 077
           pem_dir=$(mktemp -d "${RUNNER_TEMP}/mint-pems.XXXXXX")
           trap 'rm -rf -- "$pem_dir"' EXIT
           chmod 0700 "$pem_dir"
+
+          for app_id_var in \
+            FULLSEND_FULLSEND_APP_ID FULLSEND_TRIAGE_APP_ID \
+            FULLSEND_CODER_APP_ID FULLSEND_REVIEW_APP_ID \
+            FULLSEND_RETRO_APP_ID FULLSEND_PRIORITIZE_APP_ID \
+            FULLSEND_E2E_APP_ID FULLSEND_SCRIBE_APP_ID; do
+            if [[ -z "${!app_id_var}" ]]; then
+              echo "::error::Required environment variable ${app_id_var} is empty"
+              exit 1
+            fi
+          done
 
           write_pem() {
             local secret_name="$1" role="$2" value="$3"
@@ -268,6 +287,10 @@ jobs:
 
           # ADR 0059 uses upstream repository provenance in public mode; the wildcard
           # workflow-file allowlist is intentional and avoids basename restrictions.
+          # App IDs are stable, non-secret variables in the prod environment.
+          # Keep one variable/--app-id pair for every --roles entry. This is a
+          # workaround for #10650 pending root-cause resolution; the CLI still
+          # verifies each PEM against its supplied ID and expected app slug.
           go run ./cmd/fullsend mint deploy \
             --platform cloudflare \
             --worker-name "$WORKER_NAME" \
@@ -275,6 +298,14 @@ jobs:
             --pem-dir "$pem_dir" \
             --app-set fullsend-ai \
             --roles fullsend,triage,coder,review,retro,prioritize,e2e,scribe \
+            --app-id "fullsend=${FULLSEND_FULLSEND_APP_ID}" \
+            --app-id "triage=${FULLSEND_TRIAGE_APP_ID}" \
+            --app-id "coder=${FULLSEND_CODER_APP_ID}" \
+            --app-id "review=${FULLSEND_REVIEW_APP_ID}" \
+            --app-id "retro=${FULLSEND_RETRO_APP_ID}" \
+            --app-id "prioritize=${FULLSEND_PRIORITIZE_APP_ID}" \
+            --app-id "e2e=${FULLSEND_E2E_APP_ID}" \
+            --app-id "scribe=${FULLSEND_SCRIBE_APP_ID}" \
             --public \
             --workflow-host-repos fullsend-ai/fullsend \
             --allowed-workflow-files '*'

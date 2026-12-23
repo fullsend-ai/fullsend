@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -88,6 +89,15 @@ func (p *Poller) toNormalizedEvent(event JiraEvent) normevent.Event {
 			Instruction: truncate(instruction, 4096),
 		}
 	case "label_changed":
+		// Preserve the exact changelog admission, not an identity synthesized from
+		// current labels or a poll timestamp. Legacy events leave provenance absent.
+		if utf8.RuneCountInString(event.ChangelogID) <= 255 {
+			ne.Source.EventID = event.ChangelogID
+		}
+		if !event.UpdatedAt.IsZero() {
+			ne.Source.OccurredAt = event.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+
 		ne.Transition.Label = &normevent.LabelChange{
 			Name:   event.ChangedLabel,
 			Action: event.LabelAction,
@@ -258,10 +268,11 @@ func extractCommand(body string) (command, instruction string) {
 
 // resolveRole maps the event actor to an ADR 0054 role from the source
 // roleSourceFor picks: the jira authorization lists (write, triage, or
-// "none"), no resolution ("none": every comment, a label-added event the
-// dispatch gate authorizes by Jira's Edit Issues permission, and any event
-// other than a label addition under a jira entry that sets no lists and does
-// not select labels: project_roles), or the Jira project role.
+// "none", from account entries alone for a bot), no resolution ("none":
+// every comment, a label-added event the dispatch gate authorizes by Jira's
+// Edit Issues permission, and any event other than a label addition under a
+// jira entry that sets no lists and does not select labels: project_roles),
+// or the Jira project role.
 //
 // A project role comes only from the roster of the event's own issue
 // project (the project part of its key), loaded once per cycle for each
@@ -280,7 +291,7 @@ func (p *Poller) resolveRole(event JiraEvent) string {
 	case roleNotResolved:
 		return unresolvedRole
 	case roleFromLists:
-		return p.listRole(aid)
+		return p.listRole(event)
 	}
 	roster, ok := p.rosters[issueProjectKey(event.IssueKey)]
 	if !ok || roster == nil {

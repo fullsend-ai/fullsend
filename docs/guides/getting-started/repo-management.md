@@ -175,6 +175,12 @@ rather than reverting it to the built-in default, and repair the variable
 when it has drifted (when `app_set` is declared) or is missing (older
 installs). The implementation does not weaken exact bot-identity matching.
 
+For automatic re-review after a fix push to a same-repo draft, use the
+`{app-set}-coder` slug for your custom app set's coder App. If a standalone
+mint serves the coder role under a different login, the push starts a
+review only if the login matches another
+[recognized coder identity](../../agents/review.md#commands).
+
 #### Reusable workflow source
 
 `github.fullsend_repo` names the GitHub repository (`owner/repo`) that
@@ -630,6 +636,9 @@ Install runs in two phases:
    never add entries; a selector that matches no declared entry fails
    before any write. See
    [Selecting repositories](../../cli/repos.md#selecting-repositories).
+   `--changed-from <older repos.yaml>` narrows the selection to the
+   repositories whose resolved configuration changed since that file; see
+   [Selecting changed repositories](../../cli/repos.md#selecting-changed-repositories).
 2. **Convergence** — every repo flows through a single probe → diff →
    apply pipeline. Repos whose shim workflow is not yet on the default
    branch are treated as new and fully provisioned (scaffold files,
@@ -1109,6 +1118,13 @@ Until a repository upgrades, the dispatch still accepts `pull_request_target`
 and logs a warning on each such run (see
 [Troubleshooting](#shim-still-triggers-on-pull_request_target)).
 
+The reusable dispatch workflow controls draft review for both `pull_request`
+and legacy `pull_request_target` events. Once the workflow pin includes the
+draft gate, opening or pushing to a same-repo draft does not start a review
+by default, even if the shim still uses `pull_request_target`. To start a
+review, mark the PR ready, add `fs:review:ready`, or comment `/fs-review`.
+The fix agent's pushes can still trigger re-review on a draft.
+
 ### Fork pull requests
 
 On GitHub, `fullsend repos install` adds a second managed workflow,
@@ -1131,7 +1147,7 @@ What it does:
 
    | Event | Runs | Who must be authorized |
    |---|---|---|
-   | Opened, pushed to, marked ready | Review | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
+   | Opened, pushed to, marked ready | Review (not when the PR is a draft when the shim looks it up) | The PR author: triage access or higher, or an OWNERS approver or reviewer. A bot author is checked the same way (on a same-repo PR a bot author is trusted) |
    | Closed or merged | Retro | Whoever closed or merged it: write access |
 
 For any other fork PR, such as an outside contributor's, someone with

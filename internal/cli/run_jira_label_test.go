@@ -14,6 +14,7 @@ import (
 
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
 	"github.com/fullsend-ai/fullsend/internal/ui"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/jiramock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +102,10 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 		}
 	}
 	added := labelEvent("jira", "label_changed", "added", "ready-to-code")
+	// ADR 0172: a label that a bot adds, such as triage's hand-off to code,
+	// comes off as the run starts like a person's.
+	botAdded := labelEvent("jira", "label_changed", "added", "ready-to-code")
+	botAdded["actor"] = map[string]any{"kind": "bot"}
 	comment := map[string]any{"source": map[string]any{"system": "jira"}, "transition": map[string]any{"kind": "comment_added"}}
 	for _, tc := range []struct {
 		name, runLabel, want                string
@@ -112,6 +117,7 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 		writes                              int
 	}{
 		{name: "label request", event: added, onIssue: true, want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
+		{name: "label a bot added", event: botAdded, onIssue: true, want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
 		{name: "run label stays", event: added, onIssue: true, runLabel: "fs-code-agent", want: `✓ Jira request label "ready-to-code" removed`, writes: 1},
 		{name: "already gone", event: added, want: `✓ Jira request label "ready-to-code" removed`},
 		{name: "write failure", event: added, onIssue: true, fail: true, want: `! Failed to remove Jira request label "ready-to-code"`, writes: 1},
@@ -200,15 +206,15 @@ func TestRemoveJiraRequestLabel(t *testing.T) {
 // TestRunAgent_RemovesJiraRequestLabel runs a Jira run that a label add
 // started, until the fake openshell stops it at the sandbox check. By then
 // the run label, if one is set, is on and the label that asked for the run
-// is off.
+// is off, both in the edits sent and on the jiramock issue.
 func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
 	remove := `{"update":{"labels":[{"remove":"ready-to-code"}]}}`
 	for _, tc := range []struct {
 		name, runLabel string
-		want           []string
+		want, labels   []string
 	}{
-		{name: "run label", runLabel: "fs-code-agent", want: []string{`{"update":{"labels":[{"add":"fs-code-agent"}]}}`, remove}},
-		{name: "no run label", want: []string{remove}},
+		{name: "run label", runLabel: "fs-code-agent", want: []string{`{"update":{"labels":[{"add":"fs-code-agent"}]}}`, remove}, labels: []string{"bug", "fs-code-agent"}},
+		{name: "no run label", want: []string{remove}, labels: []string{"bug"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			useFakeOpenshell(t)
@@ -218,6 +224,10 @@ func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
 				t.Setenv(key, "")
 			}
 			t.Setenv(jira.TokenEnvVar, "test-token")
+			mock, state := jiramock.NewServer()
+			defer mock.Close()
+			state.AddIssue("PROJ-1", []string{"bug", "ready-to-code"})
+			jiraAPI := http.StripPrefix("/ex/jira/"+testCloudID, mock.Config.Handler)
 			var updates []string
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/_edge/tenant_info" {
@@ -225,13 +235,12 @@ func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
 					return
 				}
 				assert.Equal(t, "/ex/jira/"+testCloudID+"/rest/api/3/issue/PROJ-1", r.URL.Path)
-				if r.Method == http.MethodGet {
-					_, _ = fmt.Fprint(w, `{"fields":{"labels":["ready-to-code"]}}`)
-					return
+				if r.Method != http.MethodGet {
+					body, _ := io.ReadAll(r.Body)
+					updates = append(updates, string(body))
+					r.Body = io.NopCloser(bytes.NewReader(body))
 				}
-				body, _ := io.ReadAll(r.Body)
-				updates = append(updates, string(body))
-				w.WriteHeader(204)
+				jiraAPI.ServeHTTP(w, r)
 			}))
 			defer server.Close()
 			useJiraScopedTestClient(t, server)
@@ -245,6 +254,7 @@ func TestRunAgent_RemovesJiraRequestLabel(t *testing.T) {
 
 			require.ErrorContains(t, runCodeAgentForWorkItemTest(t, dir), "openshell")
 			require.Equal(t, tc.want, updates)
+			require.Equal(t, tc.labels, state.Labels("PROJ-1"))
 		})
 	}
 }

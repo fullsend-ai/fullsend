@@ -2238,6 +2238,28 @@ func TestDoInjectClaudeMDPointer_Success(t *testing.T) {
 	assert.Contains(t, cmds[1], "CLAUDE.md")
 }
 
+// Exercise both commands with a directory name that needs shell quoting.
+func TestDoInjectClaudeMDPointer_WritesExactBytes(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	dir := filepath.Join(t.TempDir(), "team's repo ($test)")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".git", "info"), 0o755))
+	execShell := func(_ string, cmd string, _ time.Duration) (string, string, int, error) {
+		out, err := exec.Command("sh", "-c", cmd).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return "", "", 0, nil
+	}
+
+	doInjectClaudeMDPointer("test-sandbox", dir, ui.New(io.Discard), execShell)
+	got, err := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	require.NoError(t, err)
+	assert.Equal(t, claudeMDPointerContent, string(got))
+	exclude, err := os.ReadFile(filepath.Join(dir, ".git", "info", "exclude"))
+	require.NoError(t, err)
+	assert.Equal(t, "CLAUDE.md\n", string(exclude))
+}
+
 func TestDoInjectClaudeMDPointer_WriteFails(t *testing.T) {
 	var cmds []string
 	mockExec := func(_ string, cmd string, _ time.Duration) (string, string, int, error) {

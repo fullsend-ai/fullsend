@@ -16,8 +16,8 @@ and building from source at that ref (see the `install-method=source` path).
 
 The standalone prioritize workflow normally leaves inference credential preparation
 to the CLI. With an explicit `fullsend_version` override and both GCP credentials
-supplied, it also runs GCP preparation for compatibility with older Vertex CLIs.
-OpenAI-only callers without GCP credentials skip this step.
+supplied, it also runs GCP preparation. OpenAI-only callers without GCP
+credentials skip this step.
 
 ### Reusing the CLI within a job
 
@@ -44,7 +44,9 @@ does not authenticate files against another process running as the runner
 user. Source-build checkouts are removed after the build, including on failure.
 
 If `uses:` and `fullsend_version` diverge, the workflows/agents and
-CLI diverge, potentially causing mismatch in behavior and failures.
+CLI diverge, potentially causing mismatch in behavior and failures. For
+example, every shipped agent job passes `--check-default-branch-kill-switch`,
+which first ships in the release after v0.59.0; an older CLI rejects it.
 
 ## Vendored installs (recommended for PR testing)
 

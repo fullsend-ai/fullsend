@@ -198,9 +198,23 @@ func TestHarnessRouter_FixControlAliasParity(t *testing.T) {
 			})
 		}
 	}
-	// GitLab still lacks author-based opt-in gating: canonical opt-in
-	// support must not add that unrelated behavior to the harness router.
-	for _, labels := range [][]string{nil, {"fullsend-fix"}, {"fs:fix:opt-in"}, {"FS:FIX:NO-FIX"}} {
+	// The GitLab half of that gate (#7421): a bot marker on an MR whose
+	// author is not the configured coder identity needs the opt-in label,
+	// in either spelling (ADR 0103). An author the poller could not
+	// classify (ChangeProposalState.AuthorKind empty) fails closed, and a
+	// lookalike label is not a control label, so neither opts in.
+	for _, labels := range [][]string{nil, {"FS:FIX:NO-FIX"}} {
+		event := &NormalizedEvent{
+			Entity:     Entity{Kind: "change_proposal"},
+			Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
+			Actor:      Actor{Kind: "bot"},
+			State:      State{ChangeProposal: &ChangeProposalState{}, Labels: labels},
+		}
+		if got, _, err := router.RouteWithReason(event); err != nil || len(got) != 0 {
+			t.Errorf("bot marker with %v = %v, %v, want blocked", labels, got, err)
+		}
+	}
+	for _, labels := range [][]string{{"fullsend-fix"}, {"fs:fix:opt-in"}} {
 		event := &NormalizedEvent{
 			Entity:     Entity{Kind: "change_proposal"},
 			Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}},
@@ -492,13 +506,16 @@ func TestChangesRequestedMarkerMatchesSharedConstant(t *testing.T) {
 func TestHarnessRouter_ChangesRequestedMarker(t *testing.T) {
 	r := NewHarnessRouter([]string{"fix", "review"})
 
+	// The changes-requested marker dispatches fix label-free for the
+	// configured coder identity's own MRs (#7421's GitLab opt-in gate
+	// exempts only that author class).
 	event := &NormalizedEvent{
 		Entity: Entity{Kind: "change_proposal", ID: 10},
 		Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{
 			Body: "Changes needed " + forge.ChangesRequestedMarker + " please fix",
 		}},
 		Actor: Actor{ID: "bot", Kind: "bot", Role: "write"},
-		State: State{ChangeProposal: &ChangeProposalState{IsFork: false}},
+		State: State{ChangeProposal: &ChangeProposalState{IsFork: false, AuthorKind: AuthorKindCoder}},
 	}
 
 	stages, err := r.Route(event)
@@ -1304,6 +1321,14 @@ func TestHarnessRouter_RouteWithReason(t *testing.T) {
 		{name: "changes requested on fork", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: forkState}, wantReason: "fix is not allowed"},
 		{name: "changes requested fix missing", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: sameState}, wantReason: "fix agent is not installed"},
 		{name: "changes requested no-fix label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Body: changesRequestedMarker}}, Actor: Actor{Kind: "bot"}, State: State{ChangeProposal: &ChangeProposalState{}, Labels: []string{NoFixLabel}}}, wantReason: NoFixLabel},
+		// A bot-authored marker note whose body leads with a /fs-
+		// command token (a prompt-injected echo in reviewed MR content,
+		// the vector /fs-fix-stop already defends against above) must
+		// meet the marker gates, not dispatch as a slash command: the
+		// command fall-through runs after the marker branch.
+		{name: "marker note leading with command, no opt-in label", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix", Body: "/fs-fix please " + changesRequestedMarker}}, Actor: Actor{Kind: "bot", Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{AuthorID: "someone"}}}, wantReason: "carries no " + fixOptInLabel},
+		{name: "marker note leading with command on no-fix MR", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix", Body: "/fs-fix please " + changesRequestedMarker}}, Actor: Actor{Kind: "bot", Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{AuthorID: "someone", AuthorKind: AuthorKindCoder}, Labels: []string{NoFixLabel}}}, wantReason: NoFixLabel},
+		{name: "marker note leading with command, opted in", agents: []string{"fix"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "comment_added", Comment: &TransitionComment{Command: "/fs-fix", Body: "/fs-fix please " + changesRequestedMarker}}, Actor: Actor{Kind: "bot", Role: "write"}, State: State{ChangeProposal: &ChangeProposalState{AuthorID: "someone", AuthorKind: "human"}, Labels: []string{fixOptInLabel}}}, wantStages: []string{"fix"}},
 		{name: "label removed", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "removed"}}}, wantReason: "not a label addition"},
 		{name: "label other", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "bug", Action: "added"}}}, wantReason: `label "bug" does not trigger a stage`},
 		{name: "label fork", agents: []string{"review"}, event: &NormalizedEvent{Entity: mr, Transition: Transition{Kind: "label_changed", Label: &TransitionLabel{Name: "ready-for-review", Action: "added"}}, Actor: Actor{Role: "write"}, State: forkState}, wantReason: "labels do not dispatch on forks"},

@@ -23,6 +23,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -153,11 +154,15 @@ func runCycle(c batchCase, fillerLen int, targetRepo, out string) (int, error) {
 	}
 	// Jira can tie on millisecond timestamps. Equal-width keys keep every
 	// selection the same size across the sizing probes and the final run.
+	// So does one label-change time with no trailing zero in its fraction:
+	// source.occurred_at drops trailing zeros, which would change record
+	// width from run to run.
+	at := time.Now().Add(-time.Second).Truncate(time.Second).Add(123 * time.Millisecond)
 	for i := 1; i <= c.issues; i++ {
 		key := fmt.Sprintf("PROJ-%d", 1000+i)
 		state.AddIssue(key, nil)
 		state.SetIssueLabels(key, append([]string(nil), padding...))
-		state.AddLabelChange(key, triggerLabel)
+		state.AddLabelChangeAt(key, triggerLabel, at)
 	}
 
 	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))

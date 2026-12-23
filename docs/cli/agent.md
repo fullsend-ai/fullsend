@@ -14,6 +14,15 @@ When `--fullsend-dir` is omitted and `.fullsend` does not exist, the command
 stops with `no .fullsend directory in the current directory; run from the
 repository root or pass --fullsend-dir <path>`.
 
+`agent add`, `agent set`, `agent update` and `agent remove` edit
+`config.yaml` in place. Only the `agents:` entries and
+`allowed_remote_resources:` prefixes they change are written; comments, key
+order, indentation and quoting everywhere else are left as they are, and new
+entries follow the indentation of the existing list. If the file cannot be
+edited in place with the same result (for example, it holds more than one
+YAML document), the command rewrites the whole file instead, which drops its
+comments.
+
 ## Commands
 
 | Command | Description |
@@ -353,7 +362,7 @@ stale provider profiles, schema validation, triggers that never fire), see
 
 ## `agent add`
 
-Register an agent in config by URL or local path. URL sources are automatically pinned to a specific commit SHA and annotated with a `#sha256=...` integrity hash. When a URL references a branch or tag (rather than a commit SHA), the original ref is stored in the config entry's `ref` field so that subsequent `agent update` calls re-resolve against the same branch. The URL prefix is added to `allowed_remote_resources` only when the effective allowlist does not already cover it; the effective allowlist is the layered list plus fullsend's default prefixes. The prefix is appended to the config's own list only: entries the parent chain resolves (fullsend's defaults, `GITHUB_SERVER_URL`-derived prefixes, `config.base.yaml` entries) are never written into `config.yaml`.
+Register an agent in config by URL or local path. URL sources are automatically pinned to a specific commit SHA and annotated with a `#sha256=...` integrity hash. For a branch, `agent add` stores the branch name in `ref`. For a tag, it stores `tag:<name>` (for example, `ref: tag:v1.0.0`). This keeps `agent update` on the same branch or tag even if both share a name. The URL prefix is added to `allowed_remote_resources` only when the effective allowlist does not already cover it; the effective allowlist is the layered list plus fullsend's default prefixes. The prefix is appended to the config's own list only: entries the parent chain resolves (fullsend's defaults, `GITHUB_SERVER_URL`-derived prefixes, `config.base.yaml` entries) are never written into `config.yaml`.
 
 ```bash
 fullsend agent add https://github.com/my-org/agents/blob/main/harness/lint.yaml
@@ -367,7 +376,7 @@ fullsend agent add harness/custom-review.yaml --name my-review
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
 | `--name` | derived from filename | Explicit agent name |
 
-GitHub blob URLs are resolved to pinned `raw.githubusercontent.com` URLs. Branch names containing `/` (for example `.../blob/user/feature/harness/lint.yaml`) are resolved by probing successively longer branch candidates. If no candidate matches, the default branch is used. Non-GitHub URLs must already contain a commit SHA in the path. Local paths must be relative, must not contain path traversal (`..`), and the file must exist. If an agent with the same name already exists, the command fails.
+GitHub blob URLs are resolved to pinned `raw.githubusercontent.com` URLs. The ref in the URL is resolved as a branch first, then as a tag; an annotated tag is pinned to the commit it points at. Ref names containing `/` (for example `.../blob/user/feature/harness/lint.yaml`) are resolved by probing successively longer candidates, trying every branch candidate before any tag candidate. If the ref matches neither a branch nor a tag, the command fails and names the ref; it never substitutes the default branch. Non-GitHub URLs must already contain a commit SHA in the path. Local paths must be relative, must not contain path traversal (`..`), and the file must exist. If an agent with the same name already exists, the command fails.
 
 ## `agent list`
 
@@ -382,6 +391,7 @@ fullsend agent list
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
+| `--json` | `false` | Print one JSON document instead of the table (see [JSON output](#json-output)) |
 
 Read-only. Displays a table with `NAME` and `SOURCE` columns. For URL agents,
 the `#sha256=...` integrity hash suffix is stripped from the displayed source
@@ -398,9 +408,84 @@ triage   https://raw.githubusercontent.com/fullsend-ai/agents/abc123/harness/tri
 my-lint  harness/my-lint.yaml
 ```
 
+### JSON output
+
+The table is for reading, not for scripts. For a script, use `--json`:
+
+```bash
+fullsend agent list --json
+```
+
+Stdout holds only the JSON document. With no registered agents, `agents` is
+`[]` and the command exits 0. Example:
+
+```json
+{
+  "schema_version": 1,
+  "agents": [
+    {
+      "name": "review",
+      "kind": "built-in",
+      "model": "sonnet",
+      "subagents": {
+        "default": "haiku"
+      },
+      "trigger": "event.transition.kind == \"comment_added\""
+    },
+    {
+      "name": "triage",
+      "kind": "url",
+      "source": "https://raw.githubusercontent.com/fullsend-ai/agents/a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2/harness/triage.yaml",
+      "sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "ref": "main",
+      "integrity": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    },
+    {
+      "name": "code",
+      "kind": "local",
+      "source": "harness/code.yaml",
+      "base": {
+        "source": "https://raw.githubusercontent.com/fullsend-ai/agents/b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3/harness/code.yaml",
+        "sha": "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3",
+        "integrity": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `schema_version` | Document version. `1` is the current schema |
+| `agents` | One object per agent entry, in config order. Disabled entries are included |
+| `name` | Agent name |
+| `kind` | `built-in` (an entry without `source:` that tunes a built-in agent), `url` or `local` |
+| `source` | The source without its `#sha256=` fragment. Absent for `built-in` |
+| `sha` | The commit SHA in the URL path, when there is one |
+| `ref` | The branch ref stored when the agent was added, when there is one |
+| `integrity` | The SHA-256 hex digest from the `#sha256=` fragment, when there is one |
+| `base` | For a `local` harness with a `base:` field: its `source`, `sha` and `integrity`, read from the harness file |
+| `runtime`, `model`, `effort` | The entry's settings |
+| `subagents` | Sub-agent overrides by key; `null` marks an override this layer clears |
+| `trigger` | The full `agents[].trigger` expression |
+| `harness` | `true` when the entry has a `harness:` block |
+
+A field without a value is left out. If a local harness file cannot be read,
+the agent is listed without `base` and a warning is printed on stderr.
+
+The document matches [`agent-list.schema.json`](agent-list.schema.json).
+Consumers can validate stdout against that file. The schema sets
+`additionalProperties` to `false` and enumerates `kind`, so unknown fields
+and unknown `kind` values are errors. Adding, removing, or renaming a field,
+adding a `kind` value, or changing a type, pattern, or enum is an
+incompatible change: bump `schema_version` and update the schema in the same
+change. Do not add fields or `kind` values under version `1`. Consumers should
+switch on `schema_version` and validate against the schema that ships with
+that CLI version.
+
 ## `agent update`
 
-Update a URL-based agent, or a local-path agent's `base:` URL, to a new commit SHA and recompute the `#sha256=...` integrity hash. If no SHA is provided, the branch ref stored at adoption time is re-resolved; if no ref was stored, the default branch HEAD is used. `agent add` never stores a ref for local-path sources, so an `agent update` on a local-path agent's `base:` URL without an explicit SHA always resolves the base repo's default branch — pass an explicit SHA if the `base:` URL was originally pinned to a different branch.
+Update a URL-based agent, or a local-path agent's `base:` URL, to a new commit SHA and recompute the `#sha256=...` integrity hash. Without a SHA, `agent update` resolves the stored branch or tag. If it no longer exists, the command fails. Only entries without a stored ref use the default branch HEAD. `agent add` never stores a ref for local-path sources, so an `agent update` on a local-path agent's `base:` URL without an explicit SHA always resolves the base repo's default branch — pass an explicit SHA if the `base:` URL was originally pinned to a different branch.
 
 ```bash
 fullsend agent update triage

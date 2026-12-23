@@ -1859,13 +1859,19 @@ var jiraForgeOrEnum = map[string]bool{
 	// short /fs-* token.
 	"transition.comment.command": true,
 	// backend-native message ids (ADR 0086).
-	"transition.comment.id":              true,
-	"transition.comment.parent_id":       true,
-	"transition.review.state":            true,
-	"actor.kind":                         true,
-	"actor.role":                         true,
-	"actor.bot_role":                     true,
-	"state.change_proposal.head_sha":     true,
+	"transition.comment.id":          true,
+	"transition.comment.parent_id":   true,
+	"transition.review.state":        true,
+	"actor.kind":                     true,
+	"actor.role":                     true,
+	"actor.bot_role":                 true,
+	"state.change_proposal.head_sha": true,
+	// the poller's own author classification (#7421): a closed
+	// coder/bot/human enum, not an event-author-chosen value.
+	"state.change_proposal.author_kind": true,
+	// the poller's own membership-role resolution (#7421): actor.role's
+	// closed enum, not an event-author-chosen value.
+	"state.change_proposal.author_role":  true,
 	"state.conversation.category.id":     true,
 	"state.conversation.category.name":   true,
 	"state.conversation.category.slug":   true,
@@ -1873,6 +1879,10 @@ var jiraForgeOrEnum = map[string]bool{
 	"source.system":                      true,
 	"source.raw_type":                    true,
 	"source.raw_action":                  true,
+	// Provider-assigned changelog identity and occurrence time. Source.Validate
+	// bounds them to 255 characters / 64 bytes; carry the exact values as-is.
+	"source.event_id":    true,
+	"source.occurred_at": true,
 	// Jira assigns the type id and a Jira admin's issue type scheme
 	// defines the name; toNormalizedEvent also drops the object unless
 	// both are 1–255 code points.

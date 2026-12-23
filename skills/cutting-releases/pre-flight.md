@@ -6,11 +6,28 @@ Run this audit **before** tagging. The goal is to verify that moving
 the `v0` reusable-workflow tag will not break downstream consumers,
 and to identify what needs post-flight verification.
 
+Complete the tool check (SKILL.md step 0) first: this audit runs `git`
+and `gh`.
+
 Start by fetching the latest remote state:
 
 ```
 git fetch origin --tags --force
 ```
+
+You loaded this skill from the local checkout, which may be behind
+`main`. Compare the skill's files with `origin/main`:
+
+```
+git diff --stat HEAD origin/main -- skills/cutting-releases/
+```
+
+If the output is not empty, your copy of the skill is stale. Update the
+checkout as in step 1 of [SKILL.md](SKILL.md)
+(`git checkout main && git pull --tags --force`). Then stop, re-read
+SKILL.md, this file and [post-flight.md](post-flight.md), and start
+the skill again from the top. Do nothing else first. If the output is
+empty, continue.
 
 ## A. Audit reusable workflow changes
 
@@ -141,6 +158,28 @@ and the announcement (step 13). Its owner is told the version at step
 generated changelog as they are; if one names the advisory, raise it
 with the advisory owner before tagging.
 
+## A7. Write the migration note
+
+Each release whose changes need action from administrators gets an entry
+in [Upgrading fullsend § Migration notes](../../docs/guides/getting-started/upgrading.md#migration-notes).
+List the breaking commits since the last final:
+
+```
+git log --no-merges --format='%h %s' v0..origin/main | grep -E '^[0-9a-f]+ [a-z]+(\([^)]*\))?!:'
+```
+
+Read each commit's `BREAKING CHANGE:` trailer and the findings of steps A
+to C. Draft the entry for the target final version, following
+[Adding a migration note](../../docs/guides/getting-started/upgrading.md#adding-a-migration-note).
+Leave out changes that need no action from an administrator. A fix for a
+draft advisory (step A6) gets neutral wording here too.
+
+Show the draft to the user with `AskUserQuestion`, then open a `docs:` PR
+with it. Merge it before the RC tag (SKILL.md step 6), so the tag and its
+versioned docs include the entry. If the release has no change that needs
+action, write no entry. A missing entry is not a NO-GO, but report it in
+step G.
+
 ## B. Audit scaffold and template changes
 
 ```
@@ -236,6 +275,7 @@ Summarize findings to the user in a table:
 | Image builds on `main` (sandbox, runner) | ... | — |
 | PRs held during the release | ... | — |
 | Carry-in items | ... | No/Yes |
+| Migration note | merged / PR open / not needed | — |
 | Scaffold templates | ... | No/Yes |
 | CLI / internal | ... | No/Yes |
 

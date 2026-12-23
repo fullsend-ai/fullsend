@@ -195,3 +195,84 @@ func TestRestoreBlankLines_GapPlacement(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "a: 1\n", string(restored))
 }
+
+// gitlabCIDataValue returns job.variables.CIDATA from the pipeline body
+// (last document) of a .gitlab-ci.yml.
+func gitlabCIDataValue(t *testing.T, content []byte) string {
+	t.Helper()
+	docs, err := decodeGitLabDocuments(content)
+	require.NoError(t, err)
+	require.NotEmpty(t, docs)
+	var body struct {
+		Job struct {
+			Variables map[string]string `yaml:"variables"`
+		} `yaml:"job"`
+	}
+	require.NoError(t, docs[len(docs)-1].Decode(&body))
+	return body.Job.Variables["CIDATA"]
+}
+
+func TestMergeGitLabCI_BlockScalarsAreIdempotent(t *testing.T) {
+	const prefix = "stages:\n  - build\n\njob:\n  stage: build\n  script: echo \"$CIDATA\"\n  variables:\n    CIDATA: "
+	tests := []struct {
+		name  string
+		block string
+		// wantStyle is the block scalar header expected in the merged
+		// output.
+		wantStyle string
+	}{
+		{
+			// yaml.v3 adds a blank line after "{" on every encode (#10261).
+			name:      "folded with more-indented lines",
+			block:     ">\n      {\n        \"image\": \"example\",\n        \"wheels\": [\"a\", \"b\"]\n      }\n",
+			wantStyle: "CIDATA: |\n",
+		},
+		{
+			name:      "plain folded",
+			block:     ">\n      first line\n      folded onto it\n\n      second paragraph\n",
+			wantStyle: "CIDATA: >\n",
+		},
+		{
+			name:      "literal",
+			block:     "|\n      {\n        \"image\": \"example\"\n      }\n",
+			wantStyle: "CIDATA: |\n",
+		},
+		{
+			name:      "keep-chomped literal with blank lines",
+			block:     "|+\n      a\n\n        b\n\n",
+			wantStyle: "CIDATA: |+\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := []byte(prefix + tt.block)
+			want := gitlabCIDataValue(t, root)
+
+			out1, err := MergeGitLabCI(root)
+			require.NoError(t, err)
+			assert.Contains(t, string(out1), tt.wantStyle)
+			assert.Equal(t, want, gitlabCIDataValue(t, out1), "merge must not change the scalar's value")
+
+			out2, err := MergeGitLabCI(out1)
+			require.NoError(t, err)
+			assert.Equal(t, string(out1), string(out2), "second merge must be byte-identical")
+			out3, err := MergeGitLabCI(out2)
+			require.NoError(t, err)
+			assert.Equal(t, string(out1), string(out3), "third merge must be byte-identical")
+		})
+	}
+}
+
+func TestMarshalGitLabDocuments_FoldedScalarRoundTrips(t *testing.T) {
+	original := []byte("a: >\n  {\n    \"k\": 1\n  }\nb: >\n  plain\n  folded\n")
+	docs, err := decodeGitLabDocuments(original)
+	require.NoError(t, err)
+	encoded, err := marshalGitLabDocuments(docs)
+	require.NoError(t, err)
+	// Only the folded scalar yaml.v3 cannot encode faithfully switches
+	// to literal style.
+	assert.Contains(t, string(encoded), "a: |\n  {\n    \"k\": 1\n  }\nb: >\n  plain folded\n")
+	assert.True(t, gitlabYAMLEquivalent(original, encoded))
+
+	stabilizeFoldedScalars(nil)
+}

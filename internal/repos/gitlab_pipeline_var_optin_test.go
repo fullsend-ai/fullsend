@@ -97,7 +97,8 @@ func TestRequireGitLabRestrictionBeforeDelivery_OptIn(t *testing.T) {
 	fc.PipelineVarOverrideRoles["acme/repo"] = ""
 	err = requireGitLabRestrictionBeforeDelivery(ctx, fc, "acme", "repo")
 	require.Error(t, err, "an unreported setting is refused even with the opt-in")
-	assert.Contains(t, err.Error(), "(unset)")
+	assert.Contains(t, err.Error(), "GitLab did not report ci_pipeline_variables_minimum_override_role")
+	assert.Contains(t, err.Error(), "accepts only a reported weaker setting, not an unreported one")
 }
 
 func TestEnsureGitLabPipelineVariableOverrideRole_OptInAcceptsWithoutChanging(t *testing.T) {

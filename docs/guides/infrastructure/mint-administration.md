@@ -114,7 +114,7 @@ fullsend mint deploy --project="$GCP_PROJECT"
 
 The binary includes an embedded copy of the mint Cloud Function source, so it works standalone without needing the repository checked out. If you are developing or testing changes to the mint source, run the CLI from a local clone — the `--source-dir` flag (default `internal/mint/`) uses your local copy when the path exists, falling back to the embedded source when it does not. The mint consists of two modules: `internal/mint/` (the entry point) and `internal/mintcore/` (shared verification and token exchange logic). The provisioner bundles `mintcore` automatically from the sibling directory.
 
-The deploy command automatically detects when the deployed function is up-to-date (same source hash) and skips code redeployment, only updating WIF infrastructure and configuration.
+The deploy command automatically detects when the deployed function is up-to-date (same source hash) and skips code redeployment, only updating WIF infrastructure and configuration. On GCP, supplied PEM-bootstrap App IDs are reconciled onto the traffic-serving function revision even when the source hash is unchanged or `--skip-deploy` is set; this does not upload or rebuild the function source. Discovery, enrollment, and source-changing redeploys also treat the traffic-serving revision's environment as authoritative, so App IDs and other runtime settings updated without a source deployment are not lost to stale Cloud Functions metadata. `ALLOWED_ROLES` is derived from the keys in `ROLE_APP_IDS`; it is not an independent setting to narrow manually.
 
 ### Public mint deployment
 
@@ -135,9 +135,10 @@ Redeploying or upgrading an existing mint must use the same mode: `--public` for
 | `--pem-dir` | | Path to directory containing `{role}.pem` files for PEM bootstrap (GCP and Cloudflare) |
 | `--app-set` | `fullsend-ai` | App set name for PEM bootstrap (used with `--pem-dir`) |
 | `--roles` | _(default roles)_ | Comma-separated role names to bootstrap with `--pem-dir` |
+| `--app-id` | | For `mint deploy`, known GitHub App ID as `role=id`. Repeat for each role whose slug lookup you want to skip. Requires `--pem-dir`; roles without an explicit ID use lookup. Each supplied ID is verified against its PEM and expected app slug |
 | `--public` | `false` | Deploy public mint (`PER_REPO_WIF_REPOS=*`); required to redeploy an existing public mint |
 | `--source-dir` | | Path to local mint source directory (default: checkout path when present, embedded otherwise) |
-| `--skip-deploy` | `false` | Skip code upload, reuse existing function (only update WIF/config). Cannot be combined with an OTLP endpoint on GCP |
+| `--skip-deploy` | `false` | Skip code upload, reuse existing function (WIF/config and supplied App IDs are still reconciled). Cannot be combined with an OTLP endpoint on GCP |
 | `--otlp-traces-endpoint` | | OTLP/HTTP traces URL stamped into the function source. See [Tracing (GCP)](../../cli/mint.md#tracing-gcp) |
 | `--otlp-endpoint` | | OTLP/HTTP base URL; `/v1/traces` is appended. Ignored when `--otlp-traces-endpoint` is set |
 | `--otlp-headers-file` | | `chmod 600` file with collector auth headers, stored in a per-deploy Secret Manager secret. Requires an endpoint flag |
@@ -158,7 +159,17 @@ fullsend mint deploy --project="$GCP_PROJECT" --pem-dir=/path/to/pems
 fullsend mint deploy --platform=cloudflare --pem-dir=/path/to/pems --per-repo-wif-repos=acme/widget
 ```
 
-The `--pem-dir` directory must contain one `{role}.pem` file per agent role (e.g., `fullsend.pem`, `triage.pem`, `coder.pem`, `review.pem`, `retro.pem`, `prioritize.pem`). The CLI auto-discovers each app's numeric ID from the GitHub API by looking up the public app slug (`fullsend-ai-{role}`).
+The `--pem-dir` directory must contain one `{role}.pem` file per agent role (e.g., `fullsend.pem`, `triage.pem`, `coder.pem`, `review.pem`, `retro.pem`, `prioritize.pem`). By default, the CLI discovers each app's numeric ID from the GitHub API by looking up its public app slug (`fullsend-ai-{role}`).
+
+You can skip slug lookup for selected roles by passing their known numeric IDs. App IDs are not secrets. For each supplied ID, the CLI still signs a GitHub App JWT with the PEM, calls `GET /app`, and checks that the returned ID and slug match the supplied role and app set. Roles without an explicit ID keep the automatic slug lookup.
+
+```bash
+fullsend mint deploy --platform=cloudflare --pem-dir=/path/to/pems \
+  --roles=fullsend,coder \
+  --app-id=fullsend=12345
+```
+
+When you pass `--app-id`, supply an ID only for each role whose lookup you want to skip. The CLI discovers IDs for the remaining roles as usual. Omit the flag entirely to keep automatic lookup for every role. Find a GitHub App's numeric ID on its **Settings → General** page. If PEM verification reports that the App ID or slug does not match, confirm the ID and PEM belong to the intended app before updating the configured ID; verification failures should not be bypassed.
 
 Use `--app-set` to target a non-default app set (default: `fullsend-ai`). Use `--roles` to override the default role list — for example, to include the `e2e` role:
 

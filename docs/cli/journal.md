@@ -107,7 +107,7 @@ After admission and claim, leased mutations require `--id`, `--owner` and the
 | `intent` | `--effect-id`, `--kind`, `--binding` |
 | `effect` | `--effect-id`, `--status`; confirmed receipt JSON on stdin |
 | `spend` | `--counter`, `--limit`; consumption survives later attempts |
-| `read` | No mutation flags or stdin |
+| `read` | Optional `--with-metadata`; no mutation flags or stdin |
 
 `renew` moves the end of the lease to `--ttl` from now only when that is later
 than its current end. Otherwise it returns the lease unchanged and writes
@@ -138,6 +138,8 @@ A lost acknowledgement or failed checkpoint verification returns
 `journal checkpoint outcome uncertain` and is never automatically retried. Mixed
 conflict/unknown errors, invalid readback, and changes to the target record stay
 uncertain. Ownership, binding, integrity and budget failures do not retry either.
+Malformed stored record data is an integrity failure. A valid parent that no
+longer matches the required binding or data digest is a binding failure.
 Reads and write verification resolve the configured branch through GitLab’s
 branch API and read the file at the reported commit. This avoids ambiguity
 when a tag has the same name.
@@ -159,13 +161,16 @@ Promotion controllers can pass all three flags on journal commands:
 --require-record CASE_ID --require-binding MANIFEST_DIGEST --require-data-digest PARENT_DATA_SHA256
 ```
 
-The data digest is SHA256 of the compact JSON bytes of the parent record's
-`data` value as emitted by `fullsend journal read`, excluding surrounding
-whitespace or a trailing newline. This uses Go's `encoding/json` HTML escaping
-(for example, `<` becomes `\u003c`) and preserves object key order and number
-spellings. Extract the raw value without parsing and reserializing it through a
-serializer that changes those bytes. Go callers can use `json.Marshal(record.Data)`
-to obtain the same representation. Storage indentation does not affect the digest.
+Use `fullsend journal read --id CASE_ID --with-metadata` to obtain
+`{"record":{...},"data_digest":"..."}`. Pass `data_digest` directly to
+`--require-data-digest`; `record` has exactly the ordinary read representation.
+Without the flag, read output is unchanged. The flag is accepted only for `read`.
+
+The digest is SHA256 of `json.Marshal(record.Data)`: compact JSON with Go's
+HTML escaping, preserving object key order and number spellings. Parsing and
+reserializing the data in another language can change those bytes. Go callers
+can use `journal.RecordDataDigest(record.Data)`. Storage indentation does not
+affect the digest.
 Every mutation checks all parent requirements on its fresh loaded snapshot, including idempotent no-op paths, and again in the
 whole-document conditional write when it writes one. While writers are serialized, a changed
 parent rejects the mutation. A

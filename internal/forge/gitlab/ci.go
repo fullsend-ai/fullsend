@@ -1172,29 +1172,21 @@ func (c *LiveClient) CreatePipeline(ctx context.Context, owner, repo, ref string
 	return &forge.Pipeline{ID: result.ID, WebURL: result.WebURL}, nil
 }
 
-type pipelineCallerKey struct{}
-
-// WithPipelineDispatchTimeout bounds preflight reads, retry waits and the
-// start of each create attempt. Once GitLab has received a create, cancelling
-// the POST can lose the acknowledgement and cause a duplicate next cycle.
-// Let that attempt finish under the caller's cancellation and HTTP timeout.
-func WithPipelineDispatchTimeout(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithValue(parent, pipelineCallerKey{}, parent), limit)
-}
-
-func pipelineRequestContext(ctx context.Context) (context.Context, error) {
-	if parent, ok := ctx.Value(pipelineCallerKey{}).(context.Context); ok {
-		return parent, ctx.Err()
-	}
-	return ctx, nil
-}
+// pipelineCreationLimitPrefix starts the validation error GitLab returns,
+// as HTTP 400, when a project has created too many pipelines in the last
+// minute (lib/gitlab/ci/pipeline/chain/limit/rate_limit.rb in GitLab). GitLab
+// sends no machine-readable code for it, so the stable start of the
+// sentence is matched rather than the whole sentence.
+const pipelineCreationLimitPrefix = "Too many pipelines created"
 
 // IsPipelineCreationLimit distinguishes GitLab's per-minute pipeline
-// validation error from unrelated 400s and the general API's 429.
+// creation limit from unrelated 400s and the general API's 429. A 400 whose
+// message does not start that way, such as a reworded or translated one, is
+// not recognized and fails like any other validation error.
 func IsPipelineCreationLimit(err error) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest &&
-		strings.Contains(apiErr.Message, "Too many pipelines created in the last minute. Try again later.")
+		strings.Contains(apiErr.Message, pipelineCreationLimitPrefix)
 }
 
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
@@ -1206,6 +1198,10 @@ func IsPipelineCreationLimit(err error) bool {
 // does not govern pipeline inputs. See forge.PipelineInputValue for the
 // supported value shapes.
 func (c *LiveClient) CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (*forge.Pipeline, error) {
+	return c.createPipelineWithInputs(ctx, time.Time{}, owner, repo, ref, inputs)
+}
+
+func (c *LiveClient) createPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (*forge.Pipeline, error) {
 	path := fmt.Sprintf("/projects/%s/pipeline", projectPath(owner, repo))
 
 	in := inputs
@@ -1217,7 +1213,7 @@ func (c *LiveClient) CreatePipelineWithInputs(ctx context.Context, owner, repo, 
 		"inputs": in,
 	}
 
-	resp, err := c.post(ctx, path, body)
+	resp, err := c.postBefore(ctx, deadline, path, body)
 	if err != nil {
 		return nil, fmt.Errorf("create pipeline with inputs: %w", err)
 	}
@@ -1245,7 +1241,8 @@ func (c *LiveClient) CreatePipelineWithInputs(ctx context.Context, owner, repo, 
 // The job token travels in the JSON body, never in the URL, so it cannot
 // appear in a logged request path. The request is sent exactly once: a
 // retry after an ambiguous outcome could start a duplicate agent pipeline.
-func (c *LiveClient) TriggerPipelineWithJobToken(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (*forge.Pipeline, error) {
+// A nonzero deadline limits when the request may start.
+func (c *LiveClient) TriggerPipelineWithJobToken(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (*forge.Pipeline, error) {
 	if jobToken == "" {
 		return nil, fmt.Errorf("trigger pipeline with job token: CI job token is empty")
 	}
@@ -1262,11 +1259,10 @@ func (c *LiveClient) TriggerPipelineWithJobToken(ctx context.Context, owner, rep
 		return nil, fmt.Errorf("trigger pipeline with job token: marshal request body: %w", err)
 	}
 	path := fmt.Sprintf("/projects/%s/trigger/pipeline", projectPath(owner, repo))
-	requestCtx, err := pipelineRequestContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("trigger pipeline with job token: %w", err)
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return nil, fmt.Errorf("trigger pipeline with job token: %w", context.DeadlineExceeded)
 	}
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL(path), bytes.NewReader(bodyData))
 	if err != nil {
 		return nil, fmt.Errorf("trigger pipeline with job token: create request: %w", err)
 	}

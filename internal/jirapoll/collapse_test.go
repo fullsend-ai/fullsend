@@ -95,7 +95,7 @@ func tagsOf(records []issueRecord) []string {
 	return tags
 }
 
-func TestCollapseIssueRecords(t *testing.T) {
+func TestCollapseIssueRecords_WhichRecordSurvives(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	t1, t2 := t0.Add(time.Minute), t0.Add(2*time.Minute)
 	tests := []struct {

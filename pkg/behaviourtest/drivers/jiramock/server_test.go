@@ -348,8 +348,8 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 }
 
-// A GET of an issue runs alongside the helpers that write its fields
-// (here updated, via comments) without a data race under -race.
+// GETs and label edits of an issue run alongside the helpers that write its
+// fields (here updated, via comments) without a data race under -race.
 func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	t.Parallel()
 	srv, state := NewServer()
@@ -360,7 +360,7 @@ func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	ctx := context.Background()
 	state.AddIssue("PROJ-1", nil)
 
-	// The writer runs until every GET has returned, so the two overlap.
+	// The writer runs until every request has returned, so the two overlap.
 	stop := make(chan struct{})
 	writerDone := make(chan struct{})
 	go func() {
@@ -382,6 +382,8 @@ func TestGetIssueConcurrentWithActivity(t *testing.T) {
 	for range 50 {
 		_, err := client.GetIssue(ctx, "PROJ-1")
 		require.NoError(t, err)
+		require.NoError(t, client.AddIssueLabel(ctx, "PROJ-1", "ready-to-code"))
+		require.NoError(t, client.RemoveIssueLabel(ctx, "PROJ-1", "ready-to-code"))
 	}
 }
 
@@ -442,6 +444,89 @@ func TestRemoveLabelChange(t *testing.T) {
 	removal := entries[1]
 	require.Equal(t, "2", removal.ID)
 	require.Equal(t, []jira.ChangeItem{{Field: "labels", FromString: "bug ready-to-code", ToString: "bug"}}, removal.Items)
+}
+
+// A label edit sent to the API changes the issue's labels and records one
+// changelog entry by the /myself account, as Jira does for fullsend's edits.
+func TestEditIssue_AppliesClientLabelEdits(t *testing.T) {
+	t.Parallel()
+	srv, state := NewServer()
+	t.Cleanup(srv.Close)
+	client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+	require.NoError(t, err)
+	ctx := context.Background()
+	at := time.Now().Add(-10 * time.Minute).Truncate(time.Millisecond)
+	state.SetEditClock(func() time.Time { return at })
+
+	state.AddIssue("PROJ-1", []string{"bug"})
+	require.NoError(t, client.AddIssueLabel(ctx, "PROJ-1", "ready-to-code"))
+	require.Equal(t, []string{"bug", "ready-to-code"}, state.Labels("PROJ-1"))
+	require.NoError(t, client.RemoveIssueLabel(ctx, "PROJ-1", "bug"))
+	require.Equal(t, []string{"ready-to-code"}, state.Labels("PROJ-1"))
+
+	me, err := client.GetMyself(ctx)
+	require.NoError(t, err)
+	entries, err := client.ListChangelog(ctx, "PROJ-1")
+	require.NoError(t, err)
+	created := at.Format(jiraTimeLayout)
+	require.Equal(t, []jira.ChangelogEntry{
+		{ID: "1", Author: *me, Created: created, Items: []jira.ChangeItem{{Field: "labels", FromString: "bug", ToString: "bug ready-to-code"}}},
+		{ID: "2", Author: *me, Created: created, Items: []jira.ChangeItem{{Field: "labels", FromString: "bug ready-to-code", ToString: "ready-to-code"}}},
+	}, entries)
+	issue, err := client.GetIssue(ctx, "PROJ-1")
+	require.NoError(t, err)
+	require.Equal(t, created, issue.Fields.Updated)
+
+	require.ErrorContains(t, client.AddIssueLabel(ctx, "PROJ-404", "bug"), "404")
+}
+
+// The client sends no edit that would change nothing, so these requests go
+// to the server directly.
+func TestEditIssue_LabelOperations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, key, body string
+		status, entries         int
+		labels                  []string
+	}{
+		{"several operations, one entry", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"},{"remove":"bug"},{"add":"b"}]}}`, 204, 1, []string{"a", "b"}},
+		{"label already on", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"bug"}]}}`, 204, 0, []string{"bug"}},
+		{"label already off", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"remove":"a"}]}}`, 204, 0, []string{"bug"}},
+		{"unknown issue", http.MethodPut, "PROJ-404", `{"update":{"labels":[{"add":"a"}]}}`, 404, 0, []string{"bug"}},
+		{"unsupported operation", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"set":["a"]}]}}`, 400, 0, []string{"bug"}},
+		{"unsupported field", http.MethodPut, "PROJ-1", `{"fields":{"labels":["a"]}}`, 400, 0, []string{"bug"}},
+		{"no operation", http.MethodPut, "PROJ-1", `{}`, 400, 0, []string{"bug"}},
+		{"empty operation", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"},{}]}}`, 400, 0, []string{"bug"}},
+		{"extra closing brace", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}}`, 400, 0, []string{"bug"}},
+		{"second edit", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}{"update":{"labels":[{"add":"b"}]}}`, 400, 0, []string{"bug"}},
+		{"text past the size limit", http.MethodPut, "PROJ-1", `{"update":{"labels":[{"add":"a"}]}}` + strings.Repeat(" ", 1<<20) + "x", 400, 0, []string{"bug"}},
+		{"unsupported method", http.MethodDelete, "PROJ-1", "", 405, 0, []string{"bug"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, state := NewServer()
+			t.Cleanup(srv.Close)
+			state.AddIssue("PROJ-1", []string{"bug"})
+			clockCalls := 0
+			state.SetEditClock(func() time.Time { clockCalls++; return time.Now() })
+
+			req, err := http.NewRequest(tc.method, srv.URL+"/rest/api/3/issue/"+tc.key, strings.NewReader(tc.body))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer test-token")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.labels, state.Labels("PROJ-1"))
+
+			client, err := jira.New("test-token", jira.WithBaseURL(srv.URL))
+			require.NoError(t, err)
+			entries, err := client.ListChangelog(context.Background(), "PROJ-1")
+			require.NoError(t, err)
+			require.Len(t, entries, tc.entries)
+			require.Equal(t, tc.entries, clockCalls, "SetEditClock promises one call per edit that changes the issue")
+		})
+	}
 }
 
 // The served updated value follows the issue's activity forward, as Jira's

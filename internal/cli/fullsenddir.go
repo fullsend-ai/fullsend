@@ -20,10 +20,15 @@ const defaultFullsendDir = ".fullsend"
 // installs a PreRunE that reports a missing default directory before the
 // command does anything else. Without the check a missing directory would
 // surface as a failure to read some file inside it, which does not tell the
-// user that the flag exists.
+// user that the flag exists. cobra checks flag groups (such as mutually
+// exclusive flags) only after PreRunE, so the PreRunE checks them first:
+// a flag conflict is reported as itself, not as a missing directory.
 func addFullsendDirFlag(cmd *cobra.Command, p *string) {
 	cmd.Flags().StringVar(p, "fullsend-dir", defaultFullsendDir, "path to the .fullsend configuration directory")
 	cmd.PreRunE = func(cmd *cobra.Command, _ []string) error {
+		if err := cmd.ValidateFlagGroups(); err != nil {
+			return err
+		}
 		return checkDefaultFullsendDir(cmd.Flags().Changed("fullsend-dir"), *p)
 	}
 }

@@ -42,6 +42,7 @@ root of `--fullsend-dir`. A run that finds it only in a sibling
 | `--debug [filter]` | Enable agent runtime debug logging with optional category filter (e.g. `"api,hooks"`) |
 | `--forge` | Forge platform to use (`github`, `gitlab`, `forgejo`). When omitted, resolved from `forge:` in the `config.yaml` at the root of `--fullsend-dir`, then `FORGEJO_ACTIONS`/`GITEA_ACTIONS`, `GITHUB_ACTIONS`, `GITLAB_CI`. Forgejo runners also set `GITHUB_ACTIONS`, so they are detected first. See [Forgejo runs](#forgejo-runs) |
 | `--offline` | Reject network fetches; only use cached remote resources. A Jira-sourced run, or a run that mints a Jira token, stops, because resolving the Jira API gateway address needs a network lookup |
+| `--check-default-branch-kill-switch` | GitHub only. Also stop when `kill_switch` is on in `.fullsend/` at the head of the default branch of `GITHUB_REPOSITORY`, or when it cannot be read there; see [Kill switch](#kill-switch). Fullsend's reusable workflows pass it on every agent job. Cannot be combined with `--offline` |
 | `--max-depth` | Maximum dependency depth for transitive resolution (0 disables) |
 
 `--target-repo` accepts a plain directory or a valid checkout with a real root
@@ -510,8 +511,46 @@ reason stays in the job log.
 
 The dispatch workflows and the Jira poller also check the switch before they
 start a run. The check in `fullsend run` stops a run that a pipeline starts
-without them. On GitHub, turning the switch on does not stop a run that is
-already dispatched: cancel that run in GitHub Actions.
+without them.
+
+On GitHub, a job reads the config from the checkout its run started with, so
+a switch turned on after the run was dispatched is not in it. With
+`--check-default-branch-kill-switch`, which fullsend's reusable workflows pass
+on every agent job, the run also reads `kill_switch` from
+`.fullsend/config.yaml` over `.fullsend/config.base.yaml` at the head of the
+default branch of `GITHUB_REPOSITORY`, with the job's GitHub token
+(`GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`). Only `kill_switch` is
+read from those files. If the switch is on there, the run stops the same way.
+A run already past this check when the switch is turned on keeps running:
+cancel it in GitHub Actions.
+
+If that read fails, the run stops too, before Vault and the harness, with an
+error that starts `could not read kill_switch from the default branch`. Like
+the stop above, it posts that error, with secret values redacted, as a
+failure status comment, unless the run was cancelled during the read. The
+read fails when:
+
+- a GitHub API request still fails after the client's own retries. A 500 to
+  504 response, a timeout or a rate limit gets up to five attempts, never past
+  the read's 2-minute limit; any other connection error, such as a refused
+  connection or an unknown host, fails at once;
+- the token cannot read the repository's contents;
+- neither file is on the default branch, which includes a `.fullsend` that is
+  a symlink or a submodule there;
+- either file is not valid YAML, or `kill_switch` is not a boolean;
+- `GITHUB_REPOSITORY` is not `owner/repo`, or `GITHUB_SERVER_URL` names a
+  GitHub instance whose API the CLI cannot use (it needs https and
+  `GITHUB_API_URL` set to that instance's API).
+
+A stopped run is not retried on its own: re-run it once the cause is fixed.
+During a GitHub API outage every agent job that passes the flag stops, and
+its failure comment may not post either, which leaves the reason in the job
+log only. The flag needs the GitHub forge, and `--offline` cannot be combined
+with it. It first ships in the release after v0.59.0, so an older CLI fails on
+it with an unknown-flag error, whether that CLI comes from a
+`fullsend_version` pin or from a vendored `.fullsend/bin/fullsend` without a
+vendored `.defaults/`. Custom workflows and local runs that do not pass it
+read only their own config.
 
 ## Preflight check
 

@@ -595,6 +595,13 @@ func seedJiraTokenFile(ctx context.Context, h jiraProviderHandle, printer *ui.Pr
 func seedJiraAndMarkReady(ctx context.Context, h jiraProviderHandle, printer *ui.Printer) error {
 	h.state.rotateMu.Lock()
 	defer h.state.rotateMu.Unlock()
+	return seedJiraAndMarkReadyLocked(ctx, h, printer)
+}
+
+// seedJiraAndMarkReadyLocked is seedJiraAndMarkReady for a caller that
+// already holds the handle's rotation lock (the sandbox replacement,
+// which keeps it from the delete through the re-seed).
+func seedJiraAndMarkReadyLocked(ctx context.Context, h jiraProviderHandle, printer *ui.Printer) error {
 	if err := seedJiraTokenFileFn(ctx, h, printer); err != nil {
 		return err
 	}

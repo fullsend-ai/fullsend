@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -32,6 +33,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/dispatch/gcf"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
+	"github.com/fullsend-ai/fullsend/internal/security"
 	"github.com/fullsend-ai/fullsend/internal/ui"
 )
 
@@ -96,6 +98,65 @@ func parseRolesFlag(rolesStr string) ([]string, error) {
 	}
 	sort.Strings(roles)
 	return roles, nil
+}
+
+// parseMintAppIDFlags parses repeatable --app-id role=id values. Role aliases
+// are resolved so explicit IDs use the same canonical keys as PEM files.
+func parseMintAppIDFlags(values []string) (map[string]int, error) {
+	appIDs := make(map[string]int, len(values))
+	for _, value := range values {
+		role, rawID, ok := strings.Cut(value, "=")
+		role = strings.TrimSpace(role)
+		rawID = strings.TrimSpace(rawID)
+		if !ok || role == "" || rawID == "" {
+			return nil, fmt.Errorf("invalid --app-id %q: expected role=id", value)
+		}
+
+		role = resolveRole(role)
+		if err := mintcore.ValidateRoleName(role); err != nil {
+			return nil, fmt.Errorf("invalid role in --app-id %q: %w", value, err)
+		}
+		if _, exists := appIDs[role]; exists {
+			return nil, fmt.Errorf("duplicate --app-id for role %q", role)
+		}
+		appID, err := strconv.Atoi(rawID)
+		if err != nil || appID <= 0 {
+			return nil, fmt.Errorf("invalid app ID %q for role %q: expected a positive integer", rawID, role)
+		}
+		appIDs[role] = appID
+	}
+	return appIDs, nil
+}
+
+// validateMintAppIDsForRoles requires each supplied ID to belong to a role
+// being bootstrapped. Roles without supplied IDs use the existing slug lookup.
+func validateMintAppIDsForRoles(appIDs map[string]int, roles []string) error {
+	if len(appIDs) == 0 {
+		return nil
+	}
+	if len(roles) == 0 {
+		roles = defaultMintRoles()
+	}
+
+	roleSet := make(map[string]struct{}, len(roles))
+	for _, role := range roles {
+		roleSet[resolveRole(role)] = struct{}{}
+	}
+	appIDRoles := make([]string, 0, len(appIDs))
+	for role := range appIDs {
+		appIDRoles = append(appIDRoles, role)
+	}
+	sort.Strings(appIDRoles)
+	for _, role := range appIDRoles {
+		appID := appIDs[role]
+		if appID <= 0 {
+			return fmt.Errorf("app ID for role %q must be a positive integer", role)
+		}
+		if _, ok := roleSet[role]; !ok {
+			return fmt.Errorf("--app-id role %q is not included in the PEM bootstrap roles", role)
+		}
+	}
+	return nil
 }
 
 // rolesFromAppIDs returns unique role names from role-only ROLE_APP_IDS keys.
@@ -167,32 +228,243 @@ var githubHTTPClient = &http.Client{Timeout: 30 * time.Second}
 // Defaults to resolveToken; overridden in tests.
 var lookupTokenFn = resolveToken
 
+// App ID lookups are retried on recognized GitHub rate-limit responses: at
+// most appIDLookupMaxAttempts requests, waiting Retry-After, the primary
+// quota reset, or a doubling backoff from appIDLookupBackoffBase between
+// them. A wait that would push the total time spent waiting past
+// appIDLookupWaitBudget, or past the context deadline, is not taken.
+const (
+	appIDLookupMaxAttempts = 4
+	appIDLookupWaitBudget  = 2 * time.Minute
+	appIDLookupBackoffBase = 2 * time.Second
+)
+
+var (
+	// appIDLookupNowFn returns the current time for the retry logic.
+	// Overridden in tests.
+	appIDLookupNowFn = time.Now
+	// appIDLookupSleepFn waits d or until ctx is done between retry
+	// attempts. Overridden in tests to record waits without sleeping.
+	appIDLookupSleepFn = func(ctx context.Context, d time.Duration) error {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			return nil
+		}
+	}
+)
+
+// appIDRateLimit carries the rate-limit signals GitHub sent with a 429 or a
+// rate-limit 403 from GET /apps/{slug}.
+type appIDRateLimit struct {
+	// retryAfter is the Retry-After header, or 0 when absent or invalid.
+	retryAfter time.Duration
+	// exhausted reports X-RateLimit-Remaining: 0.
+	exhausted bool
+	// resetAt is X-RateLimit-Reset, or the zero time when absent.
+	resetAt time.Time
+}
+
+// classifyAppIDRateLimit returns the rate-limit signals of resp, whose body
+// is body, or nil when resp is not a rate-limit response. A 429 always is; a
+// 403 is only when it carries Retry-After, an exhausted
+// X-RateLimit-Remaining, or a "rate limit" message — any other 403 is a
+// permanent error.
+func classifyAppIDRateLimit(resp *http.Response, body []byte) *appIDRateLimit {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return nil
+	}
+	rl := &appIDRateLimit{
+		exhausted: strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0",
+	}
+	if secs, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil && secs > 0 {
+		rl.retryAfter = time.Duration(secs) * time.Second
+	}
+	if secs, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")), 10, 64); err == nil && secs > 0 {
+		rl.resetAt = time.Unix(secs, 0)
+	}
+	if resp.StatusCode == http.StatusForbidden &&
+		resp.Header.Get("Retry-After") == "" && !rl.exhausted &&
+		!strings.Contains(strings.ToLower(string(body)), "rate limit") {
+		return nil
+	}
+	return rl
+}
+
+// wait is how long to wait before the next attempt. Retry-After wins;
+// otherwise an exhausted primary quota waits for its reset; otherwise the
+// wait doubles from appIDLookupBackoffBase.
+func (rl *appIDRateLimit) wait(now time.Time, attempt int) time.Duration {
+	switch {
+	case rl.retryAfter > 0:
+		return rl.retryAfter
+	case rl.exhausted && !rl.resetAt.IsZero():
+		// The extra second covers clock skew against GitHub's reset time.
+		return max(rl.resetAt.Sub(now), 0) + time.Second
+	default:
+		return appIDLookupBackoffBase << (attempt - 1)
+	}
+}
+
+// appIDLookupStatusError is a GET /apps/{slug} failure that is neither a
+// 404 nor a recognized rate limit. diagnostics holds only safe context (see
+// appIDLookupDiagnostics).
+type appIDLookupStatusError struct {
+	slug          string
+	status        int
+	authenticated bool
+	diagnostics   string
+}
+
+func (e *appIDLookupStatusError) Error() string {
+	return fmt.Sprintf("GitHub API returned %d for app %s (%s)", e.status, e.slug, e.diagnostics)
+}
+
+// appIDLookupDiagHeaders are the response headers worth reporting when an
+// app ID lookup fails: they tell a rate limit from an authorization denial
+// and identify the request to GitHub support.
+var appIDLookupDiagHeaders = []string{
+	"X-RateLimit-Limit",
+	"X-RateLimit-Remaining",
+	"X-RateLimit-Used",
+	"X-RateLimit-Reset",
+	"X-RateLimit-Resource",
+	"Retry-After",
+	"X-GitHub-Request-Id",
+}
+
+// appIDLookupDiagnostics describes a failed GET /apps/{slug} response:
+// whether the request was authenticated, GitHub's error message, and the
+// rate-limit and request-ID headers that are present. The token never
+// appears: the message and header values are bounded, stripped of control
+// characters, and have the token and any recognizable credential redacted.
+func appIDLookupDiagnostics(resp *http.Response, body []byte, token string) string {
+	parts := []string{"unauthenticated request"}
+	if token != "" {
+		parts[0] = "authenticated request"
+	}
+	var payload struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &payload) == nil && strings.TrimSpace(payload.Message) != "" {
+		parts = append(parts, fmt.Sprintf("message %q", appIDLookupSafeText(payload.Message, token, 200)))
+	} else {
+		parts = append(parts, "no error message")
+	}
+	for _, h := range appIDLookupDiagHeaders {
+		if v := strings.TrimSpace(resp.Header.Get(h)); v != "" {
+			parts = append(parts, h+"="+appIDLookupSafeText(v, token, 64))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// appIDLookupSafeText makes untrusted response text safe to log: the token
+// and recognizable credentials are redacted, non-printable characters become
+// spaces, and the result is cut to maxRunes runes.
+func appIDLookupSafeText(s, token string, maxRunes int) string {
+	if token != "" {
+		s = strings.ReplaceAll(s, token, "[REDACTED]")
+	}
+	if res := security.NewSecretRedactor().Scan(s); res.Sanitized != "" {
+		s = res.Sanitized
+	}
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return ' '
+	}, s)
+	if r := []rune(s); len(r) > maxRunes {
+		s = string(r[:maxRunes]) + "..."
+	}
+	return s
+}
+
 // lookupAppID fetches the numeric app ID for a public GitHub App by slug.
 // When a GitHub token is available (via GH_TOKEN, GITHUB_TOKEN, or
 // gh auth token), the request is authenticated (5,000 requests/hour).
 // Otherwise it falls back to an unauthenticated request (60 requests/hour,
-// shared by source IP).
-func lookupAppID(ctx context.Context, slug string) (int, error) {
-	url := githubAPIBaseURL + "/apps/" + url.PathEscape(slug)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return 0, fmt.Errorf("creating request for app %s: %w", slug, err)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-
+// shared by source IP). Recognized rate-limit responses are retried within
+// a bounded budget (see appIDLookupMaxAttempts). An authenticated request
+// refused with a 403 that is not a rate limit is retried once without the
+// token, since the endpoint is public. Other errors fail at once.
+func lookupAppID(ctx context.Context, slug string) (_ int, err error) {
 	// Authenticate if a token is available, lifting the rate limit from
 	// 60/hour (unauthenticated, shared by IP) to 5,000/hour.
 	// Uses the standard token resolution chain: GH_TOKEN, GITHUB_TOKEN,
 	// then gh auth token. The /apps/{slug} endpoint is public, so a
 	// resolution error is not fatal — proceed unauthenticated.
 	token, _ := lookupTokenFn()
+
+	// authErr is the refused authenticated request when the lookup fell
+	// back to an unauthenticated one; a later failure reports both.
+	var authErr error
+	defer func() {
+		if err != nil && authErr != nil {
+			err = fmt.Errorf("%w; retried without a token after the authenticated request failed: %w", err, authErr)
+		}
+	}()
+
+	var waited time.Duration
+	for attempt := 1; ; attempt++ {
+		appID, rl, err := lookupAppIDOnce(ctx, slug, token)
+		if rl == nil {
+			var statusErr *appIDLookupStatusError
+			if errors.As(err, &statusErr) && statusErr.authenticated &&
+				statusErr.status == http.StatusForbidden && attempt < appIDLookupMaxAttempts {
+				// A token can be refused on this public endpoint (for
+				// example by token or organization policy). Retry once
+				// without it; token is then empty, so this happens once.
+				fmt.Fprintf(os.Stderr, "%v; retrying once without a token\n", err)
+				authErr = err
+				token = ""
+				continue
+			}
+			return appID, err
+		}
+		if attempt >= appIDLookupMaxAttempts {
+			return 0, fmt.Errorf("%w (gave up after %d attempts)", err, attempt)
+		}
+		now := appIDLookupNowFn()
+		wait := rl.wait(now, attempt)
+		if waited+wait > appIDLookupWaitBudget {
+			return 0, fmt.Errorf("%w (GitHub asked to wait %s, which exceeds the %s retry budget)",
+				err, wait.Round(time.Second), appIDLookupWaitBudget)
+		}
+		if deadline, ok := ctx.Deadline(); ok && wait >= deadline.Sub(now) {
+			return 0, fmt.Errorf("%w (GitHub asked to wait %s, which exceeds the context deadline)",
+				err, wait.Round(time.Second))
+		}
+		fmt.Fprintf(os.Stderr, "GitHub API rate limit hit looking up app %s (attempt %d/%d); retrying in %s\n",
+			slug, attempt, appIDLookupMaxAttempts, wait)
+		if sleepErr := appIDLookupSleepFn(ctx, wait); sleepErr != nil {
+			return 0, fmt.Errorf("%w (interrupted while waiting to retry: %w)", err, sleepErr)
+		}
+		waited += wait
+	}
+}
+
+// lookupAppIDOnce makes a single GET /apps/{slug} request. A non-nil
+// appIDRateLimit means the request failed with a recognized rate limit and
+// may be retried; err then describes the failure.
+func lookupAppIDOnce(ctx context.Context, slug, token string) (int, *appIDRateLimit, error) {
+	url := githubAPIBaseURL + "/apps/" + url.PathEscape(slug)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, nil, fmt.Errorf("creating request for app %s: %w", slug, err)
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := githubHTTPClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("looking up app %s: %w", slug, err)
+		return 0, nil, fmt.Errorf("looking up app %s: %w", slug, err)
 	}
 	defer func() {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -200,33 +472,53 @@ func lookupAppID(ctx context.Context, slug string) (int, error) {
 	}()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return 0, fmt.Errorf("GitHub App %q not found — ensure the app exists and is publicly visible", slug)
+		return 0, nil, fmt.Errorf("GitHub App %q not found — ensure the app exists and is publicly visible", slug)
 	}
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+	var body []byte
+	if resp.StatusCode != http.StatusOK {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
+	}
+	if rl := classifyAppIDRateLimit(resp, body); rl != nil {
 		if token != "" {
-			return 0, fmt.Errorf("GitHub API rate limit exceeded for app %s — try again later", slug)
+			return 0, rl, fmt.Errorf("GitHub API rate limit exceeded for app %s — try again later", slug)
 		}
-		return 0, fmt.Errorf("GitHub API rate limit exceeded for app %s — unauthenticated requests are limited to 60/hour; set GH_TOKEN or GITHUB_TOKEN, or run 'gh auth login', and try again", slug)
+		return 0, rl, fmt.Errorf("GitHub API rate limit exceeded for app %s — unauthenticated requests are limited to 60/hour; set GH_TOKEN or GITHUB_TOKEN, or run 'gh auth login', and try again", slug)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("GitHub API returned %d for app %s", resp.StatusCode, slug)
+		return 0, nil, &appIDLookupStatusError{
+			slug:          slug,
+			status:        resp.StatusCode,
+			authenticated: token != "",
+			diagnostics:   appIDLookupDiagnostics(resp, body, token),
+		}
 	}
 
 	var app struct {
 		ID int `json:"id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&app); err != nil {
-		return 0, fmt.Errorf("decoding app %s response: %w", slug, err)
+		return 0, nil, fmt.Errorf("decoding app %s response: %w", slug, err)
 	}
 	if app.ID == 0 {
-		return 0, fmt.Errorf("GitHub App %s has no numeric ID", slug)
+		return 0, nil, fmt.Errorf("GitHub App %s has no numeric ID", slug)
 	}
-	return app.ID, nil
+	return app.ID, nil, nil
 }
 
 // verifyPEMMatchesApp confirms a PEM private key belongs to the given GitHub
 // App by generating a JWT and calling GET /app with it. Returns nil on success.
 func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, false)
+}
+
+// verifyPEMMatchesAppWithExpectedSlug verifies the PEM's GitHub App identity.
+// Directly supplied IDs also require the response slug to match the role's
+// expected slug because they bypass the preceding GET /apps/{slug} lookup.
+func verifyPEMMatchesAppWithExpectedSlug(ctx context.Context, pemData []byte, appID int, slug string) error {
+	return verifyPEMMatchesAppIdentity(ctx, pemData, appID, slug, true)
+}
+
+func verifyPEMMatchesAppIdentity(ctx context.Context, pemData []byte, appID int, slug string, checkSlug bool) error {
 	block, _ := pem.Decode(pemData)
 	if block == nil {
 		return fmt.Errorf("failed to decode PEM block")
@@ -285,13 +577,17 @@ func verifyPEMMatchesApp(ctx context.Context, pemData []byte, appID int, slug st
 	}
 
 	var respApp struct {
-		ID int `json:"id"`
+		ID   int    `json:"id"`
+		Slug string `json:"slug"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&respApp); err != nil {
 		return fmt.Errorf("decoding verify response for app %s: %w", slug, err)
 	}
 	if respApp.ID != appID {
 		return fmt.Errorf("PEM authenticated as app %d but expected app %d (%s)", respApp.ID, appID, slug)
+	}
+	if checkSlug && respApp.Slug != slug {
+		return fmt.Errorf("PEM authenticated as app %q (ID %d) but expected app %q", respApp.Slug, respApp.ID, slug)
 	}
 	return nil
 }
@@ -356,15 +652,26 @@ func validatePEMDir(pemDir string, roles []string) (map[string][]byte, error) {
 	return pemsByRole, nil
 }
 
-// loadAppSetPEMs reads PEM files from pemDir and discovers app IDs from the
-// GitHub API, returning maps ready for gcf.Config. When roles is non-empty,
-// only those roles are loaded; otherwise defaultMintRoles() is used.
-func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) (map[string][]byte, map[string]string, error) {
-	if err := appsetup.ValidateAppSet(appSet); err != nil {
+// mintPEMOptions groups the inputs for PEM bootstrap across platform runners.
+type mintPEMOptions struct {
+	Dir    string
+	AppSet string
+	Roles  []string
+	AppIDs map[string]int
+}
+
+// loadAppSetPEMs reads PEM files and resolves their app IDs, returning maps
+// ready for platform configuration. Explicit IDs skip slug discovery but are
+// still verified against each PEM using the GitHub App API.
+func loadAppSetPEMs(ctx context.Context, options mintPEMOptions) (map[string][]byte, map[string]string, error) {
+	if err := appsetup.ValidateAppSet(options.AppSet); err != nil {
 		return nil, nil, fmt.Errorf("invalid app set: %w", err)
 	}
+	if err := validateMintAppIDsForRoles(options.AppIDs, options.Roles); err != nil {
+		return nil, nil, err
+	}
 
-	pemsByRole, err := validatePEMDir(pemDir, roles)
+	pemsByRole, err := validatePEMDir(options.Dir, options.Roles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -373,14 +680,23 @@ func loadAppSetPEMs(ctx context.Context, pemDir, appSet string, roles []string) 
 	agentAppIDs := make(map[string]string, len(pemsByRole))
 
 	for role, pemData := range pemsByRole {
-		slug := appsetup.AppSlug(appSet, role)
-		appID, err := lookupAppID(ctx, slug)
-		if err != nil {
-			return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+		slug := appsetup.AppSlug(options.AppSet, role)
+		appID, ok := options.AppIDs[role]
+		if !ok {
+			appID, err = lookupAppID(ctx, slug)
+			if err != nil {
+				return nil, nil, fmt.Errorf("looking up app ID for %s: %w", slug, err)
+			}
 		}
 
-		if err := verifyPEMMatchesApp(ctx, pemData, appID, slug); err != nil {
-			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, err)
+		var verifyErr error
+		if ok {
+			verifyErr = verifyPEMMatchesAppWithExpectedSlug(ctx, pemData, appID, slug)
+		} else {
+			verifyErr = verifyPEMMatchesApp(ctx, pemData, appID, slug)
+		}
+		if verifyErr != nil {
+			return nil, nil, fmt.Errorf("verifying PEM for role %q: %w", role, verifyErr)
 		}
 
 		agentPEMs[role] = pemData
@@ -425,6 +741,7 @@ func newMintDeployCmd() *cobra.Command {
 	var pemDir string
 	var appSet string
 	var rolesFlag string
+	var appIDFlags []string
 	var public bool
 
 	// Status auth flags (shared between platforms).
@@ -459,7 +776,7 @@ GCP mode (--platform=gcp):
 
   Required flags: --project
   Optional: --region, --source-dir, --skip-deploy, --pem-dir, --app-set,
-            --roles, --public
+            --roles, --app-id, --public
 
   Required GCP APIs (gcloud services enable):
     - iam.googleapis.com
@@ -486,7 +803,7 @@ Cloudflare mode (--platform=cloudflare):
 
   Required flags: none (Worker name defaults to "fullsend-mint")
   Optional: --worker-name, --preview=<alias>, --source-dir, --pem-dir,
-            --app-set, --roles, --per-repo-wif-repos,
+            --app-set, --roles, --app-id, --per-repo-wif-repos,
             --workflow-host-repos, --public, --custom-domain
 
   Authentication (one of):
@@ -526,7 +843,10 @@ Cloudflare mode (--platform=cloudflare):
   must contain {role}.pem files (e.g. coder.pem, triage.pem, review.pem).
   Each PEM is verified against the GitHub App API, then stored as a Worker
   secret (e.g. CODER_APP_PEM). ROLE_APP_IDS is set as a Worker variable
-  mapping roles to their numeric GitHub App IDs.
+  mapping roles to their numeric GitHub App IDs. By default, the CLI looks
+  up app IDs by slug. Repeat --app-id role=id for roles with known IDs to
+  skip their slug lookup; roles without an explicit ID use automatic lookup.
+  The CLI still verifies each supplied ID against its PEM and expected slug.
   Use --app-set to target a non-default app set (default: fullsend-ai).
 
   By default, --pem-dir bootstraps exactly the default agent roles
@@ -603,6 +923,16 @@ Tracing (GCP and Cloudflare):
 					return err
 				}
 			}
+			appIDs, err := parseMintAppIDFlags(appIDFlags)
+			if err != nil {
+				return err
+			}
+			if len(appIDs) > 0 && pemDir == "" {
+				return fmt.Errorf("--app-id requires --pem-dir")
+			}
+			if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+				return err
+			}
 
 			// Parse --status-auth modes and validate co-requisite flags.
 			statusGitHubEnabled := false
@@ -646,7 +976,7 @@ Tracing (GCP and Cloudflare):
 
 			switch platform {
 			case "gcp":
-				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, pemDir, appSet, roles, public, statusGitHub, tracing)
+				return runMintDeployGCP(cmd.Context(), project, region, sourceDir, skipDeploy, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, public, statusGitHub, tracing)
 			case "cloudflare":
 				// Reject conflicting flags: --public widens auth to all repos,
 				// so combining it with an explicit --per-repo-wif-repos list
@@ -657,7 +987,7 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, pemDir, appSet, roles, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -670,6 +1000,7 @@ Tracing (GCP and Cloudflare):
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without making them")
 	cmd.Flags().StringVar(&pemDir, "pem-dir", "", "optional: directory containing {role}.pem files for PEM bootstrap")
 	cmd.Flags().StringVar(&appSet, "app-set", "", "app set name for PEM bootstrap (default: fullsend-ai)")
+	cmd.Flags().StringArrayVar(&appIDFlags, "app-id", nil, "known GitHub App ID as role=id (repeat for roles to skip slug lookup)")
 	cmd.Flags().StringVar(&rolesFlag, "roles", "", `comma-separated role names to bootstrap with --pem-dir
 Overrides the default set (fullsend,triage,coder,review,retro,prioritize).
 Example: --roles=fullsend,triage,coder,review,retro,prioritize,e2e`)
@@ -752,13 +1083,18 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 	}
 }
 
-func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemDir, appSet string, roles []string, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, skipDeploy, dryRun bool, pemOptions mintPEMOptions, public bool, statusGitHub gcf.StatusGitHubAuth, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 	if tracing.enabled() {
 		if skipDeploy {
 			return fmt.Errorf("--skip-deploy cannot be combined with an OTLP endpoint: the endpoint is stamped into the function source, which --skip-deploy does not redeploy")
@@ -819,7 +1155,11 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
@@ -846,8 +1186,12 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	}
 
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
-		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
+		agentPEMs, agentAppIDs, err := loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -907,13 +1251,18 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemDir, appSet string, roles []string, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
+	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
+		return err
+	}
 	if appSet == "" {
 		appSet = appsetup.DefaultAppSet
 	}
 	if err := appsetup.ValidateAppSet(appSet); err != nil {
 		return fmt.Errorf("invalid --app-set: %w", err)
 	}
+	pemOptions.AppSet = appSet
 
 	// A durable deploy must state its collector authentication choice
 	// explicitly: headers are stored under a per-deploy secret name, so a
@@ -1080,20 +1429,28 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 			if _, err := validatePEMDir(pemDir, roles); err != nil {
 				return err
 			}
-			printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			if len(appIDs) > 0 {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s and supplied app IDs (PEM verification skipped in dry-run)", appSet, pemDir))
+			} else {
+				printer.StepInfo(fmt.Sprintf("Would bootstrap app set %q with PEMs from %s (app ID lookup and PEM verification skipped in dry-run)", appSet, pemDir))
+			}
 		}
 		return nil
 	}
 
 	deployCommit := resolveAndReportMintDeployCommit(printer, commitSHA, sourceDir)
 
-	// Load PEMs and discover app IDs before building config so
-	// ROLE_APP_IDS can be passed as a Worker env var during deploy.
+	// Load PEMs and resolve app IDs before building config so ROLE_APP_IDS
+	// can be passed as a Worker env var during deploy.
 	var agentPEMs map[string][]byte
 	if pemDir != "" {
-		printer.StepStart(fmt.Sprintf("Loading PEMs and discovering app IDs for app set %q", appSet))
+		appIDSource := "discovering app IDs"
+		if len(appIDs) > 0 {
+			appIDSource = "using supplied app IDs"
+		}
+		printer.StepStart(fmt.Sprintf("Loading PEMs and %s for app set %q", appIDSource, appSet))
 		var agentAppIDs map[string]string
-		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemDir, appSet, roles)
+		agentPEMs, agentAppIDs, err = loadAppSetPEMs(ctx, pemOptions)
 		if err != nil {
 			printer.StepFail("Failed to load app set PEMs")
 			return fmt.Errorf("loading app set PEMs: %w", err)
@@ -1389,13 +1746,12 @@ func runMintEnrollRepo(ctx context.Context, printer *ui.Printer, repoFullName, p
 	}
 	printer.StepDone(fmt.Sprintf("Found mint at %s", discovery.URL))
 
-	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
-		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
-	}
-
 	trafficEnv, err := provisioner.GetServiceTrafficEnvVars(ctx)
 	if err != nil {
 		return fmt.Errorf("reading mint env vars: %w", err)
+	}
+	if len(mintcore.RoleOnlyAppIDs(discovery.RoleAppIDs)) == 0 {
+		return fmt.Errorf("mint has no role app IDs configured — bootstrap with 'mint deploy --pem-dir' or 'admin install' first")
 	}
 	if isPublicMintRepos(trafficEnv["PER_REPO_WIF_REPOS"]) {
 		printer.Blank()

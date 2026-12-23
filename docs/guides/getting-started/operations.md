@@ -119,9 +119,15 @@ To upgrade the fullsend CLI, download the latest release from
 [GitHub Releases](https://github.com/fullsend-ai/fullsend/releases), or run
 [`fullsend self-update`](../../cli/self-update.md) on v0.55.0 or later.
 
+Before you upgrade, read [Upgrading fullsend](upgrading.md). It lists what
+each release changes that can need action, and how to check and roll back
+an upgrade.
+
 ### Upgrading a single repository
 
 Use this route for a repository set up with `fullsend github setup` and not declared in a `repos.yaml` manifest. `fullsend repos install` needs a manifest; manifest repositories follow [Upgrading manifest-managed repositories](#upgrading-manifest-managed-repositories) below.
+
+`github setup` updates the main GitHub scaffold, but it does not update an existing `.github/workflows/fullsend-poll-jira.yml`. A successful run does not show that the Jira polling workflow was upgraded. For a coordinated upgrade of managed Jira polling and agent workflows, use [Upgrading manifest-managed repositories](#upgrading-manifest-managed-repositories): a manifest can declare a single repository, and a repository that a manifest already manages keeps using that route. To move a standalone installation onto a manifest, follow [Migrating to manifest-driven `repos install`](migrating-from-github-setup.md). `repos install` does not adopt or overwrite a Jira workflow that you own or customized: it changes the file only when it carries the `# fullsend-component: jira-poll` marker, and it reports and skips a file without one.
 
 **You need:** admin access to the repository, and GitHub CLI authentication (`gh auth login`, or `GH_TOKEN` set) with the `repo` and `workflow` scopes.
 
@@ -146,6 +152,8 @@ Use this route for a repository set up with `fullsend github setup` and not decl
    ```
 
 4. Review and merge the setup PR it prints. The default branch keeps the old shim until you merge.
+
+   If the repository polls Jira, this PR does not change `.github/workflows/fullsend-poll-jira.yml`; see the note above this list.
 
 **What success looks like.** Output from upgrading a v0.56.1 install (shortened, repository name replaced):
 
@@ -434,8 +442,8 @@ this path. It is independent of `status_notifications`; after it posts
 successfully, orphaned status reconciliation is skipped to avoid a duplicate
 notification.
 
-The composite action accepts optional inputs for status notifications and
-review reconciliation:
+The composite action accepts optional inputs for status notifications,
+review reconciliation and the default-branch kill switch:
 
 | Input | Description |
 |-------|-------------|
@@ -450,6 +458,7 @@ review reconciliation:
 | `status-comment-id` | ID of the comment that triggered a slash-command run; when set, reactions target that comment instead of the issue/PR |
 | `mint-url` | URL of the token mint service used to obtain fresh tokens for posting comments |
 | `role` | Mint role selected by dispatch, used to reconcile an interrupted run before the agent reports its resolved role (default: empty) |
+| `check-default-branch-kill-switch` | `'true'` passes `--check-default-branch-kill-switch` to `fullsend run`, which then also reads `kill_switch` at the head of the default branch and stops when it is on or cannot be read; fullsend's reusable workflows set it on every agent job (default: `'false'`). Any value other than `'true'`, `'false'` or empty fails the step. With `'true'`, the CLI must have the flag, which first ships in the release after v0.59.0. See [Kill switch](../../cli/run.md#kill-switch) |
 | `pr-head-sha` | PR head commit SHA for per-repo workflows whose event payload does not include it; takes precedence over native PR and workflow dispatch event extraction (default: empty) |
 | `jira-token` | Scoped Jira API token for status notifications on Jira-originated runs, and for the retro stage so it can file proposals in Jira when the repository opts in; forwarded only when the secret is set |
 | `jira-email` | Optional account email for a scoped user token; leave empty for a service-account token. Forwarded to the same runs as `jira-token` |
@@ -582,6 +591,7 @@ See [Disk / image prune](https://github.com/fullsend-ai/fullsend/blob/main/hack/
 ## See Also
 
 - [Getting Started](../getting-started/) — Standard per-repo installation
+- [Upgrading fullsend](upgrading.md) — Upgrade procedure, rollback, and migration notes for each release
 - [Advanced setup](../infrastructure/advanced-setup.md) — Alternative installation paths, setup flags, custom app sets
 - [Mint service administration](../infrastructure/mint-administration.md) — Deploying and managing the token mint
 - [Infrastructure Reference](../infrastructure/infrastructure-reference.md) — Token mint, WIF, and secrets deployment details
