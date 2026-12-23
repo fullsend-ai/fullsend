@@ -154,10 +154,14 @@ func renderCodeOwnersBlock(forgeName string, patterns, owners []string) string {
 }
 
 // mergeCodeOwnersBlock returns existing with the managed block replaced by
-// block. The block goes at the end of the file, where it takes precedence:
-// GitHub uses the last pattern that matches a file. Lines outside the
-// block are kept as they are.
-func mergeCodeOwnersBlock(existing []byte, block string) ([]byte, error) {
+// block. A file without a block gets it at the end. With moveToEnd, an
+// existing block also moves to the end, where it takes precedence: GitHub
+// uses the last pattern that matches a file. GitLab passes false: its
+// block opens a section that runs to the next section header, and every
+// section applies regardless of order, so the block is replaced where it
+// is and the user's lines keep their sections. Lines outside the block
+// are kept as they are.
+func mergeCodeOwnersBlock(existing []byte, block string, moveToEnd bool) ([]byte, error) {
 	text := string(existing)
 	begin := strings.Index(text, codeOwnersBlockBegin)
 	end := strings.Index(text, codeOwnersBlockEnd)
@@ -171,6 +175,9 @@ func mergeCodeOwnersBlock(existing []byte, block string) ([]byte, error) {
 		}
 		after := text[end+len(codeOwnersBlockEnd):]
 		after = strings.TrimPrefix(after, "\n")
+		if !moveToEnd {
+			return []byte(text[:begin] + block + after), nil
+		}
 		text = text[:begin] + after
 	}
 	text = strings.TrimRight(text, "\n")
@@ -221,7 +228,7 @@ func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 		path = codeOwnersLocations(forgeName)[0]
 	}
 	block := renderCodeOwnersBlock(forgeName, managedCodeOwnersPatterns(forgeName, scaffold), owners)
-	merged, err := mergeCodeOwnersBlock(existing, block)
+	merged, err := mergeCodeOwnersBlock(existing, block, forgeName != ForgeGitLab)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

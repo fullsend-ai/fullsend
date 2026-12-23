@@ -122,6 +122,7 @@ func TestMergeCodeOwnersBlock(t *testing.T) {
 		existing string
 		want     string
 		wantErr  string
+		inPlace  bool
 	}{
 		{name: "no file", existing: "", want: block},
 		{name: "keeps user lines", existing: "* @team\n", want: "* @team\n\n" + block},
@@ -133,10 +134,15 @@ func TestMergeCodeOwnersBlock(t *testing.T) {
 		{name: "end only", existing: codeOwnersBlockEnd + "\n", wantErr: "incomplete"},
 		{name: "end before begin", existing: codeOwnersBlockEnd + "\n" + codeOwnersBlockBegin + "\n", wantErr: "incomplete"},
 		{name: "two blocks", existing: oldBlock + oldBlock, wantErr: "more than one"},
+		// GitLab: lines after the block stay in the section they were in.
+		{name: "in place keeps position", inPlace: true, existing: "* @team\n\n" + oldBlock + "/docs/ @docs\n", want: "* @team\n\n" + block + "/docs/ @docs\n"},
+		{name: "in place appends a new block", inPlace: true, existing: "* @team\n", want: "* @team\n\n" + block},
+		{name: "in place idempotent", inPlace: true, existing: block + "[Docs]\n/docs/ @docs\n", want: block + "[Docs]\n/docs/ @docs\n"},
+		{name: "in place two blocks", inPlace: true, existing: oldBlock + oldBlock, wantErr: "more than one"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := mergeCodeOwnersBlock([]byte(tt.existing), block)
+			got, err := mergeCodeOwnersBlock([]byte(tt.existing), block, !tt.inPlace)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
