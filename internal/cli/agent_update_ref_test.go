@@ -638,7 +638,8 @@ func TestRunAgentUpdate_LocalHarnessConfigWriteFailureRestoresHarness(t *testing
 	oldBase := refTestPinned("agents", refTestOldSHA, "harness/code.yaml", refTestOldHash)
 	harnessYAML := "# keep\nbase: " + oldBase + "\nrole: coder\n"
 	harnessPath := filepath.Join(dir, "code.yaml")
-	require.NoError(t, os.WriteFile(harnessPath, []byte(harnessYAML), 0o644))
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harnessYAML), 0o600))
+	require.NoError(t, os.Chmod(harnessPath, 0o600))
 	// A read-only config.yaml next to a writable harness: the harness
 	// rewrite succeeds and the config write then fails.
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -654,6 +655,9 @@ func TestRunAgentUpdate_LocalHarnessConfigWriteFailureRestoresHarness(t *testing
 	got, err := os.ReadFile(harnessPath)
 	require.NoError(t, err)
 	assert.Equal(t, harnessYAML, string(got), "the harness is restored when the ref cannot be saved")
+	info, err := os.Stat(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the restored harness keeps its original permissions")
 	configAfter, err := os.ReadFile(cfgPath)
 	require.NoError(t, err)
 	assert.Equal(t, configBefore, configAfter)
@@ -705,4 +709,194 @@ func TestAgentUpdateCmd_Args(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
+}
+
+// --- shared harnesses, permissions and change reporting ---
+
+func TestAgentUpdateResultString_RefAndIntegrityOnly(t *testing.T) {
+	sha := refTestTagSHA
+	assert.Equal(t, "ref (none) -> tag:v1 ("+sha[:12]+")",
+		agentUpdateResult{OldSHA: sha, NewSHA: sha, NewRef: "tag:v1"}.String())
+	assert.Equal(t, "integrity hash updated ("+sha[:12]+")",
+		agentUpdateResult{OldSHA: sha, NewSHA: sha, OldIntegrity: "a", NewIntegrity: "b"}.String())
+	assert.Equal(t, "ref main -> tag:v1, integrity hash updated ("+sha[:12]+")",
+		agentUpdateResult{OldSHA: sha, NewSHA: sha, OldRef: "main", NewRef: "tag:v1", OldIntegrity: "a", NewIntegrity: "b"}.String())
+	assert.Equal(t, refTestOldSHA[:12]+" -> "+sha[:12]+" (ref main -> tag:v1)",
+		agentUpdateResult{OldSHA: refTestOldSHA, NewSHA: sha, OldRef: "main", NewRef: "tag:v1"}.String())
+}
+
+func TestRunAgentUpdate_ReportsRefOnlyChange(t *testing.T) {
+	content := []byte("role: triage\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/triage.yaml"): content,
+	})
+
+	dir := t.TempDir()
+	// Already at the tag's commit with the right hash, but no ref stored.
+	writePerRepoConfig(t, dir, `agents:
+  - source: "`+refTestPinned("agents", refTestTagSHA, "harness/triage.yaml", hash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+
+	var buf strings.Builder
+	err := runAgentUpdate(context.Background(), "triage", "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+	assert.Equal(t, "tag:v1", refTestAgent(t, dir, "triage").Ref)
+	assert.Contains(t, buf.String(), `Updated agent "triage": ref (none) -> tag:v1 (`+refTestTagSHA[:12]+")")
+	assert.NotContains(t, buf.String(), "unchanged")
+}
+
+func TestRunAgentUpdate_ReportsIntegrityOnlyChange(t *testing.T) {
+	content := []byte("role: triage\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/triage.yaml"): content,
+	})
+
+	dir := t.TempDir()
+	// Same commit and ref, stale integrity hash.
+	writePerRepoConfig(t, dir, `agents:
+  - source: "`+refTestPinned("agents", refTestTagSHA, "harness/triage.yaml", refTestOldHash)+`"
+    ref: tag:v1
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+
+	var buf strings.Builder
+	err := runAgentUpdate(context.Background(), "triage", "", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+	assert.Contains(t, refTestAgent(t, dir, "triage").Source, "#sha256="+hash)
+	assert.Contains(t, buf.String(), `Updated agent "triage": integrity hash updated (`+refTestTagSHA[:12]+")")
+	assert.NotContains(t, buf.String(), "unchanged")
+}
+
+func TestRunAgentUpdateAll_ReportsRefAndIntegrityChanges(t *testing.T) {
+	content := []byte("role: triage\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/triage.yaml"): content,
+		refTestRaw("agents", refTestTagSHA, "harness/fix.yaml"):    content,
+	})
+
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - source: "`+refTestPinned("agents", refTestTagSHA, "harness/triage.yaml", hash)+`"
+  - source: "`+refTestPinned("agents", refTestTagSHA, "harness/fix.yaml", refTestOldHash)+`"
+    ref: tag:v1
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "v1", dir, refTestClient("agents"), ui.New(&buf))
+	require.NoError(t, err)
+	assert.Contains(t, buf.String(), "triage  ref (none) -> tag:v1 ("+refTestTagSHA[:12]+")")
+	assert.Contains(t, buf.String(), "fix     integrity hash updated ("+refTestTagSHA[:12]+")")
+	assert.NotContains(t, buf.String(), "unchanged")
+}
+
+// sharedHarnessConfig registers two agents on one local harness with
+// different stored refs, plus an unrelated URL agent.
+func sharedHarnessConfig(t *testing.T, dir string) (harnessPath, harnessYAML string) {
+	t.Helper()
+	writePerRepoConfig(t, dir, `agents:
+  - name: code-main
+    source: shared.yaml
+    ref: main
+  - name: code-tag
+    source: shared.yaml
+    ref: tag:v1
+  - "`+refTestPinned("agents", refTestOldSHA, "harness/triage.yaml", refTestOldHash)+`"
+allowed_remote_resources:
+  - "https://raw.githubusercontent.com/org/agents/"
+`)
+	oldBase := refTestPinned("agents", refTestOldSHA, "harness/shared.yaml", refTestOldHash)
+	harnessYAML = "# keep\nbase: " + oldBase + "\nrole: coder\n"
+	harnessPath = filepath.Join(dir, "shared.yaml")
+	require.NoError(t, os.WriteFile(harnessPath, []byte(harnessYAML), 0o644))
+	return harnessPath, harnessYAML
+}
+
+func TestRunAgentUpdateAll_SharedHarnessConflictLeavesHarnessUnchanged(t *testing.T) {
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): []byte("role: coder\n"),
+		refTestRaw("agents", refTestTagSHA, "harness/shared.yaml"):    []byte("role: coder\n"),
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+
+	dir := t.TempDir()
+	harnessPath, harnessYAML := sharedHarnessConfig(t, dir)
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "", dir, refTestClient("agents"), ui.New(&buf))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 of 3 agents failed to update")
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got), "a harness with conflicting pins is left unchanged")
+	assert.Equal(t, "main", refTestAgent(t, dir, "code-main").Ref)
+	assert.Equal(t, "tag:v1", refTestAgent(t, dir, "code-tag").Ref)
+
+	out := buf.String()
+	assert.Contains(t, out, `code-main  failed: harness `)
+	assert.Contains(t, out, `is shared with agent "code-tag"`)
+	assert.Contains(t, out, `code-tag   failed: harness `)
+	assert.Contains(t, out, `is shared with agent "code-main"`)
+	assert.NotContains(t, out, "code-main  "+refTestOldSHA[:12], "a conflicting agent is not reported as updated")
+
+	// Unrelated agents keep updating.
+	assert.Contains(t, refTestAgent(t, dir, "triage").Source, refTestBranchSHA)
+	assert.Contains(t, out, "triage     "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
+}
+
+func TestRunAgentUpdateAll_SharedHarnessSameTargetUpdatesBoth(t *testing.T) {
+	content := []byte("role: coder\n")
+	hash := fetch.ComputeSHA256(content)
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): content,
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+	// Both refs resolve to the same commit, so the shared file has one target.
+	client := refTestClient("agents")
+	client.Refs["org/agents/tags/v1"] = refTestBranchSHA
+
+	dir := t.TempDir()
+	harnessPath, _ := sharedHarnessConfig(t, dir)
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "", dir, client, ui.New(&buf))
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "base: "+refTestPinned("agents", refTestBranchSHA, "harness/shared.yaml", hash))
+	assert.Contains(t, buf.String(), "code-main  "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
+	assert.Contains(t, buf.String(), "code-tag   "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
+}
+
+func TestRunAgentUpdate_LocalHarnessRewritePreservesPermissions(t *testing.T) {
+	content := []byte("role: coder\n")
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestTagSHA, "harness/code.yaml"): content,
+	})
+
+	dir := t.TempDir()
+	writePerRepoConfig(t, dir, `agents:
+  - name: code
+    source: code.yaml
+`)
+	oldBase := refTestPinned("agents", refTestOldSHA, "harness/code.yaml", refTestOldHash)
+	harnessPath := filepath.Join(dir, "code.yaml")
+	require.NoError(t, os.WriteFile(harnessPath, []byte("base: "+oldBase+"\nrole: coder\n"), 0o600))
+	require.NoError(t, os.Chmod(harnessPath, 0o600))
+
+	err := runAgentUpdate(context.Background(), "code", "v1", dir, refTestClient("agents"), ui.New(&strings.Builder{}))
+	require.NoError(t, err)
+
+	info, err := os.Stat(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the rewrite keeps the original permissions")
 }

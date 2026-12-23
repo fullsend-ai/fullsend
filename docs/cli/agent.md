@@ -506,13 +506,15 @@ fullsend agent update --all v0.59.0
 
 `agent update --all [sha-or-ref]` updates every agent that has something to pin: URL agents and local-path agents whose harness has a `base:` URL. The argument works as for a single agent and applies to every agent. The command skips agents with nothing to pin, such as built-in agents and local harnesses without a `base:` URL.
 
-When one agent fails, the command leaves that agent's entry unchanged and still updates the others. For example, an agent fails when its source repository has no branch or tag with the given name, or when it is a non-GitHub URL agent and the argument is not a commit SHA.
+When one agent fails, the command leaves that agent's entry unchanged and still updates the others. For example, an agent fails when its source repository has no branch or tag with the given name, or when it is a non-GitHub URL agent and the argument is not a commit SHA. When agents share one local harness file but resolve to different pins, the file can hold only one of them. The command leaves that harness unchanged and reports each of those agents as failed.
 
 The command ends with one line per agent:
 
 ```text
 triage  e0e1e2e3e4e5 -> a0a1a2a3a4a5
 code    unchanged (a0a1a2a3a4a5)
+review  ref (none) -> tag:v1 (a0a1a2a3a4a5)
+docs    integrity hash updated (a0a1a2a3a4a5)
 lint    skipped (nothing to pin)
 fix     failed: ref "v0.59.0" not found as a branch or tag in my-org/agents: ...
 ```
@@ -526,7 +528,7 @@ The exit code is non-zero only when an update failed. Skipped and unchanged agen
 | `--all` | `false` | Update every agent that has something to pin. Takes no agent name |
 | `--fullsend-dir` | `.fullsend` | Path to the `.fullsend` configuration directory |
 
-URL agents are re-pinned in `config.yaml`. Local-path agents whose harness YAML has a `base:` URL are re-pinned in that YAML file. For them, `config.yaml` changes only when a branch or tag argument records a new `ref`. Local-path agents without a `base:` URL have nothing to pin. Non-GitHub URLs require a commit SHA argument. The integrity hash is recomputed by fetching the content at the new SHA. An agent already pinned to the resolved commit is reported as unchanged.
+URL agents are re-pinned in `config.yaml`. Local-path agents whose harness YAML has a `base:` URL are re-pinned in that YAML file. For them, `config.yaml` changes only when a branch or tag argument records a new `ref`. Local-path agents without a `base:` URL have nothing to pin. Non-GitHub URLs require a commit SHA argument. The integrity hash is recomputed by fetching the content at the new SHA. An agent is reported as unchanged only when the commit, the stored ref and the integrity hash all stay the same. Otherwise the output names what was rewritten: the commit, the ref, or the integrity hash. Rewriting a local harness keeps the file's permissions.
 
 ## `agent set`
 

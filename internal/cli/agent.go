@@ -738,28 +738,68 @@ func (e *nothingToPinError) Error() string {
 }
 
 // agentUpdateResult is the outcome of re-pinning one agent. OldSHA is
-// empty when the previous URL carried no commit SHA.
+// empty when the previous URL carried no commit SHA. The ref and integrity
+// fields let the summary report a rewrite that kept the same commit.
 type agentUpdateResult struct {
 	OldSHA string
 	NewSHA string
+
+	// OldRef and NewRef are the stored ref before and after the update.
+	OldRef string
+	NewRef string
+
+	// OldIntegrity and NewIntegrity are the sha256 hashes in the pinned URL
+	// before and after the update.
+	OldIntegrity string
+	NewIntegrity string
 }
 
-// unchanged reports whether the agent stayed on the same commit.
+// unchanged reports whether the update left the commit, the stored ref and
+// the integrity hash as they were.
 func (r agentUpdateResult) unchanged() bool {
-	return r.OldSHA == r.NewSHA
+	return r.OldSHA == r.NewSHA && r.OldRef == r.NewRef && r.OldIntegrity == r.NewIntegrity
 }
 
 // String renders the result as the per-agent summary text: "old -> new"
-// or "unchanged (sha)".
+// when the commit moved, with any ref change noted; "ref a -> b (sha)" or
+// "integrity hash updated (sha)" when only those were rewritten; or
+// "unchanged (sha)".
 func (r agentUpdateResult) String() string {
-	switch {
-	case r.unchanged():
+	if r.unchanged() {
 		return "unchanged (" + shortSHA(r.NewSHA) + ")"
-	case r.OldSHA == "":
-		return "-> " + shortSHA(r.NewSHA)
-	default:
-		return shortSHA(r.OldSHA) + " -> " + shortSHA(r.NewSHA)
 	}
+	var details []string
+	if r.OldRef != r.NewRef {
+		details = append(details, "ref "+refLabel(r.OldRef)+" -> "+refLabel(r.NewRef))
+	}
+	if r.OldSHA != r.NewSHA {
+		moved := "-> " + shortSHA(r.NewSHA)
+		if r.OldSHA != "" {
+			moved = shortSHA(r.OldSHA) + " -> " + shortSHA(r.NewSHA)
+		}
+		if len(details) == 0 {
+			return moved
+		}
+		return moved + " (" + strings.Join(details, ", ") + ")"
+	}
+	if r.OldIntegrity != r.NewIntegrity {
+		details = append(details, "integrity hash updated")
+	}
+	return strings.Join(details, ", ") + " (" + shortSHA(r.NewSHA) + ")"
+}
+
+// refLabel renders a stored ref for the update summary.
+func refLabel(ref string) string {
+	if ref == "" {
+		return "(none)"
+	}
+	return ref
+}
+
+// sourceIntegrity returns the sha256 hash in a pinned source URL, or "".
+func sourceIntegrity(source string) string {
+	_, hash, _ := urlutil.ParseIntegrityHash(source)
+	return hash
 }
 
 // runAgentUpdate re-pins one agent. requested is a commit SHA, a branch
@@ -809,10 +849,25 @@ func runAgentUpdateAll(ctx context.Context, requested, fullsendDir string, forge
 		return nil
 	}
 
+	// Resolve every agent before writing anything, so agents that share a
+	// local harness file but resolve to different pins are caught while the
+	// harness is still untouched.
+	plans := make([]*agentUpdatePlan, len(names))
+	planErrs := make([]error, len(names))
+	for i, name := range names {
+		plans[i], planErrs[i] = planAgentUpdate(ctx, name, requested, absDir, forgeClient, printer)
+	}
+	markConflictingHarnesses(plans, planErrs)
+
 	summary := make([]string, len(names))
 	failed := 0
 	for i, name := range names {
-		res, err := updateAgent(ctx, name, requested, absDir, forgeClient, printer)
+		var res agentUpdateResult
+		err := planErrs[i]
+		if err == nil {
+			err = applyAgentUpdate(plans[i])
+			res = plans[i].res
+		}
 		var nothing *nothingToPinError
 		switch {
 		case errors.As(err, &nothing):
@@ -848,44 +903,107 @@ func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, 
 	if err != nil {
 		return agentUpdateResult{}, fmt.Errorf("resolving fullsend dir: %w", err)
 	}
+	plan, err := planAgentUpdate(ctx, agentName, requested, absDir, forgeClient, printer)
+	if err != nil {
+		return agentUpdateResult{}, err
+	}
+	if err := applyAgentUpdate(plan); err != nil {
+		return agentUpdateResult{}, err
+	}
+	return plan.res, nil
+}
 
+// agentUpdatePlan is one agent's resolved re-pin: everything agent update
+// decided without writing. harnessPath is set for a local-harness agent.
+type agentUpdatePlan struct {
+	name       string
+	res        agentUpdateResult
+	configPath string
+	newRef     string
+
+	// URL agent: the replacement source.
+	newSource string
+
+	// Local-harness agent: the harness file and its base: URL before and
+	// after. source is the path as registered.
+	source      string
+	harnessPath string
+	oldBase     string
+	newBase     string
+}
+
+// markConflictingHarnesses fails every agent that shares a local harness
+// file with an agent that resolved to a different base: URL. The file can
+// hold only one pin, so writing either would leave the other agent on a
+// commit it did not ask for; their harness is left unchanged. Agents
+// sharing a file that resolve to the same URL are not in conflict.
+func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
+	byPath := make(map[string][]int)
+	for i, p := range plans {
+		if errs[i] == nil && p.harnessPath != "" {
+			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
+		}
+	}
+	for path, group := range byPath {
+		conflict := false
+		for _, i := range group[1:] {
+			if plans[i].newBase != plans[group[0]].newBase {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			continue
+		}
+		for _, i := range group {
+			var others []string
+			for _, j := range group {
+				if j != i {
+					others = append(others, fmt.Sprintf("%q", plans[j].name))
+				}
+			}
+			errs[i] = fmt.Errorf("harness %s is shared with agent %s, which resolves to a different pin; harness left unchanged", path, strings.Join(others, ", "))
+		}
+	}
+}
+
+// planAgentUpdate resolves one agent's new pin without writing anything.
+// A *nothingToPinError means the agent has no URL to pin.
+func planAgentUpdate(ctx context.Context, agentName, requested, absDir string, forgeClient forge.Client, printer *ui.Printer) (*agentUpdatePlan, error) {
 	configPath := filepath.Join(absDir, "config.yaml")
 	cfg, err := loadAgentConfig(configPath)
 	if err != nil {
-		return agentUpdateResult{}, err
+		return nil, err
 	}
 
 	agents := cfg.AgentEntries()
 	idx, found := findRegisteredAgent(agents, agentName)
 	if !found {
-		return agentUpdateResult{}, fmt.Errorf("agent %q not found in config", agentName)
+		return nil, fmt.Errorf("agent %q not found in config", agentName)
 	}
 
 	entry := agents[idx]
+	plan := &agentUpdatePlan{name: agentName, configPath: configPath, source: entry.Source}
 	if urlutil.IsURL(entry.Source) {
 		newSource, newSHA, newRef, err := repinSourceURL(ctx, entry.Source, requested, entry.Ref, forgeClient, printer)
 		if err != nil {
-			return agentUpdateResult{}, err
+			return nil, err
 		}
-		res := agentUpdateResult{OldSHA: sourceSHA(entry.Source), NewSHA: newSHA}
-		if newSource == entry.Source && newRef == entry.Ref {
-			return res, nil
+		plan.newSource, plan.newRef = newSource, newRef
+		plan.res = agentUpdateResult{
+			OldSHA: sourceSHA(entry.Source), NewSHA: newSHA,
+			OldRef: entry.Ref, NewRef: newRef,
+			OldIntegrity: sourceIntegrity(entry.Source), NewIntegrity: sourceIntegrity(newSource),
 		}
-		if err := setAgentPin(cfg, agents, idx, agentName, newSource, newRef); err != nil {
-			return agentUpdateResult{}, err
-		}
-		if err := writeAgentConfig(configPath, cfg); err != nil {
-			return agentUpdateResult{}, err
-		}
-		return res, nil
+		return plan, nil
 	}
 
 	// Local-path source: re-pin a base: URL in the harness YAML, if present.
 	if entry.Source == "" {
-		return agentUpdateResult{}, &nothingToPinError{name: agentName}
+		return nil, &nothingToPinError{name: agentName}
 	}
 	if err := validateLocalPath(absDir, entry.Source); err != nil {
-		return agentUpdateResult{}, err
+		return nil, err
 	}
 	// Resolve symlinks and re-check containment: validateLocalPath only
 	// rejects absolute paths and ".." segments, so a symlink at the
@@ -893,61 +1011,102 @@ func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, 
 	// the write below outside the fullsend directory.
 	harnessPath, err := containedLocalPath(absDir, entry.Source)
 	if err != nil {
-		return agentUpdateResult{}, err
+		return nil, err
 	}
 	h, err := harness.LoadRaw(harnessPath)
 	if err != nil {
-		return agentUpdateResult{}, fmt.Errorf("loading local harness: %w", err)
+		return nil, fmt.Errorf("loading local harness: %w", err)
 	}
 	if !urlutil.IsURL(h.Base) {
-		return agentUpdateResult{}, &nothingToPinError{name: agentName}
+		return nil, &nothingToPinError{name: agentName}
 	}
 
 	newBase, newSHA, newRef, err := repinSourceURL(ctx, h.Base, requested, entry.Ref, forgeClient, printer)
 	if err != nil {
-		return agentUpdateResult{}, err
+		return nil, err
 	}
-	if newRef != entry.Ref {
+	plan.harnessPath, plan.oldBase, plan.newBase, plan.newRef = harnessPath, h.Base, newBase, newRef
+	plan.res = agentUpdateResult{
+		OldSHA: sourceSHA(h.Base), NewSHA: newSHA,
+		OldRef: entry.Ref, NewRef: newRef,
+		OldIntegrity: sourceIntegrity(h.Base), NewIntegrity: sourceIntegrity(newBase),
+	}
+	return plan, nil
+}
+
+// applyAgentUpdate writes a plan: the config entry for a URL agent, or the
+// harness file and the stored ref for a local-harness agent.
+func applyAgentUpdate(plan *agentUpdatePlan) error {
+	cfg, err := loadAgentConfig(plan.configPath)
+	if err != nil {
+		return err
+	}
+	agents := cfg.AgentEntries()
+	idx, found := findRegisteredAgent(agents, plan.name)
+	if !found {
+		return fmt.Errorf("agent %q not found in config", plan.name)
+	}
+	entry := agents[idx]
+
+	if plan.harnessPath == "" {
+		if plan.newSource == entry.Source && plan.newRef == entry.Ref {
+			return nil
+		}
+		if err := setAgentPin(cfg, agents, idx, plan.name, plan.newSource, plan.newRef); err != nil {
+			return err
+		}
+		return writeAgentConfig(plan.configPath, cfg)
+	}
+
+	refChanged := plan.newRef != entry.Ref
+	if refChanged {
 		// Validate the config edit before rewriting the harness, so an
 		// invalid config does not leave the harness half-updated.
-		if err := setAgentPin(cfg, agents, idx, agentName, "", newRef); err != nil {
-			return agentUpdateResult{}, err
+		if err := setAgentPin(cfg, agents, idx, plan.name, "", plan.newRef); err != nil {
+			return err
 		}
 	}
 	var origHarness []byte
 	var origMode os.FileMode
-	if newBase != h.Base {
-		if newRef != entry.Ref {
-			// Keep the original so the harness can be restored if the
-			// config write below fails.
-			if origHarness, err = os.ReadFile(harnessPath); err != nil {
-				return agentUpdateResult{}, fmt.Errorf("reading harness file: %w", err)
+	if plan.newBase != plan.oldBase {
+		// An agent sharing this harness with the same target may already
+		// have rewritten it.
+		if cur, err := harness.LoadRaw(plan.harnessPath); err != nil {
+			return fmt.Errorf("loading local harness: %w", err)
+		} else if cur.Base != plan.newBase {
+			if refChanged {
+				// Keep the original so the harness can be restored if the
+				// config write below fails.
+				if origHarness, err = os.ReadFile(plan.harnessPath); err != nil {
+					return fmt.Errorf("reading harness file: %w", err)
+				}
+				info, err := os.Stat(plan.harnessPath)
+				if err != nil {
+					return fmt.Errorf("reading harness file: %w", err)
+				}
+				origMode = info.Mode().Perm()
 			}
-			info, err := os.Stat(harnessPath)
-			if err != nil {
-				return agentUpdateResult{}, fmt.Errorf("reading harness file: %w", err)
+			if err := rewriteHarnessBaseURL(plan.harnessPath, plan.oldBase, plan.newBase); err != nil {
+				return err
 			}
-			origMode = info.Mode().Perm()
-		}
-		if err := rewriteHarnessBaseURL(harnessPath, h.Base, newBase); err != nil {
-			return agentUpdateResult{}, err
 		}
 	}
-	if newRef != entry.Ref {
+	if refChanged {
 		// Record the requested ref so a later update without an argument
 		// re-resolves it, as for URL agents.
-		if err := writeAgentConfig(configPath, cfg); err != nil {
+		if err := writeAgentConfig(plan.configPath, cfg); err != nil {
 			if origHarness != nil {
 				// A failed agent keeps its entry unchanged: put the
-				// harness back so it does not move without its ref.
-				if rerr := os.WriteFile(harnessPath, origHarness, origMode); rerr != nil {
-					return agentUpdateResult{}, fmt.Errorf("%w (restoring harness %s also failed: %v)", err, harnessPath, rerr)
+				// harness back, with its original permissions, so it does
+				// not move without its ref.
+				if rerr := writeFileAtomic(plan.harnessPath, origHarness, origMode); rerr != nil {
+					return fmt.Errorf("%w (restoring harness %s also failed: %v)", err, plan.harnessPath, rerr)
 				}
 			}
-			return agentUpdateResult{}, err
+			return err
 		}
 	}
-	return agentUpdateResult{OldSHA: sourceSHA(h.Base), NewSHA: newSHA}, nil
+	return nil
 }
 
 // sourceSHA returns the commit SHA in a pinned source URL, or "".
@@ -1100,6 +1259,10 @@ func rewriteHarnessBaseURL(path, oldURL, newURL string) error {
 	if err != nil {
 		return fmt.Errorf("reading harness file: %w", err)
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("reading harness file: %w", err)
+	}
 	if !bytes.Contains(data, []byte(oldURL)) {
 		return fmt.Errorf("base URL not found in %s", path)
 	}
@@ -1133,13 +1296,37 @@ func rewriteHarnessBaseURL(path, oldURL, newURL string) error {
 		return fmt.Errorf("base URL in %s was not updated to the new value; a matching URL may have been replaced elsewhere in the file", path)
 	}
 
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	// Keep the permissions the file already had; the temp file starts 0600.
+	if err := os.Chmod(tmpPath, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("setting permissions on harness file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("writing harness file: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomic replaces path with data at the given permissions. The
+// temp file is chmodded before the rename, so the content is never visible
+// at looser permissions than mode.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".restore-harness-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
