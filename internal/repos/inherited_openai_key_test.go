@@ -187,10 +187,9 @@ func TestManagedConfig_SharedOpenAIKey(t *testing.T) {
 				fc.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
 			}
 			factory := newTestClientFactory(fc)
-			preflight := PreflightProposedManagedSafety(ctx, m, factory, nil, nil)
-			names, err := EnsureManagedConfigDefaults(ctx, ManagedConfigWritebackConfig{
-				Manifest: m, ManifestPath: path,
-			}, factory, noopProgress)
+			cfg := ManagedConfigWritebackConfig{Manifest: m, ManifestPath: path}
+			preflight := PreflightProposedManagedSafety(ctx, cfg, factory)
+			names, err := EnsureManagedConfigDefaults(ctx, cfg, factory, noopProgress)
 			if denied {
 				require.ErrorIs(t, preflight, forge.ErrForbidden)
 				require.ErrorIs(t, err, forge.ErrForbidden)

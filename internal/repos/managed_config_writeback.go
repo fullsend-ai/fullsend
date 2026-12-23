@@ -16,7 +16,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ManagedConfigWritebackConfig holds inputs for EnsureManagedConfigDefaults.
+// ManagedConfigWritebackConfig holds the selection and install inputs shared
+// by EnsureManagedConfigDefaults and PreflightProposedManagedSafety.
 type ManagedConfigWritebackConfig struct {
 	Manifest *Manifest
 	// ManifestPath is the manifest location. Empty means the manifest is
@@ -37,6 +38,17 @@ type ManagedConfigWritebackConfig struct {
 	// RecordEdit, when set, receives each edit of a repository's manifest
 	// entry, or the new entry copied from a glob.
 	RecordEdit ManifestEditFunc
+	// OpenAIKeySupplied tells both preflights to check only the destination
+	// of a repository override. The key itself stays with the installer.
+	OpenAIKeySupplied bool
+}
+
+// probeInstallState keeps the auth-only checks of ProbeComponentsForAuth
+// and skips the shared key lookup when install will write a local key.
+func (cfg ManagedConfigWritebackConfig) probeInstallState(ctx context.Context, resolved ResolvedConfig) ([]ComponentStatus, error) {
+	fc := resolved.ForgeConfig
+	creds := credentialProbe{gatewayOnly: resolved.InferenceAuth == "", openAIKeySupplied: cfg.OpenAIKeySupplied}
+	return probeComponents(ctx, fc.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.InferenceAuth, creds, fc, nil)
 }
 
 // selectManifestRepos returns the manifest repositories selected by filter:
@@ -128,7 +140,7 @@ func PreflightManagedConfig(ctx context.Context, m *Manifest, clients ForgeClien
 }
 
 // PreflightProposedManagedSafety runs the layered safety comparison that
-// convergence applies per repository against the proposed manifest m: the
+// convergence applies per repository against the proposed manifest: the
 // declared preset is loaded, the proposed base replacement and the proposed
 // managed overlay are each compared with the installed layers, and an
 // implicit security relaxation fails the install. `repos install` calls it
@@ -136,14 +148,15 @@ func PreflightManagedConfig(ctx context.Context, m *Manifest, clients ForgeClien
 // a rejection leaves the manifest file untouched (#8218). Every offending
 // repository is reported. A repository whose preset cannot be loaded is
 // skipped: convergence reports that failure for the repository alone.
-// Repositories named in exclude (owner/repo) are not checked: install skips
+// Repositories named in ExcludeRepos (owner/repo) are not checked: install skips
 // them, as it does those that need adoption (#8511).
-func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter, exclude []string) error {
-	selected, err := selectManifestRepos(ctx, m, clients, filter)
+func PreflightProposedManagedSafety(ctx context.Context, cfg ManagedConfigWritebackConfig, clients ForgeClientFactory) error {
+	m := cfg.Manifest
+	selected, err := selectManifestRepos(ctx, m, clients, cfg.RepoFilter)
 	if err != nil {
 		return err
 	}
-	selected = withoutRepos(selected, exclude)
+	selected = withoutRepos(selected, cfg.ExcludeRepos)
 	var errs []error
 	store := newPresetCache()
 	for _, rr := range selected {
@@ -175,7 +188,7 @@ func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients Fo
 		}
 		fc = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
 		resolved.ForgeConfig = fc
-		components, err := ProbeComponentsForAuth(ctx, fc.Client, rr.Owner, rr.Repo, rr.Forge, resolved.InferenceAuth, fc, nil)
+		components, err := cfg.probeInstallState(ctx, resolved)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: probing components: %w", name, err))
 			continue
@@ -380,7 +393,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 			// injection.
 			continue
 		}
-		pristine, err := pristineRepository(ctx, fc, resolved)
+		pristine, err := cfg.pristineRepository(ctx, fc, resolved)
 		if err != nil {
 			return nil, fmt.Errorf("%s/%s: %w", rr.Owner, rr.Repo, err)
 		}
@@ -452,7 +465,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 // no overlay exists. An existing or partially installed repository is not
 // pristine, so install defaults that widen permissions are not granted to
 // it implicitly.
-func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
+func (cfg ManagedConfigWritebackConfig) pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
 	fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 	resolved.ForgeConfig = fc
 	_, baseFound, err := readManagedConfigBaseFile(ctx, resolved)
@@ -462,7 +475,7 @@ func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedCo
 	if baseFound {
 		return false, nil
 	}
-	components, err := ProbeComponentsForAuth(ctx, fc.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.InferenceAuth, fc, nil)
+	components, err := cfg.probeInstallState(ctx, resolved)
 	if err != nil {
 		return false, fmt.Errorf("probing components: %w", err)
 	}

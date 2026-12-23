@@ -1607,6 +1607,37 @@ func TestRunReposInstall_DerivesProjectNumber(t *testing.T) {
 		"inference region should default to global")
 }
 
+func TestRunReposInstall_ExplicitOpenAIKeySkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: openai-api-key
+  repos:
+    - name: acme/api
+`)
+	client := newInstallFakeClient("acme/api")
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true,
+		openAIAPIKey: "test-local-override", testClient: client,
+	}
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Empty(t, client.CreatedSecrets)
+	preview, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, preview)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretOpenAIAPIKey])
+	assert.Empty(t, client.DeletedOrgSecrets)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(after), opts.openAIAPIKey)
+}
+
 func TestRunReposInstall_OpenAIOnlySkipsProjectNumberLookup(t *testing.T) {
 	manifestPath := writeTestManifest(t, `version: 1
 github:
