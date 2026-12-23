@@ -304,6 +304,22 @@ func TestCodexRedactJSONLine_WithholdsAnOversizeLineHidingASecret(t *testing.T) 
 		assert.NotEqual(t, codexWithheldLine, got)
 	})
 
+	// One copy spelled literally must not vouch for another copy spelled
+	// with an escape: the text pass masks only the literal one, so the line
+	// is held back on account of the escaped copy.
+	t.Run("literal copy does not vouch for an escaped copy", func(t *testing.T) {
+		secret := registerTestSecret(t, "")
+		var b strings.Builder
+		b.WriteString(`{"a":"` + secret + `","b":"` + escaped(secret) + `","pad":"`)
+		for b.Len() <= maxTranscriptLineSize {
+			b.WriteString("x")
+		}
+		b.WriteString(`"}`)
+		got := string(codexRedactJSONLine([]byte(b.String())))
+		assert.NotContains(t, got, escaped(secret), "the escaped copy does not reach the stream")
+		assert.Equal(t, codexWithheldLine, got)
+	})
+
 	// Spelled literally, the text pass masks it in place, so the rest of
 	// the line survives rather than being held back.
 	t.Run("literal secret is masked in place", func(t *testing.T) {

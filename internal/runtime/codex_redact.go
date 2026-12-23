@@ -161,10 +161,14 @@ const codexWithheldLine = `{"fullsend_withheld":"oversize line held back: it car
 // To keep the guarantee the decode path gives, the line is first scanned
 // with json.Decoder.Token, which streams one token at a time so memory stays
 // bounded by the longest token rather than the element count. A decoded
-// string that carries a secret and does not appear literally in the raw
-// bytes is spelled with an escape, so the text pass cannot mask it: the line
-// is held back whole. A secret spelled literally is left to the text pass,
-// which masks it in place and keeps the rest of the line.
+// string that carries a secret is compared against its own source bytes,
+// the span the decoder consumed for that token: a secret missing from them
+// is spelled with an escape there, so the text pass cannot mask it and the
+// line is held back whole. A secret spelled literally in its own span is
+// left to the text pass, which masks it in place and keeps the rest of the
+// line. The span has to be the token's own, not the whole line: one copy of
+// a secret spelled literally would otherwise vouch for another copy of it
+// spelled with an escape, and the text pass would mask only the first.
 //
 // The line is held back rather than the run failed. Only the live output
 // tee reaches this: codexRedactFile refuses an oversized line and drops the
@@ -174,19 +178,21 @@ const codexWithheldLine = `{"fullsend_withheld":"oversize line held back: it car
 func codexRedactOversizeLine(line []byte) []byte {
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
+	var start int64
 	for {
 		tok, err := dec.Token()
 		if err != nil {
 			// Not JSON, or truncated: the text pass is all that applies.
 			break
 		}
+		// InputOffset is the end of the token just read, so the span since
+		// the previous one holds this token's own source bytes.
+		end := dec.InputOffset()
 		s, ok := tok.(string)
-		if !ok || redactSummary(s) == s {
-			continue
-		}
-		if !bytes.Contains(line, []byte(s)) {
+		if ok && redactSummary(s) != s && !bytes.Contains(line[start:end], []byte(s)) {
 			return []byte(codexWithheldLine)
 		}
+		start = end
 	}
 	return []byte(redactSummary(string(line)))
 }
