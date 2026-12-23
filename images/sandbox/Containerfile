@@ -218,7 +218,7 @@ RUN case "$TARGETARCH" in \
 #
 # To update: bump CODEX_VERSION; renovate tracks this ARG via a
 # customManagers regex entry in renovate.json.
-ARG CODEX_VERSION=0.170.0
+ARG CODEX_VERSION=0.180.0
 RUN npm install -g --ignore-scripts @openai/codex@${CODEX_VERSION} \
     && npm cache clean --force
 
