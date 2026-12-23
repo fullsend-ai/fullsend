@@ -67,6 +67,7 @@ const (
 	CodeBlockDropsCIVariableCred       = "block-drops-ci-variable-credential"
 	CodeBlockTriggerIgnored            = "block-trigger-ignored"
 	CodeFieldTypeViolation             = "field-type-violation"
+	CodeMaxCostUSDWithoutRetries       = "max-cost-usd-without-retries"
 )
 
 // Diagnostic represents a non-fatal issue found by Lint.
@@ -158,6 +159,18 @@ func (h *Harness) Lint() []Diagnostic {
 			Severity: SeverityWarning,
 			Field:    "allowed_remote_resources",
 			Message:  "allowed_remote_resources is declared without allow_runtime_fetch: true; the runtime fetch service will start for backward compatibility, but this behavior is deprecated — add allow_runtime_fetch: true to the harness to silence this warning",
+		})
+	}
+
+	// fullsend run checks max_cost_usd only before starting a retry, and
+	// runs one iteration unless validation_loop.max_iterations is above 1,
+	// so a cap on such a harness can never stop anything.
+	if h.MaxCostUSD != nil && *h.MaxCostUSD > 0 && (h.ValidationLoop == nil || h.ValidationLoop.MaxIterations <= 1) {
+		diags = append(diags, Diagnostic{
+			Code:     CodeMaxCostUSDWithoutRetries,
+			Severity: SeverityWarning,
+			Field:    "max_cost_usd",
+			Message:  "max_cost_usd has no effect: it only stops a validation_loop from starting another iteration, and this harness runs one (set validation_loop.max_iterations above 1, or remove max_cost_usd)",
 		})
 	}
 

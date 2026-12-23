@@ -68,6 +68,7 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `plugins`          | Plugin directories; each entry is a local path or a pinned URL and keeps its own `env`/`pi` options (ADR-0038, ADR-0094) |
 | `agent_input`      | Agent prompt input                                 |
 | `timeout_minutes`  | Run timeout                                        |
+| `max_cost_usd`     | Run cost cap (ADR-0097)                            |
 | `sandbox_timeout_seconds` | Sandbox-level timeout                       |
 | `security`         | Security scanning                                  |
 | `allowed_remote_resources` | URL allowlist for resource fetching (ADR 0038) |
@@ -122,7 +123,7 @@ references are scalar values, not shell commands.
 | source metadata path | Describes a path in the source repository; not runtime-resolved or delivered | `doc` |
 | destination path | Names a location inside the sandbox, not a host file to resolve | `host_files[].dest` |
 | structural | Contains nested fields, lists, maps, or conditions | `forge`, `overlays[]`, `validation_loop`, `host_files[]`, `api_servers[]`, `skills[]`, `plugins[]`, `plugins[].pi`, `openshell`, `security` and its nested scanner/hook/escalation/trace blocks, `runner_env`, `env`, `env.runner`, `env.sandbox`, `privilege_levels`, `api_servers[].env`, `plugins[].env`, `allowed_remote_resources`, `providers` |
-| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`, `input_source`, `allow_forge_write`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression); all leaf values under `security` |
+| scalar | Interpreted as a configuration value, never as a path solely because it resembles one | `role`, `slug`, `description`, `image`, `model`, `effort`, `timeout_minutes`, `max_cost_usd`, `readonly_repo`, `sandbox_timeout_seconds`, `allow_runtime_fetch`, `max_runtime_fetches`, `allow_ci_variable_credential`, `trigger` (CEL expression), `schema_version`, `input_source`, `allow_forge_write`; `validation_loop.max_iterations`, `validation_loop.feedback_mode`, `host_files[].expand`, `host_files[].optional`, `host_files[].allow_durable`, `api_servers[].name`, `api_servers[].port`, `api_servers[].env[<key>]`, `plugins[].env[<key>]`, `plugins[].pi.args[]`, `runner_env[<key>]`, `env.runner[<key>]`, `env.sandbox[<key>]`, `privilege_levels[<stage>]`, `allowed_remote_resources[]`, `overlays[].when` (CEL expression); all leaf values under `security` |
 
 For local harnesses, relative runtime paths resolve from the `.fullsend`
 configuration root (the parent of `harness/`), **not** from the YAML file's
@@ -203,6 +204,7 @@ Two independent precedence axes govern field resolution
 | Scalar fields    | Forge/child value overrides top-level/base value     | Absent = inherit from top level / base                |
 | `schema_version` | Not inherited, and an exception to the Scalar row: the merged harness keeps the child's own declaration. Every composed `base:` layer must share one effective version, or the load fails naming both versions and the layer (ADR-0127). Top level only (not in `ForgeConfig`, so no forge/overlay override) | Absent = version `1`; an absent child stays absent after the merge rather than inheriting the base's value |
 | `readonly_repo`  | Child wins if set, including `false`. Top level only (not in `ForgeConfig`, so a `readonly_repo` key under `overlays:`/`forge:` is silently ignored) | Absent (nil) = inherit from base; `readonly_repo: false` = explicit value (`*bool`), wins over a base `true` |
+| `max_cost_usd`   | Presence-aware scalar (`*float64`): child value overrides base, including an explicit `0` (= unlimited), so a child can disable an inherited cap (ADR-0097) | Absent (nil) = inherit from base; explicit `0` = override with unlimited |
 | `allow_ci_variable_credential` | Not inherited, and an exception to the Scalar row: the merged harness keeps the child's own value, so a base cannot silence the GitLab CI/CD-variable credential warning for its children. Top level only (not in `ForgeConfig`, so a key under `overlays:`/`forge:` is silently ignored) | Absent = `false` |
 | `skills`         | Merged with deduplication by skill identity (declared `SKILL.md` name, otherwise directory basename; `skill.SandboxName`). Relative entries are resolved against the fullsend directory before the merge, so a local override matches by declared name too. Two entries with one identity in a single list are both kept and fail at bootstrap. A relative entry reached through a symlink that leaves the fullsend directory, or that has an absolute target, at any component including the marker file, keeps its directory basename as its merge identity. Forge/child overrides a matching top-level/base entry, and the two entries' per-file override maps merge (`mergeOverrides`; forge/child keys win). A map-form forge/child entry whose path has no `SKILL.md` keeps the matched entry's source and adds only its overrides (#6158); If such an entry matches no key, it can match the one pinned-URL entry of its name (ignoring `#fragment` and `?query`); two or more candidates are an error that names them and asks for the full base URL as the map key (#8973). Sibling nested dirs that share a leaf name are kept. | Absent (nil) = inherit; `skills: []` = empty list merged with base (base entries are returned) |
 | `runner_env`     | Top-level/base map merged with forge/child map; forge/child keys win  | Absent (nil) = inherit; `runner_env: {}` = no forge-specific keys (top-level env still inherited) |
@@ -219,6 +221,12 @@ Two independent precedence axes govern field resolution
 | `env`            | Sub-maps (`runner`, `sandbox`) merged independently; forge/child keys win (ADR-0055) | Absent (nil) = inherit |
 | `security`       | Child replaces base entirely (if non-nil)            | Absent (nil) = inherit |
 | `overlays`       | Concatenated (base + child); all matching entries merged at resolution with later precedence (ADR-0088) | Absent (nil) = inherit |
+
+When you add a scalar that inherits through `base:`, pick its Go type by what
+the zero value means. If zero means "not set" (`timeout_minutes`), use a plain
+value and inherit when it is zero. If zero is a value an author must be able
+to choose (`max_cost_usd: 0` is unlimited, `readonly_repo: false`), use a
+pointer and inherit only when it is nil.
 
 ## `ForgeConfig` struct
 

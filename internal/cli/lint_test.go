@@ -1526,6 +1526,7 @@ func TestLintDiagnosticCodesMatchPattern(t *testing.T) {
 		harness.CodeBlockDropsRuntimeFetch,
 		harness.CodeBlockDropsCIVariableCred,
 		harness.CodeBlockTriggerIgnored,
+		harness.CodeMaxCostUSDWithoutRetries,
 	}
 	seen := map[string]struct{}{}
 	for _, c := range codes {

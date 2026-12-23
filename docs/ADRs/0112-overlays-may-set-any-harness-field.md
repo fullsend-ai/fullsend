@@ -27,6 +27,10 @@ resolved from verified pre-admission facts and pinned before the harness's
 actor gate; the deprecated `forge:` block cannot set it. The other overlay
 rules remain current.
 
+[ADR 0097](0097-harness-max-cost-usd-budget-cap.md) adds `max_cost_usd` to
+the top-level-only fields of decision 1: an overlay cannot set or change a
+run's cost cap.
+
 *Amended by [ADR 0158](0158-overlays-may-grant-runtime-fetch-within-the-config-allowlist.md),
 which lets a matching overlay grant runtime fetch within the config-level
 allowlist.*

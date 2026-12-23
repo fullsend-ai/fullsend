@@ -276,6 +276,11 @@ repo baseline and overrides)
   ([ADR 0061](ADRs/0061-harness-cel-dispatch.md), partially superseded by
   [ADR 0098](ADRs/0098-entity-first-harness-evaluation.md); entity contract:
   [`docs/normative/normalized-entity/v1`](normative/normalized-entity/v1/README.md)).
+- Run cost budget: an optional `max_cost_usd` harness field caps one run's
+  aggregated spend; the validation loop refuses to start another iteration
+  once the cap is reached, and `metrics.json` records `over_budget` when
+  the cap suppressed a retry
+  ([ADR 0097](ADRs/0097-harness-max-cost-usd-budget-cap.md)).
 - Portable provider and profile resolution: provider and profile definitions
   can be URL-referenced (sha256-pinned) or specified as local file paths in
   the harness, enabling portable base harnesses that carry their own
@@ -454,7 +459,8 @@ flowchart TB
   matrix required when adding a new backend.
 - Harness `overlays:` ([ADR 0088](ADRs/0088-cel-guarded-overlays.md)) will be
   able to set any harness field except `base`, `trigger`, `overlays`, `slug`,
-  `role`, and `forge`. An overlay that sets a guarded field (any field except
+  `role`, `forge`, and the run cost cap `max_cost_usd`
+  ([ADR 0097](ADRs/0097-harness-max-cost-usd-budget-cap.md)). An overlay that sets a guarded field (any field except
   `model`, `effort`, `description`, and `doc`) may read only trusted event and
   entity fields, `runtime.forge`, and `config`; every run will record an
   overlay resolution trace in the plan output and a dedicated span

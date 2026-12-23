@@ -7,7 +7,11 @@ import (
 	"debug/elf"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -6050,8 +6054,8 @@ func TestIterationTimedOutUnlessBehavioral(t *testing.T) {
 	// With the behavioral exit not counted as a timeout, the run ends
 	// without a terminal error, so the post-script (guarded on runErr) runs.
 	timedOut := iterationTimedOutUnlessBehavioral(2, late, timeout, "error_max_turns")
-	assert.NoError(t, runTerminalError(false, false, timedOut, 2, "error_max_turns", 1, late, timeout))
-	assert.NoError(t, runTerminalError(true, true, timedOut, 2, "error_max_turns", 1, late, timeout))
+	assert.NoError(t, runTerminalError(false, false, timedOut, 2, "error_max_turns", 1, false, late, timeout))
+	assert.NoError(t, runTerminalError(true, true, timedOut, 2, "error_max_turns", 1, false, late, timeout))
 }
 
 // TestIterationEnvSourceLine pins the last line of .env: sourcing an absent
@@ -6185,12 +6189,15 @@ func TestRunTerminalError(t *testing.T) {
 		exitCode        int
 		exitReason      string
 		runCount        int
+		overBudget      bool
 		elapsed         time.Duration
 		wantErrMsg      string // empty = no error
 	}{
 		{name: "loop, killed at budget, nothing valid", hasLoop: true, timedOut: true, exitCode: -1, runCount: 1, elapsed: timeout, wantErrMsg: "agent timed out after 20m0s without completing (timeout: 20m0s)"},
 		{name: "loop, killed at budget, output validated", hasLoop: true, passed: true, timedOut: true, exitCode: -1, runCount: 1, elapsed: timeout},
 		{name: "loop, early exit with invalid output", hasLoop: true, exitCode: 1, runCount: 2, elapsed: 3 * time.Minute, wantErrMsg: "validation failed after 2 iteration(s)"},
+		{name: "loop, retries stopped by max_cost_usd", hasLoop: true, runCount: 1, overBudget: true, elapsed: 3 * time.Minute, wantErrMsg: "validation failed after 1 iteration(s) (retries stopped by max_cost_usd)"},
+		{name: "loop, stopped by max_cost_usd, earlier iteration validated", hasLoop: true, passed: true, runCount: 1, overBudget: true, elapsed: 3 * time.Minute},
 		{name: "loop, validation passed", hasLoop: true, passed: true, runCount: 1, elapsed: 3 * time.Minute},
 		{name: "loop, validation passed after non-zero exit", hasLoop: true, passed: true, exitCode: 1, runCount: 1, elapsed: 3 * time.Minute},
 		{name: "no loop, killed at budget", timedOut: true, exitCode: 1, runCount: 1, elapsed: 19 * time.Minute, wantErrMsg: "agent timed out after 19m0s without completing (timeout: 20m0s)"},
@@ -6206,7 +6213,7 @@ func TestRunTerminalError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := runTerminalError(tc.hasLoop, tc.passed, tc.timedOut, tc.exitCode, tc.exitReason, tc.runCount, tc.elapsed, timeout)
+			err := runTerminalError(tc.hasLoop, tc.passed, tc.timedOut, tc.exitCode, tc.exitReason, tc.runCount, tc.overBudget, tc.elapsed, timeout)
 			if tc.wantErrMsg == "" {
 				assert.NoError(t, err)
 				return
@@ -6229,7 +6236,7 @@ func TestPostScriptGate(t *testing.T) {
 	}
 	noLoop := &harness.Harness{}
 	withLoop := &harness.Harness{ValidationLoop: &harness.ValidationLoop{Script: "validate.sh"}}
-	agentFailed := runTerminalError(false, false, false, 1, "", 1, time.Minute, time.Hour)
+	agentFailed := runTerminalError(false, false, false, 1, "", 1, false, time.Minute, time.Hour)
 
 	t.Run("no loop, failed agent, valid result", func(t *testing.T) {
 		t.Parallel()
@@ -6282,7 +6289,7 @@ func TestPostScriptGate(t *testing.T) {
 	})
 	t.Run("no loop, other run error", func(t *testing.T) {
 		t.Parallel()
-		timedOut := runTerminalError(false, false, true, -1, "", 1, time.Hour, time.Hour)
+		timedOut := runTerminalError(false, false, true, -1, "", 1, false, time.Hour, time.Hour)
 		got := postScriptGate(noLoop, false, false, timedOut, writeResult(t, "agent-result.json", `{}`))
 		assert.False(t, got.run)
 	})
@@ -6292,7 +6299,7 @@ func TestPostScriptGate(t *testing.T) {
 	})
 	t.Run("loop, validation failed with a result present", func(t *testing.T) {
 		t.Parallel()
-		runErr := runTerminalError(true, false, false, 1, "", 2, time.Minute, time.Hour)
+		runErr := runTerminalError(true, false, false, 1, "", 2, false, time.Minute, time.Hour)
 		got := postScriptGate(withLoop, false, false, runErr, writeResult(t, "agent-result.json", `{}`))
 		assert.False(t, got.run)
 		assert.Equal(t, "Skipping post-script: validation did not pass", got.message)
@@ -7304,7 +7311,7 @@ func TestAggregateRunMetrics_PartialCancelledRun(t *testing.T) {
 	}
 	m.ToolCalls.Store(10)
 
-	aggregateRunMetrics(&agg, &m, 1)
+	aggregateRunMetrics(&agg, &m, 1, 0)
 
 	if agg.TokenUsage.Input != 599 {
 		t.Errorf("token_usage.input = %d, want 599", agg.TokenUsage.Input)
@@ -7352,7 +7359,7 @@ func TestAggregateRunMetrics_MultiIterationCancel(t *testing.T) {
 		Model:                    "claude-opus-4-6",
 	}
 	m1.ToolCalls.Store(8)
-	aggregateRunMetrics(&agg, &m1, 1)
+	aggregateRunMetrics(&agg, &m1, 1, 0)
 
 	// Iteration 2: cancelled — TokensEvent only (no ResultEvent).
 	m2 := agentruntime.RunMetrics{
@@ -7363,7 +7370,7 @@ func TestAggregateRunMetrics_MultiIterationCancel(t *testing.T) {
 		Model:                    "claude-opus-4-6",
 	}
 	m2.ToolCalls.Store(3)
-	aggregateRunMetrics(&agg, &m2, 2)
+	aggregateRunMetrics(&agg, &m2, 2, 0)
 
 	// Token usage must reflect both iterations.
 	if agg.TokenUsage.Input != 10_599 {
@@ -7476,7 +7483,7 @@ func TestWriteMetricsJSON_MultiIterationCancelRoundTrip(t *testing.T) {
 		Model:                    "claude-opus-4-6",
 	}
 	m1.ToolCalls.Store(8)
-	aggregateRunMetrics(&agg, &m1, 1)
+	aggregateRunMetrics(&agg, &m1, 1, 0)
 
 	// Iteration 2: cancelled (partial tokens only).
 	m2 := agentruntime.RunMetrics{
@@ -7485,7 +7492,7 @@ func TestWriteMetricsJSON_MultiIterationCancelRoundTrip(t *testing.T) {
 		Model:        "claude-opus-4-6",
 	}
 	m2.ToolCalls.Store(3)
-	aggregateRunMetrics(&agg, &m2, 2)
+	aggregateRunMetrics(&agg, &m2, 2, 0)
 
 	if err := writeMetricsJSON(dir, agg); err != nil {
 		t.Fatalf("writeMetricsJSON: %v", err)
@@ -7517,6 +7524,334 @@ func TestWriteMetricsJSON_MultiIterationCancelRoundTrip(t *testing.T) {
 	}
 	if got.ToolCalls != 11 {
 		t.Errorf("tool_calls = %d, want 11", got.ToolCalls)
+	}
+}
+
+func TestWriteMetricsJSON_OverBudgetMarker(t *testing.T) {
+	dir := t.TempDir()
+	m := aggregateMetrics{TotalCostUSD: 6, OverBudget: true}
+
+	require.NoError(t, writeMetricsJSON(dir, m))
+
+	data, err := os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"over_budget": true`)
+
+	var got aggregateMetrics
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.True(t, got.OverBudget)
+
+	// The marker is written only when set.
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{TotalCostUSD: 6}))
+	data, err = os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "over_budget")
+}
+
+func TestWriteMetricsJSON_DurationSeconds(t *testing.T) {
+	dir := t.TempDir()
+
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{DurationSeconds: 12.5}))
+	data, err := os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"duration_seconds": 12.5`)
+
+	// Omitted when zero.
+	require.NoError(t, writeMetricsJSON(dir, aggregateMetrics{}))
+	data, err = os.ReadFile(filepath.Join(dir, "metrics.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "duration_seconds")
+}
+
+func TestValidReportedCost(t *testing.T) {
+	tests := []struct {
+		name string
+		cost float64
+		want bool
+	}{
+		{"zero", 0, true},
+		{"positive", 1.5, true},
+		{"negative", -0.01, false},
+		{"NaN", math.NaN(), false},
+		{"+Inf", math.Inf(1), false},
+		{"-Inf", math.Inf(-1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, validReportedCost(tt.cost))
+		})
+	}
+}
+
+// A cost that validReportedCost rejects must not survive in the per-model
+// breakdown: metrics.json is still written, and the breakdown agrees with
+// total_cost_usd. Each case takes a valid iteration and then the one under
+// test through the calls runAgent makes: zeroInvalidReportedCost, then
+// aggregateRunMetrics, and writeMetricsJSON once at the end.
+func TestZeroInvalidReportedCost_MetricsJSON(t *testing.T) {
+	writeRun := func(t *testing.T, second *agentruntime.RunMetrics) (aggregateMetrics, string) {
+		t.Helper()
+		first := &agentruntime.RunMetrics{
+			InputTokens:  100,
+			TotalCostUSD: 0.30,
+			PerModelUsage: map[string]agentruntime.ModelUsage{
+				"parent": {InputTokens: 60, CostUSD: 0.10},
+				"child":  {InputTokens: 40, CostUSD: 0.20},
+			},
+		}
+		var log strings.Builder
+		var agg aggregateMetrics
+		for i, m := range []*agentruntime.RunMetrics{first, second} {
+			zeroInvalidReportedCost(m, ui.New(&log))
+			aggregateRunMetrics(&agg, m, i+1, 0)
+		}
+		dir := t.TempDir()
+		require.NoError(t, writeMetricsJSON(dir, agg), "an invalid cost must not leave the run without metrics.json")
+		data, err := os.ReadFile(filepath.Join(dir, metricsFile))
+		require.NoError(t, err)
+		var got aggregateMetrics
+		require.NoError(t, json.Unmarshal(data, &got))
+		return got, log.String()
+	}
+
+	tests := []struct {
+		name string
+		cost float64
+	}{
+		{"NaN", math.NaN()},
+		{"+Inf", math.Inf(1)},
+		{"-Inf", math.Inf(-1)},
+		{"negative", -0.5},
+	}
+	for _, tt := range tests {
+		// pi records the parent's stream total as the parent entry's cost,
+		// so a rejected total arrives with a rejected entry beside a valid one.
+		t.Run(tt.name+" total", func(t *testing.T) {
+			got, log := writeRun(t, &agentruntime.RunMetrics{
+				InputTokens:  100,
+				TotalCostUSD: tt.cost,
+				PerModelUsage: map[string]agentruntime.ModelUsage{
+					"parent": {InputTokens: 60, CostUSD: tt.cost},
+					"child":  {InputTokens: 40, CostUSD: 0.20},
+				},
+			})
+
+			assert.Contains(t, log, "invalid cost")
+			assert.InDelta(t, 0.30, got.TotalCostUSD, 1e-9, "the rejected iteration adds no cost to the total")
+			sum := 0.0
+			for _, u := range got.PerModelUsage {
+				sum += u.CostUSD
+			}
+			assert.InDelta(t, got.TotalCostUSD, sum, 1e-9, "sum(per_model_usage.cost_usd) must equal total_cost_usd")
+			assert.InDelta(t, 0.10, got.PerModelUsage["parent"].CostUSD, 1e-9)
+			assert.InDelta(t, 0.20, got.PerModelUsage["child"].CostUSD, 1e-9,
+				"a valid entry of an iteration whose total was rejected adds no cost either")
+			// The tokens of the rejected iteration still count.
+			assert.Equal(t, 200, got.TokenUsage.Input)
+			assert.Equal(t, 120, got.PerModelUsage["parent"].InputTokens)
+			assert.Equal(t, 80, got.PerModelUsage["child"].InputTokens)
+		})
+
+		t.Run(tt.name+" entry under a valid total", func(t *testing.T) {
+			got, log := writeRun(t, &agentruntime.RunMetrics{
+				InputTokens:  100,
+				TotalCostUSD: 0.30,
+				PerModelUsage: map[string]agentruntime.ModelUsage{
+					"parent": {InputTokens: 60, CostUSD: tt.cost},
+					"child":  {InputTokens: 40, CostUSD: 0.20},
+				},
+			})
+
+			assert.Contains(t, log, "invalid cost for 1 model(s)")
+			assert.InDelta(t, 0.60, got.TotalCostUSD, 1e-9, "a valid total stays as reported")
+			assert.InDelta(t, 0.10, got.PerModelUsage["parent"].CostUSD, 1e-9, "the rejected entry adds no cost")
+			assert.InDelta(t, 0.40, got.PerModelUsage["child"].CostUSD, 1e-9)
+			assert.Equal(t, 120, got.PerModelUsage["parent"].InputTokens)
+		})
+	}
+}
+
+func TestCostBudgetReached(t *testing.T) {
+	tests := []struct {
+		name         string
+		totalCostUSD float64
+		maxCostUSD   float64
+		want         bool
+	}{
+		{"zero cap means unlimited", 1000, 0, false},
+		{"under cap", 1.23, 5, false},
+		{"exactly at cap is exhausted", 5, 5, true},
+		{"over cap", 5.01, 5, true},
+		{"zero cost never trips", 0, 5, false},
+		{"a cent under the cap does not trip", 0.79, 0.8, false},
+		// The float64 just below 0.8 — what 0.1 + 0.7 sums to.
+		{"one rounding unit under the cap is exhausted", 0.7999999999999999, 0.8, true},
+		{"just inside the tolerance is exhausted", 0.8 * (1 - 5e-10), 0.8, true},
+		{"just outside the tolerance does not trip", 0.8 * (1 - 2e-9), 0.8, false},
+		// A fixed epsilon would put the threshold below zero here.
+		{"zero cost never trips, however small the cap", 0, 1e-12, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, costBudgetReached(tt.totalCostUSD, tt.maxCostUSD))
+		})
+	}
+}
+
+// The cap is compared against a float64 running sum, so costs that add up to
+// exactly the cap can land a rounding unit under it. Accumulated the way
+// production accumulates them — through aggregateRunMetrics — those sums must
+// still trip the budget: "exactly spent is spent" is the normative boundary.
+func TestCostBudgetReached_FloatSumLandsUnderAnExactlySpentCap(t *testing.T) {
+	tests := []struct {
+		name       string
+		costs      []float64
+		maxCostUSD float64
+	}{
+		{"0.1 + 0.7 against 0.8", []float64{0.1, 0.7}, 0.8},
+		{"0.3 + 0.6 against 0.9", []float64{0.3, 0.6}, 0.9},
+		// Lands 7.8e-8 USD short. A fixed 1e-9 epsilon would miss it, which
+		// is why the tolerance is relative to the cap.
+		{"10000 x 99.99 against 999900", slices.Repeat([]float64{99.99}, 10000), 999900},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var agg aggregateMetrics
+			for i, cost := range tt.costs {
+				aggregateRunMetrics(&agg, &agentruntime.RunMetrics{TotalCostUSD: cost}, i+1, 0)
+			}
+			require.Less(t, agg.TotalCostUSD, tt.maxCostUSD,
+				"precondition: the float64 sum must land under the cap, or this case pins nothing")
+			assert.True(t, costBudgetReached(agg.TotalCostUSD, tt.maxCostUSD),
+				"costs adding up to exactly the cap summed to %.17g and left the %v budget unspent", agg.TotalCostUSD, tt.maxCostUSD)
+		})
+	}
+}
+
+// TestRunAgent_DoesNotCancelTheRunContext guards a regression that reported
+// every run as "cancelled" on the PR.
+//
+// The budget halt was once implemented as `ctx, budgetCancel :=
+// context.WithCancel(ctx)` at runAgent's body scope. That reassigns the ctx
+// the status-comment defer closes over, and defers run LIFO, so budgetCancel
+// fired before the notifier — which then read ctx.Err() != nil and posted
+// "cancelled" for successful runs. The halt is a plain flag now; this test
+// pins that by rejecting any rebinding of that ctx to a cancellable context,
+// at body scope or by plain assignment from a nested block.
+//
+// It inspects the source AST because the failure is invisible at the package
+// boundary: the run still succeeds, only the reported status is wrong, and
+// .codecov.yml excludes run.go from patch coverage. Parsing (rather than
+// text-matching known variable spellings) confines the check to runAgent
+// itself and catches any rebinding, whatever the cancel func is called.
+func TestRunAgent_DoesNotCancelTheRunContext(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "run.go", nil, 0)
+	require.NoError(t, err)
+
+	var fn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "runAgent" {
+			fn = fd
+			break
+		}
+	}
+	require.NotNil(t, fn, "runAgent not found in run.go")
+
+	for _, msg := range ctxRebindings(fset, fn) {
+		t.Error(msg)
+	}
+}
+
+// ctxRebindings returns one message per statement in fn that rebinds the
+// function-scope ctx to a cancellable context. Two forms do that: `:=` at
+// body scope, which reuses the ctx parameter, and plain `=` at any depth.
+// `:=` inside a nested block declares a new variable and is fine, and so is a
+// function literal with its own ctx parameter. The walk does not resolve
+// scopes, so a plain `=` to a nested shadow is reported too; renaming the
+// shadow clears it.
+func ctxRebindings(fset *token.FileSet, fn *ast.FuncDecl) []string {
+	bodyScope := make(map[ast.Node]bool, len(fn.Body.List))
+	for _, stmt := range fn.Body.List {
+		bodyScope[stmt] = true
+	}
+	var found []string
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			for _, field := range lit.Type.Params.List {
+				for _, name := range field.Names {
+					if name.Name == "ctx" {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || (assign.Tok == token.DEFINE && !bodyScope[assign]) {
+			return true
+		}
+		bindsCtx := false
+		for _, lhs := range assign.Lhs {
+			if id, ok := lhs.(*ast.Ident); ok && id.Name == "ctx" {
+				bindsCtx = true
+			}
+		}
+		if !bindsCtx {
+			return true
+		}
+		for _, rhs := range assign.Rhs {
+			call, ok := rhs.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "context" {
+				continue
+			}
+			// Every cancellable-context constructor; context.WithValue
+			// does not cancel and stays legal.
+			switch sel.Sel.Name {
+			case "WithCancel", "WithCancelCause", "WithTimeout", "WithTimeoutCause", "WithDeadline", "WithDeadlineCause":
+				found = append(found, fmt.Sprintf(
+					"run.go:%d: rebinding ctx via context.%s in runAgent makes the status defer report 'cancelled'",
+					fset.Position(assign.Pos()).Line, sel.Sel.Name))
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// The guard above is only as good as its walk, so pin what it reports.
+func TestCtxRebindings(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"define at body scope", "ctx, cancel := context.WithCancel(ctx)\ndefer cancel()", 1},
+		{"assign in a nested block", "var cancel context.CancelFunc\nfor {\nctx, cancel = context.WithTimeout(ctx, 0)\ncancel()\n}", 1},
+		{"assign in a closure over ctx", "var cancel context.CancelFunc\n_ = func() { ctx, cancel = context.WithCancel(ctx) }\n_ = cancel", 1},
+		{"define in a nested block", "if true {\nctx, cancel := context.WithCancel(ctx)\ndefer cancel()\n_ = ctx\n}", 0},
+		{"derived context on its own variable", "runCtx, cancel := context.WithCancel(ctx)\ndefer cancel()\n_ = runCtx", 0},
+		{"function literal with its own ctx", "_ = func(ctx context.Context) {\nvar cancel context.CancelFunc\nctx, cancel = context.WithCancel(ctx)\ncancel()\n}", 0},
+		{"WithValue does not cancel", "ctx = context.WithValue(ctx, 0, 0)", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package p\n\nimport \"context\"\n\nfunc runAgent(ctx context.Context) {\n" + tt.body + "\n}\n"
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "run.go", src, 0)
+			require.NoError(t, err)
+			fn, ok := file.Decls[1].(*ast.FuncDecl)
+			require.True(t, ok)
+			assert.Len(t, ctxRebindings(fset, fn), tt.want)
+		})
 	}
 }
 

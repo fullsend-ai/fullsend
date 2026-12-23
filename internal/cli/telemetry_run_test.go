@@ -1765,16 +1765,23 @@ func TestRootSpanEndAttrs(t *testing.T) {
 		ToolCalls:    7,
 	}
 	a := rootSpanEndAttrs(agg, 3)
-	require.Len(t, a, 4)
+	require.Len(t, a, 5)
 	assert.Contains(t, a, attribute.Int("fullsend.num_turns", 12))
 	assert.Contains(t, a, attribute.Int("fullsend.tool_calls", 7))
 	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0.34))
 	assert.Contains(t, a, attribute.Int("fullsend.iterations", 3))
+	assert.Contains(t, a, attribute.Bool("fullsend.over_budget", false))
 
 	for _, kv := range a {
 		assert.False(t, strings.HasPrefix(string(kv.Key), "gen_ai."),
 			"root span must not carry gen_ai.* attributes, found %s", kv.Key)
 	}
+}
+
+func TestRootSpanEndAttrs_OverBudget(t *testing.T) {
+	agg := aggregateMetrics{OverBudget: true}
+	a := rootSpanEndAttrs(agg, 1)
+	assert.Contains(t, a, attribute.Bool("fullsend.over_budget", true))
 }
 
 func TestAgentSpanEndAttrs(t *testing.T) {
@@ -2046,7 +2053,7 @@ func TestAggregateRunMetrics(t *testing.T) {
 		"anthropic-vertex/claude-opus-4-6":   {Requests: 1, InputTokens: 10, CostUSD: 0.06},
 		"anthropic-vertex/claude-sonnet-4-6": {Requests: 2, InputTokens: 4, CostUSD: 0.04},
 	}
-	aggregateRunMetrics(&agg, &m1, 1)
+	aggregateRunMetrics(&agg, &m1, 1, 30*time.Second)
 
 	var m2 agentruntime.RunMetrics
 	m2.NumTurns, m2.TotalCostUSD = 2, 0.05
@@ -2057,10 +2064,11 @@ func TestAggregateRunMetrics(t *testing.T) {
 	m2.PerModelUsage = map[string]agentruntime.ModelUsage{
 		"anthropic-vertex/claude-opus-4-6": {Requests: 1, InputTokens: 4, CostUSD: 0.05},
 	}
-	aggregateRunMetrics(&agg, &m2, 2)
+	aggregateRunMetrics(&agg, &m2, 2, 45*time.Second)
 
 	assert.Equal(t, 7, agg.NumTurns)
 	assert.InDelta(t, 0.15, agg.TotalCostUSD, 1e-9)
+	assert.InDelta(t, 75.0, agg.DurationSeconds, 1e-9, "duration sums across iterations")
 	assert.Equal(t, 14, agg.TokenUsage.Input)
 	assert.Equal(t, 140, agg.TokenUsage.Output)
 	assert.Equal(t, 40, agg.TokenUsage.Reasoning)
@@ -2077,7 +2085,7 @@ func TestAggregateRunMetrics(t *testing.T) {
 	var noSubagents aggregateMetrics
 	var m3 agentruntime.RunMetrics
 	m3.TotalCostUSD = 0.01
-	aggregateRunMetrics(&noSubagents, &m3, 1)
+	aggregateRunMetrics(&noSubagents, &m3, 1, 0)
 	assert.Nil(t, noSubagents.PerModelUsage, "runtimes without sub-agents add no breakdown key to metrics.json")
 }
 
@@ -2091,14 +2099,14 @@ func TestAggregateRunMetrics(t *testing.T) {
 func TestAggregateRunMetrics_FallbackFrom(t *testing.T) {
 	var agg aggregateMetrics
 	m1 := agentruntime.RunMetrics{Model: "claude-opus-4-6", FallbackFrom: []string{"claude-opus-5-5"}, FallbackReasons: []string{"not_served"}}
-	aggregateRunMetrics(&agg, &m1, 1)
+	aggregateRunMetrics(&agg, &m1, 1, 0)
 	m1.FallbackFrom[0] = "mutated"
 	m1.FallbackReasons[0] = "mutated"
 	assert.Equal(t, []string{"claude-opus-5-5"}, agg.FallbackFrom, "the aggregate keeps its own copy")
 	assert.Equal(t, []string{"not_served"}, agg.FallbackReasons, "the aggregate keeps its own copy")
 
 	m2 := agentruntime.RunMetrics{Model: "claude-opus-4-6"}
-	aggregateRunMetrics(&agg, &m2, 2)
+	aggregateRunMetrics(&agg, &m2, 2, 0)
 	assert.Equal(t, []string{"claude-opus-5-5"}, agg.FallbackFrom)
 	assert.Equal(t, []string{"not_served"}, agg.FallbackReasons)
 
@@ -2124,7 +2132,7 @@ func TestAggregateRunMetrics_MixedIterations(t *testing.T) {
 		"anthropic-vertex/claude-opus-4-6":   {Requests: 1, InputTokens: 100, OutputTokens: 10, CostUSD: 0.10},
 		"anthropic-vertex/claude-sonnet-4-6": {Requests: 2, InputTokens: 200, OutputTokens: 20, CostUSD: 0.20},
 	}
-	aggregateRunMetrics(&agg, &m1, 1)
+	aggregateRunMetrics(&agg, &m1, 1, 0)
 
 	// Iteration 2 is a retry that dispatched nothing — but its own tokens
 	// are still in the totals, so they must be in the breakdown too.
@@ -2134,7 +2142,7 @@ func TestAggregateRunMetrics_MixedIterations(t *testing.T) {
 	m2.PerModelUsage = map[string]agentruntime.ModelUsage{
 		"anthropic-vertex/claude-opus-4-6": {Requests: 1, InputTokens: 70, OutputTokens: 7, CostUSD: 0.07},
 	}
-	aggregateRunMetrics(&agg, &m2, 2)
+	aggregateRunMetrics(&agg, &m2, 2, 0)
 
 	var sum agentruntime.ModelUsage
 	for _, u := range agg.PerModelUsage {
@@ -2560,6 +2568,13 @@ func TestHandleRunCancellation(t *testing.T) {
 		agg.TokenUsage.CacheRead = 583_298
 		return agg
 	}
+	// writerFor stands in for runAgent's writeAggMetrics and counts calls.
+	writerFor := func(runDir string, calls *int) func() {
+		return func() {
+			*calls++
+			require.NoError(t, writeMetricsJSON(runDir, buildAgg()))
+		}
+	}
 
 	t.Run("cancelled context persists metrics, finalizes span, skips downstream", func(t *testing.T) {
 		runDir := t.TempDir()
@@ -2574,13 +2589,15 @@ func TestHandleRunCancellation(t *testing.T) {
 		var attachedReasons []string
 		attach := func(reason string) { attachedReasons = append(attachedReasons, reason) }
 		printer := ui.New(io.Discard)
+		writes := 0
 
 		cancelled, lastExitCode, err := handleRunCancellation(
 			ctx, nil, 2, 0, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 1500*time.Millisecond,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 1500*time.Millisecond,
 		)
 
 		require.True(t, cancelled, "ctx.Err() is non-nil: the short-circuit must fire")
+		assert.Equal(t, 1, writes, "metrics go through the run's one writer, once")
 		assert.Equal(t, 0, lastExitCode)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.Canceled, "the returned error must wrap the cancellation cause")
@@ -2617,10 +2634,11 @@ func TestHandleRunCancellation(t *testing.T) {
 		attach := func(string) {}
 		printer := ui.New(io.Discard)
 		runErr := errors.New("sandbox killed")
+		writes := 0
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, runErr, 1, -1, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 0,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 0,
 		)
 
 		require.True(t, cancelled)
@@ -2640,13 +2658,15 @@ func TestHandleRunCancellation(t *testing.T) {
 		attachCalled := false
 		attach := func(string) { attachCalled = true }
 		printer := ui.New(io.Discard)
+		writes := 0
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, nil, 1, 0, "anthropic", "claude",
-			metrics, buildAgg(), runDir, span, nil, attach, printer, 0,
+			metrics, writerFor(runDir, &writes), span, nil, attach, printer, 0,
 		)
 
 		assert.False(t, cancelled, "a live context must not trigger the short-circuit")
+		assert.Zero(t, writes)
 		assert.NoError(t, err)
 		assert.False(t, attachCalled, "content must not be attached when the run was not cancelled")
 		assert.Empty(t, rec.Ended(), "the span must not be finalized when the run was not cancelled")
@@ -2672,7 +2692,7 @@ func TestHandleRunCancellation(t *testing.T) {
 
 		cancelled, _, err := handleRunCancellation(
 			ctx, nil, 1, 0, "anthropic", "claude",
-			&agentruntime.RunMetrics{}, aggregateMetrics{}, t.TempDir(), agentSpan, tr, func(string) {}, ui.New(io.Discard), time.Second,
+			&agentruntime.RunMetrics{}, func() {}, agentSpan, tr, func(string) {}, ui.New(io.Discard), time.Second,
 		)
 		require.True(t, cancelled)
 		require.Error(t, err)
