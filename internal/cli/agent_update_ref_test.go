@@ -852,6 +852,40 @@ func TestRunAgentUpdateAll_SharedHarnessConflictLeavesHarnessUnchanged(t *testin
 	assert.Contains(t, out, "triage     "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
 }
 
+func TestRunAgentUpdateAll_SharedHarnessUnresolvedRefLeavesHarnessUnchanged(t *testing.T) {
+	stubRepinFetch(t, map[string][]byte{
+		refTestRaw("agents", refTestBranchSHA, "harness/shared.yaml"): []byte("role: coder\n"),
+		refTestRaw("agents", refTestBranchSHA, "harness/triage.yaml"): []byte("role: triage\n"),
+	})
+	// code-main (ref main) resolves; code-tag (ref tag:v1) has no such tag.
+	client := refTestClient("agents")
+	delete(client.Refs, "org/agents/tags/v1")
+
+	dir := t.TempDir()
+	harnessPath, harnessYAML := sharedHarnessConfig(t, dir)
+
+	var buf strings.Builder
+	err := runAgentUpdateAll(context.Background(), "", dir, client, ui.New(&buf))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 of 3 agents failed to update")
+
+	got, err := os.ReadFile(harnessPath)
+	require.NoError(t, err)
+	assert.Equal(t, harnessYAML, string(got), "a harness with an unresolved registration is left unchanged")
+	assert.Equal(t, "main", refTestAgent(t, dir, "code-main").Ref)
+	assert.Equal(t, "tag:v1", refTestAgent(t, dir, "code-tag").Ref)
+
+	out := buf.String()
+	assert.Contains(t, out, `code-main  failed: harness `)
+	assert.Contains(t, out, `is shared with agent "code-tag", which failed to resolve`)
+	assert.Contains(t, out, `code-tag   failed: resolving ref "tag:v1"`)
+	assert.NotContains(t, out, "code-main  "+refTestOldSHA[:12], "the affected agent is not reported as updated")
+
+	// Unrelated agents keep updating.
+	assert.Contains(t, refTestAgent(t, dir, "triage").Source, refTestBranchSHA)
+	assert.Contains(t, out, "triage     "+refTestOldSHA[:12]+" -> "+refTestBranchSHA[:12])
+}
+
 func TestRunAgentUpdateAll_SharedHarnessSameTargetUpdatesBoth(t *testing.T) {
 	content := []byte("role: coder\n")
 	hash := fetch.ComputeSHA256(content)

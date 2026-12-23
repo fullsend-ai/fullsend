@@ -932,19 +932,44 @@ type agentUpdatePlan struct {
 	newBase     string
 }
 
-// markConflictingHarnesses fails every agent that shares a local harness
-// file with an agent that resolved to a different base: URL. The file can
-// hold only one pin, so writing either would leave the other agent on a
-// commit it did not ask for; their harness is left unchanged. Agents
-// sharing a file that resolve to the same URL are not in conflict.
+// markConflictingHarnesses fails agents whose shared local harness cannot
+// be updated safely. The file can hold only one pin, so writing it for one
+// agent would silently move the others. A harness is left unchanged when
+// any agent registered on it failed to resolve (plans keep harnessPath
+// for failed agents so the registration is still counted), and when its
+// agents resolved to different base: URLs. Agents sharing a file that
+// resolve to the same URL are not in conflict.
 func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
 	byPath := make(map[string][]int)
 	for i, p := range plans {
-		if errs[i] == nil && p.harnessPath != "" {
+		if p != nil && p.harnessPath != "" {
 			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
 		}
 	}
 	for path, group := range byPath {
+		var failed, resolved []int
+		for _, i := range group {
+			if errs[i] != nil {
+				failed = append(failed, i)
+			} else {
+				resolved = append(resolved, i)
+			}
+		}
+		quote := func(idx []int, skip int) string {
+			var names []string
+			for _, j := range idx {
+				if j != skip {
+					names = append(names, fmt.Sprintf("%q", plans[j].name))
+				}
+			}
+			return strings.Join(names, ", ")
+		}
+		if len(failed) > 0 {
+			for _, i := range resolved {
+				errs[i] = fmt.Errorf("harness %s is shared with agent %s, which failed to resolve; harness left unchanged", path, quote(failed, -1))
+			}
+			continue
+		}
 		conflict := false
 		for _, i := range group[1:] {
 			if plans[i].newBase != plans[group[0]].newBase {
@@ -956,13 +981,7 @@ func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
 			continue
 		}
 		for _, i := range group {
-			var others []string
-			for _, j := range group {
-				if j != i {
-					others = append(others, fmt.Sprintf("%q", plans[j].name))
-				}
-			}
-			errs[i] = fmt.Errorf("harness %s is shared with agent %s, which resolves to a different pin; harness left unchanged", path, strings.Join(others, ", "))
+			errs[i] = fmt.Errorf("harness %s is shared with agent %s, which resolves to a different pin; harness left unchanged", path, quote(group, i))
 		}
 	}
 }
@@ -1021,11 +1040,14 @@ func planAgentUpdate(ctx context.Context, agentName, requested, absDir string, f
 		return nil, &nothingToPinError{name: agentName}
 	}
 
+	// Keep the resolved harness path even when ref resolution fails, so
+	// runAgentUpdateAll still sees this registration of a shared harness.
+	plan.harnessPath, plan.oldBase = harnessPath, h.Base
 	newBase, newSHA, newRef, err := repinSourceURL(ctx, h.Base, requested, entry.Ref, forgeClient, printer)
 	if err != nil {
-		return nil, err
+		return plan, err
 	}
-	plan.harnessPath, plan.oldBase, plan.newBase, plan.newRef = harnessPath, h.Base, newBase, newRef
+	plan.newBase, plan.newRef = newBase, newRef
 	plan.res = agentUpdateResult{
 		OldSHA: sourceSHA(h.Base), NewSHA: newSHA,
 		OldRef: entry.Ref, NewRef: newRef,
