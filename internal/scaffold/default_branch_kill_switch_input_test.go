@@ -23,8 +23,13 @@ func TestActionRunFullsendRejectsOtherKillSwitchInputs(t *testing.T) {
 			workspace := t.TempDir()
 			bin := t.TempDir()
 			record := filepath.Join(t.TempDir(), "record")
-			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"),
-				[]byte("#!/usr/bin/env bash\ntouch \"$RECORD_FILE\"\n"), 0o755))
+			fake := "#!/usr/bin/env bash\n" +
+				"if [[ \"${1:-}\" == run && \"${2:-}\" == --help ]]; then\n" +
+				"  printf '%s\\n' '--artifact-policy-file'\n" +
+				"  exit 0\n" +
+				"fi\n" +
+				"touch \"$RECORD_FILE\"\n"
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(fake), 0o755))
 
 			env := map[string]string{}
 			for key := range step.Env {
