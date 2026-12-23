@@ -118,14 +118,20 @@ repository to other repositories.
     `repos install`.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
-  - It installs a CLI built from the same immutable commit as the reusable
-    workflow. When a release tag points at that commit, it installs the asset
-    of that release and verifies the asset against the commit. Otherwise, for
-    example when `fullsend_ref` is a branch such as `main`, no release agrees
-    with the commit, and the workflow builds the CLI from source at that
-    commit. It never installs the latest release, or a release of a different
-    commit, in place of it. When it cannot get a CLI for that commit, the run
-    fails before any write.
+  - It uses a CLI that is verified to come from the same immutable commit as
+    the reusable workflow. It gets that CLI in one of two ways. First, it
+    installs a release asset, but only after it verifies that the asset was
+    built from that commit. Second, it builds the CLI from source at that
+    commit. For example, when `fullsend_ref` is a branch such as `main`, no
+    release agrees with the commit, and the workflow builds from source. When
+    it cannot get a verified CLI, the run stops before any write.
+    - The shared fullsend action today checks only that a release tag points
+      at the commit. It does not verify that the release asset was built from
+      that commit. The managed workflow must add that verification, or build
+      from source. A tag lookup alone does not satisfy this bullet.
+    - A fall back to the latest release, or to a release of a different
+      commit, does not satisfy this bullet. An unverified vendored binary does
+      not satisfy it either.
   - Apply and the two checks are in different reusable workflows. GitHub
     examines the permissions of each job in a called workflow, also of a job
     that does not run. If one reusable workflow holds all the jobs, each caller
