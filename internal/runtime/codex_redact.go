@@ -108,17 +108,15 @@ func (c *codexRedactingWriter) flushBuffer() error {
 // taken off "123opaque-secret"), and then decoded value by value, so escaped
 // secrets are matched too.
 //
-// A line longer than the parsers' own line limit is redacted as text without
-// being decoded: decoding bounds neither the element count nor the memory it
-// takes (an agent can write the input). codexRedactFile refuses such a line
-// instead, so an artifact cannot carry one; only the live writer, which cannot
-// drop a line, takes the text path.
+// A line longer than the parsers' own line limit is not decoded into a value
+// (codexRedactOversizeLine): decoding bounds neither the element count nor
+// the memory it takes, and an agent can write the input.
 func codexRedactJSONLine(line []byte) []byte {
 	if len(bytes.TrimSpace(line)) == 0 {
 		return line
 	}
 	if len(line) > maxTranscriptLineSize {
-		return []byte(redactSummary(string(line)))
+		return codexRedactOversizeLine(line)
 	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	// Numbers stay verbatim: without this an exit_code or a token count would
@@ -149,6 +147,49 @@ func sensitiveTranscriptKey(k string) bool {
 // sensitiveTranscriptValueLen is the shortest value masked under a sensitive
 // key, matching json_field's {8,} quantifier.
 const sensitiveTranscriptValueLen = 8
+
+// codexWithheldLine replaces a line whose credential only a decode can see.
+// It stays valid JSON so the stream a parser reads keeps one object per line.
+const codexWithheldLine = `{"fullsend_withheld":"oversize line held back: it carries a credential a text scan cannot see"}`
+
+// codexRedactOversizeLine redacts a line past maxTranscriptLineSize. Such a
+// line is not decoded into a value: an agent-written array of millions of
+// elements would expand without bound. The raw text pass is applied instead,
+// which masks a secret spelled literally but not one written as a JSON
+// escape, since the registry matches exact values.
+//
+// To keep the guarantee the decode path gives, the line is first scanned
+// with json.Decoder.Token, which streams one token at a time so memory stays
+// bounded by the longest token rather than the element count. A decoded
+// string that carries a secret and does not appear literally in the raw
+// bytes is spelled with an escape, so the text pass cannot mask it: the line
+// is held back whole. A secret spelled literally is left to the text pass,
+// which masks it in place and keeps the rest of the line.
+//
+// The line is held back rather than the run failed. Only the live output
+// tee reaches this: codexRedactFile refuses an oversized line and drops the
+// transcript, while the writer cannot drop a line from a stream the agent is
+// still producing, and failing a run over output the agent chose to print
+// would be its own denial of service.
+func codexRedactOversizeLine(line []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// Not JSON, or truncated: the text pass is all that applies.
+			break
+		}
+		s, ok := tok.(string)
+		if !ok || redactSummary(s) == s {
+			continue
+		}
+		if !bytes.Contains(line, []byte(s)) {
+			return []byte(codexWithheldLine)
+		}
+	}
+	return []byte(redactSummary(string(line)))
+}
 
 // codexRedactJSONValues redacts each JSON value on a line on its own and
 // keeps the whitespace between values; a remainder that is not JSON is

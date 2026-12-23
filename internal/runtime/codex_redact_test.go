@@ -270,6 +270,73 @@ func TestCodexRedactJSONLine_RedactsAnOversizeLineWithoutDecoding(t *testing.T) 
 	assert.True(t, strings.HasSuffix(got, "0,0]"), "the line is kept")
 }
 
+// An oversized line whose secret only a decode can see is held back whole:
+// the raw text pass matches exact values, so a secret spelled as a JSON
+// escape would otherwise reach the live output tee. The control case proves
+// the registry drove it: an identically shaped value that is not registered,
+// and matches no pattern, keeps its line.
+func TestCodexRedactJSONLine_WithholdsAnOversizeLineHidingASecret(t *testing.T) {
+	oversize := func(value string) []byte {
+		var b strings.Builder
+		b.WriteString(`{"text":"` + value + `","pad":"`)
+		for b.Len() <= maxTranscriptLineSize {
+			b.WriteString("x")
+		}
+		b.WriteString(`"}`)
+		return []byte(b.String())
+	}
+	escaped := func(secret string) string { return `\u006f` + secret[1:] }
+
+	t.Run("registered secret behind an escape is held back", func(t *testing.T) {
+		secret := registerTestSecret(t, "")
+		got := string(codexRedactJSONLine(oversize(escaped(secret))))
+		assert.NotContains(t, got, secret[1:], "the escaped secret does not reach the stream")
+		assert.Equal(t, codexWithheldLine, got)
+	})
+
+	// Not registered and matching no pattern: nothing to mask, so the line
+	// is kept. Without this the test above could pass because a pattern
+	// masked the value rather than the registry.
+	t.Run("unregistered lookalike keeps its line", func(t *testing.T) {
+		const lookalike = "opaque-zz-unregistered-control-value"
+		got := string(codexRedactJSONLine(oversize(escaped(lookalike))))
+		assert.Contains(t, got, lookalike[1:], "nothing matched, so the line is untouched")
+		assert.NotEqual(t, codexWithheldLine, got)
+	})
+
+	// Spelled literally, the text pass masks it in place, so the rest of
+	// the line survives rather than being held back.
+	t.Run("literal secret is masked in place", func(t *testing.T) {
+		got := string(codexRedactJSONLine(oversize(codexTestSecret)))
+		assert.NotContains(t, got, codexTestSecret)
+		assert.NotEqual(t, codexWithheldLine, got)
+		assert.Contains(t, got, `"pad"`, "the rest of the line is kept")
+	})
+}
+
+// The live output tee is the path that reaches the oversize branch: Run
+// writes the agent stream through codexRedactingWriter, and codexRedactFile
+// refuses an oversized line before it gets there. An escaped secret on a
+// line past the limit must not reach output.jsonl.
+func TestCodexRedactingWriter_HoldsBackAnOversizeLineHidingASecret(t *testing.T) {
+	secret := registerTestSecret(t, "")
+	var b strings.Builder
+	b.WriteString(`{"text":"\u006f` + secret[1:] + `","pad":"`)
+	for b.Len() <= maxTranscriptLineSize {
+		b.WriteString("x")
+	}
+	b.WriteString(`"}` + "\n")
+
+	var sink bytes.Buffer
+	w := newCodexRedactingWriter(&sink)
+	_, err := w.Write([]byte(b.String()))
+	require.NoError(t, err)
+	require.NoError(t, w.Flush())
+
+	assert.NotContains(t, sink.String(), secret[1:], "the escaped secret does not reach output.jsonl")
+	assert.Contains(t, sink.String(), "fullsend_withheld")
+}
+
 // A line that is one value of any type is still redacted as JSON: a secret
 // written with JSON escapes in a top-level string is matched.
 func TestCodexRedactJSONLine_RedactsASingleTopLevelString(t *testing.T) {
