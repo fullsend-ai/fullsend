@@ -1,4 +1,4 @@
-# gitleaks configuration: the default rules, plus one narrow allowlist.
+# gitleaks configuration: the default rules, plus two narrow allowlists.
 #
 # Containerfile ARGs that pin a download's SHA256 checksum are public values,
 # not secrets. generic-api-key flags them when the ARG name contains a word
@@ -15,3 +15,16 @@ targetRules = ["generic-api-key"]
 paths = ['''images/.*/Containerfile$''']
 regexTarget = "line"
 regexes = ['''(?m)^ARG [A-Z0-9_]+_SHA256(_[A-Z0-9]+)?=[0-9a-f]{64}[ \t\r]*$''']
+
+# Made-up credentials in tests and docs. Each regex matches one whole value.
+# There are no paths, because some scans have no file names to match.
+[[allowlists]]
+description = "Made-up credentials in tests and docs"
+targetRules = ["generic-api-key", "curl-auth-header"]
+regexes = [
+  '''^CANARY_SECRET_dXNlcjpwYXNzMTIzNDU=$''',
+  '''^Tr0ub4dor3xyz$''',
+  '''^ZXlKaGJHY2lPaUpJVXpJMU5pSjk$''',
+  '''^eyJhbGciOiJIUzI1NiJ9$''',
+  '''^not-a-google-token$''',
+]
