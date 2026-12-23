@@ -295,6 +295,7 @@ jobs:
             --platform cloudflare
             --worker-name "$WORKER_NAME"
             --custom-domain "$CUSTOM_DOMAIN"
+            --replace-conflicting-dns-records
             --pem-dir "$pem_dir"
             --app-set fullsend-ai
             --roles "fullsend,triage,coder,review,retro,prioritize,e2e,scribe"
@@ -310,11 +311,9 @@ jobs:
             --workflow-host-repos fullsend-ai/fullsend
             --allowed-workflow-files '*'
           )
-          # Replace the legacy DNS records only for the approved pre-prod
-          # hostname. Production remains fail-closed unless separately approved.
-          if [[ "$CUSTOM_DOMAIN" == "pre-prod-mint.fullsend.sh" ]]; then
-            mint_deploy_args+=(--replace-conflicting-dns-records)
-          fi
+          # This workflow's hostname allowlist is the approval boundary. The
+          # CLI replaces only exact-hostname records after Cloudflare's known
+          # DNS-conflict response; ordinary CLI deploys remain fail-closed.
           go run ./cmd/fullsend mint deploy "${mint_deploy_args[@]}"
 
   smoke:

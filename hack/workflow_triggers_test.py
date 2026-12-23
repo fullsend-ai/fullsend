@@ -72,7 +72,7 @@ def test_mint_deploy_app_ids_match_roles() -> None:
     assert "exit 1" in guard_block
 
 
-def test_mint_deploy_replaces_conflicting_dns_only_for_preprod() -> None:
+def test_mint_deploy_always_enables_conflicting_dns_replacement() -> None:
     workflow = yaml.safe_load((WORKFLOWS / "mint-deploy.yml").read_text())
     deploy_step = next(
         step
@@ -80,12 +80,10 @@ def test_mint_deploy_replaces_conflicting_dns_only_for_preprod() -> None:
         if step.get("name") == "Deploy public mint Worker with production App keys"
     )
     run = deploy_step["run"]
-    assert re.search(
-        r'if \[\[ "\$CUSTOM_DOMAIN" == "pre-prod-mint\.fullsend\.sh" \]\]; then\s+'
-        r"mint_deploy_args\+\=\(--replace-conflicting-dns-records\)\s+fi",
-        run,
-    )
-    assert run.count("--replace-conflicting-dns-records") == 1
+    args_start = run.index("mint_deploy_args=(")
+    args_end = run.index(")", args_start)
+    deploy_args = run[args_start:args_end]
+    assert deploy_args.count("--replace-conflicting-dns-records") == 1
     assert 'go run ./cmd/fullsend mint deploy "${mint_deploy_args[@]}"' in run
 
 
