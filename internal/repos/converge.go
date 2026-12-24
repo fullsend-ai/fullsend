@@ -1383,8 +1383,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		d.credsSupplied = d.openAISupplied || d.vertexSupplied
 		if missing, inputs := missingInferenceCredentials(d.components, repoCfg, auth); len(missing) > 0 {
 			result.Results[i] = ConvergeResult{
-				Owner: d.repo.Owner,
-				Repo:  d.repo.Repo,
+				Owner:   d.repo.Owner,
+				Repo:    d.repo.Repo,
+				Actions: missingSecretActions(cfg.DryRun, missing...),
 				Error: fmt.Errorf("%s/%s uses inference.auth %s: missing %s and no credentials were supplied; supply %s",
 					d.repo.Owner, d.repo.Repo, auth,
 					strings.Join(missing, ", "),
@@ -1399,8 +1400,9 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 		// without it, so report it before any writes.
 		if d.resolved.requiresGatewayAPIKey() && !hasComponent(d.components, "secret:"+forge.SecretInferenceGatewayAPIKey) {
 			result.Results[i] = ConvergeResult{
-				Owner: d.repo.Owner,
-				Repo:  d.repo.Repo,
+				Owner:   d.repo.Owner,
+				Repo:    d.repo.Repo,
+				Actions: missingSecretActions(cfg.DryRun, forge.SecretInferenceGatewayAPIKey),
 				Error: fmt.Errorf("%s/%s routes inference through inference.gateway with auth %s: missing %s; install does not write it, so set it as a repository secret (a masked CI/CD variable on GitLab)",
 					d.repo.Owner, d.repo.Repo, config.GatewayAuthAPIKey, forge.SecretInferenceGatewayAPIKey),
 			}
@@ -1556,7 +1558,45 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 	wg2.Wait()
 
+	if cfg.DryRun {
+		for i, d := range discoveries {
+			pin := d.resolved.FullsendRef
+			if !isSemver(pin) {
+				continue
+			}
+			r := &result.Results[i]
+			switch {
+			case !isSemver(cfg.UpstreamTag):
+				r.Actions = append(r.Actions, ComponentAction{
+					Component: "prerequisite:cli-version-unknown", Action: ActionPending,
+					Detail: fmt.Sprintf("Could not verify the CLI version against fullsend_ref %s", pin),
+				})
+			case compareSemver(cfg.UpstreamTag, pin) < 0:
+				r.Actions = append(r.Actions, ComponentAction{
+					Component: "prerequisite:cli-version", Action: ActionPending,
+					Detail: fmt.Sprintf("CLI %s is older than fullsend_ref %s", cfg.UpstreamTag, pin),
+				})
+			}
+		}
+	}
 	return result, nil
+}
+
+// missingSecretActions exposes confirmed absences to dry-run consumers.
+// A failed lookup is not evidence that a secret is missing. Never parse
+// the human-readable error or include a credential value in the action.
+func missingSecretActions(dryRun bool, names ...string) []ComponentAction {
+	if !dryRun {
+		return nil
+	}
+	actions := make([]ComponentAction, 0, len(names))
+	for _, name := range names {
+		actions = append(actions, ComponentAction{
+			Component: "missing-secret:" + name, Action: "error",
+			Detail: "required inference secret is missing",
+		})
+	}
+	return actions
 }
 
 // blockedFreshInstall reports a fresh install that stopped before any forge
