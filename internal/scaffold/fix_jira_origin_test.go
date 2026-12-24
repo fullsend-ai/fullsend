@@ -6,9 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
@@ -16,12 +13,12 @@ func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
 		t.Skip("executes CLI fixtures")
 	}
 	content, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
-	require.NoError(t, err)
+	must.NoError(t, err)
 	body := string(content)
 	start := strings.Index(body, "# Protected Jira variables are inherited")
-	require.Greater(t, start, 0)
+	must.Greater(t, start, 0)
 	end := strings.Index(body[start:], "\nfullsend run \"${STAGE}\"")
-	require.Greater(t, end, 0)
+	must.Greater(t, end, 0)
 	gate := body[start : start+end]
 	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed", "two_results", "space", "uppercase", "non_string", "control_chars", "trailing_newline"} {
 		t.Run(status, func(t *testing.T) {
@@ -48,7 +45,7 @@ case "$ORIGIN_STATUS" in
   *) printf '{"status":"%s"}\n' "$ORIGIN_STATUS" ;;
 esac
 `
-			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(mock), 0o755))
+			must.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(mock), 0o755))
 			cmd := exec.Command("bash", "-eu", "-c", gate+`
 printf 'token=%s client=%s alias=%s\n' "${FULLSEND_JIRA_TOKEN-unset}" "${FULLSEND_JIRA_CLIENT_SECRET-unset}" "${JIRA_TOKEN-unset}"
 `)
@@ -59,12 +56,12 @@ printf 'token=%s client=%s alias=%s\n' "${FULLSEND_JIRA_TOKEN-unset}" "${FULLSEN
 				"FULLSEND_JIRA_CLIENT_ID=fixture-client", "FULLSEND_JIRA_CLIENT_SECRET=fixture-secret",
 				"JIRA_TOKEN=fixture-alias", "JIRA_USER_EMAIL=alias@example.com")
 			out, err := cmd.CombinedOutput()
-			require.NoError(t, err, string(out))
-			assert.NotContains(t, string(out), "origin lookup received Jira credentials")
+			must.NoError(t, err, string(out))
+			check.NotContains(t, string(out), "origin lookup received Jira credentials")
 			if status == "available" {
-				assert.Contains(t, string(out), "token=fixture-token client=fixture-secret alias=fixture-alias")
+				check.Contains(t, string(out), "token=fixture-token client=fixture-secret alias=fixture-alias")
 			} else {
-				assert.Contains(t, string(out), "token=unset client=unset alias=unset")
+				check.Contains(t, string(out), "token=unset client=unset alias=unset")
 			}
 		})
 	}

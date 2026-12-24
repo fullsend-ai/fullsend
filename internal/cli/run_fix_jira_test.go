@@ -13,9 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
@@ -91,9 +88,9 @@ func TestReadFixJiraOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origin := readFixJiraOrigin(tc.body)
-			assert.Equal(t, tc.status, origin.Status)
+			check.Equal(t, tc.status, origin.Status)
 			if origin.Status == "available" {
-				assert.Equal(t, "PROJ-42", origin.Key)
+				check.Equal(t, "PROJ-42", origin.Key)
 				wantURL := testJiraSite + "/browse/PROJ-42"
 				switch tc.name {
 				case "custom host":
@@ -103,10 +100,10 @@ func TestReadFixJiraOrigin(t *testing.T) {
 				case "nested context path":
 					wantURL = testJiraSite + "/a/b/browse/PROJ-42"
 				}
-				assert.Equal(t, wantURL, origin.URL)
+				check.Equal(t, wantURL, origin.URL)
 			} else {
-				assert.Empty(t, origin.Key)
-				assert.Empty(t, origin.URL)
+				check.Empty(t, origin.Key)
+				check.Empty(t, origin.URL)
 			}
 		})
 	}
@@ -136,7 +133,7 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			origin := fetchFixJiraOrigin(context.Background(), tc.client, tc.repo, tc.number, tc.conn, nil)
-			assert.Equal(t, tc.status, origin.Status)
+			check.Equal(t, tc.status, origin.Status)
 		})
 	}
 	for _, tc := range []struct {
@@ -152,11 +149,11 @@ func TestFetchFixJiraOrigin(t *testing.T) {
 			info := client.PullRequestInfos["org/repo/42"]
 			tc.mutate(&info)
 			client.PullRequestInfos["org/repo/42"] = info
-			assert.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, ""), nil).Status)
+			check.Equal(t, "fork", fetchFixJiraOrigin(context.Background(), client, "org/repo", 42, jiraTracking(testJiraSite, ""), nil).Status)
 		})
 	}
 
-	assert.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}, nil).Status)
+	check.Equal(t, "unavailable", fetchFixJiraOrigin(context.Background(), nil, "org/repo", 42, jiraConn{}, nil).Status)
 }
 
 // The marker's context path is validated relative to the trusted
@@ -181,13 +178,13 @@ func TestFetchFixJiraOriginContextPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.ReplaceAll(marker(tc.path), testJiraSite, site)
 			origin := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""), nil)
-			assert.Equal(t, tc.status, origin.Status)
+			check.Equal(t, tc.status, origin.Status)
 			if tc.status == "available" {
-				assert.Equal(t, "PROJ-42", origin.Key)
-				assert.Equal(t, site+tc.path+"/browse/PROJ-42", origin.URL)
+				check.Equal(t, "PROJ-42", origin.Key)
+				check.Equal(t, site+tc.path+"/browse/PROJ-42", origin.URL)
 			} else {
-				assert.Empty(t, origin.Key)
-				assert.Empty(t, origin.URL)
+				check.Empty(t, origin.Key)
+				check.Empty(t, origin.URL)
 			}
 		})
 	}
@@ -198,13 +195,13 @@ func TestFixJiraOriginConnectionCompatibility(t *testing.T) {
 		body := strings.ReplaceAll(fixOriginBody, testJiraSite, site)
 		body = strings.ReplaceAll(body, "PROJ-42", "OLD_PROJ-42")
 		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(site, ""), nil)
-		assert.Equal(t, "available", got.Status)
-		assert.Equal(t, "OLD_PROJ-42", got.Key)
+		check.Equal(t, "available", got.Status)
+		check.Equal(t, "OLD_PROJ-42", got.Key)
 		got = fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(testJiraSite, ""), nil)
-		assert.Equal(t, "tenant_mismatch", got.Status)
+		check.Equal(t, "tenant_mismatch", got.Status)
 	}
 	for _, raw := range []string{"http://jira.example.com", "https://user@jira.example.com", "https://jira.example.com?token=x", "https://jira.example.com#fragment"} {
-		assert.Equal(t, "invalid_origin", readFixJiraOrigin(strings.ReplaceAll(fixOriginBody, testJiraSite, raw)).Status)
+		check.Equal(t, "invalid_origin", readFixJiraOrigin(strings.ReplaceAll(fixOriginBody, testJiraSite, raw)).Status)
 	}
 }
 
@@ -216,26 +213,26 @@ func TestGateFixJiraProviderPrecedence(t *testing.T) {
 			if localJira {
 				localType, remoteType = remoteType, localType
 			}
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "alias.yaml"), []byte("name: alias\ntype: "+localType+"\n"), 0o600))
+			must.NoError(t, os.WriteFile(filepath.Join(dir, "alias.yaml"), []byte("name: alias\ntype: "+localType+"\n"), 0o600))
 			h := &harness.Harness{Providers: []string{"alias"}}
 			resolved := &resolve.ResolveResult{Providers: []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "alias", Type: remoteType}}}}
 			lookups := 0
 			origin, plan, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 42, false, h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo"}),
 				func() (forge.Client, error) { lookups++; return fixOriginClient("No origin"), nil }, nil)
-			require.NoError(t, err)
-			assert.Empty(t, resolved.Providers, "a shadowed remote must never become active")
+			must.NoError(t, err)
+			check.Empty(t, resolved.Providers, "a shadowed remote must never become active")
 			if localJira {
-				assert.Equal(t, "no_origin", origin.Status)
-				assert.Empty(t, h.Providers)
-				assert.Empty(t, plan.all)
-				assert.Equal(t, 1, lookups)
+				check.Equal(t, "no_origin", origin.Status)
+				check.Empty(t, h.Providers)
+				check.Empty(t, plan.all)
+				check.Equal(t, 1, lookups)
 			} else {
-				assert.Equal(t, "not_configured", origin.Status)
-				assert.Equal(t, []string{"alias"}, h.Providers)
-				require.Len(t, plan.all, 1)
-				assert.Equal(t, "unrelated", plan.all[0].Type)
-				assert.Zero(t, lookups)
+				check.Equal(t, "not_configured", origin.Status)
+				check.Equal(t, []string{"alias"}, h.Providers)
+				must.Len(t, plan.all, 1)
+				check.Equal(t, "unrelated", plan.all[0].Type)
+				check.Zero(t, lookups)
 			}
 		})
 	}
@@ -274,24 +271,24 @@ func TestGateFixJiraProvider(t *testing.T) {
 					}
 					return fixOriginClient(tc.body), nil
 				}, nil)
-			require.NoError(t, err)
+			must.NoError(t, err)
 			if tc.status == "" {
-				assert.Nil(t, origin)
-				assert.Contains(t, h.Providers, "jira")
-				assert.Zero(t, calls)
+				check.Nil(t, origin)
+				check.Contains(t, h.Providers, "jira")
+				check.Zero(t, calls)
 				return
 			}
-			require.NotNil(t, origin)
-			assert.Equal(t, tc.status, origin.Status)
+			must.NotNil(t, origin)
+			check.Equal(t, tc.status, origin.Status)
 			if tc.status == "available" {
-				assert.Equal(t, []string{"openai", "jira", "local-jira"}, h.Providers)
-				assert.Equal(t, []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "local-jira", Type: jiraProviderType}}}, resolved.Providers)
+				check.Equal(t, []string{"openai", "jira", "local-jira"}, h.Providers)
+				check.Equal(t, []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "local-jira", Type: jiraProviderType}}}, resolved.Providers)
 			} else {
-				assert.Equal(t, []string{"openai"}, h.Providers)
-				assert.Empty(t, resolved.Providers)
+				check.Equal(t, []string{"openai"}, h.Providers)
+				check.Empty(t, resolved.Providers)
 			}
 			if tc.offline || !tc.selected {
-				assert.Zero(t, calls)
+				check.Zero(t, calls)
 			}
 		})
 	}
@@ -324,22 +321,22 @@ func TestGateFixJiraProviderFailsClosed(t *testing.T) {
 			origin, _, err := gateFixJiraProvider(context.Background(), tc.agent, tc.platform, t.TempDir(), 0, false, &h, resolved,
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
 				func() (forge.Client, error) { lookups++; return fixOriginClient(fixOriginBody), nil }, nil)
-			require.NoError(t, err)
-			assert.Equal(t, tc.lookups, lookups)
+			must.NoError(t, err)
+			check.Equal(t, tc.lookups, lookups)
 			if !tc.gated {
-				assert.Nil(t, origin)
-				assert.Equal(t, []string{"openai", "jira"}, h.Providers)
-				assert.Len(t, resolved.Providers, 1)
+				check.Nil(t, origin)
+				check.Equal(t, []string{"openai", "jira"}, h.Providers)
+				check.Len(t, resolved.Providers, 1)
 				return
 			}
-			require.NotNil(t, origin)
-			assert.Equal(t, tc.status, origin.Status)
+			must.NotNil(t, origin)
+			check.Equal(t, tc.status, origin.Status)
 			if tc.status == "available" {
-				assert.Equal(t, []string{"openai", "jira"}, h.Providers)
-				assert.Equal(t, []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "jira", Type: jiraProviderType}}}, resolved.Providers)
+				check.Equal(t, []string{"openai", "jira"}, h.Providers)
+				check.Equal(t, []resolve.ResolvedProvider{{Def: harness.ProviderDef{Name: "jira", Type: jiraProviderType}}}, resolved.Providers)
 			} else {
-				assert.Equal(t, []string{"openai"}, h.Providers)
-				assert.Empty(t, resolved.Providers, "a gated run must never keep a Jira provider")
+				check.Equal(t, []string{"openai"}, h.Providers)
+				check.Empty(t, resolved.Providers, "a gated run must never keep a Jira provider")
 			}
 		})
 	}
@@ -367,7 +364,7 @@ func TestValidFixRepo(t *testing.T) {
 		{"gitlab", "group/../project", false},
 		{"gitlab", "group/sub/", false},
 	} {
-		assert.Equal(t, tc.ok, validFixRepo(tc.platform, tc.repo), "%s %q", tc.platform, tc.repo)
+		check.Equal(t, tc.ok, validFixRepo(tc.platform, tc.repo), "%s %q", tc.platform, tc.repo)
 	}
 }
 
@@ -388,13 +385,13 @@ func TestGateFixJiraRejectsMalformedRepository(t *testing.T) {
 			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), 42, false, h, &resolve.ResolveResult{},
 				jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": tc.repo}),
 				func() (forge.Client, error) { lookups++; return client, nil }, nil)
-			require.NoError(t, err)
-			assert.Equal(t, tc.status, origin.Status)
+			must.NoError(t, err)
+			check.Equal(t, tc.status, origin.Status)
 			if tc.status != "available" {
-				assert.Empty(t, h.Providers)
-				assert.Zero(t, lookups, "a malformed repository must not reach the forge")
+				check.Empty(t, h.Providers)
+				check.Zero(t, lookups, "a malformed repository must not reach the forge")
 			} else {
-				assert.Equal(t, 1, lookups)
+				check.Equal(t, 1, lookups)
 			}
 		})
 	}
@@ -409,20 +406,20 @@ func TestGateFixJiraLocalProvider(t *testing.T) {
 		{"No origin", "no_origin", []string{}},
 	} {
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "custom-jira.yaml"), []byte("name: custom-jira\ntype: fullsend-jira\n"), 0o600))
+		must.NoError(t, os.WriteFile(filepath.Join(dir, "custom-jira.yaml"), []byte("name: custom-jira\ntype: fullsend-jira\n"), 0o600))
 		h := &harness.Harness{Providers: []string{"custom-jira"}}
 		origin, _, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, h, &resolve.ResolveResult{},
 			jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo", "PR_NUMBER": "42"}),
 			func() (forge.Client, error) { return fixOriginClient(tc.body), nil }, nil)
-		require.NoError(t, err)
-		assert.Equal(t, tc.status, origin.Status)
-		assert.Equal(t, tc.providers, h.Providers)
+		must.NoError(t, err)
+		check.Equal(t, tc.status, origin.Status)
+		check.Equal(t, tc.providers, h.Providers)
 	}
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "broken.yaml"), []byte("invalid: ["), 0o600))
+	must.NoError(t, os.WriteFile(filepath.Join(dir, "broken.yaml"), []byte("invalid: ["), 0o600))
 	_, _, err := gateFixJiraProvider(context.Background(), "fix", "github", dir, 0, false, &harness.Harness{Providers: []string{"broken"}}, &resolve.ResolveResult{},
 		jiraConn{}, os.Getenv, nil, nil)
-	require.ErrorContains(t, err, "loading fix provider definitions")
+	must.ErrorContains(t, err, "loading fix provider definitions")
 }
 
 func TestGateFixJiraTargetNumber(t *testing.T) {
@@ -439,8 +436,8 @@ func TestGateFixJiraTargetNumber(t *testing.T) {
 			h := &harness.Harness{Providers: []string{"jira"}}
 			origin, _, err := gateFixJiraProvider(context.Background(), "fix", tc.platform, t.TempDir(), tc.number, false, h, &resolve.ResolveResult{},
 				jiraTracking(testJiraSite, ""), jiraEnv(tc.env), func() (forge.Client, error) { return fixOriginClient(fixOriginBody), nil }, nil)
-			require.NoError(t, err)
-			assert.Equal(t, "available", origin.Status)
+			must.NoError(t, err)
+			check.Equal(t, "available", origin.Status)
 		})
 	}
 }
@@ -453,24 +450,24 @@ func TestResolveFixJiraOriginCommand(t *testing.T) {
 		} {
 			t.Run(platform+configText[:7], func(t *testing.T) {
 				dir := t.TempDir()
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(configText), 0o600))
+				must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(configText), 0o600))
 				var out bytes.Buffer
 				lookups := 0
 				cmd := newResolveFixJiraOriginCmd(func(gotPlatform, token, baseURL string) (forge.Client, error) {
 					lookups++
-					assert.Equal(t, platform, gotPlatform)
-					assert.Empty(t, token)
-					assert.Empty(t, baseURL)
+					check.Equal(t, platform, gotPlatform)
+					check.Empty(t, token)
+					check.Empty(t, baseURL)
 					return fixOriginClient(fixOriginBody), nil
 				})
 				cmd.SetOut(&out)
 				cmd.SetArgs([]string{"--repo", "org/repo", "--pr", "42", "--forge", platform, "--fullsend-dir", dir})
-				require.NoError(t, cmd.Execute())
+				must.NoError(t, cmd.Execute())
 				var origin fixJiraOrigin
-				require.NoError(t, json.Unmarshal(out.Bytes(), &origin))
-				assert.Equal(t, "available", origin.Status)
-				assert.Equal(t, 1, lookups)
-				assert.NotContains(t, out.String(), "Description")
+				must.NoError(t, json.Unmarshal(out.Bytes(), &origin))
+				check.Equal(t, "available", origin.Status)
+				check.Equal(t, 1, lookups)
+				check.NotContains(t, out.String(), "Description")
 			})
 		}
 	}
@@ -489,34 +486,34 @@ func TestResolveFixJiraOriginCommandUnavailable(t *testing.T) {
 		cmd.SetArgs(args)
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		assert.Error(t, cmd.Execute())
+		check.Error(t, cmd.Execute())
 	}
 	dir := t.TempDir()
 	for _, data := range []string{"", "bad: ["} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(data), 0o600))
+		must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(data), 0o600))
 		cmd := newResolveFixJiraOriginCmd()
 		var out bytes.Buffer
 		cmd.SetOut(&out)
 		cmd.SetArgs([]string{"--repo", "org/repo", "--pr", "42", "--fullsend-dir", dir})
-		require.NoError(t, cmd.Execute())
-		assert.JSONEq(t, `{"status":"unavailable"}`, out.String())
+		must.NoError(t, cmd.Execute())
+		check.JSONEq(t, `{"status":"unavailable"}`, out.String())
 	}
 }
 
 func TestFixJiraOriginEnvironment(t *testing.T) {
 	origin := readFixJiraOrigin(fixOriginBody)
-	assert.Equal(t, `export FULLSEND_JIRA_ORIGIN='{"status":"available","source":"jira","key":"PROJ-42","url":"https://example.atlassian.net/browse/PROJ-42"}'`, origin.envLine())
-	assert.NotContains(t, origin.envLine(), "Description")
-	assert.True(t, isReservedSandboxKey(envJiraOrigin))
-	assert.True(t, runnerSecretNameRefused(envJiraOrigin))
+	check.Equal(t, `export FULLSEND_JIRA_ORIGIN='{"status":"available","source":"jira","key":"PROJ-42","url":"https://example.atlassian.net/browse/PROJ-42"}'`, origin.envLine())
+	check.NotContains(t, origin.envLine(), "Description")
+	check.True(t, isReservedSandboxKey(envJiraOrigin))
+	check.True(t, runnerSecretNameRefused(envJiraOrigin))
 	// A valid marker uses the same canonical connection on either config path.
 	for _, body := range []string{"tracker:\n  jira:\n    base_url: " + testJiraSite + "\n    project: PROJ\n", "connections:\n  jira:\n    kind: jira\n    base_url: " + testJiraSite + "\n"} {
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o600))
+		must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o600))
 		cfg, err := config.LoadConfig(dir, config.LoadOpts{})
-		require.NoError(t, err)
+		must.NoError(t, err)
 		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, lookupJiraConn(cfg), nil)
-		assert.Equal(t, "available", got.Status, body)
+		check.Equal(t, "available", got.Status, body)
 	}
 }
 
@@ -549,10 +546,10 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 				dir := writeJiraFullsendDir(t, "jira", nil)
 				harnessPath := filepath.Join(dir, "harness", "code.yaml")
 				harnessData, err := os.ReadFile(harnessPath)
-				require.NoError(t, err)
-				require.NoError(t, os.WriteFile(harnessPath, bytes.ReplaceAll(harnessData, []byte("role: test"), []byte("role: coder")), 0o600))
-				require.NoError(t, os.Rename(filepath.Join(dir, "harness", "code.yaml"), filepath.Join(dir, "harness", "fix.yaml")))
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/fix.yaml\nartifacts:\n  content: metadata\n"+testJiraTrackerConfig), 0o600))
+				must.NoError(t, err)
+				must.NoError(t, os.WriteFile(harnessPath, bytes.ReplaceAll(harnessData, []byte("role: test"), []byte("role: coder")), 0o600))
+				must.NoError(t, os.Rename(filepath.Join(dir, "harness", "code.yaml"), filepath.Join(dir, "harness", "fix.yaml")))
+				must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("agents:\n  - harness/fix.yaml\nartifacts:\n  content: metadata\n"+testJiraTrackerConfig), 0o600))
 				log := recordingProvidersStub(t)
 				stagingFile := captureFixJiraStaging(t, log)
 				t.Setenv("GH_TOKEN", "fixture-forge-token")
@@ -562,9 +559,9 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 					resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&output), false, runOverrideFlags{artifactPolicyFile: policyFile}, fixJiraDependencies{
 						newClient: func() (forge.Client, error) {
 							if platform == "gitlab" {
-								assert.Equal(t, "selected-coder-token", os.Getenv("GITLAB_TOKEN"), "lookup must follow role selection")
+								check.Equal(t, "selected-coder-token", os.Getenv("GITLAB_TOKEN"), "lookup must follow role selection")
 							} else {
-								assert.Equal(t, "fixture-forge-token", os.Getenv("GH_TOKEN"))
+								check.Equal(t, "fixture-forge-token", os.Getenv("GH_TOKEN"))
 							}
 							return fixOriginClient(body), nil
 						},
@@ -576,46 +573,46 @@ func TestRunAgentFixJiraProviderGate(t *testing.T) {
 						},
 					})
 				if tc.failure != "" {
-					require.Error(t, err)
+					must.Error(t, err)
 					if tc.failure == "discovery" {
-						assert.Contains(t, err.Error(), "Jira-enabled fix: required Jira connection initialization failed")
-						assert.Zero(t, calls.mints.Load())
+						check.Contains(t, err.Error(), "Jira-enabled fix: required Jira connection initialization failed")
+						check.Zero(t, calls.mints.Load())
 						_, statErr := os.Stat(policyFile)
-						assert.True(t, os.IsNotExist(statErr), "startup failed before the artifact policy was recorded")
+						check.True(t, os.IsNotExist(statErr), "startup failed before the artifact policy was recorded")
 					} else {
-						assert.Contains(t, err.Error(), "fixture mint rejection")
-						assert.Equal(t, int32(1), calls.mints.Load())
+						check.Contains(t, err.Error(), "fixture mint rejection")
+						check.Equal(t, int32(1), calls.mints.Load())
 					}
-					assert.Empty(t, calls.creates)
+					check.Empty(t, calls.creates)
 					return
 				}
 				policy, policyErr := readRunArtifactPolicy(policyFile)
-				require.NoError(t, policyErr)
-				assert.Equal(t, runArtifactPolicy{Version: 1, Content: "metadata", JiraAccess: tc.status == "available"}, policy)
+				must.NoError(t, policyErr)
+				check.Equal(t, runArtifactPolicy{Version: 1, Content: "metadata", JiraAccess: tc.status == "available"}, policy)
 				policyData, policyReadErr := os.ReadFile(policyFile)
-				require.NoError(t, policyReadErr)
-				assert.JSONEq(t, fmt.Sprintf(`{"version":1,"content":"metadata","jira_access":%t}`, tc.status == "available"), string(policyData))
-				require.ErrorContains(t, err, "staging fix Jira origin")
-				require.ErrorContains(t, err, "fixture-origin-staging-stop")
+				must.NoError(t, policyReadErr)
+				check.JSONEq(t, fmt.Sprintf(`{"version":1,"content":"metadata","jira_access":%t}`, tc.status == "available"), string(policyData))
+				must.ErrorContains(t, err, "staging fix Jira origin")
+				must.ErrorContains(t, err, "fixture-origin-staging-stop")
 				staged, stagingErr := os.ReadFile(stagingFile)
-				require.NoError(t, stagingErr, "startup must reach the origin staging command")
+				must.NoError(t, stagingErr, "startup must reach the origin staging command")
 				checkFixJiraStagedOrigin(t, string(staged), tc.status)
 				data, readErr := os.ReadFile(log)
-				require.NoError(t, readErr, output.String()+err.Error())
+				must.NoError(t, readErr, output.String()+err.Error())
 				lines := strings.Split(string(data), "\n")
 				if tc.status == "available" {
-					assert.Equal(t, int32(1), calls.mints.Load(), output.String()+err.Error())
-					require.Len(t, calls.creates, 1)
-					assert.Contains(t, string(data), "--provider jira-")
+					check.Equal(t, int32(1), calls.mints.Load(), output.String()+err.Error())
+					must.Len(t, calls.creates, 1)
+					check.Contains(t, string(data), "--provider jira-")
 				} else {
-					assert.Zero(t, calls.mints.Load(), "an absent/invalid origin must never mint Jira credentials")
-					assert.Empty(t, calls.creates)
+					check.Zero(t, calls.mints.Load(), "an absent/invalid origin must never mint Jira credentials")
+					check.Empty(t, calls.creates)
 					for _, line := range linesWithPrefix(lines, "sandbox create ") {
-						assert.NotContains(t, line, "--provider jira")
+						check.NotContains(t, line, "--provider jira")
 					}
 				}
-				assert.NotContains(t, string(data), testJiraClientSecret)
-				assert.NotContains(t, output.String(), body)
+				check.NotContains(t, string(data), testJiraClientSecret)
+				check.NotContains(t, output.String(), body)
 			})
 		}
 	}
@@ -644,10 +641,10 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 			dir := writeJiraFullsendDir(t, "jira", nil)
 			harnessPath := filepath.Join(dir, "harness", "code.yaml")
 			harnessData, err := os.ReadFile(harnessPath)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(harnessPath, bytes.ReplaceAll(harnessData, []byte("role: test"), []byte("role: coder")), 0o600))
-			require.NoError(t, os.Rename(harnessPath, filepath.Join(dir, "harness", "fix.yaml")))
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"),
+			must.NoError(t, err)
+			must.NoError(t, os.WriteFile(harnessPath, bytes.ReplaceAll(harnessData, []byte("role: test"), []byte("role: coder")), 0o600))
+			must.NoError(t, os.Rename(harnessPath, filepath.Join(dir, "harness", "fix.yaml")))
+			must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"),
 				[]byte("agents:\n  - harness/fix.yaml\n"+testJiraTrackerConfig+"artifacts:\n  content: unsafe\n"), 0o600))
 			log := recordingProvidersStub(t)
 			policyFile := newRunPolicyPath(t)
@@ -659,19 +656,19 @@ func TestRunAgentInvalidArtifactSettingsContinue(t *testing.T) {
 						return "https://api.atlassian.com/ex/jira/" + testJiraCloudID, nil
 					},
 				})
-			require.Error(t, err, "the fake sandbox stops execution after creation")
-			assert.NotContains(t, err.Error(), "artifacts.content", "invalid artifact settings must not stop startup")
+			must.Error(t, err, "the fake sandbox stops execution after creation")
+			check.NotContains(t, err.Error(), "artifacts.content", "invalid artifact settings must not stop startup")
 			_, statErr := os.Stat(log)
-			require.NoError(t, statErr, "startup must reach sandbox creation: "+output.String()+err.Error())
-			assert.Contains(t, output.String(), "recording artifact content")
+			must.NoError(t, statErr, "startup must reach sandbox creation: "+output.String()+err.Error())
+			check.Contains(t, output.String(), "recording artifact content")
 			policy, policyErr := readRunArtifactPolicy(policyFile)
-			require.NoError(t, policyErr)
-			assert.Equal(t, "none", policy.Content)
-			assert.Equal(t, tc.jira, policy.JiraAccess)
+			must.NoError(t, policyErr)
+			check.Equal(t, "none", policy.Content)
+			check.Equal(t, tc.jira, policy.JiraAccess)
 			_, outDir, artifact := prepareFixture(t, "artifacts:\n  content: unsafe\n")
 			_, err = runPrepareArtifacts(outDir, artifact, dir, "", &bytes.Buffer{}, policyFile)
-			require.Error(t, err)
-			assert.Empty(t, preparedFiles(t, artifact), "artifacts stay withheld")
+			must.Error(t, err)
+			check.Empty(t, preparedFiles(t, artifact), "artifacts stay withheld")
 		})
 	}
 }
@@ -689,24 +686,24 @@ func clearFixJiraEnvironment(t *testing.T) {
 
 func TestDerivedFixWithOverriddenPromptRemainsGated(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), []byte("agent: agents/fix.md\nrole: coder\nproviders: [jira]\n"), 0600))
+	must.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), []byte("agent: agents/fix.md\nrole: coder\nproviders: [jira]\n"), 0600))
 	file := filepath.Join(dir, "custom.yaml")
-	require.NoError(t, os.WriteFile(file, []byte("base: base.yaml\nagent: agents/custom.md\nrole: coder\n"), 0600))
+	must.NoError(t, os.WriteFile(file, []byte("base: base.yaml\nagent: agents/custom.md\nrole: coder\n"), 0600))
 	h, _, err := harness.LoadWithBase(context.Background(), file, harness.ComposeOpts{})
-	require.NoError(t, err)
-	require.True(t, isFixAgent("custom", h))
+	must.NoError(t, err)
+	must.True(t, isFixAgent("custom", h))
 	origin, _, err := gateFixJiraProvider(context.Background(), "custom", "forgejo", t.TempDir(), 42, false, h, &resolve.ResolveResult{}, jiraConn{}, jiraEnv(nil), func() (forge.Client, error) { t.Fatal("unsupported forge must not query origin"); return nil, nil }, nil)
-	require.NoError(t, err)
-	require.NotNil(t, origin)
-	assert.Equal(t, "unavailable", origin.Status)
-	assert.Empty(t, h.Providers)
+	must.NoError(t, err)
+	must.NotNil(t, origin)
+	check.Equal(t, "unavailable", origin.Status)
+	check.Empty(t, h.Providers)
 }
 
 // Endpoint validation must run before the parsed URLs are dereferenced.
 func TestFetchFixJiraOriginMalformedConnectionFailsClosed(t *testing.T) {
 	for _, base := range []string{"", "://", "jira.example.com", "https://[broken", "https://example.atlassian.net:%zz"} {
 		got := fetchFixJiraOrigin(context.Background(), fixOriginClient(fixOriginBody), "org/repo", 42, explicitJiraConn(base, ""), nil)
-		assert.Equal(t, "unavailable", got.Status)
+		check.Equal(t, "unavailable", got.Status)
 	}
 }
 
@@ -737,13 +734,13 @@ func TestFetchFixJiraOriginPorts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.ReplaceAll(fixOriginBody, testJiraSite, tc.marker)
 			got := fetchFixJiraOrigin(context.Background(), fixOriginClient(body), "org/repo", 42, explicitJiraConn(tc.base, ""), nil)
-			assert.Equal(t, tc.status, got.Status)
+			check.Equal(t, tc.status, got.Status)
 			if tc.status == "available" {
-				assert.Equal(t, "PROJ-42", got.Key)
-				assert.Equal(t, tc.marker+"/browse/PROJ-42", got.URL)
+				check.Equal(t, "PROJ-42", got.Key)
+				check.Equal(t, tc.marker+"/browse/PROJ-42", got.URL)
 			} else {
-				assert.Empty(t, got.Key)
-				assert.Empty(t, got.URL)
+				check.Empty(t, got.Key)
+				check.Empty(t, got.URL)
 			}
 		})
 	}
@@ -755,7 +752,7 @@ func captureFixJiraStaging(t *testing.T, log string) string {
 	t.Helper()
 	bin := filepath.Dir(log)
 	base := filepath.Join(bin, "openshell-base")
-	require.NoError(t, os.Rename(filepath.Join(bin, "openshell"), base))
+	must.NoError(t, os.Rename(filepath.Join(bin, "openshell"), base))
 	capture := filepath.Join(bin, "origin-command")
 	script := `#!/bin/sh
 case "$1 $2" in
@@ -775,7 +772,7 @@ case "$1 $2" in
 esac
 exec ` + shellQuoteForTest(base) + ` "$@"
 `
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "openshell"), []byte(script), 0o700))
+	must.NoError(t, os.WriteFile(filepath.Join(bin, "openshell"), []byte(script), 0o700))
 	return capture
 }
 
@@ -787,12 +784,12 @@ func checkFixJiraStagedOrigin(t *testing.T, command, status string) {
 	command = strings.ReplaceAll(command, sandbox.SandboxWorkspace+"/.env", file)
 	cmd := exec.Command("sh", "-c", command+"\n. "+shellQuote(file)+"\nprintf '%s' \"$FULLSEND_JIRA_ORIGIN\"")
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
+	must.NoError(t, err, string(out))
 	want := `{"status":"` + status + `"}`
 	if status == "available" {
 		want = `{"status":"available","source":"jira","key":"PROJ-42","url":"https://example.atlassian.net/browse/PROJ-42"}`
 	}
-	assert.JSONEq(t, want, string(out))
+	check.JSONEq(t, want, string(out))
 }
 
 func TestFixJiraOriginReservedNameMigration(t *testing.T) {
@@ -802,10 +799,10 @@ func TestFixJiraOriginReservedNameMigration(t *testing.T) {
 				key: "old-custom-value", "CUSTOM_JIRA_CONTEXT": "kept",
 			}}}
 			diags := reservedSandboxEnvDiagnostics(h)
-			require.Len(t, diags, 1)
-			assert.Equal(t, harness.SeverityWarning, diags[0].Severity)
-			assert.Contains(t, diags[0].Message, key)
-			assert.Equal(t, []string{"export CUSTOM_JIRA_CONTEXT='kept'"}, buildSandboxEnvLines(h))
+			must.Len(t, diags, 1)
+			check.Equal(t, harness.SeverityWarning, diags[0].Severity)
+			check.Contains(t, diags[0].Message, key)
+			check.Equal(t, []string{"export CUSTOM_JIRA_CONTEXT='kept'"}, buildSandboxEnvLines(h))
 		})
 	}
 }
@@ -821,8 +818,8 @@ func TestFixJiraOriginReservedOverrideFailsBeforeScript(t *testing.T) {
 			dir := newHarnessBlockRunDir(t, marker, "    harness:\n      env:\n        "+section+":\n          FULLSEND_JIRA_ORIGIN: old-custom-value\n")
 			var output bytes.Buffer
 			err := runRunnerSecretAgentTo(t, dir, &output)
-			require.ErrorContains(t, err, "harness.env."+section+".FULLSEND_JIRA_ORIGIN: fullsend reserves this name")
-			assert.NoFileExists(t, marker)
+			must.ErrorContains(t, err, "harness.env."+section+".FULLSEND_JIRA_ORIGIN: fullsend reserves this name")
+			check.NoFileExists(t, marker)
 		})
 	}
 }
@@ -833,9 +830,9 @@ func TestClearFixJiraEnvironmentRestoresCallerValues(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			clearFixJiraEnvironment(t)
 			_, present := os.LookupEnv(key)
-			assert.False(t, present)
+			check.False(t, present)
 		})
-		assert.Equal(t, "caller-value", os.Getenv(key), "subtest cleanup must restore the parent environment")
+		check.Equal(t, "caller-value", os.Getenv(key), "subtest cleanup must restore the parent environment")
 	}
 }
 
@@ -849,8 +846,8 @@ func TestResolveFixJiraRepoDiagnostics(t *testing.T) {
 			cmd.SetOut(&bytes.Buffer{})
 			cmd.SetErr(&bytes.Buffer{})
 			cmd.SetArgs([]string{"--repo", tc.repo, "--pr", "42", "--forge", tc.platform})
-			require.EqualError(t, cmd.Execute(), tc.want)
-			assert.Contains(t, cmd.Flags().Lookup("repo").Usage, "nested namespaces supported")
+			must.EqualError(t, cmd.Execute(), tc.want)
+			check.Contains(t, cmd.Flags().Lookup("repo").Usage, "nested namespaces supported")
 		})
 	}
 }

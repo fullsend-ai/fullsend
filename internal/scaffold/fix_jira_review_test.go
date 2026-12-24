@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -21,14 +19,14 @@ func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
 			Steps []actionStep `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
-	require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t), &workflow))
+	must.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t), &workflow))
 	var script string
 	for _, step := range workflow.Jobs["fix"].Steps {
 		if step.Name == "Resolve fix Jira origin" {
 			script = step.Run
 		}
 	}
-	require.NotEmpty(t, script)
+	must.NotEmpty(t, script)
 	for _, tc := range []struct{ name, cli, want string }{
 		{"old CLI", "exit 1", "unavailable"},
 		{"bad JSON", "printf '%s' broken", "unavailable"},
@@ -42,17 +40,17 @@ func TestFixJiraLookupOldCLIAndMalformedOutput(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte("#!/bin/sh\nif [ \"$2\" = --help ]; then exit 0; fi\n"+tc.cli+"\n"), 0o700))
+			must.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte("#!/bin/sh\nif [ \"$2\" = --help ]; then exit 0; fi\n"+tc.cli+"\n"), 0o700))
 			output := filepath.Join(dir, "outputs")
 			cmd := exec.Command("bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+output, "SOURCE_REPO=org/repo", "PR_NUMBER=42")
 			logs, err := cmd.CombinedOutput()
-			require.NoError(t, err, string(logs))
+			must.NoError(t, err, string(logs))
 			data, err := os.ReadFile(output)
-			require.NoError(t, err)
-			assert.Equal(t, "status="+tc.want+"\n", string(data))
+			must.NoError(t, err)
+			check.Equal(t, "status="+tc.want+"\n", string(data))
 			if tc.want == "unavailable" {
-				assert.Contains(t, string(logs), "::warning::")
+				check.Contains(t, string(logs), "::warning::")
 			}
 		})
 	}
@@ -76,7 +74,7 @@ if [ "$1" = -C ]; then
   fi
 fi
 `
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(git), 0o700))
+	must.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(git), 0o700))
 	var paths []string
 	for range 2 {
 		output := filepath.Join(t.TempDir(), "outputs")
@@ -84,35 +82,35 @@ fi
 		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "RUNNER_TEMP="+dir, "GITHUB_OUTPUT="+output,
 			"SOURCE_REF=0123456789012345678901234567890123456789", "GH_TOKEN=fixture-token", "DOWNLOAD_OUTCOME=skipped", "SERVER_URL=https://github.example.com")
 		logs, err := cmd.CombinedOutput()
-		require.NoError(t, err, string(logs))
+		must.NoError(t, err, string(logs))
 		data, err := os.ReadFile(output)
-		require.NoError(t, err)
+		must.NoError(t, err)
 		paths = append(paths, strings.TrimSpace(strings.TrimPrefix(string(data), "source-dir=")))
 	}
-	assert.NotEqual(t, paths[0], paths[1])
-	assert.Contains(t, steps["Build fullsend from source"].Run, `cd "${SOURCE_DIR}"`)
-	assert.Contains(t, steps["Remove fullsend source checkout"].If, "always()")
-	assert.Contains(t, steps["Remove fullsend source checkout"].Run, `rm -rf -- "${SOURCE_DIR}"`)
-	assert.Equal(t, "clone-source", steps["Clone fullsend at ref for source build"].ID)
-	assert.Equal(t, "${{ steps.clone-source.outputs.source-dir }}", steps["Build fullsend from source"].Env["SOURCE_DIR"])
+	check.NotEqual(t, paths[0], paths[1])
+	check.Contains(t, steps["Build fullsend from source"].Run, `cd "${SOURCE_DIR}"`)
+	check.Contains(t, steps["Remove fullsend source checkout"].If, "always()")
+	check.Contains(t, steps["Remove fullsend source checkout"].Run, `rm -rf -- "${SOURCE_DIR}"`)
+	check.Equal(t, "clone-source", steps["Clone fullsend at ref for source build"].ID)
+	check.Equal(t, "${{ steps.clone-source.outputs.source-dir }}", steps["Build fullsend from source"].Env["SOURCE_DIR"])
 }
 
 func TestJiraPrivacyPolicyHandoffOnBothForges(t *testing.T) {
 	steps := loadRootActionSteps(t)
-	assert.Equal(t, "artifact-policy", steps["Allocate run artifact policy"].ID)
+	check.Equal(t, "artifact-policy", steps["Allocate run artifact policy"].ID)
 	for _, name := range []string{"Run fullsend", "Prepare fullsend artifacts", "Remove run artifact policy"} {
-		assert.Equal(t, "${{ steps.artifact-policy.outputs.path }}", steps[name].Env["ARTIFACT_POLICY_FILE"], name)
+		check.Equal(t, "${{ steps.artifact-policy.outputs.path }}", steps[name].Env["ARTIFACT_POLICY_FILE"], name)
 	}
-	assert.Contains(t, steps["Allocate run artifact policy"].Run, `${policy_root%/}/fullsend-artifact-policy.`)
-	assert.Contains(t, steps["Run fullsend"].Run, `--artifact-policy-file "${ARTIFACT_POLICY_FILE}"`)
-	assert.Contains(t, steps["Prepare fullsend artifacts"].Run, `--run-policy-file "${ARTIFACT_POLICY_FILE}"`)
-	assert.Contains(t, steps["Remove run artifact policy"].If, "always()")
+	check.Contains(t, steps["Allocate run artifact policy"].Run, `${policy_root%/}/fullsend-artifact-policy.`)
+	check.Contains(t, steps["Run fullsend"].Run, `--artifact-policy-file "${ARTIFACT_POLICY_FILE}"`)
+	check.Contains(t, steps["Prepare fullsend artifacts"].Run, `--run-policy-file "${ARTIFACT_POLICY_FILE}"`)
+	check.Contains(t, steps["Remove run artifact policy"].If, "always()")
 	raw, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
-	require.NoError(t, err)
+	must.NoError(t, err)
 	script := string(raw)
-	assert.Contains(t, script, `_FS_EXIT_CLEANUP+=("${_FS_ARTIFACT_POLICY_FILE}")`)
-	assert.Contains(t, script, `--artifact-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
-	assert.Contains(t, script, `--run-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
+	check.Contains(t, script, `_FS_EXIT_CLEANUP+=("${_FS_ARTIFACT_POLICY_FILE}")`)
+	check.Contains(t, script, `--artifact-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
+	check.Contains(t, script, `--run-policy-file "${_FS_ARTIFACT_POLICY_FILE}"`)
 }
 
 func TestInstallOnlySkipsSandboxHostAndValidationSetup(t *testing.T) {
@@ -123,17 +121,17 @@ func TestInstallOnlySkipsSandboxHostAndValidationSetup(t *testing.T) {
 		"Install validation dependencies",
 		"Set up Go for target repo pre-commit hooks",
 	} {
-		assert.Contains(t, steps[name].If, guard, "%s must not run for install-only calls", name)
+		check.Contains(t, steps[name].If, guard, "%s must not run for install-only calls", name)
 	}
 	// Every step that consumes the detection result is skipped with it: a
 	// skipped step publishes no outputs, so these conditions are false.
 	for _, name := range []string{"Install Podman", "Configure rootless Podman", "Configure OpenShell gateway", "Install OpenShell CLI"} {
-		assert.Contains(t, steps[name].If, "steps.sandbox-host.outputs.", name)
+		check.Contains(t, steps[name].If, "steps.sandbox-host.outputs.", name)
 	}
 	// Install steps stay unconditional on the agent so install-only calls
 	// still put the CLI on the PATH.
 	for _, name := range []string{"Detect install method", "Print fullsend version"} {
-		assert.NotContains(t, steps[name].If, "__install_only__", name)
+		check.NotContains(t, steps[name].If, "__install_only__", name)
 	}
 }
 
@@ -161,9 +159,9 @@ if [ "$1" = prepare-artifacts ]; then
 fi
 exit 1
 `
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
+	must.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
 	policyFile := filepath.Join(dir, "policy")
-	require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+	must.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
 	outFile := filepath.Join(dir, "outputs")
 	failFlag := "0"
 	if prepareFails {
@@ -174,9 +172,9 @@ exit 1
 		"GITHUB_OUTPUT="+outFile, "GITHUB_WORKSPACE="+dir, "RUNNER_TEMP="+dir, "FULLSEND_DIR="+dir,
 		"ARTIFACT_POLICY_FILE="+policyFile, "HELP="+help, "CALL_LOG="+callLog, "PREPARE_FAILS="+failFlag)
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
+	must.NoError(t, err, string(out))
 	data, err := os.ReadFile(outFile)
-	require.NoError(t, err)
+	must.NoError(t, err)
 	called, _ := os.ReadFile(callLog)
 	return string(data), string(out), string(called)
 }
@@ -202,14 +200,14 @@ func TestPrepareArtifactsStepCLICompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outputs, logs, calls := runPrepareArtifactsStep(t, tc.help, tc.policy, tc.prepareFails)
-			assert.Contains(t, outputs, "level="+tc.level+"\n")
-			assert.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
-			assert.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
+			check.Contains(t, outputs, "level="+tc.level+"\n")
+			check.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
+			check.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
 			if tc.warning == "" {
-				assert.NotContains(t, logs, "::warning::")
+				check.NotContains(t, logs, "::warning::")
 			} else {
-				assert.Contains(t, logs, "::warning::")
-				assert.Contains(t, logs, tc.warning)
+				check.Contains(t, logs, "::warning::")
+				check.Contains(t, logs, tc.warning)
 			}
 		})
 	}
@@ -224,8 +222,8 @@ func runGitLabPrepareArtifactsBlock(t *testing.T, help, policy string, prepareFa
 	script := gitlabPerRepoText(t, gitlabRunAgentJobScriptPath)
 	start := strings.Index(script, "_FS_PREPARE_POLICY_ARGS=()")
 	end := strings.Index(script, "# The EXIT trap removes the event files")
-	require.Greater(t, start, 0)
-	require.Greater(t, end, start)
+	must.Greater(t, start, 0)
+	must.Greater(t, end, start)
 	block := script[start:end]
 
 	dir := t.TempDir()
@@ -247,9 +245,9 @@ if [ "$1" = prepare-artifacts ]; then
 fi
 exit 1
 `
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
+	must.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend"), []byte(fake), 0o700))
 	policyFile := filepath.Join(dir, "policy")
-	require.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
+	must.NoError(t, os.WriteFile(policyFile, []byte(policy), 0o600))
 	failFlag := "0"
 	if prepareFails {
 		failFlag = "1"
@@ -262,7 +260,7 @@ exit 1
 		"HELP="+help, "CALL_LOG="+callLog, "PREPARE_FAILS="+failFlag)
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut
-	require.NoError(t, cmd.Run(), errOut.String())
+	must.NoError(t, cmd.Run(), errOut.String())
 	called, _ := os.ReadFile(callLog)
 	_, statErr := os.Stat(filepath.Join(dir, "fullsend-artifact"))
 	return out.String(), errOut.String(), string(called), statErr == nil
@@ -291,15 +289,15 @@ func TestGitLabPrepareArtifactsCLICompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdout, stderr, calls, kept := runGitLabPrepareArtifactsBlock(t, tc.help, tc.policy, tc.prepareFails)
-			assert.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
-			assert.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
-			assert.Equal(t, tc.wantArtifact, kept, "artifact directory presence")
+			check.Equal(t, tc.wantFlag, strings.Contains(calls, "--run-policy-file"), calls)
+			check.Equal(t, tc.wantCalled, calls != "", "prepare-artifacts invocation: %q", calls)
+			check.Equal(t, tc.wantArtifact, kept, "artifact directory presence")
 			if tc.warning == "" {
-				assert.NotContains(t, stderr, "WARNING")
-				assert.Contains(t, stdout, "Run artifact content level: all")
+				check.NotContains(t, stderr, "WARNING")
+				check.Contains(t, stdout, "Run artifact content level: all")
 			} else {
-				assert.Contains(t, stderr, "WARNING")
-				assert.Contains(t, stderr, tc.warning)
+				check.Contains(t, stderr, "WARNING")
+				check.Contains(t, stderr, tc.warning)
 			}
 		})
 	}
@@ -318,23 +316,23 @@ func TestFixJiraLookupOptionalSetupContract(t *testing.T) {
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
-	require.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t), &workflow))
+	must.NoError(t, yaml.Unmarshal(loadRepoFile(".github/workflows/reusable-dispatch.yml")(t), &workflow))
 	job := workflow.Jobs["fix"]
-	assert.Equal(t, "${{ secrets.FULLSEND_JIRA_TOKEN != '' || (secrets.FULLSEND_JIRA_CLIENT_ID != '' && secrets.FULLSEND_JIRA_CLIENT_SECRET != '') }}", job.Env["FIX_JIRA_CONFIGURED"])
+	check.Equal(t, "${{ secrets.FULLSEND_JIRA_TOKEN != '' || (secrets.FULLSEND_JIRA_CLIENT_ID != '' && secrets.FULLSEND_JIRA_CLIENT_SECRET != '') }}", job.Env["FIX_JIRA_CONFIGURED"])
 	var installerVersion, runVersion string
 	for _, step := range job.Steps {
 		switch step.Name {
 		case "Install Fullsend for Jira origin lookup":
-			assert.Equal(t, "jira-install", step.ID)
-			assert.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true'", step.If)
-			assert.True(t, step.Continue, "optional lookup setup must not abort the fix")
+			check.Equal(t, "jira-install", step.ID)
+			check.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true'", step.If)
+			check.True(t, step.Continue, "optional lookup setup must not abort the fix")
 			installerVersion = step.With["version"]
 		case "Resolve fix Jira origin":
-			assert.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true' && steps.jira-install.outcome == 'success'", step.If)
+			check.Equal(t, "env.FIX_JIRA_CONFIGURED == 'true' && steps.jira-install.outcome == 'success'", step.If)
 		case "Run fix agent":
 			runVersion = step.With["version"]
 		}
 	}
-	require.NotEmpty(t, installerVersion)
-	assert.Equal(t, installerVersion, runVersion, "the real run must reuse the same pinned CLI")
+	must.NotEmpty(t, installerVersion)
+	check.Equal(t, installerVersion, runVersion, "the real run must reuse the same pinned CLI")
 }
