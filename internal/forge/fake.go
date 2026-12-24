@@ -860,6 +860,28 @@ func (f *FakeClient) GetFileContent(_ context.Context, owner, repo, path string)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	return f.getFileContent(owner, repo, path)
+}
+
+func (f *FakeClient) ReadFirstRegularFile(_ context.Context, owner, repo string, paths []string) (string, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.err("ReadFirstRegularFile"); err != nil {
+		return "", nil, err
+	}
+	for _, p := range paths {
+		data, err := f.getFileContent(owner, repo, p)
+		if err == nil {
+			return p, data, nil
+		}
+		if !IsNotFound(err) {
+			return "", nil, fmt.Errorf("reading %s: %w", p, err)
+		}
+	}
+	return "", nil, nil
+}
+
+func (f *FakeClient) getFileContent(owner, repo, path string) ([]byte, error) {
 	key := owner + "/" + repo + "/" + path
 	if f.GetFileContentErrors != nil {
 		if e, ok := f.GetFileContentErrors[key]; ok {

@@ -1834,6 +1834,23 @@ type treeEntryInfo struct {
 // result. When a directory listing along a path is itself truncated, it
 // returns an error rather than treat the path as absent.
 func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA string, paths []string) (map[string]treeEntryInfo, error) {
+	lookup := c.treePathLookup(ctx, owner, repo, rootSHA, false)
+	resolved := make(map[string]treeEntryInfo, len(paths))
+	for _, p := range paths {
+		entry, ok, err := lookup(p)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			resolved[p] = entry
+		}
+	}
+	return resolved, nil
+}
+
+// treePathLookup caches directory listings for lookups in one immutable tree.
+// Regular-file lookups also reject symbolic links along the requested path.
+func (c *LiveClient) treePathLookup(ctx context.Context, owner, repo, rootSHA string, requireRegular bool) func(string) (treeEntryInfo, bool, error) {
 	type dirEntry struct {
 		typ  string
 		sha  string
@@ -1860,6 +1877,9 @@ func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA 
 		if tree.Truncated {
 			return nil, fmt.Errorf("tree listing for %q too large (truncated); cannot diff", "/"+dir)
 		}
+		if tree.Tree == nil {
+			return nil, fmt.Errorf("missing tree listing for %q", "/"+dir)
+		}
 		entries := make(map[string]dirEntry, len(tree.Tree))
 		for _, e := range tree.Tree {
 			entries[e.Path] = dirEntry{typ: e.Type, sha: e.SHA, mode: e.Mode}
@@ -1868,35 +1888,33 @@ func (c *LiveClient) resolveTreePaths(ctx context.Context, owner, repo, rootSHA 
 		return entries, nil
 	}
 
-	resolved := make(map[string]treeEntryInfo, len(paths))
-	for _, p := range paths {
+	return func(p string) (treeEntryInfo, bool, error) {
 		parts := strings.Split(p, "/")
 		dir, sha := "", rootSHA
-		found := true
 		for i, name := range parts[:len(parts)-1] {
 			entries, err := list(dir, sha)
 			if err != nil {
-				return nil, err
+				return treeEntryInfo{}, false, err
 			}
 			e, ok := entries[name]
+			if requireRegular && ok && e.mode == "120000" {
+				return treeEntryInfo{}, false, fmt.Errorf("reading %s: %s is a symbolic link", p, strings.Join(parts[:i+1], "/"))
+			}
 			if !ok || e.typ != "tree" {
-				found = false
-				break
+				return treeEntryInfo{}, false, nil
 			}
 			dir, sha = strings.Join(parts[:i+1], "/"), e.sha
 		}
-		if !found {
-			continue
-		}
 		entries, err := list(dir, sha)
 		if err != nil {
-			return nil, err
+			return treeEntryInfo{}, false, err
 		}
-		if e, ok := entries[parts[len(parts)-1]]; ok {
-			resolved[p] = treeEntryInfo{sha: e.sha, mode: e.mode}
+		e, ok := entries[parts[len(parts)-1]]
+		if requireRegular && ok && (e.typ != "blob" || (e.mode != "100644" && e.mode != "100755") || e.sha == "") {
+			return treeEntryInfo{}, false, fmt.Errorf("reading %s: expected a regular file, got Git type %q, mode %q", p, e.typ, e.mode)
 		}
+		return treeEntryInfo{sha: e.sha, mode: e.mode}, ok, nil
 	}
-	return resolved, nil
 }
 
 // commitFilesTo is the shared implementation for CommitFiles and
@@ -2440,6 +2458,46 @@ func (c *LiveClient) GetFileContent(ctx context.Context, owner, repo, path strin
 		return nil, fmt.Errorf("decode base64 content: %w", err)
 	}
 	return data, nil
+}
+
+// ReadFirstRegularFile resolves candidate paths in order in one default-branch
+// snapshot. The Contents API alone can follow symlinks or omit large bodies.
+func (c *LiveClient) ReadFirstRegularFile(ctx context.Context, owner, repo string, paths []string) (string, []byte, error) {
+	var commits []struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Tree struct {
+				SHA string `json:"sha"`
+			} `json:"tree"`
+		} `json:"commit"`
+	}
+	if err := c.getRepoObjectWithRetry(ctx, "get default branch tip", "decode default branch tip",
+		fmt.Sprintf("/repos/%s/%s/commits?per_page=1", url.PathEscape(owner), url.PathEscape(repo)), &commits); err != nil {
+		return "", nil, err
+	}
+	if len(commits) != 1 || commits[0].SHA == "" || commits[0].Commit.Tree.SHA == "" {
+		return "", nil, fmt.Errorf("default branch tip is missing its commit or tree SHA")
+	}
+	tip := commits[0]
+	lookup := c.treePathLookup(ctx, owner, repo, tip.Commit.Tree.SHA, true)
+	for _, p := range paths {
+		entry, ok, err := lookup(p)
+		if err != nil {
+			return "", nil, err
+		}
+		if !ok {
+			continue
+		}
+		data, err := c.GetRawFileContentAtRef(ctx, owner, repo, p, tip.SHA)
+		if err != nil {
+			return "", nil, fmt.Errorf("reading %s: %w", p, err)
+		}
+		if blobSHA(data) != entry.sha {
+			return "", nil, fmt.Errorf("reading %s: content does not match the Git tree entry", p)
+		}
+		return p, data, nil
+	}
+	return "", nil, nil
 }
 
 // UpdateFileIfMatch writes content through the Contents API with

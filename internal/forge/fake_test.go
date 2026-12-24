@@ -870,8 +870,11 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 			return pack(fc.CreateOrUpdateFile(ctx, "o", "r", "p", "m", []byte("data")))
 		},
 		"GetFileContent": func(fc *FakeClient) []any { return pack(fc.GetFileContent(ctx, "o", "r", "p")) },
-		"DeleteFile":     func(fc *FakeClient) []any { return pack(fc.DeleteFile(ctx, "o", "r", "gone", "m")) },
-		"DeleteFiles":    func(fc *FakeClient) []any { return pack(fc.DeleteFiles(ctx, "o", "r", "m", []string{"gone"})) },
+		"ReadFirstRegularFile": func(fc *FakeClient) []any {
+			return pack(fc.ReadFirstRegularFile(ctx, "o", "r", []string{"p"}))
+		},
+		"DeleteFile":  func(fc *FakeClient) []any { return pack(fc.DeleteFile(ctx, "o", "r", "gone", "m")) },
+		"DeleteFiles": func(fc *FakeClient) []any { return pack(fc.DeleteFiles(ctx, "o", "r", "m", []string{"gone"})) },
 		"UpdateFileIfMatch": func(fc *FakeClient) []any {
 			return pack(fc.UpdateFileIfMatch(ctx, "o", "r", "p", "m", []byte("data"), GitBlobSHA([]byte("content"))))
 		},

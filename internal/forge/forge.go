@@ -1282,6 +1282,12 @@ type Client interface {
 
 	GetFileContent(ctx context.Context, owner, repo, path string) ([]byte, error)
 
+	// ReadFirstRegularFile returns the first existing path on the default branch
+	// and its complete contents at the same commit. A non-regular entry or
+	// an incomplete lookup is an error. An empty path means none exist.
+	// Used for GitHub CODEOWNERS. GitLab returns ErrNotSupported.
+	ReadFirstRegularFile(ctx context.Context, owner, repo string, paths []string) (string, []byte, error)
+
 	// UpdateFileIfMatch writes content to path on the default branch only
 	// if the file's current Git blob SHA equals expectedSHA (GitBlobSHA of
 	// the content the caller read). An empty expectedSHA creates the file

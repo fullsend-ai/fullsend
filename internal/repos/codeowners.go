@@ -248,6 +248,11 @@ func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	// GitHub only loads CODEOWNERS files under 3 MB. Check the final bytes
+	// so adding the managed block cannot leave the repository unprotected.
+	if forgeName == ForgeGitHub && len(merged) >= 3_000_000 {
+		return nil, fmt.Errorf("%s with the managed entries is %d bytes; GitHub requires CODEOWNERS under 3 MB", path, len(merged))
+	}
 	return &codeOwnersFile{
 		Path:     path,
 		Content:  merged,
@@ -260,7 +265,11 @@ func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 // readCodeOwnersFile returns the code owners file the forge uses and its
 // content, or an empty path when the repository has none.
 func readCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string) (string, []byte, error) {
-	for _, p := range codeOwnersLookupOrder(forgeName) {
+	paths := codeOwnersLookupOrder(forgeName)
+	if forgeName == ForgeGitHub {
+		return client.ReadFirstRegularFile(ctx, owner, repo, paths)
+	}
+	for _, p := range paths {
 		content, err := client.GetFileContent(ctx, owner, repo, p)
 		if err == nil {
 			return p, content, nil

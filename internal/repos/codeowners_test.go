@@ -1,8 +1,12 @@
 package repos
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -10,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
@@ -772,4 +777,64 @@ func TestConverge_FreshCodeOwnersPlanningFailsBeforeWrites(t *testing.T) {
 	assert.Contains(t, failed[0].Error.Error(), "planning code owners")
 	assertNoForgeWrites(t, fc)
 	assert.False(t, sc.called, "no scaffold commit may be made")
+}
+
+func TestPlanCodeOwnersFile_PreservesLargeGitHubFile(t *testing.T) {
+	// A valid file between the JSON Contents API's 1 MiB threshold and
+	// GitHub's 3 MB CODEOWNERS limit, with user rules at both ends.
+	want := []byte("/legacy/ @acme/legacy\n" + strings.Repeat("# team ownership policy\n", 50000) + "/docs/ @acme/docs\n")
+	plan := func(body []byte) *codeOwnersFile {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			switch r.URL.Path {
+			case "/repos/acme/app/commits":
+				assert.Equal(t, "1", r.URL.Query().Get("per_page"))
+				fmt.Fprint(w, `[{"sha":"tip","commit":{"tree":{"sha":"root"}}}]`)
+			case "/repos/acme/app/git/trees/root":
+				fmt.Fprintf(w, `{"tree":[{"path":"CODEOWNERS","type":"blob","mode":"100644","sha":%q}]}`, forge.GitBlobSHA(body))
+			case "/repos/acme/app/contents/CODEOWNERS":
+				if r.Header.Get("Accept") == "application/vnd.github.raw" && r.URL.Query().Get("ref") == "tip" {
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = w.Write(body)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"type":"file","size":%d,"encoding":"none","content":""}`, len(body))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		client := github.New("").WithBaseURL(srv.URL)
+		result, err := planCodeOwnersFile(context.Background(), client, "acme", "app", ForgeGitHub, []string{"@acme/admins"}, false)
+		require.NoError(t, err)
+		require.Equal(t, "CODEOWNERS", result.Path)
+		return result
+	}
+	first := plan(want)
+	require.True(t, first.Changed)
+	require.True(t, bytes.HasPrefix(first.Content, want), "all pre-existing rules must survive the install")
+	assert.Contains(t, string(first.Content[len(want):]), "\nrepos.yaml @acme/admins\n")
+	second := plan(first.Content)
+	assert.False(t, second.Changed)
+	assert.True(t, second.HadBlock)
+}
+
+func TestPlanCodeOwnersFile_GitHubSizeLimitIncludesManagedBlock(t *testing.T) {
+	fc := forge.NewFakeClient()
+	plan := func() (*codeOwnersFile, error) {
+		return planCodeOwnersFile(context.Background(), fc, "acme", "app", ForgeGitHub, []string{"@acme/admins"}, false)
+	}
+	empty, err := plan()
+	require.NoError(t, err)
+	key := "acme/app/" + empty.Path
+	// Account for the terminating newline and the blank line before the block.
+	fc.FileContents[key] = append(bytes.Repeat([]byte("#"), 3_000_000-len(empty.Content)-3), '\n')
+	below, err := plan()
+	require.NoError(t, err)
+	require.Len(t, below.Content, 2_999_999)
+	fc.FileContents[key] = append([]byte("#"), fc.FileContents[key]...)
+	tooLarge, err := plan()
+	require.ErrorContains(t, err, "3000000 bytes")
+	assert.Nil(t, tooLarge)
 }

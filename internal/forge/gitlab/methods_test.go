@@ -4003,6 +4003,11 @@ func TestErrNotSupported_FileMethods(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()
 
+	t.Run("ReadFirstRegularFile", func(t *testing.T) {
+		_, _, err := client.ReadFirstRegularFile(ctx, "org", "repo", []string{"CODEOWNERS"})
+		require.ErrorIs(t, err, forge.ErrNotSupported)
+	})
+
 	t.Run("UpdateFileIfMatch", func(t *testing.T) {
 		err := client.UpdateFileIfMatch(ctx, "org", "repo", "f", "m", []byte("x"), "")
 		require.ErrorIs(t, err, forge.ErrNotSupported)
