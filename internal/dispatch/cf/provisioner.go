@@ -129,6 +129,15 @@ type Config struct {
 	// (which use bare workers.dev hostnames).
 	CustomDomain string
 
+	// ReplaceConflictingDNS opts in to deleting the DNS records that
+	// block CustomDomain attachment. When false (the default), the
+	// provisioner never deletes DNS records. When true and Cloudflare
+	// rejects the attachment with its DNS-conflict response (HTTP 409,
+	// code 100117), the provisioner deletes the A, AAAA and CNAME
+	// records named exactly CustomDomain and retries the attachment
+	// once. Requires CustomDomain.
+	ReplaceConflictingDNS bool
+
 	// StatusGitHub holds the GitHub status auth config stamped into
 	// the WASM binary via ldflags (same mechanism as Version/Commit).
 	StatusGitHub StatusGitHubAuth
@@ -250,6 +259,10 @@ type Provisioner struct {
 	cfg      Config
 	wrangler WranglerRunner
 	cfAPI    CloudflareAPIClient
+
+	// replacedDNSRecords holds the DNS records deleted to resolve a
+	// custom-domain DNS conflict during Provision.
+	replacedDNSRecords []DNSRecord
 }
 
 // NewProvisioner creates a new CF Provisioner with defaults applied.
@@ -371,8 +384,8 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 			p.cfg.ZoneID = zoneID
 		}
 
-		if err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain); err != nil {
-			return nil, fmt.Errorf("attaching custom domain: %w", err)
+		if err := p.attachCustomDomain(ctx, cfAPI, zoneID); err != nil {
+			return nil, err
 		}
 
 		// When a custom domain is configured, use it as the mint URL
@@ -383,6 +396,81 @@ func (p *Provisioner) Provision(ctx context.Context) (map[string]string, error) 
 	return map[string]string{
 		"FULLSEND_MINT_URL": url,
 	}, nil
+}
+
+// ReplacedDNSRecords returns the DNS records Provision deleted to
+// resolve a custom-domain DNS conflict. It is empty unless
+// Config.ReplaceConflictingDNS was set and a conflict was resolved.
+func (p *Provisioner) ReplacedDNSRecords() []DNSRecord {
+	return p.replacedDNSRecords
+}
+
+// customDomainBlockingRecordTypes are the DNS record types that occupy
+// a hostname's address and so block a Workers Custom Domain, which
+// creates its own proxied record for the hostname. Other types (TXT,
+// MX, CAA, ...) are never deleted.
+var customDomainBlockingRecordTypes = map[string]bool{
+	"A":     true,
+	"AAAA":  true,
+	"CNAME": true,
+}
+
+// attachCustomDomain attaches CustomDomain to the Worker. When
+// ReplaceConflictingDNS is set and Cloudflare reports a DNS conflict,
+// it deletes the conflicting records and retries the attachment once.
+func (p *Provisioner) attachCustomDomain(ctx context.Context, cfAPI CloudflareAPIClient, zoneID string) error {
+	err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain)
+	if err == nil {
+		return nil
+	}
+	if !p.cfg.ReplaceConflictingDNS || !IsCustomDomainDNSConflict(err) {
+		return fmt.Errorf("attaching custom domain: %w", err)
+	}
+
+	if replaceErr := p.replaceConflictingDNSRecords(ctx, cfAPI, zoneID); replaceErr != nil {
+		return fmt.Errorf("attaching custom domain: %w; replacing conflicting DNS records failed: %w", err, replaceErr)
+	}
+
+	if err := cfAPI.AttachCustomDomain(ctx, p.cfg.AccountID, p.cfg.WorkerName, zoneID, p.cfg.CustomDomain); err != nil {
+		return fmt.Errorf("attaching custom domain after replacing conflicting DNS records: %w", err)
+	}
+	return nil
+}
+
+// replaceConflictingDNSRecords deletes the A, AAAA and CNAME records
+// named exactly CustomDomain. It deletes nothing and returns an error
+// when the state is not the expected one: the lookup fails, a
+// candidate record has no ID, or no blocking record exists (so the
+// reported conflict has a cause this code does not handle).
+func (p *Provisioner) replaceConflictingDNSRecords(ctx context.Context, cfAPI CloudflareAPIClient, zoneID string) error {
+	hostname := p.cfg.CustomDomain
+	p.replacedDNSRecords = nil
+	records, err := cfAPI.ListDNSRecords(ctx, zoneID, hostname)
+	if err != nil {
+		return err
+	}
+
+	var conflicting []DNSRecord
+	for _, r := range records {
+		if !sameHostname(r.Name, hostname) || !customDomainBlockingRecordTypes[strings.ToUpper(r.Type)] {
+			continue
+		}
+		if r.ID == "" {
+			return fmt.Errorf("%s record for %s has no ID; refusing to delete DNS records", r.Type, hostname)
+		}
+		conflicting = append(conflicting, r)
+	}
+	if len(conflicting) == 0 {
+		return fmt.Errorf("no A, AAAA or CNAME record named %s found; refusing to delete DNS records for an unrecognized conflict", hostname)
+	}
+
+	for _, r := range conflicting {
+		if err := cfAPI.DeleteDNSRecord(ctx, zoneID, r.ID); err != nil {
+			return fmt.Errorf("deleting %s record for %s (%d of %d records deleted): %w", r.Type, hostname, len(p.replacedDNSRecords), len(conflicting), err)
+		}
+		p.replacedDNSRecords = append(p.replacedDNSRecords, r)
+	}
+	return nil
 }
 
 // StoreAgentPEM stores a role's PEM key as a Cloudflare Worker secret
@@ -497,6 +585,10 @@ func (p *Provisioner) validate() error {
 	// alone has no effect and likely indicates a config error.
 	if p.cfg.ZoneID != "" && p.cfg.CustomDomain == "" {
 		return fmt.Errorf("CustomDomain is required when ZoneID is set")
+	}
+	// ReplaceConflictingDNS only acts on a custom-domain attachment.
+	if p.cfg.ReplaceConflictingDNS && p.cfg.CustomDomain == "" {
+		return fmt.Errorf("CustomDomain is required when ReplaceConflictingDNS is set")
 	}
 	// Validate custom domain hostname syntax when provided.
 	if p.cfg.CustomDomain != "" && !ValidateHostname(p.cfg.CustomDomain) {

@@ -1348,6 +1348,10 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Archived      bool      `json:"archived"`
 		Fork          bool      `json:"fork"`
 		CreatedAt     time.Time `json:"created_at"`
+
+		Parent struct {
+			FullName string `json:"full_name"`
+		} `json:"parent"`
 	}
 	if err := decodeJSON(resp, &r); err != nil {
 		return nil, fmt.Errorf("decode repo: %w", err)
@@ -1364,6 +1368,8 @@ func (c *LiveClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Re
 		Archived:      r.Archived,
 		Fork:          r.Fork,
 		CreatedAt:     r.CreatedAt,
+
+		ParentFullName: r.Parent.FullName,
 	}, nil
 }
 
@@ -3514,7 +3520,7 @@ func (c *LiveClient) GetRepoSecretProtection(ctx context.Context, owner, repo, n
 		return forge.SecretProtection{}, nil
 	}
 	if err != nil {
-		return forge.SecretProtection{}, err
+		return forge.SecretProtection{}, secretReadError(err)
 	}
 	var metadata struct {
 		CreatedAt time.Time `json:"created_at"`
@@ -3590,7 +3596,7 @@ func (c *LiveClient) RepoVariableExists(ctx context.Context, owner, repo, name s
 func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name string) (string, bool, error) {
 	resp, err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/variables/%s", owner, repo, name), nil)
 	if err != nil {
-		return "", false, fmt.Errorf("get variable %s: %w", name, err)
+		return "", false, fmt.Errorf("get variable %s: %w", name, wrapForbidden(err))
 	}
 	defer resp.Body.Close()
 
@@ -3598,7 +3604,7 @@ func (c *LiveClient) GetRepoVariable(ctx context.Context, owner, repo, name stri
 		return "", false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", false, &APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"}
+		return "", false, wrapForbidden(&APIError{StatusCode: resp.StatusCode, Message: "unexpected status getting variable"})
 	}
 
 	var result struct {
@@ -6112,6 +6118,25 @@ func (c *LiveClient) ListOrgVariables(ctx context.Context, org string) ([]forge.
 	return all, nil
 }
 
+// isPersonalRepo confirms the owner before treating an unsupported
+// organization endpoint as an empty set of inherited credentials.
+func (c *LiveClient) isPersonalRepo(ctx context.Context, owner, repo string) (bool, error) {
+	resp, err := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
+	if err != nil {
+		return false, err
+	}
+	var metadata struct {
+		Owner struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"owner"`
+	}
+	if err := decodeJSON(resp, &metadata); err != nil {
+		return false, err
+	}
+	return metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner), nil
+}
+
 // ListInheritedRepoVariables lists the organization variables available to
 // a repository, honoring each variable's repository visibility (paginated).
 func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo string) ([]forge.OrgVariable, error) {
@@ -6127,19 +6152,10 @@ func (c *LiveClient) ListInheritedRepoVariables(ctx context.Context, owner, repo
 				// inherit organization variables. Verify ownership before
 				// treating this as empty: an organization error must not hide
 				// inherited credentials from the caller's safety checks.
-				var metadata struct {
-					Owner struct {
-						Login string `json:"login"`
-						Type  string `json:"type"`
-					} `json:"owner"`
-				}
-				ownerResp, ownerErr := c.get(ctx, fmt.Sprintf("/repos/%s/%s", owner, repo))
-				if ownerErr == nil {
-					ownerErr = decodeJSON(ownerResp, &metadata)
-				}
+				personal, ownerErr := c.isPersonalRepo(ctx, owner, repo)
 				if ownerErr != nil {
 					err = errors.Join(err, fmt.Errorf("verify repository owner: %w", ownerErr))
-				} else if metadata.Owner.Type == "User" && strings.EqualFold(metadata.Owner.Login, owner) {
+				} else if personal {
 					return nil, nil
 				}
 			}

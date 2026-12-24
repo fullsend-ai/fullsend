@@ -36,7 +36,10 @@ managing fullsend across many repositories and organizations.`,
 	}
 	cmd.PersistentFlags().String("gitlab-token", "", "GitLab personal or project access token (overrides GITLAB_TOKEN env var)")
 	cmd.PersistentFlags().Bool(reposVerboseFlag, false, "show the underlying API error text (HTTP status and server message, with credentials redacted) instead of withholding it, and log each GitLab API request (method, path, status) to stderr")
-	cmd.AddCommand(newReposInstallCmd())
+	install := newReposInstallCmd()
+	cmd.AddCommand(install)
+	// The parent token is visible to Cobra only after attaching install.
+	install.MarkFlagsMutuallyExclusive("scaffold-only", "gitlab-token")
 	cmd.AddCommand(newReposUninstallCmd())
 	cmd.AddCommand(newReposStatusCmd())
 	cmd.AddCommand(newReposSetCmd())
@@ -414,6 +417,8 @@ func printStatusTable(cmd *cobra.Command, result *repos.StatusResult) {
 // controls are command-line inputs (#8219).
 type reposInstallConfig struct {
 	// Core flags
+	scaffoldOnly        bool
+	scaffoldFork        string
 	manifest            string
 	dryRun              bool
 	repoFilter          []string
@@ -530,6 +535,12 @@ disabled GitLab pipeline schedules (reported as drift; reactivated only when
 --reactivate-schedules is passed), declared configuration-preset drift
 against .fullsend/config.base.yaml, managed .fullsend/config.yaml drift,
 and upgrades scaffold refs to match the manifest.
+
+For an existing GitHub installation, --scaffold-only proposes the target
+release's workflow files from a fork. It leaves repos.yaml, configuration,
+variables and secrets alone. Use --scaffold-fork owner/repo to select an
+existing fork, including one owned by an organization. After merging, ask
+an administrator to run 'fullsend repos status'.
 
 Positional arguments select repositories already declared in repos.yaml:
 exact entry names, repositories covered by a glob entry (e.g. "acme/api"
@@ -655,6 +666,9 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
   fullsend repos install --changed-from /tmp/repos.before.yaml`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("scaffold-fork") && (!opts.scaffoldOnly || opts.scaffoldFork == "") {
+				return fmt.Errorf("--scaffold-fork requires --scaffold-only and an existing owner/repo")
+			}
 			if cmd.Flags().Changed("changed-from") && opts.changedFrom == "" {
 				return fmt.Errorf("--changed-from requires a path to an older repos.yaml; an empty value would select every declared repository")
 			}
@@ -670,6 +684,8 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 		},
 	}
 	cmd.SetFlagErrorFunc(removedReposInstallFlagError)
+	cmd.Flags().BoolVar(&opts.scaffoldOnly, "scaffold-only", false, "propose workflow upgrades for existing GitHub installs from a fork without changing settings or credentials")
+	cmd.Flags().StringVar(&opts.scaffoldFork, "scaffold-fork", "", "existing GitHub fork (owner/repo) for one --scaffold-only upgrade")
 
 	cmd.Flags().StringVarP(&opts.manifest, "manifest", "f", "repos.yaml", "path or URL to repos.yaml manifest")
 	cmd.Flags().StringVar(&opts.changedFrom, "changed-from", "", "path to an older version of repos.yaml; select only the repositories whose resolved configuration differs from it, or that it does not declare (intersected with any positional repositories)")
@@ -695,6 +711,15 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().BoolVar(&opts.rotateGitLabTriggerAccount, "rotate-gitlab-trigger-account", false, "replace the GitLab trigger-only service account's deploy key, protected-branch push entry, and trigger token (FULLSEND_GITLAB_TRIGGER_ACCOUNT_TOKEN); requires a ready trigger account, otherwise install finishes it instead")
 	cmd.Flags().StringVar(&opts.fullsendBinary, "fullsend-binary", "", "path to a Linux fullsend binary to upload for repos whose repos.yaml settings resolve vendor: true (default: auto-resolve)")
 	cmd.Flags().StringVar(&opts.fullsendSource, "fullsend-source", "", "fullsend source checkout for vendored content and cross-compile, for repos whose repos.yaml settings resolve vendor: true (default: auto-detect or GitHub fetch)")
+
+	for _, flag := range []string{
+		"direct", "reactivate-schedules", "vertex-project", "vertex-wif-provider", "openai-api-key",
+		"jira-token", "jira-email", "jira-client-id", "jira-client-secret", "rotate-trace-signing-key",
+		"gitlab-role-registry", "gitlab-role-token", "rotate-gitlab-roles", "rotate-gitlab-role",
+		"rotate-gitlab-trigger-token", "rotate-gitlab-trigger-account", "fullsend-binary", "fullsend-source",
+	} {
+		cmd.MarkFlagsMutuallyExclusive("scaffold-only", flag)
+	}
 
 	return cmd
 }
@@ -854,6 +879,17 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		if err != nil {
 			return err
 		}
+	}
+	// Branch before *any* install side effect, including containment,
+	// trace-key provisioning, managed defaults and manifest writeback.
+	if opts.scaffoldOnly {
+		if changedErr != nil {
+			return changedErr
+		}
+		if len(sel.Targets) > 0 {
+			return fmt.Errorf("--scaffold-only supports existing GitHub installations only")
+		}
+		return runScaffoldOnly(ctx, opts, manifest, clients, printer, report)
 	}
 	installForgejo := func() error {
 		if len(sel.Targets) == 0 {
@@ -1112,15 +1148,17 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// install) in each repo's manifest entry before the overlay is rendered
 	// (#8218). A manifest that cannot be written fails here, before any
 	// forge write, with the exact edit.
-	writtenBack, wbErr := repos.EnsureManagedConfigDefaults(ctx, repos.ManagedConfigWritebackConfig{
-		Manifest:     manifest,
-		ManifestPath: opts.manifest,
-		DryRun:       true,
-		Deferred:     !opts.dryRun,
-		RepoFilter:   opts.repoFilter,
-		ExcludeRepos: skipped,
-		RecordEdit:   recordEdit,
-	}, preflightClients, func(repo, _, msg string) {
+	writeback := repos.ManagedConfigWritebackConfig{
+		Manifest:          manifest,
+		ManifestPath:      opts.manifest,
+		DryRun:            true,
+		Deferred:          !opts.dryRun,
+		RepoFilter:        opts.repoFilter,
+		ExcludeRepos:      skipped,
+		RecordEdit:        recordEdit,
+		OpenAIKeySupplied: opts.openAIAPIKey != "",
+	}
+	writtenBack, wbErr := repos.EnsureManagedConfigDefaults(ctx, writeback, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
 	if wbErr != nil {
@@ -1146,7 +1184,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// Compare the proposed layered configuration (manifest edits and declared
 	// presets) with each repository's installed layers before anything is
 	// persisted or written to the forge.
-	if err := repos.PreflightProposedManagedSafety(ctx, manifest, preflightClients, opts.repoFilter, skipped); err != nil {
+	if err := repos.PreflightProposedManagedSafety(ctx, writeback, preflightClients); err != nil {
 		return fmt.Errorf("configuration safety preflight: %w", err)
 	}
 	// Resolve the effective infrastructure and reconcile the Vertex inputs
@@ -1273,7 +1311,11 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 			if !ok {
 				return fmt.Errorf("signoff is enabled for %s/%s but no %s user identity was resolved", owner, repo, rc.Forge)
 			}
-			meta.CommitMsg += "\n\n" + trailer
+			// An empty trailer means the forge runs under a GitHub App
+			// installation token, which has no identity to sign off as.
+			if trailer != "" {
+				meta.CommitMsg += "\n\n" + trailer
+			}
 		}
 		if report == nil {
 			_, commitErr := layers.CommitScaffoldFiles(ctx, fc.Client, printer, owner, repo,
@@ -2201,6 +2243,15 @@ func checkAllForgeScopes(ctx context.Context, clients repos.ForgeClientFactory, 
 // user's identity is resolved once per forge and a missing or incomplete
 // identity is an error. In a dry run the trailer that would be added is
 // reported for each forge.
+//
+// The one exception is a GitHub App installation token, which cannot read
+// /user and so has no identity to sign off as. The DCO GitHub App
+// (https://github.com/apps/dco) exempts bot-authored commits, so the forge
+// maps to an empty trailer and a notice is printed instead of failing the
+// install. A repository that enforces DCO with another check or a ruleset
+// may still require a Signed-off-by trailer on these commits. User tokens
+// whose profile has no name or email, and lookup failures other than "not
+// found", still fail.
 func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFactory, printer *ui.Printer,
 	manifest *repos.Manifest, filter, skip []string, dryRun bool) (map[string]string, error) {
 	forges, err := manifest.SignoffForgesFor(filter, skip)
@@ -2220,7 +2271,23 @@ func resolveRepoSignOffTrailers(ctx context.Context, clients repos.ForgeClientFa
 		}
 		trailer, err := resolveSignOffTrailer(ctx, fc.Client, "signoff", label)
 		if err != nil {
-			return nil, err
+			if forgeName != repos.ForgeGitHub || !errors.Is(err, forge.ErrNotFound) {
+				return nil, err
+			}
+			isInstallation, instErr := fc.Client.IsInstallationToken(ctx)
+			if instErr != nil {
+				return nil, fmt.Errorf("%w (detecting installation token: %v)", err, instErr)
+			}
+			if !isInstallation {
+				return nil, err
+			}
+			trailers[forgeName] = ""
+			verb := "Skipping"
+			if dryRun {
+				verb = "Would skip"
+			}
+			printer.StepWarn(fmt.Sprintf("%s Signed-off-by trailer on %s scaffold commits: a GitHub App installation token has no user identity to sign off as. The DCO GitHub App exempts bot-authored commits, but a repository that enforces DCO with another check or a ruleset may still require a Signed-off-by trailer", verb, label))
+			continue
 		}
 		trailers[forgeName] = trailer
 		if dryRun {

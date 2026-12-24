@@ -619,6 +619,8 @@ type Repository struct {
 	Private       bool
 	Archived      bool
 	Fork          bool
+	// ParentFullName is the immediate upstream owner/repo for a GitHub fork returned by GetRepo.
+	ParentFullName string
 	// Visibility is the forge's own visibility level. GitLab reports
 	// "private", "internal" or "public", and its adapter sets Private for
 	// internal projects too, so a caller that needs members-only access must
@@ -1502,6 +1504,11 @@ type Client interface {
 	// DeleteRepoVariable removes only the wildcard definition on GitLab,
 	// preserving same-named variables in named environments.
 	DeleteRepoVariable(ctx context.Context, owner, repo, name string) error
+
+	// InheritedRepoSecretExists reports whether workflows can use a named
+	// organization secret shared with this repository. RepoSecretExists
+	// and GetRepoSecretProtection only inspect repository-owned secrets.
+	InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error)
 
 	// Org-level secrets (cleanup of legacy dispatch tokens)
 	OrgSecretExists(ctx context.Context, org, name string) (bool, error)
