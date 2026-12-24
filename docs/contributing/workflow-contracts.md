@@ -68,3 +68,30 @@ raw diagnostics.
 The publisher updates its own comment with the calling repository's
 `GITHUB_TOKEN` and needs only `pull-requests: write`. It runs only when
 called. Installing fullsend does not yet add a caller for it.
+
+## Shared repos caller
+
+Use `scaffold.ReposCallerPath` (`.github/workflows/fullsend-repos.yml`)
+for the bootstrap PR, upgrades, the managed CODEOWNERS entry and the
+mint's caller check. `RenderReposCaller` takes the reviewed upstream
+commit SHA and the workflow paths from that same commit. It refuses
+to render until the plan, preview publisher, apply and drift workflows
+are all present. The installer does not yet emit this file.
+
+| Event | Route | Access |
+| --- | --- | --- |
+| Same-repository PR changing the root `repos.yaml` | Preview | Installer read, separate PR comment |
+| Default-branch push changing the root `repos.yaml` | Apply | Installer write after verification |
+| Daily schedule at 05:23 UTC | Drift | Installer read, separate issue publisher |
+
+The upstream plan workflow reads the regular `repos.yaml` blob at the
+PR head. It does not check out PR code or load files from the PR alongside
+the manifest. A manifest that needs a local preset can therefore fail
+the preview. The job builds the CLI and loads the actions from the same
+upstream commit. Only the preview step receives the installer read token.
+The publisher receives a filtered report and an access status.
+
+The caller's event filters select jobs. Before requesting a write token,
+the reusable apply workflow must independently verify the manifest change
+using the push event. The mint must check the exact caller path, trigger,
+repository and workflow revisions. A scheduled run cannot select apply.

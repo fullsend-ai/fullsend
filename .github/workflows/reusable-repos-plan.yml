@@ -1,0 +1,124 @@
+# Called by the preview route in fullsend-repos.yml. No inputs or secrets.
+# The read job needs FULLSEND_MINT_URL. Only the comment job can write.
+name: Plan fullsend repository changes
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  plan:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      changed: ${{ steps.manifest.outputs.changed }}
+      report: ${{ steps.preview.outputs.report }}
+      installer_access: ${{ steps.installer.outputs.token != '' && 'available' || 'unknown' }}
+    steps:
+      # A custom caller can omit the path filter. Confirm the change before
+      # requesting credentials. Never check out or run code from the PR.
+      - name: Read the root manifest at this PR head
+        id: manifest
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        with:
+          script: |
+            if (process.env.WORKFLOW_REPO !== 'fullsend-ai/fullsend' ||
+                !/^[a-f0-9]{40}$/.test(process.env.WORKFLOW_SHA || '')) {
+              return core.setFailed('Expected the upstream Fullsend planning workflow.');
+            }
+            const pr = context.payload.pull_request;
+            const opts = {...context.repo, pull_number: pr.number};
+            const {data: current} = await github.rest.pulls.get(opts);
+            if (current.state !== 'open' || current.head.sha !== pr.head.sha ||
+                current.head.repo?.full_name !== pr.head.repo.full_name) return;
+            const files = await github.paginate(github.rest.pulls.listFiles, {...opts, per_page: 100});
+            if (!files.some(f => f.filename === 'repos.yaml' || f.previous_filename === 'repos.yaml')) return;
+            core.setOutput('changed', 'true');
+
+            const {data: commit} = await github.rest.git.getCommit({...context.repo, commit_sha: pr.head.sha});
+            const {data: tree} = await github.rest.git.getTree({...context.repo, tree_sha: commit.tree.sha});
+            const file = tree.tree.find(entry => entry.path === 'repos.yaml');
+            if (tree.truncated || file?.type !== 'blob' || !['100644', '100755'].includes(file.mode)) {
+              return core.setFailed('Expected a regular repos.yaml at the repository root.');
+            }
+            const {data: blob} = await github.rest.git.getBlob({...context.repo, file_sha: file.sha});
+            if (blob.encoding !== 'base64') return core.setFailed('Could not read repos.yaml.');
+            require('node:fs').writeFileSync('repos.yaml', Buffer.from(blob.content, 'base64'), {flag: 'wx'});
+
+      - name: Check out the trusted workflow source
+        if: steps.manifest.outputs.changed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fullsend-ai/fullsend
+          ref: ${{ job.workflow_sha }}
+          path: fullsend
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: steps.manifest.outputs.changed == 'true'
+        with:
+          go-version-file: fullsend/go.mod
+          cache: false
+
+      - name: Build the planner at the reviewed commit
+        if: steps.manifest.outputs.changed == 'true'
+        working-directory: fullsend
+        shell: bash
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+          # A branch build without an exact release tag reports an unknown
+          # CLI version. Never infer a version from the proposed manifest.
+          pkg=github.com/fullsend-ai/fullsend/internal
+          flags="-X $pkg/cli.upstreamRefOverride=$WORKFLOW_SHA"
+          tag=$(git tag --points-at HEAD --list 'v*' | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' || true)
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            flags="-X $pkg/buildinfo.version=$tag -X $pkg/buildinfo.commitSHA=$WORKFLOW_SHA"
+          fi
+          mkdir -p "$RUNNER_TEMP/plan-bin"
+          go build -mod=readonly -ldflags "$flags" -o "$RUNNER_TEMP/plan-bin/fullsend" ./cmd/fullsend
+          echo "$RUNNER_TEMP/plan-bin" >> "$GITHUB_PATH"
+
+      - name: Request read access for this repository
+        if: steps.manifest.outputs.changed == 'true'
+        id: installer
+        uses: ./fullsend/.github/actions/mint-token
+        with:
+          role: installer
+          level: read
+          repos: ${{ github.event.repository.name }}
+          mint_url: ${{ vars.FULLSEND_MINT_URL }}
+
+      - name: Preview the proposed manifest
+        if: steps.manifest.outputs.changed == 'true'
+        id: preview
+        uses: ./fullsend/.github/actions/repos-preview
+        env:
+          GH_TOKEN: ${{ steps.installer.outputs.token }}
+
+  # Preserve a failed dry run's prerequisite report. This job has neither the
+  # installer's token nor permission to request one.
+  publish:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.changed == 'true' }}
+    permissions:
+      pull-requests: write
+    uses: ./.github/workflows/reusable-repos-preview.yml
+    with:
+      report: ${{ needs.plan.outputs.report }}
+      installer_access: ${{ needs.plan.outputs.installer_access || 'unknown' }}

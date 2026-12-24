@@ -1,0 +1,36 @@
+package scaffold
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+)
+
+// ReposCallerPath is shared by the bootstrap PR, upgrades, CODEOWNERS and the
+// mint's caller policy. The caller is separate from the agent dispatch shim.
+const ReposCallerPath = ".github/workflows/fullsend-repos.yml"
+
+// RenderReposCaller builds the same caller for repos init and repos install.
+// workflowPaths must be the repository-relative paths at the reviewed Fullsend
+// commit, not files from the adopting repository. GitHub resolves called
+// workflows even on skipped routes. Never emit a partially usable caller.
+func RenderReposCaller(commitSHA string, workflowPaths []string) (InstallFile, error) {
+	if !validCommitSHA.MatchString(commitSHA) {
+		return InstallFile{}, fmt.Errorf("the repos caller requires a full lowercase commit SHA")
+	}
+	for _, name := range []string{"plan", "preview", "apply", "drift"} {
+		path := ".github/workflows/reusable-repos-" + name + ".yml"
+		if !slices.Contains(workflowPaths, path) {
+			return InstallFile{}, fmt.Errorf("cannot render the repos caller: missing %s at %s", path, commitSHA)
+		}
+	}
+	raw, err := FullsendRepoFile("templates/repos-per-repo.yaml")
+	if err != nil {
+		return InstallFile{}, fmt.Errorf("loading repos caller template: %w", err)
+	}
+	return InstallFile{
+		Path:    ReposCallerPath,
+		Content: bytes.ReplaceAll(raw, []byte("__FULLSEND_AI_REF__"), []byte(commitSHA)),
+		Mode:    "100644",
+	}, nil
+}

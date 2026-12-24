@@ -1,0 +1,49 @@
+# fullsend-component: repos
+# Managed by fullsend. The same caller is used for bootstrap and upgrades.
+# Keep the three routes separate. The mint also verifies the caller and event.
+name: Fullsend repository configuration
+
+on:
+  pull_request:
+    paths: [repos.yaml]
+  push:
+    branches: ['**']
+    paths: [repos.yaml]
+  schedule:
+    - cron: '23 5 * * *'
+
+permissions: {}
+
+jobs:
+  preview:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-repos-plan.yml@__FULLSEND_AI_REF__
+
+  apply:
+    if: >-
+      github.event_name == 'push' &&
+      github.event.deleted == false &&
+      github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      id-token: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-repos-apply.yml@__FULLSEND_AI_REF__
+
+  drift:
+    if: >-
+      github.event_name == 'schedule' &&
+      github.event.repository.fork == false &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml@__FULLSEND_AI_REF__
