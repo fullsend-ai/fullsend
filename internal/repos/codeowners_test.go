@@ -138,6 +138,7 @@ func TestMergeCodeOwnersBlock(t *testing.T) {
 		{name: "end only", existing: codeOwnersBlockEnd + "\n", wantErr: "incomplete"},
 		{name: "end before begin", existing: codeOwnersBlockEnd + "\n" + codeOwnersBlockBegin + "\n", wantErr: "incomplete"},
 		{name: "two blocks", existing: oldBlock + oldBlock, wantErr: "more than one"},
+		{name: "extra END after user rules", existing: oldBlock + "/docs/ @docs\n" + codeOwnersBlockEnd + "\n", wantErr: "extra fullsend END marker"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -761,11 +762,22 @@ func TestConverge_CodeOwnersPlanningFailsBeforeCredentialWrites(t *testing.T) {
 // On a fresh install too, a code owners file install cannot update stops
 // the repository before its first write.
 func TestConverge_FreshCodeOwnersPlanningFailsBeforeWrites(t *testing.T) {
+	t.Run("missing BEGIN", func(t *testing.T) {
+		assertFreshCodeOwnersRefusal(t, codeOwnersBlockEnd+"\n", "incomplete fullsend managed block")
+	})
+	t.Run("extra END", func(t *testing.T) {
+		block := renderCodeOwnersBlock(ForgeGitHub, []string{"repos.yaml"}, []string{"@acme/admins"})
+		assertFreshCodeOwnersRefusal(t, block+codeOwnersBlockEnd+"\n", "extra fullsend END marker")
+	})
+}
+
+func assertFreshCodeOwnersRefusal(t *testing.T, existing, wantProblem string) {
+	t.Helper()
 	fc := newFakeClientForBatch("acme/api")
 	fc.Secrets["acme/api/"+forge.SecretGCPProjectID] = true
 	fc.Secrets["acme/api/"+forge.SecretGCPWIFProvider] = true
 	fc.VariableValues["acme/api/"+forge.VarGCPRegion] = "us-central1"
-	fc.FileContents["acme/api/.github/CODEOWNERS"] = []byte(codeOwnersBlockEnd + "\n")
+	fc.FileContents["acme/api/.github/CODEOWNERS"] = []byte(existing)
 	m := newConvergeManifest("acme/api")
 	m.GitHub.Repos[0].CodeOwners = []string{"@acme/admins"}
 	cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
@@ -780,8 +792,8 @@ func TestConverge_FreshCodeOwnersPlanningFailsBeforeWrites(t *testing.T) {
 	require.NoError(t, err)
 	failed := result.Failed()
 	require.Len(t, failed, 1)
-	require.Error(t, failed[0].Error)
-	assert.Contains(t, failed[0].Error.Error(), "planning code owners")
+	require.ErrorContains(t, failed[0].Error, "planning code owners")
+	assert.ErrorContains(t, failed[0].Error, wantProblem)
 	assertNoForgeWrites(t, fc)
 	assert.False(t, sc.called, "no scaffold commit may be made")
 }

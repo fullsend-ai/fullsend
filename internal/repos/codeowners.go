@@ -179,6 +179,9 @@ func mergeCodeOwnersBlock(existing []byte, block, forgeName string) ([]byte, err
 			return nil, errors.New("the code owners file has more than one fullsend managed block; remove all but one and run repos install again")
 		}
 		after := text[end+len(codeOwnersBlockEnd):]
+		if strings.Contains(after, codeOwnersBlockEnd) {
+			return nil, errors.New("the code owners file has an extra fullsend END marker. Keep one END line and run repos install again")
+		}
 		after = strings.TrimPrefix(after, "\n")
 		prefix := text[:begin]
 		if forgeName == ForgeGitLab {
