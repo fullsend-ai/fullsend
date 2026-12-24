@@ -259,6 +259,10 @@ func protectedRuleset() forge.BranchRuleset {
 
 func TestCheckManifestProtection(t *testing.T) {
 	owners := []string{"@alice"}
+	unknownBypass := protectedRuleset()
+	unknownBypass.ID = 8
+	unknownBypass.Name = "unreported bypass"
+	unknownBypass.CurrentUserCanBypass = ""
 	tests := []struct {
 		name          string
 		forgeName     string
@@ -377,8 +381,11 @@ func TestCheckManifestProtection(t *testing.T) {
 			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = "always"; return r }()},
 			wantSupported: true, wantProblem: "the caller can bypass ruleset \"protect manifest\" (id 7) (current_user_can_bypass: always)"},
 		{name: "bypass unknown", forgeName: ForgeGitHub, branch: "main", owners: owners,
-			rulesets:      []forge.BranchRuleset{func() forge.BranchRuleset { r := protectedRuleset(); r.CurrentUserCanBypass = ""; return r }()},
+			rulesets:      []forge.BranchRuleset{unknownBypass},
 			wantSupported: true, wantProblem: "does not say whether the caller can bypass it"},
+		{name: "fully protective ruleset with another ruleset of unknown bypass status", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
+			rulesets:      []forge.BranchRuleset{protectedRuleset(), unknownBypass},
+			wantSupported: true, wantOK: true, wantRulesetIDs: []int64{7}},
 		{name: "second ruleset satisfies", forgeName: ForgeGitHub, branch: "main", owners: owners, seedBlockFor: owners,
 			rulesets: []forge.BranchRuleset{
 				func() forge.BranchRuleset {
@@ -571,7 +578,7 @@ func TestConvergeManifestProtection(t *testing.T) {
 	require.NotNil(t, p)
 	assert.False(t, p.Satisfied())
 	require.Len(t, lines, 1)
-	assert.Contains(t, lines[0], "privileged apply prerequisites not met: no active ruleset on main")
+	assert.Contains(t, lines[0], "manifest protection requirements not met for the current caller: no active ruleset on main")
 
 	fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
 
@@ -581,13 +588,13 @@ func TestConvergeManifestProtection(t *testing.T) {
 	require.NotNil(t, p)
 	assert.False(t, p.Satisfied())
 	require.Len(t, lines, 2)
-	assert.Contains(t, lines[1], "privileged apply prerequisites not met: the default branch has no code owners file")
+	assert.Contains(t, lines[1], "manifest protection requirements not met for the current caller: the default branch has no code owners file")
 
 	seedManagedCodeOwners(t, fc, "acme", "app", ForgeGitHub, []string{"@alice"})
 	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"}), ConvergeConfig{}, progress)
 	assert.True(t, p.Satisfied())
 	require.Len(t, lines, 3)
-	assert.Contains(t, lines[2], "privileged apply prerequisites met: ruleset")
+	assert.Contains(t, lines[2], "manifest protection requirements met for the current caller (installer/write requires a separate mint check): ruleset")
 
 	// Required on GitLab: checked, and not satisfied.
 	p = convergeManifestProtection(ctx, codeOwnersResolved(fc, ForgeGitLab, nil), ConvergeConfig{RequireManifestProtection: true}, progress)

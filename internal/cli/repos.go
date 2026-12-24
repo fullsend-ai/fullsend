@@ -398,11 +398,7 @@ func printStatusTable(cmd *cobra.Command, result *repos.StatusResult) {
 		if p == nil {
 			continue
 		}
-		verdict := "met"
-		if !p.Satisfied {
-			verdict = "not met"
-		}
-		fmt.Fprintf(out, "\n%s privileged apply prerequisites (ADR 0101): %s\n", s.Owner+"/"+s.Repo, verdict)
+		fmt.Fprintf(out, "\n%s %s\n", s.Owner+"/"+s.Repo, repos.ManifestProtectionVerdict(p.Satisfied))
 		fmt.Fprintf(out, "  %s\n", scaffold.SanitizeDisplayText(p.Summary))
 	}
 

@@ -108,7 +108,7 @@ func TestConverge_GitHub_CodeOwnersAndManifestProtection(t *testing.T) {
 		return a.Component == codeOwnersComponent && a.Action == "add"
 	}), "dry run does not plan code owners: %+v", cr.Actions)
 	assert.True(t, slices.ContainsFunc(lines, func(l string) bool {
-		return strings.HasPrefix(l, "privileged apply prerequisites not met: no active ruleset on main")
+		return strings.HasPrefix(l, "manifest protection requirements not met for the current caller: no active ruleset on main")
 	}), "no protection line in %v", lines)
 
 	// Required: refused before any write.

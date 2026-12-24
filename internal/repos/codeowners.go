@@ -345,11 +345,7 @@ func convergeManifestProtection(ctx context.Context, resolved ResolvedConfig, cf
 		return nil
 	}
 	p := checkResolvedManifestProtection(ctx, resolved)
-	verdict := "privileged apply prerequisites met"
-	if !p.Satisfied() {
-		verdict = "privileged apply prerequisites not met"
-	}
-	progress(resolved.Owner+"/"+resolved.Repo, "manifest-protection", verdict+": "+p.Summary())
+	progress(resolved.Owner+"/"+resolved.Repo, "manifest-protection", ManifestProtectionVerdict(p.Satisfied())+": "+p.Summary())
 	return &p
 }
 
@@ -427,9 +423,17 @@ type ManifestProtection struct {
 	Problems []string
 }
 
-// Satisfied reports whether privileged apply may be enabled.
+// Satisfied reports whether the manifest protection requirements hold for the current caller.
 func (p ManifestProtection) Satisfied() bool {
 	return p.Supported && len(p.Problems) == 0
+}
+
+// ManifestProtectionVerdict describes the caller's result for install and status output.
+func ManifestProtectionVerdict(satisfied bool) string {
+	if satisfied {
+		return "manifest protection requirements met for the current caller (installer/write requires a separate mint check)"
+	}
+	return "manifest protection requirements not met for the current caller"
 }
 
 // OutOfScope reports whether the manifest protection check does not cover

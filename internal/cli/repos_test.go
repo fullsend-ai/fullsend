@@ -3013,8 +3013,8 @@ func TestPrintStatusTable_ManifestProtection(t *testing.T) {
 
 	output := buf.String()
 	assert.Contains(t, output, "\n3 installed, 0 drifted, 0 not installed\n")
-	assert.Contains(t, output, "acme/open privileged apply prerequisites (ADR 0101): not met\n  no active ruleset on main requires a pull request with code owner review")
-	assert.Contains(t, output, "acme/closed privileged apply prerequisites (ADR 0101): met\n  ruleset \"manifest\" (id 7) requires code owner review on the default branch\n")
+	assert.Contains(t, output, "acme/open manifest protection requirements not met for the current caller\n  no active ruleset on main requires a pull request with code owner review")
+	assert.Contains(t, output, "acme/closed manifest protection requirements met for the current caller (installer/write requires a separate mint check)\n  ruleset \"manifest\" (id 7) requires code owner review on the default branch\n")
 	assert.NotContains(t, output, "\x1b")
-	assert.NotContains(t, output, "acme/plain privileged apply")
+	assert.NotContains(t, output, "acme/plain manifest protection")
 }
