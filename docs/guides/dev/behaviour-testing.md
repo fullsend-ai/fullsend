@@ -1293,7 +1293,7 @@ single unsuffixed STAGE org use the same code path.
   45m`, which panics the test binary, so a slot repository, which never
   outlives the process that claimed it, cannot be live 45 minutes past its
   claim. The `behaviour` and `playback` jobs' `timeout-minutes: 100` in
-  `e2e.yml` (190 for `behaviour` on STAGE, which runs two halves) exceeds it because one [infrastructure-classified
+  `e2e.yml` (200 for `behaviour` on STAGE, which runs two halves) exceeds it because one [infrastructure-classified
   retry](#failure-classification-and-infrastructure-retry) runs a second,
   sequential `go test` process after the first exits — each attempt keeps
   its own `-timeout`, and a job kill can only shorten a process, never
@@ -1965,7 +1965,7 @@ the test process is bounded at about 6 minutes
 
 Current budget: **45 minutes per `go test` attempt** and **100 minutes for the CI job**. The job budget carries one [infrastructure-classified retry](#failure-classification-and-infrastructure-retry): both Make targets run through `scripts/run-with-infra-retry.sh`, and a retried run executes a second `go test`, for the failed scenarios only, with its own 45-minute `-timeout`. The wrapper refuses the retry when attempt 1 ran longer than `INFRA_RETRY_MAX_ATTEMPT1_SECONDS` (3000 in CI), so attempt 2 always has 45 minutes left in the job.
 
-STAGE (push to `main`) has only 12 slots, where the whole suite takes about as long as one attempt may. It runs `make behaviour-test-halves`: two halves of the suite, split by feature folder, one after the other. Each half has its own attempts and its own folder under `BEHAVIOUR_ARTIFACT_DIR` (`half-1`, `half-2`), and the second runs even when the first fails. The job gets 190 minutes there, enough for two attempts of each half.
+STAGE (push to `main`) has only 12 slots, where the whole suite takes about as long as one attempt may. It runs `make behaviour-test-halves`: two halves of the suite, split by feature folder, one after the other. Each half has its own attempts and its own folder under `BEHAVIOUR_ARTIFACT_DIR` (`half-1`, `half-2`), and the second runs even when the first fails. The job gets 200 minutes there, enough for two attempts of each half.
 
 Keep `go test -timeout` at or below 45 minutes — it is the per-attempt bound the [repo-slot GC](#repo-slot-gc) age guarantee rests on — and never above the job's `timeout-minutes`, or the Go process is killed mid-test with no artifact collection. If adding scenarios that lease additional repos (or increase reuse of the 12-slot pool), verify that the total provisioning overhead plus test execution time fits within one attempt's budget. The [GitHub mint scope scenarios](#github-mint-scope-scenarios) and the [GitHub bot-role lookup scenarios](#github-bot-role-lookup-scenarios) lease one repo per Examples row. The same rule applies to the `playback-test` target and to any CI job that runs it.
 

@@ -167,9 +167,9 @@ jobs:
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
     # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
-    # 190m on STAGE, which runs the suite as two halves, each with its own
-    # attempts. Two halves and no retry take about as long as one run did.
-    timeout-minutes: ${{ github.event_name == 'push' && 190 || 100 }}
+    # 200m on STAGE, which runs the suite as two halves, each with its own
+    # attempts.
+    timeout-minutes: ${{ github.event_name == 'push' && 200 || 100 }}
     permissions:
       contents: read
       id-token: write

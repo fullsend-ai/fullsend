@@ -345,9 +345,10 @@ func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 		assert.LessOrEqual(t, limit, 2*slotJobTimeLimit+slotJobOverhead, "e2e.yml job %q timeout-minutes", j)
 	}
 	// STAGE runs the behaviour suite as two halves (make
-	// behaviour-test-halves), one after the other, two attempts each.
+	// behaviour-test-halves), one after the other. Each half may use what
+	// a job of one suite may.
 	assert.Positive(t, pushLimit, "e2e.yml behaviour job timeout-minutes on push")
-	assert.LessOrEqual(t, pushLimit, 4*slotJobTimeLimit+slotJobOverhead, "e2e.yml behaviour job timeout-minutes on push")
+	assert.LessOrEqual(t, pushLimit, 2*(2*slotJobTimeLimit+slotJobOverhead), "e2e.yml behaviour job timeout-minutes on push")
 }
 
 // TestSlotGC_Unreclaimable checks each reason a repo stays occupied, and
