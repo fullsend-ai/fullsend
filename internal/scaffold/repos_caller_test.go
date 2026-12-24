@@ -45,6 +45,13 @@ func TestReposCallerRoutes(t *testing.T) {
 	again, err := RenderReposCaller(callerCommit, callerWorkflows)
 	require.NoError(t, err)
 	assert.Equal(t, file, again)
+	// An upgrade keeps the bootstrap path and changes only the three pins.
+	nextCommit := strings.Repeat("a", 40)
+	upgrade, err := RenderReposCaller(nextCommit, callerWorkflows)
+	require.NoError(t, err)
+	assert.Equal(t, file.Path, upgrade.Path)
+	assert.Equal(t, 3, strings.Count(string(upgrade.Content), "@"+nextCommit))
+	assert.Equal(t, strings.ReplaceAll(string(file.Content), callerCommit, nextCommit), string(upgrade.Content))
 
 	var flow struct {
 		On          map[string]any    `yaml:"on"`
@@ -155,12 +162,12 @@ func TestReposPlanWorkflow(t *testing.T) {
 		"github.event.pull_request.head.repo.full_name == github.repository", plan.If)
 	assert.Equal(t, map[string]string{"contents": "read", "pull-requests": "read", "id-token": "write"}, plan.Permissions)
 	assert.Equal(t, map[string]string{
-		"changed":          "${{ steps.manifest.outputs.changed }}",
+		"changed":          "${{ steps.manifest.outputs.changed == 'true' && steps.current.outputs.result != 'false' }}",
 		"report":           "${{ steps.preview.outputs.report }}",
 		"installer_access": "${{ steps.installer.outputs.token != '' && 'available' || 'unknown' }}",
 	}, plan.Outputs)
-	require.Len(t, plan.Steps, 6)
-	for _, step := range plan.Steps[1:] {
+	require.Len(t, plan.Steps, 7)
+	for _, step := range plan.Steps[1:5] {
 		assert.Equal(t, "steps.manifest.outputs.changed == 'true'", step.If)
 	}
 	reader, checkout, build := plan.Steps[0], plan.Steps[1], plan.Steps[3]
@@ -172,7 +179,10 @@ func TestReposPlanWorkflow(t *testing.T) {
 	assert.Equal(t, "false", checkout.With["persist-credentials"])
 	assert.Equal(t, "${{ job.workflow_sha }}", build.Env["WORKFLOW_SHA"])
 	assert.Contains(t, build.Run, `"$(git rev-parse HEAD)" == "$WORKFLOW_SHA"`)
-	installer, preview := plan.Steps[4], plan.Steps[5]
+	current, installer, preview := plan.Steps[4], plan.Steps[5], plan.Steps[6]
+	assert.Equal(t, reader.Uses, current.Uses)
+	assert.Equal(t, "steps.current.outputs.result == 'true'", installer.If)
+	assert.Equal(t, installer.If, preview.If)
 	assert.Equal(t, "./fullsend/.github/actions/mint-token", installer.Uses)
 	assert.Equal(t, map[string]string{
 		"role": "installer", "level": "read", "repos": "${{ github.event.repository.name }}",
@@ -192,7 +202,10 @@ func TestReposPlanWorkflow(t *testing.T) {
 	script := reader.With["script"]
 	require.NotEmpty(t, script)
 	assert.NotContains(t, script, "${{")
-	runReposCallerScript(t, "async function read(github, context, core, require, process) {\n"+script+"\n}\n"+manifestReaderChecks)
+	require.NotEmpty(t, current.With["script"])
+	assert.NotContains(t, current.With["script"], "${{")
+	runReposCallerScript(t, "async function read(github, context, core, require, process) {\n"+script+"\n}\n"+
+		"async function isCurrent(github, context) {\n"+current.With["script"]+"\n}\n"+manifestReaderChecks)
 }
 
 // Exercise the actual reader against a recording GitHub client and filesystem.
@@ -200,7 +213,21 @@ const manifestReaderChecks = `
 import assert from 'node:assert/strict';
 const head = {sha: 'head', repo: {full_name: 'acme/api'}};
 const context = {repo: {owner: 'acme', repo: 'api'}, payload: {pull_request: {number: 5, head}}};
+async function afterBuild(latest, state = 'open') {
+  const get = async options => {
+    assert.deepEqual(options, {...context.repo, pull_number: 5});
+    return {data: {state, head: latest}};
+  };
+  return isCurrent({rest: {pulls: {get}}}, context);
+}
+assert.equal(await afterBuild(head), true);
+assert.equal(await afterBuild({...head, sha: 'new'}), false);
+assert.equal(await afterBuild(head, 'closed'), false);
+assert.equal(await afterBuild({...head, repo: {full_name: 'other/api'}}), false);
+assert.equal(await afterBuild({...head, repo: null}), false);
+const content = Buffer.from('version: 1');
 async function run({latest = head, state = 'open', filename = 'repos.yaml', mode = '100644',
+                    size = content.length, encoding = 'base64', workflowSHA = 'a'.repeat(40),
                     truncated = false, missing = false, upstream = 'fullsend-ai/fullsend'} = {}) {
   const calls = [];
   const pulls = {get: async () => ({data: {state, head: latest}}), listFiles: 'files'};
@@ -211,12 +238,12 @@ async function run({latest = head, state = 'open', filename = 'repos.yaml', mode
     },
     getTree: async ({tree_sha}) => {
       assert.equal(tree_sha, 'root');
-      return {data: {truncated, tree: missing ? [] : [{path: 'repos.yaml', type: 'blob', mode, sha: 'blob'}]}};
+      return {data: {truncated, tree: missing ? [] : [{path: 'repos.yaml', type: 'blob', mode, size, sha: 'blob'}]}};
     },
     getBlob: async ({file_sha}) => {
       calls.push('blob');
       assert.equal(file_sha, 'blob');
-      return {data: {encoding: 'base64', content: Buffer.from('version: 1').toString('base64')}};
+      return {data: {encoding, content: content.toString('base64')}};
     },
   };
   const github = {rest: {pulls, git}, paginate: async () => [{filename}]};
@@ -227,15 +254,19 @@ async function run({latest = head, state = 'open', filename = 'repos.yaml', mode
     assert.equal(data.toString(), 'version: 1');
     calls.push('write');
   }};
-  await read(github, context, core, () => fs, {env: {WORKFLOW_REPO: upstream, WORKFLOW_SHA: 'a'.repeat(40)}});
+  await read(github, context, core, () => fs, {env: {WORKFLOW_REPO: upstream, WORKFLOW_SHA: workflowSHA}});
   return calls;
 }
 assert.deepEqual(await run(), ['changed=true', 'blob', 'write']);
 assert.deepEqual(await run({upstream: 'acme/copy'}), ['failed']);
+assert.deepEqual(await run({workflowSHA: 'main'}), ['failed']);
 assert.deepEqual(await run({latest: {...head, sha: 'new'}}), []);
 assert.deepEqual(await run({state: 'closed'}), []);
 assert.deepEqual(await run({filename: 'nested/repos.yaml'}), []);
-for (const options of [{mode: '120000'}, {truncated: true}, {missing: true}]) {
+for (const options of [{mode: '120000'}, {truncated: true}, {missing: true},
+                       {size: 0}, {size: null}, {size: 1024 * 1024 + 1}]) {
   assert.deepEqual(await run(options), ['changed=true', 'failed']);
 }
+assert.deepEqual(await run({size: content.length + 1}), ['changed=true', 'blob', 'failed']);
+assert.deepEqual(await run({encoding: 'unknown'}), ['changed=true', 'blob', 'failed']);
 `

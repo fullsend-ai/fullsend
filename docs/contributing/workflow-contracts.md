@@ -85,10 +85,13 @@ are all present. The installer does not yet emit this file.
 | Daily schedule at 05:23 UTC | Drift | Installer read, separate issue publisher |
 
 The upstream plan workflow reads the regular `repos.yaml` blob at the
-PR head. It does not check out PR code or load files from the PR alongside
-the manifest. A manifest that needs a local preset can therefore fail
+PR head. It checks the 1 MiB manifest limit before downloading the blob
+and verifies its byte count. It does not check out PR code or load files
+from the PR alongside the manifest. A manifest that needs a local preset can fail
 the preview. The job builds the CLI and loads the actions from the same
-upstream commit. Only the preview step receives the installer read token.
+upstream commit. After the build it checks that the PR is still open at
+the same head in the same repository. A stale run skips the token request
+and the comment. Only the preview step receives the installer read token.
 The publisher receives a filtered report and an access status.
 
 The caller's event filters select jobs. Before requesting a write token,
