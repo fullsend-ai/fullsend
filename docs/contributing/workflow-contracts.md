@@ -84,8 +84,14 @@ are all present. The installer does not yet emit this file.
 | Default-branch push changing the root `repos.yaml` | Apply | Installer write after verification |
 | Daily schedule at 05:23 UTC | Drift | Installer read, separate issue publisher |
 
-The upstream plan workflow reads the regular `repos.yaml` blob at the
-PR head. It checks the 1 MiB manifest limit before downloading the blob
+Before reading the manifest or requesting installer access, the upstream
+plan workflow checks that `github.workflow_ref` names the managed caller
+in the event repository at the PR merge ref and that `github.workflow_sha`
+matches the event SHA. Only the owner and repository names ignore case.
+The separate `job.workflow_sha` pins the trusted Fullsend code.
+
+The plan reads the regular `repos.yaml` blob at the PR head, which can
+differ from the merge commit. It checks the 1 MiB limit before downloading the blob
 and verifies its byte count. It does not check out PR code or load files
 from the PR alongside the manifest. A manifest that needs a local preset can fail
 the preview. The job builds the CLI and loads the actions from the same

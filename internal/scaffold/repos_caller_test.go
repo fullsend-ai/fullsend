@@ -145,11 +145,13 @@ func TestReposPlanWorkflow(t *testing.T) {
 			Outputs     map[string]string `yaml:"outputs"`
 			Permissions map[string]string `yaml:"permissions"`
 			Steps       []struct {
-				If   string            `yaml:"if"`
-				Uses string            `yaml:"uses"`
-				Run  string            `yaml:"run"`
-				With map[string]string `yaml:"with"`
-				Env  map[string]string `yaml:"env"`
+				If              string            `yaml:"if"`
+				Shell           string            `yaml:"shell"`
+				ContinueOnError string            `yaml:"continue-on-error"`
+				Uses            string            `yaml:"uses"`
+				Run             string            `yaml:"run"`
+				With            map[string]string `yaml:"with"`
+				Env             map[string]string `yaml:"env"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
@@ -166,11 +168,21 @@ func TestReposPlanWorkflow(t *testing.T) {
 		"report":           "${{ steps.preview.outputs.report }}",
 		"installer_access": "${{ steps.installer.outputs.token != '' && 'available' || 'unknown' }}",
 	}, plan.Outputs)
-	require.Len(t, plan.Steps, 7)
-	for _, step := range plan.Steps[1:5] {
+	require.Len(t, plan.Steps, 8)
+	guard := plan.Steps[0]
+	assert.Empty(t, guard.If)
+	assert.Empty(t, guard.ContinueOnError)
+	assert.Equal(t, "bash", guard.Shell)
+	assert.Equal(t, map[string]string{
+		"CALLER_REF": "${{ github.workflow_ref }}",
+		"CALLER_SHA": "${{ github.workflow_sha }}",
+	}, guard.Env)
+	require.NotEmpty(t, guard.Run)
+	testReposCallerIdentity(t, guard.Run)
+	for _, step := range plan.Steps[2:6] {
 		assert.Equal(t, "steps.manifest.outputs.changed == 'true'", step.If)
 	}
-	reader, checkout, build := plan.Steps[0], plan.Steps[1], plan.Steps[3]
+	reader, checkout, build := plan.Steps[1], plan.Steps[2], plan.Steps[4]
 	assert.Regexp(t, "^actions/github-script@[a-f0-9]{40}$", reader.Uses)
 	assert.Equal(t, "${{ job.workflow_repository }}", reader.Env["WORKFLOW_REPO"])
 	assert.Equal(t, "${{ job.workflow_sha }}", reader.Env["WORKFLOW_SHA"])
@@ -179,7 +191,7 @@ func TestReposPlanWorkflow(t *testing.T) {
 	assert.Equal(t, "false", checkout.With["persist-credentials"])
 	assert.Equal(t, "${{ job.workflow_sha }}", build.Env["WORKFLOW_SHA"])
 	assert.Contains(t, build.Run, `"$(git rev-parse HEAD)" == "$WORKFLOW_SHA"`)
-	current, installer, preview := plan.Steps[4], plan.Steps[5], plan.Steps[6]
+	current, installer, preview := plan.Steps[5], plan.Steps[6], plan.Steps[7]
 	assert.Equal(t, reader.Uses, current.Uses)
 	assert.Equal(t, "steps.current.outputs.result == 'true'", installer.If)
 	assert.Equal(t, installer.If, preview.If)
@@ -206,6 +218,52 @@ func TestReposPlanWorkflow(t *testing.T) {
 	assert.NotContains(t, current.With["script"], "${{")
 	runReposCallerScript(t, "async function read(github, context, core, require, process) {\n"+script+"\n}\n"+
 		"async function isCurrent(github, context) {\n"+current.With["script"]+"\n}\n"+manifestReaderChecks)
+}
+
+// Exercise the real first step in isolation. The PR uses its merge ref and
+// commit. Push cases cover the same identity check for a default-branch
+// push, independently of the plan job's PR-only event filter.
+func testReposCallerIdentity(t *testing.T, script string) {
+	t.Helper()
+	const (
+		pull   = "refs/pull/5/merge"
+		push   = "refs/heads/stable"
+		caller = "Acme/API/" + ReposCallerPath + "@"
+	)
+	for _, tc := range []struct {
+		name, ref, workflowRef, workflowSHA string
+		allow                               bool
+	}{
+		{"PR merge", pull, caller + pull, callerCommit, true},
+		{"other workflow on same PR", pull, "acme/api/.github/workflows/other.yml@" + pull, callerCommit, false},
+		{"stale PR workflow", pull, caller + pull, strings.Repeat("b", 40), false},
+		{"managed push", push, caller + push, callerCommit, true},
+		{"other workflow on same push", push, "acme/api/.github/workflows/other.yml@" + push, callerCommit, false},
+		{"other repository", push, "acme/copy/" + ReposCallerPath + "@" + push, callerCommit, false},
+		{"different path case", push, "acme/api/.github/workflows/Fullsend-repos.yml@" + push, callerCommit, false},
+		{"different ref case", push, caller + "refs/heads/Stable", callerCommit, false},
+		{"tag with branch name", push, caller + "refs/tags/stable", callerCommit, false},
+		{"different commit", push, caller + push, strings.Repeat("a", 40), false},
+		{"missing caller ref", push, "", callerCommit, false},
+		{"missing caller SHA", pull, caller + pull, "", false},
+		{"PR head instead of merge", pull, caller + "refs/heads/topic", callerCommit, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script)
+			cmd.Dir = t.TempDir()
+			cmd.Env = []string{
+				"GITHUB_REPOSITORY=acme/api", "GITHUB_REF=" + tc.ref, "GITHUB_SHA=" + callerCommit,
+				"CALLER_REF=" + tc.workflowRef, "CALLER_SHA=" + tc.workflowSHA,
+			}
+			out, err := cmd.CombinedOutput()
+			if tc.allow {
+				require.NoError(t, err, "%s", out)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, string(out), "::error::Expected the managed repos caller")
+		})
+	}
 }
 
 // Exercise the actual reader against a recording GitHub client and filesystem.

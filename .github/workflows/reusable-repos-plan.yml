@@ -24,8 +24,25 @@ jobs:
       report: ${{ steps.preview.outputs.report }}
       installer_access: ${{ steps.installer.outputs.token != '' && 'available' || 'unknown' }}
     steps:
-      # A custom caller can omit the path filter. Confirm the change before
-      # requesting credentials. Never check out or run code from the PR.
+      # github.workflow_* identifies the caller. job.workflow_* below
+      # identifies this reusable workflow in the upstream repository.
+      - name: Verify the managed caller at the event commit
+        shell: bash
+        env:
+          CALLER_REF: ${{ github.workflow_ref }}
+          CALLER_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          repo=${CALLER_REF%%/.github/workflows/*}
+          if [[ -z "$repo" || "${repo,,}" != "${GITHUB_REPOSITORY,,}" ||
+                -z "$GITHUB_REF" || "$CALLER_REF" != "$repo/.github/workflows/fullsend-repos.yml@$GITHUB_REF" ||
+                ! "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ || "$CALLER_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Expected the managed repos caller at the event commit."
+            exit 1
+          fi
+
+      # Confirm the manifest change independently of the caller's path
+      # filter. Never check out or run code from the PR.
       - name: Read the root manifest at this PR head
         id: manifest
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
