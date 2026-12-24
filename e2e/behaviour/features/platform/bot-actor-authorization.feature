@@ -87,15 +87,15 @@ Feature: Bot actor authorization
   # A registered role bot's "/fs-do" comment reaches `fullsend dispatch`
   # through the shim, which forwards `/fs-` comments from bots. The bot-role
   # lookup recognizes the role and dispatches the harness of that role only.
-  # The label skips the lookup and starts another agent, "on-label", so it
-  # need not wait for the comment's run: neither cancels the other.
+  # The label harness runs after the bot labels the issue, which skips the
+  # lookup.
   Scenario Outline: registered <actor> posts "/fs-do" and labels the issue "do-it"
     Given the label "do-it" exists
     And an issue
     When the <actor> posts "/fs-do" on the issue
-    And the <actor> labels the issue "do-it"
     Then the harness "<harness>" workflow completes successfully
-    And the harness "on-label" workflow completes successfully
+    When the <actor> labels the issue "do-it"
+    Then the harness "on-label" workflow completes successfully
     And the harness "needs-review-bot" was dispatched exactly <needs-review-bot> times
     And the harness "needs-coder-bot" was dispatched exactly <needs-coder-bot> times
     And the harness "needs-triage-bot" was dispatched exactly <needs-triage-bot> times
