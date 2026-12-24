@@ -307,11 +307,12 @@ func runInstallPreflights(ctx context.Context, m *Manifest, clients ForgeClientF
 	for _, a := range adoption {
 		skip = append(skip, a.Name())
 	}
-	names, err := EnsureManagedConfigDefaults(ctx, ManagedConfigWritebackConfig{Manifest: m, DryRun: true, Deferred: true, ExcludeRepos: skip}, clients, nil)
+	cfg := ManagedConfigWritebackConfig{Manifest: m, DryRun: true, Deferred: true, ExcludeRepos: skip}
+	names, err := EnsureManagedConfigDefaults(ctx, cfg, clients, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := PreflightProposedManagedSafety(ctx, m, clients, nil, skip); err != nil {
+	if err := PreflightProposedManagedSafety(ctx, cfg, clients); err != nil {
 		return names, adoption, err
 	}
 	return names, adoption, PreflightEffectiveInfrastructure(ctx, m, clients, nil, skip, "", "")

@@ -61,3 +61,56 @@ reopens it. Runs are serialized per repository.
 **Release signing identity:** `fullsend self-update` only installs a release whose `checksums.txt` was signed by `.github/workflows/release.yml`, for the release tag, on a GitHub-hosted runner (`internal/selfupdate/verify.go`). Installed CLIs have this built in, so renaming that file or moving its GoReleaser step to another workflow breaks their updates. If the identity has to change, also update `docs/cli/self-update.md`, which shows it.
 
 **When reviewing PRs:** If a diff adds or renames a `secrets:` or `inputs:` entry in a reusable workflow, check that all callers have been updated. Flag a missing forwarding hop as a medium-severity or higher finding. New secrets/inputs must be forwarded only to the hop(s)/stage(s) that need them — do not use `secrets: inherit` as a substitute for explicit forwarding (`OTEL_EXPORTER_OTLP_TRACES_HEADERS`, for example, is explicitly forwarded to every inline stage job in `reusable-dispatch.yml` because each stage runs an agent that emits traces). `workflow_call_alignment_test.go` already automates much of this verification — see `TestWorkflowCallInputAlignment` (validates required inputs/secrets are threaded through the scaffold thin callers) and `TestOTELHeadersSecretThreading` (bespoke test for optional secrets). For new optional secrets/inputs, extend those tests or add a similar one rather than relying solely on manual tracing.
+
+## Vendored reusable workflows
+
+When adding or removing a `.github/workflows/reusable-*.yml` file, update
+`vendoredReusableWorkflows` in `internal/scaffold/vendormanifest.go`.
+The checkout collector discovers these files by name. The embedded path
+list and cleanup use the manifest. Run
+`go test ./internal/scaffold -run 'TestVendoredReusableWorkflowsMatchRepo|TestEnumerateVendoredPathsMatchesCollectInCheckout'`
+to check that they agree.
+
+## Repository preview comments
+
+`reusable-repos-preview.yml` publishes the result of a separate read-only
+planning job. It has no checkout, installer token or identity token. The
+caller must skip both jobs on fork pull requests and select only changes
+to the root `repos.yaml`. The publisher also checks the event, changed
+files and current PR head.
+
+The installer vendors the workflow only. The planning job must reference
+the action in fullsend. Pin both references to the same reviewed release
+commit, replacing `<reviewed-sha>` with its full SHA.
+
+- Planning step: `fullsend-ai/fullsend/.github/actions/repos-preview@<reviewed-sha>`
+- Comment job: `fullsend-ai/fullsend/.github/workflows/reusable-repos-preview.yml@<reviewed-sha>`
+
+Install the released CLI for that commit. If the manifest pins a semantic
+version and the CLI cannot identify its version, the preview reports that
+it could not verify the CLI version.
+
+Supply the short-lived installer read token as `GH_TOKEN` for the planning
+step only and make the proposed `repos.yaml` available as a regular file
+at the workspace root.
+Keep the action and CLI outside the pull request's control. The job needs
+no permission to write comments. The action runs only a dry run for
+`GITHUB_REPOSITORY`. It preserves the command's exit status and exposes its
+`report` output even when a prerequisite is missing. Forward this output
+to the publisher. It contains outcomes, component names and action kinds.
+Keep raw errors, variable values and manifest edits out of job outputs.
+
+The report must describe only the calling GitHub repository. Send
+`installer_access` as `available` or `missing` only when the planning job
+can establish that result. Use `unknown` for a failed access check.
+If a missing App prevents the dry run, leave `report` empty and set
+`installer_access` to `missing`. Allow the comment job to run on a failed
+plan so the reviewer sees the prerequisites. A failed or unusable report
+also fails the comment job after posting. The comment distinguishes an
+empty input, a failure before any repository result and an unusable
+report. It shows the local dry-run command for troubleshooting and omits
+raw diagnostics.
+
+The publisher updates its own comment with the calling repository's
+`GITHUB_TOKEN` and needs only `pull-requests: write`. It runs only when
+called. Installing fullsend does not yet add a caller for it.

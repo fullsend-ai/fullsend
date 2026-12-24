@@ -590,7 +590,9 @@ gitlab:
 
 A repo entry (or the glob entry that matches the repo) takes precedence over its forge section (`github` or `gitlab`), which takes precedence over `defaults`. Signoff is off when no level sets it. There is no command-line override: the former `--signoff` flag was removed, so set the level you want with, for example, `fullsend repos set defaults.signoff true`.
 
-When signoff is enabled for any selected repo, the identity is resolved once per forge before anything is committed. A repo that install skips, such as one that needs adoption or whose trace signing keys it refuses, gets no commit, so its signoff setting needs no identity, unless a glob entry with signoff may also select other repos. A missing identity, such as a GitHub App installation token that cannot read `/user`, or an identity without a name or email fails the install before any scaffold commit is made. `--dry-run` runs the same identity check and reports the trailer that would be added. When signoff is disabled, no trailer is added and no identity lookup is made. Uninstall commits (file deletions) do not add a trailer.
+When signoff is enabled for any selected repo, the identity is resolved once per forge before anything is committed. A repo that install skips, such as one that needs adoption or whose trace signing keys it refuses, gets no commit, so its signoff setting needs no identity, unless a glob entry with signoff may also select other repos. A missing user identity, an identity without a name or email, or a failed identity lookup (for example, a network error) fails the install before any scaffold commit is made. `--dry-run` runs the same identity check and reports the trailer that would be added.
+
+A GitHub App installation token cannot read `/user`, so it has no identity to sign off as. In that case install prints a notice and creates GitHub scaffold commits without the trailer instead of failing; `--dry-run` reports that the trailer would be skipped. The [DCO GitHub App](https://github.com/apps/dco) exempts bot-authored commits, so these commits still pass that check. A repository that enforces DCO with a different check or a ruleset may still require a `Signed-off-by` trailer on them, and install does not add one under an App token. Scheduled automation running under an App (for example with `actions/create-github-app-token`) can therefore apply the same manifest with `signoff: true` that operators use with their own tokens; no override is needed. When signoff is disabled, no trailer is added and no identity lookup is made. Uninstall commits (file deletions) do not add a trailer.
 
 ### Signed commits
 
@@ -724,6 +726,8 @@ Each repo's effective `inference.auth` decides which credentials `repos install`
 
 - **Per repo, before any write.** Every selected repo is validated against its own method before anything is written. A repo whose method's secrets are missing, with no inputs supplied for that method (by flags or declared configuration), fails with an error that names the repo and the parameters to supply. Inputs for one method are accepted when any selected repo uses it; repos with another method ignore them, so a mixed fleet can be installed in one run.
 - **Reuse and replacement.** When no inputs are supplied for a method, existing secrets are reused unchanged, and re-running is a no-op (including while an initialization PR/MR is open). Supplied inputs, including a declared `inference.project`, replace the existing values on every run. On GitLab, an existing `FULLSEND_OPENAI_API_KEY` is reused only when it is a masked, protected environment variable (not a file-type variable) with the wildcard `*` environment scope; otherwise the repo fails without echoing the value, so repair the variable or supply `--openai-api-key` to replace it.
+- **Shared OpenAI keys on GitHub.** For `openai-api-key`, `repos install` (including `--dry-run`) and `repos status` check the repository secret first. If it is absent, they check whether GitHub shares the organization Actions secret `FULLSEND_OPENAI_API_KEY` with this repository. Grant access to the intended repositories and omit `--openai-api-key` to reuse the shared key without copying it. Passing the flag writes a repository override. Changing methods or uninstalling only removes repository secrets. Revoke shared access in GitHub.
+- **GitHub secret access.** The [shared secret lookup](https://docs.github.com/en/rest/actions/secrets#list-repository-organization-secrets) reads names without values. It requires repository `Secrets: read` permission (`repo` scope for a classic token). If the lookup fails, Fullsend reports the error. If GitHub shares more than 100 organization secrets, only the [first 100 alphabetically](https://docs.github.com/en/actions/reference/security/secrets#limits-for-secrets) are usable by workflows.
 - **No GCP lookups for OpenAI-only repos.** `openai-api-key` repos get no GCP secrets or region variable. The GCP project number is looked up only when a repo's project has no WIF provider from `--vertex-wif-provider` or a declared `inference.wif_provider`. The per-repo WIF provider derivation is unchanged.
 - **Changing `inference.auth`.** Install writes the new credentials first. Only after every convergence step for the repo has succeeded does it delete the fullsend-managed secrets that no selected method uses (`FULLSEND_GCP_PROJECT_ID`/`FULLSEND_GCP_WIF_PROVIDER` or `FULLSEND_OPENAI_API_KEY`). If any write fails, the old credentials are kept. The cleanup is attempted on every run once the selected method is established, so a deletion that failed earlier is retried by the next run. GitLab's unprefixed `OPENAI_API_KEY` variable is never deleted.
 - **`--openai-api-key` value.** Surrounding whitespace is trimmed. On GitLab the key must be storable as a masked CI/CD variable (at least 8 characters from `A-Z a-z 0-9 _ + = / @ : . ~ -`, no whitespace); otherwise the repo fails instead of the key being stored unmasked.
@@ -1305,6 +1309,24 @@ For example, a change to a visible variable can include
 | `error` | The action failed or could not be planned; `detail` says why |
 | `adoption-required` | `.fullsend/config.yaml` lacks the ownership marker and was left untouched (ADR-0122) |
 | `safety-rejected` | The managed configuration would relax a safety setting and was not written |
+
+These component names let a dry-run consumer report prerequisites without
+parsing an error message.
+
+- **`missing-secret:NAME`** with action `error` means the probe confirmed
+  a required inference secret was absent and the run had no input for it.
+  A failed lookup does not establish absence.
+- **`prerequisite:cli-version`** with action `pending` means the CLI release
+  is older than the repository's effective `fullsend_ref`.
+- **`prerequisite:cli-version-unknown`** with action `pending` means
+  `fullsend_ref` is a semantic version but the CLI has no comparable
+  version, as can happen with a development build. Repeat the dry run
+  with a released CLI to check the requirement.
+
+A branch or commit SHA in `fullsend_ref` gives no version ordering, so
+neither version prerequisite applies. The outcome describes repository
+changes. A successful plan can report `already-current` and still list a
+pending CLI check or upgrade. Check prerequisites before applying the plan.
 
 Install reports secrets by name and never prints the trace signing seed.
 A `trace_context` edit holds the installation ID, the public verification
@@ -2363,7 +2385,7 @@ GCP WIF pool/provider cleanup for GitHub repos is handled separately via `infere
 
 When multiple repos are targeted (via globs or explicit bulk lists), the command prompts for confirmation unless `--yes` is set. Credentials are required only for the forges of the targeted repos. Uninstall does not require an `inference.auth` selection, so manifests without one can still be torn down.
 
-Uninstall removes every fullsend-managed inference credential, whatever the repo's `inference.auth` is (or whether it is set or valid at all): `FULLSEND_GCP_PROJECT_ID`, `FULLSEND_GCP_WIF_PROVIDER`, and `FULLSEND_OPENAI_API_KEY`, plus the `FULLSEND_GCP_REGION` variable (and, on GitLab, `FULLSEND_GCP_SERVICE_ACCOUNT`). Leftovers from an earlier method and partially installed repos are cleaned up the same way. A credential that is already absent is skipped, so re-running uninstall is safe. Uninstall never deletes an unprefixed `OPENAI_API_KEY` secret or CI/CD variable, or any other credential fullsend does not manage. It also leaves the user-managed `FULLSEND_OPENAI_AUDIENCE`, `FULLSEND_OPENAI_IDENTITY_PROVIDER_ID` and `FULLSEND_OPENAI_SERVICE_ACCOUNT_ID` identifier variables in place. Remove `OPENAI_API_KEY` yourself if nothing else uses it.
+Uninstall leaves shared GitHub organization secrets and their access policies intact. It removes every fullsend-managed repository inference credential, whatever the repo's `inference.auth` is (or whether it is set or valid at all): `FULLSEND_GCP_PROJECT_ID`, `FULLSEND_GCP_WIF_PROVIDER`, and `FULLSEND_OPENAI_API_KEY`, plus the `FULLSEND_GCP_REGION` variable (and, on GitLab, `FULLSEND_GCP_SERVICE_ACCOUNT`). Leftovers from an earlier method and partially installed repos are cleaned up the same way. A credential that is already absent is skipped, so re-running uninstall is safe. Uninstall never deletes an unprefixed `OPENAI_API_KEY` secret or CI/CD variable, or any other credential fullsend does not manage. It also leaves the user-managed `FULLSEND_OPENAI_AUDIENCE`, `FULLSEND_OPENAI_IDENTITY_PROVIDER_ID` and `FULLSEND_OPENAI_SERVICE_ACCOUNT_ID` identifier variables in place. Remove `OPENAI_API_KEY` yourself if nothing else uses it.
 
 **Upgrade behavior change.** Uninstall also deletes `FULLSEND_JIRA_TOKEN`, `FULLSEND_JIRA_EMAIL`, `FULLSEND_JIRA_CLIENT_ID`, and `FULLSEND_JIRA_CLIENT_SECRET` on both forges, mirroring [Jira polling](#jira-polling) install. Earlier releases never touched these credentials, so a repo that provisioned them by hand for another Jira consumer loses them when you uninstall with this release. Back them up or re-provision them afterward if something else depends on them.
 

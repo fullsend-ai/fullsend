@@ -106,13 +106,18 @@ litellm changes the estimate for new traces only; traces already stored
 keep the cost they were given.
 
 The authoritative cost figure is the runtime-reported `fullsend.cost_usd`
-attribute on `agent` spans (also in `run-telemetry.jsonl`). When that value
-is zero, or when you need a list-price figure rather than the
+attribute on `agent` spans (also in `run-telemetry.jsonl`), read with
+`fullsend.cost_status` on the same span. When the status is
+`not_reported` or `partial`, the value leaves cost out
+rather than recording it as free (a Claude model with no price carries
+Claude Code's guess at the default model's rate instead); a `reported` `0`
+is the runtime's own figure. In those cases, or when you need a list-price figure rather than the
 runtime's reported estimate, compute it from the persisted token fields
 — see [Computing dollar cost from token telemetry](../infrastructure/distributed-tracing.md#computing-dollar-cost-from-token-telemetry).
 On mixed-model traces, MLflow's native estimate should follow the
 `usage <model>` children (`fullsend.usage.component`): those carry
-`gen_ai.usage.*` and the per-provider identity. The parent `agent` span is a
+`gen_ai.usage.*`, the per-provider identity, and each model's own
+`fullsend.cost_usd` and `fullsend.cost_status`. The parent `agent` span is a
 rollup (`fullsend.usage.rollup`) and omits `gen_ai.usage.*` so it is not added
 to the components; do not sum its `fullsend.cost_usd` with the children's.
 See [Per-model usage components](../infrastructure/distributed-tracing.md#per-model-usage-components).

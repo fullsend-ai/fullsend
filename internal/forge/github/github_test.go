@@ -2023,18 +2023,27 @@ func TestRepoSecretCreationAndMetadata(t *testing.T) {
 }
 
 func TestRepoSecretMetadataErrors(t *testing.T) {
-	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+	for _, status := range []int{http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			var called atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/repos/owner/repo/actions/secrets/KEY", r.URL.Path)
+				called.Store(true)
 				w.WriteHeader(status)
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 			info, err := newTestClient(t, srv).GetRepoSecretProtection(context.Background(), "owner", "repo", "KEY")
+			require.True(t, called.Load())
 			assert.False(t, info.Exists)
 			if status == http.StatusNotFound {
 				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "Secrets: read")
+			assert.True(t, forge.IsForbidden(err))
+			if status == http.StatusUnauthorized {
+				assert.ErrorContains(t, err, "token is valid")
 			}
 		})
 	}

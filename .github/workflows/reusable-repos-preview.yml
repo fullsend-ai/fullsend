@@ -1,0 +1,153 @@
+# Publish the summary from a separate, read-only repos install --dry-run job.
+# No checkout, installer credential or OIDC token belongs in this job.
+# The caller should allow a few minutes for paginated GitHub API reads.
+name: Preview fullsend repository changes
+
+on:
+  workflow_call:
+    inputs:
+      report:
+        description: >-
+          Compact, value-free projection of repos install --dry-run --json
+          for the calling repository. Omit only if the App is unavailable.
+        type: string
+        default: ""
+      installer_access:
+        description: >-
+          Installer App access to the calling repository (available, missing,
+          or unknown). A lookup error is unknown.
+        type: string
+        default: unknown
+
+permissions: {}
+
+jobs:
+  comment:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    concurrency:
+      group: fullsend-repos-preview-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the preview for this pull request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PREVIEW_REPORT: ${{ inputs.report }}
+          INSTALLER_ACCESS: ${{ inputs.installer_access }}
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const repo = context.repo;
+            const pull = { ...repo, pull_number: pr.number };
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...pull, per_page: 100 });
+            if (!files.some(f => f.filename === 'repos.yaml' || f.previous_filename === 'repos.yaml')) return;
+
+            const marker = '<!-- fullsend:repos-preview:v1 -->';
+            const access = process.env.INSTALLER_ACCESS;
+            const lines = [marker, '## Fullsend installation preview', '', 'Head: `' + pr.head.sha + '`', ''];
+            const needs = new Set();
+            const changes = new Set();
+            if (access === 'missing') {
+              needs.add('Install the installer App on this repository or grant it access.');
+            } else if (access !== 'available') {
+              needs.add('Confirm installer App access. The check was inconclusive.');
+            }
+
+            // Treat the report as data. Do not echo error text, variable values,
+            // manifest edits, or arbitrary Markdown from a pull request.
+            let report;
+            try {
+              report = JSON.parse(process.env.PREVIEW_REPORT);
+            } catch {
+              // A failed producer can leave no document.
+            }
+            const target = (repo.owner + '/' + repo.repo).toLowerCase();
+            const valid = report?.schema_version === 1 && report.dry_run === true &&
+              typeof report.success === 'boolean' && Array.isArray(report.repos);
+            const row = valid && report.repos.length === 1 && report.repos[0];
+            const outcomes = new Map([
+              ['installed', 'Would install fullsend.'],
+              ['updated', 'Would update the existing installation.'],
+              ['already-current', 'No repository changes detected.'],
+              ['failed', 'The preview could not complete.'],
+              ['skipped', 'The preview skipped this repository.'],
+            ]);
+            const actions = row?.actions ?? [];
+            const usable = row && row.forge === 'github' &&
+              (row.owner + '/' + row.name).toLowerCase() === target &&
+              outcomes.has(row.outcome) && Array.isArray(actions);
+            const failed = !usable || !report.success || ['failed', 'skipped'].includes(row.outcome);
+            if (usable) {
+              lines.push(outcomes.get(row.outcome));
+              const verbs = new Set(['add', 'update', 'upgrade', 'delete', 'remove', 'orphan', 'pending']);
+              for (const item of actions) {
+                const key = item?.component;
+                if (typeof key !== 'string' || item.action === 'none') continue;
+                const missing = /^missing-secret:(FULLSEND_[A-Z0-9_]{1,80})$/.exec(key);
+                if (missing && item.action === 'error') {
+                  needs.add('Provide `' + missing[1] + '` to this repository.');
+                } else if (key === 'prerequisite:cli-version' && item.action === 'pending') {
+                  needs.add('Upgrade the CLI. It is older than `fullsend_ref`.');
+                } else if (key === 'prerequisite:cli-version-unknown' && item.action === 'pending') {
+                  needs.add('Could not verify the CLI version. Run the preview with a released CLI.');
+                } else if (verbs.has(item.action) && /^[a-zA-Z0-9._:/-]{1,160}$/.test(key)) {
+                  changes.add(item.action + ' `' + key + '`');
+                } else {
+                  needs.add('Review the dry-run job for additional findings.');
+                }
+              }
+            } else if (!process.env.PREVIEW_REPORT) {
+              lines.push('No dry-run report was received. Check the planning job.');
+            } else if (valid && !report.success && report.repos.length === 0) {
+              lines.push('Planning failed before the CLI could report on this repository.');
+            } else {
+              lines.push('No usable dry-run report for this repository.');
+            }
+            if (failed) {
+              lines.push('', 'For details, review the proposed manifest and run ' +
+                '`fullsend repos install --dry-run -f repos.yaml ' + repo.owner + '/' + repo.repo + '` locally.');
+            }
+            if (changes.size) {
+              lines.push('', '### Planned changes', '');
+              for (const change of [...changes].slice(0, 80)) lines.push('- ' + change);
+              if (changes.size > 80) lines.push('- More changes are available in the dry-run job.');
+            }
+            if (needs.size) {
+              lines.push('', '### Prerequisites', '');
+              for (const need of [...needs].slice(0, 30)) lines.push('- [ ] ' + need);
+              if (needs.size > 30) lines.push('- More prerequisites are available in the dry-run job.');
+            }
+
+            const body = lines.join('\n');
+            const issue = { ...repo, issue_number: pr.number };
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const prior = comments.find(c => c.user?.login === 'github-actions[bot]' &&
+              c.user.type === 'Bot' && c.body?.startsWith(marker + '\n'));
+            const isCurrent = async () => {
+              const { data: latest } = await github.rest.pulls.get(pull);
+              return latest.state === 'open' && latest.head.sha === pr.head.sha &&
+                latest.head.repo?.full_name.toLowerCase() === target;
+            };
+            if (!await isCurrent()) return;
+            if (prior?.body !== body) {
+              const { data: written } = prior
+                ? await github.rest.issues.updateComment({ ...repo, comment_id: prior.id, body })
+                : await github.rest.issues.createComment({ ...issue, body });
+              // A push can land during the write. Keep the marker so the
+              // next serialized run can replace this notice in place.
+              if (!await isCurrent()) {
+                await github.rest.issues.updateComment({
+                  ...repo, comment_id: written.id,
+                  body: marker + '\n## Fullsend installation preview\n\nThis preview is outdated. Check the latest run.',
+                });
+                return;
+              }
+            }
+            if (failed) {
+              core.setFailed('The installation preview is incomplete.');
+            }

@@ -729,3 +729,106 @@ func TestRunReposInstallJSON_MasksSelectedForgejoToken(t *testing.T) {
 	assert.NotContains(t, string(doc), secret)
 	assert.NotContains(t, string(doc), url.QueryEscape(secret))
 }
+
+func TestRunReposInstallJSON_PreviewCLIPrerequisite(t *testing.T) {
+	// Keep this test sequential. It temporarily overrides the process-wide build metadata.
+	originalSHA, originalVersion, override := commitSHA, version, upstreamRefOverride
+	t.Cleanup(func() { commitSHA, version, upstreamRefOverride = originalSHA, originalVersion, override })
+	commitSHA, version, upstreamRefOverride = strings.Repeat("a", 40), "v0.9.0", ""
+	fc := newInstallFakeClient("acme/api", "acme/web")
+	opts := &reposInstallConfig{
+		manifest: writeTestManifest(t, deliveryTwoRepoManifestYAML), concurrency: 1, direct: true,
+		inferenceProject: "inf-proj", inferenceProjectNumber: "123456789", testClient: fc,
+	}
+	_, _, err := runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	// Only web has a repository change. Both need a newer CLI.
+	delete(fc.VariableValues, "acme/web/FULLSEND_MINT_URL")
+	opts.inferenceProject, opts.inferenceProjectNumber, opts.dryRun = "", "", true
+	doc, _, err := runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	report := decodeInstallReport(t, doc)
+	require.True(t, report.Success)
+	require.Len(t, report.Repos, 2)
+	outcomes := map[string]string{}
+	for _, row := range report.Repos {
+		outcomes[row.Name] = row.Outcome
+		var pending []string
+		for _, a := range row.Actions {
+			if a.Component == "prerequisite:cli-version" {
+				pending = append(pending, a.Action)
+			}
+		}
+		assert.Equal(t, []string{repos.ActionPending}, pending, row.Name)
+	}
+	assert.Equal(t, map[string]string{"api": installOutcomeAlreadyCurrent, "web": installOutcomeUpdated}, outcomes)
+	checkInstallDocumentSchema(t, doc)
+
+	// A version string alone does not identify a release build.
+	commitSHA = "dev"
+	doc, _, err = runInstallJSONCaptured(t, opts)
+	require.NoError(t, err)
+	report = decodeInstallReport(t, doc)
+	require.Len(t, report.Repos, 2)
+	for _, row := range report.Repos {
+		assert.Equal(t, outcomes[row.Name], row.Outcome)
+		var prerequisites []string
+		for _, action := range row.Actions {
+			if strings.HasPrefix(action.Component, "prerequisite:") {
+				prerequisites = append(prerequisites, action.Component)
+				assert.Equal(t, repos.ActionPending, action.Action)
+			}
+		}
+		assert.Equal(t, []string{"prerequisite:cli-version-unknown"}, prerequisites, row.Name)
+	}
+}
+
+func TestRunReposInstallJSON_PreviewMissingSecrets(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		dryRun    bool
+		want      []string
+	}{
+		{"confirmed", nil, true, []string{"missing-secret:FULLSEND_GCP_PROJECT_ID", "missing-secret:FULLSEND_GCP_WIF_PROVIDER"}},
+		{"unreadable", forge.ErrForbidden, true, nil},
+		{"live install", nil, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newInstallFakeClient("acme/api")
+			if tc.lookupErr != nil {
+				fc.Errors["RepoSecretExists"] = tc.lookupErr
+			}
+			doc, _, err := runInstallJSONCaptured(t, &reposInstallConfig{
+				manifest: writeTestManifest(t, testManifestYAML), concurrency: 1, dryRun: tc.dryRun, testClient: fc,
+			})
+			require.Error(t, err)
+			report := decodeInstallReport(t, doc)
+			require.False(t, report.Success)
+			assert.Empty(t, fc.CreatedSecrets)
+			assert.Empty(t, fc.CommittedFiles)
+			assert.Empty(t, fc.CommittedFilesToBranch)
+			if tc.lookupErr != nil {
+				// Secret inspection can fail during preflight, before a
+				// repository result exists. Never label that as absence.
+				assert.NotContains(t, string(doc), "missing-secret:")
+				assert.NotEmpty(t, report.Error)
+				checkInstallDocumentSchema(t, doc)
+				return
+			}
+			require.Len(t, report.Repos, 1)
+			require.Equal(t, installOutcomeFailed, report.Repos[0].Outcome)
+			var got []string
+			for _, action := range report.Repos[0].Actions {
+				if strings.HasPrefix(action.Component, "missing-secret:") {
+					assert.Equal(t, "error", action.Action)
+					assert.Nil(t, action.Current)
+					assert.Nil(t, action.New)
+					got = append(got, action.Component)
+				}
+			}
+			assert.ElementsMatch(t, tc.want, got)
+			checkInstallDocumentSchema(t, doc)
+		})
+	}
+}

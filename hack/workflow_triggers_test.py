@@ -53,7 +53,7 @@ def test_mint_deploy_app_ids_match_roles() -> None:
         if step.get("name") == "Deploy public mint Worker with production App keys"
     )
     run = deploy_step["run"]
-    roles_match = re.search(r"^\s*--roles\s+([^\s\\]+)", run, re.MULTILINE)
+    roles_match = re.search(r'^\s*--roles\s+"?([^\s"\\]+)', run, re.MULTILINE)
     assert roles_match, "mint deploy step must declare its --roles list"
     roles = roles_match.group(1).split(",")
 
@@ -70,6 +70,21 @@ def test_mint_deploy_app_ids_match_roles() -> None:
     assert re.findall(r"FULLSEND_[A-Z0-9_]+_APP_ID", guard_block) == expected_vars
     assert 'echo "::error::Required environment variable ${app_id_var} is empty"' in guard_block
     assert "exit 1" in guard_block
+
+
+def test_mint_deploy_always_enables_conflicting_dns_replacement() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "mint-deploy.yml").read_text())
+    deploy_step = next(
+        step
+        for step in workflow["jobs"]["deploy"]["steps"]
+        if step.get("name") == "Deploy public mint Worker with production App keys"
+    )
+    run = deploy_step["run"]
+    args_start = run.index("mint_deploy_args=(")
+    args_end = run.index(")", args_start)
+    deploy_args = run[args_start:args_end]
+    assert deploy_args.count("--replace-conflicting-dns-records") == 1
+    assert 'go run ./cmd/fullsend mint deploy "${mint_deploy_args[@]}"' in run
 
 
 def test_trigger_parser_reads_on_keys(tmp_path: Path) -> None:
