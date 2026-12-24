@@ -18,7 +18,7 @@ const fakeGHScript = `#!/usr/bin/env bash
 printf 'host=%s token=%s args=%s\n' "${GH_HOST-unset}" "${GH_ENTERPRISE_TOKEN-unset}" "$*" >> "${GH_CALLS:?}"
 case "$*" in
   *releases/latest*) echo v1.2.3 ;;
-  *git/tags/*) exit 1 ;;
+  *git/tags/*) echo '{"message":"Not Found"}'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   *tags?per_page*) echo '[]' ;;
 esac
 exit 0
@@ -109,7 +109,7 @@ func TestInstallCLIActionReleaseStepsUseJobHost(t *testing.T) {
 		t.Run("resolve with workflow_sha/"+host.serverURL, func(t *testing.T) {
 			calls := run(t, resolve, host.serverURL,
 				"WORKFLOW_SHA=0123456789abcdef0123456789abcdef01234567")
-			require.NotEmpty(t, calls)
+			require.Len(t, calls, 2, "a 404 for a commit SHA is not retried")
 			for _, call := range calls {
 				assert.True(t, strings.HasPrefix(call, wantPrefix), call)
 			}
