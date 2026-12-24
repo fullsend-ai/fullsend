@@ -15,10 +15,9 @@ import (
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/retryselect"
 )
 
-// shadowSuiteDir makes a suite directory with a rules file, two feature
-// files and two list files the working directory, and returns the artifact
-// directory the selection is saved in. The t.Setenv calls make these tests
-// serial.
+// shadowSuiteDir makes a suite directory with a rules file and two
+// feature files the working directory, and returns the artifact directory the
+// selection is saved in. The t.Setenv calls make these tests serial.
 func shadowSuiteDir(t *testing.T, rules string) string {
 	t.Helper()
 	suite := t.TempDir()
@@ -26,8 +25,6 @@ func shadowSuiteDir(t *testing.T, rules string) string {
 		changeselect.RulesFile:   rules,
 		"features/a/one.feature": "Feature: one\n",
 		"features/b/two.feature": "Feature: two\n",
-		"lists/live-only.txt":    "features/a/one.feature:3 # needs a real model\n",
-		"lists/emulated.txt":     "x 2 4 features/b/two.feature:5 features/b/two.feature:9\n",
 	} {
 		p := filepath.Join(suite, name)
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
@@ -38,7 +35,6 @@ func shadowSuiteDir(t *testing.T, rules string) string {
 	t.Setenv(artifactDirEnv, artifacts)
 	t.Setenv("ENVIRONMENT", "stage")
 	t.Setenv(retryselect.EnvVar, "")
-	t.Setenv(changeselect.SeedEnvVar, "")
 	t.Setenv(changeselect.PicksEnvVar, "")
 	return artifacts
 }
@@ -59,8 +55,7 @@ func readChangeSelection(t *testing.T, artifacts string) changeSelectionRecord {
 	return record
 }
 
-const shadowRules = "^e2e/behaviour/(features/.+\\.feature)$ $1\n^docs/ @stage none\n" +
-	"always @stage lists/live-only.txt\nrotate @stage 2 lists/emulated.txt\n"
+const shadowRules = "^e2e/behaviour/(features/.+\\.feature)$ $1\n^docs/ @stage none\n"
 
 func TestShadowChangeSelectionRecordsANarrowedSelectionAndRunsEverything(t *testing.T) {
 	artifacts := shadowSuiteDir(t, shadowRules)
@@ -92,41 +87,6 @@ func TestShadowChangeSelectionUsesPicks(t *testing.T) {
 	require.NoError(t, os.WriteFile(picks, []byte("not JSON"), 0o600))
 	suiteFeaturePaths(t, "behaviour", []string{"features"})
 	assert.True(t, readChangeSelection(t, artifacts).All, "an unreadable picks file must select everything")
-}
-
-func TestShadowChangeSelectionRecordsTheBaselineForAnUnknownFile(t *testing.T) {
-	artifacts := shadowSuiteDir(t, shadowRules)
-	writeChangeList(t, "internal/cli/run.go\n")
-	t.Setenv(changeselect.SeedEnvVar, "7")
-
-	got := suiteFeaturePaths(t, "behaviour", []string{"features"})
-
-	assert.Equal(t, []string{"features"}, got)
-	record := readChangeSelection(t, artifacts)
-	assert.True(t, record.All)
-	assert.Contains(t, record.Reason, "internal/cli/run.go")
-	assert.Equal(t, &changeSelectionBaseline{
-		Always:   []string{"features/a/one.feature:3"},
-		Rotation: []string{"features/b/two.feature:9"},
-	}, record.Baseline)
-	assert.Empty(t, record.BaselineNote)
-}
-
-func TestShadowChangeSelectionRecordsWhyThereIsNoBaseline(t *testing.T) {
-	for name, seed := range map[string]string{"no seed": "", "a seed that is not a number": "tuesday"} {
-		t.Run(name, func(t *testing.T) {
-			artifacts := shadowSuiteDir(t, shadowRules)
-			writeChangeList(t, "internal/cli/run.go\n")
-			t.Setenv(changeselect.SeedEnvVar, seed)
-
-			assert.Equal(t, []string{"features"}, suiteFeaturePaths(t, "behaviour", []string{"features"}))
-
-			record := readChangeSelection(t, artifacts)
-			assert.True(t, record.All)
-			assert.Nil(t, record.Baseline)
-			assert.Contains(t, record.BaselineNote, "no rotation seed")
-		})
-	}
 }
 
 func TestShadowChangeSelectionSkipsWithoutAUsableListOrRules(t *testing.T) {

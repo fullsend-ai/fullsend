@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -34,16 +33,6 @@ type changeSelectionRecord struct {
 	// Picked is true when no rule could narrow the change and the picks
 	// made for it stand in for every scenario.
 	Picked bool `json:"picked"`
-
-	// Baseline is what the environment would run in place of every
-	// scenario when All is true; nil when it has none.
-	Baseline     *changeSelectionBaseline `json:"baseline,omitempty"`
-	BaselineNote string                   `json:"baseline_note,omitempty"`
-}
-
-type changeSelectionBaseline struct {
-	Always   []string `json:"always"`
-	Rotation []string `json:"rotation"`
 }
 
 // shadowChangeSelection reports which of the run's feature paths the
@@ -79,13 +68,6 @@ func shadowChangeSelection(t *testing.T, featurePaths []string) {
 	}
 
 	run := changeselect.Run{Environment: env.LoadRunnerConfig().Environment}
-	if raw := strings.TrimSpace(os.Getenv(changeselect.SeedEnvVar)); raw != "" {
-		if seed, err := strconv.Atoi(raw); err == nil {
-			run.RotationSeed = &seed
-		} else {
-			t.Logf("[change-select] ignoring %s=%q: not a whole number", changeselect.SeedEnvVar, raw)
-		}
-	}
 	if picksPath := strings.TrimSpace(os.Getenv(changeselect.PicksEnvVar)); picksPath != "" {
 		if picks, err := changeselect.ReadPicks(picksPath); err == nil {
 			run.Picks = picks.Paths()
@@ -96,19 +78,12 @@ func shadowChangeSelection(t *testing.T, featurePaths []string) {
 	sel := rules.Select(os.DirFS("."), featurePaths, changed, run)
 	record := changeSelectionRecord{
 		Mode: "shadow", Environment: run.Environment, ChangedFiles: len(changed),
-		All: sel.All, Reason: sel.Reason, Paths: sel.Paths, Picked: sel.Picked, BaselineNote: sel.BaselineNote,
+		All: sel.All, Reason: sel.Reason, Paths: sel.Paths, Picked: sel.Picked,
 	}
 	summary := "no scenario of this run"
 	switch {
-	case sel.HasBaseline:
-		record.Baseline = &changeSelectionBaseline{Always: sel.Always, Rotation: sel.Rotation}
-		summary = fmt.Sprintf("every scenario (%s); the %s baseline is %d always-run and %d rotating feature paths",
-			sel.Reason, run.Environment, len(sel.Always), len(sel.Rotation))
 	case sel.All:
 		summary = fmt.Sprintf("every scenario (%s)", sel.Reason)
-		if sel.BaselineNote != "" {
-			summary += "; no baseline: " + sel.BaselineNote
-		}
 	case len(sel.Paths) > 0:
 		summary = "only " + strings.Join(sel.Paths, " ")
 	}

@@ -15,16 +15,6 @@
 // Selection fails open: a file no rule matches, an empty change list, or a
 // rule naming a feature path that does not exist selects everything.
 //
-// A baseline line says what an environment runs in place of every scenario
-// when a change selects everything:
-//
-//	always [@environment,...] <list file>
-//	rotate [@environment,...] <parts> <list file>
-//
-// "always" takes every feature path in the list file, and "rotate" one part
-// in <parts> of them, chosen by the run's rotation seed. A list file is any
-// text file; its feature paths are the fields that start with "features/".
-//
 // Most changes touch files no rule can answer for. When the run has Picks,
 // the scenarios chosen by comparing the change with the scenario texts,
 // those run in place of every scenario, together with the scenarios of the
@@ -42,7 +32,6 @@ import (
 	"os"
 	"path"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -51,10 +40,6 @@ import (
 // the repository root. CI writes it; unset means no change list is known.
 const EnvVar = "BEHAVIOUR_CHANGED_FILES"
 
-// SeedEnvVar names the run's rotation seed, a whole number that differs
-// from run to run, such as the CI run number.
-const SeedEnvVar = "BEHAVIOUR_ROTATION_SEED"
-
 // RulesFile is the rules file, relative to the suite's directory.
 const RulesFile = "selection.txt"
 
@@ -62,21 +47,13 @@ const (
 	effectNone = "none"
 	effectAll  = "all"
 
-	baselineAlways = "always"
-	baselineRotate = "rotate"
-
 	basicKeyword = "basic"
-
-	featurePrefix = "features/"
 )
 
 // Rules is a parsed rules file.
 type Rules struct {
 	// Changes are the change rules, in file order.
 	Changes []Rule
-
-	// Baselines say what runs in place of every scenario.
-	Baselines []Baseline
 
 	// Basics are the scenarios that run whenever a run's picks are used.
 	Basics []string
@@ -103,31 +80,10 @@ type Rule struct {
 	Line int
 }
 
-// Baseline is one baseline line.
-type Baseline struct {
-	// Environments limits the line to these ENVIRONMENT values; empty
-	// means every environment.
-	Environments []string
-
-	// Parts is 1 for "always", or the number of parts a "rotate" list is
-	// cut into.
-	Parts int
-
-	// List is the list file, relative to the suite's directory.
-	List string
-
-	// Line is the baseline's line in the rules file.
-	Line int
-}
-
 // Run describes the run a selection is for.
 type Run struct {
 	// Environment is the run's ENVIRONMENT value.
 	Environment string
-
-	// RotationSeed picks the part a "rotate" baseline runs; nil when the
-	// run has none.
-	RotationSeed *int
 
 	// Picks are the scenarios picked for the change; empty when the run
 	// has none.
@@ -149,20 +105,6 @@ type Selection struct {
 	// Paths are the run's feature paths the change can affect when All
 	// is false. Empty means the change affects none of them.
 	Paths []string
-
-	// HasBaseline is true when All is true and the run's environment has
-	// a baseline to run in place of every scenario: Always and Rotation.
-	HasBaseline bool
-
-	// Always are the run's feature paths the baseline always runs.
-	Always []string
-
-	// Rotation are the run's feature paths in this run's rotating part.
-	Rotation []string
-
-	// BaselineNote says why a baseline that applies to the environment
-	// could not be worked out; HasBaseline is then false.
-	BaselineNote string
 }
 
 // ParseRules reads a rules file. Blank lines and lines starting with "#"
@@ -180,15 +122,6 @@ func ParseRules(r io.Reader) (Rules, error) {
 		if len(rest) > 0 && strings.HasPrefix(rest[0], "@") {
 			environments = strings.Split(strings.TrimPrefix(rest[0], "@"), ",")
 			rest = rest[1:]
-		}
-		if fields[0] == baselineAlways || fields[0] == baselineRotate {
-			baseline, err := parseBaseline(fields[0], rest)
-			if err != nil {
-				return Rules{}, fmt.Errorf("line %d: %w", n, err)
-			}
-			baseline.Environments, baseline.Line = environments, n
-			rules.Baselines = append(rules.Baselines, baseline)
-			continue
 		}
 		if fields[0] == basicKeyword {
 			if len(rest) == 0 || environments != nil {
@@ -224,25 +157,6 @@ func ParseRules(r io.Reader) (Rules, error) {
 	return rules, nil
 }
 
-// parseBaseline reads the fields after a baseline keyword and its
-// environments.
-func parseBaseline(keyword string, rest []string) (Baseline, error) {
-	if keyword == baselineAlways {
-		if len(rest) != 1 {
-			return Baseline{}, fmt.Errorf("want %s [@environment,...] <list file>", baselineAlways)
-		}
-		return Baseline{Parts: 1, List: rest[0]}, nil
-	}
-	if len(rest) != 2 {
-		return Baseline{}, fmt.Errorf("want %s [@environment,...] <parts> <list file>", baselineRotate)
-	}
-	parts, err := strconv.Atoi(rest[0])
-	if err != nil || parts < 2 {
-		return Baseline{}, fmt.Errorf("%s needs a whole number of parts of 2 or more, got %q", baselineRotate, rest[0])
-	}
-	return Baseline{Parts: parts, List: rest[1]}, nil
-}
-
 // ReadChanged reads a change list: one path per line, blank lines skipped.
 func ReadChanged(listPath string) ([]string, error) {
 	data, err := os.ReadFile(listPath)
@@ -259,13 +173,11 @@ func ReadChanged(listPath string) ([]string, error) {
 }
 
 // Select returns which of featurePaths the changed files can affect in
-// run. fsys must resolve feature paths and list files the way godog
-// resolves feature paths, by the same relative paths.
+// run. fsys must resolve feature paths the way godog does, by the same
+// relative paths.
 func (rules Rules) Select(fsys fs.FS, featurePaths, changed []string, run Run) Selection {
 	all := func(reason string) Selection {
-		sel := Selection{All: true, Reason: reason}
-		rules.baseline(fsys, featurePaths, run, &sel)
-		return sel
+		return Selection{All: true, Reason: reason}
 	}
 	if len(changed) == 0 {
 		return all("the change list is empty")
@@ -317,77 +229,6 @@ func (rules Rules) match(file, environment string) (Rule, bool) {
 		}
 	}
 	return Rule{}, false
-}
-
-// baseline fills sel's baseline from the baseline lines that apply to the
-// run's environment. A list file that cannot be read, or a rotation
-// without a seed, leaves no baseline and says why: a partial baseline
-// must not stand in for every scenario.
-func (rules Rules) baseline(fsys fs.FS, featurePaths []string, run Run, sel *Selection) {
-	var always, rotation []string
-	found := false
-	for _, b := range rules.Baselines {
-		if !applies(b.Environments, run.Environment) {
-			continue
-		}
-		found = true
-		listed, err := readList(fsys, b.List)
-		if err != nil {
-			sel.BaselineNote = fmt.Sprintf("baseline on line %d: %v", b.Line, err)
-			return
-		}
-		if b.Parts == 1 {
-			always = append(always, listed...)
-			continue
-		}
-		if run.RotationSeed == nil {
-			sel.BaselineNote = fmt.Sprintf("baseline on line %d rotates and the run has no rotation seed", b.Line)
-			return
-		}
-		rotation = append(rotation, rotate(listed, b.Parts, *run.RotationSeed)...)
-	}
-	if !found {
-		return
-	}
-	sel.HasBaseline = true
-	sel.Always = intersect(featurePaths, always)
-	sel.Rotation = intersect(featurePaths, rotation)
-}
-
-// readList returns the feature paths in a list file: the fields that start
-// with "features/", up to a "#" that starts a comment.
-func readList(fsys fs.FS, listFile string) ([]string, error) {
-	data, err := fs.ReadFile(fsys, listFile)
-	if err != nil {
-		return nil, err
-	}
-	var listed []string
-	for _, line := range strings.Split(string(data), "\n") {
-		for _, field := range strings.Fields(line) {
-			if strings.HasPrefix(field, "#") {
-				break
-			}
-			if strings.HasPrefix(field, featurePrefix) {
-				listed = append(listed, field)
-			}
-		}
-	}
-	return listed, nil
-}
-
-// rotate returns the part of listed that seed picks out of parts equal
-// parts. Any parts consecutive seeds pick every entry exactly once.
-func rotate(listed []string, parts, seed int) []string {
-	sorted := append([]string(nil), listed...)
-	sort.Strings(sorted)
-	pick := ((seed % parts) + parts) % parts
-	var out []string
-	for i, p := range sorted {
-		if i%parts == pick {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // expand fills tmpl's capture-group references from pattern's match of file.
