@@ -655,7 +655,8 @@ type ChangeProposal struct {
 	// HeadRepo identifies the repository the head branch lives in, as
 	// "owner/repo" on both GitHub and GitLab (GitLab resolves a fork's
 	// numeric source project ID to its path_with_namespace). Empty when
-	// the forge doesn't report it (e.g. a deleted fork). Used to tell a
+	// the forge doesn't report it (e.g. a deleted fork, or a GitLab fork
+	// the caller cannot read). Used to tell a
 	// same-named branch in an unrelated fork apart from one in the repo
 	// actually being checked, since Head alone is just a bare ref name.
 	HeadRepo string
