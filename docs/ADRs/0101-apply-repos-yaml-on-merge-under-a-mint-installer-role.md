@@ -24,6 +24,10 @@ Accepted
 the reusable apply workflow also verifies the calling workflow, and that the
 push changed `repos.yaml`, before it requests `installer`/`write`.*
 
+*Amended by [ADR 0185](0185-require-a-verified-cli-for-managed-apply.md):
+the managed apply workflow must use a CLI that is verified to come from the
+same immutable commit as the reusable workflow.*
+
 <!-- ADRs are point-in-time records, but not fully frozen after acceptance.
      Minor annotations are welcome: cross-references to related ADRs, short
      notes linking to newer decisions, or clarifying remarks. However, do not
@@ -131,20 +135,8 @@ repository to other repositories.
     `repos install`.
   - On a schedule, it runs `repos status`. When drift occurs, it opens one
     issue or updates that issue.
-  - It uses a CLI that is verified to come from the same immutable commit as
-    the reusable workflow. It gets that CLI in one of two ways. First, it
-    installs a release asset, but only after it verifies that the asset was
-    built from that commit. Second, it builds the CLI from source at that
-    commit. For example, when `fullsend_ref` is a branch such as `main`, no
-    release agrees with the commit, and the workflow builds from source. When
-    it cannot get a verified CLI, the run stops before any write.
-    - The shared fullsend action today checks only that a release tag points
-      at the commit. It does not verify that the release asset was built from
-      that commit. The managed workflow must add that verification, or build
-      from source. A tag lookup alone does not satisfy this bullet.
-    - A fall back to the latest release, or to a release of a different
-      commit, does not satisfy this bullet. A vendored binary does not satisfy
-      it either.
+  - It installs the CLI release that agrees with `fullsend_ref`, and it
+    verifies the CLI asset against the same immutable commit.
   - Apply and the two checks are in different reusable workflows. GitHub
     examines the permissions of each job in a called workflow, also of a job
     that does not run. If one reusable workflow holds all the jobs, each caller
