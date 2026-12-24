@@ -1207,11 +1207,17 @@ scenario and saves the ones it picks:
 go run ./hack/behaviour-select -base origin/main -title "fix: the PR title" -o picks.json
 ```
 
-It picks the five scenarios that share the most telling words with the change,
-and adds those a small model names. By default it asks Claude through the
-`claude` CLI, with no tools; `-model-command` takes any command that reads a
-prompt on stdin. The model can only add scenarios. If it fails or gives no
-usable answer, the command fails and writes no file.
+It picks the five scenarios that share the most telling words with the change.
+That needs no model and no credentials. `-model <name>` also asks a model,
+which can only add scenarios: through the `claude` CLI with no tools, or
+through any command that reads a prompt on stdin (`-model-command`). If the
+model fails or gives no usable answer, the command fails and writes no file.
+
+The command also applies the rules of the checked-out `selection.txt` and
+prints the scenarios the change needs, with the reason for each. The
+`behaviour selection (report only)` job of `behaviour-github-emulator.yml` puts
+that report in its job summary on every pull request and merge group, by words
+alone. The job is not a required check, and every scenario still runs.
 
 Set `BEHAVIOUR_PICKS` to the saved file. When no rule matches a changed file,
 the selection is then the picks, the scenarios other rules selected, and those
@@ -1264,7 +1270,7 @@ A partial baseline never stands in for every scenario.
 
 In CI the live `behaviour` job passes the change list, and the run number as
 the rotation seed, on `merge_group` and `/ok-to-test <sha> live` runs. A push
-to `main` and the emulator job do not pass a change list yet.
+to `main` and the emulator's suite jobs do not pass a change list yet.
 
 ### Repo allocation via the shared slot driver
 

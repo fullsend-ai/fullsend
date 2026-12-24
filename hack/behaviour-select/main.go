@@ -1,11 +1,14 @@
 // Command behaviour-select picks the behaviour scenarios a change needs, by
 // comparing the change with the text of every scenario: the closest ones by
-// shared words, plus those a model adds. It saves them as a picks file, which
-// the suite reads through BEHAVIOUR_PICKS (pkg/behaviourtest/changeselect).
+// shared words, plus those a model adds when -model names one. It saves them
+// as a picks file, which the suite reads through BEHAVIOUR_PICKS
+// (pkg/behaviourtest/changeselect), and prints what the change selects once
+// the suite's rules are applied, as Markdown.
 //
-//	go run ./hack/behaviour-select -base origin/main -head HEAD -title "fix: ..." -o picks.json
+//	go run ./hack/behaviour-select -base origin/main -title "fix: ..." -o picks.json
 //
-// The model can only add scenarios. If it fails or gives no usable answer the
+// The rules are read from the checkout, so check out the change first. The
+// model can only add scenarios. If it fails or gives no usable answer the
 // command fails and writes no file, and a run without picks selects every
 // scenario.
 package main
@@ -17,8 +20,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"html"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -31,7 +37,9 @@ const (
 	wordPicks    = 5
 	maxDiffBytes = 160_000
 	modelTimeout = 5 * time.Minute
-	defaultModel = "claude-haiku-5-5"
+
+	// The report is for the environment every pull request runs in.
+	reportEnvironment = "github-emulator"
 
 	// The model gets no tools and no settings: the change is untrusted text.
 	defaultCommand = `claude -p --model "$MODEL" --system-prompt "$SYSTEM_PROMPT" --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence`
@@ -55,12 +63,16 @@ func main() {
 	base := flag.String("base", "origin/main", "commit the change starts from")
 	head := flag.String("head", "HEAD", "commit with the change")
 	title := flag.String("title", "", "title of the pull request")
-	model := flag.String("model", defaultModel, "model name, passed to the command as $MODEL")
+	model := flag.String("model", "", "model to ask as well, passed to the command as $MODEL; empty matches words only")
 	command := flag.String("model-command", defaultCommand, "shell command that reads the prompt on stdin and prints the answer; $SYSTEM_PROMPT holds the instructions")
 	out := flag.String("o", "behaviour-picks.json", "picks `file` to write")
 	flag.Parse()
 
-	picks, err := selectPicks(*repo, *base, *head, *title, *model, *command)
+	picks, scenarios, err := selectPicks(*repo, *base, *head, *title, *model, *command)
+	var summary string
+	if err == nil {
+		summary, err = report(*repo, picks, scenarios)
+	}
 	if err == nil {
 		var data []byte
 		if data, err = json.MarshalIndent(picks, "", "  "); err == nil {
@@ -71,39 +83,105 @@ func main() {
 		fmt.Fprintln(os.Stderr, "behaviour-select:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("%d scenarios picked: %d by words, %d by the model\n", len(picks.Paths()), len(picks.Words), len(picks.Model))
+	fmt.Print(summary)
 }
 
-func selectPicks(repo, base, head, title, model, command string) (changeselect.Picks, error) {
+func selectPicks(repo, base, head, title, model, command string) (changeselect.Picks, []changeselect.Scenario, error) {
 	var picks changeselect.Picks
 	headSHA, err := git(repo, "rev-parse", "--verify", head+"^{commit}")
 	if err != nil {
-		return picks, err
+		return picks, nil, err
 	}
 	// From the merge base, so what main gained since is not part of the change.
 	baseSHA, err := git(repo, "merge-base", base, head)
 	if err != nil {
-		return picks, err
+		return picks, nil, err
 	}
 	picks.Base, picks.Head, picks.ModelName = strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA), model
 
 	scenarios, catalogue, err := readScenarios(repo, picks.Head)
 	if err != nil {
-		return picks, err
+		return picks, nil, err
 	}
 	change, err := describeChange(repo, picks.Base, picks.Head, title)
 	if err != nil {
-		return picks, err
+		return picks, nil, err
 	}
 	picks.Words = changeselect.MatchWords(scenarios, change, wordPicks)
 
+	if model == "" {
+		return picks, scenarios, nil
+	}
 	prompt := change + "\n<scenarios>" + catalogue + "\n</scenarios>\n"
 	answer, err := askModel(command, model, prompt)
 	if err != nil {
-		return picks, err
+		return picks, nil, err
 	}
 	picks.Model, err = parseAnswer(answer, scenarios)
-	return picks, err
+	return picks, scenarios, err
+}
+
+// report says, as Markdown, which scenarios the change selects: the suite's
+// rules decide first, and the picks answer for the files no rule matches.
+func report(repo string, picks changeselect.Picks, scenarios []changeselect.Scenario) (string, error) {
+	suite := os.DirFS(filepath.Join(repo, suiteDir))
+	rulesText, err := fs.ReadFile(suite, changeselect.RulesFile)
+	if err != nil {
+		return "", err
+	}
+	rules, err := changeselect.ParseRules(bytes.NewReader(rulesText))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", changeselect.RulesFile, err)
+	}
+	// Both names of a renamed file count as changed.
+	names, err := git(repo, "diff", "--name-only", "--no-renames", picks.Base, picks.Head)
+	if err != nil {
+		return "", err
+	}
+	changed := strings.FieldsFunc(names, func(r rune) bool { return r == '\n' })
+	sel := rules.Select(suite, []string{"features"}, changed, changeselect.Run{Environment: reportEnvironment, Picks: picks.Paths()})
+
+	const heading = "### Behaviour scenarios this change needs\n\n"
+	const shadow = " This is only a report: every scenario still runs.\n"
+	if sel.All {
+		return fmt.Sprintf("%sAll %d: %s.%s", heading, len(scenarios), sel.Reason, shadow), nil
+	}
+	why := map[string]string{}
+	for _, p := range rules.Basics {
+		why[p] = "always runs"
+	}
+	for _, m := range picks.Model {
+		why[m.Path] = "picked by the model"
+	}
+	for _, p := range picks.Words {
+		why[p] = "wording is close to the change"
+	}
+	var rows strings.Builder
+	n := 0
+	for _, s := range scenarios {
+		if !covers(sel.Paths, s.Path) {
+			continue
+		}
+		n++
+		reason := why[s.Path]
+		if reason == "" || !sel.Picked {
+			reason = "its feature file changed"
+		}
+		_, name, _ := strings.Cut(firstLine(s.Text), ":")
+		fmt.Fprintf(&rows, "- `%s` %s (%s)\n", s.Path, html.EscapeString(strings.TrimSpace(name)), reason)
+	}
+	return fmt.Sprintf("%s%d of %d.%s\n%s", heading, n, len(scenarios), shadow, rows.String()), nil
+}
+
+// covers reports whether one of paths is scenario, its file or a directory
+// above it.
+func covers(paths []string, scenario string) bool {
+	for _, p := range paths {
+		if scenario == p || strings.HasPrefix(scenario, p+":") || strings.HasPrefix(scenario, p+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // scenarioID is how the prompt names scenario i, and how the model answers.
@@ -195,7 +273,7 @@ func askModel(command, model, prompt string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	ctx, cancel := context.WithTimeout(context.Background(), modelTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)

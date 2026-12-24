@@ -40,6 +40,7 @@ func testRepo(t *testing.T) string {
 	}
 	write(suiteDir+"features/dispatch/kill.feature", "Feature: dispatch\n\n  @tag\n  Scenario: Kill switch blocks a fork\n    Given a fork\n\n  Scenario: Jira poll\n    Given a ticket\n")
 	write("internal/kill.go", "package internal\n")
+	write(suiteDir+"selection.txt", "^docs/ none\n^go[.]mod$ all\n^e2e/behaviour/(features/.+)$ $1\nbasic "+jira+"\n")
 	run("init", "-q")
 	run("add", ".")
 	run("commit", "-q", "--no-gpg-sign", "-m", "one")
@@ -55,7 +56,7 @@ func TestSelectPicks(t *testing.T) {
 	seen := filepath.Join(t.TempDir(), "prompt")
 	answer := `Sure: {"scenarios": [{"id": "S002", "why": "polls"}]}`
 
-	picks, err := selectPicks(repo, "HEAD^", "HEAD", "fix: kill switch", "m", "cat > '"+seen+"'; echo '"+answer+"'")
+	picks, _, err := selectPicks(repo, "HEAD^", "HEAD", "fix: kill switch", "m", "cat > '"+seen+"'; echo '"+answer+"'")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,11 +93,58 @@ func TestSelectPicksFailsWithoutAUsableAnswer(t *testing.T) {
 		"no list":          `echo '{"behaviour": "x"}'`,
 		"unknown scenario": `echo '{"scenarios": [{"id": "S003"}]}'`,
 	} {
-		if _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", command); err == nil {
+		if _, _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", command); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
-	if picks, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", `echo '{"scenarios": []}'`); err != nil || len(picks.Words) == 0 {
+	if picks, _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", `echo '{"scenarios": []}'`); err != nil || len(picks.Words) == 0 {
 		t.Errorf("empty list: picks %v, error %v; want the word matches", picks, err)
 	}
+}
+
+func TestReportWithoutAModel(t *testing.T) {
+	repo := testRepo(t)
+	commit := func(name, text string) {
+		t.Helper()
+		file := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "."}, {"commit", "-q", "--no-gpg-sign", "-m", name}} {
+			if _, err := git(repo, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check := func(what string, want ...string) {
+		t.Helper()
+		// A command that fails: without a model name it must not run.
+		picks, scenarios, err := selectPicks(repo, "HEAD^", "HEAD", "", "", "exit 1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := report(repo, picks, scenarios)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range append(want, "every scenario still runs") {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: report lacks %q:\n%s", what, w, got)
+			}
+		}
+	}
+	check("product code", "2 of 2.",
+		"- `"+kill+"` Kill switch blocks a fork (wording is close to the change)\n",
+		"- `"+jira+"` Jira poll (always runs)\n")
+	commit("docs/fork.md", "fork\n")
+	check("docs", "0 of 2.")
+	commit("go.mod", "module fork\n")
+	check("go.mod", "All 2: go.mod matches the rule on line 2.")
+	commit("internal/other.go", "package zzz\n")
+	check("no shared word", "All 2: no rule matches internal/other.go.")
+	commit(suiteDir+"features/new.feature", "Feature: new\n\n  Scenario: Fork <n>\n    Given a fork\n")
+	check("feature file", "1 of 3.", "- `features/new.feature:3` Fork &lt;n&gt; (its feature file changed)\n")
 }

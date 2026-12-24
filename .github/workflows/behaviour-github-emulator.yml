@@ -301,6 +301,37 @@ jobs:
             !${{ runner.temp }}/bt-github-emulator/stack/runner-*/_work/**
           if-no-files-found: warn
 
+  # Reports which scenarios the change needs, in the job summary. Shadow mode:
+  # the shards above run every scenario whatever it says. It compares words, so
+  # it needs no model and no secrets. Not in the result job's needs, and a
+  # failure here is only a warning.
+  behaviour-selection:
+    name: behaviour selection (report only)
+    if: ${{ !inputs.features }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fullsend
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Report the scenarios this change needs
+        env:
+          # A pull request is checked out merged into its base, HEAD^1.
+          BASE: ${{ github.event.merge_group.base_sha || (github.event_name == 'pull_request' && 'HEAD^1') || 'origin/main' }}
+          TITLE: ${{ github.event.pull_request.title || github.event.merge_group.head_commit.message }}
+        run: |
+          go run ./hack/behaviour-select -base "$BASE" -title "$TITLE" -o "$RUNNER_TEMP/picks.json" > "$RUNNER_TEMP/selection.md" ||
+            { echo "::warning::No behaviour selection for this change"; exit 0; }
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/selection.md"
+
   # The one check to require: green only when every shard and playback passed.
   behaviour-github-emulator-result:
     name: behaviour-github-emulator
