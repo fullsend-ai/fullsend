@@ -49,8 +49,38 @@ func TestReposDriftWorkflow(t *testing.T) {
 	assert.Equal(t, map[string]string{"contents": "read", "id-token": "write"}, scan.Permissions)
 	assert.Equal(t, map[string]string{"report": "${{ steps.status.outputs.report }}"}, scan.Outputs)
 	require.Len(t, scan.Steps, 7)
-	assert.Equal(t, "job.workflow_repository != 'fullsend-ai/fullsend'", scan.Steps[0].If)
-	assert.Contains(t, scan.Steps[0].Run, "exit 1")
+	guard := scan.Steps[0]
+	require.Empty(t, guard.If)
+	require.Equal(t, map[string]string{
+		"WORKFLOW_REPO": "${{ job.workflow_repository }}",
+		"WORKFLOW_SHA":  "${{ job.workflow_sha }}",
+	}, guard.Env)
+	t.Run("upstream source before checkout", func(t *testing.T) {
+		bash, err := exec.LookPath("bash")
+		if err != nil {
+			t.Skip("requires bash")
+		}
+		const upstream = "fullsend-ai/fullsend"
+		sha := strings.Repeat("a", 40)
+		for _, tc := range []struct {
+			repo, ref string
+			valid     bool
+		}{
+			{upstream, sha, true}, {"acme/vendored", sha, false},
+			{"", sha, false}, {upstream, "", false}, {upstream, "main", false},
+			{upstream, sha[:39], false}, {upstream, "g" + sha[1:], false},
+		} {
+			cmd := exec.Command(bash, "-c", guard.Run)
+			cmd.Env = []string{"WORKFLOW_REPO=" + tc.repo, "WORKFLOW_SHA=" + tc.ref}
+			out, err := cmd.CombinedOutput()
+			if tc.valid {
+				require.NoError(t, err, "%s", out)
+			} else {
+				require.Error(t, err, "unexpectedly accepted %s at %q", tc.repo, tc.ref)
+				assert.Contains(t, string(out), "::error::")
+			}
+		}
+	})
 	for _, s := range scan.Steps {
 		if s.Uses != "" && !strings.HasPrefix(s.Uses, "./") {
 			assert.Regexp(t, "^actions/[^@]+@[a-f0-9]{40}$", s.Uses)

@@ -30,10 +30,18 @@ Enable it only after the mint supports `installer/read` for the scheduled
 workflow on the calling repository. The repository needs Issues enabled,
 `FULLSEND_MINT_URL` and a root `repos.yaml` that selects the repository.
 
-Even vendored installations must call the pinned upstream workflow.
-A vendored copy has no CLI source and stops before requesting a token.
-The scan builds the CLI from the reusable workflow's commit. It reads
-the scheduled commit in a separate checkout, requests a short-lived
+The vendor collector copies all `reusable-*.yml` files. That copy of
+the drift workflow has no CLI source. Even a vendored installation
+must call the pinned upstream workflow. The scan checks the workflow
+repository and commit before checkout and refuses a local copy.
+
+The daily build is intentional. The shared CLI installer can find a
+release tag for a commit, but it cannot yet verify that the release
+binary was built from that commit. The scan instead checks that the
+checkout matches `job.workflow_sha` and builds from those sources.
+If that check fails, it stops before requesting an installer token.
+
+The scan reads the scheduled commit in a separate checkout, requests a short-lived
 read token for this repository and runs `repos status --json` with
 `--repo`. A nonzero exit can mean drift, a missing installation or a
 failed read. A failed read or incomplete report fails the check and

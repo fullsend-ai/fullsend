@@ -25,12 +25,17 @@ jobs:
     outputs:
       report: ${{ steps.status.outputs.report }}
     steps:
-      - name: Require the pinned upstream workflow even for vendored installs
-        if: job.workflow_repository != 'fullsend-ai/fullsend'
+      - name: Verify the upstream workflow identity before checkout
         shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
-          echo "::error::Call fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml at a reviewed commit. A vendored copy has no CLI source."
-          exit 1
+          set -euo pipefail
+          if [[ "$WORKFLOW_REPO" != fullsend-ai/fullsend || ! "$WORKFLOW_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Call fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml at a reviewed commit. A vendored copy has no CLI source."
+            exit 1
+          fi
 
       - name: Check out the reusable workflow's source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +50,7 @@ jobs:
           go-version-file: fullsend/go.mod
           cache: false
 
+      # Resolving a release tag alone does not verify the binary's origin.
       - name: Build the CLI from the same commit as the workflow
         working-directory: fullsend
         shell: bash
