@@ -388,6 +388,18 @@ administrator, and links to the detailed steps. Each change listed is in the
 release's tag. Releases with no entry, such as v0.56.1 and v0.57.1, need no
 action beyond the [upgrade procedure](#upgrade-procedure).
 
+### Unreleased
+
+- **Jira-originated fix runs.** The CLI adds
+  `fullsend resolve-fix-jira-origin` with `--repo`, `--pr`, `--forge`, and
+  optional `--base-url` flags, plus `fullsend run --artifact-policy-file` and
+  `fullsend prepare-artifacts --run-policy-file` for managed workflow gates.
+  Fullsend now reserves
+  `FULLSEND_JIRA_ORIGIN` for runner-owned issue metadata. Before upgrading,
+  rename or remove any harness-declared variable or runner secret with that
+  name. See [Jira-originated fix runs](../../cli/run.md#jira-origin-in-fix-runs)
+  and [reserved environment names](../../reference/harness-reference.md#reserved-envsandbox-names).
+
 ### v0.59.0
 
 Released 2026-12-09.
