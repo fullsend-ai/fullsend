@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/preset"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
 // Code owners for the files that control privileged apply (ADR 0101).
@@ -102,7 +104,7 @@ func codeOwnersLookupOrder(forgeName string) []string {
 // which is exactly when it must force a code owner review; naming every
 // location keeps a higher-precedence file from taking the managed entries
 // out of review.
-func managedCodeOwnersPatterns(forgeName string, scaffold []forge.TreeFile) []string {
+func managedCodeOwnersPatterns(forgeName string, files []forge.TreeFile, vendored bool) []string {
 	set := map[string]bool{}
 	for _, loc := range codeOwnersLocations(forgeName) {
 		set["/"+loc] = true
@@ -117,7 +119,15 @@ func managedCodeOwnersPatterns(forgeName string, scaffold []forge.TreeFile) []st
 	for _, p := range ForgeConfigFor(forgeName).WorkflowPaths {
 		set["/"+p] = true
 	}
-	for _, f := range scaffold {
+	if forgeName == ForgeGitHub && vendored {
+		// Vendored workflows run local code from either supported defaults layout.
+		set["/.github/workflows/reusable-*.yml"] = true
+		set["/.defaults/"] = true
+		set["/.fullsend/.defaults/"] = true
+		set["/"+scaffold.PerRepoVendoredBinaryPath] = true
+		set["/"+scaffold.VendorManifestPath(scaffold.PerRepoVendorPrefix)] = true
+	}
+	for _, f := range files {
 		if f.Delete {
 			continue
 		}
@@ -153,15 +163,10 @@ func renderCodeOwnersBlock(forgeName string, patterns, owners []string) string {
 	return b.String()
 }
 
-// mergeCodeOwnersBlock returns existing with the managed block replaced by
-// block. A file without a block gets it at the end. With moveToEnd, an
-// existing block also moves to the end, where it takes precedence: GitHub
-// uses the last pattern that matches a file. GitLab passes false: its
-// block opens a section that runs to the next section header, and every
-// section applies regardless of order, so the block is replaced where it
-// is and the user's lines keep their sections. Lines outside the block
-// are kept as they are.
-func mergeCodeOwnersBlock(existing []byte, block string, moveToEnd bool) ([]byte, error) {
+// mergeCodeOwnersBlock places the managed rules last. GitLab combines sections
+// with the same name, so the previous section heading can keep user rules in
+// their original section when the managed block moves.
+func mergeCodeOwnersBlock(existing []byte, block, forgeName string) ([]byte, error) {
 	text := string(existing)
 	begin := strings.Index(text, codeOwnersBlockBegin)
 	end := strings.Index(text, codeOwnersBlockEnd)
@@ -175,10 +180,21 @@ func mergeCodeOwnersBlock(existing []byte, block string, moveToEnd bool) ([]byte
 		}
 		after := text[end+len(codeOwnersBlockEnd):]
 		after = strings.TrimPrefix(after, "\n")
-		if !moveToEnd {
-			return []byte(text[:begin] + block + after), nil
+		prefix := text[:begin]
+		if forgeName == ForgeGitLab {
+			if strings.TrimSpace(after) == "" {
+				return []byte(prefix + block + after), nil
+			}
+			// The END comment does not close the section. Keep its heading
+			// for the entries that follow, even if later sections reopen it.
+			for line := range strings.SplitSeq(text[begin:end], "\n") {
+				header := strings.TrimSpace(line)
+				if strings.HasPrefix(header, "[") || strings.HasPrefix(header, "^[") {
+					prefix += line + "\n"
+				}
+			}
 		}
-		text = text[:begin] + after
+		text = prefix + after
 	}
 	text = strings.TrimRight(text, "\n")
 	if text != "" {
@@ -211,7 +227,7 @@ func managedScaffoldFiles(owner, repo, forgeName string) ([]forge.TreeFile, erro
 // planCodeOwnersFile reads the repository's code owners file and returns
 // it with the managed block for owners. It returns nil when no owners are
 // declared or the forge has no code owners file.
-func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, owners []string) (*codeOwnersFile, error) {
+func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, owners []string, vendored bool) (*codeOwnersFile, error) {
 	if len(owners) == 0 || len(codeOwnersLocations(forgeName)) == 0 {
 		return nil, nil
 	}
@@ -227,8 +243,8 @@ func planCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 	if created {
 		path = codeOwnersLocations(forgeName)[0]
 	}
-	block := renderCodeOwnersBlock(forgeName, managedCodeOwnersPatterns(forgeName, scaffold), owners)
-	merged, err := mergeCodeOwnersBlock(existing, block, forgeName != ForgeGitLab)
+	block := renderCodeOwnersBlock(forgeName, managedCodeOwnersPatterns(forgeName, scaffold, vendored), owners)
+	merged, err := mergeCodeOwnersBlock(existing, block, forgeName)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -258,8 +274,8 @@ func readCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, f
 
 // withCodeOwnersFile appends the planned code owners file to files when
 // it changes.
-func withCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, owners []string, files []forge.TreeFile) ([]forge.TreeFile, *codeOwnersFile, error) {
-	plan, err := planCodeOwnersFile(ctx, client, owner, repo, forgeName, owners)
+func withCodeOwnersFile(ctx context.Context, client forge.Client, cfg InstallConfig, files []forge.TreeFile) ([]forge.TreeFile, *codeOwnersFile, error) {
+	plan, err := planCodeOwnersFile(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners, cfg.VendorBinary)
 	if err != nil || plan == nil || !plan.Changed {
 		return files, plan, err
 	}
@@ -272,7 +288,7 @@ const codeOwnersComponent = "code-owners"
 // preflightCodeOwners plans the code owners file and discards the plan, so
 // install can stop on a file it cannot update before its first write.
 func preflightCodeOwners(ctx context.Context, resolved ResolvedConfig) error {
-	_, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners)
+	_, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners, resolved.Vendor)
 	return err
 }
 
@@ -286,7 +302,7 @@ func codeOwnersErrorAction(err error) ComponentAction {
 // file to commit, if any, and the action that describes it.
 func convergeCodeOwnersFile(ctx context.Context, resolved ResolvedConfig, dryRun bool, progress ProgressFunc) ([]forge.TreeFile, []ComponentAction, error) {
 	repoFullName := resolved.Owner + "/" + resolved.Repo
-	plan, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners)
+	plan, err := planCodeOwnersFile(ctx, resolved.ForgeConfig.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.CodeOwners, resolved.Vendor)
 	if err != nil {
 		detail := "planning code owners: " + err.Error()
 		return nil, []ComponentAction{{Component: codeOwnersComponent, Action: "error", Detail: detail}}, fmt.Errorf("convergence errors: %s", detail)
@@ -344,7 +360,7 @@ func checkResolvedManifestProtection(ctx context.Context, resolved ResolvedConfi
 		}
 		defaultBranch = info.DefaultBranch
 	}
-	return CheckManifestProtection(ctx, client, resolved.Owner, resolved.Repo, resolved.Forge, defaultBranch, resolved.CodeOwners)
+	return CheckManifestProtection(ctx, resolved, defaultBranch)
 }
 
 // PreflightManifestProtection checks every selected repository's manifest
@@ -470,13 +486,16 @@ func RequireManifestProtection(repoFullName string, p ManifestProtection) error 
 // identity that runs the check. Under the installer token that is the
 // installer App. When an admin runs install, it describes the admin, and
 // the mint verifies the installer App's bypass at token issuance.
-func CheckManifestProtection(ctx context.Context, client forge.Client, owner, repo, forgeName, defaultBranch string, codeOwners []string) ManifestProtection {
-	p := ManifestProtection{CodeOwnersDeclared: len(codeOwners) > 0}
-	if forgeName != ForgeGitHub {
-		p.Reason = fmt.Sprintf("%s has no rulesets; privileged apply is decided for GitHub only (ADR 0101)", forgeName)
+func CheckManifestProtection(ctx context.Context, cfg ResolvedConfig, defaultBranch string) ManifestProtection {
+	p := ManifestProtection{CodeOwnersDeclared: len(cfg.CodeOwners) > 0}
+	if cfg.Forge != ForgeGitHub {
+		p.Reason = fmt.Sprintf("%s has no rulesets; privileged apply is decided for GitHub only (ADR 0101)", cfg.Forge)
 		return p
 	}
 	p.Supported = true
+	if configSourceSet(cfg.Config) && !preset.IsRemote(cfg.Config) {
+		p.Problems = append(p.Problems, "privileged apply cannot verify ownership and freshness of a local config_base preset (#10388)")
+	}
 	if !p.CodeOwnersDeclared {
 		p.Problems = append(p.Problems, "repos.yaml declares no code_owners, so install writes no code owners entries")
 	}
@@ -484,7 +503,7 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 		p.Problems = append(p.Problems, "the default branch is unknown, so its rulesets were not read")
 		return p
 	}
-	rulesets, err := client.ListBranchRulesets(ctx, owner, repo, defaultBranch)
+	rulesets, err := cfg.ForgeConfig.Client.ListBranchRulesets(ctx, cfg.Owner, cfg.Repo, defaultBranch)
 	if err != nil {
 		p.Problems = append(p.Problems, safeAPIError("reading the rulesets of "+defaultBranch, err).Error())
 		return p
@@ -531,7 +550,7 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 		}
 		if len(missing) == 0 {
 			p.Rulesets = contributing
-			checkLiveCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners, &p)
+			checkLiveCodeOwnersFile(ctx, cfg, &p)
 			return p
 		}
 		p.Problems = append(p.Problems, fmt.Sprintf("the active rulesets on %s the caller cannot bypass do not together require %s", defaultBranch, strings.Join(missing, " or ")))
@@ -558,11 +577,11 @@ func CheckManifestProtection(ctx context.Context, client forge.Client, owner, re
 // declared owner as eligible to approve a required code owner review:
 // a byte-for-byte current block whose owners GitHub cannot act on still
 // leaves the approval requirement unenforceable (#10704).
-func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, repo, forgeName string, codeOwners []string, p *ManifestProtection) {
-	if len(codeOwners) == 0 {
+func checkLiveCodeOwnersFile(ctx context.Context, cfg ResolvedConfig, p *ManifestProtection) {
+	if len(cfg.CodeOwners) == 0 {
 		return
 	}
-	plan, err := planCodeOwnersFile(ctx, client, owner, repo, forgeName, codeOwners)
+	plan, err := planCodeOwnersFile(ctx, cfg.ForgeConfig.Client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners, cfg.Vendor)
 	if err != nil {
 		p.Problems = append(p.Problems, safeAPIError("checking the code owners file on the default branch", err).Error())
 		return
@@ -581,13 +600,13 @@ func checkLiveCodeOwnersFile(ctx context.Context, client forge.Client, owner, re
 		p.Problems = append(p.Problems, "the fullsend managed code owners entries on the default branch are not current with the declared owners; run repos install and merge its code owners change before enabling privileged apply")
 		return
 	}
-	eligible, err := client.EligibleCodeOwners(ctx, owner, repo, codeOwners)
+	eligible, err := cfg.ForgeConfig.Client.EligibleCodeOwners(ctx, cfg.Owner, cfg.Repo, cfg.CodeOwners)
 	if err != nil {
 		p.Problems = append(p.Problems, safeAPIError("verifying the declared code owners on the default branch", err).Error())
 		return
 	}
 	if len(eligible) == 0 {
-		p.Problems = append(p.Problems, fmt.Sprintf("none of the declared code owners (%s) is a user recognized as eligible to approve a required code owner review, so the approval requirement cannot be enforced; team owners are not verified yet (#10719), so repos.yaml must declare at least one user with write, maintain or admin access", strings.Join(codeOwners, ", ")))
+		p.Problems = append(p.Problems, fmt.Sprintf("none of the declared code owners (%s) could be verified for required review. Declare at least one @user with write, maintain or admin access. The check cannot verify email addresses or team owners (#10719)", strings.Join(cfg.CodeOwners, ", ")))
 	}
 }
 
@@ -605,7 +624,7 @@ func checkCodeOwners(ctx context.Context, cfg ResolvedConfig, status *RepoStatus
 	if len(cfg.CodeOwners) == 0 {
 		return
 	}
-	plan, err := planCodeOwnersFile(ctx, cfg.ForgeConfig.Client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners)
+	plan, err := planCodeOwnersFile(ctx, cfg.ForgeConfig.Client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners, cfg.Vendor)
 	if err != nil {
 		status.Error = fmt.Sprintf("checking code owners for %s/%s: %v", cfg.Owner, cfg.Repo, err)
 		return

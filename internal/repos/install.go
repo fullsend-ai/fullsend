@@ -391,7 +391,7 @@ func Install(ctx context.Context, cfg InstallConfig,
 	// workflow files and the code owners file (ADR 0101), keeping the
 	// other lines of an existing code owners file.
 	if len(cfg.CodeOwners) > 0 {
-		files, _, err = withCodeOwnersFile(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners, files)
+		files, _, err = withCodeOwnersFile(ctx, client, cfg, files)
 		if err != nil {
 			return result, fmt.Errorf("planning code owners: %w", err)
 		}

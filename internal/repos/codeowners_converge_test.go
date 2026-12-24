@@ -31,6 +31,39 @@ func TestInstall_WritesCodeOwnersFile(t *testing.T) {
 	assert.Contains(t, content, "/.github/workflows/fullsend.yml @acme/admins\n")
 }
 
+func TestVendoredCodeOwners_InstallAndProtection(t *testing.T) {
+	ctx := context.Background()
+	fc := newFakeClientWithRepo()
+	cfg := baseCfg()
+	cfg.VendorBinary = true
+	cfg.CodeOwners = []string{"@alice"}
+	sc := &spyScaffoldCommit{}
+	_, err := Install(ctx, cfg, fc, sc.fn(), noopProgress)
+	require.NoError(t, err)
+	idx := slices.IndexFunc(sc.files, func(f forge.TreeFile) bool { return f.Path == ".github/CODEOWNERS" })
+	require.GreaterOrEqual(t, idx, 0)
+	block := sc.files[idx].Content
+	for _, pattern := range []string{
+		"/.github/workflows/reusable-*.yml", "/.defaults/", "/.fullsend/.defaults/",
+		"/.fullsend/bin/fullsend", "/.fullsend/vendor-manifest.yaml",
+	} {
+		assert.Contains(t, string(block), pattern+" @alice\n")
+	}
+
+	resolved := ResolvedConfig{Owner: cfg.Owner, Repo: cfg.Repo, Forge: ForgeGitHub,
+		ForgeConfig: ForgeConfig{Client: fc}, Vendor: true, CodeOwners: cfg.CodeOwners}
+	full := cfg.Owner + "/" + cfg.Repo
+	fc.BranchRulesets[full+"/main"] = []forge.BranchRuleset{protectedRuleset()}
+	seedManagedCodeOwners(t, fc, cfg.Owner, cfg.Repo, cfg.Forge, cfg.CodeOwners)
+	assert.False(t, CheckManifestProtection(ctx, resolved, "main").Satisfied())
+	files, _, err := convergeCodeOwnersFile(ctx, resolved, false, noopProgress)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, block, files[0].Content)
+	fc.FileContents[full+"/.github/CODEOWNERS"] = block
+	assert.True(t, CheckManifestProtection(ctx, resolved, "main").Satisfied())
+}
+
 func TestInstall_CodeOwnersErrorStopsBeforeWrites(t *testing.T) {
 	fc := newFakeClientWithRepo()
 	fc.GetFileContentErrors = map[string]error{"acme/widgets/.github/CODEOWNERS": errors.New("boom")}

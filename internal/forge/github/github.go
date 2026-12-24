@@ -5867,7 +5867,7 @@ func (c *LiveClient) GetCollaboratorPermissionDetail(ctx context.Context, owner,
 // user with write, maintain or admin access. Team owners are not verified
 // yet (#10719): checking a team's access and visibility needs organization
 // Members read, which the installer credential does not have, so a team
-// never counts here. Email addresses never qualify either, and neither do
+// never counts here. Email addresses cannot be verified by this check, nor can
 // handles GitHub cannot resolve. An owner GitHub reports as missing is
 // left out; a lookup failure is returned as an error so callers fail
 // closed.
@@ -5892,7 +5892,7 @@ func (c *LiveClient) EligibleCodeOwners(ctx context.Context, owner, repo string,
 func (c *LiveClient) codeOwnerEligible(ctx context.Context, owner, repo, codeOwner string) (bool, error) {
 	handle := strings.TrimPrefix(codeOwner, "@")
 	if handle == codeOwner {
-		// An email address: GitHub cannot request a review from it.
+		// GitHub accepts account email addresses, but this check cannot map one to a repository collaborator.
 		return false, nil
 	}
 	if strings.Contains(handle, "/") {

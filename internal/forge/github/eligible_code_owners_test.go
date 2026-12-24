@@ -40,7 +40,7 @@ func TestEligibleCodeOwners_Users(t *testing.T) {
 
 // Team owners are not verified yet (#10719): the installer credential has
 // no organization Members read, so a team never counts and is never looked
-// up. Email addresses never qualify either.
+// up. The check also cannot verify an email address.
 func TestEligibleCodeOwners_NeverQualifyWithoutLookup(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request %s", r.URL.Path)
