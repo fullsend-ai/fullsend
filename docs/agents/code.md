@@ -16,7 +16,11 @@ The code agent follows a three-phase pipeline: pre-script, sandbox execution, po
 
 1. **Pre-script** validates inputs on the runner before sandbox creation. It also checks for open PRs that close the issue (via `Fixes`/`Closes`/`Resolves` keywords).
 2. **Sandbox** — the agent reads the issue, explores the codebase, writes code, runs tests and linters, and commits locally. It has no network access (enforced by OpenShell).
-3. **Post-script** runs on the runner: it performs protected path checks, secret scanning, pre-commit checks, pushes the branch, and creates the PR.
+3. **Post-script** runs on the runner: it performs secret scanning and
+   pre-commit checks, pushes the branch, and creates the PR. The post-script of
+   the [review agent](review.md) enforces protected paths, such as `.github/`
+   and `CODEOWNERS`. When a PR changes one, that script turns an approval into a
+   comment, so only a human can approve the PR.
 
 This separation ensures the agent never has direct write access to the repository.
 

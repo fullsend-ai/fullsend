@@ -135,8 +135,8 @@ Start attributes include: `fullsend.agent`, `fullsend.work_item_id`,
 starts.
 
 End attributes (set in a deferred cleanup): `exit_code`,
-`fullsend.cost_usd`, `fullsend.num_turns`, `fullsend.tool_calls`,
-`fullsend.iterations`.
+`fullsend.cost_usd`, `fullsend.cost_status` (once an iteration has run),
+`fullsend.num_turns`, `fullsend.tool_calls`, `fullsend.iterations`.
 
 For the full attribute list (including `fullsend.security_trace_id` and
 `fullsend.prescript.*`), see the
@@ -157,7 +157,8 @@ build the attribute slices. Start attributes: `iteration`,
 `gen_ai.operation.name`, `gen_ai.agent.name`. End attributes: `iteration`,
 `exit_code`, `gen_ai.system` and `gen_ai.provider.name` (same serving-endpoint
 value), model, token counts, `fullsend.usage.input_includes_cache`,
-`fullsend.cost_usd`, `fullsend.runtime`, `fullsend.tool_calls`.
+`fullsend.cost_usd`, `fullsend.cost_status`, `fullsend.runtime`,
+`fullsend.tool_calls`.
 Multi-provider runtimes resolve the provider from the effective model via
 `runtime.GenAISystemFor`; `System()` is only the fallback.
 On a mixed-model iteration (`len(PerModelUsage) > 1`) the agent span is

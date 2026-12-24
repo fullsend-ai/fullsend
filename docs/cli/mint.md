@@ -100,6 +100,17 @@ fullsend mint deploy \
 
 When a custom domain is configured, the mint URL (`FULLSEND_MINT_URL`) uses the custom domain hostname instead of the `workers.dev` URL.
 
+Cloudflare rejects the attachment (HTTP 409, error code 100117) when the hostname already has externally managed DNS records. By default the deploy fails and no DNS records are changed. Add `--replace-conflicting-dns-records` to let the CLI resolve that conflict in the same invocation:
+
+```bash
+fullsend mint deploy \
+  --platform cloudflare \
+  --custom-domain "mint.fullsend.sh" \
+  --replace-conflicting-dns-records
+```
+
+The CLI acts only on that DNS-conflict response. It lists the records in the custom domain's zone whose name is exactly the custom domain, deletes the `A`, `AAAA` and `CNAME` records among them, and retries the attachment once. Records for other hostnames (including subdomains) and other record types such as `TXT`, `MX` and `CAA` are left unchanged. The CLI deletes nothing and fails when the lookup fails, when no `A`, `AAAA` or `CNAME` record exists at that exact name, or when the record list is ambiguous (more than one page, or a record without an ID). Each deleted record is printed. The Cloudflare token needs the **Zone → DNS → Edit** permission for the custom domain's zone, in addition to the permissions the deploy already uses. See [Replacing conflicting DNS records](../guides/infrastructure/mint-administration.md#replacing-conflicting-dns-records).
+
 To tear down a durable Worker with a custom domain, pass `--custom-domain` to `mint delete` so the CLI removes the domain binding before deleting the Worker.
 
 #### Tracing
@@ -164,6 +175,7 @@ Example: `--per-repo-wif-repos=` clears `PER_REPO_WIF_REPOS` without requiring `
 | `--workflow-host-repos` | | Comma-separated workflow host repos (Cloudflare only, sets `WORKFLOW_HOST_REPOS`). Omit to preserve existing; set to `""` to clear |
 | `--allowed-workflow-files` | | Comma-separated workflow file basenames (Cloudflare only, sets `ALLOWED_WORKFLOW_FILES`). Durable: omit to preserve existing binding; set to `""` to clear. Preview: defaults to `*` when omitted (all basenames allowed) |
 | `--custom-domain` | | Hostname to attach as a Workers Custom Domain (Cloudflare only, durable deploys only). Zone ID is resolved automatically. Example: `--custom-domain=mint.fullsend.sh` |
+| `--replace-conflicting-dns-records` | `false` | On Cloudflare's DNS-conflict response (409, code 100117) to the `--custom-domain` attachment, delete the `A`, `AAAA` and `CNAME` records named exactly that hostname and retry once. Requires `--custom-domain` and a token with Zone → DNS → Edit on the zone. Omit to never delete DNS records (Cloudflare only, durable deploys only) |
 | `--otlp-traces-endpoint` | | OTLP/HTTP traces URL stamped into the function source (GCP) or compiled into the Worker (Cloudflare), used verbatim. See [Tracing (GCP)](#tracing-gcp) and [Tracing](#tracing). GCP: not allowed with `--skip-deploy` |
 | `--otlp-endpoint` | | OTLP/HTTP base URL; `/v1/traces` is appended. Ignored when `--otlp-traces-endpoint` is set |
 | `--otlp-headers-file` | | `chmod 600` file with collector auth headers in `OTEL_EXPORTER_OTLP_HEADERS` syntax. GCP: stored in a per-deploy Secret Manager secret (`fullsend-mint-otlp-headers-<random>`). Cloudflare: stored as a Worker secret (`MINT_OTLP_HEADERS` for previews, `MINT_OTLP_HEADERS_<random>` for durable deploys). Requires an endpoint flag. Required with an endpoint on GCP and Cloudflare durable deploys unless `--otlp-no-headers` is set |

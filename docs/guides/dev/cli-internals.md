@@ -69,6 +69,8 @@ fullsend
 │   │   ├── --json                           #   Write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
 │   │   ├── --direct                         #   Push scaffold to default branch (skip PR)
+│   │   ├── --scaffold-only                  #   Propose only workflow updates from a GitHub fork
+│   │   ├── --scaffold-fork <owner/repo>     #   Use an existing fork for one --scaffold-only target
 │   │   ├── --force                          #   Allow scaffold ref downgrades
 │   │   ├── --reactivate-schedules           #   Re-enable disabled GitLab pipeline schedules
 │   │   ├── --vertex-project <id>            #   GCP project ID for Vertex inference (else declared inference.project; never in repos.yaml)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -1605,6 +1606,49 @@ func TestRunReposInstall_DerivesProjectNumber(t *testing.T) {
 		"WIF provider should use the project number from testProjectNumberFn")
 	assert.Equal(t, "global", fc.VariableValues["acme/api/FULLSEND_GCP_REGION"],
 		"inference region should default to global")
+}
+
+type orgLookupCounter struct {
+	*forge.FakeClient
+	calls atomic.Int32
+}
+
+func (c *orgLookupCounter) InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	c.calls.Add(1)
+	return c.FakeClient.InheritedRepoSecretExists(ctx, owner, repo, name)
+}
+
+func TestRunReposInstall_ExplicitOpenAIKeySkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: openai-api-key
+  repos:
+    - name: acme/api
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true,
+		openAIAPIKey: "test-local-override", testClient: client,
+	}
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared key lookup")
+	assert.Empty(t, client.CreatedSecrets)
+	preview, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, preview)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared key lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretOpenAIAPIKey])
+	assert.Empty(t, client.DeletedOrgSecrets)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(after), opts.openAIAPIKey)
 }
 
 func TestRunReposInstall_OpenAIOnlySkipsProjectNumberLookup(t *testing.T) {

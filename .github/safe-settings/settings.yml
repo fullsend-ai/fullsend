@@ -32,6 +32,25 @@ environments:
       protected_branches: false
       custom_branch_policies:
         - main
+    # Non-secret GitHub App IDs read by mint-deploy.yml via vars.*. Values are
+    # quoted so they compare equal to the strings the GitHub API returns.
+    variables:
+      - name: FULLSEND_FULLSEND_APP_ID
+        value: "3478487"
+      - name: FULLSEND_TRIAGE_APP_ID
+        value: "3478490"
+      - name: FULLSEND_CODER_APP_ID
+        value: "3478495"
+      - name: FULLSEND_REVIEW_APP_ID
+        value: "3478501"
+      - name: FULLSEND_RETRO_APP_ID
+        value: "3689659"
+      - name: FULLSEND_PRIORITIZE_APP_ID
+        value: "3689657"
+      - name: FULLSEND_E2E_APP_ID
+        value: "4107647"
+      - name: FULLSEND_SCRIBE_APP_ID
+        value: "4713047"
   - name: site-preview
   - name: site-production
   - name: stage

@@ -3973,6 +3973,11 @@ func TestErrNotSupported_OrgMethods(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()
 
+	t.Run("InheritedRepoSecretExists", func(t *testing.T) {
+		_, err := client.InheritedRepoSecretExists(ctx, "org", "repo", "secret")
+		require.ErrorIs(t, err, forge.ErrNotSupported)
+	})
+
 	t.Run("OrgSecretExists", func(t *testing.T) {
 		_, err := client.OrgSecretExists(ctx, "org", "secret")
 		require.ErrorIs(t, err, forge.ErrNotSupported)
