@@ -1,7 +1,7 @@
 ---
 # fullsend-component: repos
 # Managed by fullsend. The same caller is used for bootstrap and upgrades.
-# Keep the three routes separate. The mint also verifies the caller and event.
+# The trusted apply workflow must verify this caller and the manifest change.
 name: Fullsend repository configuration
 
 on:

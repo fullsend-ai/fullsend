@@ -73,8 +73,8 @@ called. Installing fullsend does not yet add a caller for it.
 
 Use `scaffold.ReposCallerPath` (`.github/workflows/fullsend-repos.yml`)
 for the bootstrap PR, upgrades, the managed CODEOWNERS entry and the
-mint's caller check. `RenderReposCaller` takes the reviewed upstream
-commit SHA and the workflow paths from that same commit. It refuses
+caller checks in the reusable workflows. `RenderReposCaller` takes the
+reviewed upstream commit SHA and the workflow paths from that commit. It refuses
 to render until the plan, preview publisher, apply and drift workflows
 are all present. The installer does not yet emit this file.
 
@@ -100,7 +100,26 @@ the same head in the same repository. A stale run skips the token request
 and the comment. Only the preview step receives the installer read token.
 The publisher receives a filtered report and an access status.
 
-The caller's event filters select jobs. Before requesting a write token,
-the reusable apply workflow must independently verify the manifest change
-using the push event. The mint must check the exact caller path, trigger,
-repository and workflow revisions. A scheduled run cannot select apply.
+### Apply on merge
+
+The caller's event filters select jobs. A scheduled run can only select
+drift. The mint authenticates the trusted reusable apply workflow at its
+reviewed, immutable revision and enforces the repository, push event and
+default-branch restrictions. It needs no list of allowed caller files.
+
+Before requesting `installer/write`, the reusable apply workflow must
+verify both conditions using GitHub's run and push data. Caller inputs
+cannot establish either condition.
+
+1. `github.workflow_ref` names the managed caller in the event repository
+   at the full default-branch ref. Only the owner and repository names
+   ignore case. The full workflow path and ref must match exactly.
+   Require `github.workflow_sha` to equal `github.sha`.
+2. Comparing the push event's `before` and `after` commits shows a change
+   to the root `repos.yaml`.
+
+If either check fails or cannot be completed, stop before the token
+request. Apply only the triggering commit. Repeat
+the checks on a re-run of the original merge. In a sandbox, verify that a
+different caller on the same qualifying push makes no `installer/write`
+request.
