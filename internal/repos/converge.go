@@ -749,7 +749,7 @@ func shouldWarnRemotePreset(source, hash string, warned map[string]bool) bool {
 // inherited configuration and is not evidence of a Fullsend installation.
 func anyComponentPresent(components []ComponentStatus) bool {
 	for _, c := range components {
-		if c.Present && c.Name != openAIWIFComponent {
+		if c.Present && !c.Inherited && c.Name != openAIWIFComponent && c.Name != openAIWIFResidualComponent {
 			return true
 		}
 	}
@@ -1090,7 +1090,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: varValErr}
 				return
 			}
-			probed, probeErr := ProbeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars)
+			probed, probeErr := probeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars, openAIInputsSupplied(cfg, resolved.InferenceAuth))
 			if probeErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: probeErr}
 				return

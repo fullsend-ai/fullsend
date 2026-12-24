@@ -1148,15 +1148,17 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// install) in each repo's manifest entry before the overlay is rendered
 	// (#8218). A manifest that cannot be written fails here, before any
 	// forge write, with the exact edit.
-	writtenBack, wbErr := repos.EnsureManagedConfigDefaults(ctx, repos.ManagedConfigWritebackConfig{
-		Manifest:     manifest,
-		ManifestPath: opts.manifest,
-		DryRun:       true,
-		Deferred:     !opts.dryRun,
-		RepoFilter:   opts.repoFilter,
-		ExcludeRepos: skipped,
-		RecordEdit:   recordEdit,
-	}, preflightClients, func(repo, _, msg string) {
+	writeback := repos.ManagedConfigWritebackConfig{
+		Manifest:          manifest,
+		ManifestPath:      opts.manifest,
+		DryRun:            true,
+		Deferred:          !opts.dryRun,
+		RepoFilter:        opts.repoFilter,
+		ExcludeRepos:      skipped,
+		RecordEdit:        recordEdit,
+		OpenAIKeySupplied: opts.openAIAPIKey != "",
+	}
+	writtenBack, wbErr := repos.EnsureManagedConfigDefaults(ctx, writeback, preflightClients, func(repo, _, msg string) {
 		deferOutput(func() { printer.StepInfo(fmt.Sprintf("[%s] %s", repo, msg)) })
 	})
 	if wbErr != nil {
@@ -1182,7 +1184,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// Compare the proposed layered configuration (manifest edits and declared
 	// presets) with each repository's installed layers before anything is
 	// persisted or written to the forge.
-	if err := repos.PreflightProposedManagedSafety(ctx, manifest, preflightClients, opts.repoFilter, skipped); err != nil {
+	if err := repos.PreflightProposedManagedSafety(ctx, writeback, preflightClients); err != nil {
 		return fmt.Errorf("configuration safety preflight: %w", err)
 	}
 	// Resolve the effective infrastructure and reconcile the Vertex inputs
