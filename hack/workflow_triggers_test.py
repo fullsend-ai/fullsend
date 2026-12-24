@@ -84,8 +84,8 @@ def test_mint_deploy_configures_dns_replacement_and_github_status_auth() -> None
     args_end = run.index(")", args_start)
     deploy_args = run[args_start:args_end]
     assert deploy_args.count("--replace-conflicting-dns-records") == 1
-    assert deploy_args.count("--status-auth=oidc,github") == 1
-    assert deploy_args.count("--status-github-group=fullsend-ai/admins") == 1
+    assert deploy_args.count('--status-auth "oidc,github"') == 1
+    assert deploy_args.count('--status-github-group "fullsend-ai/admins"') == 1
     assert 'go run ./cmd/fullsend mint deploy "${mint_deploy_args[@]}"' in run
 
 
