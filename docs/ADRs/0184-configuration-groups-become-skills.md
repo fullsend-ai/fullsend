@@ -67,8 +67,9 @@ and give a group's reading knowledge a home.
 
 The skill's frontmatter holds what deterministic code parses: the declared
 sources (`id`, `url`, `ref`, `paths`, `role` — several architecture sources
-allowed), the repository-to-project routing map, and the tracker settings
-such as the field that carries a repository URL. Its body holds what agents
+allowed), the tracker settings such as the field that carries a repository
+URL, and — once [ADR 0181](https://github.com/fullsend-ai/fullsend/pull/10687)
+lands — the repository-to-project routing map. Its body holds what agents
 read: what each source holds, what "in platform" means for this group, and
 any other reading knowledge.
 
@@ -105,4 +106,7 @@ Forgejo, and the resolver it feeds is itself forge-neutral per
   subsumed by this shape.
 - The lookup [ADR 0181](https://github.com/fullsend-ai/fullsend/pull/10687)
   defines moves from the workload descriptor into the group skill; its
-  resolution semantics are unchanged.
+  resolution semantics are unchanged. Dependency order: 0181 merges first,
+  then its implementation adds the routing-map key to the group skill's
+  frontmatter — until then, no group skill carries one, and this ADR's
+  implementation (one PR per group) is complete without it.
