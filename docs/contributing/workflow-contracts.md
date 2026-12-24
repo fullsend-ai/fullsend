@@ -41,7 +41,9 @@ Only the publisher can write issues. It uses `GITHUB_TOKEN` to check
 the current branch tip and maintain one **Fullsend installation drift**
 issue. It publishes counts by category and a local command to inspect the
 differences. Values, diagnostics and the installer token stay out of the
-issue. A clean check closes the issue. If drift returns, the publisher
+issue. A missing or outdated managed block counts as CODEOWNERS drift.
+The manifest protection verdict alone does not count as drift.
+A clean check closes the issue. If drift returns, the publisher
 reopens it. Runs are serialized per repository.
 
 ## Dispatch and credentials

@@ -103,8 +103,9 @@ jobs:
             # Field names, error messages and values can contain arbitrary text.
             # Publish only counts under fixed headings.
             reduce $d[].field as $key (
-              {version: 0, workflows: 0, settings: 0, other: 0};
+              {version: 0, workflows: 0, settings: 0, owners: 0, other: 0};
               if $key == "fullsend_ref" then .version += 1
+              elif $key == "code-owners" then .owners += 1
               elif $key == "workflow" or ($key | startswith(".github/workflows/")) then .workflows += 1
               elif ($key | startswith("FULLSEND_") or startswith(".fullsend/")) then .settings += 1
               else .other += 1 end
@@ -141,6 +142,7 @@ jobs:
               version: 'Release pin',
               workflows: 'Workflows',
               settings: 'Settings and configuration',
+              owners: 'CODEOWNERS',
               other: 'Other checks',
             };
             const counts = report?.counts;

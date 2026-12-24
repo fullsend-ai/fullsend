@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,8 +90,33 @@ exit "$STATUS"
 	row := repos.RepoStatus{Forge: "github", Owner: "Acme", Repo: "api", Installed: true, MintURL: "private"}
 	summary := repos.StatusSummary{Total: 1, Installed: 1}
 	clean, rc := render(row, summary)
-	run(t, clean, rc, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":0,"other":0}}`)
+	run(t, clean, rc, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":0,"owners":0,"other":0}}`)
 	run(t, clean, 1, "")
+
+	// The protection verdict is informational. Only a change to the managed
+	// block is drift. Model the optional field on the wire so the check also
+	// works with a CLI from before the code owners check.
+	t.Run("code owners", func(t *testing.T) {
+		var status struct {
+			Repos   []map[string]any    `json:"repos"`
+			Summary repos.StatusSummary `json:"summary"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(clean), &status))
+		require.Len(t, status.Repos, 1)
+		status.Repos[0]["manifest_protection"] = map[string]any{
+			"satisfied": false, "summary": "private ruleset", "problems": []string{"private owner"},
+		}
+		payload, err := json.Marshal(status)
+		require.NoError(t, err)
+		run(t, string(payload), 0, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":0,"owners":0,"other":0}}`)
+		for _, actual := range []string{"no code owners file", "no managed entries", "managed entries out of date"} {
+			changed, totals := row, summary
+			changed.Drifts = []repos.Drift{{Field: "code-owners", Expected: "private owner", Actual: actual}}
+			totals.Drifted = 1
+			data, exit := render(changed, totals)
+			run(t, data, exit, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":0,"owners":1,"other":0}}`)
+		}
+	})
 	row.Drifts = []repos.Drift{
 		{Field: "fullsend_ref", Expected: "private", Actual: "private"},
 		{Field: ".github/workflows/fullsend.yml"}, {Field: "FULLSEND_MINT_URL"},
@@ -98,14 +124,14 @@ exit "$STATUS"
 	}
 	summary.Drifted = 1
 	drifted, rc := render(row, summary)
-	run(t, drifted, rc, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":1,"workflows":1,"settings":2,"other":1}}`)
+	run(t, drifted, rc, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":1,"workflows":1,"settings":2,"owners":0,"other":1}}`)
 	run(t, drifted, 0, "")
 	row.Error, summary.Errored = "private probe failure", 1
 	partial, rc := render(row, summary)
 	run(t, partial, rc, "")
 	row = repos.RepoStatus{Forge: "github", Owner: "acme", Repo: "api"}
 	missing, rc := render(row, repos.StatusSummary{Total: 1, NotInstalled: 1})
-	run(t, missing, rc, `{"repository":"acme/api","sha":"abc","installed":false,"counts":{"version":0,"workflows":0,"settings":0,"other":0}}`)
+	run(t, missing, rc, `{"repository":"acme/api","sha":"abc","installed":false,"counts":{"version":0,"workflows":0,"settings":0,"owners":0,"other":0}}`)
 	for _, bad := range []string{"", "not json", clean + clean,
 		strings.Replace(clean, "Acme", "other", 1), strings.Replace(clean, "github", "gitlab", 1),
 		strings.Replace(clean, `"drifted": 0`, `"drifted": 1`, 1),

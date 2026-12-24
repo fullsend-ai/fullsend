@@ -103,7 +103,7 @@ const driftChecks = `
 import assert from 'node:assert/strict';
 const repo = {owner: 'acme', repo: 'api'};
 const context = {repo, sha: 'abc', payload: {repository: {default_branch: 'trunk'}}};
-const counts = {version: 0, workflows: 0, settings: 0, other: 0};
+const counts = {version: 0, workflows: 0, settings: 0, owners: 0, other: 0};
 const clean = {repository: 'acme/api', sha: 'abc', installed: true, counts};
 const drift = {...clean, counts: {...counts, workflows: 2}};
 const bot = {login: 'github-actions[bot]', type: 'Bot'};
@@ -162,6 +162,11 @@ assert.equal(changed.writes.length, 1);
 assert.equal(changed.writes[0].issue_number, 7);
 assert.match(changed.writes[0].body, /Settings and configuration: 1/);
 assert.doesNotMatch(changed.writes[0].body, /Workflows: 2/);
+const owners = await run({...clean, counts: {...counts, owners: 1}}, [open]);
+assert.equal(owners.writes.length, 1);
+assert.equal(owners.writes[0].issue_number, 7);
+assert.match(owners.writes[0].body, /CODEOWNERS: 1/);
+assert.doesNotMatch(owners.writes[0].body, /Workflows: 2|Other checks/);
 const closed = {...open, state: 'closed'};
 assert.deepEqual((await run(clean, [open])).writes,
   [{create: false, ...repo, issue_number: 7, state: 'closed', state_reason: 'completed'}]);
