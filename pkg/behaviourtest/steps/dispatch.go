@@ -523,6 +523,14 @@ func thenHarnessAgentDidNotRun(w *world.World, agent string) error {
 		case <-time.After(d):
 		}
 	}
+	// The fixed settle covers runs that do not exist yet. A run that does
+	// exist can still be deciding what to dispatch, with no agent job to
+	// see, so let those finish too: the count returns once none is pending.
+	// Its number is unused because it leaves out cancelled jobs, which the
+	// assertion below does not forgive.
+	if _, err := w.CI.CountHarnessDispatches(ctx, w.Org, w.RepoName, agent, w.ScenarioStart); err != nil {
+		return fmt.Errorf("waiting for harness runs to settle: %w", err)
+	}
 	return w.CI.AssertNoHarnessAgentArtifact(ctx, w.Org, w.RepoName, agent, w.ScenarioStart)
 }
 
