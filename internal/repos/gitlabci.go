@@ -1152,6 +1152,7 @@ func mergeSpecInputs(existing, fixture *yaml.Node) error {
 	if inputs.Kind != yaml.MappingNode {
 		return fmt.Errorf("spec:inputs must be a mapping")
 	}
+	originalInputCount := len(inputs.Content) / 2
 	for i := 0; i+1 < len(fixtureInputs.Content); i += 2 {
 		name, definition := fixtureInputs.Content[i].Value, fixtureInputs.Content[i+1]
 		if found := findMappingValue(inputs, name); found != nil {
@@ -1177,7 +1178,12 @@ func mergeSpecInputs(existing, fixture *yaml.Node) error {
 		}
 		inputs.Content = append(inputs.Content, scalarNode(name), definition)
 	}
-	if len(inputs.Content)/2 > 20 {
+	// GitLab Self-Managed can raise its pipeline input limit. An existing
+	// contract may already use that allowance alongside Fullsend. Preserve
+	// that contract when convergence adds no names; the server remains the
+	// authority on its validity. Do not grow any contract past the default
+	// limit, including one that was already above it before migration.
+	if len(inputs.Content)/2 > 20 && len(inputs.Content)/2 > originalInputCount {
 		return fmt.Errorf("combined GitLab pipeline contract declares %d inputs; maximum is 20; move user inputs to a separate included configuration", len(inputs.Content)/2)
 	}
 	return nil

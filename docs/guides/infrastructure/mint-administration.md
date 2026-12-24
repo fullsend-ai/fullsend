@@ -824,6 +824,29 @@ fullsend mint deploy \
 
 The `FULLSEND_MINT_URL` output uses the custom domain hostname (`https://mint.fullsend.sh`) instead of the default `workers.dev` URL.
 
+### Replacing conflicting DNS records
+
+Cloudflare refuses to attach a Workers Custom Domain to a hostname that already has externally managed DNS records, returning HTTP 409 with error code 100117. Without further options, `mint deploy` fails on this response and does not change DNS.
+
+To replace those records as part of the deploy, add `--replace-conflicting-dns-records`:
+
+```bash
+fullsend mint deploy \
+  --platform cloudflare \
+  --custom-domain "mint.fullsend.sh" \
+  --replace-conflicting-dns-records
+```
+
+With the flag, the CLI deploys the Worker and attempts the attachment as usual. Only if Cloudflare returns the DNS-conflict response does it:
+
+1. List the DNS records in the custom domain's zone whose name is exactly the custom domain.
+2. Delete the `A`, `AAAA` and `CNAME` records among them, printing each deleted record.
+3. Retry the attachment once.
+
+Records for other hostnames, including subdomains of the custom domain, and other record types (`TXT`, `MX`, `CAA` and so on) are never deleted. The CLI fails without deleting anything when the attachment error is anything other than the 409 / 100117 response, when the DNS lookup fails, when no `A`, `AAAA` or `CNAME` record exists at that name, or when the record list is ambiguous. If a deletion fails part way, the CLI stops and reports how many records it deleted. If the retried attachment fails, the deploy fails with that error.
+
+**Token permission.** Listing and deleting DNS records needs the **Zone → DNS → Edit** permission. Grant it only for the zone that holds the custom domain (Zone Resources: *Include → Specific zone*), in addition to the permissions the deploy already uses. Tokens used without `--replace-conflicting-dns-records` do not need it.
+
 ### Tearing down with a custom domain
 
 Pass `--custom-domain` to `mint delete` so the CLI removes the custom domain binding before deleting the Worker:
@@ -838,6 +861,7 @@ fullsend mint delete \
 
 - Cloudflare authentication is required (either `CLOUDFLARE_API_TOKEN` env var or `wrangler login` session)
 - The zone must already exist in the Cloudflare account — the CLI fails early with a clear error if the zone cannot be found
+- `--replace-conflicting-dns-records` additionally requires the Zone → DNS → Edit permission on that zone (see [Replacing conflicting DNS records](#replacing-conflicting-dns-records))
 - Custom domains are only supported for durable deploys — preview deploys use bare `workers.dev` hostnames
 
 ## Cloudflare Worker rate limiting

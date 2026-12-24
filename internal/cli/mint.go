@@ -755,6 +755,7 @@ func newMintDeployCmd() *cobra.Command {
 	var workflowHostRepos string
 	var allowedWorkflowFiles string
 	var customDomain string
+	var replaceConflictingDNS bool
 
 	// Tracing flags.
 	var otlpTracesEndpoint string
@@ -860,6 +861,13 @@ Cloudflare mode (--platform=cloudflare):
   automatically from the domain name via the Cloudflare API.
   Custom domains are only supported for durable deploys — preview
   deploys use bare workers.dev hostnames.
+
+  Attachment fails when the hostname already has externally managed
+  DNS records. Add --replace-conflicting-dns-records to delete the A,
+  AAAA and CNAME records named exactly the custom domain and retry,
+  only on Cloudflare's DNS-conflict response (409, code 100117). The
+  Cloudflare token then needs the Zone > DNS > Edit permission for
+  the zone. Without the flag, DNS records are never deleted.
 
   Use --preview=<alias> for ephemeral preview deploys. This runs
   'wrangler versions upload --preview-alias=<alias>' instead of
@@ -987,7 +995,7 @@ Tracing (GCP and Cloudflare):
 				cfStatusGitHub := cf.StatusGitHubAuth{
 					Group: statusGitHubGroup,
 				}
-				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
+				return runMintDeployCloudflare(cmd.Context(), workerName, sourceDir, preview, dryRun, mintPEMOptions{Dir: pemDir, AppSet: appSet, Roles: roles, AppIDs: appIDs}, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles, public, customDomain, replaceConflictingDNS, cfStatusGitHub, cmd.Flags().Changed("per-repo-wif-repos"), cmd.Flags().Changed("workflow-host-repos"), cmd.Flags().Changed("allowed-workflow-files"), tracing)
 			default:
 				return fmt.Errorf("unsupported platform %q: must be \"gcp\" or \"cloudflare\"", platform)
 			}
@@ -1038,6 +1046,9 @@ Use --allowed-workflow-files=dispatch.yml,fullsend.yml to restrict.`)
 When set for durable deploys, the CLI attaches the domain.
 The zone ID is resolved automatically. Not supported for preview deploys.
 Example: --custom-domain=mint.fullsend.sh`)
+	cmd.Flags().BoolVar(&replaceConflictingDNS, "replace-conflicting-dns-records", false, `on Cloudflare's DNS-conflict response when attaching --custom-domain,
+delete the A, AAAA and CNAME records named exactly that hostname and retry
+(Cloudflare only; requires --custom-domain and a token with Zone > DNS > Edit)`)
 
 	// Tracing flags.
 	cmd.Flags().StringVar(&otlpTracesEndpoint, "otlp-traces-endpoint", "", `OTLP/HTTP traces URL stamped into the mint, used verbatim
@@ -1068,6 +1079,7 @@ func warnIrrelevantFlags(cmd *cobra.Command, platform string) {
 			{"workflow-host-repos", "Cloudflare"},
 			{"allowed-workflow-files", "Cloudflare"},
 			{"custom-domain", "Cloudflare"},
+			{"replace-conflicting-dns-records", "Cloudflare"},
 		},
 		"cloudflare": {
 			{"project", "GCP"},
@@ -1251,7 +1263,7 @@ func runMintDeployGCP(ctx context.Context, project, region, sourceDir string, sk
 	return nil
 }
 
-func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
+func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, previewAlias string, dryRun bool, pemOptions mintPEMOptions, perRepoWIFRepos, workflowHostRepos, allowedWorkflowFiles string, public bool, customDomain string, replaceConflictingDNS bool, statusGitHub cf.StatusGitHubAuth, perRepoWIFReposExplicit, workflowHostReposExplicit, allowedWorkflowFilesExplicit bool, tracing mintTracingConfig) error {
 	pemDir, appSet, roles, appIDs := pemOptions.Dir, pemOptions.AppSet, pemOptions.Roles, pemOptions.AppIDs
 	if err := validateMintAppIDsForRoles(appIDs, roles); err != nil {
 		return err
@@ -1304,6 +1316,9 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	// validation behavior (the provisioner's validate() also rejects it).
 	if customDomain != "" && previewAlias != "" {
 		return fmt.Errorf("--custom-domain is not supported for preview deploys (custom domains apply only to durable Workers)")
+	}
+	if replaceConflictingDNS && customDomain == "" {
+		return fmt.Errorf("--replace-conflicting-dns-records requires --custom-domain")
 	}
 
 	printer := ui.New(os.Stdout)
@@ -1414,6 +1429,9 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		}
 		if customDomain != "" && previewAlias == "" {
 			printer.StepInfo(fmt.Sprintf("Would attach custom domain %s (zone ID resolved at deploy time)", customDomain))
+			if replaceConflictingDNS {
+				printer.StepInfo(fmt.Sprintf("On a DNS conflict, would delete A, AAAA and CNAME records named %s and retry the attachment", customDomain))
+			}
 		}
 		if tracing.enabled() {
 			printer.StepInfo(fmt.Sprintf("Would stamp OTLP traces endpoint %s into the WASM binary (deployment %s)", tracing.endpointOrigin(), cf.TraceDeploymentName(workerName, previewAlias)))
@@ -1541,6 +1559,8 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 		CustomDomain: customDomain,
 		StatusGitHub: statusGitHub,
 		Tracing:      tracingStamp,
+
+		ReplaceConflictingDNS: replaceConflictingDNS,
 	}
 
 	wrangler := mintCFWranglerFactory(accountID)
@@ -1552,6 +1572,11 @@ func runMintDeployCloudflare(ctx context.Context, workerName, sourceDir, preview
 	}
 	printer.StepStart(fmt.Sprintf("Deploying %s Worker", modeLabel))
 	result, err := provisioner.Provision(ctx)
+	// Report deleted DNS records even when the deploy failed later
+	// (e.g. the retried attachment), so the operator knows what changed.
+	for _, r := range provisioner.ReplacedDNSRecords() {
+		printer.StepInfo(fmt.Sprintf("Deleted conflicting DNS record %s %s -> %s", r.Type, r.Name, r.Content))
+	}
 	if err != nil {
 		printer.StepFail("Worker deployment failed")
 		return fmt.Errorf("deploying worker: %w", err)

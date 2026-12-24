@@ -20,12 +20,25 @@ Date: 2026-12-03
 
 Accepted
 
+*Amended by [ADR 0184](0184-bind-installer-write-to-the-caller-and-the-manifest-push.md):
+the reusable apply workflow also verifies the calling workflow, and that the
+push changed `repos.yaml`, before it requests `installer`/`write`.*
+
 <!-- ADRs are point-in-time records, but not fully frozen after acceptance.
      Minor annotations are welcome: cross-references to related ADRs, short
      notes linking to newer decisions, or clarifying remarks. However, do not
      substantially rewrite the Context, Decision, or Consequences sections. If
      the decision itself needs to change, write a new ADR that supersedes this
      one. For evolving design narrative, use docs/architecture.md. -->
+
+> **Update (2026-12, #10343):** The `installer` levels cannot read every
+> protection setting that this ADR verifies.
+> [ADR 0113](0113-verify-installer-prerequisites-with-the-installers-own-bypass-status.md)
+> names the actor and the credential for the ruleset check: the mint gates each
+> `installer`/`write` issuance with an internal `installer`/`read` token that
+> reads the `installer` App's own bypass status. The repository admin checks
+> other bypass actors at bootstrap; later changes to their bypass access are an
+> accepted risk.
 
 ## Context
 

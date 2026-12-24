@@ -197,16 +197,15 @@ func skipReasonForNoChange(currentRef, targetRef string) string {
 	return "no uses: lines matched for replacement"
 }
 
-// isSemver returns true if the ref looks like a semver version tag (vX.Y.Z with optional pre-release).
-var semverPattern = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)`)
+// Match the entire ref. Capture prerelease identifiers for ordering but
+// leave build metadata out of the comparison.
+const semverIdentifiers = `[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*`
+
+var semverPattern = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-(` + semverIdentifiers + `))?(?:\+` + semverIdentifiers + `)?$`)
 
 func isSemver(ref string) bool {
 	return semverPattern.MatchString(ref)
 }
-
-// semverFullPattern captures major, minor, patch, and optional prerelease suffix.
-// Build metadata (+...) is excluded per semver 2.0.0 §10.
-var semverFullPattern = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?`)
 
 // compareSemver compares two semver refs (vX.Y.Z or vX.Y.Z-pre format).
 // Returns -1 if a < b, 0 if a == b, 1 if a > b.
@@ -216,8 +215,8 @@ var semverFullPattern = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?`)
 // integers, string segments compared lexically, numeric < string,
 // and fewer fields is less when all preceding fields are equal.
 func compareSemver(a, b string) int {
-	am := semverFullPattern.FindStringSubmatch(a)
-	bm := semverFullPattern.FindStringSubmatch(b)
+	am := semverPattern.FindStringSubmatch(a)
+	bm := semverPattern.FindStringSubmatch(b)
 	if am == nil || bm == nil {
 		return 0
 	}

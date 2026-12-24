@@ -254,8 +254,55 @@ func TestCheckGitLabTriggerDispatchGate_RejectsWidenedDispatchInputConstraints(t
 	}
 }
 
+func TestCheckGitLabTriggerDispatchGate_ExtendedRoot(t *testing.T) {
+	e := readyTriggerDispatchEnv(t)
+	key := trigOwner + "/" + trigRepo + "/.gitlab-ci.yml"
+	original := string(e.state.FileContents[key])
+	extra := ""
+	for i := 0; i < 15; i++ {
+		extra += fmt.Sprintf("    cve_extension_%d: {type: string, default: ''}\n", i)
+	}
+	root := strings.Replace(original, "    stage:\n", extra+"    stage:\n", 1)
+	// The CVE installer adds API and polling rules before the existing fallback.
+	root += `    - if: $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_REF_NAME == "main" && $CI_DEFAULT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "api" && "$[[ inputs.cve_extension_0 ]]" != "none"
+    - if: $CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "fullsend cve jira poll v1"
+`
+	e.state.FileContents[key] = []byte(root)
+	gate := e.dispatchGate()
+	require.True(t, gate.Ready, "%v", gate.Deferred)
+	t.Run("trigger-only CVE include retains other source safeguards", func(t *testing.T) {
+		withInclude := strings.Replace(root, "include:\n", `include:
+  - local: '/.gitlab/fullsend-cve-jira-workflow.yml'
+    rules:
+      - if: $CI_PIPELINE_SOURCE == "trigger"
+        when: never
+      - when: always
+`, 1)
+		e.state.FileContents[key] = []byte(withInclude)
+		gate := e.dispatchGate()
+		require.False(t, gate.Ready)
+		reasons := strings.Join(gate.Deferred, "\n")
+		assert.NotContains(t, reasons, "shipped dispatch input constraints")
+		assert.NotContains(t, reasons, "a trigger pipeline would run")
+		for _, source := range []string{"agent child pipeline", "API-dispatched agent pipeline", "scheduled pipeline"} {
+			assert.Contains(t, reasons, source)
+		}
+	})
+	for name, definition := range map[string]string{
+		"required":  "{type: string}",
+		"malformed": "not-a-schema",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e.state.FileContents[key] = []byte(strings.Replace(root, "cve_extension_0: {type: string, default: ''}", "cve_extension_0: "+definition, 1))
+			gate := e.dispatchGate()
+			require.False(t, gate.Ready)
+			assert.Contains(t, strings.Join(gate.Deferred, "\n"), "shipped dispatch input constraints")
+		})
+	}
+}
+
 func TestCheckGitLabTriggerDispatchGate_RejectsExtraDispatchInputs(t *testing.T) {
-	for _, path := range []string{".gitlab-ci.yml", fullsendPipelineInclude, fullsendAgentTemplatePath} {
+	for _, path := range []string{fullsendPipelineInclude, fullsendAgentTemplatePath} {
 		t.Run(path, func(t *testing.T) {
 			e := readyTriggerDispatchEnv(t)
 			key := trigOwner + "/" + trigRepo + "/" + path
