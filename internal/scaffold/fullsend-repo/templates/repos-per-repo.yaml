@@ -1,3 +1,4 @@
+---
 # fullsend-component: repos
 # Managed by fullsend. The same caller is used for bootstrap and upgrades.
 # Keep the three routes separate. The mint also verifies the caller and event.
