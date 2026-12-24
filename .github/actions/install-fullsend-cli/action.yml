@@ -132,7 +132,8 @@ runs:
         peel_tag() {
           local out
           if out=$(gh api "repos/${WORKFLOW_REPOSITORY}/git/tags/${WORKFLOW_SHA}" --jq '.object.sha' 2>&1); then
-            echo "${out}"
+            # Only the SHA: out also holds any warning gh wrote to stderr.
+            grep -oxE '[0-9a-f]{40}' <<< "${out}" || true
           elif [[ "${out}" != *"(HTTP 404)"* ]]; then
             return 1
           fi
