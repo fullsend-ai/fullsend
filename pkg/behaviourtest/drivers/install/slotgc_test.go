@@ -311,7 +311,8 @@ func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 	require.NoError(t, err)
 	defer f.Close()
 	jobRe := regexp.MustCompile(`^  ([A-Za-z0-9_-]+):\s*$`)
-	limitRe := regexp.MustCompile(`^    timeout-minutes:\s*(\d+)\s*$`)
+	limitRe := regexp.MustCompile(`^    timeout-minutes:\s*(?:\$\{\{ github\.event_name == 'push' && (\d+) \|\| )?(\d+)(?: \}\})?\s*$`)
+	pushLimit := time.Duration(0)
 	limits := map[string]time.Duration{}
 	job := ""
 	sc := bufio.NewScanner(f)
@@ -322,9 +323,14 @@ func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 			continue
 		}
 		if m := limitRe.FindStringSubmatch(line); m != nil && job != "" {
-			n, convErr := strconv.Atoi(m[1])
+			n, convErr := strconv.Atoi(m[2])
 			require.NoError(t, convErr)
 			limits[job] = time.Duration(n) * time.Minute
+			if m[1] != "" {
+				n, convErr = strconv.Atoi(m[1])
+				require.NoError(t, convErr)
+				pushLimit = time.Duration(n) * time.Minute
+			}
 		}
 	}
 	require.NoError(t, sc.Err())
@@ -338,6 +344,10 @@ func TestSlotReclaimAgeCoversJobLimits(t *testing.T) {
 		// overhead, but no more.
 		assert.LessOrEqual(t, limit, 2*slotJobTimeLimit+slotJobOverhead, "e2e.yml job %q timeout-minutes", j)
 	}
+	// STAGE runs the behaviour suite as two halves (make
+	// behaviour-test-halves), one after the other, two attempts each.
+	assert.Positive(t, pushLimit, "e2e.yml behaviour job timeout-minutes on push")
+	assert.LessOrEqual(t, pushLimit, 4*slotJobTimeLimit+slotJobOverhead, "e2e.yml behaviour job timeout-minutes on push")
 }
 
 // TestSlotGC_Unreclaimable checks each reason a repo stays occupied, and

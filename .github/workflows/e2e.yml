@@ -167,7 +167,9 @@ jobs:
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
     # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
-    timeout-minutes: 100
+    # 190m on STAGE, which runs the suite as two halves, each with its own
+    # attempts. Two halves and no retry take about as long as one run did.
+    timeout-minutes: ${{ github.event_name == 'push' && 190 || 100 }}
     permissions:
       contents: read
       id-token: write
@@ -256,8 +258,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "${{ runner.temp }}/behaviour-artifacts"
-          make behaviour-test 2>&1 | tee "${{ runner.temp }}/behaviour-artifacts/behaviour-test.log"
+          make "$TARGET" 2>&1 | tee "${{ runner.temp }}/behaviour-artifacts/behaviour-test.log"
         env:
+          # STAGE has 12 slots, too few to finish the suite in one run.
+          TARGET: ${{ github.event_name == 'push' && 'behaviour-test-halves' || 'behaviour-test' }}
           BEHAVIOUR_SCM: github
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
