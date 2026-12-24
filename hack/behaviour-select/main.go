@@ -55,6 +55,10 @@ var (
 	// Files shown by name only.
 	nameOnly = regexp.MustCompile(`_test\.go$|_test\.(sh|py)$|-test\.sh$|^docs/|\.md$|testdata/|go\.sum$|\.lock$|^web/`)
 
+	// What git adds around the changed lines. It says nothing about the
+	// change, but words such as "new", "file" and "index" are in scenarios.
+	diffMarkup = regexp.MustCompile(`(?m)^(diff --git |index |(new|deleted) file mode |(old|new) mode |(dis)?similarity index |(rename|copy) (from|to) |Binary files |--- (a/|/dev/null)|\+\+\+ (b/|/dev/null)|\\ No newline).*$|^@@ [^@]*@@`)
+
 	jsonObject = regexp.MustCompile(`(?s)\{.*\}`)
 )
 
@@ -103,11 +107,11 @@ func selectPicks(repo, base, head, title, model, command string) (changeselect.P
 	if err != nil {
 		return picks, nil, err
 	}
-	change, err := describeChange(repo, picks.Base, picks.Head, title)
+	change, words, err := describeChange(repo, picks.Base, picks.Head, title)
 	if err != nil {
 		return picks, nil, err
 	}
-	picks.Words = changeselect.MatchWords(scenarios, change, wordPicks)
+	picks.Words = changeselect.MatchWords(scenarios, words, wordPicks)
 
 	if model == "" {
 		return picks, scenarios, nil
@@ -238,33 +242,37 @@ func firstLine(text string) string {
 	return line
 }
 
-// describeChange is the change as the word matching and the model see it.
-func describeChange(repo, base, head, title string) (string, error) {
+// describeChange returns the change as the model sees it, and the text the
+// word matching compares: the title, the file names and the diff's lines.
+func describeChange(repo, base, head, title string) (prompt, words string, err error) {
 	changed, err := git(repo, "diff", "--name-only", base, head)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	var names, shown []string
+	var names, shown, all []string
 	for _, name := range strings.Split(strings.TrimSpace(changed), "\n") {
 		switch {
 		case name == "" || ownFiles.MatchString(name):
 		case nameOnly.MatchString(name):
-			names = append(names, name)
+			names, all = append(names, name), append(all, name)
 		default:
+			all = append(all, name)
 			shown = append(shown, ":(literal)"+name)
 		}
 	}
 	diff := ""
 	if len(shown) > 0 {
 		if diff, err = git(repo, append([]string{"diff", "-U4", base, head, "--"}, shown...)...); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
+	cut := ""
 	if len(diff) > maxDiffBytes {
-		diff = strings.ToValidUTF8(diff[:maxDiffBytes], "") + "\n[diff cut here]"
+		diff, cut = strings.ToValidUTF8(diff[:maxDiffBytes], ""), "\n[diff cut here]"
 	}
+	words = title + "\n" + strings.Join(all, "\n") + "\n" + diffMarkup.ReplaceAllString(diff, "")
 	return fmt.Sprintf("<pull_request>\nTitle: %s\n\nAlso changed (tests and docs, names only):\n%s\n\nDiff:\n%s\n</pull_request>\n",
-		title, strings.Join(names, "\n"), diff), nil
+		title, strings.Join(names, "\n"), diff+cut), words, nil
 }
 
 func askModel(command, model, prompt string) (string, error) {

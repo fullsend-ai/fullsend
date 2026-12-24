@@ -148,3 +148,17 @@ func TestReportWithoutAModel(t *testing.T) {
 	commit(suiteDir+"features/new.feature", "Feature: new\n\n  Scenario: Fork <n>\n    Given a fork\n")
 	check("feature file", "1 of 3.", "- `features/new.feature:3` Fork &lt;n&gt; (its feature file changed)\n")
 }
+
+// The words the prompt and git put around a change must not match a scenario.
+func TestDescribeChangeWordsHoldOnlyTheChange(t *testing.T) {
+	repo := testRepo(t)
+	_, words, err := describeChange(repo, "HEAD^", "HEAD", "fix: kill switch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "fix: kill switch\ninternal/kill.go\ninternal/kill_test.go\n" +
+		"\n\n\n\n\n package internal\n+\n+// killSwitch stops a fork.\n"
+	if words != want {
+		t.Errorf("words = %q, want %q", words, want)
+	}
+}
