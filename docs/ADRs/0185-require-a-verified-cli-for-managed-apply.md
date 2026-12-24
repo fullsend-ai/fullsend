@@ -91,6 +91,18 @@ The decision about `repos.yaml` is unchanged. Apply still reads it from the
 target repository's triggering commit under ADR 0184, and the "`fullsend_ref`
 must resolve to an immutable commit" rule of ADR 0101 is unchanged.
 
+## Forge scope
+
+- **GitHub:** This ADR decides GitHub. The managed apply workflow, the reusable
+  workflow commit (`job.workflow_sha`) and the shared fullsend action are
+  GitHub concepts.
+- **GitLab:** This ADR does not decide GitLab. ADR 0101 describes the GitLab
+  apply lifecycle through pipelines, and a subsequent decision will say which
+  CLI a GitLab apply pipeline uses.
+- **Forgejo:** This ADR does not decide Forgejo. ADR 0101 does not decide it
+  either, and an operator continues to apply Forgejo installations with
+  `repos install`.
+
 ## Consequences
 
 - A branch-pinned fleet install keeps working. The workflow builds the CLI from
