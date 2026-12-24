@@ -26,9 +26,9 @@ func TestReposDriftWorkflow(t *testing.T) {
 			If, Needs            string
 			Permissions, Outputs map[string]string
 			Steps                []struct {
-				ID, Uses, Run string
-				Dir           string `yaml:"working-directory"`
-				Env, With     map[string]string
+				ID, Uses, Run, If string
+				Dir               string `yaml:"working-directory"`
+				Env, With         map[string]string
 			}
 		}
 	}
@@ -48,7 +48,9 @@ func TestReposDriftWorkflow(t *testing.T) {
 	assert.Contains(t, scan.If, "github.event.repository.default_branch")
 	assert.Equal(t, map[string]string{"contents": "read", "id-token": "write"}, scan.Permissions)
 	assert.Equal(t, map[string]string{"report": "${{ steps.status.outputs.report }}"}, scan.Outputs)
-	require.Len(t, scan.Steps, 6)
+	require.Len(t, scan.Steps, 7)
+	assert.Equal(t, "job.workflow_repository != 'fullsend-ai/fullsend'", scan.Steps[0].If)
+	assert.Contains(t, scan.Steps[0].Run, "exit 1")
 	for _, s := range scan.Steps {
 		if s.Uses != "" && !strings.HasPrefix(s.Uses, "./") {
 			assert.Regexp(t, "^actions/[^@]+@[a-f0-9]{40}$", s.Uses)
@@ -57,14 +59,14 @@ func TestReposDriftWorkflow(t *testing.T) {
 			assert.NotContains(t, s.Env, "GH_TOKEN")
 		}
 	}
-	source, target := scan.Steps[0], scan.Steps[3]
-	assert.Equal(t, "${{ job.workflow_repository }}", source.With["repository"])
+	source, target := scan.Steps[1], scan.Steps[4]
+	assert.Equal(t, "fullsend-ai/fullsend", source.With["repository"])
 	assert.Equal(t, "${{ job.workflow_sha }}", source.With["ref"])
 	assert.Equal(t, "${{ github.sha }}", target.With["ref"])
 	assert.Equal(t, "false", source.With["persist-credentials"])
 	assert.Equal(t, "false", target.With["persist-credentials"])
 	assert.NotEqual(t, source.With["path"], target.With["path"])
-	build, token, status := scan.Steps[2], scan.Steps[4], scan.Steps[5]
+	build, token, status := scan.Steps[3], scan.Steps[5], scan.Steps[6]
 	assert.Equal(t, source.With["path"], build.Dir)
 	assert.Contains(t, build.Run, "git rev-parse HEAD")
 	assert.Equal(t, "${{ job.workflow_sha }}", build.Env["WORKFLOW_SHA"])

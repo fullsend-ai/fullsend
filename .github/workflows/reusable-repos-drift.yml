@@ -25,10 +25,17 @@ jobs:
     outputs:
       report: ${{ steps.status.outputs.report }}
     steps:
+      - name: Require the pinned upstream workflow even for vendored installs
+        if: job.workflow_repository != 'fullsend-ai/fullsend'
+        shell: bash
+        run: |
+          echo "::error::Call fullsend-ai/fullsend/.github/workflows/reusable-repos-drift.yml at a reviewed commit. A vendored copy has no CLI source."
+          exit 1
+
       - name: Check out the reusable workflow's source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ job.workflow_repository }}
+          repository: fullsend-ai/fullsend
           ref: ${{ job.workflow_sha }}
           path: fullsend
           persist-credentials: false
@@ -92,6 +99,10 @@ jobs:
             select((.repos | type) == "array" and (.repos | length) == 1 and
                    (has("forgejo") | not) and .summary.total == 1 and .summary.errored == 0) |
             .repos[0] as $r |
+            # Status reports a failed schema lookup as drift with no repo
+            # error. Never publish a comparison whose schema is unknown.
+            select(($r | has("config_compatibility") | not) or
+                   $r.config_compatibility == "compatible" or $r.config_compatibility == "incompatible") |
             select($r.forge == "github" and (($r.owner + "/" + $r.repo) | ascii_downcase) == ($repo | ascii_downcase)
                    and ($r.installed | type) == "boolean" and ($r | has("error") | not)) |
             (if $r | has("drifts") then $r.drifts else [] end) as $d |

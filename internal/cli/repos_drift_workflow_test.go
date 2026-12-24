@@ -93,6 +93,25 @@ exit "$STATUS"
 	run(t, clean, rc, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":0,"owners":0,"other":0}}`)
 	run(t, clean, 1, "")
 
+	t.Run("schema lookup", func(t *testing.T) {
+		changed, totals := row, summary
+		changed.ConfigCompatibilityReason = "private schema diagnostic"
+		changed.Drifts = []repos.Drift{{Field: ".fullsend/config.yaml", Actual: "private"}}
+		totals.Drifted = 1
+		// A lookup failure can produce a drift row with zero repo errors.
+		// Only a completed comparison should reach the issue publisher.
+		for _, verdict := range []string{repos.ConfigUnknown, "unexpected"} {
+			changed.ConfigCompatibility = verdict
+			data, exit := render(changed, totals)
+			run(t, data, exit, "")
+		}
+		for _, verdict := range []string{repos.ConfigCompatible, repos.ConfigIncompatible} {
+			changed.ConfigCompatibility = verdict
+			data, exit := render(changed, totals)
+			run(t, data, exit, `{"repository":"acme/api","sha":"abc","installed":true,"counts":{"version":0,"workflows":0,"settings":1,"owners":0,"other":0}}`)
+		}
+	})
+
 	// The protection verdict is informational. Only a change to the managed
 	// block is drift. Model the optional field on the wire so the check also
 	// works with a CLI from before the code owners check.

@@ -30,12 +30,15 @@ Enable it only after the mint supports `installer/read` for the scheduled
 workflow on the calling repository. The repository needs Issues enabled,
 `FULLSEND_MINT_URL` and a root `repos.yaml` that selects the repository.
 
+Even vendored installations must call the pinned upstream workflow.
+A vendored copy has no CLI source and stops before requesting a token.
 The scan builds the CLI from the reusable workflow's commit. It reads
 the scheduled commit in a separate checkout, requests a short-lived
 read token for this repository and runs `repos status --json` with
 `--repo`. A nonzero exit can mean drift, a missing installation or a
 failed read. A failed read or incomplete report fails the check and
-leaves any existing issue alone.
+leaves any existing issue alone. This includes an unknown managed
+configuration schema, even when status counts it as drift.
 
 Only the publisher can write issues. It uses `GITHUB_TOKEN` to check
 the current branch tip and maintain one **Fullsend installation drift**
