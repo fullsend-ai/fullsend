@@ -23,10 +23,16 @@ func newInstallReuseEnv(t *testing.T) *installReuseEnv {
 	}
 	root := t.TempDir()
 	e := &installReuseEnv{runnerTemp: filepath.Join(root, "tmp"), workspace: filepath.Join(root, "ws")}
-	must.NoError(t, os.MkdirAll(filepath.Join(e.runnerTemp, "fullsend"), 0o700))
-	must.NoError(t, os.MkdirAll(e.workspace, 0o700))
+	if err := os.MkdirAll(filepath.Join(e.runnerTemp, "fullsend"), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.MkdirAll(e.workspace, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
 	e.bin = filepath.Join(e.runnerTemp, "fullsend", "fullsend")
-	must.NoError(t, os.WriteFile(e.bin, []byte("#!/bin/sh\necho fake\n"), 0o700))
+	if err := os.WriteFile(e.bin, []byte("#!/bin/sh\necho fake\n"), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
 	e.jobEnv = []string{
 		"RUNNER_TEMP=" + e.runnerTemp, "GITHUB_WORKSPACE=" + e.workspace,
 		"API_URL=https://github.example.test/api/v3",
@@ -42,14 +48,18 @@ func (e *installReuseEnv) run(t *testing.T, script string, env ...string) (outpu
 	dir := t.TempDir()
 	curlLog := filepath.Join(dir, "curl.log")
 	fakeCurl := "#!/bin/sh\necho \"$*\" >> \"$CURL_LOG\"\nprintf 200\n"
-	must.NoError(t, os.WriteFile(filepath.Join(dir, "curl"), []byte(fakeCurl), 0o700))
+	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(fakeCurl), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
 	outFile, pathFile := filepath.Join(dir, "output"), filepath.Join(dir, "path")
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Env = append(append(os.Environ(), e.jobEnv...), "PATH="+dir+string(os.PathListSeparator)+e.extraPath+os.Getenv("PATH"),
 		"GITHUB_OUTPUT="+outFile, "GITHUB_PATH="+pathFile, "CURL_LOG="+curlLog)
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
-	must.NoError(t, err, string(out))
+	if err != nil {
+		t.Fatalf("%v: %s", err, string(out))
+	}
 	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
 	return read(outFile), read(pathFile), read(curlLog)
 }
@@ -69,17 +79,29 @@ func TestActionReusesOnlyRecordedInstallation(t *testing.T) {
 		t.Skip("executes install fixtures")
 	}
 	steps := loadRootActionSteps(t)
-	check.Contains(t, steps["Record trusted installation"].If, "== 'release'")
-	check.Contains(t, steps["Record trusted installation"].If, "== 'source'")
-	check.NotContains(t, steps["Record trusted installation"].If, "vendored")
+	if got, part := steps["Record trusted installation"].If, "== 'release'"; !strings.Contains(got, part) {
+		t.Errorf("missing %q in %q", part, got)
+	}
+	if got, part := steps["Record trusted installation"].If, "== 'source'"; !strings.Contains(got, part) {
+		t.Errorf("missing %q in %q", part, got)
+	}
+	if got, part := steps["Record trusted installation"].If, "vendored"; strings.Contains(got, part) {
+		t.Errorf("unexpected %q in %q", part, got)
+	}
 
 	t.Run("same job and version reuses without network", func(t *testing.T) {
 		e := newInstallReuseEnv(t)
 		e.record(t, "v1.2.3")
 		outputs, pathAdds, curl := e.detect(t, " v1.2.3 ")
-		check.Contains(t, outputs, "install-method=reused\n")
-		check.Contains(t, pathAdds, filepath.Join(e.runnerTemp, "fullsend"))
-		check.Empty(t, curl, "a reused installation must not contact the network")
+		if got, part := outputs, "install-method=reused\n"; !strings.Contains(got, part) {
+			t.Errorf("missing %q in %q", part, got)
+		}
+		if got, part := pathAdds, filepath.Join(e.runnerTemp, "fullsend"); !strings.Contains(got, part) {
+			t.Errorf("missing %q in %q", part, got)
+		}
+		if n := len(curl); n != 0 {
+			t.Errorf("len(curl) = %d, want 0: a reused installation must not contact the network", n)
+		}
 	})
 
 	for _, tc := range []struct {
@@ -93,19 +115,29 @@ func TestActionReusesOnlyRecordedInstallation(t *testing.T) {
 		{name: "different run", env: []string{"GITHUB_RUN_ID=101"}},
 		{name: "different action checkout", env: []string{"GITHUB_ACTION_PATH=/other/action"}},
 		{name: "binary replaced after install", mutate: func(t *testing.T, e *installReuseEnv) {
-			must.NoError(t, os.WriteFile(e.bin, []byte("#!/bin/sh\necho evil\n"), 0o700))
+			if err := os.WriteFile(e.bin, []byte("#!/bin/sh\necho evil\n"), 0o700); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 		}},
 		{name: "binary is a symlink", mutate: func(t *testing.T, e *installReuseEnv) {
 			target := filepath.Join(e.runnerTemp, "other")
-			must.NoError(t, os.Rename(e.bin, target))
-			must.NoError(t, os.Symlink(target, e.bin))
+			if err := os.Rename(e.bin, target); err != nil {
+				t.Fatalf("Rename: %v", err)
+			}
+			if err := os.Symlink(target, e.bin); err != nil {
+				t.Fatalf("Symlink: %v", err)
+			}
 		}},
 		{name: "record removed", mutate: func(t *testing.T, e *installReuseEnv) {
-			must.NoError(t, os.Remove(filepath.Join(e.runnerTemp, "fullsend", ".install-record.json")))
+			if err := os.Remove(filepath.Join(e.runnerTemp, "fullsend", ".install-record.json")); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
 		}},
 		{name: "record without digest", mutate: func(t *testing.T, e *installReuseEnv) {
-			must.NoError(t, os.WriteFile(filepath.Join(e.runnerTemp, "fullsend", ".install-record.json"),
-				[]byte(`{"version":"v1.2.3"}`), 0o600))
+			if err := os.WriteFile(filepath.Join(e.runnerTemp, "fullsend", ".install-record.json"),
+				[]byte(`{"version":"v1.2.3"}`), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 		}},
 	} {
 		t.Run(tc.name+" installs normally", func(t *testing.T) {
@@ -119,31 +151,53 @@ func TestActionReusesOnlyRecordedInstallation(t *testing.T) {
 				version = "v1.2.3"
 			}
 			outputs, _, curl := e.detect(t, version, tc.env...)
-			check.NotContains(t, outputs, "reused")
-			check.Contains(t, outputs, "install-method=release\n")
-			check.NotEmpty(t, curl)
+			if got, part := outputs, "reused"; strings.Contains(got, part) {
+				t.Errorf("unexpected %q in %q", part, got)
+			}
+			if got, part := outputs, "install-method=release\n"; !strings.Contains(got, part) {
+				t.Errorf("missing %q in %q", part, got)
+			}
+			if n := len(curl); n == 0 {
+				t.Errorf("len(curl) = %d, want nonzero", n)
+			}
 		})
 	}
 
 	t.Run("a fullsend on PATH without a record is never reused", func(t *testing.T) {
 		e := newInstallReuseEnv(t)
 		pathDir := t.TempDir()
-		must.NoError(t, os.WriteFile(filepath.Join(pathDir, "fullsend"), []byte("#!/bin/sh\n"), 0o700))
+		if err := os.WriteFile(filepath.Join(pathDir, "fullsend"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
 		e.extraPath = pathDir + string(os.PathListSeparator)
 		outputs, _, curl := e.detect(t, "v1.2.3")
-		check.Contains(t, outputs, "install-method=release\n")
-		check.NotEmpty(t, curl)
+		if got, part := outputs, "install-method=release\n"; !strings.Contains(got, part) {
+			t.Errorf("missing %q in %q", part, got)
+		}
+		if n := len(curl); n == 0 {
+			t.Errorf("len(curl) = %d, want nonzero", n)
+		}
 	})
 
 	t.Run("vendored binary keeps precedence over a recorded install", func(t *testing.T) {
 		e := newInstallReuseEnv(t)
 		e.record(t, "v1.2.3")
 		vendored := filepath.Join(e.workspace, ".fullsend", "bin")
-		must.NoError(t, os.MkdirAll(vendored, 0o700))
-		must.NoError(t, os.WriteFile(filepath.Join(vendored, "fullsend"), []byte("#!/bin/sh\n"), 0o700))
+		if err := os.MkdirAll(vendored, 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(vendored, "fullsend"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
 		outputs, _, curl := e.detect(t, "v1.2.3")
-		check.Contains(t, outputs, "install-method=vendored\n")
-		check.False(t, strings.Contains(outputs, "reused"))
-		check.Empty(t, curl)
+		if got, part := outputs, "install-method=vendored\n"; !strings.Contains(got, part) {
+			t.Errorf("missing %q in %q", part, got)
+		}
+		if strings.Contains(outputs, "reused") {
+			t.Errorf("expected strings.Contains(outputs, \"reused\") to be false")
+		}
+		if n := len(curl); n != 0 {
+			t.Errorf("len(curl) = %d, want 0", n)
+		}
 	})
 }

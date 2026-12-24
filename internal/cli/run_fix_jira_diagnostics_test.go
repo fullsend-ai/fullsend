@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -38,7 +40,9 @@ func TestResolveFixJiraFailureDiagnosticsPreserveJSON(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			must.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(testJiraTrackerConfig), 0600))
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(testJiraTrackerConfig), 0600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 			client := fixOriginClient(fixOriginBody)
 			client.Errors = map[string]error{"GetPullRequestInfo": tc.err}
 			cmd := newResolveFixJiraOriginCmd(func(string, string, string) (forge.Client, error) {
@@ -51,16 +55,28 @@ func TestResolveFixJiraFailureDiagnosticsPreserveJSON(t *testing.T) {
 			cmd.SetOut(&stdout)
 			cmd.SetErr(&stderr)
 			cmd.SetArgs([]string{"--repo", "org/repo", "--pr", "42", "--fullsend-dir", dir})
-			must.NoError(t, cmd.Execute(), "diagnostics must not turn the fallback into a fatal error")
-			check.JSONEq(t, `{"status":"unavailable"}`, stdout.String(), "stdout must contain exactly one JSON result")
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute: %v: diagnostics must not turn the fallback into a fatal error", err)
+			}
+			if got, want := decodedJiraTestJSON(t, stdout.String()), decodedJiraTestJSON(t, `{"status":"unavailable"}`); !reflect.DeepEqual(got, want) {
+				t.Errorf("JSON = %v, want %v: stdout must contain exactly one JSON result", got, want)
+			}
 			if tc.diagnostic == "" {
-				check.Empty(t, stderr.String(), "an expected missing PR/MR needs no failure warning")
+				if n := len(stderr.String()); n != 0 {
+					t.Errorf("len(String) = %d, want 0: an expected missing PR/MR needs no failure warning", n)
+				}
 			} else {
-				check.Contains(t, stderr.String(), tc.diagnostic)
-				check.Contains(t, stderr.String(), "Jira access is disabled")
+				if got, part := stderr.String(), tc.diagnostic; !strings.Contains(got, part) {
+					t.Errorf("missing %q in %q", part, got)
+				}
+				if got, part := stderr.String(), "Jira access is disabled"; !strings.Contains(got, part) {
+					t.Errorf("missing %q in %q", part, got)
+				}
 			}
 			for _, secret := range []string{"fixture-private-response", "private.example.invalid", "fixture-secret"} {
-				check.NotContains(t, stdout.String()+stderr.String(), secret)
+				if got, part := stdout.String()+stderr.String(), secret; strings.Contains(got, part) {
+					t.Errorf("unexpected %q in %q", part, got)
+				}
 			}
 		})
 	}
@@ -73,18 +89,34 @@ func TestGateFixJiraClientFailureReportsAndRemovesProvider(t *testing.T) {
 	origin, plan, err := gateFixJiraProvider(context.Background(), "fix", "github", t.TempDir(), 42, false, h, resolved,
 		jiraTracking(testJiraSite, ""), jiraEnv(map[string]string{"REPO_FULL_NAME": "org/repo"}),
 		func() (forge.Client, error) { return nil, errors.New("private client configuration") }, ui.New(&diagnostics))
-	must.NoError(t, err)
-	must.NotNil(t, origin)
-	check.Equal(t, "unavailable", origin.Status)
-	check.Empty(t, h.Providers)
-	check.Empty(t, plan.all)
-	check.Contains(t, diagnostics.String(), "client initialization: unexpected failure")
-	check.NotContains(t, diagnostics.String(), "private client configuration")
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if got := origin; got == nil {
+		t.Fatalf("origin = %v, want non-nil", got)
+	}
+	if got, want := origin.Status, "unavailable"; got != want {
+		t.Errorf("origin.Status = %v, want %v", got, want)
+	}
+	if n := len(h.Providers); n != 0 {
+		t.Errorf("len(h.Providers) = %d, want 0", n)
+	}
+	if n := len(plan.all); n != 0 {
+		t.Errorf("len(plan.all) = %d, want 0", n)
+	}
+	if got, part := diagnostics.String(), "client initialization: unexpected failure"; !strings.Contains(got, part) {
+		t.Errorf("missing %q in %q", part, got)
+	}
+	if got, part := diagnostics.String(), "private client configuration"; strings.Contains(got, part) {
+		t.Errorf("unexpected %q in %q", part, got)
+	}
 }
 
 func TestClearFixJiraEnvironmentRemovesInheritedOrigin(t *testing.T) {
 	t.Setenv(envJiraOrigin, `{"status":"available","key":"OTHER-1"}`)
 	clearFixJiraEnvironment(t)
 	_, inherited := os.LookupEnv(envJiraOrigin)
-	check.False(t, inherited)
+	if inherited {
+		t.Errorf("expected inherited to be false")
+	}
 }

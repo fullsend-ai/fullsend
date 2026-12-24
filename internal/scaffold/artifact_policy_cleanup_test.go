@@ -1,6 +1,7 @@
 package scaffold
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,23 +13,33 @@ import (
 func gitLabPolicyAllocation(t *testing.T) string {
 	t.Helper()
 	raw, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
-	must.NoError(t, err)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
 	body := string(raw)
 	start := strings.Index(body, `_FS_ARTIFACT_POLICY_ROOT=`)
-	must.Greater(t, start, 0)
+	if start <= 0 {
+		t.Fatalf("start = %d, want greater than %d", start, 0)
+	}
 	end := strings.Index(body[start:], "\n_FS_POLICY_ARGS=")
-	must.Greater(t, end, 0)
+	if end <= 0 {
+		t.Fatalf("end = %d, want greater than %d", end, 0)
+	}
 	return body[start : start+end]
 }
 
 func gitLabExitTrap(t *testing.T) string {
 	t.Helper()
 	raw, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
-	must.NoError(t, err)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
 	body := string(raw)
 	start := strings.Index(body, "_FS_EXIT_CLEANUP=()")
 	end := strings.Index(body, "trap '_fs_exit_cleanup' EXIT")
-	must.Greater(t, end, start)
+	if end <= start {
+		t.Fatalf("end = %d, want greater than %d", end, start)
+	}
 	return body[start:end] + "trap '_fs_exit_cleanup' EXIT\n"
 }
 
@@ -56,18 +67,34 @@ func TestArtifactPolicyAllocationCanonicalPaths(t *testing.T) {
 					cmd := exec.Command("bash", "-euo", "pipefail", "-c", script)
 					cmd.Env = append(os.Environ(), "RUNNER_TEMP=", "TMPDIR=", source+"="+root+suffix, "GITHUB_OUTPUT="+output)
 					logs, err := cmd.CombinedOutput()
-					must.NoError(t, err, string(logs))
+					if err != nil {
+						t.Fatalf("%v: %s", err, string(logs))
+					}
 					data, err := os.ReadFile(output)
-					must.NoError(t, err)
+					if err != nil {
+						t.Fatalf("%v", err)
+					}
 					name := strings.TrimSpace(strings.TrimPrefix(string(data), "path="))
-					check.Equal(t, filepath.Clean(name), name)
-					check.Equal(t, root, filepath.Dir(filepath.Dir(name)))
+					if got, want := name, filepath.Clean(name); got != want {
+						t.Errorf("name = %v, want %v", got, want)
+					}
+					if got, want := filepath.Dir(filepath.Dir(name)), root; got != want {
+						t.Errorf("Dir = %v, want %v", got, want)
+					}
 					info, err := os.Stat(name)
-					must.NoError(t, err)
-					check.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+					if err != nil {
+						t.Fatalf("%v", err)
+					}
+					if got, want := info.Mode().Perm(), os.FileMode(0o600); got != want {
+						t.Errorf("Mode = %v, want %v", got, want)
+					}
 					info, err = os.Stat(filepath.Dir(name))
-					must.NoError(t, err)
-					check.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+					if err != nil {
+						t.Fatalf("%v", err)
+					}
+					if got, want := info.Mode().Perm(), os.FileMode(0o700); got != want {
+						t.Errorf("Mode = %v, want %v", got, want)
+					}
 				})
 			}
 		}
@@ -91,7 +118,9 @@ _FS_EXIT_CLEANUP=()
 			cmd := exec.Command("bash", "-euo", "pipefail", "-c", script)
 			cmd.Env = append(os.Environ(), "RUNNER_TEMP=/", "GITHUB_OUTPUT="+filepath.Join(t.TempDir(), "output"), "FIXTURE_DIR="+t.TempDir())
 			out, err := cmd.CombinedOutput()
-			must.NoError(t, err, string(out))
+			if err != nil {
+				t.Fatalf("%v: %s", err, string(out))
+			}
 		})
 	}
 }
@@ -105,14 +134,20 @@ func TestGitLabPolicyCleanupPreservesStatusAndCredentials(t *testing.T) {
 			t.Run(fmt.Sprintf("%d/%s", status, fail), func(t *testing.T) {
 				root := t.TempDir()
 				dir := filepath.Join(root, "fullsend-artifact-policy.fixture")
-				must.NoError(t, os.Mkdir(dir, 0o700))
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatalf("Mkdir: %v", err)
+				}
 				oidc, gcp := filepath.Join(root, "oidc"), filepath.Join(root, "gcp")
 				policy, leftover := filepath.Join(dir, "policy.json"), filepath.Join(dir, ".policy-interrupted")
 				for _, name := range []string{oidc, gcp, policy, leftover} {
-					must.NoError(t, os.WriteFile(name, []byte("fixture"), 0o600))
+					if err := os.WriteFile(name, []byte("fixture"), 0o600); err != nil {
+						t.Fatalf("WriteFile: %v", err)
+					}
 				}
 				if fail == "policy" {
-					must.NoError(t, os.Mkdir(filepath.Join(dir, "unexpected"), 0o700))
+					if err := os.Mkdir(filepath.Join(dir, "unexpected"), 0o700); err != nil {
+						t.Fatalf("Mkdir: %v", err)
+					}
 				}
 				script := gitLabExitTrap(t) + `
 rm() {
@@ -126,25 +161,45 @@ exit ` + fmt.Sprint(status)
 					"_FS_ARTIFACT_POLICY_ROOT="+root, "_FS_ARTIFACT_POLICY_DIR="+dir)
 				out, err := cmd.CombinedOutput()
 				if status == 0 {
-					must.NoError(t, err, string(out))
+					if err != nil {
+						t.Fatalf("%v: %s", err, string(out))
+					}
 				} else {
 					var exit *exec.ExitError
-					must.ErrorAs(t, err, &exit)
-					check.Equal(t, status, exit.ExitCode(), string(out))
+					if !errors.As(err, &exit) {
+						t.Fatalf("expected an exit error, got %v", err)
+					}
+					if got, want := exit.ExitCode(), status; got != want {
+						t.Errorf("ExitCode = %v, want %v: %s", got, want, string(out))
+					}
 				}
 				if fail != "oidc" {
-					check.NoFileExists(t, oidc)
+					if _, err := os.Lstat(oidc); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("expected %q to be absent, stat error = %v", oidc, err)
+					}
 				}
-				check.NoFileExists(t, gcp)
-				check.NoFileExists(t, policy)
-				check.NoFileExists(t, leftover)
+				if _, err := os.Lstat(gcp); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("expected %q to be absent, stat error = %v", gcp, err)
+				}
+				if _, err := os.Lstat(policy); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("expected %q to be absent, stat error = %v", policy, err)
+				}
+				if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("expected %q to be absent, stat error = %v", leftover, err)
+				}
 				if fail == "policy" {
-					check.Contains(t, string(out), "artifact policy directory cleanup failed")
+					if got, part := string(out), "artifact policy directory cleanup failed"; !strings.Contains(got, part) {
+						t.Errorf("missing %q in %q", part, got)
+					}
 				} else {
-					check.NoDirExists(t, dir)
+					if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("expected %q to be absent, stat error = %v", dir, err)
+					}
 				}
 				if fail == "oidc" {
-					check.Contains(t, string(out), "OIDC credential cleanup failed")
+					if got, part := string(out), "OIDC credential cleanup failed"; !strings.Contains(got, part) {
+						t.Errorf("missing %q in %q", part, got)
+					}
 				}
 			})
 		}
@@ -159,37 +214,63 @@ func TestActionPolicyCleanup(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "fullsend-artifact-policy.fixture")
-			must.NoError(t, os.Mkdir(dir, 0o700))
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatalf("Mkdir: %v", err)
+			}
 			policy := filepath.Join(dir, "policy.json")
-			must.NoError(t, os.WriteFile(policy, []byte("fixture"), 0o600))
+			if err := os.WriteFile(policy, []byte("fixture"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 			leftover := filepath.Join(dir, ".policy-interrupted")
-			must.NoError(t, os.WriteFile(leftover, []byte("fixture"), 0o600))
+			if err := os.WriteFile(leftover, []byte("fixture"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 			switch scenario {
 			case "unexpected entry":
-				must.NoError(t, os.Mkdir(filepath.Join(dir, "unexpected"), 0o700))
+				if err := os.Mkdir(filepath.Join(dir, "unexpected"), 0o700); err != nil {
+					t.Fatalf("Mkdir: %v", err)
+				}
 			case "outside root":
 				root = t.TempDir()
 			case "symlink":
 				link := filepath.Join(root, "fullsend-artifact-policy.link")
-				must.NoError(t, os.Symlink(dir, link))
+				if err := os.Symlink(dir, link); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
 				policy = filepath.Join(link, "policy.json")
 			}
 			cmd := exec.Command("bash", "-euo", "pipefail", "-c", loadRootActionSteps(t)["Remove run artifact policy"].Run)
 			cmd.Env = append(os.Environ(), "ARTIFACT_POLICY_FILE="+policy, "RUNNER_TEMP="+root+"/")
 			out, err := cmd.CombinedOutput()
-			must.NoError(t, err, string(out))
+			if err != nil {
+				t.Fatalf("%v: %s", err, string(out))
+			}
 			switch scenario {
 			case "outside root", "symlink":
-				check.FileExists(t, policy)
-				check.FileExists(t, leftover)
-				check.Contains(t, string(out), "refused an unexpected path")
+				if info, err := os.Stat(policy); err != nil || !info.Mode().IsRegular() {
+					t.Errorf("expected a regular file at %q, stat error = %v", policy, err)
+				}
+				if info, err := os.Stat(leftover); err != nil || !info.Mode().IsRegular() {
+					t.Errorf("expected a regular file at %q, stat error = %v", leftover, err)
+				}
+				if got, part := string(out), "refused an unexpected path"; !strings.Contains(got, part) {
+					t.Errorf("missing %q in %q", part, got)
+				}
 			default:
-				check.NoFileExists(t, policy)
-				check.NoFileExists(t, leftover)
+				if _, err := os.Lstat(policy); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("expected %q to be absent, stat error = %v", policy, err)
+				}
+				if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("expected %q to be absent, stat error = %v", leftover, err)
+				}
 				if scenario == "leftover" {
-					check.NoDirExists(t, dir)
+					if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("expected %q to be absent, stat error = %v", dir, err)
+					}
 				} else {
-					check.Contains(t, string(out), "directory cleanup failed")
+					if got, part := string(out), "directory cleanup failed"; !strings.Contains(got, part) {
+						t.Errorf("missing %q in %q", part, got)
+					}
 				}
 			}
 		})

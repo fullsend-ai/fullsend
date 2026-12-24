@@ -9,16 +9,25 @@ import (
 )
 
 func TestGitLabFixJiraOriginCredentialGate(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is required for the Jira gate fixture")
+	}
 	if testing.Short() {
 		t.Skip("executes CLI fixtures")
 	}
 	content, err := GitLabPerRepoFile(".gitlab/ci/scripts/run-agent-job.sh")
-	must.NoError(t, err)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
 	body := string(content)
 	start := strings.Index(body, "# Protected Jira variables are inherited")
-	must.Greater(t, start, 0)
+	if start <= 0 {
+		t.Fatalf("start = %d, want greater than %d", start, 0)
+	}
 	end := strings.Index(body[start:], "\nfullsend run \"${STAGE}\"")
-	must.Greater(t, end, 0)
+	if end <= 0 {
+		t.Fatalf("end = %d, want greater than %d", end, 0)
+	}
 	gate := body[start : start+end]
 	for _, status := range []string{"available", "no_origin", "invalid_origin", "unavailable", "malformed", "failed", "two_results", "space", "uppercase", "non_string", "control_chars", "trailing_newline"} {
 		t.Run(status, func(t *testing.T) {
@@ -45,7 +54,9 @@ case "$ORIGIN_STATUS" in
   *) printf '{"status":"%s"}\n' "$ORIGIN_STATUS" ;;
 esac
 `
-			must.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(mock), 0o755))
+			if err := os.WriteFile(filepath.Join(bin, "fullsend"), []byte(mock), 0o755); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
 			cmd := exec.Command("bash", "-eu", "-c", gate+`
 printf 'token=%s client=%s alias=%s\n' "${FULLSEND_JIRA_TOKEN-unset}" "${FULLSEND_JIRA_CLIENT_SECRET-unset}" "${JIRA_TOKEN-unset}"
 `)
@@ -56,12 +67,20 @@ printf 'token=%s client=%s alias=%s\n' "${FULLSEND_JIRA_TOKEN-unset}" "${FULLSEN
 				"FULLSEND_JIRA_CLIENT_ID=fixture-client", "FULLSEND_JIRA_CLIENT_SECRET=fixture-secret",
 				"JIRA_TOKEN=fixture-alias", "JIRA_USER_EMAIL=alias@example.com")
 			out, err := cmd.CombinedOutput()
-			must.NoError(t, err, string(out))
-			check.NotContains(t, string(out), "origin lookup received Jira credentials")
+			if err != nil {
+				t.Fatalf("%v: %s", err, string(out))
+			}
+			if got, part := string(out), "origin lookup received Jira credentials"; strings.Contains(got, part) {
+				t.Errorf("unexpected %q in %q", part, got)
+			}
 			if status == "available" {
-				check.Contains(t, string(out), "token=fixture-token client=fixture-secret alias=fixture-alias")
+				if got, part := string(out), "token=fixture-token client=fixture-secret alias=fixture-alias"; !strings.Contains(got, part) {
+					t.Errorf("missing %q in %q", part, got)
+				}
 			} else {
-				check.Contains(t, string(out), "token=unset client=unset alias=unset")
+				if got, part := string(out), "token=unset client=unset alias=unset"; !strings.Contains(got, part) {
+					t.Errorf("missing %q in %q", part, got)
+				}
 			}
 		})
 	}
