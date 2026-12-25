@@ -591,8 +591,8 @@ an error rather than being silently ignored.
 
 ### Allowed destinations
 
-`issues create`, `issues move`, `issues add-label`, and
-`issues remove-label` check the destination (`--project` or `--target`)
+`issues create`, `issues move`, `issues post-comment`, `issues add-label`,
+and `issues remove-label` check the destination (`--project` or `--target`)
 against the selected connection's `allowed_targets` before they build a
 tracker client or send any request. A denied destination makes no call to
 the tracker. The settings are read from
@@ -678,6 +678,7 @@ fi
 
 `fullsend issues transition` uses the same Jira project check, so a Jira
 project outside `allowed_targets.projects` also exits with code `12` there.
+[`fullsend issues post-comment`](#fullsend-issues-post-comment) and
 [`fullsend issues add-label` and `remove-label`](#fullsend-issues-add-label-and-remove-label)
 apply the full allowed-destinations check and exit code to the issue's
 project.
@@ -831,12 +832,54 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
   --marker "<!-- fullsend:triage-agent -->"
 ```
 
+### Allowed targets
+
+The project (`--project`, or the project of a `--from-url`) must be an
+[allowed destination](#allowed-destinations), checked against the
+selected connection's `allowed_targets` before any request is sent,
+exactly as for `issues create`. This includes `--connection`, nested
+GitLab groups, and the implicitly allowed source repository. A merge
+request is checked against its project the same way.
+
+The command then reads the issue, pull request, or merge request once
+(one read-only request, made with the name from `--project`) before it
+posts or minimizes anything, and checks where it lives now:
+
+- **Jira.** Jira keeps an issue's old keys after the issue moves to
+  another project, so the project the issue now belongs to is checked
+  against `allowed_targets.projects`.
+- **GitHub and GitLab.** A renamed or transferred repository stays
+  reachable under its old name, so the repository or project the tracker
+  reports is checked against `allowed_targets`. An allowed new location is
+  posted to under its new name and the number the tracker reports there.
+
+If that location is not allowed or the tracker does not report one, the
+command exits with code `12` and posts and minimizes nothing. A
+`--dry-run` without `--only-if-exists` sends no request, so it skips this
+read; the `allowed_targets` check still applies.
+
+A denied target exits with code `12`, whether `allowed_targets` refused
+it or the tracker refused the read, the comment listing, or the post with
+HTTP 403. Every other failure exits with code `1`.
+
+```bash
+rc=0
+fullsend issues post-comment --fullsend-dir .fullsend --tracker github \
+  --project acme/widgets --number 42 \
+  --marker "<!-- fullsend:my-agent -->" --result summary.md || rc=$?
+case ${rc} in
+  0) echo "posted" ;;
+  12) echo "target not allowed" ;;
+  *) echo "failed" ;;
+esac
+```
+
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`) |
+| `--project` | GitHub/GitLab | Project identifier: `owner/repo` (GitHub/GitLab) or project key (Jira, default: `tracker.jira.project`). Must be an [allowed destination](#allowed-destinations) |
 | `--number` | Yes, unless `--from-url` | Issue number, or merge request IID with `--merge-request` (must be a positive integer) |
 | `--merge-request` | No | Post on the GitLab merge request whose IID is `--number`, not on an issue. Requires `--tracker gitlab`; implied by a GitLab merge request `--from-url`. See [Commenting on a GitLab merge request](#commenting-on-a-gitlab-merge-request) |
 | `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`; a GitHub pull request URL and a GitLab merge request URL are accepted. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
@@ -845,7 +888,8 @@ echo "Triage complete. See PR #99." | fullsend issues post-comment \
 | `--token` | No | GitHub/GitLab API token (default: env var per tracker). Rejected for Jira |
 | `--dry-run` | No | Print what would be posted without posting anything |
 | `--only-if-exists` | No | Post only when an earlier comment with this marker exists, so a run with no earlier comment posts nothing. Use it for an all-clear result, so it follows earlier findings at the end of the thread while a clean first run posts nothing. Only a comment whose author is exactly the identity posting matches; if that identity cannot be resolved, the command fails without posting. |
-| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, including the [Jira connection settings](#jira-connection-settings) |
+| `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
+| `--fullsend-dir` | Jira; GitHub/GitLab beyond the source repository | Path to `.fullsend` config directory. Supplies defaults from its `config.yaml` when flags are omitted, the connection's [`allowed_targets`](#allowed-destinations), and the [Jira connection settings](#jira-connection-settings) |
 
 ### Commenting on a GitLab merge request
 
@@ -871,9 +915,12 @@ never guesses between an issue and a merge request, and never falls back
 to the issue with the same number.
 
 The note goes to the merge request notes endpoint of the GitLab instance
-the client uses: the first set of `FULLSEND_GITLAB_URL`,
-`GITLAB_API_URL`, and `CI_SERVER_URL`, otherwise `https://gitlab.com`. The
-token is `--token` or `GITLAB_TOKEN`. A merge request URL goes through the
+the client uses: the selected connection's `base_url`, otherwise the first
+set of `FULLSEND_GITLAB_URL`, `GITLAB_API_URL`, and `CI_SERVER_URL`,
+otherwise `https://gitlab.com`. The token is `--token` or `GITLAB_TOKEN`.
+The merge request's project must be an
+[allowed destination](#allowed-targets), and the merge request is read once
+before the note is posted, as described above. A merge request URL goes through the
 same instance check as an issue URL (scheme, host, port, and relative URL
 root; otherwise exit code `12`).
 

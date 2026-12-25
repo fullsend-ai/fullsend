@@ -55,9 +55,11 @@ func (c *LiveClient) CreateIssue(ctx context.Context, owner, repo, title, body s
 	}, nil
 }
 
-// GetIssue returns an issue by its project-scoped IID.
+// GetIssue returns an issue by its project-scoped IID. A client built
+// WithNoteTarget("merge_requests") reads the merge request with that IID
+// instead, reported with IsPullRequest set.
 func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
-	path := fmt.Sprintf("/projects/%s/issues/%d", projectPath(owner, repo), number)
+	path := fmt.Sprintf("/projects/%s/%s/%d", projectPath(owner, repo), c.noteTarget, number)
 
 	resp, err := c.get(ctx, path)
 	if err != nil {
@@ -95,18 +97,19 @@ func (c *LiveClient) GetIssue(ctx context.Context, owner, repo string, number in
 		assignees = append(assignees, a.Username)
 	}
 	return &forge.Issue{
-		ID:           result.ID,
-		Number:       result.IID,
-		Title:        result.Title,
-		Body:         result.Desc,
-		URL:          result.WebURL,
-		Labels:       result.Labels.strings(),
-		State:        normalizeIssueState(result.State),
-		Confidential: result.Confidential,
-		CreatedAt:    result.CreatedAt,
-		UpdatedAt:    result.UpdatedAt,
-		Author:       author,
-		Assignees:    assignees,
+		ID:            result.ID,
+		Number:        result.IID,
+		Title:         result.Title,
+		Body:          result.Desc,
+		URL:           result.WebURL,
+		Labels:        result.Labels.strings(),
+		IsPullRequest: c.noteTarget == "merge_requests",
+		State:         normalizeIssueState(result.State),
+		Confidential:  result.Confidential,
+		CreatedAt:     result.CreatedAt,
+		UpdatedAt:     result.UpdatedAt,
+		Author:        author,
+		Assignees:     assignees,
 	}, nil
 }
 

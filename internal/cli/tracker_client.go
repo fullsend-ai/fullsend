@@ -62,17 +62,18 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 }
 
 // newGitLabMergeRequestTrackerClient creates a tracker.Client whose comment
-// methods address GitLab merge request notes instead of issue notes. It is
-// built like the GitLab client of newForgeTrackerClient with no connection
-// base_url: the token is the explicit one or GITLAB_TOKEN, and the
-// instance is the first set gl.URLEnvVars entry or
+// methods address GitLab merge request notes instead of issue notes, and
+// whose GetIssue reads the merge request. It is built like the GitLab
+// client of newForgeTrackerClient: the token is the explicit one or
+// GITLAB_TOKEN, and the instance is baseURL (the selected connection's
+// base_url) when set, otherwise the first set gl.URLEnvVars entry or
 // gitlab.com, the instance a --from-url is checked against.
-func newGitLabMergeRequestTrackerClient(token string) (tracker.Client, error) {
+func newGitLabMergeRequestTrackerClient(token, baseURL string) (tracker.Client, error) {
 	glToken, err := resolveGitLabTrackerToken(token)
 	if err != nil {
 		return nil, err
 	}
-	fc, err := newForgeClient("gitlab", glToken, "", gl.WithNoteTarget("merge_requests"))
+	fc, err := newForgeClient("gitlab", glToken, baseURL, gl.WithNoteTarget("merge_requests"))
 	if err != nil {
 		return nil, err
 	}

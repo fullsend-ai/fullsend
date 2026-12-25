@@ -514,15 +514,18 @@ func TestRunIssuesGet_FromURLJira(t *testing.T) {
 
 func TestRunIssuesPostComment_FromURL(t *testing.T) {
 	clearForgeURLEnv(t)
+	setIssueSourceEnv(t, "", "")
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	seedForgeIssue(fc, "acme/widgets", 42, "https://github.com/acme/widgets/pull/42")
 	tc := tracker.NewForgeClient(fc)
 	cfg := &issuesPostCommentConfig{
-		fromURL:     "https://github.com/acme/widgets/pull/42",
-		marker:      "<!-- fullsend-retro -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "summary",
+		fromURL:          "https://github.com/acme/widgets/pull/42",
+		marker:           "<!-- fullsend-retro -->",
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+		testClient:       tc,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "summary",
 	}
 	require.NoError(t, runIssuesPostComment(context.Background(), cfg))
 	comments, err := tc.ListComments(context.Background(), "acme/widgets", 42)
