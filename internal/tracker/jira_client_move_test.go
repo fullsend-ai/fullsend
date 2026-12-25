@@ -962,3 +962,196 @@ func TestJiraClient_MoveIssue_SourceAlreadyInDestination(t *testing.T) {
 		t.Fatalf("commented on source: %v", bodies)
 	}
 }
+
+// relocateJiraSource makes oldKey a historical key of the issue now at
+// newKey, as a native Jira move does: both keys read the same issue.
+func relocateJiraSource(t *testing.T, f *FakeJiraClient, oldKey, newKey string) {
+	t.Helper()
+	issue, ok := f.Issues[oldKey]
+	if !ok {
+		t.Fatalf("source %s missing", oldKey)
+	}
+	project, _, err := splitJiraKey(newKey)
+	if err != nil {
+		t.Fatalf("splitJiraKey(%q): %v", newKey, err)
+	}
+	issue.Key = newKey
+	issue.Fields.Project = &jira.ProjectRef{Key: project}
+	f.Issues[newKey] = issue
+}
+
+func reopenJiraIssue(f *FakeJiraClient, key string) {
+	f.Issues[key].Fields.Status = jira.Status{Name: "To Do", StatusCategory: jira.StatusCategory{Key: "new"}}
+}
+
+func TestJiraClient_MoveIssue_RelocatedSourceUsesCanonicalKey(t *testing.T) {
+	for _, retry := range []struct {
+		project string
+		number  int
+	}{
+		{"CUR", 9},
+		{"PROJ", 42},
+	} {
+		t.Run(issueKey(retry.project, retry.number), func(t *testing.T) {
+			c, f := newJiraMoveClient(t)
+			relocateJiraSource(t, f, "PROJ-42", "CUR-9")
+			f.CreateCommentError = errors.New("no comments")
+
+			_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+			if err == nil || !strings.Contains(err.Error(), "OPS-1") || !strings.Contains(err.Error(), "no comments") {
+				t.Fatalf("error = %v, want dest named after comment failure", err)
+			}
+			if len(f.CreatedIssues) != 1 {
+				t.Fatalf("CreatedIssues = %d, want 1", len(f.CreatedIssues))
+			}
+			desc := f.CreatedIssues[0].Description
+			if !strings.Contains(desc, "Moved from CUR-9.") || strings.Contains(desc, "PROJ-42") {
+				t.Fatalf("dest footer = %q, want canonical CUR-9", desc)
+			}
+			props := f.fields().Properties
+			if _, ok := props["PROJ-42"]; ok {
+				t.Fatalf("wrote move property under historical key: %v", props)
+			}
+			var srcMarker, dstMarker moveMarker
+			if err := json.Unmarshal(props["CUR-9"][movePropertyKey], &srcMarker); err != nil || srcMarker.Dest != "OPS-1" {
+				t.Fatalf("source property = %+v, %v", srcMarker, err)
+			}
+			if err := json.Unmarshal(props["OPS-1"][movePropertyKey], &dstMarker); err != nil || dstMarker.Source != "CUR-9" {
+				t.Fatalf("dest property = %+v, %v", dstMarker, err)
+			}
+
+			f.CreateCommentError = nil
+			f.CreateIssueError = errors.New("must not create again")
+			got, err := c.MoveIssue(context.Background(), retry.project, retry.number, "OPS")
+			if err != nil {
+				t.Fatalf("retry MoveIssue: %v", err)
+			}
+			if len(f.CreatedIssues) != 1 {
+				t.Fatalf("CreatedIssues after retry = %d, want 1", len(f.CreatedIssues))
+			}
+			if got.SourceProject != "CUR" || got.SourceNumber != 9 {
+				t.Fatalf("result source = %s-%d, want CUR-9", got.SourceProject, got.SourceNumber)
+			}
+			if got.DestProject != "OPS" || got.DestNumber != 1 {
+				t.Fatalf("result dest = %s-%d, want OPS-1", got.DestProject, got.DestNumber)
+			}
+			if bodies := commentBodies(t, f, "CUR-9"); len(bodies) != 1 || !strings.Contains(bodies[0], "Moved to OPS-1") {
+				t.Fatalf("source comments = %v", bodies)
+			}
+			if bodies := commentBodies(t, f, "OPS-1"); len(bodies) != 1 || !strings.Contains(bodies[0], "moved from CUR-9") {
+				t.Fatalf("dest comments = %v", bodies)
+			}
+			if got := f.Issues["CUR-9"].Fields.Status.StatusCategory.Key; got != "done" {
+				t.Fatalf("source status category = %q, want done", got)
+			}
+		})
+	}
+}
+
+func TestJiraClient_MoveIssue_ReusesLegacyHistoricalFooter(t *testing.T) {
+	for _, tt := range []struct {
+		name, oldKey, oldProject string
+		oldNumber                int
+	}{
+		{"plain key", "PROJ-42", "PROJ", 42},
+		{"underscore key", "FOO_BAR-42", "FOO_BAR", 42},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, f := newJiraMoveClient(t)
+			if tt.oldKey != "PROJ-42" {
+				seedOpenJiraIssue(t, f, tt.oldKey, "Widget is broken", "steps to reproduce", "Bug")
+			}
+			relocateJiraSource(t, f, tt.oldKey, "CUR-9")
+			// A destination filed before the fix names the historical key.
+			seedOpenJiraIssue(t, f, "OPS-1", "Widget is broken",
+				"steps to reproduce\n\n---\n\nMoved from "+tt.oldKey+". Comments on the original were not copied.", "Bug")
+			if err := f.SetEntityProperty(context.Background(), "CUR-9", movePropertyKey, moveMarker{Dest: "OPS-1"}); err != nil {
+				t.Fatal(err)
+			}
+			f.CreateIssueError = errors.New("must not create again")
+
+			got, err := c.MoveIssue(context.Background(), "CUR", 9, "OPS")
+			if err != nil {
+				t.Fatalf("MoveIssue: %v", err)
+			}
+			if got.DestNumber != 1 || len(f.CreatedIssues) != 0 {
+				t.Fatalf("dest = OPS-%d, created = %d; want legacy OPS-1 reused", got.DestNumber, len(f.CreatedIssues))
+			}
+			if got := f.Issues["CUR-9"].Fields.Status.StatusCategory.Key; got != "done" {
+				t.Fatalf("source status category = %q, want done", got)
+			}
+		})
+	}
+}
+
+func TestJiraClient_MoveIssue_LegacyFooterForOtherIssueNotReused(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	relocateJiraSource(t, f, "PROJ-42", "CUR-9")
+	seedOpenJiraIssue(t, f, "CUR-90", "other", "", "Task")
+	for _, tt := range []struct{ dest, footer string }{
+		{"OPS-1", "Moved from CUR-90. Comments on the original were not copied."},   // a different issue
+		{"OPS-2", "Moved from GONE-1. Comments on the original were not copied."},   // not found
+		{"OPS-3", "Moved from PROJ-420. Comments on the original were not copied."}, // prefix overlap
+	} {
+		seedOpenJiraIssue(t, f, tt.dest, "unrelated", tt.footer, "Task")
+	}
+	for _, dest := range []string{"OPS-1", "OPS-2", "OPS-3"} {
+		if err := f.SetEntityProperty(context.Background(), "CUR-9", movePropertyKey, moveMarker{Dest: dest}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.MoveIssue(context.Background(), "CUR", 9, "OPS")
+		if err != nil {
+			t.Fatalf("%s: MoveIssue: %v", dest, err)
+		}
+		if got.DestNumber <= 3 {
+			t.Fatalf("%s: reused OPS-%d, want a new copy", dest, got.DestNumber)
+		}
+		// Reset the source so the next case starts a fresh move.
+		reopenJiraIssue(f, "CUR-9")
+		f.Comments = nil
+		f.CommentProperties = nil
+	}
+	if len(f.CreatedIssues) != 3 {
+		t.Fatalf("CreatedIssues = %d, want 3", len(f.CreatedIssues))
+	}
+}
+
+func TestJiraClient_MoveIssue_LegacyFooterLookupError(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	relocateJiraSource(t, f, "PROJ-42", "CUR-9")
+	seedOpenJiraIssue(t, f, "OPS-1", "Widget is broken", "Moved from PROJ-42. Comments on the original were not copied.", "Bug")
+	if err := f.SetEntityProperty(context.Background(), "CUR-9", movePropertyKey, moveMarker{Dest: "OPS-1"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reads: source, raw source, recorded dest; the footer lookup fails.
+	f.GetIssueError, f.GetIssueErrorAfter = fmt.Errorf("get issue: %w", forge.ErrForbidden), f.GetIssueReads+3
+
+	_, err := c.MoveIssue(context.Background(), "CUR", 9, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "resolving move source PROJ-42") || !errors.Is(err, forge.ErrForbidden) {
+		t.Fatalf("error = %v, want footer lookup failure", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created dest after a failed footer lookup")
+	}
+}
+
+func TestJiraBodyMovedFromKeys(t *testing.T) {
+	body := Body("x\n\nMoved from A-1. y\n\nMoved from FOO\\_BAR-42\nMoved from P-12x Moved from -3 Moved from Q- Moved from R-4")
+	got := jiraBodyMovedFromKeys(body)
+	want := []string{"A-1", "FOO_BAR-42", "R-4"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+	if got := jiraBodyMovedFromKeys("no footer"); len(got) != 0 {
+		t.Fatalf("keys = %v, want none", got)
+	}
+}
+
+func TestJiraCanonicalSource(t *testing.T) {
+	if p, n := jiraCanonicalSource(&Issue{Key: "CUR-9"}, "OLD", 1); p != "CUR" || n != 9 {
+		t.Fatalf("canonical = %s-%d, want CUR-9", p, n)
+	}
+	if p, n := jiraCanonicalSource(&Issue{Key: "garbage"}, "OLD", 1); p != "OLD" || n != 1 {
+		t.Fatalf("fallback = %s-%d, want OLD-1", p, n)
+	}
+}

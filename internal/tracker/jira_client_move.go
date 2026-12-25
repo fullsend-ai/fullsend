@@ -29,7 +29,9 @@ const defaultJiraMoveIssueType = "Task"
 // properties so it is not visible in the Jira UI. Visible comments still
 // name the other issue by key. A destination recorded on the source by
 // this identity is reused so a later call can close the source after a
-// previous attempt created the destination.
+// previous attempt created the destination. Provenance and the result use
+// the source's current key, so a historical key Jira still resolves and
+// the current key resume the same move.
 func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number int, targetProject string) (*MoveResult, error) {
 	sourceProject = strings.TrimSpace(sourceProject)
 	targetProject = strings.TrimSpace(targetProject)
@@ -53,6 +55,10 @@ func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number
 		return nil, fmt.Errorf("source issue %s already lives in project %q (now %s): refusing to move within the same project",
 			issueKey(sourceProject, number), src.ProjectKey, src.Key)
 	}
+	// From here on use the issue's current key, not the requested
+	// (possibly historical) one, so provenance and the result name the
+	// same issue whichever of its keys a retry is called with.
+	sourceProject, number = jiraCanonicalSource(src, sourceProject, number)
 	raw, err := c.jira.GetIssue(ctx, issueKey(sourceProject, number))
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s: %w", issueKey(sourceProject, number), wrapNotFound(err))
@@ -114,6 +120,18 @@ func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number
 		DestURL:       dest.URL,
 		Method:        MoveMethodCloseAndRecreate,
 	}, nil
+}
+
+// jiraCanonicalSource returns the project and number of src's current
+// key. Jira resolves an issue's earlier keys after a native move, so
+// GetIssue("OLD-1") can return CUR-9; Issue.Number echoes the requested
+// number, so the canonical number comes from Issue.Key. The requested
+// project and number are returned when the key cannot be parsed.
+func jiraCanonicalSource(src *Issue, project string, number int) (string, int) {
+	if p, n, err := splitJiraKey(strings.TrimSpace(src.Key)); err == nil {
+		return p, n
+	}
+	return project, number
 }
 
 func (c *JiraClient) closeJiraIssue(ctx context.Context, sourceProject string, number int, destKey, destURL string) error {
@@ -224,10 +242,115 @@ func (c *JiraClient) jiraDestFromSourceProperty(ctx context.Context, sourceProje
 	if _, err := jiraRecordedDestInTarget(issue, marker.Dest, targetProject); err != nil {
 		return nil, err
 	}
-	if !jiraBodyNamesMovedFrom(issue.Body, issueKey(sourceProject, number)) {
+	named, err := c.jiraBodyNamesMoveSource(ctx, issue.Body, sourceKey)
+	if err != nil {
+		return nil, err
+	}
+	if !named {
 		return nil, nil
 	}
 	return issue, nil
+}
+
+// maxJiraMovedFromLookups bounds how many footer keys
+// jiraBodyNamesMoveSource resolves against Jira per check.
+const maxJiraMovedFromLookups = 5
+
+// jiraBodyNamesMoveSource reports whether body's "Moved from" footer names
+// sourceKey, or another key Jira resolves to the issue whose current key
+// is sourceKey. Destinations filed before MoveIssue used the canonical
+// source key name whichever key that move was called with, which may be
+// a key the issue had before a native Jira move.
+func (c *JiraClient) jiraBodyNamesMoveSource(ctx context.Context, body Body, sourceKey string) (bool, error) {
+	if jiraBodyNamesMovedFrom(body, sourceKey) {
+		return true, nil
+	}
+	keys := jiraBodyMovedFromKeys(body)
+	seen := map[string]bool{strings.ToUpper(sourceKey): true}
+	lookups := 0
+	// The footer for the move being resumed is appended last.
+	for i := len(keys) - 1; i >= 0 && lookups < maxJiraMovedFromLookups; i-- {
+		key := keys[i]
+		if seen[strings.ToUpper(key)] {
+			continue
+		}
+		seen[strings.ToUpper(key)] = true
+		project, number, err := splitJiraKey(key)
+		if err != nil {
+			continue
+		}
+		lookups++
+		named, err := c.GetIssue(ctx, project, number)
+		if err != nil {
+			if IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("resolving move source %s named by the destination: %w", key, err)
+		}
+		if strings.EqualFold(named.Key, sourceKey) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// jiraBodyMovedFromKeys returns the issue keys named by "Moved from <KEY>"
+// in body, in order, with the `\_` escape ADFToMarkdown adds undone. A
+// key must be followed by the boundary jiraBodyHasMovedFromNeedle accepts.
+func jiraBodyMovedFromKeys(body Body) []string {
+	const prefix = "Moved from "
+	s := string(body)
+	var keys []string
+	for {
+		i := strings.Index(s, prefix)
+		if i < 0 {
+			return keys
+		}
+		s = s[i+len(prefix):]
+		if key, ok := jiraLeadingKey(s); ok {
+			keys = append(keys, key)
+		}
+	}
+}
+
+// jiraLeadingKey parses a Jira issue key at the start of s.
+func jiraLeadingKey(s string) (string, bool) {
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		ch := s[i]
+		if ch == '\\' && i+1 < len(s) && s[i+1] == '_' {
+			b.WriteByte('_')
+			i += 2
+			continue
+		}
+		if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_') {
+			break
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	if b.Len() == 0 || i >= len(s) || s[i] != '-' {
+		return "", false
+	}
+	b.WriteByte('-')
+	i++
+	start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return "", false
+	}
+	b.WriteString(s[start:i])
+	if i < len(s) {
+		switch s[i] {
+		case '.', ' ', '\t', '\n', '\r':
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
 }
 
 // jiraRecordedDestInTarget returns dest when it still lives in
