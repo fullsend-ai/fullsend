@@ -70,10 +70,14 @@ if [[ "${BYTE_COUNT}" -gt "${MAX_REVIEW_BYTES}" ]]; then
   exit 1
 fi
 if [[ "${TRIGGER_SOURCE}" =~ \[bot\]$ && "${BYTE_COUNT}" -le 1 ]]; then
-  echo "::error::Bot-triggered run but review body is empty — nothing to fix"
-  if [[ "${REVIEW_FETCH_FAILED}" != "true" && -n "${GITHUB_OUTPUT:-}" ]]; then
-    echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
+  if [[ "${REVIEW_FETCH_FAILED}" != "true" ]]; then
+    echo "::warning::Bot-triggered run but review body is empty — nothing to fix"
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+      echo "policy_skip=true" >> "${GITHUB_OUTPUT}"
+    fi
+    exit 0
   fi
+  echo "::error::Bot-triggered run but review body is empty — nothing to fix"
   exit 1
 fi
 echo "review_file=${REVIEW_FILE}" >> "${GITHUB_OUTPUT:-/dev/null}"

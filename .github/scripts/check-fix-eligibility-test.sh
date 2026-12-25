@@ -83,8 +83,9 @@ MOCKEOF
 #   $4 — login value
 #   $5 — trigger source
 #   $6 — labels (optional, comma-separated)
-#   $7 — expected annotation substring (optional)
-#   $8 — FULLSEND_APP_SET override (optional)
+#   $7 — expected policy_skip output (optional)
+#   $9 — expected policy_skip when it is not implied by the exit code.
+#        A policy skip exits 0 and sets policy_skip=true.
 run_test() {
   local name="$1" expected_exit="$2" is_bot="$3" login="$4" trigger="$5" labels="${6:-}" expected_annotation="${7:-}" app_set="${8:-}"
   local mock_bin
@@ -114,9 +115,14 @@ run_test() {
     return
   fi
 
-  local expected_policy=false actual_policy
-  if [[ "${expected_exit}" -eq 1 ]]; then
-    expected_policy=true
+  # $9 overrides the exit-code guess. A policy skip exits 0 and still
+  # sets policy_skip=true; an operational failure exits 1 with false.
+  local expected_policy="${9:-}" actual_policy
+  if [[ -z "${expected_policy}" ]]; then
+    expected_policy=false
+    if [[ "${expected_exit}" -eq 1 ]]; then
+      expected_policy=true
+    fi
   fi
   actual_policy="$(grep '^policy_skip=' "${TMPDIR}/eligibility-output" | tail -n 1 || true)"
   if [[ "${actual_policy}" != "policy_skip=${expected_policy}" ]]; then
@@ -146,45 +152,45 @@ run_test "coder bot auto-fixes" 0 "true" "app/fullsend-ai-coder" "review-bot[bot
 run_test "custom app-set coder bot auto-fixes" 0 "true" "app/custom-prefix-coder" "custom-prefix-review[bot]" "" "" "custom-prefix"
 
 # A different app-set coder remains gated by the fullsend-fix label.
-run_test "different app-set coder without label skipped" 1 "true" "app/other-prefix-coder" "custom-prefix-review[bot]" "" "lacks 'fullsend-fix' label" "custom-prefix"
+run_test "different app-set coder without label skipped" 0 "true" "app/other-prefix-coder" "custom-prefix-review[bot]" "" "lacks 'fullsend-fix' label" "custom-prefix" true
 
-# Human-authored PR without label is skipped (exit 1)
-run_test "human PR without label skipped" 1 "false" "some-user" "review-bot[bot]" "" "lacks 'fullsend-fix' label"
+# Human-authored PR without label is skipped (exit 0, policy_skip=true)
+run_test "human PR without label skipped" 0 "false" "some-user" "review-bot[bot]" "" "lacks 'fullsend-fix' label" "" true
 
 # Human-authored PR with fullsend-fix label proceeds (exit 0)
 run_test "human PR with label proceeds" 0 "false" "some-user" "review-bot[bot]" "fullsend-fix"
 
-# Other bot (renovate) without label is skipped (exit 1)
-run_test "renovate bot without label skipped" 1 "true" "app/renovate-fullsend" "review-bot[bot]" "" "lacks 'fullsend-fix' label"
+# Other bot (renovate) without label is skipped (exit 0, policy_skip=true)
+run_test "renovate bot without label skipped" 0 "true" "app/renovate-fullsend" "review-bot[bot]" "" "lacks 'fullsend-fix' label" "" true
 
 # Other bot (renovate) with label proceeds (exit 0)
 run_test "renovate bot with label proceeds" 0 "true" "app/renovate-fullsend" "review-bot[bot]" "fullsend-fix"
 
-# fullsend-no-fix label blocks even coder bot (exit 1)
-run_test "no-fix label blocks coder bot" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix" "has a stop label"
+# fullsend-no-fix label blocks even coder bot (exit 0, policy_skip=true)
+run_test "no-fix label blocks coder bot" 0 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix" "has a stop label" "" true
 
-# fullsend-no-fix takes priority over fullsend-fix (exit 1)
-run_test "no-fix priority over fix label" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix,fullsend-fix" "has a stop label"
+# fullsend-no-fix takes priority over fullsend-fix (exit 0, policy_skip=true)
+run_test "no-fix priority over fix label" 0 "true" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-no-fix,fullsend-fix" "has a stop label" "" true
 
 # Both stop spellings win over either opt-in, including mixed installations.
 for stop_label in fullsend-no-fix fs:fix:no-fix; do
   for opt_in_label in fullsend-fix fs:fix:opt-in; do
-    run_test "${stop_label} overrides ${opt_in_label}" 1 "false" "some-user" "review-bot[bot]" "${stop_label},${opt_in_label}" "has a stop label"
+    run_test "${stop_label} overrides ${opt_in_label}" 0 "false" "some-user" "review-bot[bot]" "${stop_label},${opt_in_label}" "has a stop label" "" true
     run_test "human command bypasses ${stop_label} with ${opt_in_label}" 0 "false" "some-user" "human-user" "${stop_label},${opt_in_label}"
   done
-  run_test "${stop_label} blocks coder bot" 1 "true" "app/fullsend-ai-coder" "review-bot[bot]" "${stop_label}" "has a stop label"
+  run_test "${stop_label} blocks coder bot" 0 "true" "app/fullsend-ai-coder" "review-bot[bot]" "${stop_label}" "has a stop label" "" true
 done
 run_test "canonical opt-in admits human PR" 0 "false" "some-user" "review-bot[bot]" "fs:fix:opt-in"
 run_test "canonical opt-in admits other bot PR" 0 "true" "app/renovate-fullsend" "review-bot[bot]" "fs:fix:opt-in"
 
-# null is_bot (old gh CLI) without label is skipped (exit 1)
-run_test "null is_bot without label skipped" 1 "null" "app/fullsend-ai-coder" "review-bot[bot]" "" "lacks 'fullsend-fix' label"
+# null is_bot (old gh CLI) without label is skipped (exit 0, policy_skip=true)
+run_test "null is_bot without label skipped" 0 "null" "app/fullsend-ai-coder" "review-bot[bot]" "" "lacks 'fullsend-fix' label" "" true
 
 # null is_bot (old gh CLI) with fullsend-fix label proceeds (exit 0)
 run_test "null is_bot with label proceeds" 0 "null" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-fix" "did not return is_bot field"
 
 # is_bot=false with coder login (login alone doesn't bypass label gate)
-run_test "false is_bot coder login without label skipped" 1 "false" "app/fullsend-ai-coder" "review-bot[bot]" "" "lacks 'fullsend-fix' label"
+run_test "false is_bot coder login without label skipped" 0 "false" "app/fullsend-ai-coder" "review-bot[bot]" "" "lacks 'fullsend-fix' label" "" true
 
 # is_bot=false with coder login and label proceeds (exit 0)
 run_test "false is_bot coder login with label proceeds" 0 "false" "app/fullsend-ai-coder" "review-bot[bot]" "fullsend-fix"
