@@ -144,7 +144,7 @@ The URL's shape selects the tracker:
 | Tracker | Accepted URL |
 |---------|--------------|
 | GitHub (github.com or Enterprise) | `https://<host>/<owner>/<repo>/issues/<number>`, or `/pull/<number>` where the command supports pull requests |
-| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>`, or `/-/merge_requests/<iid>` where the command supports merge requests |
+| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>` or `/-/work_items/<number>` (the same issue), or `/-/merge_requests/<iid>` where the command supports merge requests |
 | Jira | `<base_url>/browse/<PROJECT>-<number>` |
 
 A trailing slash, a query string, and a fragment (such as a comment
