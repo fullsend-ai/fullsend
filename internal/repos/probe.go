@@ -438,7 +438,7 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 		}
 		results = append(results, ids)
 		if workflowPresent {
-			contract, err := probeOpenAIWIFWorkflows(ctx, client, owner, repo, fc)
+			contract, err := probeOpenAIWIFWorkflows(ctx, client, owner, repo, fc, creds.mayInherit(forgeName, auth, forge.SecretGCPProjectID))
 			if err != nil {
 				return nil, err
 			}

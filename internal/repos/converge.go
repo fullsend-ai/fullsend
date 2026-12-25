@@ -548,7 +548,7 @@ func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig
 		}
 		// Complete identifiers are only consumed by installed workflows
 		// that forward them.
-		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo)
+		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo, credentialProbe{}.mayInherit(resolved.Forge, resolved.InferenceAuth, forge.SecretGCPProjectID))
 		if err != nil {
 			return false, err
 		}

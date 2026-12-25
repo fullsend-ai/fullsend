@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/preset"
 )
 
 var gcpSecretNames = []string{forge.SecretGCPProjectID, forge.SecretGCPWIFProvider}
@@ -232,4 +234,57 @@ func TestManagedConfig_SuppliedVertexProjectSkipsSharedLookup(t *testing.T) {
 
 	cfg.VertexProjectSupplied = true
 	require.NoError(t, PreflightProposedManagedSafety(ctx, cfg, factory))
+}
+
+// A reusable workflow that declares the GCP pair required is satisfied by
+// shared organization secrets when vertex-wif is selected alongside
+// openai-wif, in both the status probe and the converge contract check.
+func TestOpenAIWIFWorkflowContract_SharedGCPSecrets(t *testing.T) {
+	ctx := context.Background()
+	newFixture := func(t *testing.T) *forge.FakeClient {
+		fc := forge.NewFakeClient()
+		populateInstalledRepo(t, fc, "acme", "api", "v1.0.0", "https://mint.example.com", "us-central1")
+		serveOpenAIWIFWorkflows(fc, "v1.0.0", true)
+		for _, path := range openAIWIFReusableWorkflows {
+			fc.FileContentsRef["fullsend-ai/fullsend/"+path+"@v1.0.0"] = reusableWorkflowFixture(true, true)
+		}
+		shareGCPSecrets(fc)
+		return fc
+	}
+
+	t.Run("probe inherits shared secrets", func(t *testing.T) {
+		fc := newFixture(t)
+		cs, err := probeOpenAIWIFWorkflows(ctx, fc, "acme", "api", defaultForgeConfig, true)
+		require.NoError(t, err)
+		assert.True(t, cs.Match, cs.Actual)
+	})
+	t.Run("probe without inheritance stays repository-local", func(t *testing.T) {
+		fc := newFixture(t)
+		cs, err := probeOpenAIWIFWorkflows(ctx, fc, "acme", "api", defaultForgeConfig, false)
+		require.NoError(t, err)
+		assert.False(t, cs.Match)
+	})
+	t.Run("probe lookup error is returned", func(t *testing.T) {
+		fc := newFixture(t)
+		fc.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+		_, err := probeOpenAIWIFWorkflows(ctx, fc, "acme", "api", defaultForgeConfig, true)
+		require.ErrorIs(t, err, forge.ErrForbidden)
+	})
+	t.Run("live check follows the selected routes", func(t *testing.T) {
+		for _, tc := range []struct {
+			auth string
+			want bool
+		}{
+			{InferenceAuthVertexWIF + "," + InferenceAuthOpenAIWIF, true},
+			{InferenceAuthOpenAIWIF, false},
+		} {
+			fc := newFixture(t)
+			setOpenAIWIFVariables(fc, "acme/api", openAIWIFVariables...)
+			fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"})
+			live, err := selectedCredentialContractLive(ctx,
+				ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: tc.auth, ForgeConfig: GitHubForgeConfig()}, fc)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, live, tc.auth)
+		}
+	})
 }
