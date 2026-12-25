@@ -52,17 +52,32 @@ func TestNewIssuesLinkCmd_Flags(t *testing.T) {
 	}
 }
 
-func TestRunIssuesLink_Jira(t *testing.T) {
+// newLinkJiraFake returns a Jira client over a fake holding an issue for
+// each key, in the project the key names.
+func newLinkJiraFake(t *testing.T, keys ...string) (*tracker.JiraClient, *tracker.FakeJiraClient) {
+	t.Helper()
 	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	fj.Issues = map[string]*jira.Issue{}
+	for _, key := range keys {
+		project, _, ok := strings.Cut(key, "-")
+		require.True(t, ok, "issue key %q", key)
+		fj.Issues[key] = &jira.Issue{Key: key, Fields: jira.IssueFields{Project: &jira.ProjectRef{Key: project}}}
+	}
+	return jc, fj
+}
+
+func TestRunIssuesLink_Jira(t *testing.T) {
+	jc, fj := newLinkJiraFake(t, "PROJ-123", "OTHER-456")
 	var out bytes.Buffer
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-123",
-		to:          "OTHER-456",
-		linkType:    "Blocks",
-		testClient:  jc,
-		testPrinter: ui.New(&out),
+		trackerName:      trackerJira,
+		from:             "PROJ-123",
+		to:               "OTHER-456",
+		linkType:         "Blocks",
+		testClient:       jc,
+		testPrinter:      ui.New(&out),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ", "OTHER"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -71,15 +86,15 @@ func TestRunIssuesLink_Jira(t *testing.T) {
 }
 
 func TestRunIssuesLink_TypePassedThroughVerbatim(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Problem/Incident",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Problem/Incident",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -88,15 +103,15 @@ func TestRunIssuesLink_TypePassedThroughVerbatim(t *testing.T) {
 }
 
 func TestRunIssuesLink_TypeWhitespacePreserved(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    " Blocks ",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         " Blocks ",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	require.NoError(t, runIssuesLink(context.Background(), cfg))
@@ -121,12 +136,13 @@ func TestRunIssuesLink_InvalidKeyBeforeCredentials(t *testing.T) {
 
 func TestRunIssuesLink_ClientWithoutLinker(t *testing.T) {
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Blocks",
-		testClient:  nonLinkerClient{},
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Blocks",
+		testClient:       nonLinkerClient{},
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
 	err := runIssuesLink(context.Background(), cfg)
@@ -255,22 +271,155 @@ func TestRunIssuesLink_TrackerRequired(t *testing.T) {
 }
 
 func TestRunIssuesLink_LinkError(t *testing.T) {
-	jc, fj, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
-	require.NoError(t, err)
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
 	fj.LinkError = errors.New("jira api: 400 No issue link type with name 'Nope' found.")
 	cfg := &issuesLinkConfig{
-		trackerName: trackerJira,
-		from:        "PROJ-1",
-		to:          "PROJ-2",
-		linkType:    "Nope",
-		testClient:  jc,
-		testPrinter: ui.New(io.Discard),
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Nope",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
 	}
 
-	err = runIssuesLink(context.Background(), cfg)
+	err := runIssuesLink(context.Background(), cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "linking issues")
 	assert.Contains(t, err.Error(), "No issue link type")
+}
+
+func TestRunIssuesLink_KeyProjectNotAllowed(t *testing.T) {
+	tests := []struct {
+		name   string
+		from   string
+		to     string
+		denied string
+	}{
+		{name: "from disallowed", from: "SEC-1", to: "PROJ-2", denied: `"SEC"`},
+		{name: "to disallowed", from: "PROJ-1", to: "SEC-2", denied: `"SEC"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jc, fj := newLinkJiraFake(t, tt.from, tt.to)
+			cfg := &issuesLinkConfig{
+				trackerName:      trackerJira,
+				from:             tt.from,
+				to:               tt.to,
+				linkType:         "Blocks",
+				testClient:       jc,
+				testPrinter:      ui.New(io.Discard),
+				testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+			}
+			err := runIssuesLink(context.Background(), cfg)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), tt.denied)
+			assert.Contains(t, err.Error(), "tracker.jira.allowed_targets.projects")
+			assert.Zero(t, fj.GetIssueReads, "no Jira request is sent for a denied key")
+			assert.Empty(t, fj.Links)
+		})
+	}
+}
+
+// TestRunIssuesLink_KeyProjectCheckedBeforeCredentials checks that a
+// disallowed project is refused before a client is built, so no Jira
+// credentials are needed to get the denial.
+func TestRunIssuesLink_KeyProjectCheckedBeforeCredentials(t *testing.T) {
+	t.Setenv("FULLSEND_JIRA_TOKEN", "")
+	cfg := &issuesLinkConfig{
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "SEC-2",
+		linkType:         "Blocks",
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+	}
+	assertIssueTargetDenied(t, runIssuesLink(context.Background(), cfg))
+}
+
+func TestRunIssuesLink_MovedIssueProjectNotAllowed(t *testing.T) {
+	for _, end := range []string{"from", "to"} {
+		t.Run(end, func(t *testing.T) {
+			jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
+			// PROJ-<n> is an old key of an issue that now lives in SEC.
+			moved := "PROJ-1"
+			if end == "to" {
+				moved = "PROJ-2"
+			}
+			fj.Issues[moved].Key = "SEC-9"
+			fj.Issues[moved].Fields.Project = &jira.ProjectRef{Key: "SEC"}
+			cfg := &issuesLinkConfig{
+				trackerName:      trackerJira,
+				from:             "PROJ-1",
+				to:               "PROJ-2",
+				linkType:         "Blocks",
+				testClient:       jc,
+				testPrinter:      ui.New(io.Discard),
+				testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+			}
+			err := runIssuesLink(context.Background(), cfg)
+			assertIssueTargetDenied(t, err)
+			assert.Contains(t, err.Error(), `"SEC"`)
+			assert.Empty(t, fj.Links)
+		})
+	}
+}
+
+func TestRunIssuesLink_IssueProjectMissing(t *testing.T) {
+	jc, fj := newLinkJiraFake(t, "PROJ-1", "PROJ-2")
+	fj.Issues["PROJ-2"].Fields.Project = nil
+	cfg := &issuesLinkConfig{
+		trackerName:      trackerJira,
+		from:             "PROJ-1",
+		to:               "PROJ-2",
+		linkType:         "Blocks",
+		testClient:       jc,
+		testPrinter:      ui.New(io.Discard),
+		testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ"),
+	}
+	err := runIssuesLink(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.Contains(t, err.Error(), "did not report its project")
+	assert.Empty(t, fj.Links)
+}
+
+func TestRunIssuesLink_ReadErrors(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		denied bool
+	}{
+		{name: "forbidden", err: fmt.Errorf("jira api: 403: %w", forge.ErrForbidden), denied: true},
+		{name: "not found", err: fmt.Errorf("jira api: 404: %w", forge.ErrNotFound)},
+		{name: "server error", err: errors.New("jira api: 500 internal error")},
+	}
+	for _, tt := range tests {
+		for _, after := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/read%d", tt.name, after+1), func(t *testing.T) {
+				jc, fj := newLinkJiraFake(t, "PROJ-1", "OTHER-2")
+				fj.GetIssueError = tt.err
+				fj.GetIssueErrorAfter = after
+				cfg := &issuesLinkConfig{
+					trackerName:      trackerJira,
+					from:             "PROJ-1",
+					to:               "OTHER-2",
+					linkType:         "Blocks",
+					testClient:       jc,
+					testPrinter:      ui.New(io.Discard),
+					testConfigReader: jiraCreateConfig(t, "PROJ", "PROJ", "OTHER"),
+				}
+				err := runIssuesLink(context.Background(), cfg)
+				if tt.denied {
+					assertIssueTargetDenied(t, err)
+					assert.ErrorIs(t, err, forge.ErrForbidden)
+					assert.Contains(t, err.Error(), "Jira refused to read issue")
+				} else {
+					assertNotIssueTargetDenied(t, err)
+				}
+				assert.Empty(t, fj.Links)
+			})
+		}
+	}
 }
 
 func TestParseIssueKey(t *testing.T) {

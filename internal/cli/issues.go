@@ -1075,6 +1075,14 @@ validation. The link is created in the type's outward direction:
 --from PROJ-123 --to PROJ-456 --type Blocks records that PROJ-123
 blocks PROJ-456.
 
+The projects of --from and --to must both be listed in the Jira
+connection's allowed_targets.projects, checked before any request is
+sent. Jira keeps an issue's old keys after a move to another project,
+so each issue is then read once and the project it lives in now must be
+listed too, before the link is created. A denied project, or a read
+Jira refuses with HTTP 403, exits with status 12. Other failures exit
+with status 1.
+
 --tracker is required unless a default is supplied via config: set
 "tracker: {jira: {}}" (or github/gitlab) in config.yaml and pass --fullsend-dir
 pointing at the directory containing it.`,
@@ -1137,6 +1145,15 @@ func runIssuesLink(ctx context.Context, cfg *issuesLinkConfig) error {
 		return fmt.Errorf("invalid --to: %w", err)
 	}
 
+	// Both projects are checked against allowed_targets before any client
+	// is built, so a denied link has no remote side effect.
+	if err := checkJiraIssueTarget(fromProject, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		return err
+	}
+	if err := checkJiraIssueTarget(toProject, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+		return err
+	}
+
 	tc := cfg.testClient
 	if tc == nil {
 		tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
@@ -1151,6 +1168,21 @@ func runIssuesLink(ctx context.Context, cfg *issuesLinkConfig) error {
 	}
 
 	printer.Header("Link Issues")
+	// Jira keeps an issue's old keys after a move to another project, so
+	// the project each issue lives in now is authorized too, before the
+	// link is created.
+	for _, end := range []struct {
+		project string
+		number  int
+	}{{fromProject, fromNumber}, {toProject, toNumber}} {
+		ref := issueRef(trackerJira, end.project, end.number)
+		if _, err := checkJiraIssueCurrentProject(ctx, tc, ref, end.project, end.number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+			if forge.IsForbidden(err) {
+				return jiraReadRefused("read issue "+ref, err)
+			}
+			return err
+		}
+	}
 	if err := linker.LinkIssues(ctx, fromProject, fromNumber, toProject, toNumber, cfg.linkType); err != nil {
 		return fmt.Errorf("linking issues: %w", err)
 	}
