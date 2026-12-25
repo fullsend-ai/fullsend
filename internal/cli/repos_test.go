@@ -1676,6 +1676,34 @@ github:
 	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPWIFProvider])
 }
 
+func TestRunReposInstall_DeclaredVertexProjectSkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: vertex-wif
+  repos:
+    - name: acme/api
+      config:
+        inference:
+          project: declared-project
+          wif_provider: projects/42/locations/global/workloadIdentityPools/pool/providers/declared
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true, testClient: client,
+	}
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared secret lookup")
+	assert.Empty(t, client.CreatedSecrets)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared secret lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPProjectID])
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretGCPWIFProvider])
+}
+
 func TestRunReposInstall_OpenAIOnlySkipsProjectNumberLookup(t *testing.T) {
 	manifestPath := writeTestManifest(t, `version: 1
 github:
