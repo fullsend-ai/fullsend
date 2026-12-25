@@ -477,8 +477,9 @@ func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 // forgeURLProject is forgeIssueURLProject with the path markers supplied by
 // the caller (such as "/pull/" for GitHub or "/-/merge_requests/" for
 // GitLab). The marker that appears last in the path wins, so a repository
-// named like a marker is not mistaken for it. For GitLab only the markers
-// that start with "/-/" are used, and "/-/issues/" when none is given.
+// named like a marker (such as acme/issues/pull/42) is not mistaken for it.
+// For GitLab only the markers that start with "/-/" are used, and
+// "/-/issues/" when none is given.
 func forgeURLProject(trackerName, baseURL, rawURL string, markers ...string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err == nil && trackerName == trackerGitLab {

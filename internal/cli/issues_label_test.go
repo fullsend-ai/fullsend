@@ -258,8 +258,15 @@ func TestForgeURLProjectMarkers(t *testing.T) {
 		{"github issue", trackerGitHub, "https://github.com/acme/widgets/issues/5", "acme/widgets", issuesAndPull},
 		{"pull request refused by default markers", trackerGitHub, "https://github.com/acme/widgets/pull/5", "", []string{"/issues/"}},
 		{"repository named like a marker", trackerGitHub, "https://github.com/acme/issues/pull/5", "acme/issues", issuesAndPull},
-		{"gitlab ignores markers", trackerGitLab, "https://gitlab.com/grp/proj/-/issues/5", "grp/proj", issuesAndPull},
+		{"pull request in a repository named issues", trackerGitHub, "https://github.com/acme/issues/pull/42", "acme/issues", issuesAndPull},
+		{"pull request in an owner named issues", trackerGitHub, "https://github.com/issues/repo/pull/42", "issues/repo", issuesAndPull},
+		{"issue in a repository named pull", trackerGitHub, "https://github.com/acme/pull/issues/42", "acme/pull", issuesAndPull},
+		{"issue in a repository named issues", trackerGitHub, "https://github.com/acme/issues/issues/42", "acme/issues", issuesAndPull},
+		{"gitlab ignores github markers", trackerGitLab, "https://gitlab.com/grp/proj/-/issues/5", "grp/proj", issuesAndPull},
 		{"gitlab merge request is not an issue", trackerGitLab, "https://gitlab.com/grp/proj/-/pull/5", "", issuesAndPull},
+		{"gitlab merge request by marker", trackerGitLab, "https://gitlab.com/grp/proj/-/merge_requests/5", "grp/proj", []string{"/-/merge_requests/"}},
+		{"gitlab merge request refused by default markers", trackerGitLab, "https://gitlab.com/grp/proj/-/merge_requests/5", "", nil},
+		{"gitlab work item", trackerGitLab, "https://gitlab.com/grp/proj/-/work_items/5", "grp/proj", []string{"/-/issues/"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, ok := forgeURLProject(tt.tracker, "", tt.url, tt.markers...)
