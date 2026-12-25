@@ -119,6 +119,14 @@ func TestPerRepoConfig_IsKillSwitchActive(t *testing.T) {
 	assert.False(t, cfg.IsKillSwitchActive())
 }
 
+func TestPerRepoConfig_ConfigResolveFixedThreads(t *testing.T) {
+	f := false
+	cfg := &perRepoConfig{ResolveFixedThreads: &f}
+	assert.False(t, cfg.ConfigResolveFixedThreads())
+	tr := true
+	cfg.ResolveFixedThreads = &tr
+	assert.True(t, cfg.ConfigResolveFixedThreads())
+}
 func TestPerRepoConfig_AllowedResources(t *testing.T) {
 	resources := []string{"https://example.com/"}
 	cfg := &perRepoConfig{AllowedRemoteResources: resources}
@@ -186,6 +194,15 @@ func TestPerRepoConfig_SetKillSwitch(t *testing.T) {
 	assert.False(t, *cfg.KillSwitch)
 }
 
+func TestPerRepoConfig_SetResolveFixedThreads(t *testing.T) {
+	cfg := &perRepoConfig{}
+	cfg.SetResolveFixedThreads(false)
+	require.NotNil(t, cfg.ResolveFixedThreads)
+	assert.False(t, *cfg.ResolveFixedThreads)
+	cfg.SetResolveFixedThreads(true)
+	require.NotNil(t, cfg.ResolveFixedThreads)
+	assert.True(t, *cfg.ResolveFixedThreads)
+}
 func TestPerRepoConfig_SetAgents(t *testing.T) {
 	cfg := &perRepoConfig{}
 	agents := []AgentEntry{{Source: "harness/code.yaml"}}
