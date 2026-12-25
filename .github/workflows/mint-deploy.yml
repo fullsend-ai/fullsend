@@ -308,6 +308,8 @@ jobs:
             --app-id "e2e=${FULLSEND_E2E_APP_ID}"
             --app-id "scribe=${FULLSEND_SCRIBE_APP_ID}"
             --public
+            --status-auth "oidc,github"
+            --status-github-group "fullsend-ai/admins"
             --workflow-host-repos fullsend-ai/fullsend
             --allowed-workflow-files '*'
           )
