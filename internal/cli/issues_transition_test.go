@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +21,33 @@ type transitionTracker struct {
 	opts    tracker.TransitionOptions
 	err     error
 	result  *tracker.TransitionResult
+
+	// issue, when non-nil, is what GetIssue returns. Otherwise GetIssue
+	// reports the issue where it was asked for: a Jira issue in the
+	// requested project, or a forge issue whose web URL names the
+	// requested repository (GitLab-style when gitlab is set).
+	issue  *tracker.Issue
+	getErr error
+	gitlab bool
+	reads  int
+}
+
+func (f *transitionTracker) GetIssue(_ context.Context, project string, number int) (*tracker.Issue, error) {
+	f.reads++
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if f.issue != nil {
+		return f.issue, nil
+	}
+	if !strings.Contains(project, "/") {
+		return &tracker.Issue{Number: number, ProjectKey: project}, nil
+	}
+	url := fmt.Sprintf("https://github.com/%s/issues/%d", project, number)
+	if f.gitlab {
+		url = fmt.Sprintf("https://gitlab.example.com/%s/-/issues/%d", project, number)
+	}
+	return &tracker.Issue{Number: number, URL: url}, nil
 }
 
 func (f *transitionTracker) TransitionIssue(_ context.Context, project string, number int, opts tracker.TransitionOptions) (*tracker.TransitionResult, error) {
@@ -33,7 +63,7 @@ func TestIssuesTransitionCommand(t *testing.T) {
 	found, _, err := cmd.Find([]string{"transition"})
 	require.NoError(t, err)
 	assert.Equal(t, "transition", found.Name())
-	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "reason", "if-issue-type", "comment"} {
+	for _, name := range []string{"tracker", "project", "number", "fullsend-dir", "token", "transition", "state", "status", "resolution", "reason", "if-issue-type", "comment", "connection"} {
 		require.NotNil(t, found.Flags().Lookup(name))
 	}
 	for _, args := range [][]string{{"--number", "1"}, {"--state", "closed"}, {"--number", "1", "unexpected"}} {
@@ -60,6 +90,7 @@ func TestIssuesTransitionCommandForwardsIssueTypes(t *testing.T) {
 }
 
 func TestIssuesTransitionCommandForwardsCloseReason(t *testing.T) {
+	setIssueSourceEnv(t, "owner/repo", "")
 	for _, reason := range []string{"completed", "not-planned", "duplicate"} {
 		t.Run(reason, func(t *testing.T) {
 			f := &transitionTracker{}
@@ -93,9 +124,10 @@ func TestIssuesTransitionCommandRejectsCloseReasonBeforeWrite(t *testing.T) {
 }
 
 func TestRunIssuesTransition(t *testing.T) {
+	setIssueSourceEnv(t, "owner/repo", "owner/repo")
 	for _, name := range []string{"jira", "github", "gitlab"} {
 		t.Run(name, func(t *testing.T) {
-			f := &transitionTracker{}
+			f := &transitionTracker{gitlab: name == "gitlab"}
 			var out bytes.Buffer
 			cfg := &issuesTransitionConfig{trackerName: name, project: "owner/repo", number: 618, opts: tracker.TransitionOptions{State: "closed"}, comment: "Completed", testClient: f, testWriter: &out}
 			if name == "jira" {
@@ -112,6 +144,7 @@ func TestRunIssuesTransition(t *testing.T) {
 }
 
 func TestRunIssuesTransitionErrors(t *testing.T) {
+	setIssueSourceEnv(t, "o/r", "")
 	for _, tt := range []struct {
 		name   string
 		change func(*issuesTransitionConfig)
@@ -259,4 +292,253 @@ func TestRunIssuesTransitionJiraProjectAuthorization(t *testing.T) {
 			}
 		})
 	}
+}
+
+// failForgeClient fails the test if a GitHub or GitLab client is built.
+func failForgeClient(t *testing.T) func(string, string, string) (tracker.Client, error) {
+	return func(string, string, string) (tracker.Client, error) {
+		t.Fatal("no client is built for a denied project")
+		return nil, nil
+	}
+}
+
+func TestRunIssuesTransitionForgeAllowedTargets(t *testing.T) {
+	setIssueSourceEnv(t, "src/repo", "src/group/repo")
+	for _, tt := range []struct {
+		name, tracker, project, config string
+		denied                         bool
+	}{
+		{"github listed org", trackerGitHub, "acme/widgets", githubConnectionsConfig, false},
+		{"github listed repo", trackerGitHub, "other/tools", githubLegacyConfig, false},
+		{"github source repository", trackerGitHub, "src/repo", "", false},
+		{"gitlab nested group", trackerGitLab, "grp/sub/proj", gitlabConnectionsConfig, false},
+		{"gitlab source project", trackerGitLab, "src/group/repo", "", false},
+		{"github repo outside allowed targets", trackerGitHub, "evil/widgets", githubConnectionsConfig, true},
+		{"github without config", trackerGitHub, "acme/widgets", "", true},
+		{"gitlab sibling group sharing a prefix", trackerGitLab, "grp-other/proj", gitlabConnectionsConfig, true},
+		{"gitlab legacy project outside groups", trackerGitLab, "platform/other/proj", gitlabLegacyConfig, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionTracker{gitlab: tt.tracker == trackerGitLab}
+			var out bytes.Buffer
+			cfg := &issuesTransitionConfig{
+				trackerName: tt.tracker, project: tt.project, number: 7,
+				opts: tracker.TransitionOptions{State: "closed"}, comment: "Done",
+				testWriter: &out,
+				testForgeClient: func(string, string, string) (tracker.Client, error) {
+					return f, nil
+				},
+			}
+			if tt.config != "" {
+				cfg.testConfigReader = parseTestConfig(t, tt.config)
+			}
+			if tt.denied {
+				cfg.testForgeClient = failForgeClient(t)
+				assertIssueTargetDenied(t, runIssuesTransition(context.Background(), cfg))
+				assert.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, runIssuesTransition(context.Background(), cfg))
+			assert.Equal(t, tt.project, f.project)
+			assert.Equal(t, 7, f.number)
+			assert.Equal(t, 1, f.reads, "the issue is read once before the transition")
+		})
+	}
+
+	t.Run("malformed project is an ordinary error", func(t *testing.T) {
+		cfg := &issuesTransitionConfig{
+			trackerName: trackerGitHub, project: "a/b/c", number: 7,
+			opts: tracker.TransitionOptions{State: "closed"}, testWriter: &bytes.Buffer{},
+			testForgeClient: failForgeClient(t),
+		}
+		err := runIssuesTransition(context.Background(), cfg)
+		assertNotIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "must be owner/repo")
+	})
+}
+
+func TestRunIssuesTransitionConnection(t *testing.T) {
+	setIssueSourceEnv(t, "", "")
+	conf := "connections:\n  upstream:\n    kind: github\n    base_url: https://github.example.com\n    allowed_targets:\n      orgs: [corp]\n  lab:\n    kind: gitlab\n    allowed_targets:\n      groups: [corp]\n"
+	newCfg := func(f *transitionTracker, gotBaseURL *string) *issuesTransitionConfig {
+		return &issuesTransitionConfig{
+			trackerName: trackerGitHub, project: "corp/app", number: 7, connection: "upstream",
+			opts:             tracker.TransitionOptions{State: "closed"},
+			testConfigReader: parseTestConfig(t, conf),
+			testWriter:       &bytes.Buffer{},
+			testForgeClient: func(_, _, baseURL string) (tracker.Client, error) {
+				*gotBaseURL = baseURL
+				f.issue = &tracker.Issue{Number: 7, URL: "https://github.example.com/corp/app/issues/7"}
+				return f, nil
+			},
+		}
+	}
+
+	t.Run("allowed by the named connection", func(t *testing.T) {
+		f := &transitionTracker{}
+		var gotBaseURL string
+		require.NoError(t, runIssuesTransition(context.Background(), newCfg(f, &gotBaseURL)))
+		assert.Equal(t, "https://github.example.com", gotBaseURL)
+		assert.Equal(t, "corp/app", f.project)
+	})
+
+	t.Run("denied by the named connection", func(t *testing.T) {
+		var gotBaseURL string
+		cfg := newCfg(&transitionTracker{}, &gotBaseURL)
+		cfg.project = "acme/app"
+		cfg.testForgeClient = failForgeClient(t)
+		err := runIssuesTransition(context.Background(), cfg)
+		assertIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "connections.upstream.allowed_targets")
+	})
+
+	t.Run("kind mismatch is an ordinary error", func(t *testing.T) {
+		var gotBaseURL string
+		cfg := newCfg(&transitionTracker{}, &gotBaseURL)
+		cfg.connection = "lab"
+		cfg.testForgeClient = failForgeClient(t)
+		err := runIssuesTransition(context.Background(), cfg)
+		assertNotIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "does not match --tracker github")
+	})
+
+	t.Run("client construction error", func(t *testing.T) {
+		var gotBaseURL string
+		cfg := newCfg(&transitionTracker{}, &gotBaseURL)
+		cfg.testForgeClient = func(string, string, string) (tracker.Client, error) {
+			return nil, errors.New("no token")
+		}
+		err := runIssuesTransition(context.Background(), cfg)
+		assertNotIssueTargetDenied(t, err)
+		assert.Contains(t, err.Error(), "no token")
+	})
+}
+
+// A renamed or transferred repository still answers to its old name. The
+// issue's current location must be allowed, and an allowed new location is
+// transitioned under its new name and number.
+func TestRunIssuesTransitionForgeIssueMoved(t *testing.T) {
+	setIssueSourceEnv(t, "src/repo", "")
+	for _, tt := range []struct {
+		name, tracker, config, project, issueURL string
+		issueNumber                              int
+		wantProject                              string
+		wantNumber                               int
+	}{
+		{name: "github moved to a denied owner", tracker: trackerGitHub, config: githubConnectionsConfig, project: "acme/widgets", issueURL: "https://github.com/evil/widgets/issues/7", issueNumber: 7},
+		{name: "gitlab moved to a denied group", tracker: trackerGitLab, config: gitlabConnectionsConfig, project: "grp/proj", issueURL: "https://gitlab.example.com/evil/proj/-/issues/7", issueNumber: 7},
+		{name: "response without a URL", tracker: trackerGitHub, config: githubConnectionsConfig, project: "acme/widgets", issueNumber: 7},
+		{name: "moved without a number", tracker: trackerGitHub, config: githubConnectionsConfig, project: "acme/widgets", issueURL: "https://github.com/other/tools/issues/9"},
+		{name: "github transferred to an allowed repo", tracker: trackerGitHub, config: githubConnectionsConfig, project: "acme/widgets", issueURL: "https://github.com/other/tools/issues/9", issueNumber: 9, wantProject: "other/tools", wantNumber: 9},
+		{name: "gitlab renamed within an allowed group", tracker: trackerGitLab, config: gitlabConnectionsConfig, project: "grp/old", issueURL: "https://gitlab.example.com/grp/new/-/issues/7", issueNumber: 7, wantProject: "grp/new", wantNumber: 7},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionTracker{issue: &tracker.Issue{Number: tt.issueNumber, URL: tt.issueURL}}
+			var out bytes.Buffer
+			cfg := &issuesTransitionConfig{
+				trackerName: tt.tracker, project: tt.project, number: 7,
+				opts: tracker.TransitionOptions{State: "closed"}, comment: "Done",
+				testClient: f, testWriter: &out, testConfigReader: parseTestConfig(t, tt.config),
+			}
+			err := runIssuesTransition(context.Background(), cfg)
+			if tt.wantProject == "" {
+				assertIssueTargetDenied(t, err)
+				assert.Zero(t, f.number, "the issue must not be transitioned or commented on")
+				assert.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantProject, f.project)
+			assert.Equal(t, tt.wantNumber, f.number)
+		})
+	}
+}
+
+// Jira keeps an issue's earlier keys after a move, so the typed project can
+// address an issue now in a project that is not allowed.
+func TestRunIssuesTransitionJiraCanonicalProject(t *testing.T) {
+	for _, tt := range []struct {
+		name, projectKey string
+		denied           bool
+	}{
+		{"canonical project allowed", "OPS", false},
+		{"canonical project case insensitive", "ops", false},
+		{"moved to a denied project", "RESTRICTED", true},
+		{"project not reported", "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionTracker{issue: &tracker.Issue{Number: 9, ProjectKey: tt.projectKey}}
+			var out bytes.Buffer
+			cfg := &issuesTransitionConfig{
+				trackerName: trackerJira, project: "PROJ", number: 1,
+				opts: tracker.TransitionOptions{State: "closed"}, comment: "Done",
+				testClient: f, testWriter: &out, testConfigReader: jiraCreateConfig(t, "PROJ", "OPS"),
+			}
+			err := runIssuesTransition(context.Background(), cfg)
+			if tt.denied {
+				assertIssueTargetDenied(t, err)
+				assert.Zero(t, f.number, "the issue must not be transitioned or commented on")
+				assert.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "PROJ", f.project, "Jira resolves the typed key to the moved issue")
+			assert.Equal(t, 1, f.number)
+		})
+	}
+}
+
+func TestRunIssuesTransitionTrackerRefusal(t *testing.T) {
+	setIssueSourceEnv(t, "o/r", "")
+	refused := fmt.Errorf("api: 403: %w", forge.ErrForbidden)
+	for _, tt := range []struct {
+		name, tracker string
+		getErr, err   error
+		denied        bool
+		wantMsg       string
+	}{
+		{name: "github read refused", tracker: trackerGitHub, getErr: refused, denied: true, wantMsg: "GitHub refused to transition o/r#1"},
+		{name: "github transition refused", tracker: trackerGitHub, err: refused, denied: true, wantMsg: "GitHub refused to transition o/r#1"},
+		{name: "jira read refused", tracker: trackerJira, getErr: refused, denied: true, wantMsg: "Jira refused to transition PROJ-1"},
+		{name: "jira transition refused", tracker: trackerJira, err: refused, denied: true, wantMsg: "Jira refused to transition PROJ-1"},
+		{name: "not found", tracker: trackerGitHub, getErr: forge.ErrNotFound},
+		{name: "unauthorized", tracker: trackerGitHub, err: errors.New("api: 401: bad credentials")},
+		{name: "server error", tracker: trackerJira, err: errors.New("api: 502")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &transitionTracker{getErr: tt.getErr, err: tt.err}
+			cfg := &issuesTransitionConfig{
+				trackerName: tt.tracker, project: "o/r", number: 1,
+				opts:       tracker.TransitionOptions{State: "closed"},
+				testClient: f, testWriter: &bytes.Buffer{},
+			}
+			if tt.tracker == trackerJira {
+				cfg.project = "PROJ"
+				cfg.testConfigReader = jiraCreateConfig(t, "PROJ")
+			}
+			err := runIssuesTransition(context.Background(), cfg)
+			if tt.denied {
+				assertIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, forge.ErrForbidden, "the tracker error stays in the chain")
+				assert.Contains(t, err.Error(), tt.wantMsg)
+				return
+			}
+			assertNotIssueTargetDenied(t, err)
+		})
+	}
+}
+
+// Options the tracker cannot apply fail before the issue is read.
+func TestRunIssuesTransitionUnsupportedOptionsBeforeRead(t *testing.T) {
+	setIssueSourceEnv(t, "o/r", "o/r")
+	fc := forge.NewFakeClient()
+	fc.Errors = map[string]error{"GetIssue": assert.AnError}
+	cfg := &issuesTransitionConfig{
+		trackerName: trackerGitHub, project: "o/r", number: 1,
+		opts:       tracker.TransitionOptions{State: "started"},
+		testClient: tracker.NewForgeClient(fc), testWriter: &bytes.Buffer{},
+	}
+	err := runIssuesTransition(context.Background(), cfg)
+	require.ErrorIs(t, err, tracker.ErrNotSupported)
+	assert.NotErrorIs(t, err, assert.AnError, "the issue must not be read")
 }
