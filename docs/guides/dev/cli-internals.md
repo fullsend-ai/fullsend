@@ -220,7 +220,8 @@ fullsend
 │   │   ├── --from-url <url>                 #     Issue, GitHub pull request or GitLab merge request web URL
 │   │   ├── --marker <string>                #     Marker identifying this agent's comments (HTML comment or Jira property)
 │   │   ├── --only-if-exists                 #     Post only when an earlier marked comment exists
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory
+│   │   ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker from config.yaml; supplies the connection settings and allowed_targets)
 │   ├── link                                 #   Create a typed link between two issues (Jira only)
 │   │   ├── --tracker <tracker>              #     Tracker backend; github/gitlab return "not supported"
 │   │   ├── --from <key>                     #     Source issue key (e.g. PROJ-123)

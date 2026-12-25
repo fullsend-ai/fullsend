@@ -420,11 +420,19 @@ func checkJiraIssueCurrentProject(ctx context.Context, tc tracker.Client, ref, p
 // project. The issue read is returned with its location. The caller
 // converts a tracker 403 from the read into a denial.
 func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int) (string, int, *tracker.Issue, error) {
+	return resolveForgeTargetProject(ctx, tc, trackerName, conn, ref, project, number, forgeIssueURLMarker(trackerName))
+}
+
+// resolveForgeTargetProject is resolveForgeIssueProject for a target whose
+// web URL has one of markers before its number: "/issues/" for an issue,
+// and also "/pull/" for a GitHub pull request read through the issue
+// endpoints or "/-/merge_requests/" for a GitLab merge request.
+func resolveForgeTargetProject(ctx context.Context, tc tracker.Client, trackerName string, conn config.ResolvedConnection, ref, project string, number int, markers ...string) (string, int, *tracker.Issue, error) {
 	issue, err := tc.GetIssue(ctx, project, number)
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("read %s: %w", ref, err)
 	}
-	current, ok := forgeIssueURLProject(trackerName, conn.BaseURL, issue.URL)
+	current, ok := forgeWebURLProject(trackerName, conn.BaseURL, issue.URL, markers...)
 	if !ok {
 		return "", 0, nil, issueTargetDenied("%s issue %s did not report its location, so it cannot be checked against allowed_targets",
 			trackerDisplayName(trackerName), ref)
@@ -442,6 +450,15 @@ func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerNam
 	return current, issue.Number, issue, nil
 }
 
+// forgeIssueURLMarker returns the path segment that precedes the number in
+// an issue's web URL: "/issues/" for GitHub and "/-/issues/" for GitLab.
+func forgeIssueURLMarker(trackerName string) string {
+	if trackerName == trackerGitLab {
+		return "/-/issues/"
+	}
+	return "/issues/"
+}
+
 // forgeIssueURLProject extracts the repository or project path from an
 // issue's web URL: https://host/owner/repo/issues/7 for GitHub and
 // https://host/group/sub/project/-/issues/7 for GitLab. The path of the
@@ -450,15 +467,25 @@ func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerNam
 // way the client resolves it: the connection's base URL, else
 // FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL.
 func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
+	return forgeWebURLProject(trackerName, baseURL, rawURL, forgeIssueURLMarker(trackerName))
+}
+
+// forgeWebURLProject is forgeIssueURLProject for a web URL whose number
+// follows the last occurrence of one of markers (such as "/pull/" or
+// "/-/merge_requests/"); the rightmost marker in the path wins, so a
+// repository or owner named like a marker (such as acme/issues/pull/42) is
+// not mistaken for the target-type segment.
+func forgeWebURLProject(trackerName, baseURL, rawURL string, markers ...string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
 		return "", false
 	}
-	marker := "/issues/"
-	if trackerName == trackerGitLab {
-		marker = "/-/issues/"
+	i := -1
+	for _, marker := range markers {
+		if j := strings.LastIndex(u.Path, marker); j > i {
+			i = j
+		}
 	}
-	i := strings.LastIndex(u.Path, marker)
 	if i < 0 {
 		return "", false
 	}

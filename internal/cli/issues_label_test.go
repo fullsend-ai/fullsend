@@ -248,6 +248,28 @@ func TestForgeIssueURLProject(t *testing.T) {
 	}
 }
 
+// TestForgeWebURLProject_RightmostMarker covers repositories and owners
+// named like a URL marker: the target-type segment is the rightmost marker.
+func TestForgeWebURLProject_RightmostMarker(t *testing.T) {
+	ghMarkers := []string{"/issues/", "/pull/"}
+	tests := []struct {
+		name, url, want string
+	}{
+		{"pull request in a repository named issues", "https://github.com/acme/issues/pull/42", "acme/issues"},
+		{"pull request in an owner named issues", "https://github.com/issues/repo/pull/42", "issues/repo"},
+		{"issue in a repository named pull", "https://github.com/acme/pull/issues/42", "acme/pull"},
+		{"issue in a repository named issues", "https://github.com/acme/issues/issues/42", "acme/issues"},
+		{"plain pull request", "https://github.com/acme/widgets/pull/42", "acme/widgets"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := forgeWebURLProject(trackerGitHub, "", tt.url, ghMarkers...)
+			assert.True(t, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // TestRunIssuesLabel_GitHubRedirectOverHTTP drives the real GitHub client
 // against a server that redirects the old repository name: a move to a
 // denied owner must be refused before any mutation is sent, and a move to an

@@ -703,6 +703,7 @@ type issuesPostCommentConfig struct {
 	dryRun       bool
 	onlyIfExists bool
 	fullsendDir  string
+	connection   string
 
 	// Test overrides — when non-nil, used instead of creating a real
 	// tracker client. Not set by CLI flag parsing.
@@ -763,6 +764,19 @@ the command fails without posting anything; rerun it.
 pointing at the directory containing it. For Jira, --project defaults
 to tracker.jira.project.
 
+The project must be allowed by the selected connection's
+allowed_targets, checked before any request is sent, exactly as for
+"fullsend issues create" (including --connection and the implicitly
+allowed source repository). The issue, pull request or merge request is
+then read once, before anything is posted or minimized, so its current
+location, which can differ from --project when it or its repository was
+moved, renamed or transferred, is checked too. For GitHub and GitLab an
+allowed new location is posted to under its new name. A --dry-run
+without --only-if-exists sends no request, so it skips that read; the
+allowed_targets check still applies. A denied project,
+whether refused by allowed_targets or by the tracker with HTTP 403,
+exits with status 12. Other failures exit with status 1.
+
 The --result flag accepts a file path or "-" for stdin.` + fromURLHelpFor(true, true),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runIssuesPostComment(cmd.Context(), &cfg)
@@ -779,7 +793,8 @@ The --result flag accepts a file path or "-" for stdin.` + fromURLHelpFor(true, 
 	cmd.Flags().BoolVar(&cfg.dryRun, "dry-run", false, "print what would be posted without posting anything")
 	cmd.Flags().BoolVar(&cfg.onlyIfExists, "only-if-exists", false, "post only when an earlier comment with this marker exists (for an all-clear that follows earlier findings)")
 	addLegacyHistoryFlag(cmd)
-	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", "path to .fullsend config directory (sources defaults, including the tracker.jira connection settings, from its config.yaml when flags are omitted)")
+	cmd.Flags().StringVar(&cfg.fullsendDir, "fullsend-dir", "", "path to .fullsend config directory (sources defaults, including the tracker.jira connection settings and allowed_targets, from its config.yaml when flags are omitted)")
+	cmd.Flags().StringVar(&cfg.connection, "connection", "", "named connection in config.yaml whose allowed_targets and base_url apply; its kind must match --tracker (default: the connection named after --tracker)")
 	addFromURLFlag(cmd, &cfg.fromURL)
 	_ = cmd.MarkFlagRequired("marker")
 
@@ -796,6 +811,8 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		command:            "post-comment",
 		fullsendDir:        cfg.fullsendDir,
 		reader:             cfg.testConfigReader,
+		useConnection:      true,
+		connection:         cfg.connection,
 		allowPullRequests:  true,
 		allowMergeRequests: true,
 	}, cfg.fromURL, issueTargetFlags{
@@ -833,6 +850,27 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		return fmt.Errorf("--project %q must be a full project path (group/project) for a GitLab merge request", project)
 	}
 
+	// The connection comes from the layered effective config: --connection
+	// when set, otherwise the connection named after the tracker (declared
+	// in connections or translated from the legacy tracker block). The
+	// project is checked against its allowed_targets before any client is
+	// built, so a denied comment has no remote side effect.
+	ec, err := loadEntityConfig(cfg.fullsendDir, cfg.testConfigReader)
+	if err != nil {
+		return err
+	}
+	conn, err := selectIssueConnection(ec, trackerName, cfg.connection)
+	if err != nil {
+		return err
+	}
+	if trackerName == trackerJira {
+		if err := checkJiraIssueTarget(project, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+			return err
+		}
+	} else if err := checkForgeIssueTarget(trackerName, conn, project); err != nil {
+		return err
+	}
+
 	body := cfg.testBody
 	if body == "" {
 		body, err = readBody(cfg.result)
@@ -843,12 +881,15 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 
 	tc := cfg.testClient
 	if tc == nil {
-		if mergeRequest {
+		switch {
+		case trackerName == trackerJira:
+			tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+		case mergeRequest:
 			// Merge request notes have their own endpoints; the issue
 			// client would address the issue with the same IID.
-			tc, err = newGitLabMergeRequestTrackerClient(cfg.token)
-		} else {
-			tc, err = newConfiguredTrackerClient(trackerName, cfg.token, cfg.fullsendDir, cfg.testConfigReader)
+			tc, err = newGitLabMergeRequestTrackerClient(cfg.token, conn.BaseURL)
+		default:
+			tc, err = newForgeTrackerClient(trackerName, cfg.token, conn.BaseURL)
 		}
 		if err != nil {
 			return err
@@ -856,6 +897,46 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	}
 
 	printer.Header("Post Comment")
+
+	// The target is read once, before anything is posted or minimized, so
+	// the project it currently lives in is authorized too: Jira keeps an
+	// issue's earlier keys after a move, and a renamed or transferred
+	// GitHub or GitLab repository redirects from its old name. A GitHub or
+	// GitLab target is then addressed under its current name and number.
+	// A plain dry run posts and minimizes nothing and sends no request, so
+	// it skips the read; with --only-if-exists it reads comments, so the
+	// location is checked first.
+	number := cfg.number
+	ref := issueRef(trackerName, project, number)
+	switch {
+	case cfg.dryRun && !cfg.onlyIfExists:
+		// Nothing is read or written; the check above is the only one.
+	case trackerName == trackerJira:
+		if _, err := checkJiraIssueCurrentProject(ctx, tc, ref, project, number, cfg.fullsendDir, cfg.testConfigReader); err != nil {
+			if forge.IsForbidden(err) {
+				return issueCommentRefused(trackerName, ref, err)
+			}
+			return err
+		}
+	default:
+		markers := []string{forgeIssueURLMarker(trackerName)}
+		switch {
+		case mergeRequest:
+			markers = []string{"/-/merge_requests/"}
+		case trackerName == trackerGitHub:
+			// GitHub's issue endpoints also serve pull requests, whose
+			// web URL is .../pull/N.
+			markers = append(markers, "/pull/")
+		}
+		project, number, _, err = resolveForgeTargetProject(ctx, tc, trackerName, conn, ref, project, number, markers...)
+		if err != nil {
+			if forge.IsForbidden(err) {
+				return issueCommentRefused(trackerName, ref, err)
+			}
+			return err
+		}
+		ref = issueRef(trackerName, project, number)
+	}
 
 	stickyCfg := sticky.Config{
 		Marker:             cfg.marker,
@@ -881,11 +962,24 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 		// body over Jira's own server-side limit (unverified) fails
 		// at post time with Jira's API error.
 		stickyCfg.MaxSize = jira.MaxMarkdownBytes
-		_, err = postJiraStickyComment(ctx, jc, project, cfg.number, body, stickyCfg, cfg.onlyIfExists, printer)
+		_, err = postJiraStickyComment(ctx, jc, project, number, body, stickyCfg, cfg.onlyIfExists, printer)
 	} else {
-		_, err = postTrackerStickyComment(ctx, tc, project, cfg.number, body, stickyCfg, cfg.onlyIfExists, printer)
+		_, err = postTrackerStickyComment(ctx, tc, project, number, body, stickyCfg, cfg.onlyIfExists, printer)
+	}
+	if err != nil && forge.IsForbidden(err) {
+		return issueCommentRefused(trackerName, ref, err)
 	}
 	return err
+}
+
+// issueCommentRefused reports a tracker HTTP 403 on "fullsend issues
+// post-comment" as an authorization denial (exit code 12), keeping the
+// tracker's error in the chain.
+func issueCommentRefused(trackerName, ref string, err error) error {
+	return &issueTargetDeniedError{
+		msg: fmt.Sprintf("%s refused to comment on %s: %v", trackerDisplayName(trackerName), ref, err),
+		err: err,
+	}
 }
 
 // postJiraStickyComment posts an agent result as a new Jira comment,
