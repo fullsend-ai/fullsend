@@ -161,13 +161,14 @@ repository and number:
   `tracker.jira.base_url`), including scheme, port, and any context path.
   Requests still go through the configured `api_url` gateway; the URL
   never changes the API endpoint.
-- **GitHub:** the instance the command's client uses. For `add-label`,
-  `remove-label`, `get-fields`, and `set-fields` this is the connection's
-  `base_url` (selected by `--connection` for labels). Otherwise, and when
+- **GitHub:** the instance the command's client uses. For `transition`,
+  `add-label`, `remove-label`, `get-fields`, and `set-fields` this is the
+  connection's `base_url` (selected by `--connection` for transitions and
+  labels). Otherwise, and when
   that connection has no `base_url`, it is the client's environment
   fallback: `GITHUB_API_URL`, default `https://api.github.com`, which
   is `https://github.com`.
-- **GitLab:** the connection's `base_url` (labels), otherwise the first
+- **GitLab:** the connection's `base_url` (transitions and labels), otherwise the first
   set of `FULLSEND_GITLAB_URL`, `GITLAB_API_URL`, and `CI_SERVER_URL`,
   otherwise `https://gitlab.com`.
 
@@ -591,7 +592,7 @@ an error rather than being silently ignored.
 
 ### Allowed destinations
 
-`issues create`, `issues move`, `issues add-label`, and
+`issues create`, `issues move`, `issues transition`, `issues add-label`, and
 `issues remove-label` check the destination (`--project` or `--target`)
 against the selected connection's `allowed_targets` before they build a
 tracker client or send any request. A denied destination makes no call to
@@ -676,8 +677,7 @@ elif [ $? -eq 12 ]; then
 fi
 ```
 
-`fullsend issues transition` uses the same Jira project check, so a Jira
-project outside `allowed_targets.projects` also exits with code `12` there.
+[`fullsend issues transition`](#fullsend-issues-transition) and
 [`fullsend issues add-label` and `remove-label`](#fullsend-issues-add-label-and-remove-label)
 apply the full allowed-destinations check and exit code to the issue's
 project.
@@ -1536,16 +1536,17 @@ Exactly one of `--state`, `--transition`, or `--status` is required:
 | `--reason REASON` | GitHub only, with `--state closed`. Sets the GitHub close reason: `completed`, `not-planned`, or `duplicate` (sent as GitHub's `completed`, `not_planned`, or `duplicate`). See [Close reasons](#close-reasons). |
 | `--comment TEXT` | Optional Markdown explanation. Jira sends it in the same request as the transition; GitHub/GitLab post it after closing. |
 
-`--tracker`, `--project`, `--number`, `--fullsend-dir`, and `--token`
-follow the connection and authentication rules above. `--from-url` can
+`--tracker`, `--project`, `--number`, `--fullsend-dir`, `--connection`,
+and `--token` follow the connection and authentication rules above.
+`--connection` selects a named connection whose `allowed_targets` and
+`base_url` apply; its kind must match `--tracker` (default: the connection
+named after `--tracker`). `--from-url` can
 replace `--tracker`, `--project`, and `--number` (see
 [Addressing an issue by URL](#addressing-an-issue-by-url)); a
 GitHub pull request or GitLab merge request URL exits with code `14`. Jira rejects `--token`;
 credentials remain in the existing environment variables. `--number` must be
 positive. GitHub pull request numbers are rejected before any write. Jira requires
-its connection settings in the configuration directory. The target project must be
-`tracker.jira.project` or listed in `tracker.jira.allowed_targets.projects`;
-other projects are rejected before a client is built.
+its connection settings in the configuration directory.
 
 The command prints JSON with `changed`, and, where available, `transition` and
 `status`. For Jira, `--state` and `--if-issue-type` also report `issue_type`
@@ -1560,6 +1561,33 @@ already closed issue instead returns an error before posting a comment: no
 transition would run to apply that resolution. Explicit named actions can run as self-transitions when the type filter is
 omitted or matches. A mismatch skips before transition lookup. The command does not infer that an unavailable action
 means the issue is already at the desired destination.
+
+### Allowed targets
+
+The issue's project must be an [allowed destination](#allowed-destinations)
+of the selected connection. It is checked before a client is built or any
+request is sent, on GitHub, GitLab, and Jira alike, and the
+[source repository](#allowed-destinations) is allowed without an entry.
+
+The issue's current location is checked too, before the command
+transitions the issue or posts a comment. The command reads the issue once,
+using the name built from `--project`:
+
+- **Jira** keeps an issue's earlier keys after the issue moves to another
+  project. The project the issue belongs to now must be in
+  `allowed_targets.projects`.
+- **GitHub and GitLab** keep a renamed or transferred repository reachable
+  under its old name. The repository or project the issue lives in now must
+  be allowed. An allowed new location is transitioned under its new name and
+  the issue number the tracker reports there.
+
+A disallowed project or location exits with code `12` and changes nothing,
+not even the comment. So does a project or location the tracker does not
+report, and a tracker HTTP 403 on the read. An HTTP 403 on the transition
+or the comment also exits with code `12`. A GitHub or GitLab comment is sent
+after the close, so the issue can already be closed in that case; the error
+says so. Not-found, authentication, API, and network errors exit with
+code `1`.
 
 ### Close reasons
 
@@ -1694,8 +1722,8 @@ is posted. To recover:
 | `FULLSEND_JIRA_TOKEN` | Jira | Scoped Jira API token (required unless the OAuth client credentials are set) |
 | `FULLSEND_JIRA_EMAIL` | Jira | Bot user account email. When it is set, the token is sent with Basic auth. When it is unset, the token is a service-account token sent as a Bearer token |
 | `FULLSEND_JIRA_CLIENT_ID`, `FULLSEND_JIRA_CLIENT_SECRET` | Jira | A service account's OAuth 2.0 client credentials, used instead of `FULLSEND_JIRA_TOKEN` |
-| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance (default `https://github.com`) |
-| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `issues move`, `add-label`, and `remove-label` always allow as a destination, and its instance |
+| `GITHUB_REPOSITORY`, `GITHUB_SERVER_URL` | GitHub | The source repository that `issues create`, `issues move`, `issues transition`, `add-label`, and `remove-label` always allow as a destination, and its instance (default `https://github.com`) |
+| `CI_PROJECT_PATH`, `CI_SERVER_URL` | GitLab | The source project that `issues create`, `issues move`, `issues transition`, `add-label`, and `remove-label` always allow as a destination, and its instance |
 
 Jira site and project settings are never read from the environment; see
 [Jira connection settings](#jira-connection-settings).
