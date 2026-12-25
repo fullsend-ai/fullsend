@@ -49,6 +49,29 @@ func TestGetIssue_OpenedStateAndNoAuthor(t *testing.T) {
 	assert.Empty(t, issue.Assignees)
 }
 
+// TestGetIssue_MergeRequestNoteTarget pins that a merge request client
+// reads the merge request with the IID, never the issue with the same IID.
+func TestGetIssue_MergeRequestNoteTarget(t *testing.T) {
+	client, mux := setupTest(t)
+	client.noteTarget = "merge_requests"
+	mux.HandleFunc(issueSearchPath+"/5", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the issue with the same IID was read")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/api/v4/projects/owner%2Frepo/merge_requests/5", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]any{
+			"id": 9, "iid": 5, "title": "MR", "state": "opened",
+			"web_url": "https://gitlab.example.com/moved/repo/-/merge_requests/5",
+		})
+	})
+
+	issue, err := client.GetIssue(context.Background(), "owner", "repo", 5)
+	require.NoError(t, err)
+	assert.Equal(t, 5, issue.Number)
+	assert.True(t, issue.IsPullRequest)
+	assert.Equal(t, "https://gitlab.example.com/moved/repo/-/merge_requests/5", issue.URL)
+}
+
 // gitlabSearchItems builds n issue items numbered from start.
 func gitlabSearchItems(start, n int) []map[string]any {
 	items := make([]map[string]any, n)
