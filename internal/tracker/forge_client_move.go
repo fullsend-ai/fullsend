@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -71,6 +72,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s#%d: %w", sourceProject, number, err)
 	}
+	// The CLI authorizes the issue's location with its own earlier read. An
+	// issue transferred in between would be followed here by redirect, so
+	// confirm this read still reports the authorized repository and number.
+	if err := c.checkSourceLocation(src, sourceProject, number); err != nil {
+		return nil, err
+	}
 	if src.IsPullRequest {
 		return nil, fmt.Errorf("refusing to move pull request %s#%d; source must be an issue", sourceProject, number)
 	}
@@ -97,6 +104,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	// redirect; refuse before any mutation.
 	if strings.EqualFold(srcRepo.FullName, dstRepo.FullName) {
 		return nil, fmt.Errorf("source %s and destination %s resolve to the same repository %q", sourceProject, targetProject, srcRepo.FullName)
+	}
+	// The CLI authorizes the source's current location, so the source must
+	// also be named canonically: a renamed or redirected source would mutate
+	// and close an issue in a repository the allowlist never named.
+	if !strings.EqualFold(srcRepo.FullName, sourceProject) {
+		return nil, fmt.Errorf("source %s resolves to %q; pass the canonical repository name", sourceProject, srcRepo.FullName)
 	}
 	if repoRestriction(srcRepo) > repoRestriction(dstRepo) {
 		return nil, fmt.Errorf("refusing to move a %s issue from %s into the %s repository %s",
@@ -146,6 +159,30 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 		DestURL:       dest.URL,
 		Method:        MoveMethodCloseAndRecreate,
 	}, nil
+}
+
+// checkSourceLocation fails closed unless the fetched source issue reports
+// the number and repository the caller authorized. The URL path must be
+// exactly "<root>/<project>/issues/<n>" (GitHub) or
+// "<root>/<project>/-/issues/<n>" (GitLab), where root is only the path of
+// the instance URL (a GitLab relative URL root). Any other leading path is a
+// different namespace, not a URL root.
+func (c *ForgeClient) checkSourceLocation(src *Issue, sourceProject string, number int) error {
+	ref := issueRef(sourceProject, number)
+	if src.Number > 0 && src.Number != number {
+		return fmt.Errorf("source issue %s now reports number %d; refusing to move an issue that changed location", ref, src.Number)
+	}
+	u, err := url.Parse(src.URL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("source issue %s did not report its location; refusing to move it", ref)
+	}
+	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	base := c.instanceRoot + "/" + strings.ToLower(sourceProject)
+	n := strconv.Itoa(number)
+	if path != base+"/issues/"+n && path != base+"/-/issues/"+n {
+		return fmt.Errorf("source issue %s reports location %q; refusing to move an issue that changed location", ref, src.URL)
+	}
+	return nil
 }
 
 func (c *ForgeClient) repo(ctx context.Context, project string) (*forge.Repository, error) {

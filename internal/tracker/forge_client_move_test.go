@@ -784,3 +784,131 @@ func TestForgeClient_Helpers(t *testing.T) {
 		t.Fatalf("parseMoveMarkers = %+v", all)
 	}
 }
+
+func TestForgeClient_MoveIssue_RedirectedSourceRefused(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "evil/widgets"})
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "evil/widgets") || !strings.Contains(err.Error(), "canonical") {
+		t.Fatalf("error = %v, want canonical-name refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+	}
+}
+
+func TestForgeClient_MoveIssue_SourceCanonicalNameCaseInsensitive(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "Acme/Widgets"})
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(fc.ClosedIssues) != 1 {
+		t.Fatalf("ClosedIssues = %d, want 1", len(fc.ClosedIssues))
+	}
+}
+
+// transferredIssueForge makes the source issue read report a different
+// location and number while GetRepo is unchanged, as when the issue was
+// transferred after the CLI authorized it.
+type transferredIssueForge struct {
+	*forge.FakeClient
+	url    string
+	number int
+}
+
+func (r *transferredIssueForge) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
+	issue, err := r.FakeClient.GetIssue(ctx, owner, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	moved := *issue
+	moved.URL = r.url
+	if r.number != 0 {
+		moved.Number = r.number
+	}
+	return &moved, nil
+}
+
+func TestForgeClient_MoveIssue_TransferredSourceIssueRefused(t *testing.T) {
+	tests := []struct {
+		name   string
+		url    string
+		number int
+	}{
+		{"different repository", "https://github.com/evil/widgets/issues/42", 0},
+		{"different number", "https://github.com/acme/widgets/issues/7", 7},
+		{"missing location", "", 0},
+		{"unrecognized location", "https://github.com/acme/widgets/pull/42", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := newMoveFake(true, true)
+			c := NewForgeClient(&transferredIssueForge{FakeClient: fc, url: tt.url, number: tt.number})
+
+			_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+			if err == nil || !strings.Contains(err.Error(), "location") {
+				t.Fatalf("error = %v, want location refusal", err)
+			}
+			if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+				t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+					len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+			}
+		})
+	}
+}
+
+func TestForgeClient_MoveIssue_SourceLocationCaseInsensitiveAndGitLabRoot(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&transferredIssueForge{FakeClient: fc, url: "https://github.com/Acme/Widgets/issues/42"})
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+
+	fc = newMoveFake(true, true)
+	c = NewForgeClient(&transferredIssueForge{FakeClient: fc, url: "https://gitlab.example.com/gl/group/subgroup/src/-/issues/7"}).
+		WithInstanceURL("https://gitlab.example.com/GL/")
+	if _, err := c.MoveIssue(context.Background(), "group/subgroup/src", 7, "group/subgroup/project"); err != nil {
+		t.Fatalf("MoveIssue (relative URL root): %v", err)
+	}
+}
+
+// A leading path that is not the configured instance root is a different
+// namespace, even when the rest of the path equals the authorized project.
+func TestForgeClient_MoveIssue_SourceLocationExtraNamespacePrefixRefused(t *testing.T) {
+	tests := []struct {
+		name     string
+		instance string
+		url      string
+	}{
+		{"no instance root", "", "https://gitlab.example.com/evil/group/subgroup/src/-/issues/7"},
+		{"instance root plus extra namespace", "https://gitlab.example.com/gl", "https://gitlab.example.com/gl/evil/group/subgroup/src/-/issues/7"},
+		{"extra namespace instead of instance root", "https://gitlab.example.com/gl", "https://gitlab.example.com/evil/group/subgroup/src/-/issues/7"},
+		{"instance root without project", "https://gitlab.example.com/gl", "https://gitlab.example.com/gl/-/issues/7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := newMoveFake(true, true)
+			c := NewForgeClient(&transferredIssueForge{FakeClient: fc, url: tt.url}).WithInstanceURL(tt.instance)
+
+			_, err := c.MoveIssue(context.Background(), "group/subgroup/src", 7, "group/subgroup/project")
+			if err == nil || !strings.Contains(err.Error(), "location") {
+				t.Fatalf("error = %v, want location refusal", err)
+			}
+			if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+				t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+					len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+			}
+		})
+	}
+
+	// GitHub: an extra leading path is also a different location.
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&transferredIssueForge{FakeClient: fc, url: "https://github.com/evil/acme/widgets/issues/42"})
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err == nil {
+		t.Fatal("MoveIssue accepted a GitHub URL with an extra leading path")
+	}
+}
