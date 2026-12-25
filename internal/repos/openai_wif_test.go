@@ -1096,12 +1096,12 @@ func TestPlannedAndLiveGCPSecrets(t *testing.T) {
 
 	fc := newFakeClientForBatch("acme/api")
 	fc.Secrets["acme/api/"+forge.SecretGCPWIFProvider] = true
-	live, err := liveGCPSecrets(ctx, fc, "acme", "api")
+	live, err := liveGCPSecrets(ctx, fc, "acme", "api", false)
 	require.NoError(t, err)
 	assert.Equal(t, gcpSecretSet{forge.SecretGCPWIFProvider: true}, live)
 
 	fc.Errors["RepoSecretExists"] = errors.New("boom")
-	_, err = liveGCPSecrets(ctx, fc, "acme", "api")
+	_, err = liveGCPSecrets(ctx, fc, "acme", "api", false)
 	require.Error(t, err)
 }
 
@@ -1316,7 +1316,7 @@ func TestProbeOpenAIWIFWorkflows(t *testing.T) {
 			if broken {
 				fc.FileContentsRef["fullsend-ai/fullsend/.github/workflows/reusable-prioritize.yml@v1.0.0"] = []byte(reusableWorkflowFixture(false, false))
 			}
-			cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+			cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 			require.NoError(t, err)
 			assert.Equal(t, !broken, cs.Match)
 			assert.Equal(t, openAIWIFWorkflowsComponent, cs.Name)
@@ -1334,19 +1334,19 @@ func TestProbeOpenAIWIFWorkflows_VendoredAndErrors(t *testing.T) {
 	for _, path := range openAIWIFReusableWorkflows {
 		fc.FileContents["acme/api/"+path] = reusableWorkflowFixture(true, false)
 	}
-	cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+	cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 	require.NoError(t, err)
 	assert.True(t, cs.Match)
 	fc.FileContents["acme/api/.github/workflows/reusable-prioritize.yml"] = reusableWorkflowFixture(false, false)
-	cs, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+	cs, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 	require.NoError(t, err)
 	assert.False(t, cs.Match)
 	fc.Errors["RepoSecretExists"] = errors.New("secret access denied")
-	_, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+	_, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 	require.ErrorContains(t, err, "secret access denied")
 	delete(fc.Errors, "RepoSecretExists")
 	fc.GetFileContentErrors = map[string]error{"acme/api/.github/workflows/fullsend.yaml": errors.New("workflow access denied")}
-	_, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+	_, err = probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 	require.ErrorContains(t, err, "workflow access denied")
 }
 
@@ -1405,7 +1405,7 @@ func TestConverge_OpenAIWIFUnpinnedReleaseUpgradesLiveCallers(t *testing.T) {
 	for _, path := range []string{".github/workflows/fullsend.yaml", ".github/workflows/prioritize.yml"} {
 		require.Contains(t, string(fc.FileContents["acme/api/"+path]), cfg.UpstreamRef)
 	}
-	cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+	cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 	require.NoError(t, err)
 	require.True(t, cs.Match, cs.Actual)
 }
@@ -1502,7 +1502,7 @@ func TestProbeOpenAIWIFWorkflows_MissingReusableTrigger(t *testing.T) {
 					fc.FileContents["acme/api/"+path] = reusableWorkflowFixture(true, false)
 				}
 			}
-			control, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+			control, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 			require.NoError(t, err)
 			require.True(t, control.Match, "control reusable workflow must be compatible")
 			bad := []byte(strings.Replace(string(reusableWorkflowFixture(true, false)), "workflow_call:", "workflow_dispatch:", 1))
@@ -1515,7 +1515,7 @@ func TestProbeOpenAIWIFWorkflows_MissingReusableTrigger(t *testing.T) {
 					fc.FileContentsRef["fullsend-ai/fullsend/"+path+"@v1.0.0"] = bad
 				}
 			}
-			cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig)
+			cs, err := probeOpenAIWIFWorkflows(context.Background(), fc, "acme", "api", defaultForgeConfig, false)
 			require.NoError(t, err)
 			assert.False(t, cs.Match)
 			assert.Contains(t, cs.Actual, "cannot deliver OpenAI WIF")

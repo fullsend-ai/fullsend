@@ -548,7 +548,7 @@ func selectedCredentialContractLive(ctx context.Context, resolved ResolvedConfig
 		}
 		// Complete identifiers are only consumed by installed workflows
 		// that forward them.
-		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo)
+		gcp, err := liveGCPSecrets(ctx, client, resolved.Owner, resolved.Repo, credentialProbe{}.mayInherit(resolved.Forge, resolved.InferenceAuth, forge.SecretGCPProjectID))
 		if err != nil {
 			return false, err
 		}
@@ -1090,7 +1090,7 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: varValErr}
 				return
 			}
-			probed, probeErr := probeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars, openAIInputsSupplied(cfg, resolved.InferenceAuth))
+			probed, probeErr := probeComponentsForConfig(ctx, fc.Client, resolved, fc, expectedVars, openAIInputsSupplied(cfg, resolved.InferenceAuth), vertexProject != "")
 			if probeErr != nil {
 				discoveries[idx] = convergeDiscovery{repo: rr, resolved: resolved, err: probeErr}
 				return
