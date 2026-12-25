@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -70,6 +71,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	src, err := c.GetIssue(ctx, sourceProject, number)
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s#%d: %w", sourceProject, number, err)
+	}
+	// The CLI authorizes the issue's location with its own earlier read. An
+	// issue transferred in between would be followed here by redirect, so
+	// confirm this read still reports the authorized repository and number.
+	if err := checkSourceLocation(src, sourceProject, number); err != nil {
+		return nil, err
 	}
 	if src.IsPullRequest {
 		return nil, fmt.Errorf("refusing to move pull request %s#%d; source must be an issue", sourceProject, number)
@@ -152,6 +159,28 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 		DestURL:       dest.URL,
 		Method:        MoveMethodCloseAndRecreate,
 	}, nil
+}
+
+// checkSourceLocation fails closed unless the fetched source issue reports
+// the number and repository the caller authorized. The URL is matched as
+// ".../<project>/issues/<n>" (GitHub) or ".../<project>/-/issues/<n>"
+// (GitLab), so a GitLab relative URL root does not matter.
+func checkSourceLocation(src *Issue, sourceProject string, number int) error {
+	ref := issueRef(sourceProject, number)
+	if src.Number > 0 && src.Number != number {
+		return fmt.Errorf("source issue %s now reports number %d; refusing to move an issue that changed location", ref, src.Number)
+	}
+	u, err := url.Parse(src.URL)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("source issue %s did not report its location; refusing to move it", ref)
+	}
+	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	project := strings.ToLower(sourceProject)
+	n := strconv.Itoa(number)
+	if !strings.HasSuffix(path, "/"+project+"/issues/"+n) && !strings.HasSuffix(path, "/"+project+"/-/issues/"+n) {
+		return fmt.Errorf("source issue %s reports location %q; refusing to move an issue that changed location", ref, src.URL)
+	}
+	return nil
 }
 
 func (c *ForgeClient) repo(ctx context.Context, project string) (*forge.Repository, error) {
