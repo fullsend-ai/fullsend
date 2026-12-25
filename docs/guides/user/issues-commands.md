@@ -75,7 +75,7 @@ tracker:
   variables never change which site or gateway is called.
 - `issues create`, `issues transition`, `issues add-label`,
   `issues remove-label`, `issues add-component`,
-  `issues remove-component`, and `issues set-fields` may target only `project` or a project listed
+  `issues remove-component`, `issues set-fields`, and `issues link` may target only `project` or a project listed
   in `allowed_targets.projects`. Any other project is refused before Jira
   is called.
 
@@ -88,7 +88,7 @@ project is the default. If they scope several projects, the default is
 ambiguous and `--project` is required. Only the connection's
 `allowed_targets.projects` lists the projects that `issues create`,
 `issues transition`, `issues add-label`, `issues remove-label`,
-`issues add-component`, `issues remove-component`, and `issues set-fields` may target. The default project only fills in an omitted
+`issues add-component`, `issues remove-component`, `issues set-fields`, and `issues link` may target. The default project only fills in an omitted
 `--project` and grants no destination, so list it in
 `allowed_targets.projects` too if it must be targetable:
 
@@ -930,13 +930,29 @@ validating it; an unknown name fails with Jira's error. The link is
 created in the type's outward direction: the example above records that
 `PROJ-123` blocks `PROJ-456`.
 
+The projects of both `--from` and `--to` must be listed in the Jira
+connection's `allowed_targets.projects`. The command checks them before it
+sends any request. Jira keeps an issue's old keys after the issue moves to
+another project. So the command then reads each issue once and checks the
+project it belongs to now, before it creates the link. The command exits
+with code `12` and creates no link when:
+
+- `allowed_targets` does not list the project of `--from` or `--to`, or
+  does not list the project either issue belongs to now.
+- Jira does not report an issue's project.
+- Jira refuses the read of either issue with HTTP 403.
+
+A move that happens after those reads, before Jira creates the link,
+cannot be guarded. Restrict the Jira credential's projects to the ones in
+`allowed_targets` as well. Every other failure exits with code `1`.
+
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` (only `jira` supports links) |
-| `--from` | Yes | Source issue key (e.g. `PROJ-123`) |
-| `--to` | Yes | Target issue key (e.g. `PROJ-456`) |
+| `--from` | Yes | Source issue key (e.g. `PROJ-123`). Its project must be listed in `allowed_targets.projects` |
+| `--to` | Yes | Target issue key (e.g. `PROJ-456`). Its project must be listed in `allowed_targets.projects` |
 | `--type` | Yes | Link type name (e.g. `Blocks`), passed through verbatim |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
 | `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |

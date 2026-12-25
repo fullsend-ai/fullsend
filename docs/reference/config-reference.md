@@ -751,9 +751,9 @@ fallback: `base_url` and `project` must be set, and Jira API calls fail
 without them. `project` is the default `--project` of the issues commands.
 `fullsend issues create`, `fullsend issues transition`,
 `fullsend issues add-label`, `fullsend issues remove-label`,
-`fullsend issues add-component`, `fullsend issues remove-component`, and
-`fullsend issues set-fields` refuse any other Jira project unless it is listed
-in `allowed_targets.projects`. See
+`fullsend issues add-component`, `fullsend issues remove-component`,
+`fullsend issues set-fields`, and `fullsend issues link` refuse any other Jira
+project unless it is listed in `allowed_targets.projects`. See
 [Issue commands](../guides/user/issues-commands.md#jira-connection-settings).
 
 For GitHub and GitLab the scopes are additive: a destination is allowed if it
