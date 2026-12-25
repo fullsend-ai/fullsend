@@ -472,7 +472,9 @@ func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 
 // forgeWebURLProject is forgeIssueURLProject for a web URL whose number
 // follows the last occurrence of one of markers (such as "/pull/" or
-// "/-/merge_requests/"); the first marker found wins.
+// "/-/merge_requests/"); the rightmost marker in the path wins, so a
+// repository or owner named like a marker (such as acme/issues/pull/42) is
+// not mistaken for the target-type segment.
 func forgeWebURLProject(trackerName, baseURL, rawURL string, markers ...string) (string, bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
@@ -480,8 +482,8 @@ func forgeWebURLProject(trackerName, baseURL, rawURL string, markers ...string) 
 	}
 	i := -1
 	for _, marker := range markers {
-		if i = strings.LastIndex(u.Path, marker); i >= 0 {
-			break
+		if j := strings.LastIndex(u.Path, marker); j > i {
+			i = j
 		}
 	}
 	if i < 0 {
