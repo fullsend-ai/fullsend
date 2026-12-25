@@ -53,8 +53,11 @@ func newForgeTrackerClient(trackerName, token, baseURL string) (tracker.Client, 
 		if err != nil {
 			return nil, err
 		}
-		// GitLab labels that differ only by case are distinct labels.
-		return tracker.NewForgeClient(fc).WithExactLabels(), nil
+		// GitLab labels that differ only by case are distinct labels. The
+		// instance URL is resolved as forgeIssueURLProject resolves it, so
+		// MoveIssue strips the same relative URL root the CLI check does.
+		instanceURL, _ := gl.ResolveBaseURL(baseURL)
+		return tracker.NewForgeClient(fc).WithExactLabels().WithInstanceURL(instanceURL), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported tracker %q: use %q, %q, or %q", trackerName, trackerGitHub, trackerGitLab, trackerJira)

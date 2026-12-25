@@ -75,7 +75,7 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	// The CLI authorizes the issue's location with its own earlier read. An
 	// issue transferred in between would be followed here by redirect, so
 	// confirm this read still reports the authorized repository and number.
-	if err := checkSourceLocation(src, sourceProject, number); err != nil {
+	if err := c.checkSourceLocation(src, sourceProject, number); err != nil {
 		return nil, err
 	}
 	if src.IsPullRequest {
@@ -162,10 +162,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 }
 
 // checkSourceLocation fails closed unless the fetched source issue reports
-// the number and repository the caller authorized. The URL is matched as
-// ".../<project>/issues/<n>" (GitHub) or ".../<project>/-/issues/<n>"
-// (GitLab), so a GitLab relative URL root does not matter.
-func checkSourceLocation(src *Issue, sourceProject string, number int) error {
+// the number and repository the caller authorized. The URL path must be
+// exactly "<root>/<project>/issues/<n>" (GitHub) or
+// "<root>/<project>/-/issues/<n>" (GitLab), where root is only the path of
+// the instance URL (a GitLab relative URL root). Any other leading path is a
+// different namespace, not a URL root.
+func (c *ForgeClient) checkSourceLocation(src *Issue, sourceProject string, number int) error {
 	ref := issueRef(sourceProject, number)
 	if src.Number > 0 && src.Number != number {
 		return fmt.Errorf("source issue %s now reports number %d; refusing to move an issue that changed location", ref, src.Number)
@@ -175,9 +177,9 @@ func checkSourceLocation(src *Issue, sourceProject string, number int) error {
 		return fmt.Errorf("source issue %s did not report its location; refusing to move it", ref)
 	}
 	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
-	project := strings.ToLower(sourceProject)
+	base := c.instanceRoot + "/" + strings.ToLower(sourceProject)
 	n := strconv.Itoa(number)
-	if !strings.HasSuffix(path, "/"+project+"/issues/"+n) && !strings.HasSuffix(path, "/"+project+"/-/issues/"+n) {
+	if path != base+"/issues/"+n && path != base+"/-/issues/"+n {
 		return fmt.Errorf("source issue %s reports location %q; refusing to move an issue that changed location", ref, src.URL)
 	}
 	return nil
