@@ -595,7 +595,8 @@ an error rather than being silently ignored.
 `issues remove-label` check the destination (`--project` or `--target`)
 against the selected connection's `allowed_targets` before they build a
 tracker client or send any request. A denied destination makes no call to
-the tracker. The settings are read from
+the tracker. `issues move` checks its `--source` repository or project
+the same way. The settings are read from
 the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
 layers over. A connection declared under
 [`connections`](../../reference/config-reference.md#connections), a legacy
@@ -741,14 +742,24 @@ different repositories or Jira projects.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. On Jira the source is checked the same way: both the
-`--source` project and the project the source issue currently lives in
-(Jira resolves an issue's old keys after a move) must be in
-`allowed_targets.projects`, otherwise the command exits `12` before any
-write. A Jira source that already lives in the destination project is
-refused. A tracker 403 while creating the destination also
-exits `12`. Failures after the destination exists (comment or close)
-are ordinary errors, not exit `12`.
+or close anything. The source is checked the same way, because the move
+edits, comments on, and closes it. On GitHub and GitLab, the `--source`
+repository must be allowed by the connection's `allowed_targets` (the
+source repository, `$GITHUB_REPOSITORY` or `$CI_PROJECT_PATH`, is always
+allowed). This check runs before any request is sent, including with
+`--dry-run`. Before any write, the source issue is read and the
+repository it currently lives in must be allowed too. That repository
+can differ from `--source` after a repository rename or an issue
+transfer. An allowed new location is moved under its new name and
+number. A location that the response does not report, or a tracker 403
+on that read, exits `12`. On Jira, both the `--source` project and the
+project the source issue currently lives in (Jira resolves an issue's
+old keys after a move) must be in `allowed_targets.projects`, otherwise
+the command exits `12` before any write. A Jira source that already
+lives in the destination project is refused. A tracker 403 while
+creating the destination also exits `12`. Failures after the
+destination exists (comment or close) are ordinary errors, not exit
+`12`.
 
 A private issue is not moved into a public repository. A GitLab
 confidential issue is refused, because destination create cannot
@@ -790,7 +801,7 @@ after a rename), the move is refused before anything is created.
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira |
+| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira. Its repository or project must be allowed by [`allowed_targets`](#allowed-destinations) |
 | `--target` | Yes | Destination repository as `owner/repo`, or Jira project key. Must be an [allowed destination](#allowed-destinations) |
 | `--method` | No | `close-and-recreate` (default). `native` is not implemented |
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |

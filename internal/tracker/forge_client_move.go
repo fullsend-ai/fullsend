@@ -98,6 +98,12 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	if strings.EqualFold(srcRepo.FullName, dstRepo.FullName) {
 		return nil, fmt.Errorf("source %s and destination %s resolve to the same repository %q", sourceProject, targetProject, srcRepo.FullName)
 	}
+	// The CLI authorizes the source's current location, so the source must
+	// also be named canonically: a renamed or redirected source would mutate
+	// and close an issue in a repository the allowlist never named.
+	if !strings.EqualFold(srcRepo.FullName, sourceProject) {
+		return nil, fmt.Errorf("source %s resolves to %q; pass the canonical repository name", sourceProject, srcRepo.FullName)
+	}
 	if repoRestriction(srcRepo) > repoRestriction(dstRepo) {
 		return nil, fmt.Errorf("refusing to move a %s issue from %s into the %s repository %s",
 			repoVisibilityLabel(srcRepo), sourceProject, repoVisibilityLabel(dstRepo), targetProject)

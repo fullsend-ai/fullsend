@@ -784,3 +784,29 @@ func TestForgeClient_Helpers(t *testing.T) {
 		t.Fatalf("parseMoveMarkers = %+v", all)
 	}
 }
+
+func TestForgeClient_MoveIssue_RedirectedSourceRefused(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "evil/widgets"})
+
+	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+	if err == nil || !strings.Contains(err.Error(), "evil/widgets") || !strings.Contains(err.Error(), "canonical") {
+		t.Fatalf("error = %v, want canonical-name refusal", err)
+	}
+	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {
+		t.Fatalf("mutations on refusal: created=%d closed=%d comments=%d bodies=%d",
+			len(fc.CreatedIssues), len(fc.ClosedIssues), len(fc.IssueComments), len(fc.UpdatedIssueBodies))
+	}
+}
+
+func TestForgeClient_MoveIssue_SourceCanonicalNameCaseInsensitive(t *testing.T) {
+	fc := newMoveFake(true, true)
+	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "Acme/Widgets"})
+
+	if _, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets"); err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if len(fc.ClosedIssues) != 1 {
+		t.Fatalf("ClosedIssues = %d, want 1", len(fc.ClosedIssues))
+	}
+}

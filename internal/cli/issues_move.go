@@ -65,16 +65,24 @@ project path, including subgroups) and --target is the destination
 owner/repo. For Jira, --source is PROJECT-123 or PROJECT#123 and
 --target is the destination project key.
 
-The destination must be allowed by the selected connection's
-allowed_targets, read from the config.yaml under --fullsend-dir (and the
-config.base.yaml it layers over). --connection selects a named
-connection of the --tracker kind; without it, the connection named after
+The source and the destination must both be allowed by the selected
+connection's allowed_targets, read from the config.yaml under
+--fullsend-dir (and the config.base.yaml it layers over). --connection
+selects a named connection of the --tracker kind; without it, the
+connection named after
 the tracker is used. GitHub allows listed repos and every repo of a
 listed org; GitLab allows listed projects and every project in a listed
 group or its subgroups; Jira allows listed projects. For GitHub and
 GitLab the source repository ($GITHUB_REPOSITORY or $CI_PROJECT_PATH)
-is always allowed as a destination. A denied destination exits with
-status 12.
+is always allowed as a source or destination. Both are checked before
+any request is sent, including with --dry-run. The source issue's current
+location, which can differ from --source when the issue or its
+repository was moved (or, for Jira, when the issue's key changed), must
+be allowed too: the issue is read before any write, and for GitHub and
+GitLab an allowed new location is moved under its new name and number.
+A denied source or destination exits with status 12, whether refused by
+allowed_targets or by the tracker with HTTP 403 while reading the source
+or creating the destination.
 
 A private issue is not moved into a public repository. A GitLab
 confidential issue is refused: destination create cannot preserve
@@ -185,8 +193,15 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 		if err := checkJiraIssueTarget(targetProject, cfg.fullsendDir, cfg.testConfigReader); err != nil {
 			return err
 		}
-	} else if err := checkForgeIssueTarget(trackerName, conn, targetProject); err != nil {
-		return err
+	} else {
+		// The move mutates and closes the source, so the source repository
+		// needs the same authorization as the destination.
+		if err := checkForgeIssueTarget(trackerName, conn, sourceProject); err != nil {
+			return err
+		}
+		if err := checkForgeIssueTarget(trackerName, conn, targetProject); err != nil {
+			return err
+		}
 	}
 
 	if cfg.dryRun {
@@ -231,6 +246,24 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 			}
 			return err
 		}
+	} else {
+		// A renamed or transferred repository, or a transferred issue, stays
+		// reachable under its old name, so the typed source can address an
+		// issue that now lives in a repository that is not allowed.
+		// Authorize where the issue lives now before any write, and move it
+		// under that name and number so the writes cannot be redirected.
+		ref := issueRef(trackerName, sourceProject, number)
+		resolvedProject, resolvedNumber, _, err := resolveForgeIssueProject(ctx, tc, trackerName, conn, ref, sourceProject, number)
+		if err != nil {
+			if forge.IsForbidden(err) {
+				return &issueTargetDeniedError{
+					msg: fmt.Sprintf("%s refused to read issue %s: %v", trackerDisplayName(trackerName), ref, err),
+					err: err,
+				}
+			}
+			return err
+		}
+		sourceProject, number = resolvedProject, resolvedNumber
 	}
 
 	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)
