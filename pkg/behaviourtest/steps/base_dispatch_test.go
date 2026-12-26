@@ -352,27 +352,32 @@ func TestGivenURLSourcedCustomHarnessWithURLBase_PrependsBaseURL(t *testing.T) {
 	assert.Contains(t, cfg.AgentEntries()[0].Source, "https://raw.githubusercontent.com/org/host/")
 }
 
-// --- registerLocalAgentConfig error-path tests ---
+// --- addLocalHarness error-path tests ---
 
-func TestRegisterLocalAgentConfig_GetConfigError(t *testing.T) {
+func addTestHarness(w *world.World) error {
+	return addLocalHarness(context.Background(), w,
+		config.AgentEntry{Name: "test", Source: "harness/test.yaml"}, "role: triage", "role: triage", "commit msg")
+}
+
+func TestAddLocalHarness_GetConfigError(t *testing.T) {
 	scm := &fakeURLSCM{files: map[string][]byte{}} // no config file
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
-	err := registerLocalAgentConfig(context.Background(), w, "test", "commit msg")
+	err := addTestHarness(w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading config")
 }
 
-func TestRegisterLocalAgentConfig_InvalidConfigYAML(t *testing.T) {
+func TestAddLocalHarness_InvalidConfigYAML(t *testing.T) {
 	scm := &fakeURLSCM{files: map[string][]byte{
 		"org/repo/.fullsend/config.yaml": []byte("invalid: [yaml: content"),
 	}}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
-	err := registerLocalAgentConfig(context.Background(), w, "test", "commit msg")
+	err := addTestHarness(w)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parsing config")
 }
 
-func TestRegisterLocalAgentConfig_CommitConfigError(t *testing.T) {
+func TestAddLocalHarness_CommitConfigError(t *testing.T) {
 	scm := &fakeURLSCM{
 		files: map[string][]byte{
 			"org/repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents: []\n"),
@@ -381,20 +386,20 @@ func TestRegisterLocalAgentConfig_CommitConfigError(t *testing.T) {
 		commitFileRepo: "repo",
 	}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
-	err := registerLocalAgentConfig(context.Background(), w, "test", "commit msg")
+	err := addTestHarness(w)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "updating config")
+	assert.Contains(t, err.Error(), "committing harness")
 }
 
-func TestRegisterLocalAgentConfig_UpdatesExistingAgent(t *testing.T) {
+func TestAddLocalHarness_UpdatesExistingAgent(t *testing.T) {
 	// Config already has an agent named "Test" (different case) with a
-	// different source. registerLocalAgentConfig should replace it via the
+	// different source. addLocalHarness should replace it via the
 	// case-insensitive DerivedName match, not duplicate.
 	scm := &fakeURLSCM{files: map[string][]byte{
 		"org/repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents:\n  - name: Test\n    source: old-source.yaml\n"),
 	}}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
-	err := registerLocalAgentConfig(context.Background(), w, "test", "commit msg")
+	err := addTestHarness(w)
 	require.NoError(t, err)
 
 	cfgData := scm.files["org/repo/.fullsend/config.yaml"]
@@ -410,7 +415,7 @@ func TestRegisterLocalAgentConfig_UpdatesExistingAgent(t *testing.T) {
 
 func TestGivenCustomHarnessWithLocalBase_CommitHarnessError(t *testing.T) {
 	scm := &fakeURLSCM{
-		files:          map[string][]byte{},
+		files:          map[string][]byte{"org/repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents: []\n")},
 		commitFileErr:  fmt.Errorf("commit failed"),
 		commitFileRepo: "repo",
 	}
@@ -421,7 +426,7 @@ func TestGivenCustomHarnessWithLocalBase_CommitHarnessError(t *testing.T) {
 }
 
 func TestGivenCustomHarnessWithLocalBase_InvalidResourceYAML(t *testing.T) {
-	// commitLocalHarnessResources fails when parsing an invalid doc YAML.
+	// localHarnessResources fails when parsing an invalid doc YAML.
 	scm := &fakeURLSCM{files: map[string][]byte{
 		"org/repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents: []\n"),
 	}}
@@ -432,14 +437,13 @@ func TestGivenCustomHarnessWithLocalBase_InvalidResourceYAML(t *testing.T) {
 }
 
 func TestGivenCustomHarnessWithLocalBase_GetConfigError(t *testing.T) {
-	// CommitFile for the harness succeeds, commitLocalHarnessResources
-	// succeeds (no agent/policy in doc), but registerLocalAgentConfig
-	// fails reading the config.
+	// The config is read before anything is committed.
 	scm := &fakeURLSCM{files: map[string][]byte{}} // no config file
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scm}
 	err := givenCustomHarnessWithLocalBase(w, "child", "base", "role: triage")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reading config")
+	assert.Empty(t, scm.files, "nothing is committed when the config cannot be read")
 }
 
 // --- givenURLSourcedBaseHarness error-path tests ---
@@ -612,7 +616,7 @@ func TestGivenURLSourcedBaseHarness_CommitAllowlistError(t *testing.T) {
 func TestGivenCustomHarnessWithURLBase_CommitHarnessError(t *testing.T) {
 	baseURL := "https://raw.githubusercontent.com/org/host/main/harness/base.yaml#sha256=abc123"
 	scm := &fakeURLSCM{
-		files:          map[string][]byte{},
+		files:          map[string][]byte{"org/repo/.fullsend/config.yaml": []byte("version: \"1\"\nagents: []\n")},
 		commitFileErr:  fmt.Errorf("commit failed"),
 		commitFileRepo: "repo",
 	}

@@ -167,7 +167,9 @@ jobs:
     # (each go test attempt keeps its own 45m -timeout) plus redaction and
     # upload overhead. The retry reruns only the failed scenarios, and
     # INFRA_RETRY_MAX_ATTEMPT1_SECONDS refuses it after a 50m attempt 1.
-    timeout-minutes: 100
+    # 200m on STAGE, which runs the suite as two halves, each with its own
+    # attempts.
+    timeout-minutes: ${{ github.event_name == 'push' && 200 || 100 }}
     permissions:
       contents: read
       id-token: write
@@ -256,8 +258,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "${{ runner.temp }}/behaviour-artifacts"
-          make behaviour-test 2>&1 | tee "${{ runner.temp }}/behaviour-artifacts/behaviour-test.log"
+          make "$TARGET" 2>&1 | tee "${{ runner.temp }}/behaviour-artifacts/behaviour-test.log"
         env:
+          # STAGE has 12 slots, too few to finish the suite in one run.
+          TARGET: ${{ github.event_name == 'push' && 'behaviour-test-halves' || 'behaviour-test' }}
           BEHAVIOUR_SCM: github
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
@@ -265,6 +269,9 @@ jobs:
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
           INFRA_RETRY_MAX_ATTEMPT1_SECONDS: "3000"
+          # DEV has 264 slots, so run more than the default 12 at once. STAGE
+          # (push) has 12 slots in all; extra workers there would only wait.
+          GODOG_CONCURRENCY: ${{ github.event_name != 'push' && '16' || '' }}
           E2E_GCP_PROJECT_ID: ${{ secrets.E2E_GCP_PROJECT_ID }}
           E2E_GCP_WIF_PROVIDER: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           # Inference gateway BTs (#8280): the E2E test gateway URL (embeds
