@@ -49,7 +49,7 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, 
 	localName := fmt.Sprintf("%s-%s", agentLabel, openCodeOutputFile)
 	f, createErr := root.Create(localName)
 	if createErr != nil {
-		rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
+		rep.skip("Skipping (path rejected): %s: %v", QuoteForLog(localName), logSafeError{createErr})
 		return nil
 	}
 	f.Close()
@@ -57,12 +57,13 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, 
 	os.Remove(localPath)
 	// The path can change after the test above, so the download goes through
 	// a temporary directory: a directory there would otherwise unpack its
-	// contents into outputDir.
-	if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
-		rep.skip("Failed to copy transcript: %v", dlErr)
+	// contents into outputDir. The transcript is redacted there before it is
+	// moved into place.
+	if dlErr := downloadRedactedTranscript(sandboxName, remotePath, localPath); dlErr != nil {
+		rep.skip("Failed to copy transcript: %v", logSafeError{dlErr})
 		return nil
 	}
-	rep.saved("Saved transcript: %s", localName)
+	rep.saved("Saved transcript: %s", QuoteForLog(localName))
 	return nil
 }
 
