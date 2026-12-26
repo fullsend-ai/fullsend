@@ -127,8 +127,19 @@ runs:
         # Dereference annotated tag objects to their commit SHA.
         # job.workflow_sha may be a tag object SHA when the caller ref is
         # an annotated tag; the /tags API returns peeled commit SHAs.
+        # A commit SHA gets a 404 here: that is an answer, not a failure to
+        # retry, which would sleep 20s on every install.
+        peel_tag() {
+          local out
+          if out=$(gh api "repos/${WORKFLOW_REPOSITORY}/git/tags/${WORKFLOW_SHA}" --jq '.object.sha' 2>&1); then
+            # Only the SHA: out also holds any warning gh wrote to stderr.
+            grep -oxE '[0-9a-f]{40}' <<< "${out}" || true
+          elif [[ "${out}" != *"(HTTP 404)"* ]]; then
+            return 1
+          fi
+        }
         RESOLVE_SHA="${WORKFLOW_SHA}"
-        if commit_sha=$(retry gh api "repos/${WORKFLOW_REPOSITORY}/git/tags/${WORKFLOW_SHA}" --jq '.object.sha' 2>/dev/null); then
+        if commit_sha=$(retry peel_tag); then
           if [[ -n "${commit_sha}" ]]; then
             echo "Dereferenced annotated tag object ${WORKFLOW_SHA:0:12} to commit ${commit_sha:0:12}"
             RESOLVE_SHA="${commit_sha}"

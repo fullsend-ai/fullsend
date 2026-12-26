@@ -148,7 +148,9 @@ func TestActionDetectInstallMethodUsesJobAPIURL(t *testing.T) {
 				case "/api/v3/repos/fullsend-ai/fullsend/releases/latest":
 					_, _ = w.Write([]byte(`{"tag_name":"v1.2.3"}`))
 				case "/api/v3/repos/fullsend-ai/fullsend/git/tags/" + commitSHA:
-					_, _ = w.Write([]byte(`{}`))
+					// GitHub's answer for a commit; wantPaths checks it is
+					// not retried.
+					http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 				case "/api/v3/repos/fullsend-ai/fullsend/tags":
 					_, _ = w.Write([]byte(`[{"name":"v1.2.3","commit":{"sha":"` + commitSHA + `"}}]`))
 				case "/api/v3/repos/fullsend-ai/fullsend/releases/tags/v1.2.3":

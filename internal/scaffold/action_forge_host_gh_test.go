@@ -18,7 +18,7 @@ const fakeGHScript = `#!/usr/bin/env bash
 printf 'host=%s token=%s args=%s\n' "${GH_HOST-unset}" "${GH_ENTERPRISE_TOKEN-unset}" "$*" >> "${GH_CALLS:?}"
 case "$*" in
   *releases/latest*) echo v1.2.3 ;;
-  *git/tags/*) exit 1 ;;
+  *git/tags/*) echo '{"message":"Not Found"}'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   *tags?per_page*) echo '[]' ;;
 esac
 exit 0
@@ -109,7 +109,7 @@ func TestInstallCLIActionReleaseStepsUseJobHost(t *testing.T) {
 		t.Run("resolve with workflow_sha/"+host.serverURL, func(t *testing.T) {
 			calls := run(t, resolve, host.serverURL,
 				"WORKFLOW_SHA=0123456789abcdef0123456789abcdef01234567")
-			require.NotEmpty(t, calls)
+			require.Len(t, calls, 2, "a 404 for a commit SHA is not retried")
 			for _, call := range calls {
 				assert.True(t, strings.HasPrefix(call, wantPrefix), call)
 			}
@@ -120,4 +120,38 @@ func TestInstallCLIActionReleaseStepsUseJobHost(t *testing.T) {
 			assert.True(t, strings.HasPrefix(calls[0], wantPrefix+"release download v1.2.3 -R example-org/fullsend"), calls[0])
 		})
 	}
+}
+
+// TestInstallCLIActionIgnoresGHWarningsInTagLookup checks that text gh writes
+// to stderr on a successful lookup does not end up in the resolved commit SHA.
+func TestInstallCLIActionIgnoresGHWarningsInTagLookup(t *testing.T) {
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+	}
+	const commit = "89abcdef0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gh"), []byte(`#!/usr/bin/env bash
+case "$*" in
+  *git/tags/*) echo 'warning: something unrelated' >&2; echo `+commit+` ;;
+  *tags?per_page*) echo '[{"name":"v1.2.3","commit":{"sha":"`+commit+`"}}]' ;;
+esac
+`), 0o755))
+	outputPath := filepath.Join(dir, "github-output")
+	cmd := exec.Command("bash", "-c", compositeActionStepNamed(t,
+		".github/actions/install-fullsend-cli/action.yml", "Resolve SHA to release tag").Run)
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GH_TOKEN=token",
+		"SERVER_URL=https://github.com",
+		"WORKFLOW_REPOSITORY=example-org/fullsend",
+		"WORKFLOW_SHA=0123456789abcdef0123456789abcdef01234567",
+		"GITHUB_OUTPUT="+outputPath,
+	)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	got, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	assert.Equal(t, "tag=v1.2.3\n", string(got))
 }

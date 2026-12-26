@@ -237,8 +237,10 @@ runs:
         # Resolve a full commit SHA to its release tag (if any).
         # Dereference annotated tag objects first: job.workflow_sha may be
         # a tag object SHA; the /tags listing returns peeled commit SHAs.
+        # A commit SHA gets a 404 here, so use curl's own retry, which
+        # repeats only transient errors; retry_curl would sleep 20s first.
         if [[ "${VERSION}" =~ ^[0-9a-f]{40}$ ]]; then
-          commit_sha=$(retry_curl -fsSL \
+          commit_sha=$(curl -fsSL --retry 2 --retry-delay 5 --retry-connrefused \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             "${API_URL}/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
