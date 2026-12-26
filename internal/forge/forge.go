@@ -2226,3 +2226,14 @@ type GitLabExtensions interface {
 	// directly. parentType must be "issues" or "merge_requests".
 	UpdateNoteOnParent(ctx context.Context, owner, repo, parentType string, parentIID, noteID int, body string) error
 }
+
+// CommentFolder is an optional capability for forges that cannot minimize
+// a comment but render a collapsed section inside one. Callers type-assert
+// their Client to it and, when present, fold a comment by rewriting its
+// body instead of calling MinimizeComment.
+type CommentFolder interface {
+	// ReplaceCommentBody replaces the body of comment commentID on the
+	// issue or change proposal number, the one ListIssueComments lists it
+	// under.
+	ReplaceCommentBody(ctx context.Context, owner, repo string, number, commentID int, body string) error
+}

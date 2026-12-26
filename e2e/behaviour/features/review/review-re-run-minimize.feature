@@ -11,7 +11,7 @@
 # so it can only be written once the pull request exists, and a result
 # naming any other commit is discarded as stale-head.
 # @skip:gitlab because GitLab cannot minimize a comment: there, earlier
-# results stay visible.
+# results are edited to collapse their text, which these steps do not read.
 @skip:gitlab
 Feature: Re-running review folds the earlier results as outdated
 

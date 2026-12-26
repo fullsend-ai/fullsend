@@ -886,6 +886,32 @@ func TestDeleteIssueComment(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// ReplaceCommentBody knows the note's parent, so it must not scan for it.
+func TestReplaceCommentBody(t *testing.T) {
+	client, mux := setupTest(t)
+	ctx := context.Background()
+
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes/321", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		var body map[string]string
+		readJSONBody(t, r, &body)
+		assert.Equal(t, "folded", body["body"])
+		writeJSON(t, w, http.StatusOK, map[string]any{"id": 321, "body": "folded"})
+	})
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues/7/notes/322", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(t, w, http.StatusNotFound, map[string]string{"message": "404 Not Found"})
+	})
+	mux.HandleFunc("/api/v4/projects/myorg%2Fmyrepo/issues", func(http.ResponseWriter, *http.Request) {
+		t.Error("ReplaceCommentBody must not scan issues")
+	})
+
+	require.NoError(t, client.ReplaceCommentBody(ctx, "myorg", "myrepo", 7, 321, "folded"))
+
+	err := client.ReplaceCommentBody(ctx, "myorg", "myrepo", 7, 322, "folded")
+	require.ErrorIs(t, err, forge.ErrNotFound)
+	assert.ErrorContains(t, err, "note 322 on issues 7")
+}
+
 func TestMinimizeComment(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()

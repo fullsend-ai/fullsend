@@ -748,7 +748,9 @@ still expandable) for these agent result markers:
   "<!-- fullsend:triage-agent -->"
   "<!-- fullsend:prioritize-agent -->"
   "<!-- fullsend:risk-assessment -->"
-GitLab and Jira cannot minimize comments; other markers never do.
+GitLab cannot minimize comments, so there the earlier comments are
+edited to collapse their text. Jira comments stay as they are, and other
+markers never fold anything.
 
 With --only-if-exists, the comment is posted only when an earlier
 comment with this marker exists (written by the identity this

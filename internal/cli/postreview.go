@@ -105,8 +105,9 @@ the thread: nothing is edited in place and there are no collapsed
 new review comment is posted, the same user's earlier review comments
 are minimized as outdated, and stale formal reviews by the same user
 are minimized before submitting a new one. Stale-head and failure
-notices never minimize a review. Forges without comment minimization
-(GitLab) leave earlier comments visible.
+notices never minimize a review. GitLab cannot minimize comments, so
+there the earlier review comments are edited instead: their text moves
+into a collapsed section that links to the new review.
 
 The --result flag accepts a file path containing a JSON review result
 (with action, body, and optionally head_sha fields), or reads from
