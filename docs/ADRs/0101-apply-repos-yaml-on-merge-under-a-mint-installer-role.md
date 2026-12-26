@@ -24,6 +24,10 @@ Accepted
 the reusable apply workflow also verifies the calling workflow, and that the
 push changed `repos.yaml`, before it requests `installer`/`write`.*
 
+*Amended by [ADR 0185](0185-require-a-verified-cli-for-managed-apply.md):
+the managed apply workflow must use a CLI that is verified to come from the
+same immutable commit as the reusable workflow.*
+
 <!-- ADRs are point-in-time records, but not fully frozen after acceptance.
      Minor annotations are welcome: cross-references to related ADRs, short
      notes linking to newer decisions, or clarifying remarks. However, do not
