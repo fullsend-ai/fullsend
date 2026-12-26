@@ -589,6 +589,10 @@ The existing design principle is that [the repo is the coordinator](problems/age
   operating on a `NormalizedEvent` struct
   ([ADR 0061](ADRs/0061-harness-cel-dispatch.md), partially superseded by
   [ADR 0098](ADRs/0098-entity-first-harness-evaluation.md)).
+- Per-agent trigger modes (target state) let a repository control commands,
+  human events and bot events independently for built-in and custom agents.
+  Dispatch checks the mode alongside the agent's existing routing rules
+  ([ADR 0110](ADRs/0110-per-agent-trigger-modes.md)).
 - Automatic runs are serialized per harness, repository, and canonical entity. Later events do
   not cancel an active run. Each event still passes through authorization and
   CEL routing; the execution platform coalesces matching events into one
