@@ -221,10 +221,7 @@ func codeownersOwners(content, relPath string) []string {
 // from issue #6082: PR #6044 added blank-owner CODEOWNERS entries so
 // Renovate submodule digest bumps auto-merge, but .gitmodules does not
 // merely move commit pointers inside trusted repos — it maps submodule
-// names to fetch URLs. GitHub CODEOWNERS is last-match-wins, so a
-// blank-owner rule matching ".gitmodules" after the
-// wildcard rule removes the human-review gate for
-// submodule URL swaps.
+// names to fetch URLs.
 //
 // The effective owner list must equal exactly @fullsend-ai/maintainers,
 // not merely contain it: when code-owner review is required, an approval
@@ -233,8 +230,7 @@ func codeownersOwners(content, relPath string) []string {
 // nonexistent or under-privileged owner likewise assigns no code owner at
 // all, which a syntactic guard cannot detect locally (GitHub surfaces it
 // via the code-owners-errors API); exact-list matching at least flags it
-// on every edit. The sibling experiments entry is intentional and is not
-// asserted on here.
+// on every edit.
 func TestRepoCodeownersRetainsOwnerForGitmodules(t *testing.T) {
 	content, loc := repoCodeowners(t)
 
@@ -249,10 +245,6 @@ func TestRepoCodeownersRetainsOwnerForGitmodules(t *testing.T) {
 
 // TestRepoCodeownersReservesGovernanceFiles guards the files that
 // LADDER.md reserves for maintainers ("Files reserved for maintainers").
-// The CODEOWNERS wildcard also names @fullsend-ai/fullsend-writers, so
-// each reserved path needs its own later rule that resolves to exactly
-// @fullsend-ai/maintainers. Without that rule a writer's approval would
-// allow a change to the file.
 //
 // All three locations GitHub reads CODEOWNERS from are covered. GitHub
 // uses only the first file it finds (.github/, the root, then docs/),
