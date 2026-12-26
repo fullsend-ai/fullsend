@@ -4096,6 +4096,11 @@ func TestErrNotSupported_FileMethods(t *testing.T) {
 	client, _ := setupTest(t)
 	ctx := context.Background()
 
+	t.Run("ReadFirstRegularFile", func(t *testing.T) {
+		_, _, err := client.ReadFirstRegularFile(ctx, "org", "repo", []string{"CODEOWNERS"})
+		require.ErrorIs(t, err, forge.ErrNotSupported)
+	})
+
 	t.Run("UpdateFileIfMatch", func(t *testing.T) {
 		err := client.UpdateFileIfMatch(ctx, "org", "repo", "f", "m", []byte("x"), "")
 		require.ErrorIs(t, err, forge.ErrNotSupported)
@@ -6686,4 +6691,20 @@ func TestProjectLease(t *testing.T) {
 		})
 		require.NoError(t, client.ReleaseProjectLease(ctx, "myorg", "myrepo", "LEASE", "holder-a"))
 	})
+}
+
+func TestListBranchRulesets_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	rulesets, err := client.ListBranchRulesets(context.Background(), "myorg", "myrepo", "main")
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, rulesets)
+}
+
+func TestEligibleCodeOwners_NotSupported(t *testing.T) {
+	client, _ := setupTest(t)
+
+	eligible, err := client.EligibleCodeOwners(context.Background(), "myorg", "myrepo", []string{"@myorg/team"})
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+	require.Nil(t, eligible)
 }

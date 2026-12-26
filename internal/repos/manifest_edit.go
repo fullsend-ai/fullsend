@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -97,6 +98,7 @@ func carveOutGlobEntry(platforms []*PlatformConfig, name, glob string) (*RepoEnt
 				s := *entry.Signoff
 				explicit.Signoff = &s
 			}
+			explicit.CodeOwners = slices.Clone(entry.CodeOwners)
 			platform.Repos = append(platform.Repos, explicit)
 			return &platform.Repos[len(platform.Repos)-1], entry.Name, nil
 		}

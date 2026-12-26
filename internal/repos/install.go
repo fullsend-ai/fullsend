@@ -186,6 +186,11 @@ type InstallConfig struct {
 	// safety gate (repos outside the managed-configuration install/
 	// converge flow) leave this false so existing behavior is unchanged.
 	ManagedConfigAdoptionRequired bool
+
+	// CodeOwners, when non-empty, are named in a managed block of the
+	// repository's code owners file for repos.yaml, the managed workflow
+	// files and the code owners file (ADR 0101). GitHub and GitLab only.
+	CodeOwners []string
 }
 
 // InstallResult holds the outcome of a per-repo installation.
@@ -379,6 +384,16 @@ func Install(ctx context.Context, cfg InstallConfig,
 		// write if the project's push rule would reject their names.
 		if err := requireGitLabPushRuleAllowsPollStateBranches(ctx, client, cfg.Owner, cfg.Repo); err != nil {
 			return result, err
+		}
+	}
+
+	// Step 4c: Name the declared code owners for repos.yaml, the managed
+	// workflow files and the code owners file (ADR 0101), keeping the
+	// other lines of an existing code owners file.
+	if len(cfg.CodeOwners) > 0 {
+		files, _, err = withCodeOwnersFile(ctx, client, cfg, files)
+		if err != nil {
+			return result, fmt.Errorf("planning code owners: %w", err)
 		}
 	}
 

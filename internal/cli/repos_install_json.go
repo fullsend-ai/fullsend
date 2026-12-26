@@ -402,6 +402,20 @@ func (rep *installJSONReport) addForgejo(results []repos.ForgejoRepoResult) {
 	}
 }
 
+// noteSkippedForgejo records a Forgejo repository skipped out of scope for
+// manifest protection, before its installer runs, so --json reports it with
+// the refusal reason instead of omitting it.
+func (rep *installJSONReport) noteSkippedForgejo(target repos.ForgejoTarget, reason error) {
+	rep.Repos = append(rep.Repos, installJSONRepo{
+		Forge:    repos.ForgeForgejo,
+		Instance: target.Alias,
+		Owner:    target.Owner,
+		Name:     target.Repo,
+		Outcome:  installOutcomeSkipped,
+		Error:    installErrorText(reason),
+	})
+}
+
 // addInstallResults records the GitHub and GitLab repositories of a run.
 // results are the convergence results; failures are the result groups of
 // every stage that failed a repository (convergence, post-install,

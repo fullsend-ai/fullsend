@@ -101,6 +101,19 @@ func withoutRepos(selected []ResolvedRepo, exclude []string) []ResolvedRepo {
 	return kept
 }
 
+// SelectionSurvivesSkip reports whether at least one repository selected by
+// filter survives the skip set: the repositories a run refused, skipped or
+// excluded from convergence (owner/repo names, case-insensitive). The legacy
+// tracker migration uses it to leave repos.yaml unchanged when nothing that
+// could persist the conversion is left to run (#9075).
+func SelectionSurvivesSkip(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter, exclude []string) (bool, error) {
+	selected, err := selectManifestRepos(ctx, m, clients, filter)
+	if err != nil {
+		return false, err
+	}
+	return len(withoutRepos(selected, exclude)) > 0, nil
+}
+
 // AdoptionRequiredRepo is a selected repository whose only configuration
 // preflight problem is an existing .fullsend/config.yaml without the
 // ownership marker (ADR-0122). `repos install` skips it, reports it as a

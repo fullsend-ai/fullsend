@@ -394,6 +394,17 @@ func printStatusTable(cmd *cobra.Command, result *repos.StatusResult) {
 		}
 	}
 
+	// ADR 0101 privileged apply prerequisites: informational, adds no
+	// drift. Ruleset names come from the forge, so they are sanitized.
+	for _, s := range result.Repos {
+		p := s.ManifestProtection
+		if p == nil {
+			continue
+		}
+		fmt.Fprintf(out, "\n%s %s\n", s.Owner+"/"+s.Repo, repos.ManifestProtectionVerdict(p.Satisfied))
+		fmt.Fprintf(out, "  %s\n", scaffold.SanitizeDisplayText(p.Summary))
+	}
+
 	// Unrelated CI work in Fullsend pipelines (#9708): informational, adds
 	// no drift. Findings embed repository text, so each is sanitized.
 	for _, s := range result.Repos {
@@ -426,8 +437,16 @@ type reposInstallConfig struct {
 	direct              bool
 	force               bool
 	reactivateSchedules bool
-	gitlabToken         string
-	jsonOutput          bool
+	// requireManifestProtection refuses, before install's first write, a
+	// repository whose default branch no active ruleset protects with a
+	// required code owner review, at least one approving review and
+	// dismissal of stale approvals, or whose repos.yaml declares no
+	// code_owners (ADR 0101). The preflight runs after the GitLab
+	// trigger-account recovery (#8437), which still repairs an
+	// interrupted bootstrap first.
+	requireManifestProtection bool
+	gitlabToken               string
+	jsonOutput                bool
 
 	// changedFrom is the path of an older repos.yaml; install then selects
 	// only the repositories whose effective configuration differs from it
@@ -694,6 +713,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 	cmd.Flags().IntVar(&opts.concurrency, "concurrency", 4, "max parallel operations (1-32)")
 	cmd.Flags().BoolVar(&opts.direct, "direct", false, "push scaffold directly to default branch (skip PR)")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "allow scaffold ref downgrades")
+	cmd.Flags().BoolVar(&opts.requireManifestProtection, "require-manifest-protection", false, "refuse, before install's first write, a repository whose default branch rulesets the caller cannot bypass do not together protect with a required code owner review, at least one approving review, dismissal of stale approvals and approval of the most recent push, or whose default branch carries no current fullsend managed code owners entries; a repository out of scope for the check — one that declares no code_owners or lives on a forge without rulesets — is skipped with a report line instead of failing the run (ADR 0101 privileged apply; GitHub only; the GitLab trigger-account recovery of an interrupted bootstrap still runs first)")
 	cmd.Flags().BoolVar(&opts.reactivateSchedules, "reactivate-schedules", false, "reactivate required GitLab pipeline schedules that exist but are disabled (leave disabled by default so off-system polling setups are not silently reverted)")
 	cmd.Flags().StringVar(&opts.inferenceProject, "vertex-project", "", "GCP project ID written as FULLSEND_GCP_PROJECT_ID for Vertex AI inference; must match config.inference.project when repos.yaml or the preset declares one; never written to repos.yaml")
 	cmd.Flags().StringVar(&opts.inferenceWIFProvider, "vertex-wif-provider", "", "full WIF provider resource name (projects/{number}/locations/global/workloadIdentityPools/{pool}/providers/{id}) written as FULLSEND_GCP_WIF_PROVIDER instead of deriving per-repo providers; must match config.inference.wif_provider when declared; never written to repos.yaml")
@@ -917,11 +937,30 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		printer.StepDone(fmt.Sprintf("Converged %d Forgejo repos", len(results)))
 		return nil
 	}
+	// Manifest protection is decided for GitHub only (ADR 0101), so a
+	// Forgejo repository is out of scope for the check: with the flag set,
+	// the run reports each selected Forgejo repository as skipped before
+	// its installer, so no Forgejo write happens ahead of the preflight.
+	skipForgejoForManifestProtection := func() {
+		for _, target := range sel.Targets {
+			selector := target.Selector()
+			reason := fmt.Errorf("%w in %s: not checked: forgejo has no rulesets; privileged apply is decided for GitHub only (ADR 0101)",
+				repos.ErrManifestUnprotected, selector)
+			printer.StepFail(fmt.Sprintf("[%s] skipped: out of scope for manifest protection: %v", selector, reason))
+			if report != nil {
+				report.noteSkippedForgejo(target, reason)
+			}
+		}
+	}
 	if !sel.RunOthers {
 		// No github or gitlab repository is left to contain, so a held
 		// changed-selection failure stops the install before Forgejo writes.
 		if changedErr != nil {
 			return changedErr
+		}
+		if opts.requireManifestProtection {
+			skipForgejoForManifestProtection()
+			return nil
 		}
 		return installForgejo()
 	}
@@ -960,7 +999,14 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// leave an interrupted GitLab bootstrap's elevated access in place.
 	var forgejoErr error
 	if selectionMatchErr == nil && changedErr == nil {
-		forgejoErr = installForgejo()
+		if opts.requireManifestProtection {
+			// Out of scope for the check: report the Forgejo repositories
+			// as skipped instead of letting their installer write ahead
+			// of the preflight.
+			skipForgejoForManifestProtection()
+		} else {
+			forgejoErr = installForgejo()
+		}
 	}
 
 	// Containment-only recovery of an interrupted GitLab trigger-account
@@ -1072,6 +1118,64 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 		}
 	}
 
+	// ADR 0101: with --require-manifest-protection, refuse every selected
+	// repository the manifest protection check covers, before install
+	// plans any manifest edit or writes to the forge. The preflight runs
+	// after the trigger-account recovery above, which still repairs an
+	// interrupted GitLab bootstrap first (#8437), and before every later
+	// preflight, the manifest write-back and the GitLab schedule repair,
+	// so a refused repository sees no write at all. A refused repository is
+	// skipped and reported as failed, like adoption, so the other repos
+	// still converge. A repository the check does not cover — a forge
+	// without rulesets, or an entry that declares no code_owners — is
+	// skipped and reported without failing the run.
+	protectionRefused := make(map[string]bool)
+	if opts.requireManifestProtection {
+		refused, outOfScope, err := repos.PreflightManifestProtection(ctx, manifest, preflightClients, opts.repoFilter)
+		if err != nil {
+			return fmt.Errorf("manifest protection preflight: %w", err)
+		}
+		alreadySkipped := make(map[string]bool, len(adoptionSkip)+len(containFailed))
+		for _, n := range adoptionSkip {
+			alreadySkipped[n] = true
+		}
+		for n := range containFailed {
+			alreadySkipped[n] = true
+		}
+		for _, r := range refused {
+			name := r.Owner + "/" + r.Repo
+			printer.StepFail(fmt.Sprintf("[%s] skipped: %v", name, r.Error))
+			protectionRefused[name] = true
+			if alreadySkipped[name] {
+				// Already excluded and counted as failed by an earlier
+				// stage.
+				continue
+			}
+			adoptionSkip = append(adoptionSkip, name)
+			skippedRepos = append(skippedRepos, r)
+			if report != nil {
+				// The refusal fails the run, so --json reports the
+				// repository with a failed outcome instead of dropping
+				// it while the text summary still counts it.
+				report.noteFailed(r)
+			}
+		}
+		for _, r := range outOfScope {
+			name := r.Owner + "/" + r.Repo
+			printer.StepFail(fmt.Sprintf("[%s] skipped: out of scope for manifest protection: %v", name, r.Error))
+			protectionRefused[name] = true
+			if alreadySkipped[name] {
+				// Already excluded and counted as failed by an earlier
+				// stage.
+				continue
+			}
+			adoptionSkip = append(adoptionSkip, name)
+			if report != nil {
+				report.noteSkipped(r)
+			}
+		}
+	}
+
 	// The token-scope check only reads, so it runs before install plans any
 	// manifest edit: a failure leaves repos.yaml unchanged instead of
 	// recording a trace key whose seed is never written (ADR 0154). The
@@ -1175,10 +1279,24 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// written.
 	if migrations := manifest.LegacyTrackingMigrations(); len(migrations) > 0 {
 		writable := opts.manifest != "" && !repos.ManifestReadOnly(manifest, opts.manifest)
-		if writable {
+		persist := writable
+		if persist {
+			// The conversion rewrites repos.yaml; a run that refuses or
+			// skips every selected repository must leave the manifest
+			// byte-identical, so convert only when a selected repository
+			// survives the skip set.
+			survivors, err := repos.SelectionSurvivesSkip(ctx, manifest, preflightClients, opts.repoFilter, skipped)
+			if err != nil {
+				return fmt.Errorf("selecting repositories for the legacy tracker migration: %w", err)
+			}
+			persist = survivors
+		}
+		if persist {
 			manifestChanged = true
 		}
-		deferOutput(func() { reportLegacyTrackingMigrations(printer, opts.manifest, migrations, writable, opts.dryRun) })
+		deferOutput(func() {
+			reportLegacyTrackingMigrations(printer, opts.manifest, migrations, writable, persist, opts.dryRun)
+		})
 	}
 
 	// Compare the proposed layered configuration (manifest edits and declared
@@ -1353,29 +1471,30 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	defer vendoredWorkflowCleanup()
 
 	convergeCfg := repos.ConvergeConfig{
-		Manifest:                manifest,
-		DryRun:                  opts.dryRun,
-		RepoFilter:              opts.repoFilter,
-		ExcludeRepos:            append(containFailedKeys(containFailedRepos), skipped...),
-		MaxConcurrency:          opts.concurrency,
-		UpstreamRef:             upstreamRef,
-		UpstreamTag:             upstreamTag,
-		Direct:                  opts.direct,
-		Force:                   opts.force,
-		ReactivateSchedules:     opts.reactivateSchedules,
-		InferenceProject:        opts.inferenceProject,
-		InferenceProjectNumber:  opts.inferenceProjectNumber,
-		WIFProvider:             opts.inferenceWIFProvider,
-		ResolveProjectNumber:    resolveProjectNumber,
-		OpenAIAPIKey:            opts.openAIAPIKey,
-		JiraToken:               opts.jiraToken,
-		JiraEmail:               opts.jiraEmail,
-		JiraClientID:            opts.jiraClientID,
-		JiraClientSecret:        opts.jiraClientSecret,
-		TraceKeyPlans:           traceKeyPlans,
-		ReviewAppClientID:       reviewAppClientID,
-		ReviewAppClientIDAppSet: reviewAppSet,
-		ReadVendoredWorkflow:    readVendoredWorkflow,
+		Manifest:                  manifest,
+		DryRun:                    opts.dryRun,
+		RepoFilter:                opts.repoFilter,
+		ExcludeRepos:              append(containFailedKeys(containFailedRepos), skipped...),
+		MaxConcurrency:            opts.concurrency,
+		UpstreamRef:               upstreamRef,
+		UpstreamTag:               upstreamTag,
+		Direct:                    opts.direct,
+		Force:                     opts.force,
+		ReactivateSchedules:       opts.reactivateSchedules,
+		RequireManifestProtection: opts.requireManifestProtection,
+		InferenceProject:          opts.inferenceProject,
+		InferenceProjectNumber:    opts.inferenceProjectNumber,
+		WIFProvider:               opts.inferenceWIFProvider,
+		ResolveProjectNumber:      resolveProjectNumber,
+		OpenAIAPIKey:              opts.openAIAPIKey,
+		JiraToken:                 opts.jiraToken,
+		JiraEmail:                 opts.jiraEmail,
+		JiraClientID:              opts.jiraClientID,
+		JiraClientSecret:          opts.jiraClientSecret,
+		TraceKeyPlans:             traceKeyPlans,
+		ReviewAppClientID:         reviewAppClientID,
+		ReviewAppClientIDAppSet:   reviewAppSet,
+		ReadVendoredWorkflow:      readVendoredWorkflow,
 	}
 
 	progressFn := func(repo, phase, msg string) {
@@ -1393,12 +1512,16 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// cannot edit it as the installer (#8508). It runs only here, after the
 	// repository selection and every configuration preflight succeeded, so an
 	// install that fails those checks leaves live schedules untouched. A repo
-	// whose containment failed is skipped. A failure here is only reported; a
-	// schedule left carrying variables fails the convergence or override-role
-	// check that rejects it.
+	// whose containment failed is skipped, and so is a repo the
+	// manifest-protection preflight refused. A failure here is only
+	// reported; a schedule left carrying variables fails the convergence or
+	// override-role check that rejects it.
 	for _, gr := range gitlabRepos {
 		key := gr.Owner + "/" + gr.Repo
 		if _, failed := containFailed[key]; failed {
+			continue
+		}
+		if protectionRefused[key] {
 			continue
 		}
 		fc, fcErr := clients.ConfigFor(repos.ForgeGitLab)
@@ -1833,7 +1956,10 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 // legacy tracker/create_issues keys were converted to the tracker mapping
 // (#9075). writable reports whether install persists the converted manifest;
 // otherwise the operator is asked to apply the same edits to its source.
-func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, migrations []repos.LegacyTrackingMigration, writable, dryRun bool) {
+// persist narrows writable further: a run that refuses or skips every
+// selected repository leaves the manifest unchanged, and the conversion
+// persists with the next run that reaches a repository.
+func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, migrations []repos.LegacyTrackingMigration, writable, persist, dryRun bool) {
 	var b strings.Builder
 	for _, mig := range migrations {
 		fmt.Fprintf(&b, "\n  %s: %s", mig.Path, mig.Result)
@@ -1842,6 +1968,10 @@ func reportLegacyTrackingMigrations(printer *ui.Printer, manifestPath string, mi
 	case !writable:
 		printer.StepWarn(fmt.Sprintf("Manifest %s uses the legacy tracker/create_issues configuration and cannot be written; "+
 			"this run uses the converted values. Replace them in the manifest source with:%s", manifestPath, b.String()))
+	case !persist:
+		printer.StepWarn(fmt.Sprintf("Manifest %s uses the legacy tracker/create_issues configuration, and this run refuses or "+
+			"skips every selected repository, so it leaves the manifest unchanged. The conversion persists with the next run "+
+			"that reaches a repository:%s", manifestPath, b.String()))
 	case dryRun:
 		printer.StepInfo("Would convert the legacy tracker/create_issues configuration in " + manifestPath + " to the tracker mapping:" + b.String())
 	default:

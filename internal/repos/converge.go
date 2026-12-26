@@ -44,6 +44,17 @@ type ConvergeConfig struct {
 	// Force allows downgrades when upgrading refs.
 	Force bool
 
+	// RequireManifestProtection refuses, before convergence writes, a
+	// GitHub repository whose default branch no active ruleset protects
+	// with a required code owner review, at least one approving review and
+	// dismissal of stale approvals, or whose manifest declares no
+	// code_owners (ADR 0101). repos install also runs the same check as a
+	// preflight before its first write, making this per-repository check
+	// defense in depth; the recovery of an interrupted GitLab
+	// trigger-account bootstrap still runs before both (#8437). The
+	// privileged apply workflow sets it.
+	RequireManifestProtection bool
+
 	// ReactivateSchedules opts in to reactivating a required GitLab
 	// pipeline schedule (fullsend slash poll / fullsend event poll) that
 	// exists but is disabled. Defaults to false: operators running
@@ -162,6 +173,11 @@ type ConvergeResult struct {
 	Owner   string
 	Repo    string
 	Actions []ComponentAction
+
+	// ManifestProtection is the ADR 0101 ruleset check, when it ran: for a
+	// GitHub repository that declares code_owners or when
+	// RequireManifestProtection is set.
+	ManifestProtection *ManifestProtection
 
 	// Installed is true when the repo was not previously installed and
 	// received a full install.
@@ -1743,6 +1759,17 @@ func convergeRepo(ctx context.Context,
 		return cr
 	}
 	d.staleVendored = staleVendored
+	// ADR 0101: report the ruleset that protects repos.yaml, and refuse
+	// before any write when privileged apply requires it.
+	if prot := convergeManifestProtection(ctx, resolved, cfg, progress); prot != nil {
+		cr.ManifestProtection = prot
+		if cfg.RequireManifestProtection {
+			if err := RequireManifestProtection(repoFullName, *prot); err != nil {
+				cr.Error = err
+				return cr
+			}
+		}
+	}
 	// Treat the repo as new until the workflow file is on the default
 	// branch. Variables and secrets are written before the scaffold
 	// commit (see Install), so anyComponentPresent is true while an
@@ -1896,6 +1923,7 @@ func convergeRepo(ctx context.Context,
 			Preset:         d.preset,
 			ManagedConfig:  d.managedConfig,
 			ExistingConfig: existingUnmanagedConfig,
+			CodeOwners:     resolved.CodeOwners,
 		}
 		if d.openAISupplied {
 			installCfg.OpenAIAPIKey = cfg.OpenAIAPIKey
@@ -1928,6 +1956,15 @@ func convergeRepo(ctx context.Context,
 			}
 			staleVendoredPlanned = plan
 			_, staleVendoredActions = applyStaleVendoredPlan(installFiles, plan, cfg.DryRun, repoFullName, progress)
+		}
+
+		// Code owners planning reads and parses any existing code owners
+		// file. Run it before the first write, so a file install cannot
+		// update stops the repository with nothing written.
+		if err := preflightCodeOwners(ctx, resolved); err != nil {
+			cr.Actions = append(cr.Actions, codeOwnersErrorAction(err))
+			cr.Error = fmt.Errorf("convergence errors: %s", codeOwnersErrorAction(err).Detail)
+			return cr
 		}
 
 		// The trace signing key is written before Install, so the seed never
@@ -1994,6 +2031,12 @@ func convergeRepo(ctx context.Context,
 					Action:    "add",
 					Detail:    "would write managed configuration as " + preset.OverlayPath,
 				})
+			}
+			_, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, true, progress)
+			cr.Actions = append(cr.Actions, ownersActions...)
+			if ownersErr != nil {
+				cr.Error = ownersErr
+				return cr
 			}
 			progress(repoFullName, "dry-run", "Would install (new)")
 			return cr
@@ -4209,6 +4252,15 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 		allScaffoldFiles, staleActions = applyStaleVendoredPlan(allScaffoldFiles, plan, cfg.DryRun, resolved.Owner+"/"+resolved.Repo, progress)
 		actions = append(actions, staleActions...)
 	}
+
+	// 2d-vi: Code owners (ADR 0101) — rewrite the managed block of the
+	// code owners file when repos.yaml declares code_owners.
+	ownersFiles, ownersActions, ownersErr := convergeCodeOwnersFile(ctx, resolved, cfg.DryRun, progress)
+	actions = append(actions, ownersActions...)
+	if ownersErr != nil {
+		return allScaffoldFiles, actions, ownersErr
+	}
+	allScaffoldFiles = append(allScaffoldFiles, ownersFiles...)
 	return allScaffoldFiles, actions, nil
 }
 
@@ -4217,10 +4269,19 @@ func collectConvergeScaffoldFiles(ctx context.Context, d convergeDiscovery, cfg 
 // any credential can change: vendored WIF preflight must establish usable
 // delivery, and stale vendored asset cleanup must complete its caller reads,
 // rendering and planning so a failure there leaves variables and secrets
-// untouched. The one plan is then reused for the scaffold commit.
+// untouched. The one plan is then reused for the scaffold commit. Code
+// owners planning always runs before credentials, for the same reason.
 func convergeEstablishedPhases(ctx context.Context, d convergeDiscovery, wifProvider string, cfg ConvergeConfig, refResolver *RefResolver, progress ProgressFunc, vendoredWIFSource bool) ([]forge.TreeFile, []ComponentAction, []ComponentAction, error) {
 	var orderedActions []ComponentAction
 	resolved := d.resolved
+	// Code owners planning reads and parses the live code owners file. Run
+	// it before any credential changes, so a file install cannot update
+	// stops the repository with variables and secrets untouched. The
+	// scaffold phase plans it again and uses that result.
+	if err := preflightCodeOwners(ctx, resolved); err != nil {
+		actions := []ComponentAction{codeOwnersErrorAction(err)}
+		return nil, actions, actions, fmt.Errorf("convergence errors: %s", actions[0].Detail)
+	}
 	planFirst := vendoredWIFSource || (d.staleVendored != nil && len(d.staleVendored.Paths) > 0)
 	if !planFirst {
 		actions, err := convergeRepoCredentials(ctx, d, wifProvider, cfg, progress)

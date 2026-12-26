@@ -50,6 +50,8 @@ func NewFakeClient() *FakeClient {
 		Refs:                     make(map[string]string),
 		ProtectedBranches:        make(map[string]bool),
 		ProtectedBranchRules:     make(map[string]*ProtectedBranchRule),
+		BranchRulesets:           make(map[string][]BranchRuleset),
+		CodeOwnersIneligible:     make(map[string]bool),
 		ProtectedTags:            make(map[string]bool),
 		PipelineSchedules:        make(map[string][]PipelineSchedule),
 		ForceReachableCommits:    make(map[string]int),
@@ -291,6 +293,12 @@ type FakeClient struct {
 	CollaboratorPermissionDetails map[string]GitHubCollaboratorPermissionDetail
 	// CollaboratorPermissionErrors maps "owner/repo/username" → injected errors.
 	CollaboratorPermissionErrors map[string]error
+	// CodeOwnersIneligible names declared code owners EligibleCodeOwners
+	// treats as ineligible to approve a required code owner review. Owners
+	// absent from the map are eligible when their shape qualifies: a user
+	// handle matches, while a team handle (not verified yet, #10719) or
+	// an email address never does, mirroring the GitHub client.
+	CodeOwnersIneligible map[string]bool
 	// PullRequestAuthContexts maps "owner/repo/number" → authorization context.
 	PullRequestAuthContexts map[string]PullRequestAuthorizationContext
 	// IssueLabelEvents maps "owner/repo/number" → labeled timeline events.
@@ -322,6 +330,10 @@ type FakeClient struct {
 
 	// Protected branches for IsProtectedBranch.
 	ProtectedBranches map[string]bool // key: "owner/repo/branch"
+
+	// BranchRulesets lists the rulesets ListBranchRulesets returns.
+	// Key: "owner/repo/branch".
+	BranchRulesets map[string][]BranchRuleset
 
 	// ProtectedBranchRules stores push/merge access for GetProtectedBranch.
 	// Key: "owner/repo/branch". When a key is present, the branch is
@@ -849,6 +861,28 @@ func (f *FakeClient) GetFileContent(_ context.Context, owner, repo, path string)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	return f.getFileContent(owner, repo, path)
+}
+
+func (f *FakeClient) ReadFirstRegularFile(_ context.Context, owner, repo string, paths []string) (string, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.err("ReadFirstRegularFile"); err != nil {
+		return "", nil, err
+	}
+	for _, p := range paths {
+		data, err := f.getFileContent(owner, repo, p)
+		if err == nil {
+			return p, data, nil
+		}
+		if !IsNotFound(err) {
+			return "", nil, fmt.Errorf("reading %s: %w", p, err)
+		}
+	}
+	return "", nil, nil
+}
+
+func (f *FakeClient) getFileContent(owner, repo, path string) ([]byte, error) {
 	key := owner + "/" + repo + "/" + path
 	if f.GetFileContentErrors != nil {
 		if e, ok := f.GetFileContentErrors[key]; ok {
@@ -2956,6 +2990,58 @@ func (f *FakeClient) DeleteOrgVariable(_ context.Context, org, name string) erro
 	f.DeletedOrgVariables = append(f.DeletedOrgVariables, org+"/"+name)
 	delete(f.OrgVariables, org+"/"+name)
 	return nil
+}
+
+// ListBranchRulesets returns copies of the rulesets stored for the branch.
+func (f *FakeClient) ListBranchRulesets(_ context.Context, owner, repo, branch string) ([]BranchRuleset, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("ListBranchRulesets"); e != nil {
+		return nil, e
+	}
+
+	stored := f.BranchRulesets[owner+"/"+repo+"/"+branch]
+	out := make([]BranchRuleset, len(stored))
+	for i, rs := range stored {
+		out[i] = rs
+		if rs.PullRequest != nil {
+			pr := *rs.PullRequest
+			out[i].PullRequest = &pr
+		}
+	}
+	return out, nil
+}
+
+// EligibleCodeOwners filters owners to those the fake treats as eligible
+// to approve a required code owner review, mirroring the GitHub client:
+// a user handle is eligible unless CodeOwnersIneligible names it, a team
+// handle (not verified yet, #10719) or an email address never is.
+func (f *FakeClient) EligibleCodeOwners(_ context.Context, _, _ string, owners []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("EligibleCodeOwners"); e != nil {
+		return nil, e
+	}
+
+	eligible := make([]string, 0, len(owners))
+	for _, o := range owners {
+		if f.codeOwnerEligible(o) {
+			eligible = append(eligible, o)
+		}
+	}
+	return eligible, nil
+}
+
+// codeOwnerEligible reports whether o counts as an eligible code owner
+// under the fake's rules. An empty CodeOwnersIneligible map leaves every
+// well-shaped owner eligible, so satisfied-path fixtures keep passing.
+func (f *FakeClient) codeOwnerEligible(o string) bool {
+	if !strings.HasPrefix(o, "@") {
+		return false
+	}
+	return !strings.Contains(o, "/") && !f.CodeOwnersIneligible[o]
 }
 
 func (f *FakeClient) IsProtectedBranch(_ context.Context, owner, repo, branch string) (bool, error) {
