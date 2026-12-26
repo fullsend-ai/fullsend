@@ -35,7 +35,7 @@ func checkGitLabJiraOAuthSupport(ctx context.Context, d convergeDiscovery, cfg C
 		{"internal/scaffold/fullsend-repo-gitlab/" + gitlabDispatcherJobScriptPath, gitlabDispatcherJobScriptPath, true},
 	}
 	for _, sc := range scripts {
-		content, err := refResolver.client.GetFileContentAtRef(ctx, shimOwner, shimRepo, sc.repoPath, target.manifestRef)
+		content, err := refResolver.GetFileContentAtRef(ctx, shimOwner, shimRepo, sc.repoPath, target.manifestRef)
 		if err != nil {
 			if sc.optional && forge.IsNotFound(err) {
 				continue

@@ -947,10 +947,14 @@ func Converge(ctx context.Context, cfg ConvergeConfig,
 	}
 
 	// Create a ref resolver for SHA resolution and ancestry checks.
-	var refResolver *RefResolver
+	// The resolver is anonymous when there is no GitHub client, so a
+	// GitLab-only install still reads a public workflow repository
+	// (#10512).
+	var authenticatedResolver *RefResolver
 	if ghFC, ghErr := clients.ConfigFor(ForgeGitHub); ghErr == nil {
-		refResolver = NewRefResolver(ghFC.Client)
+		authenticatedResolver = NewRefResolver(ghFC.Client)
 	}
+	refResolver := upstreamRefResolver(clients, authenticatedResolver)
 
 	// Phase 1: parallel discovery — probe all repos.
 
@@ -3417,7 +3421,7 @@ func convergeRefFiles(ctx context.Context,
 			gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), templateRef, templateTag,
 		)
 		if resolver != nil && !resolved.Vendor && isExplicitPin {
-			remote, remoteErr := FetchRemoteScaffold(ctx, resolver.client, targetRef, newRef, ForgeGitLab,
+			remote, remoteErr := resolver.fetchScaffold(ctx, targetRef, newRef, ForgeGitLab,
 				gitlabAgentRunnerTags(cfg.Manifest), gitlabControlRunnerTags(cfg.Manifest), gitlabControlRunnerVariables(cfg.Manifest), false)
 			if remoteErr != nil {
 				return nil, []ComponentAction{{Component: "ref", Action: "error",
