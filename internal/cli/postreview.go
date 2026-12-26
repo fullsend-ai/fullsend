@@ -191,7 +191,16 @@ GITLAB_TOKEN for GitLab and GH_TOKEN / GITHUB_TOKEN for GitHub.`,
 				return postFailureNotice(cmd.Context(), client, owner, repoName, pr, parsed, cfg, printer)
 			}
 
-			return postReviewContent(cmd.Context(), client, owner, repoName, pr, parsed, cfg, dryRun, printer)
+			submitted, err := postReviewContent(cmd.Context(), client, owner, repoName, pr, parsed, cfg, dryRun, printer)
+			if err != nil {
+				return err
+			}
+			if !dryRun && submitted && (forgeName == repos.ForgeGitHub || forgeName == "") {
+				if err := recordReviewReceipt(os.Getenv(reviewReceiptEnv), repo, pr, raw, parsed); err != nil {
+					printer.StepWarn("Could not confirm the review verdict: " + err.Error())
+				}
+			}
+			return nil
 		},
 	}
 
@@ -375,8 +384,10 @@ This PR was NOT reviewed. Do not count this as an approval.`, reason)
 // postReviewContent posts the review comment, then attempts a
 // formal PR/MR review. Once the review comment is on the PR, formal
 // review submission is best-effort: a forge API failure must not turn
-// a posted verdict into a workflow Failure (#3548).
-func postReviewContent(ctx context.Context, client forge.Client, owner, repo string, pr int, parsed ReviewResult, cfg sticky.Config, dryRun bool, printer *ui.Printer) error {
+// a posted verdict into a workflow Failure (#3548). The boolean reports
+// whether submission succeeded for the separate commit status. A comment
+// with no inline findings needs no native review.
+func postReviewContent(ctx context.Context, client forge.Client, owner, repo string, pr int, parsed ReviewResult, cfg sticky.Config, dryRun bool, printer *ui.Printer) (bool, error) {
 	cfg.TrustedLeadingLine = reviewProjectionMarkerRe
 	cfg.MaxTrustedLeadingLines = 1
 	// A new review replaces the earlier ones, request-changes included, so
@@ -407,7 +418,7 @@ func postReviewContent(ctx context.Context, client forge.Client, owner, repo str
 	}
 	commentURL, commentID, err := sticky.PostComment(ctx, client, owner, repo, pr, parsed.Body, cfg, printer)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	formalReviewErr := submitFormalReviewWithDiffs(ctx, client, owner, repo, pr, parsed.Action, parsed.HeadSHA, commentURL, parsed.Findings, dryRun, printer, diffListing)
@@ -431,7 +442,7 @@ func postReviewContent(ctx context.Context, client forge.Client, owner, repo str
 		}
 	}
 
-	return postApprovedFollowUpIssues(ctx, owner, repo, pr, parsed, printer)
+	return formalReviewErr == nil, postApprovedFollowUpIssues(ctx, owner, repo, pr, parsed, printer)
 }
 
 // pullRequestDiffHash returns a stable identity for the current effective PR

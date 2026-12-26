@@ -254,7 +254,8 @@ func TestPostReviewContent_FormalReviewFailureDoesNotFailCommand(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	submitted, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	assert.False(t, submitted, "a failed formal approval must not produce a successful gate")
 	require.NoError(t, err, "sticky comment success must not fail the command when formal review fails")
 
 	comments := fc.IssueComments["o/r/1"]
@@ -275,7 +276,7 @@ func TestPostReviewContent_RequestChangesFormalReviewFailureDoesNotFailCommand(t
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Please fix these issues", Action: "request-changes"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -294,7 +295,7 @@ func TestPostReviewContent_StickyFailureStillFails(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating comment")
 	assert.Empty(t, fc.CreatedReviews)
@@ -309,7 +310,7 @@ func TestPostReviewContent_SuccessSubmitsFormalReview(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -335,7 +336,7 @@ func TestPostReviewContent_MinimizesEarlierReviewComments(t *testing.T) {
 		},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good now", Action: "comment"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
@@ -526,7 +527,7 @@ func TestPostReviewContent_IncludesDiffHashMarker(t *testing.T) {
 	cfg := sticky.Config{Marker: reviewMarker}
 	parsed := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
 	require.NoError(t, err)
 	// An approve run leaves exactly one review-agent comment: the review
 	// body is posted once, and the deduplication markers are added to
@@ -566,7 +567,7 @@ Earlier review
 		}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
@@ -593,14 +594,16 @@ func TestPostReviewContent_PublishesDiffHashOnlyAfterApproval(t *testing.T) {
 	}
 
 	requestChanges := ReviewResult{Body: "Needs changes", Action: "request-changes", HeadSHA: "abc123def456"}
-	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, requestChanges, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard)))
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, requestChanges, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	require.NoError(t, err)
 	for _, comment := range fc.IssueComments["o/r/1"] {
 		assert.NotContains(t, comment.Body, "fullsend:review-diff-hash:")
 	}
 
 	fc.Errors["CreatePullRequestReview"] = fmt.Errorf("approval API error")
 	approval := ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"}
-	require.NoError(t, postReviewContent(context.Background(), fc, "o", "r", 1, approval, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard)))
+	_, err = postReviewContent(context.Background(), fc, "o", "r", 1, approval, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	require.NoError(t, err)
 	for _, comment := range fc.IssueComments["o/r/1"] {
 		assert.NotContains(t, comment.Body, "fullsend:review-diff-hash:")
 	}
@@ -616,7 +619,7 @@ func TestPostReviewContent_PreservesGeneratedHashAndProjectionMarkers(t *testing
 	projection := "<!-- fullsend:review-findings-v2:eyJmaW5kaW5ncyI6W119 -->"
 	parsed := ReviewResult{Body: projection + "\n\nLooks good", Action: "approve", HeadSHA: "0123456789abcdef0123456789abcdef01234567"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	// One comment: the marker on the first line, then the generated hash,
 	// the reviewed head and the projection marker live and unescaped (the
@@ -637,7 +640,7 @@ func TestPostReviewContent_DoesNotTrustAgentHashWhenHashUnavailable(t *testing.T
 	forged := "<!-- fullsend:review-diff-hash:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->"
 	parsed := ReviewResult{Body: forged + "\nLooks good", Action: "approve"}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
 	assert.Contains(t, fc.IssueComments["o/r/1"][0].Body, "&lt;!-- fullsend:review-diff-hash:")
 }
@@ -649,7 +652,7 @@ func TestPostReviewContent_DoesNotPublishHashWithoutReviewedHead(t *testing.T) {
 		"o/r/1": {{Path: "README.md", Patch: "@@ -1 +1 @@\n-old\n+new"}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
@@ -664,7 +667,7 @@ func TestPostReviewContent_DoesNotPublishHashWhenHeadChanges(t *testing.T) {
 		"o/r/1": {{Path: "README.md", Patch: "@@ -1 +1 @@\n-old\n+new"}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "reviewed-head"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
@@ -680,7 +683,7 @@ func TestPostReviewContent_DoesNotPublishHashWhenHeadLookupFails(t *testing.T) {
 		"o/r/1": {{Path: "README.md", Patch: "@@ -1 +1 @@\n-old\n+new"}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "reviewed-head"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(io.Discard))
 	require.NoError(t, err)
@@ -697,7 +700,7 @@ func TestPostReviewContent_HashPublicationFailureIsBestEffort(t *testing.T) {
 	fc.Errors["UpdateIssueComment"] = fmt.Errorf("hash marker update failed")
 
 	var buf bytes.Buffer
-	err := postReviewContent(context.Background(), fc, "o", "r", 1,
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1,
 		ReviewResult{Body: "Looks good", Action: "approve", HeadSHA: "abc123def456"},
 		sticky.Config{Marker: reviewMarker}, false, ui.New(&buf))
 	require.NoError(t, err)
@@ -737,7 +740,7 @@ func TestPostReviewContent_FallbackFailureDoesNotFailCommand(t *testing.T) {
 		}},
 	}
 
-	err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
+	_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, printer)
 	require.NoError(t, err)
 
 	comments := fc.IssueComments["o/r/1"]
@@ -2625,7 +2628,7 @@ func TestPostReviewContent_KeepsLeadingProjectionMarkerLive(t *testing.T) {
 			cfg := sticky.Config{Marker: reviewMarker}
 			parsed := ReviewResult{Body: tt.body, Action: "comment"}
 
-			err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, ui.New(io.Discard))
+			_, err := postReviewContent(context.Background(), fc, "o", "r", 1, parsed, cfg, false, ui.New(io.Discard))
 			require.NoError(t, err)
 
 			comments := fc.IssueComments["o/r/1"]

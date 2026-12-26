@@ -411,6 +411,10 @@ status=0
 (
   cd "$ROOT"
   unset GITHUB_TOKEN GITHUB_ACTIONS
+  # Only the emulator uses direct PR triggers. Exercise the real relay on GitHub.
+  python3 "$ROOT/e2e/behaviour/github-emulator/pr-overlay.py" \
+    "$ROOT/internal/scaffold/fullsend-repo/templates" "$STATE"
+  export GOFLAGS="${GOFLAGS:-} -overlay=$STATE/pr-overlay.json"
   export ENVIRONMENT=github-emulator BEHAVIOUR_GITHUB_URL="$EMU" GH_TOKEN="$E2E_TOKEN" \
     FULLSEND_MINT_URL="$MINT" BEHAVIOUR_APP_SET="$APP_SET" BEHAVIOUR_CAPABILITIES="$CAPABILITIES" \
     BEHAVIOUR_POOL_SIZE="${BEHAVIOUR_POOL_SIZE:-1}" \

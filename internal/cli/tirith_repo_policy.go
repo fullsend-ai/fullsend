@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/runtime"
+	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
 // tirithRepoPolicyPath is where a repository keeps the tirith policy that
@@ -52,9 +53,30 @@ func tirithPolicySourceFromEnv(getenv func(string) string) tirithPolicySource {
 	if strings.TrimSpace(getenv("FULLSEND_NOTE_TARGET")) == "merge_requests" {
 		src.requestRun = true
 	}
+	if base := getenv("FULLSEND_RELAY_BASE_SHA"); base != "" && getenv("GITHUB_EVENT_NAME") == "workflow_run" {
+		return tirithPolicySource{requestRun: true, baseSHA: base}
+	}
 	if base := prBaseSHAFromEventPath(getenv("GITHUB_EVENT_PATH")); base != "" {
 		src.requestRun = true
 		src.baseSHA = base
+	} else if getenv("GITHUB_EVENT_NAME") == "workflow_run" {
+		// Older callers lack the explicit verified input. Use only the
+		// matching PR association on GitHub's managed workflow envelope.
+		n, err := strconv.Atoi(getenv("PR_NUMBER"))
+		if err == nil && n > 0 {
+			data, err := os.ReadFile(getenv("GITHUB_EVENT_PATH"))
+			var event struct {
+				Run prRelayRun `json:"workflow_run"`
+			}
+			if err == nil && json.Unmarshal(data, &event) == nil && event.Run.Path == scaffold.ForkPRStubPath &&
+				(event.Run.Event == "pull_request" || event.Run.Event == "pull_request_review") {
+				for _, p := range event.Run.PullRequests {
+					if p.Number == n && hexSHARe.MatchString(p.Base.SHA) {
+						return tirithPolicySource{requestRun: true, baseSHA: p.Base.SHA}
+					}
+				}
+			}
+		}
 	}
 	return src
 }
@@ -179,7 +201,16 @@ func attachTirithRepoPolicy(ctx context.Context, boot runtime.BootstrapInput, re
 	if !ok || repoDir == "" {
 		return "", nil
 	}
-	policy, note, err := trustedTirithRepoPolicy(ctx, repoDir, tirithPolicySourceFromEnv(getenv))
+	src := tirithPolicySourceFromEnv(getenv)
+	if getenv("GITHUB_EVENT_NAME") == "workflow_run" && getenv("FULLSEND_RELAY_BASE_SHA") != "" {
+		// The shallow target checkout may contain only the default branch
+		// or PR head. The caller workspace was pinned to the verified base.
+		repoDir = getenv("GITHUB_WORKSPACE")
+		if repoDir == "" || !hexSHARe.MatchString(src.baseSHA) || !gitCommitExists(ctx, repoDir, src.baseSHA) {
+			return "", fmt.Errorf("verified PR base unavailable for repository policy")
+		}
+	}
+	policy, note, err := trustedTirithRepoPolicy(ctx, repoDir, src)
 	if err != nil {
 		return "", err
 	}

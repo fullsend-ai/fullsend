@@ -572,6 +572,76 @@ gate during migration. It is deprecated: `fullsend lint` warns and names the
 top-level replacement. See the
 [harness reference](../reference/harness-reference.md) for the full contract.
 
+## GitHub PR events
+
+The [managed PR workflow](../guides/getting-started/repo-management.md#github-pr-jobs-in-actions)
+calls `fullsend resolve-pr-relay < pr-event.json` on a GitHub-hosted runner
+for same-repository events. The command reads the `workflow_run` payload
+at `GITHUB_EVENT_PATH`, the owner and repository in `GITHUB_REPOSITORY`
+and the runner's read-only `GH_TOKEN`. It accepts up to 1 KiB of JSON
+containing `number`, `action` and optional `label` and `review_id` fields.
+
+The command writes one compact JSON event for dispatch. It checks the
+triggering workflow and uses GitHub's PR and review records to recover the
+current head, author, labels and review state. Superseded events produce
+no output. Invalid input and API failures exit with an error. Forks never
+supply input to this command.
+
+## GitHub commit statuses
+
+[Enable the built-in review status](../guides/user/customizing-agents.md#publish-a-review-status-on-github)
+with `agents[].harness.commit_status`. The runner uses the review App's
+`status` token for the calling repository. The mint keeps this separate
+from the normal `read` and `write` tokens. The review harness cannot select
+`status` as a script or sandbox privilege level.
+
+On a same-repository relay the action maps `pr-base-sha` to
+`FULLSEND_RELAY_BASE_SHA`. The runner reads repository policy from this
+commit in the caller workspace even when the target checkout is shallow.
+
+The action passes `PR_HEAD_SHA` and a run URL to `fullsend run`. Only
+the host post-script receives `FULLSEND_REVIEW_RECEIPT`. After posting,
+`fullsend post-review` writes the repository, PR number, head SHA and
+verdict there. After the script exits, the runner checks those values.
+In gate mode it also reads the review App's latest submitted review
+with a separate read token. The approval must match the commit and have
+a GitHub timestamp later than the pending status. A failed run or
+cancellation takes precedence. The cleanup step calls
+`fullsend reconcile-status --review-run --review-status-sha <head>` for
+an unfinished attempt. The separate `--sha` can be a merge commit and
+serves only the status comment. The pending URL has a unique fragment
+for each invocation. The action passes that identifier to cleanup as
+`FULLSEND_REVIEW_CLAIM` so one job cannot finish another job's review
+in the same workflow attempt. When available, the action passes
+`FULLSEND_REVIEW_PRIOR_SUCCESS_ID` so cleanup can replace an earlier
+success if the process died before it published pending. A gated review
+stops before agent startup if pending cannot be published. Publication
+errors fail the gated run. Progress mode only warns.
+
+For unchanged diffs, the trusted route step supplies
+`FULLSEND_REVIEW_STATUS_DIR`, `FULLSEND_REVIEW_MINT_URL` and
+`FULLSEND_REVIEW_HEAD_SHA` to `fullsend review-dedup --publish`.
+Only the App that posted the review comment and still has an active
+approval for that commit can publish a reused success. A pending
+or unsuccessful status on either commit, a dismissed approval, or a
+custom review source with an unknown role or status setting triggers a fresh
+review. Set `commit_status: off` explicitly on custom sources that should
+keep the previous skip behavior.
+
+To publish an independent status with your own authenticated GitHub
+identity, use a token with [commit status write permission](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status).
+
+```bash
+fullsend commit-status set --repo owner/repo --sha "$HEAD_SHA" \
+  --context ci/report --state pending \
+  --description "Report running" --target-url https://example.com/run/42
+```
+
+Supply a full commit hash. The state is `pending`, `success`, `failure`
+or `error`. The description (up to 140 characters) and HTTPS target URL
+are optional. This command uses your usual GitHub credential. It does
+not mint a review App token.
+
 ## How a run ends
 
 After the last iteration, `fullsend run` returns an error, and so exits non-zero, in these cases.

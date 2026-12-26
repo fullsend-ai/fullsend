@@ -59,7 +59,7 @@ const (
 
 	// mintProbeWorkflowPath is where the reusable probe workflow lives in
 	// a host repository.
-	mintProbeWorkflowPath = ".github/workflows/mint-probe.yml"
+	mintProbeWorkflowPath = ".github/workflows/reusable-dispatch.yml"
 
 	// mintProbeUnapprovedHostSuffix names the unapproved host for the
 	// leased repo: test-repo-NN + suffix. It must never be listed in the
@@ -109,8 +109,9 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 		"read":  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
-		"write": {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
-		"read":  {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
+		"status": {"metadata": "read", "statuses": "write"},
+		"write":  {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+		"read":   {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"retro": {
 		"write": {"actions": "read", "contents": "read", "pull_requests": "write", "issues": "write", "metadata": "read"},
@@ -131,7 +132,8 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 // installation has not accepted an App permission update, or grant at the
 // lower level the installation has accepted.
 var mintProbeOptionalPermissions = map[string]map[string]bool{
-	"coder": {"packages": true},
+	"coder":  {"packages": true},
+	"review": {"statuses": true},
 }
 
 // mintProbeDowngradeOnlyPermissions duplicates downgradeOnlyRolePermissions in
@@ -152,6 +154,7 @@ var mintProbePermRank = map[string]int{"read": 1, "write": 2, "admin": 3}
 var mintProbeScopeDenials = []string{
 	"same-org mint requires non-empty repos",
 	"per-repo mint requires repos to be exactly the requesting repository",
+	"review status tokens require the calling repository only",
 }
 
 // mintProbeAuthFailedMessage is the mint's 401 body for both a workflow-host
@@ -487,7 +490,7 @@ func mintProbeExpectedPermissions(role, level string) (map[string]string, error)
 	}
 	perms, ok := levels[level]
 	if !ok {
-		return nil, fmt.Errorf("mint probe: role %q has no level %q (want read or write)", role, level)
+		return nil, fmt.Errorf("mint probe: role %q has no level %q (supported: %s)", role, level, strings.Join(slices.Sorted(maps.Keys(levels)), ", "))
 	}
 	return perms, nil
 }

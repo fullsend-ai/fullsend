@@ -26,6 +26,7 @@ Common configuration goals:
 | Extend the sandbox with packages | Build a custom image and set `image:` |
 | Add executables to the sandbox | Use `host_files` to copy scripts to `/sandbox/workspace/bin` |
 | Disable a built-in agent | Set `enabled: false` in `config.yaml` |
+| Publish a review result on the PR head | Set [commit_status](#publish-a-review-status-on-github) on the review harness |
 | Control status comments | Configure [`status_notifications`](../../reference/config-reference.md#status_notifications) in `config.yaml` |
 | Teach agents your conventions | Use [AGENTS.md](customizing-with-agents-md.md) (no harness change needed) |
 | Give an agent domain knowledge | Use [skills](customizing-with-skills.md) (no harness change needed) |
@@ -579,6 +580,94 @@ role name. The built-in agent names are: `code`, `triage`, `review`,
 `fix`, `retro`, `prioritize`. Note that the role `coder` maps to the
 agent named `code` — writing `name: coder` passes validation but
 disables nothing because no agent has that harness name.
+
+## Publish a review status on GitHub
+
+Use `fullsend/review` to see whether the built-in review agent finished
+on the pull request's head commit. An unrelated workflow that skips
+the review job leaves this status alone. With the [current workflows](../getting-started/repo-management.md#github-pr-jobs-in-actions),
+the PR lists **Fullsend PR event** and the optional status. Open **Actions**
+for the review job and logs. The event job can pass before review starts.
+
+You need a repository administrator and an installation of the Fullsend
+review App. Upgrade the mint, dispatch workflow, composite action and CLI
+together. Include any vendored copies.
+
+1. Give the review App **Commit statuses** read and write access. Approve
+   the permission update on the installation. Fullsend uses a separate token
+   for this status. The ordinary review tokens retain their existing access.
+   The mint requires the [approved dispatch workflow and ref](../../cli/mint.md#review-status-tokens).
+   Check this before you enable the gate, especially for a pinned release.
+2. In `.fullsend/config.yaml`, set `commit_status` on your existing
+   `review` entry. Add the entry if needed.
+
+   ```yaml
+   agents:
+     - name: review
+       harness:
+         commit_status: gate
+   ```
+
+3. Open a test PR. Confirm that `fullsend/review` appears on the head
+   commit, links to the review run and comes from your review App.
+   Test an approval, a requested change, cancellation and a retry with
+   `/fs-review`. Check each trigger your repository uses, including forks.
+
+| Setting | What a successful status means |
+| --- | --- |
+| `off` (default) | Fullsend publishes no new status. |
+| `progress` | The agent finished and posted a verdict. It may have requested changes. |
+| `gate` | The agent approved the change or Fullsend verified that a prior approval still covers the diff. |
+
+A review in progress shows **pending**. In gate mode, a request for
+changes, rejection or comment that needs a human shows **failure**.
+A comment alone cannot establish approval, even if filtering removed
+all the findings. A cancelled run, failed submission, missing verdict or
+mismatched commit shows **error**. Fix the cause and ask a maintainer
+to comment `/fs-review` on the current PR.
+
+For a new approval, Fullsend checks the latest review by the review App
+on GitHub. The approval must be for this commit and newer than the pending
+status. If both timestamps fall in the same second, retry the review.
+For an unchanged diff, the same review App must have posted both the
+original review comment and the active approval. A pending or unsuccessful
+status on either commit triggers a fresh review. With a custom review source,
+set both `role: review` and the mode in the repository harness override
+to let dispatch reuse an approval. Otherwise it runs a fresh review.
+
+In `gate` mode, Fullsend retries a failed initial lookup once. If it cannot
+publish pending, it stops before starting the agent. Check the run in
+Actions. A previous approval can still be green while GitHub or the mint
+is unavailable. A failed final update also fails the job. In `progress`
+mode these publication failures produce warnings.
+
+### Before requiring the status
+
+Use `gate` for a required check. In the target branch's protection rule
+or ruleset, add `fullsend/review` under required status checks. Choose the
+[review App as the expected source](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+Remove the requirement before switching off the feature.
+
+- **Dismissed approvals.** A status records the verdict when Fullsend
+  publishes it. A later dismissal does not change that record. Keep
+  GitHub's native approval rules and request a new review after dismissal.
+- **Shared commits.** GitHub attaches the status to a commit. Two PRs
+  with the same head share a result, even if they target different branches.
+  Changing the base branch can also leave the old result visible. Require
+  a separate PR approval if each target needs its own review.
+- **Merge queues.** Leave the status optional. The queue tests a
+  [separate merge-group commit](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#triggering-merge-group-checks-with-github-actions).
+  Fullsend only reports the PR head.
+- **Review triggers.** Ensure every mergeable head gets a review or a
+  verified unchanged-diff decision. A fork without an authorized author
+  needs a maintainer to request review. A trigger that never schedules
+  a review can leave the check missing.
+- **Recovery.** Fullsend posts pending when the CLI starts the review,
+  after routing. A same-commit rerun can show its previous verdict until
+  then. If the runner disappears before cleanup or the App cannot write,
+  a result can remain pending, missing or stale. Check the latest run and
+  retry after restoring access. Use an independent protection rule if
+  you need to block merges throughout dispatch or during outages.
 
 ## Choosing when review runs
 

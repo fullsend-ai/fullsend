@@ -28,6 +28,8 @@ To update an installed binary later, run [`fullsend self-update`](self-update.md
 | Command | Description |
 |---------|-------------|
 | [`fullsend run`](run.md) | Execute an agent locally in a sandbox. See [running agents locally](../guides/user/running-agents-locally.md). |
+| [`fullsend commit-status set`](run.md#github-commit-statuses) | Publish a named GitHub status on an exact commit with the caller's credentials. |
+| [`fullsend resolve-pr-relay`](run.md#github-pr-events) | Check a same-repository PR event against GitHub before dispatch. |
 | `fullsend review-dedup` | Decide whether an unchanged synchronize event can skip review, publish the skip note, or supersede an earlier skip note. |
 | [`fullsend prepare`](prepare.md) | Resolve an agent's sandbox image as `fullsend run` does, pre-pull a private image with the CI job's registry credential (`ghcr.io` on GitHub Actions, `CI_REGISTRY` on GitLab CI) as `run` does, or any other image without one, and create and delete a restrictive preflight sandbox, which makes the gateway pull the image. Run it once before many parallel runs. `--json` prints the resolved image, architecture, and result. |
 | [`fullsend poll`](poll.md) | Discover forge events and dispatch agent pipelines — GitLab cron polling, Jira polling, and the GitLab webhook fast path. |

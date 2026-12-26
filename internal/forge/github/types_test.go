@@ -70,6 +70,7 @@ func TestAgentAppConfig_Review(t *testing.T) {
 	cfg := AgentAppConfig("myorg", "review", "fullsend")
 
 	assert.Equal(t, "fullsend-review", cfg.Name)
+	assert.Equal(t, "write", cfg.Permissions.Statuses)
 	assert.Equal(t, "write", cfg.Permissions.PullRequests)
 	assert.Equal(t, "write", cfg.Permissions.Contents, "contents:write is needed to resolve review threads")
 	assert.Equal(t, "read", cfg.Permissions.Checks)
@@ -147,6 +148,9 @@ func appPermissionsAsMap(p AppPermissions) map[string]string {
 	}
 	if p.PullRequests != "" {
 		out["pull_requests"] = p.PullRequests
+	}
+	if p.Statuses != "" {
+		out["statuses"] = p.Statuses
 	}
 	if p.Checks != "" {
 		out["checks"] = p.Checks

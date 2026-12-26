@@ -6687,3 +6687,10 @@ func TestProjectLease(t *testing.T) {
 		require.NoError(t, client.ReleaseProjectLease(ctx, "myorg", "myrepo", "LEASE", "holder-a"))
 	})
 }
+
+func TestCommitStatusNotSupported(t *testing.T) {
+	c := &LiveClient{}
+	require.ErrorIs(t, c.SetCommitStatus(t.Context(), "o", "r", "sha", forge.CommitStatus{}), forge.ErrNotSupported)
+	_, err := c.GetCommitStatus(t.Context(), "o", "r", "sha", "ci")
+	require.ErrorIs(t, err, forge.ErrNotSupported)
+}

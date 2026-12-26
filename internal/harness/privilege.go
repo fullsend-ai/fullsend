@@ -62,6 +62,9 @@ func (h *Harness) validatePrivilegeLevels() error {
 		if strings.TrimSpace(level) == "" {
 			return fmt.Errorf("privilege_levels.%s: level is required", stage)
 		}
+		if h.Role == "review" && level == "status" {
+			return fmt.Errorf("privilege_levels.%s: the review status token is reserved for the host", stage)
+		}
 		if !validPrivilegeLevelName.MatchString(level) {
 			return fmt.Errorf("privilege_levels.%s: invalid level name %q (allowed: lowercase letter first, then a-z, 0-9, _, -; max 32 chars)", stage, level)
 		}

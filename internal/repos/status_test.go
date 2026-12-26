@@ -1794,14 +1794,9 @@ func TestStatus_NoContentDrift_IndependentInstalledContent(t *testing.T) {
 
 	for _, f := range expectedFiles {
 		content := usesRefPattern.ReplaceAll(f.Content, []byte("@"+shaRef))
-		// Verify we actually changed something for non-config files
-		// that contain uses: lines (workflow + thin callers).
-		if f.Path != ".fullsend/config.yaml" && bytes.Equal(content, f.Content) {
-			// Not all scaffold files contain uses: lines; skip the
-			// assertion for those.
-			if bytes.Contains(f.Content, []byte("uses:")) {
-				t.Errorf("regex did not modify %s — test may be vacuous", f.Path)
-			}
+		// External actions such as upload-artifact have independent pins.
+		if bytes.Contains(f.Content, []byte("uses: fullsend-ai/fullsend/")) && bytes.Equal(content, f.Content) {
+			t.Errorf("regex did not modify %s — test may be vacuous", f.Path)
 		}
 		fc.FileContents["org/repo/"+f.Path] = content
 	}

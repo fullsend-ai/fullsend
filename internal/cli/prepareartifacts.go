@@ -244,8 +244,8 @@ func artifactRunSource(absFullsendDir, eventFile string) (source, how string, er
 // unknown.
 //
 // workflow_run is native only when the completed run it follows is the
-// fork pull request stub (scaffold.ForkPRStubPath) started by a
-// pull_request event: that is how the shim receives fork pull requests.
+// managed PR relay (scaffold.ForkPRStubPath) started by a pull_request
+// or pull_request_review event.
 // A workflow_run from any other workflow, including a custom caller's,
 // stays unknown.
 var nativeGitHubEvents = map[string]bool{
@@ -303,7 +303,7 @@ func nativeGitHubEvent(absFullsendDir string) (string, bool) {
 		run, _ := ev["workflow_run"].(map[string]any)
 		event, _ := run["event"].(string)
 		path, _ := run["path"].(string)
-		if event != "pull_request" || path != scaffold.ForkPRStubPath {
+		if (event != "pull_request" && event != "pull_request_review") || path != scaffold.ForkPRStubPath {
 			return "", false
 		}
 	}

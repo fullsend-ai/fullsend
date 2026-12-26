@@ -26,6 +26,20 @@ var (
 	envVarRef     = regexp.MustCompile(`\$\{([^}]+)\}`)
 )
 
+// CommitStatusMode controls the GitHub review status. Empty inherits the base,
+// while an explicit off disables an inherited status.
+type CommitStatusMode string
+
+const (
+	CommitStatusOff      CommitStatusMode = "off"
+	CommitStatusProgress CommitStatusMode = "progress"
+	CommitStatusGate     CommitStatusMode = "gate"
+)
+
+func (m CommitStatusMode) Enabled() bool {
+	return m == CommitStatusProgress || m == CommitStatusGate
+}
+
 // validEffortLevels are the reasoning effort levels accepted by the claude
 // CLI's --effort flag. The canonical list lives in config.ValidEffortLevels
 // so harness effort:, per-run --effort/FULLSEND_EFFORT and agents: entry
@@ -397,6 +411,7 @@ type Harness struct {
 	HostFiles     []HostFile          `yaml:"host_files,omitempty"`
 	APIServers    []APIServer         `yaml:"api_servers,omitempty"`
 	Model         string              `yaml:"model,omitempty"`
+	CommitStatus  CommitStatusMode    `yaml:"commit_status,omitempty"`
 	Effort        string              `yaml:"effort,omitempty"`
 	PreScript     string              `yaml:"pre_script,omitempty"`
 	PostScript    string              `yaml:"post_script,omitempty"`
@@ -643,6 +658,9 @@ func (h *Harness) validate(whole bool) error {
 	}
 	if h.InputSource != "" && !ValidInputSource(h.InputSource) {
 		return fmt.Errorf("input_source %q is not valid (allowed: %s, %s)", h.InputSource, InputSourceExternal, InputSourceMaintainer)
+	}
+	if h.CommitStatus != "" && h.CommitStatus != CommitStatusOff && !h.CommitStatus.Enabled() {
+		return fmt.Errorf("invalid commit_status %q (allowed: off, progress, gate)", h.CommitStatus)
 	}
 	if h.Effort != "" && !validEffortLevel(h.Effort) {
 		return fmt.Errorf("effort %q is not valid (allowed: %s)", h.Effort, strings.Join(validEffortLevels, ", "))

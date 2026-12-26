@@ -70,12 +70,12 @@ type GrantedScope struct {
 	InstallationID int64
 }
 
-// Level constants for the two mandatory privilege level names.
-// Every role (built-in and custom) must define at least these two
-// levels. Custom roles may define additional named levels.
+// Level constants for role-scoped installation tokens.
+// All roles define read and write. Only the review host uses LevelStatus.
 const (
-	LevelRead  = "read"
-	LevelWrite = "write"
+	LevelRead   = "read"
+	LevelWrite  = "write"
+	LevelStatus = "status"
 )
 
 // canonicalRolePermissions defines the minimum GitHub App permissions per
@@ -85,9 +85,9 @@ const (
 // a copy.
 //
 // Every built-in role statically defines both "read" and "write" levels.
-// The "write" level is the canonical ceiling; the "read" level has the
+// The "write" level is the agent ceiling. The "read" level has the
 // same keys with every "write" GitHub permission value rewritten to "read".
-// Both are baked into the table as data — no derivation at mint time.
+// The review host uses a separate status token so neither agent level can set a merge gate.
 var canonicalRolePermissions = map[string]map[string]map[string]string{
 	"triage": {
 		LevelWrite: {"contents": "read", "issues": "write", "metadata": "read"},
@@ -102,6 +102,7 @@ var canonicalRolePermissions = map[string]map[string]map[string]string{
 		LevelRead:  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
+		LevelStatus: {"metadata": "read", "statuses": "write"},
 		// contents:write is required for the resolveReviewThread and
 		// unresolveReviewThread GraphQL mutations; pull_requests:write alone
 		// is rejected with FORBIDDEN for installation tokens (#9992).
@@ -924,13 +925,13 @@ var optionalRolePermissions = map[string]map[string]bool{
 	"fix":   {"packages": true},
 	// review's contents upgrade from read to write (#9992): installations
 	// that have not accepted it keep minting with contents:read.
-	"review": {"contents": true},
+	// Existing installations can still review without the status grant.
+	"review": {"contents": true, "statuses": true},
 }
 
 // downgradeOnlyRolePermissions marks optional permissions that may be kept at a
-// lower granted level but never dropped entirely. review's contents is read
-// at every level, so an installation with no contents grant at all stays a
-// hard failure; only the write upgrade is a rollout aid.
+// lower granted level but never dropped entirely. The review agent needs at
+// least contents:read. The separate status token never requests contents.
 var downgradeOnlyRolePermissions = map[string]map[string]bool{
 	"review": {"contents": true},
 }

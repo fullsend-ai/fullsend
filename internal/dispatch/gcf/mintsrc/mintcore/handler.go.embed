@@ -88,6 +88,9 @@ type Handler struct {
 	// workflowHostRepos lists the repos whose workflows are trusted to
 	// call the mint. Defaults to fullsend-ai/fullsend.
 	workflowHostRepos map[string]bool
+	// Additional operator-approved, fully qualified dispatch refs (e.g. a
+	// release SHA). A SHA alone does not establish who approved the code.
+	reviewStatusRefs []string
 
 	// tracer records and exports request spans. Nil disables tracing.
 	tracer *Tracer
@@ -168,6 +171,7 @@ func NewHandler(pemAccessor PEMAccessor, oidcVerifier OIDCVerifier) (*Handler, e
 		perRepoWIFRepos:      perRepoWIFRepos,
 		allowedWorkflowFiles: SplitCSV(mintEnv("ALLOWED_WORKFLOW_FILES")),
 		workflowHostRepos:    workflowHostRepos,
+		reviewStatusRefs:     SplitCSV(mintEnv("REVIEW_STATUS_WORKFLOW_REFS")),
 	}
 
 	if raw := mintEnv("ROLE_APP_IDS"); raw != "" {
@@ -394,6 +398,19 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	isTargetForeign := !strings.EqualFold(targetOrg, callerOrg)
+	// Existing foreign grants for review must not acquire authority to
+	// publish merge signals on other repositories.
+	if req.Role == "review" && req.Level == LevelStatus && (isTargetForeign || len(req.Repos) != 1 || !strings.EqualFold(claims.Repository, callerOrg+"/"+req.Repos[0])) {
+		writeError(w, http.StatusForbidden, "review status tokens require the calling repository only")
+		return
+	}
+	// The normal host/file check permits development branches and can
+	// allow arbitrary files. Publishing a merge result needs a tighter
+	// boundary even on an enrolled host.
+	if req.Role == "review" && req.Level == LevelStatus && !h.reviewStatusWorkflow(claims.JobWorkflowRef) {
+		writeError(w, http.StatusForbidden, "review status requires an approved reusable dispatch workflow ref")
+		return
+	}
 	root.setStr("fullsend.mint.caller_org", callerOrg)
 	root.setStr("fullsend.mint.source_repo", claims.Repository)
 	root.setStr("fullsend.mint.workflow_ref", claims.JobWorkflowRef)
@@ -1038,4 +1055,24 @@ func CheckServiceBaseURL(name, raw string) error {
 		return fmt.Errorf("%s must use https; plain http is allowed only on localhost or 127.0.0.1", name)
 	}
 	return fmt.Errorf("%s must use https", name)
+}
+
+func (h *Handler) reviewStatusWorkflow(ref string) bool {
+	path, revision, ok := strings.Cut(ref, "@")
+	if !ok || revision == "" || strings.Contains(revision, "@") ||
+		!strings.HasSuffix(path, "/.github/workflows/reusable-dispatch.yml") {
+		return false
+	}
+	if err := ValidateWorkflowRef(ref, h.workflowHostRepos, []string{"reusable-dispatch.yml"}); err != nil {
+		return false
+	}
+	if revision == "refs/heads/main" {
+		return true
+	}
+	for _, approved := range h.reviewStatusRefs {
+		if ref == approved {
+			return true
+		}
+	}
+	return false
 }
