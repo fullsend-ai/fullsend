@@ -197,12 +197,8 @@ func (c *JiraClient) SetIssueFields(ctx context.Context, project string, number 
 		if field.Schema.Type == "option" {
 			option, ok := findJiraOption(m.AllowedValues, parsed[i].(string))
 			if !ok {
-				allowed := make([]string, len(m.AllowedValues))
-				for j, o := range m.AllowedValues {
-					allowed[j] = fmt.Sprintf("%q", o.Value)
-				}
 				return nil, fmt.Errorf("%q is not an allowed value of field %q (allowed: %s): %w",
-					parsed[i], name, strings.Join(allowed, ", "), ErrFieldInvalid)
+					parsed[i], name, jiraAllowedSelectLabels(m.AllowedValues), ErrFieldInvalid)
 			}
 			encoded = map[string]string{"id": option.ID}
 			optionID = option.ID
@@ -219,17 +215,21 @@ func (c *JiraClient) SetIssueFields(ctx context.Context, project string, number 
 	if len(updates) == 0 {
 		return results, nil
 	}
-	if err := fc.UpdateIssueFields(ctx, key, updates); err != nil {
-		var apiErr *jira.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
-			return nil, fmt.Errorf("Jira rejected the value of field(s) %s: %w: %w", strings.Join(changedNames, ", "), err, ErrFieldInvalid)
-		}
-		return nil, wrapNotFound(err)
+	if err := jiraFieldUpdateError(fc.UpdateIssueFields(ctx, key, updates), changedNames); err != nil {
+		return nil, err
 	}
 	for _, i := range changed {
 		results[i].Changed = true
 	}
 	return results, nil
+}
+
+func jiraFieldUpdateError(err error, quotedFields []string) error {
+	var apiErr *jira.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
+		return fmt.Errorf("Jira rejected the value of field(s) %s: %w: %w", strings.Join(quotedFields, ", "), err, ErrFieldInvalid)
+	}
+	return wrapNotFound(err)
 }
 
 // resolvedJiraField is a FieldSpec resolved to the site field it names.
@@ -452,21 +452,47 @@ func storedJiraOptionID(raw json.RawMessage) string {
 // compared only when the stored value carries no ID.
 func jiraOptionAllowed(options []jira.FieldOption, storedID, value string) bool {
 	for _, o := range options {
-		if storedID != "" && o.ID == storedID || storedID == "" && o.Value == value {
+		if !o.Disabled && (storedID != "" && o.ID == storedID || storedID == "" && o.Value == value) {
 			return true
 		}
 	}
 	return false
 }
 
-// findJiraOption returns the option whose value is exactly value.
+// findJiraOption returns the unique enabled option whose value matches exactly.
 func findJiraOption(options []jira.FieldOption, value string) (jira.FieldOption, bool) {
+	var match jira.FieldOption
 	for _, o := range options {
-		if o.Value == value {
-			return o, true
+		if o.Disabled || o.Value != value {
+			continue
+		}
+		if match.ID != "" || !usableJiraOptionID(o.ID) {
+			return jira.FieldOption{}, false
+		}
+		match = o
+	}
+	return match, match.ID != ""
+}
+
+func usableJiraOptionID(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id
+}
+
+// List only labels the writer can resolve, in Jira's edit-screen order.
+func jiraAllowedSelectLabels(options []jira.FieldOption) string {
+	counts := make(map[string]int, len(options))
+	for _, o := range options {
+		if !o.Disabled {
+			counts[o.Value]++
 		}
 	}
-	return jira.FieldOption{}, false
+	var allowed []string
+	for _, o := range options {
+		if !o.Disabled && counts[o.Value] == 1 && usableJiraOptionID(o.ID) {
+			allowed = append(allowed, fmt.Sprintf("%q", o.Value))
+		}
+	}
+	return strings.Join(allowed, ", ")
 }
 
 // getJiraHiddenFields reads hidden fields from their issue entity
