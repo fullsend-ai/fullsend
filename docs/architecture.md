@@ -902,6 +902,16 @@ The existing design principle is that [the repo is the coordinator](problems/age
   each workload is to own its own discovery query (decided; the caller
   supplies it today)
   ([ADR 0166](ADRs/0166-descriptor-driven-planning-workloads.md)).
+- Configuration groups become skills: a group's declared sources, reading
+  rules, optional universe and optional publication field live in one
+  skill — frontmatter for what deterministic code parses, body for how to
+  read the sources — read by both the resolver and the decomposer,
+  replacing the resolver configuration file. The resolver's result is
+  complete repository coordinates plus cited evidence; deterministic code
+  verifies only that the evidence is real and the repo is in the group's
+  declared universe. The engine contains no group-owned concepts — no
+  repository keys, no fork-lineage selection, no URL expansion
+  ([ADR 0184](ADRs/0184-configuration-groups-become-skills.md)).
 - Default-agent label naming convention: default-agent-owned
   labels use lowercase `fs:<agent>:<purpose>` (with optional `/<value>`
   parameter, up to 50 characters, no whitespace, commas, or `::`) with one
