@@ -124,6 +124,16 @@ assert.equal(comment.issue_number,7);
 assert.equal(comment.create,true);
 assert.match(comment.body,/update .workflow/);
 assert.doesNotMatch(comment.body,/private|var:ENV/);
+for (const action of ['add', 'update', 'none']) {
+  const actions = [{component: 'code-owners', action, detail: 'private owner'}];
+  const preview = await run({report: {...plan, repos: [{...row, actions}]}});
+  assert.equal(preview.failures.length, 0);
+  assert.equal(preview.writes.length, 1);
+  const body = preview.writes[0].body;
+  assert.doesNotMatch(body, /private owner/);
+  if (action === 'none') assert.doesNotMatch(body, /code-owners/);
+  else assert.ok(body.includes(action + ' \x60code-owners\x60'));
+}
 const prior = {id:12,user:bot,body:comment.body};
 assert.equal((await run({comments:[prior]})).writes.length,0);
 assert.equal((await run({file:{filename:'README.md'}})).writes.length,0);
@@ -246,7 +256,7 @@ exit "$STATUS"
 		name, fixture, status string
 		wantReport            bool
 	}{
-		{"success", `{"schema_version":1,"dry_run":true,"success":true,"repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated","actions":[{"component":"workflow","action":"update","new":"private"}],"manifest_edits":[{"value":"private"}]}]}`, "0", true},
+		{"success", `{"schema_version":1,"dry_run":true,"success":true,"repos":[{"forge":"github","owner":"acme","name":"api","outcome":"updated","actions":[{"component":"workflow","action":"update","new":"private"},{"component":"code-owners","action":"add","detail":"private owner"}],"manifest_edits":[{"value":"private"}]}]}`, "0", true},
 		{"failed", `{"schema_version":1,"dry_run":true,"success":false,"error":"private","repos":[]}`, "7", true},
 		{"missing token", "private", "1", false},
 		{"missing repository", "private", "1", false},
@@ -304,6 +314,7 @@ exit "$STATUS"
 				assert.True(t, json.Valid(result[len("report="):]))
 				if tc.status == "0" {
 					assert.Contains(t, string(result), `"component":"workflow"`)
+					assert.Contains(t, string(result), `"component":"code-owners","action":"add"`)
 				}
 			} else {
 				assert.Empty(t, result)
