@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -25,6 +27,10 @@ import (
 )
 
 var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// looksLikeHexSHAPattern matches an abbreviated or uppercase commit SHA,
+// which agent update treats as a ref name rather than a SHA.
+var looksLikeHexSHAPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 func loadAgentConfig(configPath string) (config.ConfigWriter, error) {
 	return config.LoadConfigWriter(filepath.Dir(configPath), config.LoadOpts{MissingOK: false})
@@ -136,39 +142,84 @@ func newAgentListCmd() *cobra.Command {
 
 func newAgentUpdateCmd() *cobra.Command {
 	var fullsendDir string
+	var all bool
 
 	cmd := &cobra.Command{
-		Use:   "update <name> [sha]",
+		Use:   "update <name> [sha-or-ref] | --all [sha-or-ref]",
 		Short: "Update a URL agent or local harness base to a new commit SHA",
 		Long: `Re-pin a URL-based agent, or a local-path agent's base: URL, to a
-new commit SHA and recompute the integrity hash. If no SHA is provided,
-the branch ref stored at adoption time is re-resolved; if no ref was
-stored, the default branch HEAD is used. agent add never stores a ref
-for local-path sources, so update on a local harness base: URL without
-an explicit SHA always resolves the base repo's default branch.
+new commit SHA and recompute the integrity hash.
+
+The optional argument is a 40-character commit SHA, a branch or a tag. A
+branch or tag is resolved to its commit (branches first, then tags, as in
+agent add) and recorded in the entry's ref: (a branch by name, a tag as
+tag:<name>), so a later update without an argument re-resolves it. A ref
+that exists as neither a branch nor a tag is an error; there is no
+fallback to the default branch. A SHA keeps the stored ref unchanged.
+
+Without an argument, the ref stored at adoption time is re-resolved; if
+no ref was stored, the default branch HEAD is used.
+
+With --all, every agent that has something to pin is updated: URL agents
+and local harnesses with a base: URL. Agents with nothing to pin are
+skipped. A failed agent is left unchanged and the others are still
+updated. The command ends with one line per agent and exits non-zero
+only when an update failed.
 
 URL agents are updated in config.yaml. Local-path agents with a base:
-URL are updated in the local harness YAML; config.yaml is left unchanged.
-Local-path agents without a base: URL have nothing to pin.`,
-		Args: cobra.RangeArgs(1, 2),
+URL are updated in the local harness YAML; config.yaml changes only to
+record a new ref. Local-path agents without a base: URL have nothing to
+pin.
+
+Examples:
+  fullsend agent update triage
+  fullsend agent update triage v0.59.0
+  fullsend agent update --all v0.59.0`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if all {
+				if len(args) > 1 {
+					return fmt.Errorf("--all takes at most one argument (the SHA or ref), got %d", len(args))
+				}
+				return nil
+			}
+			return cobra.RangeArgs(1, 2)(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var sha string
-			if len(args) > 1 {
-				sha = args[1]
+			var name, requested string
+			if all {
+				if len(args) > 0 {
+					requested = args[0]
+				}
+			} else {
+				name = args[0]
+				if len(args) > 1 {
+					requested = args[1]
+				}
 			}
 			printer := ui.New(os.Stdout)
 			var forgeClient forge.Client
-			if sha == "" {
-				fc, err := defaultForgeClient()
-				if err != nil {
-					return err
+			if !commitSHAPattern.MatchString(requested) {
+				if all {
+					// Resolve the token only when an agent has a GitHub
+					// source to resolve, so a config with nothing to pin
+					// needs no credentials.
+					forgeClient = &lazyForgeClient{}
+				} else {
+					fc, err := defaultForgeClient()
+					if err != nil {
+						return err
+					}
+					forgeClient = fc
 				}
-				forgeClient = fc
 			}
-			return runAgentUpdate(cmd.Context(), args[0], sha, fullsendDir, forgeClient, printer)
+			if all {
+				return runAgentUpdateAll(cmd.Context(), requested, fullsendDir, forgeClient, printer)
+			}
+			return runAgentUpdate(cmd.Context(), name, requested, fullsendDir, forgeClient, printer)
 		},
 	}
 	addFullsendDirFlag(cmd, &fullsendDir)
+	cmd.Flags().BoolVar(&all, "all", false, "update every agent that has something to pin")
 	return cmd
 }
 
@@ -401,14 +452,23 @@ func localAllowlistWith(cfg config.ConfigReader, prefix string) []string {
 // entry. Mirrors config.UpsertAgentSettings, but for the update path's
 // Source field rather than runtime/model/effort/subagents.
 func upsertAgentSource(agents []config.AgentEntry, name, newSource string) []config.AgentEntry {
-	lower := strings.ToLower(name)
-	for i := range agents {
-		if strings.ToLower(agents[i].DerivedName()) == lower {
+	return upsertAgentPin(agents, name, newSource, "")
+}
+
+// upsertAgentPin is upsertAgentSource for the update path's Source and
+// Ref fields: an empty value leaves that field as it is, so an override-
+// only entry carries just the fields that changed.
+func upsertAgentPin(agents []config.AgentEntry, name, newSource, newRef string) []config.AgentEntry {
+	if i, ok := findRegisteredAgent(agents, name); ok {
+		if newSource != "" {
 			agents[i].Source = newSource
-			return agents
 		}
+		if newRef != "" {
+			agents[i].Ref = newRef
+		}
+		return agents
 	}
-	return append(agents, config.AgentEntry{Name: name, Source: newSource})
+	return append(agents, config.AgentEntry{Name: name, Source: newSource, Ref: newRef})
 }
 
 func runAgentAdd(ctx context.Context, source, name, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
@@ -668,61 +728,383 @@ func localHarnessBase(absDir, source string) (*agentListBase, error) {
 	return b, nil
 }
 
-func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
+// nothingToPinError reports an agent that has no URL to re-pin: a
+// built-in entry, or a local harness without a base: URL. `agent update
+// --all` lists such agents as skipped rather than failed.
+type nothingToPinError struct{ name string }
+
+func (e *nothingToPinError) Error() string {
+	return fmt.Sprintf("agent %q is a local path — nothing to update", e.name)
+}
+
+// agentUpdateResult is the outcome of re-pinning one agent. OldSHA is
+// empty when the previous URL carried no commit SHA. The ref and integrity
+// fields let the summary report a rewrite that kept the same commit.
+type agentUpdateResult struct {
+	OldSHA string
+	NewSHA string
+
+	// OldRef and NewRef are the stored ref before and after the update.
+	OldRef string
+	NewRef string
+
+	// OldIntegrity and NewIntegrity are the sha256 hashes in the pinned URL
+	// before and after the update.
+	OldIntegrity string
+	NewIntegrity string
+}
+
+// unchanged reports whether the update left the commit, the stored ref and
+// the integrity hash as they were.
+func (r agentUpdateResult) unchanged() bool {
+	return r.OldSHA == r.NewSHA && r.OldRef == r.NewRef && r.OldIntegrity == r.NewIntegrity
+}
+
+// String renders the result as the per-agent summary text: "old -> new"
+// when the commit moved, with any ref change noted; "ref a -> b (sha)" or
+// "integrity hash updated (sha)" when only those were rewritten; or
+// "unchanged (sha)".
+func (r agentUpdateResult) String() string {
+	if r.unchanged() {
+		return "unchanged (" + shortSHA(r.NewSHA) + ")"
+	}
+	var details []string
+	if r.OldRef != r.NewRef {
+		details = append(details, "ref "+refLabel(r.OldRef)+" -> "+refLabel(r.NewRef))
+	}
+	if r.OldSHA != r.NewSHA {
+		moved := "-> " + shortSHA(r.NewSHA)
+		if r.OldSHA != "" {
+			moved = shortSHA(r.OldSHA) + " -> " + shortSHA(r.NewSHA)
+		}
+		if len(details) == 0 {
+			return moved
+		}
+		return moved + " (" + strings.Join(details, ", ") + ")"
+	}
+	if r.OldIntegrity != r.NewIntegrity {
+		details = append(details, "integrity hash updated")
+	}
+	return strings.Join(details, ", ") + " (" + shortSHA(r.NewSHA) + ")"
+}
+
+// refLabel renders a stored ref for the update summary.
+func refLabel(ref string) string {
+	if ref == "" {
+		return "(none)"
+	}
+	return ref
+}
+
+// sourceIntegrity returns the sha256 hash in a pinned source URL, or "".
+func sourceIntegrity(source string) string {
+	_, hash, _ := urlutil.ParseIntegrityHash(source)
+	return hash
+}
+
+// runAgentUpdate re-pins one agent. requested is a commit SHA, a branch
+// or tag name, or empty for the stored ref (or the default branch).
+func runAgentUpdate(ctx context.Context, agentName, requested, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
+	res, err := updateAgent(ctx, agentName, requested, fullsendDir, forgeClient, printer)
+	if err != nil {
+		return err
+	}
+	if res.unchanged() {
+		printer.StepDone(fmt.Sprintf("Agent %q unchanged at %s", agentName, shortSHA(res.NewSHA)))
+	} else {
+		printer.StepDone(fmt.Sprintf("Updated agent %q: %s", agentName, res))
+	}
+	return nil
+}
+
+// runAgentUpdateAll re-pins every registered agent that has something to
+// pin. A failed agent leaves its entry unchanged and does not stop the
+// others. It prints one summary line per agent and returns an error only
+// when an update failed; skipped and unchanged agents do not count.
+func runAgentUpdateAll(ctx context.Context, requested, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) error {
 	absDir, err := filepath.Abs(fullsendDir)
 	if err != nil {
 		return fmt.Errorf("resolving fullsend dir: %w", err)
 	}
-
-	configPath := filepath.Join(absDir, "config.yaml")
-	cfg, err := loadAgentConfig(configPath)
+	cfg, err := loadAgentConfig(filepath.Join(absDir, "config.yaml"))
 	if err != nil {
 		return err
 	}
 
+	// Each agent is looked up again by name when it is updated, because
+	// every successful update rewrites config.yaml.
+	var names []string
+	seen := make(map[string]bool)
+	for _, a := range cfg.AgentEntries() {
+		name := a.DerivedName()
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		printer.StepInfo("No agents registered in config")
+		return nil
+	}
+
+	// Resolve every agent before writing anything, so agents that share a
+	// local harness file but resolve to different pins are caught while the
+	// harness is still untouched.
+	plans := make([]*agentUpdatePlan, len(names))
+	planErrs := make([]error, len(names))
+	for i, name := range names {
+		plans[i], planErrs[i] = planAgentUpdate(ctx, name, requested, absDir, forgeClient, printer)
+	}
+	markConflictingHarnesses(plans, planErrs)
+
+	groupErrs := applySharedHarnessGroups(plans, planErrs)
+
+	summary := make([]string, len(names))
+	failed := 0
+	for i, name := range names {
+		var res agentUpdateResult
+		err := planErrs[i]
+		if err == nil {
+			if groupErr, inGroup := groupErrs[i]; inGroup {
+				err = groupErr
+			} else {
+				err = applyAgentUpdate(plans[i])
+			}
+			res = plans[i].res
+		}
+		var nothing *nothingToPinError
+		switch {
+		case errors.As(err, &nothing):
+			summary[i] = "skipped (nothing to pin)"
+		case err != nil:
+			failed++
+			printer.StepFail(fmt.Sprintf("Agent %q: %v", name, err))
+			summary[i] = "failed: " + err.Error()
+		default:
+			summary[i] = res.String()
+		}
+	}
+
+	maxName := 0
+	for _, name := range names {
+		maxName = max(maxName, len(name))
+	}
+	printer.Blank()
+	for i, name := range names {
+		printer.Raw(fmt.Sprintf("%-*s  %s\n", maxName, name, summary[i]))
+	}
+
+	if failed > 0 {
+		return fmt.Errorf("%d of %d agents failed to update", failed, len(names))
+	}
+	return nil
+}
+
+// updateAgent re-pins one agent and writes the result. On error nothing
+// is written. A *nothingToPinError means the agent has no URL to pin.
+func updateAgent(ctx context.Context, agentName, requested, fullsendDir string, forgeClient forge.Client, printer *ui.Printer) (agentUpdateResult, error) {
+	absDir, err := filepath.Abs(fullsendDir)
+	if err != nil {
+		return agentUpdateResult{}, fmt.Errorf("resolving fullsend dir: %w", err)
+	}
+	plan, err := planAgentUpdate(ctx, agentName, requested, absDir, forgeClient, printer)
+	if err != nil {
+		return agentUpdateResult{}, err
+	}
+	if err := applyAgentUpdate(plan); err != nil {
+		return agentUpdateResult{}, err
+	}
+	return plan.res, nil
+}
+
+// agentUpdatePlan is one agent's resolved re-pin: everything agent update
+// decided without writing. harnessPath is set for a local-harness agent.
+type agentUpdatePlan struct {
+	name       string
+	res        agentUpdateResult
+	configPath string
+	newRef     string
+
+	// URL agent: the replacement source.
+	newSource string
+
+	// Local-harness agent: the harness file and its base: URL before and
+	// after. source is the path as registered.
+	source      string
+	harnessPath string
+	oldBase     string
+	newBase     string
+}
+
+// markConflictingHarnesses fails agents whose shared local harness cannot
+// be updated safely. The file can hold only one pin, so writing it for one
+// agent would silently move the others. A harness is left unchanged when
+// any agent registered on it failed to resolve (plans keep harnessPath
+// for failed agents so the registration is still counted), and when its
+// agents resolved to different base: URLs. Agents sharing a file that
+// resolve to the same URL are not in conflict.
+func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
+	byPath := make(map[string][]int)
+	for i, p := range plans {
+		if p != nil && p.harnessPath != "" {
+			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
+		}
+	}
+	for path, group := range byPath {
+		var failed, resolved []int
+		for _, i := range group {
+			if errs[i] != nil {
+				failed = append(failed, i)
+			} else {
+				resolved = append(resolved, i)
+			}
+		}
+		quote := func(idx []int, skip int) string {
+			var names []string
+			for _, j := range idx {
+				if j != skip {
+					names = append(names, fmt.Sprintf("%q", plans[j].name))
+				}
+			}
+			return strings.Join(names, ", ")
+		}
+		if len(failed) > 0 {
+			for _, i := range resolved {
+				errs[i] = fmt.Errorf("harness %s is shared with agent %s, which failed to resolve; harness left unchanged", path, quote(failed, -1))
+			}
+			continue
+		}
+		conflict := false
+		for _, i := range group[1:] {
+			if plans[i].newBase != plans[group[0]].newBase {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			continue
+		}
+		for _, i := range group {
+			errs[i] = fmt.Errorf("harness %s is shared with agent %s, which resolves to a different pin; harness left unchanged", path, quote(group, i))
+		}
+	}
+}
+
+// applySharedHarnessGroups applies the agents that share a local harness
+// as one transaction. Each agent of the group needs the shared file and
+// its own stored ref written, so a write that fails for one agent must
+// not leave the others' changes behind: the harness and config.yaml are
+// restored to their state before the group and every member is reported
+// failed. The result maps the plan index of each member of a group of two
+// or more to its outcome (nil on success). Agents that are not in such a
+// group are not in the map.
+func applySharedHarnessGroups(plans []*agentUpdatePlan, errs []error) map[int]error {
+	byPath := make(map[string][]int)
+	for i, p := range plans {
+		if p != nil && errs[i] == nil && p.harnessPath != "" {
+			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
+		}
+	}
+	out := make(map[int]error)
+	for _, group := range byPath {
+		if len(group) < 2 {
+			continue
+		}
+		err := applyHarnessGroup(plans, group)
+		for _, i := range group {
+			out[i] = err
+		}
+	}
+	return out
+}
+
+// fileSnapshot is a file's contents and permissions, for restoring it.
+type fileSnapshot struct {
+	path string
+	data []byte
+	mode os.FileMode
+}
+
+func snapshotFile(path string) (fileSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return fileSnapshot{path: path, data: data, mode: info.Mode().Perm()}, nil
+}
+
+// applyHarnessGroup applies the plans at group (indices into plans, all
+// sharing one harness and config file) and restores both files if any of
+// them fails.
+func applyHarnessGroup(plans []*agentUpdatePlan, group []int) error {
+	first := plans[group[0]]
+	harnessSnap, err := snapshotFile(first.harnessPath)
+	if err != nil {
+		return err
+	}
+	configSnap, err := snapshotFile(first.configPath)
+	if err != nil {
+		return err
+	}
+	for _, i := range group {
+		applyErr := applyAgentUpdate(plans[i])
+		if applyErr == nil {
+			continue
+		}
+		err := fmt.Errorf("harness %s is shared with other agents and the group was rolled back: %w", first.harnessPath, applyErr)
+		for _, snap := range []fileSnapshot{harnessSnap, configSnap} {
+			if rerr := writeFileAtomic(snap.path, snap.data, snap.mode); rerr != nil {
+				err = fmt.Errorf("%w (restoring %s also failed: %v)", err, snap.path, rerr)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// planAgentUpdate resolves one agent's new pin without writing anything.
+// A *nothingToPinError means the agent has no URL to pin.
+func planAgentUpdate(ctx context.Context, agentName, requested, absDir string, forgeClient forge.Client, printer *ui.Printer) (*agentUpdatePlan, error) {
+	configPath := filepath.Join(absDir, "config.yaml")
+	cfg, err := loadAgentConfig(configPath)
+	if err != nil {
+		return nil, err
+	}
+
 	agents := cfg.AgentEntries()
-	idx, found := findAgentByName(agents, agentName)
+	idx, found := findRegisteredAgent(agents, agentName)
 	if !found {
-		return fmt.Errorf("agent %q not found in config", agentName)
+		return nil, fmt.Errorf("agent %q not found in config", agentName)
 	}
 
 	entry := agents[idx]
+	plan := &agentUpdatePlan{name: agentName, configPath: configPath, source: entry.Source}
 	if urlutil.IsURL(entry.Source) {
-		newSource, newSHA, err := repinSourceURL(ctx, entry.Source, explicitSHA, entry.Ref, forgeClient, printer)
+		newSource, newSHA, newRef, err := repinSourceURL(ctx, entry.Source, requested, entry.Ref, forgeClient, printer)
 		if err != nil {
-			return err
+			return nil, err
 		}
-
-		// Only this layer's own entries are written; an agent registered
-		// in config.base.yaml gets an overlay entry that merges onto it
-		// by name, instead of freezing the parent layer's entries into
-		// config.yaml (mirrors runAgentSet).
-		if w, ok := cfg.(config.PerRepoConfigWriter); ok {
-			local := upsertAgentSource(append([]config.AgentEntry(nil), localAgentEntries(cfg)...), agentName, newSource)
-			w.SetAgents(local)
-		} else {
-			agents[idx].Source = newSource
-			cfg.SetAgents(agents)
+		plan.newSource, plan.newRef = newSource, newRef
+		plan.res = agentUpdateResult{
+			OldSHA: sourceSHA(entry.Source), NewSHA: newSHA,
+			OldRef: entry.Ref, NewRef: newRef,
+			OldIntegrity: sourceIntegrity(entry.Source), NewIntegrity: sourceIntegrity(newSource),
 		}
-
-		if err := validateAgentConfig(cfg); err != nil {
-			return fmt.Errorf("config validation failed: %w", err)
-		}
-
-		if err := writeAgentConfig(configPath, cfg); err != nil {
-			return err
-		}
-
-		printer.StepDone(fmt.Sprintf("Updated agent %q to %s", agentName, newSHA[:12]))
-		return nil
+		return plan, nil
 	}
 
 	// Local-path source: re-pin a base: URL in the harness YAML, if present.
 	if entry.Source == "" {
-		return fmt.Errorf("agent %q is a local path — nothing to update", agentName)
+		return nil, &nothingToPinError{name: agentName}
 	}
 	if err := validateLocalPath(absDir, entry.Source); err != nil {
-		return err
+		return nil, err
 	}
 	// Resolve symlinks and re-check containment: validateLocalPath only
 	// rejects absolute paths and ".." segments, so a symlink at the
@@ -730,52 +1112,191 @@ func runAgentUpdate(ctx context.Context, agentName, explicitSHA, fullsendDir str
 	// the write below outside the fullsend directory.
 	harnessPath, err := containedLocalPath(absDir, entry.Source)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	h, err := harness.LoadRaw(harnessPath)
 	if err != nil {
-		return fmt.Errorf("loading local harness: %w", err)
+		return nil, fmt.Errorf("loading local harness: %w", err)
 	}
 	if !urlutil.IsURL(h.Base) {
-		return fmt.Errorf("agent %q is a local path — nothing to update", agentName)
+		return nil, &nothingToPinError{name: agentName}
 	}
 
-	newBase, newSHA, err := repinSourceURL(ctx, h.Base, explicitSHA, entry.Ref, forgeClient, printer)
+	// Keep the resolved harness path even when ref resolution fails, so
+	// runAgentUpdateAll still sees this registration of a shared harness.
+	plan.harnessPath, plan.oldBase = harnessPath, h.Base
+	newBase, newSHA, newRef, err := repinSourceURL(ctx, h.Base, requested, entry.Ref, forgeClient, printer)
+	if err != nil {
+		return plan, err
+	}
+	plan.newBase, plan.newRef = newBase, newRef
+	plan.res = agentUpdateResult{
+		OldSHA: sourceSHA(h.Base), NewSHA: newSHA,
+		OldRef: entry.Ref, NewRef: newRef,
+		OldIntegrity: sourceIntegrity(h.Base), NewIntegrity: sourceIntegrity(newBase),
+	}
+	return plan, nil
+}
+
+// applyAgentUpdate writes a plan: the config entry for a URL agent, or the
+// harness file and the stored ref for a local-harness agent.
+func applyAgentUpdate(plan *agentUpdatePlan) error {
+	cfg, err := loadAgentConfig(plan.configPath)
 	if err != nil {
 		return err
 	}
-	if err := rewriteHarnessBaseURL(harnessPath, h.Base, newBase); err != nil {
-		return err
+	agents := cfg.AgentEntries()
+	idx, found := findRegisteredAgent(agents, plan.name)
+	if !found {
+		return fmt.Errorf("agent %q not found in config", plan.name)
+	}
+	entry := agents[idx]
+
+	if plan.harnessPath == "" {
+		if plan.newSource == entry.Source && plan.newRef == entry.Ref {
+			return nil
+		}
+		if err := setAgentPin(cfg, agents, idx, plan.name, plan.newSource, plan.newRef); err != nil {
+			return err
+		}
+		return writeAgentConfig(plan.configPath, cfg)
 	}
 
-	printer.StepDone(fmt.Sprintf("Updated agent %q to %s", agentName, newSHA[:12]))
+	refChanged := plan.newRef != entry.Ref
+	if refChanged {
+		// Validate the config edit before rewriting the harness, so an
+		// invalid config does not leave the harness half-updated.
+		if err := setAgentPin(cfg, agents, idx, plan.name, "", plan.newRef); err != nil {
+			return err
+		}
+	}
+	var origHarness []byte
+	var origMode os.FileMode
+	if plan.newBase != plan.oldBase {
+		// An agent sharing this harness with the same target may already
+		// have rewritten it.
+		if cur, err := harness.LoadRaw(plan.harnessPath); err != nil {
+			return fmt.Errorf("loading local harness: %w", err)
+		} else if cur.Base != plan.newBase {
+			if refChanged {
+				// Keep the original so the harness can be restored if the
+				// config write below fails.
+				if origHarness, err = os.ReadFile(plan.harnessPath); err != nil {
+					return fmt.Errorf("reading harness file: %w", err)
+				}
+				info, err := os.Stat(plan.harnessPath)
+				if err != nil {
+					return fmt.Errorf("reading harness file: %w", err)
+				}
+				origMode = info.Mode().Perm()
+			}
+			if err := rewriteHarnessBaseURL(plan.harnessPath, plan.oldBase, plan.newBase); err != nil {
+				return err
+			}
+		}
+	}
+	if refChanged {
+		// Record the requested ref so a later update without an argument
+		// re-resolves it, as for URL agents.
+		if err := writeAgentConfig(plan.configPath, cfg); err != nil {
+			if origHarness != nil {
+				// A failed agent keeps its entry unchanged: put the
+				// harness back, with its original permissions, so it does
+				// not move without its ref.
+				if rerr := writeFileAtomic(plan.harnessPath, origHarness, origMode); rerr != nil {
+					return fmt.Errorf("%w (restoring harness %s also failed: %v)", err, plan.harnessPath, rerr)
+				}
+			}
+			return err
+		}
+	}
 	return nil
 }
 
-// repinSourceURL re-pins source to explicitSHA (or a resolved branch HEAD)
-// and returns the new URL with a recomputed integrity hash plus the SHA.
-func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, forgeClient forge.Client, printer *ui.Printer) (string, string, error) {
+// sourceSHA returns the commit SHA in a pinned source URL, or "".
+func sourceSHA(source string) string {
+	clean, _, _ := urlutil.ParseIntegrityHash(source)
+	return findSHAInURL(clean)
+}
+
+// setAgentPin applies the Source and/or Ref change to cfg (an empty value
+// is left as it is) and validates it without writing. newRef is kept
+// only when it differs from the merged entry's ref, so a parent layer's
+// ref is not copied into config.yaml.
+func setAgentPin(cfg config.ConfigWriter, agents []config.AgentEntry, idx int, agentName, newSource, newRef string) error {
+	if newRef == agents[idx].Ref {
+		newRef = ""
+	}
+	// Only this layer's own entries are written; an agent registered
+	// in config.base.yaml gets an overlay entry that merges onto it
+	// by name, instead of freezing the parent layer's entries into
+	// config.yaml (mirrors runAgentSet).
+	if w, ok := cfg.(config.PerRepoConfigWriter); ok {
+		local := upsertAgentPin(append([]config.AgentEntry(nil), localAgentEntries(cfg)...), agentName, newSource, newRef)
+		w.SetAgents(local)
+	} else {
+		if newSource != "" {
+			agents[idx].Source = newSource
+		}
+		if newRef != "" {
+			agents[idx].Ref = newRef
+		}
+		cfg.SetAgents(agents)
+	}
+
+	if err := validateAgentConfig(cfg); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
+	}
+	return nil
+}
+
+// repinSourceURL re-pins source to requested and returns the new URL with
+// a recomputed integrity hash, the SHA and the ref to store. requested is
+// a commit SHA, a branch or tag name, or empty for storedRef (or the
+// default branch when no ref is stored). A branch or tag is resolved
+// branch-first, as agent add does, and returned as the ref to store (a
+// bare branch name or tag:<name>); otherwise storedRef is returned.
+func repinSourceURL(ctx context.Context, source, requested, storedRef string, forgeClient forge.Client, printer *ui.Printer) (newSource, newSHA, newRef string, err error) {
 	info, err := parseAgentSourceURL(source, forge.ConfiguredGitHubURL())
 	if err != nil {
-		return "", "", fmt.Errorf("parsing agent URL: %w", err)
+		return "", "", "", fmt.Errorf("parsing agent URL: %w", err)
 	}
 
 	cleanURL, _, _ := urlutil.ParseIntegrityHash(source)
 	isGH := isGitHubURL(cleanURL)
 
-	var newSHA string
-	if explicitSHA != "" {
-		if !commitSHAPattern.MatchString(explicitSHA) {
-			return "", "", fmt.Errorf("invalid commit SHA %q: must be a 40-character lowercase hex string", explicitSHA)
+	newRef = storedRef
+	switch {
+	case commitSHAPattern.MatchString(requested):
+		newSHA = requested
+	case !isGH && requested != "":
+		return "", "", "", fmt.Errorf("non-GitHub URL agents require an explicit SHA to update: %q is not a 40-character lowercase hex commit SHA", requested)
+	case !isGH:
+		return "", "", "", fmt.Errorf("non-GitHub URL agents require an explicit SHA to update")
+	case forgeClient == nil:
+		return "", "", "", fmt.Errorf("URL agents require a forge client for branch resolution")
+	case requested != "":
+		// The user named this ref explicitly: resolve exactly it, branch
+		// first and then tag, with no fallback to the default branch.
+		printer.StepStart(fmt.Sprintf("Resolving %s/%s@%s", info.Owner, info.Repo, requested))
+		matched, _, sha, resolveErr := resolveBranchAndPath(ctx, forgeClient, info.Owner, info.Repo, requested, "")
+		if resolveErr != nil {
+			if forge.IsNotFound(resolveErr) {
+				printer.StepFail(fmt.Sprintf("Ref %q not found", requested))
+				hint := ""
+				if looksLikeHexSHAPattern.MatchString(requested) {
+					hint = " (did you mean a full 40-character lowercase commit SHA?)"
+				}
+				return "", "", "", fmt.Errorf("ref %q not found as a branch or tag in %s/%s%s: %w", requested, info.Owner, info.Repo, hint, resolveErr)
+			}
+			return "", "", "", fmt.Errorf("resolving ref %q: %w", requested, resolveErr)
 		}
-		newSHA = explicitSHA
-	} else {
-		if !isGH {
-			return "", "", fmt.Errorf("non-GitHub URL agents require an explicit SHA to update")
+		if !commitSHAPattern.MatchString(sha) {
+			return "", "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", sha)
 		}
-		if forgeClient == nil {
-			return "", "", fmt.Errorf("URL agents require a forge client for branch resolution")
-		}
+		newSHA, newRef = sha, matched
+		printer.StepDone("Resolved to " + newSHA[:12])
+	default:
 		// Use the stored ref from adoption when available; fall back to
 		// the repo's default branch for backward compatibility with
 		// entries that predate the Ref field.
@@ -783,7 +1304,7 @@ func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, 
 		if branch == "" {
 			repo, err := forgeClient.GetRepo(ctx, info.Owner, info.Repo)
 			if err != nil {
-				return "", "", fmt.Errorf("looking up repo %s/%s: %w", info.Owner, info.Repo, err)
+				return "", "", "", fmt.Errorf("looking up repo %s/%s: %w", info.Owner, info.Repo, err)
 			}
 			branch = repo.DefaultBranch
 		}
@@ -795,10 +1316,10 @@ func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, 
 			newSHA, err = forgeClient.GetBranchRef(ctx, info.Owner, info.Repo, branch)
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("resolving ref %q: %w", branch, err)
+			return "", "", "", fmt.Errorf("resolving ref %q: %w", branch, err)
 		}
 		if !commitSHAPattern.MatchString(newSHA) {
-			return "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", newSHA)
+			return "", "", "", fmt.Errorf("resolved ref is not a valid commit SHA: %q", newSHA)
 		}
 		printer.StepDone("Resolved to " + newSHA[:12])
 	}
@@ -809,21 +1330,27 @@ func repinSourceURL(ctx context.Context, source, explicitSHA, storedRef string, 
 	} else {
 		oldSHA := findSHAInURL(cleanURL)
 		if oldSHA == "" {
-			return "", "", fmt.Errorf("could not find a commit SHA in the existing URL")
+			return "", "", "", fmt.Errorf("could not find a commit SHA in the existing URL")
 		}
 		newURL = strings.Replace(cleanURL, oldSHA, newSHA, 1)
 	}
 
 	printer.StepStart("Fetching content at new SHA")
-	content, err := fetch.FetchURL(ctx, newURL, fetch.DefaultPolicy)
+	content, err := fetchRepinContentFn(ctx, newURL)
 	if err != nil {
 		printer.StepFail("Failed to fetch content")
-		return "", "", fmt.Errorf("fetching content: %w", err)
+		return "", "", "", fmt.Errorf("fetching content: %w", err)
 	}
 	hash := fetch.ComputeSHA256(content)
 	printer.StepDone("Computed integrity hash")
 
-	return newURL + "#sha256=" + hash, newSHA, nil
+	return newURL + "#sha256=" + hash, newSHA, newRef, nil
+}
+
+// fetchRepinContentFn fetches the content agent update hashes. Override
+// in tests to serve raw.githubusercontent.com URLs offline.
+var fetchRepinContentFn = func(ctx context.Context, url string) ([]byte, error) {
+	return fetch.FetchURL(ctx, url, fetch.DefaultPolicy)
 }
 
 // rewriteHarnessBaseURL replaces the first occurrence of oldURL with newURL
@@ -833,6 +1360,10 @@ func rewriteHarnessBaseURL(path, oldURL, newURL string) error {
 		return fmt.Errorf("empty base URL")
 	}
 	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("reading harness file: %w", err)
+	}
+	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("reading harness file: %w", err)
 	}
@@ -869,13 +1400,37 @@ func rewriteHarnessBaseURL(path, oldURL, newURL string) error {
 		return fmt.Errorf("base URL in %s was not updated to the new value; a matching URL may have been replaced elsewhere in the file", path)
 	}
 
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	// Keep the permissions the file already had; the temp file starts 0600.
+	if err := os.Chmod(tmpPath, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("setting permissions on harness file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("writing harness file: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomic replaces path with data at the given permissions. The
+// temp file is chmodded before the rename, so the content is never visible
+// at looser permissions than mode.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".restore-harness-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func runAgentRemove(fullsendDir, agentName string, printer *ui.Printer) error {
@@ -1160,8 +1715,63 @@ func defaultForgeClient() (forge.Client, error) {
 	return gh.New(token), nil
 }
 
+// lazyForgeClient is a forge.Client that resolves the GitHub token on
+// first use. agent update --all uses it so that a config with no
+// pinnable GitHub source succeeds without credentials. It implements
+// only the lookups repinSourceURL makes; any other method panics on the
+// nil embedded interface.
+type lazyForgeClient struct {
+	forge.Client
+	once sync.Once
+	fc   forge.Client
+	err  error
+}
+
+func (l *lazyForgeClient) client() (forge.Client, error) {
+	l.once.Do(func() { l.fc, l.err = defaultForgeClient() })
+	return l.fc, l.err
+}
+
+func (l *lazyForgeClient) GetRepo(ctx context.Context, owner, repo string) (*forge.Repository, error) {
+	fc, err := l.client()
+	if err != nil {
+		return nil, err
+	}
+	return fc.GetRepo(ctx, owner, repo)
+}
+
+func (l *lazyForgeClient) GetRef(ctx context.Context, owner, repo, refPath string) (string, error) {
+	fc, err := l.client()
+	if err != nil {
+		return "", err
+	}
+	return fc.GetRef(ctx, owner, repo, refPath)
+}
+
+func (l *lazyForgeClient) GetBranchRef(ctx context.Context, owner, repo, branch string) (string, error) {
+	fc, err := l.client()
+	if err != nil {
+		return "", err
+	}
+	return fc.GetBranchRef(ctx, owner, repo, branch)
+}
+
 func buildRawURL(owner, repo, sha, path string) string {
 	return "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + sha + "/" + path
+}
+
+// findRegisteredAgent returns the entry that registers name: the last
+// enabled entry, so a suppression entry (enabled: false) ahead of the
+// enabled registration is left alone. It falls back to the first entry
+// of that name when none is enabled.
+func findRegisteredAgent(agents []config.AgentEntry, name string) (int, bool) {
+	lower := strings.ToLower(name)
+	for i := len(agents) - 1; i >= 0; i-- {
+		if agents[i].IsEnabled() && strings.ToLower(agents[i].DerivedName()) == lower {
+			return i, true
+		}
+	}
+	return findAgentByName(agents, name)
 }
 
 func findAgentByName(agents []config.AgentEntry, name string) (int, bool) {

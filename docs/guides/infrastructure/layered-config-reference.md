@@ -179,7 +179,8 @@ declare it, and install renders the whole block into the managed overlay. See
 
 An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
 `trigger`, a `harness:` block and `entities:` bindings for that agent. The `ref` field records the
-branch or tag that was resolved when the agent was adopted via `agent add`;
+branch or tag that was resolved when the agent was adopted via `agent add`
+or last given to `agent update`;
 `agent update` re-resolves against this ref instead of the default branch
 when it is present (empty for SHA-pinned or legacy entries).
 
