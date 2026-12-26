@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -98,6 +99,78 @@ func claudeTrustedModels(configAliases map[string]string, parentModel string, ga
 	return trusted
 }
 
+// errClaudeDefaultNoPersona is the error for a live subagents.default on a
+// Claude Code agent with no persona registered for it to apply to.
+var errClaudeDefaultNoPersona = errors.New("subagents.default: no persona was registered for it to apply to, and Claude Code has no per-run default for children that name no persona; remove subagents.default, or add a persona under the agent's skills")
+
+// CheckClaudeSubagents runs, before the sandbox is created, the checks
+// Bootstrap makes on a Claude Code agent's subagents block (claudePersonas)
+// that depend only on the agent definition and the personas discovered in
+// skillDirs: a key that names no persona, or a persona discovery skipped
+// that the config names or subagents.default would apply to, and a
+// subagents.default with no persona at all to apply to. It skips the
+// agent, as Bootstrap does, when the block has no live entry or the
+// agent's tools: leave out Agent and Task. Checks that depend on the run's
+// model route (the trusted model set) stay in Bootstrap. An agent
+// definition that cannot be read or parsed is left for Bootstrap to report.
+func CheckClaudeSubagents(agentPath string, subagentsCfg map[string]*string, skillDirs []string, agentName string) error {
+	if !claudeSubagentsOptIn(subagentsCfg) {
+		return nil
+	}
+	data, err := os.ReadFile(agentPath)
+	if err != nil {
+		return nil
+	}
+	parent, err := parsePiAgent(data)
+	if err != nil || !piAgentToolEnabled(parent) {
+		return nil
+	}
+	personas, skipped, _ := discoverPersonas(skillDirs, agentName)
+	if err := claudeSubagentsDiscoveryError(personas, skipped, subagentsCfg); err != nil {
+		return err
+	}
+	if len(personas) == 0 && subagentsCfg["default"] != nil {
+		return errClaudeDefaultNoPersona
+	}
+	return nil
+}
+
+// claudeSubagentsDiscoveryError reports the subagents errors that discovery
+// alone decides: a live key (other than default) that names no registered
+// persona, and a skipped persona file that subagents.default would have
+// applied to.
+func claudeSubagentsDiscoveryError(personas []piPersona, skipped []piSkippedPersona, subagentsCfg map[string]*string) error {
+	registered := make(map[string]bool, len(personas))
+	for _, p := range personas {
+		registered[p.Name] = true
+	}
+	skippedByName := make(map[string]piSkippedPersona, len(skipped))
+	for _, sk := range skipped {
+		skippedByName[sk.Name] = sk
+	}
+	for _, key := range slices.Sorted(maps.Keys(subagentsCfg)) {
+		if key == "default" || subagentsCfg[key] == nil || registered[key] {
+			continue
+		}
+		if sk, ok := skippedByName[key]; ok {
+			return fmt.Errorf("subagents.%s: persona %s was not registered: %s", key, sk.Path, sk.Reason)
+		}
+		discovered := "none"
+		if len(personas) > 0 {
+			discovered = strings.Join(discoveredPersonaNames(personas), ", ")
+		}
+		return fmt.Errorf("subagents.%s: no persona %q was discovered; discovered personas: %s", key, key, discovered)
+	}
+	if v := subagentsCfg["default"]; v != nil && *v != "" {
+		for _, sk := range skipped {
+			if sk.Model == "" && !sk.Unparsed {
+				return fmt.Errorf("persona %s was not registered (%s) and subagents.default would have applied to it", sk.Path, sk.Reason)
+			}
+		}
+	}
+	return nil
+}
+
 // claudePersonas discovers and resolves the personas for a Claude Code
 // run, and returns the persona agent files and the agent definition with
 // the runtime note appended. It returns agentData unchanged and no files
@@ -134,7 +207,7 @@ func claudePersonas(input BootstrapInput, agentData []byte, gateway bool) ([]cla
 		// resolution. With no persona to apply it to, it would be accepted
 		// and silently do nothing, so fail instead.
 		if subagentsCfg["default"] != nil {
-			return nil, nil, fmt.Errorf("subagents.default: no persona was registered for it to apply to, and Claude Code has no per-run default for children that name no persona; remove subagents.default, or add a persona under the agent's skills")
+			return nil, nil, errClaudeDefaultNoPersona
 		}
 		return nil, agentData, nil
 	}
@@ -205,31 +278,10 @@ func resolveClaudePersonas(
 		fmt.Fprintf(os.Stderr, "subagents: default → %s (personas that name no model)\n", id)
 	}
 
-	registered := make(map[string]bool, len(personas))
-	for _, p := range personas {
-		registered[p.Name] = true
-	}
-	skippedByName := make(map[string]piSkippedPersona, len(skipped))
-	for _, sk := range skipped {
-		skippedByName[sk.Name] = sk
-	}
-	for _, key := range slices.Sorted(maps.Keys(subagentsCfg)) {
-		if key == "default" || subagentsCfg[key] == nil || registered[key] {
-			continue
-		}
-		if sk, ok := skippedByName[key]; ok {
-			return nil, fmt.Errorf("subagents.%s: persona %s was not registered: %s", key, sk.Path, sk.Reason)
-		}
-		discovered := "none"
-		if len(personas) > 0 {
-			discovered = strings.Join(discoveredPersonaNames(personas), ", ")
-		}
-		return nil, fmt.Errorf("subagents.%s: no persona %q was discovered; discovered personas: %s", key, key, discovered)
+	if err := claudeSubagentsDiscoveryError(personas, skipped, subagentsCfg); err != nil {
+		return nil, err
 	}
 	for _, sk := range skipped {
-		if defaultModel != "" && sk.Model == "" && !sk.Unparsed {
-			return nil, fmt.Errorf("persona %s was not registered (%s) and subagents.default would have applied to it", sk.Path, sk.Reason)
-		}
 		fmt.Fprintf(os.Stderr, "Warning: persona %s skipped: %s\n", sk.Path, sk.Reason)
 	}
 
