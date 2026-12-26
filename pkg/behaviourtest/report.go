@@ -57,7 +57,9 @@ const stepSummaryEnv = "GITHUB_STEP_SUMMARY"
 // retryselect.EnvVar at attempt 1's report, and the run executes only
 // the scenarios that failed there (or the whole suite when the report
 // cannot narrow it). A report that cannot be read or does not match
-// this suite fails the run during bootstrap.
+// this suite fails the run during bootstrap. A first attempt also
+// reports, without narrowing the run, which paths the change under test
+// can affect (shadowChangeSelection).
 func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []string {
 	t.Helper()
 	reportPath := os.Getenv(retryselect.EnvVar)
@@ -70,6 +72,8 @@ func suiteFeaturePaths(t *testing.T, suite string, featurePaths []string) []stri
 		t.Logf("[infra-retry] rerunning only the scenarios that failed in attempt 1: %s", strings.Join(sel.Paths, " "))
 	case reportPath != "":
 		t.Logf("[infra-retry] rerunning the whole suite: %s", sel.Reason)
+	default:
+		shadowChangeSelection(t, sel.Paths)
 	}
 	return sel.Paths
 }
