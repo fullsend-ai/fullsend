@@ -366,6 +366,32 @@ func TestSocketEngine_Lifecycle(t *testing.T) {
 	assert.True(t, logsCalled.Load(), "logs handler was not called — URL path mismatch")
 }
 
+func TestSocketEngine_RemoveVolume(t *testing.T) {
+	t.Parallel()
+	var called atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /volumes/{name}", func(w http.ResponseWriter, r *http.Request) {
+		called.Store(true)
+		assert.Equal(t, "true", r.URL.Query().Get("force"))
+		switch r.PathValue("name") {
+		case "gone":
+			w.WriteHeader(http.StatusNotFound)
+		case "busy":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"message":"volume is in use"}`)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	e := serveEngine(t, mux)
+	ctx := context.Background()
+
+	require.NoError(t, e.RemoveVolume(ctx, "v"))
+	require.NoError(t, e.RemoveVolume(ctx, "gone"), "a missing volume is not an error")
+	require.ErrorContains(t, e.RemoveVolume(ctx, "busy"), "removing volume busy: container engine: DELETE /volumes/busy: HTTP 409: volume is in use")
+	assert.True(t, called.Load(), "volume handler was not called — URL path mismatch")
+}
+
 func TestSocketEngine_Exec(t *testing.T) {
 	t.Parallel()
 	var inspects atomic.Int32

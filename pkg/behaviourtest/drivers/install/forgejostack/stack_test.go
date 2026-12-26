@@ -33,6 +33,9 @@ type fakeEngine struct {
 	removed    []string
 	jobLabeled []string // extra labelled containers (job containers)
 
+	removedVolumes  []string
+	removeVolumeErr error
+
 	pullErr   error
 	createErr map[string]error // by role suffix
 	execFn    func(cmd []string) (ExecResult, error)
@@ -147,6 +150,13 @@ func (f *fakeEngine) RemoveContainer(_ context.Context, id string) error {
 	return f.removeErr
 }
 
+func (f *fakeEngine) RemoveVolume(_ context.Context, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removedVolumes = append(f.removedVolumes, name)
+	return f.removeVolumeErr
+}
+
 func (f *fakeEngine) ListContainers(_ context.Context, key, value string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -174,8 +184,14 @@ type fakeForgejo struct {
 	failCreate  bool
 	password    atomic.Value
 	// seedFail selects a failure of the agent-definition seeding: "org",
-	// "repo", "commit", "garbled", or "no-sha".
+	// "repo", "commit", "garbled", or "no-sha". "exists" simulates an
+	// interrupted earlier start that left the organization, the
+	// repository, and the committed fixture; "exists-no-branch",
+	// "exists-garbled", and "exists-no-id" add an unreadable branch head.
 	seedFail string
+	// adminExists makes the admin user known to the API, as after an
+	// interrupted earlier start.
+	adminExists bool
 	// seeded holds the fixture files committed to the agents repository.
 	seeded atomic.Value
 }
@@ -232,6 +248,12 @@ func (f *fakeForgejo) handler() http.Handler {
 		assert.Equal(f.t, AgentsOwner, body["username"])
 		assert.Equal(f.t, "public", body["visibility"])
 		if f.seedFail == "org" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"database is locked"}`))
+			return
+		}
+		if f.seedFail == "exists" || strings.HasPrefix(f.seedFail, "exists-") {
+			// The organization is left from an interrupted start.
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_, _ = w.Write([]byte(`{"message":"user already exists"}`))
 			return
@@ -250,10 +272,39 @@ func (f *fakeForgejo) handler() http.Handler {
 		assert.Equal(f.t, true, body["auto_init"])
 		assert.Equal(f.t, false, body["private"])
 		if f.seedFail == "repo" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if f.seedFail == "exists" || strings.HasPrefix(f.seedFail, "exists-") {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
+	})
+	mux.HandleFunc("GET /api/v1/user", func(w http.ResponseWriter, r *http.Request) {
+		if !f.adminExists {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !auth(w, r) {
+			return
+		}
+		_, _ = w.Write([]byte(`{"login":"` + adminUser + `"}`))
+	})
+	mux.HandleFunc("GET /api/v1/repos/"+AgentsOwner+"/"+AgentsRepo+"/branches/"+defaultBranch, func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		switch f.seedFail {
+		case "exists-no-branch":
+			w.WriteHeader(http.StatusNotFound)
+		case "exists-garbled":
+			_, _ = w.Write([]byte(`{"commit":`))
+		case "exists-no-id":
+			_, _ = w.Write([]byte(`{"commit":{"id":"main"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"commit":{"id":"` + fakeAgentsCommit + `"}}`))
+		}
 	})
 	mux.HandleFunc("POST /api/v1/repos/"+AgentsOwner+"/"+AgentsRepo+"/contents", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(w, r) {
@@ -276,6 +327,9 @@ func (f *fakeForgejo) handler() http.Handler {
 		}
 		f.seeded.Store(files)
 		switch f.seedFail {
+		case "exists", "exists-no-branch", "exists-garbled", "exists-no-id":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"repo file already exists"}`))
 		case "commit":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"message":"database is locked"}`))
@@ -462,6 +516,19 @@ func TestStart_ReadyAndTeardown(t *testing.T) {
 	assert.Len(t, engine.removed, 3)
 }
 
+func TestStart_ResumesInterruptedFirstStart(t *testing.T) {
+	t.Parallel()
+	ff := &fakeForgejo{runStatuses: []string{"success"}, adminExists: true, seedFail: "exists"}
+	port, client := startFakeForgejo(t, ff)
+	engine := newFakeEngine()
+
+	s, err := Start(context.Background(), testConfig(engine, port, client))
+	require.NoError(t, err)
+	assert.Equal(t, fakeAgentsCommit, s.AgentsRef(), "the committed fixture's branch head is pinned")
+	require.Len(t, engine.execs, 1, "the existing admin user is not created again")
+	assert.Equal(t, []string{"forgejo", "actions", "generate-runner-token"}, engine.execs[0])
+}
+
 func TestStart_Validation(t *testing.T) {
 	t.Parallel()
 	_, err := Start(context.Background(), Config{SocketPath: "/s"})
@@ -569,13 +636,31 @@ func TestStart_Failures(t *testing.T) {
 		{
 			name:        "agents organization cannot be created",
 			forgejo:     forgejoOpts{seedFail: "org"},
-			wantErr:     []string{"startup: seeding the agent-definition repository: creating organization fullsend-ai: POST api/v1/orgs: HTTP 422"},
+			wantErr:     []string{"startup: seeding the agent-definition repository: creating organization fullsend-ai: POST api/v1/orgs: HTTP 500"},
 			wantRemoved: []string{"id-stack-test-forgejo"},
 		},
 		{
 			name:        "agents repository cannot be created",
 			forgejo:     forgejoOpts{seedFail: "repo"},
-			wantErr:     []string{"creating repository fullsend-ai/agents: POST api/v1/orgs/fullsend-ai/repos: HTTP 409"},
+			wantErr:     []string{"creating repository fullsend-ai/agents: POST api/v1/orgs/fullsend-ai/repos: HTTP 500"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "committed fixture has no readable branch head",
+			forgejo:     forgejoOpts{seedFail: "exists-no-branch"},
+			wantErr:     []string{"the fixture is already committed, but its revision cannot be read: GET api/v1/repos/fullsend-ai/agents/branches/main: HTTP 404"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "committed fixture branch response unreadable",
+			forgejo:     forgejoOpts{seedFail: "exists-garbled"},
+			wantErr:     []string{"the fixture is already committed, but its revision cannot be read: unexpected end of JSON input"},
+			wantRemoved: []string{"id-stack-test-forgejo"},
+		},
+		{
+			name:        "committed fixture branch head has no commit id",
+			forgejo:     forgejoOpts{seedFail: "exists-no-id"},
+			wantErr:     []string{"the fixture is already committed, but its revision cannot be read: response has no commit id"},
 			wantRemoved: []string{"id-stack-test-forgejo"},
 		},
 		{
