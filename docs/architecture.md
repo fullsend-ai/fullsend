@@ -657,6 +657,12 @@ The existing design principle is that [the repo is the coordinator](problems/age
   acyclic, and a Jira-only limit of 10 such additions per issue in 24 hours
   backstops them
   ([ADR 0172](ADRs/0172-let-bot-added-labels-start-agents-on-jira.md)).
+- Labels set when a Jira issue is created (target state): the poller counts
+  such a label as added by the issue's creator, who needs the role the agent
+  requires, from the `jira` entry's lists or from a Jira project role. The
+  entry's default Edit Issues rule, which authorizes labels that people add
+  later, does not cover it
+  ([ADR 0182](ADRs/0182-let-labels-set-at-issue-creation-start-agents-on-jira.md)).
 - The Jira site URL is kept for links and cloud-ID discovery, and API calls
   go through the Atlassian API gateway for the site, whose host can be
   overridden. A token with the account's email is sent with Basic auth (bot

@@ -23,6 +23,11 @@ Amends the illustrative label names in
 [ADR 0002](0002-initial-fullsend-design.md) and the `risk/*` label spelling in
 [ADR 0089](0089-pr-risk-assessment-scoring.md). The rest of both ADRs stands.
 
+On Jira,
+[ADR 0182](0182-let-labels-set-at-issue-creation-start-agents-on-jira.md) also
+counts a label set at issue creation as a request, although the changelog has no
+entry for it.
+
 ## Context
 
 Fullsend's default agent suite coordinates handoffs, workflow states,
