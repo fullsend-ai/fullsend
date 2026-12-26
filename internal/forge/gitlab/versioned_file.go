@@ -89,9 +89,17 @@ func (c *LiveClient) WriteFileIfRevision(ctx context.Context, owner, repo, branc
 // doOnceNoRedirect prevents HTTP redirects from silently replaying a journal or
 // scheduler write, even when the destination is on the same server.
 func (c *LiveClient) doOnceNoRedirect(ctx context.Context, method, path string, body any) (*http.Response, error) {
-	single := *c
+	// LiveClient carries a sync.Mutex (the note-parent cache), so it must
+	// not be copied by value even shallowly (go vet copylocks). Build the
+	// one-shot view field by field, sharing only what a request needs.
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	single.http = &client
+	single := &LiveClient{
+		http:       &client,
+		token:      c.token,
+		baseURL:    c.baseURL,
+		noteTarget: c.noteTarget,
+		afterFunc:  c.afterFunc,
+	}
 	return single.doAttempts(ctx, method, path, body, 1)
 }

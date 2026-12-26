@@ -2580,6 +2580,40 @@ func TestPostReviewCmd_GitLabCoderCannotApprove(t *testing.T) {
 	assert.NotContains(t, err.Error(), "glpat-")
 }
 
+// post-review keeps the plain review marker byte-for-byte in the review
+// body — the format every exact-match reader outside this repo depends
+// on — and carries the CI run ID in a separate hidden marker beside it
+// (#9335): the ID is the same one the status notifier derives in the
+// same process, so the completion's run-affine claim matches the comment
+// this run posts. Outside CI no run marker is posted: the plain marker
+// alone keeps the positional rules.
+func TestReviewRunIDMarker(t *testing.T) {
+	env := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+	assert.Equal(t, "<!-- fullsend:review-run:9876543210 -->",
+		reviewRunIDMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210"})),
+		"a GitHub Actions run scopes the run marker with GITHUB_RUN_ID")
+	assert.Equal(t, "<!-- fullsend:review-run:123456 -->",
+		reviewRunIDMarker(env(map[string]string{"CI_PIPELINE_ID": "123456"})),
+		"a GitLab CI run scopes the run marker with CI_PIPELINE_ID")
+	assert.Equal(t, "<!-- fullsend:review-run:9876543210 -->",
+		reviewRunIDMarker(env(map[string]string{"GITHUB_RUN_ID": "9876543210", "CI_PIPELINE_ID": "123456"})),
+		"GITHUB_RUN_ID wins when both are set")
+	assert.Equal(t, "", reviewRunIDMarker(env(map[string]string{})),
+		"outside CI there is no run marker: the plain review marker keeps the positional rules")
+
+	// The run-scoped marker is what a posting door stores where one value
+	// is all it can write — the Jira comment entity property (#9335); the
+	// GitHub/GitLab body instead keeps the plain marker byte-for-byte
+	// with the run ID in a separate hidden run marker beside it (see
+	// doorRunMarker), and outside CI the plain marker is posted unchanged.
+	assert.Equal(t, "<!-- fullsend:triage-agent:9876543210 -->",
+		scopedDoorMarker("<!-- fullsend:triage-agent -->", env(map[string]string{"GITHUB_RUN_ID": "9876543210"})))
+	assert.Equal(t, "<!-- fullsend:triage-agent -->",
+		scopedDoorMarker("<!-- fullsend:triage-agent -->", env(map[string]string{})))
+}
+
 // The review-findings-v2 projection marker that the agents post-review
 // script places at the start of the body must stay a live, hidden marker,
 // while every other marker in the review is escaped (#8544).

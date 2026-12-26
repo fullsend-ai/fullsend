@@ -17,6 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/forge/jira"
+	"github.com/fullsend-ai/fullsend/internal/marker"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
@@ -719,9 +720,14 @@ func newIssuesPostCommentCmd() *cobra.Command {
 		Use:   "post-comment",
 		Short: "Post a marked comment on an issue or GitLab merge request",
 		Long: `Posts a comment carrying a hidden marker on an issue, or on a GitLab
-merge request. Every run adds a new comment at the end of the thread:
-nothing is edited in place and there are no collapsed "Previous run"
-sections — the thread itself is the history.
+merge request. Every run adds a new comment at the end of the thread.
+The command itself never edits a comment in place; when the run that
+posted it completes, its status merges into that comment (one comment
+per run) when the run's start comment was posted and this comment is an
+eligible result; otherwise (suppressed start comment, later activity
+pushing past the start with no result posted, or a review run whose
+review comment never posted) completion appears as its own comment. There are no
+collapsed "Previous run" sections — the thread itself is the history.
 
 Works across GitHub, GitLab, and Jira via --tracker.
 
@@ -736,9 +742,22 @@ behave on a merge request exactly as on an issue.
 
 The --marker flag identifies this agent's comments. Each agent
 should use a unique marker (e.g. "<!-- fullsend:triage-agent -->").
+The body keeps the plain marker byte-for-byte, and in CI a second
+hidden line beside it carries the run's CI run ID
+("<!-- fullsend:triage-run:<GITHUB_RUN_ID> -->" for the triage
+marker), so a later run of the same bot can tell its own result
+from this one's; outside CI only the plain marker is posted.
+Lookups that match the marker (--only-if-exists, the GitHub
+minimize of superseded results) accept the whole marker family:
+the plain form and every run-scoped form of it. The status merge's
+claim is narrower for a run whose result marker the runner names
+(review, triage, prioritize): it merges into its own run marker's
+scope or the plain legacy form, never another run's scoped form.
 For --tracker jira, the marker is stored as an invisible comment
 entity property rather than embedded in the visible comment body,
-so marker character restrictions do not apply.
+so marker character restrictions do not apply; in CI the property
+carries the marker scoped with the run's CI run ID
+("<!-- fullsend:triage-agent:<GITHUB_RUN_ID> -->").
 
 On GitHub, once the new comment is posted, this identity's earlier
 comments with the same marker are minimized as outdated (collapsed,
@@ -858,9 +877,18 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	printer.Header("Post Comment")
 
 	stickyCfg := sticky.Config{
+		// The door keeps the plain marker byte-for-byte in the body and
+		// carries the run ID in a separate hidden marker beside it — the
+		// review body's shape (#9335, #10277): every exact-match reader
+		// outside this repo keeps working, and the run marker keeps the
+		// claim run-affine. Outside CI there is no run marker: the plain
+		// marker alone keeps the legacy positional rules.
+		// MinimizeSuperseded keys on the marker the caller passed: the
+		// fold matches the whole marker family either way.
 		Marker:             cfg.marker,
+		RunIDMarker:        doorRunMarker(cfg.marker, os.Getenv),
 		DryRun:             cfg.dryRun,
-		MinimizeSuperseded: supersedingResultMarkers[cfg.marker],
+		MinimizeSuperseded: marker.Supersedes(cfg.marker),
 	}
 
 	// Jira stores markers as comment entity properties instead
@@ -870,6 +898,14 @@ func runIssuesPostComment(ctx context.Context, cfg *issuesPostCommentConfig) err
 	// path; otherwise fall back to the body-embedded path used by
 	// GitHub/GitLab.
 	if jc, ok := tc.(*tracker.JiraClient); ok {
+		// One property carries one value, and the visible Jira body
+		// cannot hold a hidden run marker line, so the Jira property
+		// keeps the run-scoped form of the marker: the property lookups
+		// accept the plain base and every scoped form of it, and
+		// timeline analysis reads the scope as the claim's run affinity
+		// (#9335).
+		stickyCfg.Marker = scopedDoorMarker(cfg.marker, os.Getenv)
+		stickyCfg.RunIDMarker = ""
 		// The Jira write path routes every body through
 		// jira.MarkdownToADF, which hard-rejects input over
 		// jira.MaxMarkdownBytes — fullsend's own 32 KiB parse cap,
@@ -973,8 +1009,12 @@ func postTrackerStickyComment(ctx context.Context, tc tracker.Client, project st
 	}
 
 	// Escape marker syntax in the agent-written body before the runner's
-	// own marker is prepended, so the runner's marker is the only live one.
-	markedBody := cfg.Marker + "\n" + statuscomment.NeutralizeMarkers(body)
+	// own markers are prepended, so the runner's markers are the only live
+	// ones: the plain marker byte-for-byte on line 1, the separate run
+	// marker beside it when the door wrote one (see doorRunMarker). The
+	// head is sticky.Config.HeadPrefix, the one construction every
+	// assembly site shares.
+	markedBody := cfg.HeadPrefix() + statuscomment.NeutralizeMarkers(body)
 	// The create path has no history trimming, so cap the body at the
 	// configured size before creating: an oversized single result would
 	// otherwise fail the post.
@@ -1315,19 +1355,30 @@ func resolveTrackerSelf(ctx context.Context, tc tracker.Client) (string, error) 
 	}
 }
 
-// findMarkedTrackerComment returns the first tracker comment whose body
-// contains the given marker string and whose author is exactly self, or nil
-// if none is found. An empty self matches nothing: a comment whose author
-// cannot be verified is never returned for editing.
+// findMarkedTrackerComment returns the first of the poster's own comments
+// whose body carries the marker family the door posts: the exact marker
+// (run-scoped in CI), the plain base form older CLIs posted, or any other
+// run's scoped form of it (#10277, #9335) — so the --only-if-exists gate
+// keeps finding earlier findings across CLIs and runs. An empty self
+// matches nothing: a comment whose author cannot be verified is never
+// returned for editing.
 func findMarkedTrackerComment(comments []tracker.Comment, marker, self string) *tracker.Comment {
 	if self == "" {
 		return nil
+	}
+	base, scoped := tracker.UnscopeMarker(marker)
+	if !scoped {
+		base = marker
 	}
 	for i := range comments {
 		if comments[i].Author != self {
 			continue
 		}
-		if strings.Contains(string(comments[i].Body), marker) {
+		body := string(comments[i].Body)
+		if strings.Contains(body, marker) || strings.Contains(body, base) {
+			return &comments[i]
+		}
+		if _, ok := tracker.RunScopeIn(body, base); ok {
 			return &comments[i]
 		}
 	}

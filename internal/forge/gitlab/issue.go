@@ -397,11 +397,73 @@ func (c *LiveClient) CreateLabel(ctx context.Context, owner, repo string, def fo
 	return nil
 }
 
+// noteableMemoryLimit bounds how many note→parent associations the client
+// remembers. Long-lived callers observe many notes (every ListIssueComments
+// call remembers each listed note); the oldest associations are evicted
+// first, and an evicted note falls back to the documented project scan.
+const noteableMemoryLimit = 4096
+
+// noteParent records which noteable (issue or merge request) a note lives
+// on. parentType is the noteable-type segment of the Notes API URL
+// ("issues" or "merge_requests") — the same vocabulary as
+// WithNoteTarget and the GitLabExtensions methods.
+type noteParent struct {
+	parentType string
+	parentIID  int
+}
+
+// rememberNoteable records that noteID lives on parentType/parentIID, so a
+// later ID-only note operation (GetIssueComment, UpdateIssueComment,
+// DeleteIssueComment) can address the Notes API directly instead of
+// scanning the project for the note's parent (#10276: run completion
+// performs the update and the delete under one finalizer deadline, and two
+// project scans there can exhaust it). GitLab note IDs are unique across
+// the instance, so no project is part of the key. Called on every
+// successful note observation: list, create, direct fetch and direct
+// update/delete.
+func (c *LiveClient) rememberNoteable(parentType string, parentIID, noteID int) {
+	c.noteMu.Lock()
+	defer c.noteMu.Unlock()
+	if c.noteParents == nil {
+		c.noteParents = make(map[int]noteParent)
+	}
+	if _, exists := c.noteParents[noteID]; !exists {
+		if len(c.noteOrder) >= noteableMemoryLimit {
+			oldest := c.noteOrder[0]
+			c.noteOrder = c.noteOrder[1:]
+			delete(c.noteParents, oldest)
+		}
+		c.noteOrder = append(c.noteOrder, noteID)
+	}
+	c.noteParents[noteID] = noteParent{parentType: parentType, parentIID: parentIID}
+}
+
+// knownNoteable returns the IID of the noteable that noteID lives on when
+// the client previously observed the note on this client's noteable type
+// (c.noteTarget) — the only type the ID-only note operations address. It
+// reports false when the note is unknown, or was only observed on the
+// other noteable type (possible via the GitLabExtensions methods, whose
+// callers pass an explicit parentType that may differ from noteTarget); in
+// both cases the caller falls back to the documented project scan.
+func (c *LiveClient) knownNoteable(noteID int) (int, bool) {
+	c.noteMu.Lock()
+	defer c.noteMu.Unlock()
+	parent, ok := c.noteParents[noteID]
+	if !ok || parent.parentType != c.noteTarget {
+		return 0, false
+	}
+	return parent.parentIID, true
+}
+
 // ListIssueComments returns all notes on an issue or merge request, sorted
 // ascending. GitLab calls comments "notes". The target type (issue vs MR) is
 // controlled by WithNoteTarget. It returns an error wrapping
 // forge.ErrPaginationLimit rather than a partial listing when the page cap
-// is reached.
+// is reached. System notes — GitLab's own bookkeeping
+// entries ("mentioned in merge request !N", label changes, …) — are not
+// user comments: GitLab refuses to update them, so they stay out of the
+// listing and can never become a run's rewrite target or a fold candidate
+// (mr.go skips them for the same reason).
 func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, number int) ([]forge.IssueComment, error) {
 	var result []forge.IssueComment
 
@@ -418,6 +480,7 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 			ID        int    `json:"id"`
 			Body      string `json:"body"`
 			CreatedAt string `json:"created_at"`
+			System    bool   `json:"system"`
 			Author    struct {
 				Username string `json:"username"`
 			} `json:"author"`
@@ -427,6 +490,12 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 		}
 
 		for _, r := range raw {
+			if r.System {
+				continue
+			}
+			// Remember the note's parent so the ID-only note operations
+			// below address it directly instead of scanning.
+			c.rememberNoteable(c.noteTarget, number, r.ID)
 			htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
 				c.projectWebURL(owner, repo), c.noteTarget, number, r.ID)
 			result = append(result, forge.IssueComment{
@@ -446,7 +515,9 @@ func (c *LiveClient) ListIssueComments(ctx context.Context, owner, repo string, 
 	return nil, fmt.Errorf("list issue comments: %w", forge.ErrPaginationLimit)
 }
 
-// CreateIssueComment creates a new note on an issue or merge request.
+// CreateIssueComment creates a new note on an issue or merge request. The
+// created note's parent is remembered, so a later ID-only update or delete
+// of it addresses the Notes API directly without a project scan.
 func (c *LiveClient) CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*forge.IssueComment, error) {
 	comment, err := c.createNote(ctx, owner, repo, c.noteTarget, number, body)
 	if err != nil {
@@ -476,6 +547,8 @@ func (c *LiveClient) createNote(ctx context.Context, owner, repo, segment string
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode issue comment: %w", err)
 	}
+
+	c.rememberNoteable(c.noteTarget, number, result.ID)
 
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
 		c.projectWebURL(owner, repo), segment, number, result.ID)
@@ -510,6 +583,7 @@ func (c *LiveClient) fetchNoteDirect(ctx context.Context, owner, repo, parentTyp
 	if err := decodeJSON(resp, &result); err != nil {
 		return nil, fmt.Errorf("decode note %d: %w", noteID, err)
 	}
+	c.rememberNoteable(parentType, parentIID, result.ID)
 	htmlURL := fmt.Sprintf("%s/-/%s/%d#note_%d",
 		c.projectWebURL(owner, repo), parentType, parentIID, result.ID)
 	return &forge.IssueComment{
@@ -533,14 +607,20 @@ func (c *LiveClient) GetNoteOnParent(ctx context.Context, owner, repo, parentTyp
 	return c.fetchNoteDirect(ctx, owner, repo, parentType, parentIID, noteID)
 }
 
-// GetIssueComment fetches a single note by its numeric ID. See
-// UpdateIssueComment for why this requires scanning: GitLab's Notes API
-// requires the noteable IID in the URL, but forge.Client only provides a
-// bare commentID. Returns forge.ErrNotFound (wrapped) if the note cannot
-// be located within the same open+500/closed(+merged) scan bound
-// documented on updateOrDeleteNote.
+// GetIssueComment fetches a single note by its numeric ID. When the client
+// has previously observed the note (a list, create, or explicit-parent call),
+// the remembered parent addresses the note directly with no project scan.
+// Otherwise — see UpdateIssueComment — GitLab's Notes API requires the
+// noteable IID in the URL but forge.Client only provides a bare commentID,
+// so recent noteables are scanned for the note. Returns forge.ErrNotFound
+// (wrapped) if the note cannot be located within the same known-parent and
+// open+500/closed(+merged) scan bound documented on updateOrDeleteNote.
 func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, commentID int) (*forge.IssueComment, error) {
 	proj := projectPath(owner, repo)
+
+	if parentIID, ok := c.knownNoteable(commentID); ok {
+		return c.fetchNoteDirect(ctx, owner, repo, c.noteTarget, parentIID, commentID)
+	}
 
 	nonOpenStates := []string{"closed"}
 	if c.noteTarget == "merge_requests" {
@@ -598,10 +678,13 @@ func (c *LiveClient) GetIssueComment(ctx context.Context, owner, repo string, co
 
 // UpdateIssueComment updates the body of an existing note on an issue.
 // GitLab's note API requires the issue IID in the URL path, but the
-// forge.Client interface only provides the note ID. Since GitLab has no
-// endpoint to look up a note by ID alone, we scan recent issues (open
-// then closed) to locate the note. In practice, this is always called
-// shortly after ListIssueComments or CreateIssueComment on the same issue.
+// forge.Client interface only provides the note ID. When the client has
+// previously observed the note — in practice the status-comment flow
+// always calls this shortly after ListIssueComments or
+// CreateIssueComment on the same note, whose parent was remembered —
+// the note is addressed directly with no project scan. Only a note the
+// client never observed falls back to scanning recent issues (open then
+// closed) to locate it.
 func (c *LiveClient) UpdateIssueComment(ctx context.Context, owner, repo string, commentID int, body string) error {
 	return c.updateOrDeleteNote(ctx, owner, repo, commentID, &body)
 }
@@ -625,17 +708,31 @@ func (c *LiveClient) DeleteIssueComment(ctx context.Context, owner, repo string,
 }
 
 // updateOrDeleteNote finds the issue or merge request containing the given
-// note and either updates its body (when body is non-nil) or deletes it. It
-// scans recent noteables ordered by update time to locate the note
-// efficiently. The noteable type (issue vs MR) is determined by c.noteTarget.
+// note and either updates its body (when body is non-nil) or deletes it.
+// When the client has previously observed the note, its remembered parent
+// addresses the note directly — one API call, no scan (#10276: run
+// completion performs both mutations under one finalizer deadline, and
+// GitLab's ID-only update and delete used to each spend it scanning the
+// project; the delete scan could exhaust what the update left, leaving the
+// merged result alongside a start comment the fallback could not
+// finalize). Otherwise it scans recent noteables ordered by update time to
+// locate the note. The noteable type (issue vs MR) is determined by
+// c.noteTarget.
 //
-// Known limitation: GitLab's Notes API requires the noteable IID to address
-// a note, but the forge.Client interface only passes a bare commentID. This
-// method scans up to 1000 open + 500 closed noteables (issues), or 1000
-// open + 500 closed + 500 merged (MRs), to locate the parent. On projects
-// with more items, the note may not be found even though it exists.
+// Known limitation: for a note the client never observed, GitLab's Notes
+// API requires the noteable IID to address a note, but the forge.Client
+// interface only passes a bare commentID. The fallback scan visits up to
+// 1000 open + 500 closed noteables (issues), or 1000 open + 500 closed +
+// 500 merged (MRs), to locate the parent. On projects with more items,
+// such a note may not be found even though it exists.
 func (c *LiveClient) updateOrDeleteNote(ctx context.Context, owner, repo string, noteID int, body *string) error {
 	proj := projectPath(owner, repo)
+
+	// A note observed earlier (created, listed, fetched or written by
+	// this client) already knows its parent: address it directly.
+	if parentIID, ok := c.knownNoteable(noteID); ok {
+		return c.tryNoteOperation(ctx, proj, c.noteTarget, parentIID, noteID, body)
+	}
 
 	// For issues the non-open states are just "closed". For MRs, GitLab
 	// distinguishes "closed" (rejected/abandoned) from "merged", so both
@@ -721,12 +818,17 @@ func (c *LiveClient) updateOrDeleteNote(ctx context.Context, owner, repo string,
 // note doesn't exist on this noteable. parentType is the noteable type
 // segment of the URL ("issues" or "merge_requests"); callers scanning
 // under c.noteTarget pass that value, while UpdateNoteOnParent passes an
-// explicit, caller-supplied type.
+// explicit, caller-supplied type. A successful operation remembers the
+// note's parent, so later ID-only operations on the same note go direct.
 func (c *LiveClient) tryNoteOperation(ctx context.Context, proj, parentType string, noteableIID, noteID int, body *string) error {
 	notePath := fmt.Sprintf("/projects/%s/%s/%d/notes/%d", proj, parentType, noteableIID, noteID)
 
 	if body == nil {
-		return c.delete_(ctx, notePath)
+		if err := c.delete_(ctx, notePath); err != nil {
+			return err
+		}
+		c.rememberNoteable(parentType, noteableIID, noteID)
+		return nil
 	}
 
 	resp, err := c.put(ctx, notePath, map[string]string{"body": *body})
@@ -734,6 +836,7 @@ func (c *LiveClient) tryNoteOperation(ctx context.Context, proj, parentType stri
 		return err
 	}
 	resp.Body.Close()
+	c.rememberNoteable(parentType, noteableIID, noteID)
 	return nil
 }
 
