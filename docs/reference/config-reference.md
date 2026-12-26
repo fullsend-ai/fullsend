@@ -1677,9 +1677,15 @@ filtered copy, and CI uploads only that copy
 
 | Level | Artifact holds |
 |---|---|
-| `all` | Everything in `output/`, except temporary download files (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). This is the default, so an unset block keeps the artifact as before. |
-| `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl` of each run directory, with content removed as listed below. |
+| `all` | Regular output files, omitting symlinks and temporary download entries (names matching `.fullsend-download-*`, `.*.fullsend-staging` or `.*.redact-*`, at any depth). CI stages the current run's post-scan snapshot, which excludes later writes. Without a snapshot, CI stages metadata for the current run, if identifiable. This is the default. |
+| `metadata` | Only `metrics.json`, `eval-measurements.jsonl` and `run-telemetry.jsonl`, with content removed as listed below. With the CI handoff, stage only the identified run; without the flag, stage eligible metadata from every run. |
 | `none` | No artifact is uploaded. The job still succeeds. |
+
+The 256 MiB per-file limit applies to both staged output and allowlisted metadata,
+including metadata staged as a CI fallback. If an eligible file exceeds the
+limit, preparation fails and clears the staging directory.
+See the [CI artifact handoff contract](../normative/run-artifacts/v1/README.md)
+for run identity and snapshot requirements.
 
 Under `metadata`:
 
@@ -1804,7 +1810,9 @@ At `quiet`:
   A setup error before that, such as a config or provider error, prints in
   full. The level covers the job log only: the status comment on the issue or
   pull request still carries the full run error
-  ([#9627](https://github.com/fullsend-ai/fullsend/issues/9627)).
+  ([#9627](https://github.com/fullsend-ai/fullsend/issues/9627)), except that a
+  failed output scan posts how many files it could not handle rather than a
+  name the agent chose.
 
 **Agent CLI stderr at `quiet`.** The agent CLI (Claude Code, pi, Codex or
 OpenCode) writes its own diagnostics to stderr, and they can quote what the

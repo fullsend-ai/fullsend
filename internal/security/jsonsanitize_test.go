@@ -1079,9 +1079,7 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAcrossRecords(t *testing.T) {
 // cross-record secrets are reported and removed without changing clean records.
 func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 	const runtimeFirst, runtimeLast = `["fixture-one"]`, `["fixture-two"]`
-	redactor := NewSecretRedactor()
-	redactor.runtimeSecrets = func() []string { return []string{runtimeFirst + "\n" + runtimeLast} }
-	p := NewPipeline(NewUnicodeNormalizer(), redactor)
+	registerTestRuntimeSecrets(t, runtimeFirst+"\n"+runtimeLast)
 	const clean = `["keep"]`
 	content := strings.Join([]string{
 		runtimeFirst, runtimeLast, clean, `["\u002d` + pemBegin[1:] + `"]`, `["` + pemEnd + `"]`, clean,
@@ -1090,7 +1088,7 @@ func TestSanitizeJSONLines_DecodedPrivateKeyAndRuntimeSecret(t *testing.T) {
 		failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean, failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean,
 	}, "\n")
 
-	out, findings, err := SanitizeJSONLines([]byte(content), p)
+	out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
 	require.NoError(t, err)
 	assert.Equal(t, want, string(out))
 	assert.Equal(t, []string{RemovalReasonCrossRecord}, OutputRecordRemovals(out))
@@ -1116,14 +1114,12 @@ func assertCriticalFindingNames(t *testing.T, findings []Finding, names ...strin
 func TestSanitizeJSONLines_PrivateKeyAndRuntimeSecretSameRecords(t *testing.T) {
 	first := `["\u002d` + pemBegin[1:] + `"]`
 	last := `["` + pemEnd + `"]`
-	redactor := NewSecretRedactor()
-	redactor.runtimeSecrets = func() []string { return []string{first + "\n" + last} }
-	p := NewPipeline(NewUnicodeNormalizer(), redactor)
+	registerTestRuntimeSecrets(t, first+"\n"+last)
 	const clean = `["keep"]`
 	content := strings.Join([]string{clean, first, last, clean}, "\n")
 	want := strings.Join([]string{clean, failClosedCrossRecordJSON, failClosedCrossRecordJSON, clean}, "\n")
 
-	out, findings, err := SanitizeJSONLines([]byte(content), p)
+	out, findings, err := SanitizeJSONLines([]byte(content), OutputPipeline())
 	require.NoError(t, err)
 	assert.Equal(t, want, string(out))
 	assertCriticalFindingNames(t, findings, "private_key", "runtime_secret")

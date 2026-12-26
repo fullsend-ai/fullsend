@@ -584,7 +584,8 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 | Without `validation_loop` | The agent exited non-zero, or exited 0 with an error reported in its transcript | `agent failed with exit code <code>` |
 
 - With a `validation_loop`, validation is the success gate: an iteration that exits non-zero but
-  writes output that validates still succeeds. A failed run skips the post-script.
+  writes output that validates can still succeed. If no iteration validates, the
+  post-script is skipped.
 - Without a loop, a failed agent that was not killed at the budget still gets its post-script when it left a result file of at most
   4 MiB that parses as a JSON object: `FULLSEND_OUTPUT_FILE` from the harness's runner env, or `agent-result.json`.
   The post-script runs with `FULLSEND_AGENT_EXIT_CODE` set, and the run still fails. With no such
@@ -592,8 +593,27 @@ After the last iteration, `fullsend run` returns an error, and so exits non-zero
 - Without a loop, a behavioral limit (`error_max_turns`, `error_max_budget_usd`) does not fail the
   run, even though the agent exits non-zero. The post-script runs with
   `FULLSEND_AGENT_EXIT_REASON` set so it can report the interruption.
-- `<code>` is the `Agent exit code` value in the Results block. It is `1` when the agent exited 0
-  but its transcript reported an error.
+- `<code>` is the effective agent exit code: it is `1` when the agent exited 0
+  but its transcript reported an error. When a Results block is printed, its
+  `Agent exit code` field shows this value. Some post-run failures return
+  before the Results block.
+- A post-run scan failure makes the run exit non-zero. If the scan contained all
+  affected files, the post-script can still run. With a passed validation loop,
+  it uses the validated iteration's output, even when that isn't the final
+  iteration, without requiring a JSON result file. Without a loop, the runner
+  still requires a result file that parses as a JSON object. A removed or
+  unscanned runner-known result (`FULLSEND_OUTPUT_FILE` or `agent-result.json`,
+  plus `result.json`), uncontained output, or an audit-chain failure blocks
+  posting. A scan failure does not make a timed-out run or a transcript error
+  eligible. If the scan replaced the selected result with a removal marker,
+  skipping the post-script also fails an otherwise successful run.
+- A non-regular output entry, such as a symlink, counts as a scan failure even
+  when the scanner removes it. Removal contains the entry; it does not make
+  the scan pass.
+- If the runner cannot create the findings directory, finds a non-regular
+  `findings.jsonl`, cannot read the chain during verification, or detects an
+  invalid chain, the run fails and the post-script is skipped. No findings
+  file by itself is not a failure.
 
 ## Provider profiles in run output
 
