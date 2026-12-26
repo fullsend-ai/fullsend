@@ -14,6 +14,15 @@ All git forge operations (GitHub API calls, PR comments, issue creation, workflo
 
 **FakeClient coverage:** Every exported `FakeClient` method must have an entry in `fakeClientCalls` in [`internal/forge/fake_test.go`](../../internal/forge/fake_test.go). `TestFakeClient_ErrorInjection` uses that table to assert each method returns its injected error, `TestFakeClient_ThreadSafety` runs it concurrently under `-race`, and `TestFakeClient_CoversAllMethods` fails when an entry is missing or stale. Fake methods must return copies, never slices, maps, or pointers into the fake's own storage: callers read results without holding the fake's lock. Likewise, store copies of caller-supplied slices and maps that a fake method later changes in place: callers keep their own reference.
 
+**Live pull-request descriptions:** `GetPullRequestInfo` returns the current
+GitHub PR body or GitLab MR description in `PullRequestInfo.Body`. This is
+editor-mutable content, distinct from the description captured in a dispatch
+payload. Callers must handle missing descriptions and lookup failures and
+must not treat body text as authenticated origin or authorization evidence.
+Fetching the same text again does not establish who wrote it. Other adapters
+may leave the field empty; callers must not assume it is populated on every
+forge.
+
 **Workflow attempts:** `WorkflowRun.RunAttempt` and `WorkflowJob.RunAttempt`
 identify executions when a forge reuses a run ID for reruns. Zero means the
 attempt is unavailable. The GitHub Actions dispatch-count assertion reuses

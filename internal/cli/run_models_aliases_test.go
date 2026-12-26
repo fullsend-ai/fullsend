@@ -32,7 +32,7 @@ func TestRunAgent_ModelsAliases_UnknownKeyFailsBeforeSandbox(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown alias key")
 	assert.Contains(t, err.Error(), `"grok"`)
@@ -51,7 +51,7 @@ func TestRunAgent_ModelsAliases_RemapIsEchoedAndReachesSandbox(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "sonnet"})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "sonnet"}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox", "validation passed; the run reached sandbox creation")
 
@@ -74,7 +74,7 @@ func TestRunAgent_ModelsAliases_FallbackChainEchoedRemapped(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox")
 	assert.Contains(t, buf.String(), "sonnet → claude-sonnet-5, claude-opus-4-6 (from FULLSEND_FALLBACK_MODELS)",
@@ -91,7 +91,7 @@ func TestRunAgent_ModelsAliases_UnrelatedAliasUnchanged(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "opus"})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "opus"}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox")
 	assert.NotContains(t, buf.String(), "opus →", "no remap for an alias without an entry")
@@ -110,7 +110,7 @@ func TestRunAgent_ModelsAliases_RemapHidesBuiltinDefault(t *testing.T) {
 	var buf bytes.Buffer
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "sonnet"})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{model: "sonnet"}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.NotContains(t, buf.String(), "built-in default")
 }
@@ -130,7 +130,7 @@ func TestRunAgent_RejectedConfigFailsBeforeAgentSourceResolution(t *testing.T) {
 	// "unregistered" has no local harness, so resolution would fall back
 	// to the agents repository if the config were treated as absent.
 	err := runAgent(context.Background(), "unregistered", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+		statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 	assert.NotContains(t, buf.String(), "agents repo")
@@ -160,7 +160,7 @@ func TestRunAgent_BaseOnlyConfigFailsBeforeAgentSourceResolution(t *testing.T) {
 			var buf bytes.Buffer
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50, offline: true}
 			err := runAgent(context.Background(), "unregistered", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-				statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+				statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 			assert.NotContains(t, buf.String(), "agents repo")

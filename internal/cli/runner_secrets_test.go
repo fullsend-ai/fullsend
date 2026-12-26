@@ -505,7 +505,7 @@ func TestRunnerSecretNameRefused_AllowsOrdinaryNames(t *testing.T) {
 		assert.False(t, runnerSecretNameRefused(name), name)
 	}
 	// The named workflow secrets keep their single source.
-	for _, name := range []string{"JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "OTEL_EXPORTER_OTLP_HEADERS",
+	for _, name := range []string{"JIRA_TOKEN", "JIRA_USER_EMAIL", "JIRA_BASE_URL", "FIX_JIRA_CONFIGURED", "OTEL_EXPORTER_OTLP_HEADERS",
 		"GIT_BOT_EMAIL", "OPENSHELL_VERSION", "TARGET_REPO_DIR", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CORE_PROJECT"} {
 		assert.True(t, runnerSecretNameRefused(name), name)
 	}
@@ -804,7 +804,7 @@ func runRunnerSecretAgentTo(t *testing.T, dir string, out io.Writer) error {
 	t.Helper()
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(out), false, runOverrideFlags{})
+		statusOpts{}, ui.New(out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // The CI path: the bundle arrives as a file, which is gone and whose path

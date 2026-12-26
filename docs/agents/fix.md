@@ -85,8 +85,10 @@ than you might expect:
   check run output, or merge readiness indicators. It addresses review
   feedback, not CI failures. (The [code agent](code.md) handles CI failures
   during implementation.)
-- **Issue body.** The fix agent does not read the linked issue. It operates
-  purely on the PR and review context.
+- **Issue body.** Jira-originated PRs/MRs can use the built-in Jira provider
+  to read their originating ticket. This requires a compatible fix harness;
+  see [Jira origin in fix runs](../cli/run.md#jira-origin-in-fix-runs).
+  Other linked issues are outside the fix agent's context.
 
 ### Links and URLs in instructions
 

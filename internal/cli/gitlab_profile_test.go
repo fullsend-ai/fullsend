@@ -1192,7 +1192,7 @@ func TestRunAgent_GitLabCustomHostReachesAttachedProviderPolicy(t *testing.T) {
 			dir := writeGitLabRunFixture(t, tc.agent, tc.role, tc.provider, tc.profileID, tc.profile)
 
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-			err := runAgent(context.Background(), tc.agent, dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+			err := runAgent(context.Background(), tc.agent, dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 			// The stub cannot bootstrap an agent; the provider block and
 			// sandbox creation, which this test checks, run first.
 			require.Error(t, err)
@@ -1312,7 +1312,7 @@ func TestRunAgent_GitLabForgeHostUnresolved(t *testing.T) {
 
 			var buf bytes.Buffer
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
-			err := runAgent(context.Background(), "triage", dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{})
+			err := runAgent(context.Background(), "triage", dir, "", t.TempDir(), "", nil, false, "", "gitlab", "", rFlags, statusOpts{}, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err)
 			data, readErr := os.ReadFile(logPath)
 			require.NoError(t, readErr)

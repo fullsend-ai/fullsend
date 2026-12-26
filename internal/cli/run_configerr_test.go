@@ -64,7 +64,7 @@ func TestRunAgent_MalformedConfigPostsFailureStatus(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runAgent(context.Background(), "review", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, configErrStatusOpts, ui.New(&buf), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, configErrStatusOpts, ui.New(&buf), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 
@@ -86,7 +86,7 @@ func TestRunAgent_MalformedConfigWithoutStatusOptsPostsNothing(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("{{invalid yaml"), 0o644))
 
 	err := runAgent(context.Background(), "review", dir, "", t.TempDir(), "", nil, false, "", "github", "",
-		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&bytes.Buffer{}), false, runOverrideFlags{})
+		resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{}, ui.New(&bytes.Buffer{}), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "loading fullsend config")
 	assert.Zero(t, *mintCalls)

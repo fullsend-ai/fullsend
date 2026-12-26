@@ -53,6 +53,9 @@ func TestShippedAgentJobsCheckDefaultBranchKillSwitch(t *testing.T) {
 					if strings.TrimSuffix(step.Uses, "/") != "./.defaults" {
 						continue
 					}
+					if step.With["agent"] == "__install_only__" {
+						continue
+					}
 					jobs = append(jobs, jobName)
 					assert.Equal(t, "true", step.With[defaultBranchKillSwitchInput],
 						"%s job %q step %q must pass %s: 'true'", tt.file, jobName, step.Name, defaultBranchKillSwitchInput)

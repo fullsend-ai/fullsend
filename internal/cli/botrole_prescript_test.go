@@ -165,7 +165,7 @@ func TestRunAgent_BotRoleHelperEnvReachedPreScriptWithoutOIDC(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{}))
 
 	dump, err := os.ReadFile(marker)
 	require.NoError(t, err, "the pre-script must run; its environment dump is the evidence")
@@ -271,7 +271,7 @@ func TestRunAgent_BotRoleHelperResolvesThroughRunsOwnMint(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{}))
 
 	answer, err := os.ReadFile(marker)
 	require.NoError(t, err, "the pre-script's lookup through the run's helper must produce output")
@@ -347,7 +347,7 @@ func TestRunAgent_BotRoleHelperSkippedWhenLookupImpossible(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{}))
 
 	dump, err := os.ReadFile(marker)
 	require.NoError(t, err, "the pre-script must run; its environment dump is the evidence")

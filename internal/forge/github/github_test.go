@@ -1143,6 +1143,7 @@ func TestGetPullRequestInfo(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"number":   42,
 			"html_url": "https://github.com/owner/repo/pull/42",
+			"body":     "Current PR description",
 			"user":     map[string]any{"login": "alice"},
 			"head": map[string]any{
 				"ref":  "feature",
@@ -1163,6 +1164,7 @@ func TestGetPullRequestInfo(t *testing.T) {
 	info, err := client.GetPullRequestInfo(context.Background(), "owner", "repo", 42)
 	require.NoError(t, err)
 	assert.Equal(t, 42, info.Number)
+	assert.Equal(t, "Current PR description", info.Body)
 	assert.Equal(t, "feature", info.HeadRef)
 	assert.False(t, info.IsFork)
 	assert.Equal(t, "deadbeef", info.HeadSHA)

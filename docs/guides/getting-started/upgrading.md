@@ -388,6 +388,27 @@ administrator, and links to the detailed steps. Each change listed is in the
 release's tag. Releases with no entry, such as v0.56.1 and v0.57.1, need no
 action beyond the [upgrade procedure](#upgrade-procedure).
 
+### Unreleased
+
+- **Jira-originated fix runs.** The CLI adds
+  `fullsend resolve-fix-jira-origin` with `--repo`, `--pr`, `--forge`, and
+  optional `--base-url` flags, plus `fullsend run --artifact-policy-file` and
+  `fullsend prepare-artifacts --run-policy-file` for managed workflow gates.
+  Use a CLI version that includes the origin command. An older pinned CLI or
+  a fix without an eligible PR/MR origin marker runs without Jira credentials,
+  even when the event source is Jira. The action’s `install-method` output reports how
+  it obtained the CLI. A value of `reused` means the action validated and reused
+  an installation from the same job. See [testing workflows](../dev/testing-workflows.md).
+
+  Fullsend now reserves
+  `FULLSEND_JIRA_ORIGIN` for runner-owned issue metadata. Before upgrading,
+  rename or remove any harness-declared variable or runner secret with that
+  name. If `FULLSEND_GITHUB_RUNNER_SECRETS` contains `ARTIFACT_POLICY_FILE` or
+  `FIX_JIRA_CONFIGURED`, remove those entries or rename custom secrets and
+  update their consumers. Both names are now runner-owned and refused when
+  supplied through the runner-secret bundle. See [Jira-originated fix runs](../../cli/run.md#jira-origin-in-fix-runs)
+  and [reserved environment names](../../reference/harness-reference.md#reserved-envsandbox-names).
+
 ### v0.59.0
 
 Released 2026-12-09.

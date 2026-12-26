@@ -52,7 +52,7 @@ func TestRunAgent_FetchOnlyHarnessCoveredListPassesValidation(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "openshell")
 	assert.NotContains(t, err.Error(), "validating allowed remote resources")
@@ -88,7 +88,7 @@ func TestRunAgent_BareDeclarationRemoteResourcesNotSubset(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	err := runAgent(context.Background(), "code", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "validating allowed remote resources")
 	assert.Contains(t, err.Error(), `"https://disallowed.example.com/" is not covered by the org allowlist`)
@@ -134,7 +134,7 @@ func TestRunAgent_FetchOnlyHarnessNoOrgConfigErrors(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50, offline: true}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, runErr)
 	assert.Contains(t, runErr.Error(), "runtime fetch requires a config.yaml with allowed_remote_resources")
 	assert.Contains(t, runErr.Error(), "config.yaml")
@@ -171,7 +171,7 @@ func TestRunAgent_FetchOnlyHarnessMalformedOrgConfigErrors(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50, offline: true}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, runErr)
 	assert.Contains(t, runErr.Error(), "loading fullsend config")
 	assert.NotContains(t, runErr.Error(), "runtime fetch requires")
@@ -210,7 +210,7 @@ func TestRunAgent_URLDirFetchCapableNoOrgConfigErrors(t *testing.T) {
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50, offline: true}
 	printer := ui.New(io.Discard)
 	repoDir := t.TempDir()
-	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{})
+	runErr := runAgent(context.Background(), "triage", dir, "", repoDir, "", nil, false, "", "", "", rFlags, statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, runErr)
 	assert.Contains(t, runErr.Error(), "URL-referenced resources require a config.yaml")
 	assert.NotContains(t, runErr.Error(), "runtime fetch requires")

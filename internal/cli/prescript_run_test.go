@@ -100,7 +100,7 @@ func TestRunAgent_PreScriptSkip_ReturnsBeforeSandboxCreation(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.NoError(t, err)
 }
 
@@ -120,7 +120,7 @@ func TestRunAgent_VertexMissingGCPCredentialsFailsBeforePreScript(t *testing.T) 
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err = runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.ErrorContains(t, err, "GOOGLE_APPLICATION_CREDENTIALS")
 	assert.NoFileExists(t, marker)
 }
@@ -142,7 +142,7 @@ func TestRunAgent_VertexRequiredGCPMountEmptyVariableFailsBeforePreScript(t *tes
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err = runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.EqualError(t, err, "host_files[0]: GOOGLE_APPLICATION_CREDENTIALS is empty; provide a credential file")
 	assert.NoFileExists(t, marker)
 }
@@ -160,7 +160,7 @@ func TestRunAgent_OpenAISkipsVertexCredentialSetup(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.ErrorContains(t, err, "creating sandbox")
 	assert.FileExists(t, marker)
 }
@@ -210,7 +210,7 @@ func TestRunAgent_VertexMissingGCPInputsFailsBeforePreScript(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.ErrorContains(t, err, "FULLSEND_GCP_PROJECT_ID")
 	assert.NoFileExists(t, marker)
 }
@@ -272,7 +272,7 @@ func runSkipHarnessAgent(t *testing.T, dir string, printer *ui.Printer) error {
 	t.Helper()
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	return runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, printer, false, runOverrideFlags{})
+		statusOpts{}, printer, false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 func TestRunAgent_VertexPreservesExistingGCPCredentials(t *testing.T) {
@@ -755,7 +755,7 @@ func TestRunAgent_PreScriptNoSkip_ProceedsToSandboxAndRelaysFalse(t *testing.T) 
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox")
 
@@ -780,7 +780,7 @@ func TestRunAgent_NoPreScript_StillRelaysSkippedFalse(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "creating sandbox")
 
@@ -805,7 +805,7 @@ func TestRunAgent_PreScriptSkip_RelaysSkippedTrue(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
+		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{}))
 
 	data, err := os.ReadFile(out)
 	require.NoError(t, err)
@@ -827,7 +827,7 @@ func TestRunAgent_PreScriptRelayFailureIsHardError(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{})
+		statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{})
 	require.ErrorContains(t, err, "relaying pre-script outputs")
 }
 
@@ -992,7 +992,7 @@ func TestRunAgent_PreScriptExit78_RelaysSkippedTrue(t *testing.T) {
 
 	rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 	require.NoError(t, runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "",
-		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}))
+		rFlags, statusOpts{}, ui.New(io.Discard), false, runOverrideFlags{}, fixJiraDependencies{}))
 
 	data, err := os.ReadFile(out)
 	require.NoError(t, err)
@@ -1353,7 +1353,7 @@ func TestRunAgent_VertexSubagentCredentials(t *testing.T) {
 			var out bytes.Buffer
 			rFlags := resolveFlags{maxDepth: 10, maxResources: 50}
 			err := runAgent(context.Background(), "code", dir, "", t.TempDir(), "", nil, false, "", "", "", rFlags,
-				statusOpts{}, ui.New(&out), false, runOverrideFlags{})
+				statusOpts{}, ui.New(&out), false, runOverrideFlags{}, fixJiraDependencies{})
 			require.Error(t, err, "the stub never creates a sandbox")
 			if len(tc.wantErr) > 0 {
 				for _, want := range tc.wantErr {

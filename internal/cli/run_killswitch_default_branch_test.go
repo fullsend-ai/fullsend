@@ -155,7 +155,7 @@ func (f *defaultBranchFixture) run(t *testing.T, ctx context.Context, dir, forge
 	t.Helper()
 	return runAgent(ctx, "code", dir, "", t.TempDir(), "", nil, false, "", forgeFlag, "",
 		resolveFlags{maxDepth: 10, maxResources: 50, checkDefaultBranchKillSwitch: check, defaultBranchClient: f.client},
-		sOpts, ui.New(out), false, runOverrideFlags{})
+		sOpts, ui.New(out), false, runOverrideFlags{}, fixJiraDependencies{})
 }
 
 // TestRunAgent_DefaultBranchKillSwitch covers #10393: a run whose checkout
