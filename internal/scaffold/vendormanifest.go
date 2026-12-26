@@ -139,6 +139,7 @@ var vendoredReusableWorkflows = []string{
 	JiraPollDirectWorkflow,
 	"reusable-poll-jira.yml",
 	"reusable-prioritize.yml",
+	"reusable-repos-plan.yml",
 	"reusable-repos-preview.yml",
 }
 

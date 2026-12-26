@@ -68,3 +68,58 @@ raw diagnostics.
 The publisher updates its own comment with the calling repository's
 `GITHUB_TOKEN` and needs only `pull-requests: write`. It runs only when
 called. Installing fullsend does not yet add a caller for it.
+
+## Shared repos caller
+
+Use `scaffold.ReposCallerPath` (`.github/workflows/fullsend-repos.yml`)
+for the bootstrap PR, upgrades, the managed CODEOWNERS entry and the
+caller checks in the reusable workflows. `RenderReposCaller` takes the
+reviewed upstream commit SHA and the workflow paths from that commit. It refuses
+to render until the plan, preview publisher, apply and drift workflows
+are all present. The installer does not yet emit this file.
+
+| Event | Route | Access |
+| --- | --- | --- |
+| Same-repository PR changing the root `repos.yaml` | Preview | Installer read, separate PR comment |
+| Default-branch push changing the root `repos.yaml` | Apply | Installer write after verification |
+| Daily schedule at 05:23 UTC | Drift | Installer read, separate issue publisher |
+
+Before reading the manifest or requesting installer access, the upstream
+plan workflow checks that `github.workflow_ref` names the managed caller
+in the event repository at the PR merge ref and that `github.workflow_sha`
+matches the event SHA. Only the owner and repository names ignore case.
+The separate `job.workflow_sha` pins the trusted Fullsend code.
+
+The plan reads the regular `repos.yaml` blob at the PR head, which can
+differ from the merge commit. It checks the 1 MiB limit before downloading the blob
+and verifies its byte count. It does not check out PR code or load files
+from the PR alongside the manifest. A manifest that needs a local preset can fail
+the preview. The job builds the CLI and loads the actions from the same
+upstream commit. After the build it checks that the PR is still open at
+the same head in the same repository. A stale run skips the token request
+and the comment. Only the preview step receives the installer read token.
+The publisher receives a filtered report and an access status.
+
+### Apply on merge
+
+The caller's event filters select jobs. A scheduled run can only select
+drift. The mint authenticates the trusted reusable apply workflow at its
+reviewed, immutable revision and enforces the repository, push event and
+default-branch restrictions. It needs no list of allowed caller files.
+
+Before requesting `installer/write`, the reusable apply workflow must
+verify both conditions using GitHub's run and push data. Caller inputs
+cannot establish either condition.
+
+1. `github.workflow_ref` names the managed caller in the event repository
+   at the full default-branch ref. Only the owner and repository names
+   ignore case. The full workflow path and ref must match exactly.
+   Require `github.workflow_sha` to equal `github.sha`.
+2. Comparing the push event's `before` and `after` commits shows a change
+   to the root `repos.yaml`.
+
+If either check fails or cannot be completed, stop before the token
+request. Apply only the triggering commit. Repeat
+the checks on a re-run of the original merge. In a sandbox, verify that a
+different caller on the same qualifying push makes no `installer/write`
+request.
