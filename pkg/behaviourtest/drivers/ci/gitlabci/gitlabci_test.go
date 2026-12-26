@@ -786,6 +786,30 @@ func TestCountHarnessDispatches_ExcludesCancelledJob(t *testing.T) {
 	assert.Equal(t, 1, count)
 }
 
+// A running pipeline may not list the agent's job yet, so the count must
+// wait for it rather than settle at zero.
+func TestCountHarnessDispatches_WaitsForRunningPipelineWithoutAgentJob(t *testing.T) {
+	t.Parallel()
+
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client := forge.NewFakeClient()
+	client.WorkflowRunsList = map[string][]forge.WorkflowRun{
+		"org/repo/": {{ID: 10, Status: "in_progress", CreatedAt: "2026-01-02T00:00:00Z"}},
+	}
+
+	d := newTestDriver(client)
+	d.afterFunc = func(time.Duration) <-chan time.Time {
+		client.WorkflowRunsList["org/repo/"][0].Status = "completed"
+		client.WorkflowRunJobs = map[int][]forge.WorkflowJob{
+			10: {{ID: 1, Name: "fullsend triage agent", Status: "completed", Conclusion: "success"}},
+		}
+		return instantAfter(0)
+	}
+	count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "triage", after)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+}
+
 func TestCountHarnessDispatches_APIError(t *testing.T) {
 	t.Parallel()
 

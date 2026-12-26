@@ -804,10 +804,10 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 			pending++
 		case hasJob && !isConcurrencySuperseded(job.Conclusion):
 			count++
-			// Pipelines without the agent's job are not counted as pending.
-			// On a busy multi-pipeline project, unrelated in-progress
-			// pipelines would cause false pending counts and delay the
-			// settle loop unnecessarily.
+		case !hasJob && r.Status != "completed":
+			// A later stage's job may not be listed yet, so a running
+			// pipeline cannot be classified (as in WaitForHarnessAgentRound).
+			pending++
 		}
 	}
 	return count, pending, nil

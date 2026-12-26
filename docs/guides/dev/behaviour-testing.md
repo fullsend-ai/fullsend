@@ -724,7 +724,7 @@ BEHAVIOUR_APP_SET=fullsend-test # App set the emulator was seeded with
 BEHAVIOUR_POOL_SIZE=            # slots in halfsend
 BEHAVIOUR_FEATURES=             # space-separated feature paths for TestBehaviourSuite; default: every feature
 BEHAVIOUR_RUN_POLL_INTERVAL=15s # how often a harness-run wait polls a detected run
-BEHAVIOUR_NEGATIVE_SETTLE=90s   # how long a negative (did-not-run) assertion waits
+BEHAVIOUR_NEGATIVE_SETTLE=90s   # how long a negative (did-not-run) assertion waits for a run to appear
 ```
 
 `BEHAVIOUR_FEATURES`, `BEHAVIOUR_RUN_POLL_INTERVAL` and
@@ -1844,6 +1844,8 @@ The `fork-dispatch.feature` file defines the canonical fork-PR behaviour contrac
 **`a disabled custom harness "<name>" with:`** — Registers the harness YAML under `.fullsend/harness/<name>.yaml` and adds an agent entry with `enabled: false` to the repo's `config.yaml`. Use this step for negative dispatch assertions where a single agent should be excluded while other agents in the same scenario continue to run. This is *not* the kill switch; for the global emergency stop that blocks all harnesses, use `the kill switch is active`.
 
 **`the harness dispatch completes with an empty matrix`** — Waits for the harness workflow run(s) created since the last trigger step, then requires every run that was not cancelled or skipped (a skipped run, such as the shim run for a bot comment, ran no job) to have completed with its `Harness dispatch` job succeeded and no `Harness run (<agent>)` job scheduled. It fails if the dispatch job failed or an agent was scheduled, and keeps waiting while no run exists yet or a run is still in progress, so a denial is never inferred from a missing or failed run. Pair it with `agent did not run` and `dispatched exactly 0 times` for denial scenarios. It needs a CI driver that implements the optional `ci.EmptyMatrixWaiter`; the GitHub Actions driver does.
+
+**`harness "<agent>" agent did not run`** — Waits until `BEHAVIOUR_NEGATIVE_SETTLE` (90s) has passed since the scenario's trigger time, so a run has time to appear, then waits for the harness runs since that time to finish. It fails if any of them holds a job for the agent that was not skipped. A completed GitHub run whose job list does not show the harness matrix yet is read again for up to 30 seconds. A run created after the first wait is not noticed.
 
 **`the harness "<agent>" run was skipped by its pre-script`** — Downloads
 the artifacts for `<agent>` from the workflow run the scenario is tracking

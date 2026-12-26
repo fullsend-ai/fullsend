@@ -56,7 +56,10 @@ func newDispatchReadsClient(after time.Time) *dispatchReadsClient {
 			run.Conclusion = "skipped"
 		}
 		runs = append(runs, run)
-		jobs[id] = []forge.WorkflowJob{{ID: id, RunAttempt: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"}}
+		jobs[id] = []forge.WorkflowJob{
+			{ID: id, RunAttempt: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"},
+			{ID: 100 + id, RunAttempt: 1, Name: "dispatch / Harness run (${{ matrix.agent }})", Status: "completed", Conclusion: "skipped"},
+		}
 	}
 	// The target dispatch is older than the ten newest runs.
 	jobs[1] = []forge.WorkflowJob{{ID: 1, RunAttempt: 1, Name: "dispatch / Harness run (fix)", Status: "completed", Conclusion: "success"}}
@@ -132,7 +135,7 @@ func TestHarnessDispatchAssertions_NotStartedRunJobs(t *testing.T) {
 			fake.Errors["ListWorkflowRunJobs"] = forge.ErrJobsListingNotFoundFirstPage
 			d := &Driver{Client: fake}
 
-			count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil)
+			count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil, nil)
 			require.NoError(t, err)
 			assert.Zero(t, count)
 			assert.Equal(t, 1, pending)
@@ -242,7 +245,7 @@ func TestCountHarnessDispatches_WaitingRunHoldsCompletedAgentJob(t *testing.T) {
 			}}
 			fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{1: {tc.job}}
 			d := &Driver{Client: fake}
-			count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil)
+			count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tc.count, count)
 			assert.Equal(t, tc.pend, pending)
@@ -256,7 +259,7 @@ func TestCountHarnessDispatches_WaitingRunHoldsCompletedAgentJob(t *testing.T) {
 		}}
 		fake.Errors["ListWorkflowRunJobs"] = forge.ErrJobsListingNotFoundFirstPage
 		d := &Driver{Client: fake}
-		count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil)
+		count, pending, err := d.settleHarnessDispatchCount(context.Background(), "org", "repo", "fix", after, nil, nil)
 		require.NoError(t, err)
 		assert.Zero(t, count)
 		assert.Equal(t, 1, pending)
@@ -288,6 +291,55 @@ func TestCountHarnessDispatches_CompletedRunJobsBecomeVisible(t *testing.T) {
 			assert.Equal(t, 2, client.jobReads[1], "reread the inconclusive listing, then cache the decisive match")
 			assert.Equal(t, 6, client.polls, "a pending sibling keeps the assertion polling")
 			assert.Equal(t, run, client.WorkflowRunsList["org/repo/fullsend.yaml"][31], "completed run metadata stays unchanged")
+		})
+	}
+}
+
+// A completed run's job listing can lag. With no pending sibling to keep the
+// count polling, the run itself must be read again until it shows its matrix.
+func TestCountHarnessDispatches_RereadsLaggingListingOfOnlyRun(t *testing.T) {
+	t.Parallel()
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	route := forge.WorkflowJob{ID: 1, RunAttempt: 1, Name: "dispatch / Route", Status: "completed", Conclusion: "success"}
+	skippedStage := forge.WorkflowJob{ID: 2, RunAttempt: 1, Name: "dispatch / Fix", Status: "completed", Conclusion: "skipped"}
+	placeholder := forge.WorkflowJob{ID: 3, RunAttempt: 1, Name: "dispatch / Harness run (${{ matrix.agent }})", Status: "completed", Conclusion: "skipped"}
+	agentJob := forge.WorkflowJob{ID: 4, RunAttempt: 1, Name: "dispatch / Harness run (fix)", Status: "completed", Conclusion: "success"}
+	for _, tc := range []struct {
+		name        string
+		first, late []forge.WorkflowJob
+		count       int
+		waits       int
+	}{
+		{"agent job appears late", []forge.WorkflowJob{route}, []forge.WorkflowJob{route, agentJob}, 1, 2},
+		{"agent job appears late beside a skipped stage", []forge.WorkflowJob{route, skippedStage}, []forge.WorkflowJob{route, skippedStage, agentJob}, 1, 2},
+		{"empty matrix appears late", nil, []forge.WorkflowJob{route, placeholder}, 0, 2},
+		{"matrix never appears", []forge.WorkflowJob{route}, []forge.WorkflowJob{route}, 0, maxJobsRereads},
+		{"empty matrix visible at once", []forge.WorkflowJob{route, placeholder}, nil, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := forge.NewFakeClient()
+			fake.WorkflowRunsList = map[string][]forge.WorkflowRun{"org/repo/fullsend.yaml": {
+				{ID: 1, RunAttempt: 1, Status: "completed", Conclusion: "success", CreatedAt: after.Format(time.RFC3339)},
+			}}
+			fake.WorkflowRunJobs = map[int][]forge.WorkflowJob{1: tc.first}
+			waits := 0
+			d := &Driver{Client: fake, afterFunc: func(time.Duration) <-chan time.Time {
+				if waits++; waits == 2 {
+					fake.WorkflowRunJobs[1] = tc.late
+				}
+				return instantAfter(0)
+			}}
+			count, err := d.CountHarnessDispatches(context.Background(), "org", "repo", "fix", after)
+			require.NoError(t, err)
+			assert.Equal(t, tc.count, count)
+			assert.Equal(t, tc.waits, waits)
+			err = d.AssertNoHarnessAgentArtifact(context.Background(), "org", "repo", "fix", after)
+			if tc.count > 0 {
+				require.ErrorContains(t, err, "not to run")
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }

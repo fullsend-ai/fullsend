@@ -15,11 +15,12 @@ import (
 )
 
 // mockCIDriver implements ci.Driver with configurable CountHarnessDispatches,
-// DownloadNamedArtifactFromRun, WaitForHarnessAgentRound, and WaitForWorkflow
+// AssertNoHarnessAgentArtifact, DownloadNamedArtifactFromRun, WaitForHarnessAgentRound, and WaitForWorkflow
 // stubs.
 type mockCIDriver struct {
 	ci.Driver                  // satisfies the full interface; untested methods panic
 	countFn                    func(ctx context.Context, owner, repo, agent string, after time.Time) (int, error)
+	assertNoArtifactFn         func(ctx context.Context, owner, repo, agent string, after time.Time) error
 	downloadNamedArtifactFn    func(ctx context.Context, owner, repo string, runID int, artifactName, destDir string) error
 	waitForHarnessAgentRoundFn func(ctx context.Context, owner, repo, agent string, after time.Time, consumed map[int]bool) (*forge.WorkflowRun, error)
 	waitForWorkflowFn          func(ctx context.Context, owner, repo, workflowFile string, after time.Time, event string) (*forge.WorkflowRun, error)
@@ -27,6 +28,10 @@ type mockCIDriver struct {
 
 func (m *mockCIDriver) CountHarnessDispatches(ctx context.Context, owner, repo, agent string, after time.Time) (int, error) {
 	return m.countFn(ctx, owner, repo, agent, after)
+}
+
+func (m *mockCIDriver) AssertNoHarnessAgentArtifact(ctx context.Context, owner, repo, agent string, after time.Time) error {
+	return m.assertNoArtifactFn(ctx, owner, repo, agent, after)
 }
 
 func (m *mockCIDriver) DownloadNamedArtifactFromRun(ctx context.Context, owner, repo string, runID int, artifactName, destDir string) error {
