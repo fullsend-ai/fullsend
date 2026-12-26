@@ -41,8 +41,10 @@ setting it to null, or leaving a bare `roles:` key all inherit the
 parent/default selection, while an explicit `roles: []` selects none.
 Built-ins are resolved from the `fullsend-ai/agents` release that matches the
 CLI version as `fullsend run` resolves them, with the GitHub token
-`fullsend run` uses when one is available; agents registered with a `source:`
-are also included
+`fullsend run` uses when one is available, or from a configured Forgejo
+instance when `FULLSEND_FORGEJO_URL` is set, as in
+[`fullsend run`](run.md#agent-definitions-from-a-forgejo-instance); agents
+registered with a `source:` are also included
 ([Check which agents handle Jira events](../guides/user/jira-integration.md#setup-overview)).
 
 ### Configuration
