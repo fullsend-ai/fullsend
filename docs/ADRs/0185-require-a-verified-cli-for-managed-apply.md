@@ -52,10 +52,14 @@ Two commits take part in an apply, and this ADR keeps them apart:
 
 The shared fullsend action currently checks only which commit the release tag
 points to. It maps a commit to a release tag, and it downloads that release's
-asset. It does not verify that the asset was built from that commit. When no
-release exists for the commit, it builds from source at the commit. The
-reusable workflows pass the commit of the running workflow as the version of
-the action (read at commit `6f45a43bd98679229f5f77284fd14f3d69d18fce`).
+asset. It does not verify that the asset was built from that commit. When a
+release tag matches the input commit, the action uses that tag as the source
+ref if the release lookup returns 404. When no tag matches, the action falls
+back to a source build and uses the commit SHA as the source ref. A tag is a
+name that can differ from the commit, so in either case managed apply must
+build from the exact upstream workflow commit. The reusable workflows pass the
+commit of the running workflow as the version of the action (read at commit
+`6f45a43bd98679229f5f77284fd14f3d69d18fce`).
 
 This ADR aims to say which CLI managed apply must use.
 
@@ -73,6 +77,12 @@ The managed apply workflow gets that CLI in one of two ways, in this order:
    upstream commit. A tag lookup alone is not sufficient: a tag that points at
    the commit does not show that the asset was built from it. The workflow must
    add this verification, or it must not use the release asset.
+
+   Fullsend already signs release checksums with Sigstore. The self-update
+   verifier in `internal/selfupdate/verify.go` checks that signature against
+   the release workflow identity and the release tag. Managed apply can reuse
+   that verification as part of establishing provenance. It must still verify
+   that the asset was built from the exact upstream workflow commit.
 2. **A build from source at that commit.** When no release asset is verified,
    the workflow builds the CLI from source at that commit. For example, when
    `fullsend_ref` is a branch such as `main`, the workflow can resolve it to a
