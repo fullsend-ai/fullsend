@@ -19,7 +19,7 @@ func TestBehaviourSuite(t *testing.T) {
 
 // featurePaths is every feature, or the space-separated godog paths in
 // BEHAVIOUR_FEATURES (relative to this directory, e.g.
-// "features/triage/triage.feature" or "features/dispatch"), so one feature
+// "features/pipeline/triage.feature" or "features/dispatch"), so one feature
 // can run without a tag on it.
 func featurePaths() []string {
 	if paths := strings.Fields(os.Getenv("BEHAVIOUR_FEATURES")); len(paths) > 0 {

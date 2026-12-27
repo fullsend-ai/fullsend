@@ -36,7 +36,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 STATE="${STATE_DIR:-${RUNNER_TEMP:-/tmp}/bt-github-emulator}"
 mkdir -p "$STATE"
-FEATURES=("${@:-features/triage/triage.feature}")
+FEATURES=("${@:-features/pipeline/triage.feature}")
 SUITE="${BT_SUITE:-behaviour}"
 case "$SUITE" in
   behaviour) AGENTS_SEED="${AGENTS_SEED:-0}" ;;

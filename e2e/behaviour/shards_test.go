@@ -19,7 +19,7 @@ import (
 )
 
 // The shard files, relative to this directory. Their entries are relative to
-// this directory too, e.g. "features/triage/triage.feature:6".
+// this directory too, e.g. "features/pipeline/triage.feature:7".
 const (
 	shardFeaturesDir   = "features"
 	shardsListFile     = "github-emulator/shards.txt"

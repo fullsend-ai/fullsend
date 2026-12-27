@@ -237,7 +237,7 @@ func TestGivenVaultServer(t *testing.T) {
 		for _, name := range []string{"first", "second", "third"} {
 			var logs []string
 			w := &world.World{
-				ScenarioURI:  "features/platform/vault-runner-secrets.feature",
+				ScenarioURI:  "features/runner-secrets/vault-runner-secrets.feature",
 				ScenarioName: name,
 				Logf:         func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) },
 			}

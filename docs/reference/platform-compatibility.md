@@ -60,11 +60,14 @@ Git change tracking: pull and merge requests, CI execution and code review.
 
 | Capability area | GitHub | GitLab | Forgejo |
 | --- | --- | --- | --- |
-| code | 2 ✅ | 2 ❌ | 2 ❌ |
-| dispatch | 25 ✅ · 1 🟡 | 10 ⏭ · 16 ❌ | 26 ❌ |
-| platform | 18 ✅ | 16 ⏭ · 2 ❌ | 18 ❌ |
-| review | 1 ✅ | 1 ⏭ | 1 ❌ |
-| runtime | 8 ✅ · 7 🟡 | 15 ❌ | 15 ❌ |
+| authorization | 9 ✅ | 7 ⏭ · 2 ❌ | 9 ❌ |
+| forks | 5 ✅ · 1 🟡 | 6 ⏭ | 6 ❌ |
+| harness | 8 ✅ | 8 ❌ | 8 ❌ |
+| mint | 4 ✅ | 4 ⏭ | 4 ❌ |
+| pipeline | 4 ✅ | 1 ⏭ · 3 ❌ | 4 ❌ |
+| runner-secrets | 9 ✅ | 9 ⏭ | 9 ❌ |
+| runtimes | 7 ✅ · 7 🟡 | 14 ❌ | 14 ❌ |
+| triggers | 8 ✅ | 8 ❌ | 8 ❌ |
 | **Total** | **54 ✅ · 8 🟡** | **27 ⏭ · 35 ❌** | **62 ❌** |
 
 ### Work-item tracker layer
@@ -73,136 +76,157 @@ Work-item tracking: issues, slash commands, labels and status notifications.
 
 | Capability area | GitHub Issues | GitLab Issues | Jira |
 | --- | --- | --- | --- |
-| actors | 1 ✅ | 1 ❌ | 1 ❌ |
-| dispatch | 9 ✅ · 8 — | 9 ❌ · 8 — | 8 ✅ · 9 ❌ |
-| triage | 2 ✅ | 1 ⏭ · 1 ❌ | 2 ❌ |
+| authorization | 7 ✅ | 7 ❌ | 7 ❌ |
+| jira | 8 — | 8 — | 8 ✅ |
+| pipeline | 3 ✅ | 1 ⏭ · 2 ❌ | 3 ❌ |
+| triggers | 2 ✅ | 2 ❌ | 2 ❌ |
 | **Total** | **12 ✅ · 8 —** | **1 ⏭ · 11 ❌ · 8 —** | **8 ✅ · 12 ❌** |
 
 ## Forge layer scenarios
 
-### code
+### authorization
 
 | Scenario | GitHub | GitLab | Forgejo | Gate |
 | --- | --- | --- | --- | --- |
-| [Code run is renamed into the issue namespace and other branches are untouched](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/code/branch-namespace.feature#L31) | ✅ | ❌ | ❌ | `applier-branch-namespace` |
-| [Conforming branch is pushed without rename](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/code/branch-namespace.feature#L46) | ✅ | ❌ | ❌ | `applier-branch-namespace` |
+| [&lt;actor&gt; comments "/fs-do" and labels the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/actor-authorization.feature#L55) | ✅ | ❌ | ❌ |  |
+| [outsider comments "/fs-do" on the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/actor-authorization.feature#L71) | ✅ | ❌ | ❌ |  |
+| [outsider opens a pull request from a fork](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/actor-authorization.feature#L82) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/bot-actor-authorization.feature#L92) | ✅ | ⏭ | ❌ |  |
+| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/bot-actor-authorization.feature#L115) | ✅ | ⏭ | ❌ |  |
+| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/bot-actor-authorization.feature#L141) | ✅ | ⏭ | ❌ |  |
+| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/bot-actor-authorization.feature#L163) | ✅ | ⏭ | ❌ |  |
+| [/fs-fix starts fix for the write actor but not the triage actor](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/fix-authorization.feature#L16) | ✅ | ⏭ | ❌ |  |
+| [only the registered review bot's changes-requested review starts fix](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/fix-authorization.feature#L47) | ✅ | ⏭ | ❌ |  |
 
-### dispatch
-
-| Scenario | GitHub | GitLab | Forgejo | Gate |
-| --- | --- | --- | --- | --- |
-| [Base-composed harnesses dispatch with local and remote base variants](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/base-dispatch.feature#L8) | ✅ | ❌ | ❌ |  |
-| [Child without trigger inherited base trigger and dispatches](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/base-dispatch.feature#L66) | ✅ | ❌ | ❌ |  |
-| [Issue label dispatches issue-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/dispatch.feature#L7) | ✅ | ❌ | ❌ |  |
-| [PR label dispatches PR-only harness but not issue-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/dispatch.feature#L32) | ✅ | ❌ | ❌ |  |
-| [Disabled harness is not dispatched while enabled one triggers](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/dispatch.feature#L69) | ✅ | ❌ | ❌ |  |
-| [PR review dispatches review-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/dispatch.feature#L106) | ✅ | ❌ | ❌ |  |
-| [A fetch-capable harness with a prefix outside the config allowlist fails the run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fetch-allowlist-gate.feature#L26) | ✅ | ❌ | ❌ | `fetch-allowlist-gate` |
-| [/fs-fix starts fix for the write actor but not the triage actor](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fix-authorization.feature#L16) | ✅ | ⏭ | ❌ |  |
-| [only the registered review bot's changes-requested review starts fix](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fix-authorization.feature#L47) | ✅ | ⏭ | ❌ |  |
-| [Fork PR is reviewed only after a maintainer comments /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-bash-routing.feature#L16) | ✅ | ⏭ | ❌ |  |
-| [Fork PR from an authorized author is reviewed without a comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-bash-routing.feature#L35) | 🟡 | ⏭ | ❌ | `fork-pr-workflow-run` |
-| [Fork PR dispatches a harness only from a maintainer comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L17) | ✅ | ⏭ | ❌ |  |
-| [Fork PR kill switch blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L94) | ✅ | ⏭ | ❌ |  |
-| [Fork PR kill switch in config.base.yaml blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L114) | ✅ | ⏭ | ❌ |  |
-| [Fork PR push does not dispatch; a maintainer comment does](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/fork-dispatch.feature#L134) | ✅ | ⏭ | ❌ |  |
-| [SSRF PreToolUse hook blocks a disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/hooks-loaded.feature#L13) | ✅ | ❌ | ❌ |  |
-| [an on-demand retro trigger skips the retro on close and keeps /fs-retro](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/retro-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
-| [a close trigger skips retro when a bot without write access closes the pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/retro-cel-route.feature#L39) | ✅ | ❌ | ❌ |  |
-| [a triage actor cannot start retro with /fs-retro](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/retro-cel-route.feature#L58) | ✅ | ❌ | ❌ |  |
-| [an on-demand review trigger skips the automatic review and keeps /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/review-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
-| [An overlay that reads a shadowed .event is refused](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature#L23) | ✅ | ⏭ | ❌ | `runner-secret-overlay-guard` |
-| [An overlay guarded on runtime.forge runs](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature#L54) | ✅ | ⏭ | ❌ |  |
-| [URL-sourced harness with CEL trigger dispatches agent](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L8) | ✅ | ❌ | ❌ |  |
-| [Config mixes URL-sourced and local harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L30) | ✅ | ❌ | ❌ |  |
-| [URL source with bad integrity hash is skipped and dispatch continues](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L65) | ✅ | ❌ | ❌ |  |
-| [URL source not in allowlist fails config validation](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/url-dispatch.feature#L101) | ✅ | ❌ | ❌ |  |
-
-### platform
+### forks
 
 | Scenario | GitHub | GitLab | Forgejo | Gate |
 | --- | --- | --- | --- | --- |
-| [&lt;actor&gt; comments "/fs-do" and labels the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L55) | ✅ | ❌ | ❌ |  |
-| [outsider comments "/fs-do" on the issue](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L71) | ✅ | ❌ | ❌ |  |
-| [outsider opens a pull request from a fork](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/actor-authorization.feature#L82) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; posts "/fs-do" and labels the issue "do-it"](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L92) | ✅ | ⏭ | ❌ |  |
-| [&lt;actor&gt; posts "/fs-do" and labels the issue "do-it" without a bot role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L115) | ✅ | ⏭ | ❌ |  |
-| [registered &lt;actor&gt; submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L141) | ✅ | ⏭ | ❌ |  |
-| [unregistered e2e bot submits a review comment on a pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-actor-authorization.feature#L163) | ✅ | ⏭ | ❌ |  |
-| [bot-role lookup for &lt;identity&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/bot-role-lookup.feature#L28) | ✅ | ⏭ | ❌ |  |
-| [&lt;role&gt; at &lt;level&gt; for &lt;repos&gt; through the &lt;workflow host&gt; workflow host](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-scope.feature#L33) | ✅ | ⏭ | ❌ |  |
-| [The write actor gets mint status through the CLI](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-status.feature#L25) | ✅ | ⏭ | ❌ |  |
-| [Mint status with the &lt;credential&gt; for the &lt;mint address&gt; fails as &lt;outcome&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/mint-status.feature#L32) | ✅ | ⏭ | ❌ |  |
-| [Trace headers from Vault authenticate to the protected trace collector](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L26) | ✅ | ⏭ | ❌ |  |
-| [A Jira token from Vault reaches only the host-side script that declares it](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L55) | ✅ | ⏭ | ❌ |  |
-| [Generic OTLP headers from Vault stay distinct from the trace-specific headers](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L87) | ✅ | ⏭ | ❌ |  |
-| [A runner secrets bundle from Vault stays host-side](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L121) | ✅ | ⏭ | ❌ |  |
-| [An invalid Vault connection in trusted configuration stops the run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L158) | ✅ | ⏭ | ❌ |  |
-| [A pull request cannot redirect a Vault secret](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L192) | ✅ | ⏭ | ❌ |  |
-| [A failed Vault lookup does not fall back to the native secret](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/platform/vault-runner-secrets.feature#L222) | ✅ | ⏭ | ❌ |  |
+| [Fork PR is reviewed only after a maintainer comments /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-bash-routing.feature#L16) | ✅ | ⏭ | ❌ |  |
+| [Fork PR from an authorized author is reviewed without a comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-bash-routing.feature#L35) | 🟡 | ⏭ | ❌ | `fork-pr-workflow-run` |
+| [Fork PR dispatches a harness only from a maintainer comment](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-dispatch.feature#L17) | ✅ | ⏭ | ❌ |  |
+| [Fork PR kill switch blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-dispatch.feature#L94) | ✅ | ⏭ | ❌ |  |
+| [Fork PR kill switch in config.base.yaml blocks all harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-dispatch.feature#L114) | ✅ | ⏭ | ❌ |  |
+| [Fork PR push does not dispatch; a maintainer comment does](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/forks/fork-dispatch.feature#L134) | ✅ | ⏭ | ❌ |  |
 
-### review
+### harness
 
 | Scenario | GitHub | GitLab | Forgejo | Gate |
 | --- | --- | --- | --- | --- |
-| [A second review run minimizes the first review and risk-assessment comments](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/review/review-re-run-minimize.feature#L18) | ✅ | ⏭ | ❌ |  |
+| [Base-composed harnesses dispatch with local and remote base variants](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/base-dispatch.feature#L8) | ✅ | ❌ | ❌ |  |
+| [Child without trigger inherited base trigger and dispatches](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/base-dispatch.feature#L66) | ✅ | ❌ | ❌ |  |
+| [A fetch-capable harness with a prefix outside the config allowlist fails the run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/fetch-allowlist-gate.feature#L26) | ✅ | ❌ | ❌ | `fetch-allowlist-gate` |
+| [a base-composed URL skill with removed, replaced and added sub-agents records all three in the persona manifest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/skill-overrides.feature#L34) | ✅ | ❌ | ❌ |  |
+| [URL-sourced harness with CEL trigger dispatches agent](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/url-dispatch.feature#L8) | ✅ | ❌ | ❌ |  |
+| [Config mixes URL-sourced and local harnesses](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/url-dispatch.feature#L30) | ✅ | ❌ | ❌ |  |
+| [URL source with bad integrity hash is skipped and dispatch continues](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/url-dispatch.feature#L65) | ✅ | ❌ | ❌ |  |
+| [URL source not in allowlist fails config validation](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/harness/url-dispatch.feature#L101) | ✅ | ❌ | ❌ |  |
 
-### runtime
+### mint
 
 | Scenario | GitHub | GitLab | Forgejo | Gate |
 | --- | --- | --- | --- | --- |
-| [an agents: entry selects the runtime for one agent over the repo-wide key](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L13) | ✅ | ❌ | ❌ |  |
-| [an agents: entry puts one custom agent on pi with its own model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/agent-settings.feature#L58) | ✅ | ❌ | ❌ | `runtime-pi` |
-| [gateway run selects Claude Code and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/claude-gateway.feature#L24) | 🟡 | ❌ | ❌ | `runtime-claude-gateway` |
-| [gateway run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-gateway.feature#L27) | 🟡 | ❌ | ❌ | `runtime-codex-gateway` |
-| [OpenAI WIF run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/codex-openai.feature#L26) | 🟡 | ❌ | ❌ | `runtime-codex-openai` |
-| [the proxy injects the gateway key and the gateway authorises only its model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway-api-key.feature#L28) | ✅ | ❌ | ❌ | `inference-gateway` `inference-gateway-api-key` |
-| [the gateway route keeps the credential out of the sandbox and scoped to its model path](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L62) | ✅ | ❌ | ❌ | `inference-gateway` |
-| [the credential still resolves after the token rotates](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/inference-gateway.feature#L100) | 🟡 | ❌ | ❌ | `inference-gateway` `inference-gateway-reseed` |
-| [opencode rejects disabled sandbox security before sandbox creation](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L18) | ✅ | ❌ | ❌ |  |
-| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/opencode.feature#L41) | 🟡 | ❌ | ❌ | `runtime-opencode` |
-| [gateway run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-gateway.feature#L23) | 🟡 | ❌ | ❌ | `runtime-pi-gateway` |
-| [OpenAI WIF run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi-openai.feature#L19) | 🟡 | ❌ | ❌ | `runtime-pi-openai` |
-| [pi run selects the runtime, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/pi.feature#L17) | ✅ | ❌ | ❌ | `runtime-pi` |
-| [Playback pipeline](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/playback.feature#L29) | ✅ | ❌ | ❌ | `playback` |
-| [a base-composed URL skill with removed, replaced and added sub-agents records all three in the persona manifest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtime/skill-overrides.feature#L34) | ✅ | ❌ | ❌ |  |
+| [bot-role lookup for &lt;identity&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/mint/bot-role-lookup.feature#L28) | ✅ | ⏭ | ❌ |  |
+| [&lt;role&gt; at &lt;level&gt; for &lt;repos&gt; through the &lt;workflow host&gt; workflow host](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/mint/mint-scope.feature#L33) | ✅ | ⏭ | ❌ |  |
+| [The write actor gets mint status through the CLI](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/mint/mint-status.feature#L25) | ✅ | ⏭ | ❌ |  |
+| [Mint status with the &lt;credential&gt; for the &lt;mint address&gt; fails as &lt;outcome&gt;](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/mint/mint-status.feature#L32) | ✅ | ⏭ | ❌ |  |
+
+### pipeline
+
+| Scenario | GitHub | GitLab | Forgejo | Gate |
+| --- | --- | --- | --- | --- |
+| [Code run is renamed into the issue namespace and other branches are untouched](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/branch-namespace.feature#L31) | ✅ | ❌ | ❌ | `applier-branch-namespace` |
+| [Conforming branch is pushed without rename](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/branch-namespace.feature#L46) | ✅ | ❌ | ❌ | `applier-branch-namespace` |
+| [Playback pipeline](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/playback.feature#L29) | ✅ | ❌ | ❌ | `playback` |
+| [A second review run minimizes the first review and risk-assessment comments](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/review-re-run-minimize.feature#L18) | ✅ | ⏭ | ❌ |  |
+
+### runner-secrets
+
+| Scenario | GitHub | GitLab | Forgejo | Gate |
+| --- | --- | --- | --- | --- |
+| [An overlay that reads a shadowed .event is refused](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/runner-secret-overlay-guard.feature#L23) | ✅ | ⏭ | ❌ | `runner-secret-overlay-guard` |
+| [An overlay guarded on runtime.forge runs](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/runner-secret-overlay-guard.feature#L54) | ✅ | ⏭ | ❌ |  |
+| [Trace headers from Vault authenticate to the protected trace collector](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L26) | ✅ | ⏭ | ❌ |  |
+| [A Jira token from Vault reaches only the host-side script that declares it](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L55) | ✅ | ⏭ | ❌ |  |
+| [Generic OTLP headers from Vault stay distinct from the trace-specific headers](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L87) | ✅ | ⏭ | ❌ |  |
+| [A runner secrets bundle from Vault stays host-side](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L121) | ✅ | ⏭ | ❌ |  |
+| [An invalid Vault connection in trusted configuration stops the run](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L158) | ✅ | ⏭ | ❌ |  |
+| [A pull request cannot redirect a Vault secret](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L192) | ✅ | ⏭ | ❌ |  |
+| [A failed Vault lookup does not fall back to the native secret](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runner-secrets/vault-runner-secrets.feature#L222) | ✅ | ⏭ | ❌ |  |
+
+### runtimes
+
+| Scenario | GitHub | GitLab | Forgejo | Gate |
+| --- | --- | --- | --- | --- |
+| [an agents: entry selects the runtime for one agent over the repo-wide key](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/agent-settings.feature#L13) | ✅ | ❌ | ❌ |  |
+| [an agents: entry puts one custom agent on pi with its own model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/agent-settings.feature#L58) | ✅ | ❌ | ❌ | `runtime-pi` |
+| [gateway run selects Claude Code and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/claude-gateway.feature#L24) | 🟡 | ❌ | ❌ | `runtime-claude-gateway` |
+| [gateway run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/codex-gateway.feature#L27) | 🟡 | ❌ | ❌ | `runtime-codex-gateway` |
+| [OpenAI WIF run selects codex, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/codex-openai.feature#L26) | 🟡 | ❌ | ❌ | `runtime-codex-openai` |
+| [SSRF PreToolUse hook blocks a disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/hooks-loaded.feature#L13) | ✅ | ❌ | ❌ |  |
+| [the proxy injects the gateway key and the gateway authorises only its model](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/inference-gateway-api-key.feature#L28) | ✅ | ❌ | ❌ | `inference-gateway` `inference-gateway-api-key` |
+| [the gateway route keeps the credential out of the sandbox and scoped to its model path](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/inference-gateway.feature#L62) | ✅ | ❌ | ❌ | `inference-gateway` |
+| [the credential still resolves after the token rotates](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/inference-gateway.feature#L100) | 🟡 | ❌ | ❌ | `inference-gateway` `inference-gateway-reseed` |
+| [opencode rejects disabled sandbox security before sandbox creation](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/opencode.feature#L18) | ✅ | ❌ | ❌ |  |
+| [opencode run selects the runtime, calls a pattern-allowed tool, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/opencode.feature#L41) | 🟡 | ❌ | ❌ | `runtime-opencode` |
+| [gateway run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/pi-gateway.feature#L23) | 🟡 | ❌ | ❌ | `runtime-pi-gateway` |
+| [OpenAI WIF run selects pi, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/pi-openai.feature#L19) | 🟡 | ❌ | ❌ | `runtime-pi-openai` |
+| [pi run selects the runtime, calls tools through the hook adapter, and reports metrics](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/runtimes/pi.feature#L17) | ✅ | ❌ | ❌ | `runtime-pi` |
+
+### triggers
+
+| Scenario | GitHub | GitLab | Forgejo | Gate |
+| --- | --- | --- | --- | --- |
+| [Issue label dispatches issue-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/dispatch.feature#L7) | ✅ | ❌ | ❌ |  |
+| [PR label dispatches PR-only harness but not issue-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/dispatch.feature#L32) | ✅ | ❌ | ❌ |  |
+| [Disabled harness is not dispatched while enabled one triggers](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/dispatch.feature#L69) | ✅ | ❌ | ❌ |  |
+| [PR review dispatches review-only harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/dispatch.feature#L106) | ✅ | ❌ | ❌ |  |
+| [an on-demand retro trigger skips the retro on close and keeps /fs-retro](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/retro-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
+| [a close trigger skips retro when a bot without write access closes the pull request](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/retro-cel-route.feature#L39) | ✅ | ❌ | ❌ |  |
+| [a triage actor cannot start retro with /fs-retro](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/retro-cel-route.feature#L58) | ✅ | ❌ | ❌ |  |
+| [an on-demand review trigger skips the automatic review and keeps /fs-review](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/review-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
 
 ## Work-item tracker layer scenarios
 
-### actors
+### authorization
 
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
-| [Write, triage, and outsider PAT identities are usable](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/actors/actor-identities.feature#L15) | ✅ | ❌ | ❌ |  |
+| [Write, triage, and outsider PAT identities are usable](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/actor-identities.feature#L16) | ✅ | ❌ | ❌ |  |
+| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L19) | ✅ | ❌ | ❌ |  |
+| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L31) | ✅ | ❌ | ❌ |  |
+| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L44) | ✅ | ❌ | ❌ |  |
+| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L56) | ✅ | ❌ | ❌ |  |
+| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L63) | ✅ | ❌ | ❌ |  |
+| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/authorization/owners-auth.feature#L74) | ✅ | ❌ | ❌ |  |
 
-### dispatch
-
-| Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
-| --- | --- | --- | --- | --- |
-| [Jira ready-for-triage label produces triage dispatch](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L19) | — | — | ✅ |  |
-| [Jira label change produces dispatch for label-triggered harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L25) | — | — | ✅ |  |
-| [Jira label from a group-backed role member resolves the correct role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L32) | — | — | ✅ |  |
-| [Jira event that fails normalized-event validation is skipped](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L41) | — | — | ✅ |  |
-| [Jira poll cycle stops at its dispatch record limit and the next cycle serves the rest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L52) | — | — | ✅ |  |
-| [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-poll-dispatch.feature#L70) | — | — | ✅ |  |
-| [A trigger keyed on a label past the transport bound does not fire](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L35) | — | — | ✅ |  |
-| [A comment on a Jira issue starts no agent, even when a trigger matches it](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/jira-transport-bounds.feature#L49) | — | — | ✅ |  |
-| [Triage dispatches via OWNERS approver path when enabled](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L19) | ✅ | ❌ | ❌ |  |
-| [OWNERS alias resolves to grant access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L31) | ✅ | ❌ | ❌ |  |
-| [OWNERS reviewer can triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L44) | ✅ | ❌ | ❌ |  |
-| [OWNERS reviewer is denied write-level access](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L56) | ✅ | ❌ | ❌ |  |
-| [Unlisted collaborator falls through to API authorization](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L63) | ✅ | ❌ | ❌ |  |
-| [OWNERS approver is not authorized when not opted in](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/owners-auth.feature#L74) | ✅ | ❌ | ❌ |  |
-| [Triage with reactions enabled posts completion reaction](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/reaction-notifications.feature#L11) | ✅ | ❌ | ❌ |  |
-| [an on-demand triage trigger skips the ready-for-triage label and keeps /fs-triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
-| [a prioritize trigger that never matches turns /fs-prioritize off](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/dispatch/triage-prioritize-cel-route.feature#L37) | ✅ | ❌ | ❌ |  |
-
-### triage
+### jira
 
 | Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
 | --- | --- | --- | --- | --- |
-| [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage-re-run-append.feature#L14) | ✅ | ⏭ | ❌ |  |
-| [Triage queues Code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triage/triage.feature#L6) | ✅ | ❌ | ❌ |  |
+| [Jira ready-for-triage label produces triage dispatch](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L19) | — | — | ✅ |  |
+| [Jira label change produces dispatch for label-triggered harness](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L25) | — | — | ✅ |  |
+| [Jira label from a group-backed role member resolves the correct role](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L32) | — | — | ✅ |  |
+| [Jira event that fails normalized-event validation is skipped](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L41) | — | — | ✅ |  |
+| [Jira poll cycle stops at its dispatch record limit and the next cycle serves the rest](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L52) | — | — | ✅ |  |
+| [fullsend poll refuses a target repo whose path contains ..](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-poll-dispatch.feature#L70) | — | — | ✅ |  |
+| [A trigger keyed on a label past the transport bound does not fire](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-transport-bounds.feature#L35) | — | — | ✅ |  |
+| [A comment on a Jira issue starts no agent, even when a trigger matches it](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/jira/jira-transport-bounds.feature#L49) | — | — | ✅ |  |
+
+### pipeline
+
+| Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
+| --- | --- | --- | --- | --- |
+| [Triage with reactions enabled posts completion reaction](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/reaction-notifications.feature#L11) | ✅ | ❌ | ❌ |  |
+| [A second triage run posts a new comment and leaves the first unchanged](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/triage-re-run-append.feature#L14) | ✅ | ⏭ | ❌ |  |
+| [Triage queues Code and sandbox blocks disallowed URL](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/pipeline/triage.feature#L7) | ✅ | ❌ | ❌ |  |
+
+### triggers
+
+| Scenario | GitHub Issues | GitLab Issues | Jira | Gate |
+| --- | --- | --- | --- | --- |
+| [an on-demand triage trigger skips the ready-for-triage label and keeps /fs-triage](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/triage-prioritize-cel-route.feature#L14) | ✅ | ❌ | ❌ |  |
+| [a prioritize trigger that never matches turns /fs-prioritize off](https://github.com/fullsend-ai/fullsend/blob/main/e2e/behaviour/features/triggers/triage-prioritize-cel-route.feature#L37) | ✅ | ❌ | ❌ |  |
 
 ## How this page is built
 

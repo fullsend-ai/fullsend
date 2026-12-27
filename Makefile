@@ -267,7 +267,7 @@ ci-local:
 # small haiku run on the pool repo's Vertex WIF. Override to skip them:
 #   BEHAVIOUR_CAPABILITIES= make behaviour-test
 # inference-gateway and inference-gateway-api-key
-# (features/runtime/inference-gateway*.feature) reach no real model: the
+# (features/runtimes/inference-gateway*.feature) reach no real model: the
 # dummy runtime calls the E2E test gateway's echo models. They skip when
 # E2E_INFERENCE_GATEWAY_URL (and, for the api-key scenario,
 # E2E_INFERENCE_GATEWAY_TEST_KEY) is unset. e2e.yml passes both to authorized
@@ -277,31 +277,31 @@ ci-local:
 # wait) are deliberately not declared; run them on demand with the full list
 # (docs/guides/dev/e2e-testing.md), e.g.
 #   BEHAVIOUR_CAPABILITIES=runtime-pi,inference-gateway,inference-gateway-api-key,runner-secret-overlay-guard,runtime-pi-gateway,runtime-codex-gateway,runtime-claude-gateway,inference-gateway-reseed
-# runtime-pi-openai (features/runtime/pi-openai.feature) is deliberately not
+# runtime-pi-openai (features/runtimes/pi-openai.feature) is deliberately not
 # declared: it needs an OpenAI organization mapped to the pool repositories
 # (docs/guides/infrastructure/openai-workload-identity.md). Add it here once
 # that exists.
-# runtime-codex-openai (features/runtime/codex-openai.feature) is undeclared
+# runtime-codex-openai (features/runtimes/codex-openai.feature) is undeclared
 # for the same reason, and codex has no direct Vertex path — so unlike pi it
 # has no default behaviour coverage at all until that organization exists.
-# runtime-opencode (features/runtime/opencode.feature) is not declared until
+# runtime-opencode (features/runtimes/opencode.feature) is not declared until
 # fullsend-sandbox:latest ships OpenCode, i.e. after the image change is
 # published from main; then add it here (one small haiku run on Vertex).
 # runner-secret-overlay-guard
-# (features/dispatch/runner-secret-overlay-guard.feature) is declared so
+# (features/runner-secrets/runner-secret-overlay-guard.feature) is declared so
 # both scenarios run in the default suite and a guard regression fails it
 # instead of passing unnoticed. The eight live runs behind
 # harnessLogPollWindow's 5s measurement exercised the allowed scenario
 # only. The gate stays so BEHAVIOUR_CAPABILITIES= can still skip the
 # refused scenario on demand.
-# fetch-allowlist-gate (features/dispatch/fetch-allowlist-gate.feature) is
+# fetch-allowlist-gate (features/harness/fetch-allowlist-gate.feature) is
 # not declared until its scenario has passed one live run. A dev run (an
 # authorized PR or the merge queue) installs the PR head's fullsend
 # binary; a stage run (push to main) takes main's. Run make behaviour-test
 # on demand with fetch-allowlist-gate added to BEHAVIOUR_CAPABILITIES, on
 # dev against the fix or on stage once it is on main; when that passes,
 # declare it here (#9291).
-# fork-pr-workflow-run (features/dispatch/fork-bash-routing.feature) needs
+# fork-pr-workflow-run (features/forks/fork-bash-routing.feature) needs
 # GitHub's workflow_run event, which the GitHub emulator does not send. Like
 # fetch-allowlist-gate it is not declared until its scenario has passed one
 # live run; run it on demand with fork-pr-workflow-run added.

@@ -7,7 +7,7 @@ Feature: Sandbox security hooks are loaded via --settings
   dummy runtime no hook scripts are installed, so what this scenario proves
   end-to-end is that a disallowed fetch from inside the sandbox is blocked
   (the sandbox egress boundary) and that the run survives it; the hook
-  adapter itself is exercised by features/runtime/pi.feature on a real
+  adapter itself is exercised by features/runtimes/pi.feature on a real
   runtime (capability-gated) and by unit tests.
 
   Scenario: SSRF PreToolUse hook blocks a disallowed URL

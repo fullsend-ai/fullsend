@@ -98,7 +98,7 @@ func deleteRunnerSecretsSecret(ctx context.Context, w *world.World) error {
 // fetching a run's logs that came back unusable (a fetch error, an empty
 // body, or a fetch-failure note). Measured on live runs of the feature's
 // allowed scenario (eight CI runs of
-// features/dispatch/runner-secret-overlay-guard.feature, 2026-11-10/11):
+// features/runner-secrets/runner-secret-overlay-guard.feature, 2026-11-10/11):
 // every run's logs were usable on the first fetch after completion, and
 // the completes-successfully and logs-contain steps' saved snapshots
 // were never more than 4.4s apart, so measured 5s rounded up; the window

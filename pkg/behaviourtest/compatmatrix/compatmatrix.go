@@ -69,13 +69,15 @@ var Layers = []behaviourtest.Layer{behaviourtest.LayerForge, behaviourtest.Layer
 // every feature in it needs an @layer tag. A feature in a directory not
 // listed here is an error.
 var areaLayers = map[string]behaviourtest.Layer{
-	"actors":   behaviourtest.LayerTracker,
-	"code":     behaviourtest.LayerForge,
-	"dispatch": "",
-	"platform": behaviourtest.LayerForge,
-	"review":   behaviourtest.LayerForge,
-	"runtime":  behaviourtest.LayerForge,
-	"triage":   behaviourtest.LayerTracker,
+	"authorization":  behaviourtest.LayerForge,
+	"forks":          behaviourtest.LayerForge,
+	"harness":        behaviourtest.LayerForge,
+	"jira":           behaviourtest.LayerTracker,
+	"mint":           behaviourtest.LayerForge,
+	"pipeline":       behaviourtest.LayerForge,
+	"runner-secrets": behaviourtest.LayerForge,
+	"runtimes":       behaviourtest.LayerForge,
+	"triggers":       "",
 }
 
 const (
