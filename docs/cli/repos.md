@@ -515,10 +515,10 @@ the upgrade. An older installation can omit `FULLSEND_APP_SET` when it uses
 the default app set. A failure to inspect a variable stops the upgrade.
 
 This mode leaves `repos.yaml`, managed configuration, poll state, variables
-and credentials untouched. It cannot be combined with `--direct`, credential
-inputs, rotation, schedule repair or vendoring options. After merge, ask an
-administrator to run `fullsend repos status` against the same manifest and
-address any remaining drift.
+and credentials untouched. It cannot be combined with `--direct`,
+`--require-manifest-protection`, credential inputs, rotation, schedule repair
+or vendoring options. After merge, ask an administrator to run
+`fullsend repos status` against the same manifest and address any remaining drift.
 
 ### Scaffold PR delivery
 
@@ -1194,7 +1194,7 @@ Install flags supply only secrets and sensitive provisioning inputs, local vendo
 | `--changed-from` | | Path to an older version of `repos.yaml`. Selects only the repositories whose resolved configuration differs from that file, or that it does not declare; with positional arguments, only those in both. See [Selecting changed repositories](#selecting-changed-repositories) |
 | `--dry-run` | `false` | Preview what would change without making modifications |
 | `--json` | `false` | Write one JSON document with the outcome per repository to stdout, with or without `--dry-run`; progress goes to stderr. See [JSON output](#json-output) |
-| `--scaffold-only` | `false` | [Propose a workflow upgrade from a fork](#upgrade-workflows-from-a-fork) for an existing GitHub installation. Incompatible with `--direct`, credentials (including `--gitlab-token`), rotation, schedule repair and vendoring flags |
+| `--scaffold-only` | `false` | [Propose a workflow upgrade from a fork](#upgrade-workflows-from-a-fork) for an existing GitHub installation. Incompatible with `--direct`, `--require-manifest-protection`, credentials (including `--gitlab-token`), rotation, schedule repair and vendoring flags |
 | `--scaffold-fork` | | Existing GitHub fork (`owner/repo`) for one `--scaffold-only` target |
 | `--direct` | `false` | Push scaffold directly to default branch (skip PR) |
 | `--concurrency` | `4` | Max parallel operations (1-32) |

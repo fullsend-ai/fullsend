@@ -737,6 +737,7 @@ GCP infrastructure (WIF, mint) must be provisioned separately via
 		"jira-token", "jira-email", "jira-client-id", "jira-client-secret", "rotate-trace-signing-key",
 		"gitlab-role-registry", "gitlab-role-token", "rotate-gitlab-roles", "rotate-gitlab-role",
 		"rotate-gitlab-trigger-token", "rotate-gitlab-trigger-account", "fullsend-binary", "fullsend-source",
+		"require-manifest-protection",
 	} {
 		cmd.MarkFlagsMutuallyExclusive("scaffold-only", flag)
 	}
