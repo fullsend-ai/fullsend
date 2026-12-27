@@ -17,6 +17,26 @@ const (
 	moveMarkerClose = " -->"
 )
 
+// Label only the pre-write source read. A 403 on a later comment or
+// close may leave a partial move and must remain a regular failure.
+type moveSourceReadError struct {
+	ref string
+	err error
+}
+
+func (e *moveSourceReadError) Error() string {
+	return fmt.Sprintf("getting source issue %s: %s", e.ref, e.err)
+}
+
+func (e *moveSourceReadError) Unwrap() error { return e.err }
+
+// IsMoveSourceReadForbidden reports an HTTP 403 while re-reading the
+// source issue before a move makes any changes.
+func IsMoveSourceReadForbidden(err error) bool {
+	var read *moveSourceReadError
+	return errors.As(err, &read) && forge.IsForbidden(read.err)
+}
+
 // DestCreateError is returned when creating the destination issue failed.
 // Callers can tell a destination-create refusal from later comment or
 // close failures.
@@ -70,7 +90,7 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 
 	src, err := c.GetIssue(ctx, sourceProject, number)
 	if err != nil {
-		return nil, fmt.Errorf("getting source issue %s#%d: %w", sourceProject, number, err)
+		return nil, &moveSourceReadError{ref: issueRef(sourceProject, number), err: err}
 	}
 	// The CLI authorizes the issue's location with its own earlier read. An
 	// issue transferred in between would be followed here by redirect, so

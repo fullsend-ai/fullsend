@@ -937,3 +937,56 @@ func TestRunIssuesMove_ForgeSourceReadErrorIsOrdinary(t *testing.T) {
 	assertNotIssueTargetDenied(t, err)
 	assert.Empty(t, fc.CreatedIssues)
 }
+
+// The authorization read succeeds, then MoveIssue has to read the source
+// again to verify that it has not moved before writing.
+type failSecondMoveRead struct {
+	*forge.FakeClient
+	reads int
+	err   error
+}
+
+func (f *failSecondMoveRead) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
+	f.reads++
+	if f.reads == 2 {
+		return nil, f.err
+	}
+	return f.FakeClient.GetIssue(ctx, owner, repo, number)
+}
+
+func TestRunIssuesMove_FinalSourceRead(t *testing.T) {
+	for _, tt := range []struct {
+		name, tracker, config, github, gitlab, source, target string
+		err                                                   error
+	}{
+		{"github denied", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/widgets#42", "acme/gadgets", forge.ErrForbidden},
+		{"gitlab denied", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "solo/src#3", "grp/sub/project", forge.ErrForbidden},
+		{"ordinary error", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/widgets#42", "acme/gadgets", errors.New("read failed")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setIssueSourceEnv(t, tt.github, tt.gitlab)
+			fc, _ := moveFixture(t)
+			f := &failSecondMoveRead{FakeClient: fc, err: tt.err}
+			err := runIssuesMove(context.Background(), &issuesMoveConfig{
+				trackerName:      tt.tracker,
+				source:           tt.source,
+				target:           tt.target,
+				testClient:       tracker.NewForgeClient(f),
+				testWriter:       &bytes.Buffer{},
+				testConfigReader: parseTestConfig(t, tt.config),
+			})
+			require.Equal(t, 2, f.reads)
+			require.ErrorIs(t, err, tt.err)
+			if tt.err == forge.ErrForbidden {
+				assertIssueTargetDenied(t, err)
+				assert.Contains(t, err.Error(), "refused to read issue "+tt.source)
+			} else {
+				assertNotIssueTargetDenied(t, err)
+			}
+			assert.Empty(t, fc.CreatedIssues)
+			assert.Empty(t, fc.ClosedIssues)
+			assert.Empty(t, fc.IssueComments)
+			assert.Empty(t, fc.UpdatedIssueBodies)
+		})
+	}
+}

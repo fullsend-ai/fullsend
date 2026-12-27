@@ -256,6 +256,22 @@ func TestForgeClient_MoveIssue_AuthenticatedUserError(t *testing.T) {
 	}
 }
 
+func TestForgeClient_MoveIssue_SourceReadForbidden(t *testing.T) {
+	for _, method := range []string{"GetIssue", "CreateIssue", "CloseIssue"} {
+		t.Run(method, func(t *testing.T) {
+			fc := newMoveFake(true, true)
+			fc.Errors = map[string]error{method: forge.ErrForbidden}
+			_, err := NewForgeClient(fc).MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
+			if !errors.Is(err, forge.ErrForbidden) {
+				t.Fatalf("forbidden cause lost: %v", err)
+			}
+			if IsMoveSourceReadForbidden(err) != (method == "GetIssue") || IsDestCreateForbidden(err) != (method == "CreateIssue") {
+				t.Fatalf("wrong failure stage for %s: %v", method, err)
+			}
+		})
+	}
+}
+
 func TestForgeClient_MoveIssue_CreateError(t *testing.T) {
 	fc := newMoveFake(true, true)
 	fc.Errors = map[string]error{"CreateIssue": errors.New("boom")}

@@ -124,6 +124,13 @@ closing anything.`,
 	return cmd
 }
 
+func moveSourceReadRefused(trackerName, ref string, err error) error {
+	return &issueTargetDeniedError{
+		msg: fmt.Sprintf("%s refused to read issue %s: %v", trackerDisplayName(trackerName), ref, err),
+		err: err,
+	}
+}
+
 func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 	method, err := normalizeMoveMethod(cfg.method)
 	if err != nil {
@@ -256,10 +263,7 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 		resolvedProject, resolvedNumber, _, err := resolveForgeIssueProject(ctx, tc, trackerName, conn, ref, sourceProject, number)
 		if err != nil {
 			if forge.IsForbidden(err) {
-				return &issueTargetDeniedError{
-					msg: fmt.Sprintf("%s refused to read issue %s: %v", trackerDisplayName(trackerName), ref, err),
-					err: err,
-				}
+				return moveSourceReadRefused(trackerName, ref, err)
 			}
 			return err
 		}
@@ -268,6 +272,9 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 
 	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)
 	if err != nil {
+		if tracker.IsMoveSourceReadForbidden(err) {
+			return moveSourceReadRefused(trackerName, issueRef(trackerName, sourceProject, number), err)
+		}
 		if tracker.IsDestCreateForbidden(err) {
 			return issueCreateRefused(trackerName, targetProject, err)
 		}
