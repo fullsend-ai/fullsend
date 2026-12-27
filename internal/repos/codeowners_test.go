@@ -93,7 +93,10 @@ func TestManagedCodeOwnersPatterns(t *testing.T) {
 		{Path: ".fullsend/config.yaml"},
 		{Path: ".github/workflows/old.yaml", Delete: true},
 	}, false)
-	assert.Equal(t, []string{"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend.yaml", "/.github/workflows/fullsend.yml", "/CODEOWNERS", "/docs/CODEOWNERS"}, gh)
+	assert.Equal(t, []string{
+		"repos.yaml", "/.github/CODEOWNERS", "/.github/workflows/fullsend-repos.yml",
+		"/.github/workflows/fullsend.yaml", "/.github/workflows/fullsend.yml", "/CODEOWNERS", "/docs/CODEOWNERS",
+	}, gh)
 
 	gl := managedCodeOwnersPatterns(ForgeGitLab, []forge.TreeFile{
 		{Path: ".gitlab/ci/fullsend-agent.yml"},
@@ -109,6 +112,51 @@ func TestManagedScaffoldFilesCoverWorkflows(t *testing.T) {
 	assert.Contains(t, patterns, "/.github/workflows/fullsend.yaml")
 	assert.Contains(t, patterns, "/.github/workflows/fullsend.yml")
 	assert.NotContains(t, patterns, "/.fullsend/config.yaml")
+}
+
+func TestCodeOwnersReposCaller(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		vendor bool
+	}{{"standard", false}, {"vendored", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			fc := forge.NewFakeClient()
+			fc.Repos = []forge.Repository{{FullName: "acme/app", DefaultBranch: "main"}}
+			fc.BranchRulesets["acme/app/main"] = []forge.BranchRuleset{protectedRuleset()}
+			cfg := codeOwnersResolved(fc, ForgeGitHub, []string{"@alice"})
+			cfg.Vendor = tt.vendor
+
+			// Reserve the path even when this install has no caller yet.
+			files, _, err := convergeCodeOwnersFile(ctx, cfg, false, noopProgress)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			entry := "/" + scaffold.ReposCallerPath + " @alice\n"
+			block := string(files[0].Content)
+			require.Equal(t, 1, strings.Count(block, entry))
+
+			// Simulate an older installation missing only the caller entry.
+			key := "acme/app/" + files[0].Path
+			fc.FileContents[key] = []byte(strings.Replace(block, entry, "", 1))
+			var stale RepoStatus
+			checkCodeOwners(ctx, cfg, &stale)
+			require.Len(t, stale.Drifts, 1)
+			assert.Equal(t, codeOwnersComponent, stale.Drifts[0].Field)
+			require.NotNil(t, stale.ManifestProtection)
+			assert.False(t, stale.ManifestProtection.Satisfied)
+			assert.ErrorIs(t, RequireManifestProtection("acme/app", CheckManifestProtection(ctx, cfg, "main")), ErrManifestUnprotected)
+
+			repair, _, err := convergeCodeOwnersFile(ctx, cfg, false, noopProgress)
+			require.NoError(t, err)
+			require.Equal(t, files, repair)
+			fc.FileContents[key] = repair[0].Content
+			var current RepoStatus
+			checkCodeOwners(ctx, cfg, &current)
+			assert.Empty(t, current.Drifts)
+			require.NotNil(t, current.ManifestProtection)
+			assert.True(t, current.ManifestProtection.Satisfied)
+		})
+	}
 }
 
 func TestRenderCodeOwnersBlock(t *testing.T) {
