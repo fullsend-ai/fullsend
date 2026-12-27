@@ -7,10 +7,6 @@ import (
 	"slices"
 )
 
-// ReposCallerPath is shared by bootstrap, upgrades, CODEOWNERS and the
-// reusable workflows that verify the caller. It is separate from the agent dispatch shim.
-const ReposCallerPath = ".github/workflows/fullsend-repos.yml"
-
 // Require the caller template at build time, before an install can render it.
 //
 //go:embed fullsend-repo/templates/repos-per-repo.yaml

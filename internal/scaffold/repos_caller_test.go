@@ -39,6 +39,7 @@ func TestReposCallerRoutes(t *testing.T) {
 	file, err := RenderReposCaller(callerCommit, callerWorkflows)
 	require.NoError(t, err)
 	assert.Equal(t, ".github/workflows/fullsend-repos.yml", file.Path)
+	assert.NotContains(t, PerRepoThinCallerPaths(), file.Path, "only render the repos caller after checking its pinned workflows")
 	assert.Equal(t, "100644", file.Mode)
 	assert.NotContains(t, string(file.Content), "__FULLSEND_AI_REF__")
 	assert.Contains(t, string(file.Content), "# fullsend-component: repos")
