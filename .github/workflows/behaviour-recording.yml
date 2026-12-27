@@ -23,7 +23,6 @@ jobs:
     outputs:
       scenarios: ${{ steps.list.outputs.scenarios }}
       emulator: ${{ steps.list.outputs.emulator }}
-      capabilities: ${{ steps.list.outputs.capabilities }}
     steps:
       - name: Checkout fullsend
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +31,7 @@ jobs:
           persist-credentials: false
 
       # What the emulator run's shards list, with their workers and runners,
-      # the playback scenario, and that run's emulator and capabilities.
+      # the playback scenario, and that run's emulator.
       - name: List the scenarios
         id: list
         working-directory: e2e/behaviour
@@ -41,9 +40,9 @@ jobs:
             awk '!/^#/ { for (i = 4; i <= NF; i++) print "behaviour", $2, $3, $i }' github-emulator/shards.txt
             awk '/^ *Scenario/ { print "playback", 1, 4, FILENAME ":" FNR }' features/runtime/playback.feature
           } | jq -Rnc '[inputs | split(" ") | {suite: .[0], workers: .[1], runners: .[2], feature: .[3]}] | "scenarios=\(tojson)"' -r >> "$GITHUB_OUTPUT"
-          sed -nE 's/^  EMULATOR_REF: ([0-9a-f]{40}) .*/emulator=\1/p; s/^  DEFAULT_CAPABILITIES: /capabilities=/p' \
+          sed -nE 's/^  EMULATOR_REF: ([0-9a-f]{40}) .*/emulator=\1/p' \
             ../../.github/workflows/behaviour-github-emulator.yml >> "$GITHUB_OUTPUT"
-          [ "$(grep -cE '^(emulator|capabilities)=.' "$GITHUB_OUTPUT")" = 2 ]
+          grep -q '^emulator=.' "$GITHUB_OUTPUT"
 
   record:
     name: record (${{ matrix.scenario.feature }})
@@ -106,7 +105,6 @@ jobs:
           BEHAVIOUR_POOL_SIZE: ${{ matrix.scenario.workers }}
           GODOG_CONCURRENCY: ${{ matrix.scenario.workers }}
           SUITE_TIMEOUT: 40m
-          BEHAVIOUR_CAPABILITIES: ${{ needs.list.outputs.capabilities }}
           AGENTS_SEED: "1"
           # Every fullsend binary the run builds counts the lines it runs, and
           # each process writes its counts here when it exits.
@@ -114,6 +112,10 @@ jobs:
           GOCOVERDIR: ${{ runner.temp }}/cover
         run: |
           mkdir -p "$GOCOVERDIR"
+          # The same as the emulator run's.
+          BEHAVIOUR_CAPABILITIES=$(sed -n 's/^  DEFAULT_CAPABILITIES: //p' .github/workflows/behaviour-github-emulator.yml)
+          export BEHAVIOUR_CAPABILITIES
+          [ -n "$BEHAVIOUR_CAPABILITIES" ]
           e2e/behaviour/github-emulator/run-job.sh "$FEATURE"
 
       # Only after a pass: a scenario that stopped early has not run all its
