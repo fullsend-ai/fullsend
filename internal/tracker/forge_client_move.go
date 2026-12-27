@@ -17,6 +17,10 @@ const (
 	moveMarkerClose = " -->"
 )
 
+// ErrMoveSourceLocation means the forge could not confirm the authorized
+// project and issue number before any part of the move was written.
+var ErrMoveSourceLocation = errors.New("source location refused")
+
 // Label only the pre-write source read. A 403 on a later comment or
 // close may leave a partial move and must remain a regular failure.
 type moveSourceReadError struct {
@@ -129,7 +133,7 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 	// also be named canonically: a renamed or redirected source would mutate
 	// and close an issue in a repository the allowlist never named.
 	if !strings.EqualFold(srcRepo.FullName, sourceProject) {
-		return nil, fmt.Errorf("source %s resolves to %q; pass the canonical repository name", sourceProject, srcRepo.FullName)
+		return nil, fmt.Errorf("%w: source %s resolves to %q; pass the canonical repository name", ErrMoveSourceLocation, sourceProject, srcRepo.FullName)
 	}
 	if repoRestriction(srcRepo) > repoRestriction(dstRepo) {
 		return nil, fmt.Errorf("refusing to move a %s issue from %s into the %s repository %s",
@@ -189,17 +193,17 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 func (c *ForgeClient) checkSourceLocation(src *Issue, sourceProject string, number int) error {
 	ref := issueRef(sourceProject, number)
 	if src.Number > 0 && src.Number != number {
-		return fmt.Errorf("source issue %s now reports number %d; refusing to move an issue that changed location", ref, src.Number)
+		return fmt.Errorf("%w: source issue %s now reports number %d; refusing to move an issue that changed location", ErrMoveSourceLocation, ref, src.Number)
 	}
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("source issue %s did not report its location; refusing to move it", ref)
+		return fmt.Errorf("%w: source issue %s did not report its location; refusing to move it", ErrMoveSourceLocation, ref)
 	}
 	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
 	base := c.instanceRoot + "/" + strings.ToLower(sourceProject)
 	n := strconv.Itoa(number)
 	if path != base+"/issues/"+n && path != base+"/-/issues/"+n && path != base+"/-/work_items/"+n {
-		return fmt.Errorf("source issue %s reports location %q; refusing to move an issue that changed location", ref, src.URL)
+		return fmt.Errorf("%w: source issue %s reports location %q; refusing to move an issue that changed location", ErrMoveSourceLocation, ref, src.URL)
 	}
 	return nil
 }

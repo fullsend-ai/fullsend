@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -272,6 +273,9 @@ func runIssuesMove(ctx context.Context, cfg *issuesMoveConfig) error {
 
 	moved, err := mover.MoveIssue(ctx, sourceProject, number, targetProject)
 	if err != nil {
+		if errors.Is(err, tracker.ErrMoveSourceLocation) {
+			return &issueTargetDeniedError{msg: err.Error(), err: err}
+		}
 		if tracker.IsMoveSourceReadForbidden(err) {
 			return moveSourceReadRefused(trackerName, issueRef(trackerName, sourceProject, number), err)
 		}

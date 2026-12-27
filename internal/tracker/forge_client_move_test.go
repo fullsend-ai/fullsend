@@ -806,7 +806,7 @@ func TestForgeClient_MoveIssue_RedirectedSourceRefused(t *testing.T) {
 	c := NewForgeClient(&srcRenamedForge{FakeClient: fc, requested: "acme/widgets", canonical: "evil/widgets"})
 
 	_, err := c.MoveIssue(context.Background(), "acme/widgets", 42, "acme/gadgets")
-	if err == nil || !strings.Contains(err.Error(), "evil/widgets") || !strings.Contains(err.Error(), "canonical") {
+	if !errors.Is(err, ErrMoveSourceLocation) || !strings.Contains(err.Error(), "evil/widgets") || !strings.Contains(err.Error(), "canonical") {
 		t.Fatalf("error = %v, want canonical-name refusal", err)
 	}
 	if len(fc.CreatedIssues) != 0 || len(fc.ClosedIssues) != 0 || len(fc.IssueComments) != 0 || len(fc.UpdatedIssueBodies) != 0 {

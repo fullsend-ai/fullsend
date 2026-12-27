@@ -940,48 +940,62 @@ func TestRunIssuesMove_ForgeSourceReadErrorIsOrdinary(t *testing.T) {
 
 // The authorization read succeeds, then MoveIssue has to read the source
 // again to verify that it has not moved before writing.
-type failSecondMoveRead struct {
+type secondMoveReadForge struct {
 	*forge.FakeClient
 	reads int
+	reply *forge.Issue
 	err   error
 }
 
-func (f *failSecondMoveRead) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
+func (f *secondMoveReadForge) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
 	f.reads++
 	if f.reads == 2 {
-		return nil, f.err
+		return f.reply, f.err
 	}
 	return f.FakeClient.GetIssue(ctx, owner, repo, number)
 }
 
 func TestRunIssuesMove_FinalSourceRead(t *testing.T) {
 	for _, tt := range []struct {
-		name, tracker, config, github, gitlab, source, target string
-		err                                                   error
+		name   string
+		gitlab bool
+		reply  *forge.Issue
+		err    error
 	}{
-		{"github denied", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/widgets#42", "acme/gadgets", forge.ErrForbidden},
-		{"gitlab denied", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "solo/src#3", "grp/sub/project", forge.ErrForbidden},
-		{"ordinary error", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/widgets#42", "acme/gadgets", errors.New("read failed")},
+		{name: "github denied", err: forge.ErrForbidden},
+		{name: "gitlab denied", gitlab: true, err: forge.ErrForbidden},
+		{name: "ordinary error", err: errors.New("read failed")},
+		{name: "missing URL", reply: &forge.Issue{Number: 42}},
+		{name: "missing host", gitlab: true, reply: &forge.Issue{Number: 3, URL: "/solo/src/-/work_items/3"}},
+		{name: "changed namespace", gitlab: true, reply: &forge.Issue{Number: 3, URL: "https://gitlab.example.com/other/solo/src/-/work_items/3"}},
+		{name: "changed issue", reply: &forge.Issue{Number: 7, URL: "https://github.com/acme/widgets/issues/7"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			setIssueSourceEnv(t, tt.github, tt.gitlab)
 			fc, _ := moveFixture(t)
-			f := &failSecondMoveRead{FakeClient: fc, err: tt.err}
-			err := runIssuesMove(context.Background(), &issuesMoveConfig{
-				trackerName:      tt.tracker,
-				source:           tt.source,
-				target:           tt.target,
-				testClient:       tracker.NewForgeClient(f),
-				testWriter:       &bytes.Buffer{},
-				testConfigReader: parseTestConfig(t, tt.config),
-			})
-			require.Equal(t, 2, f.reads)
-			require.ErrorIs(t, err, tt.err)
-			if tt.err == forge.ErrForbidden {
-				assertIssueTargetDenied(t, err)
-				assert.Contains(t, err.Error(), "refused to read issue "+tt.source)
+			f := &secondMoveReadForge{FakeClient: fc, reply: tt.reply, err: tt.err}
+			cfg := &issuesMoveConfig{testClient: tracker.NewForgeClient(f), testWriter: &bytes.Buffer{}}
+			if tt.gitlab {
+				setIssueSourceEnv(t, "", "solo/src")
+				cfg.trackerName, cfg.source, cfg.target = trackerGitLab, "solo/src#3", "grp/sub/project"
+				cfg.testConfigReader = parseTestConfig(t, gitlabConnectionsConfig)
 			} else {
+				setIssueSourceEnv(t, "acme/widgets", "")
+				cfg.trackerName, cfg.source, cfg.target = trackerGitHub, "acme/widgets#42", "acme/gadgets"
+				cfg.testConfigReader = parseTestConfig(t, githubConnectionsConfig)
+			}
+			err := runIssuesMove(context.Background(), cfg)
+			require.Equal(t, 2, f.reads)
+			switch {
+			case tt.reply != nil:
+				assertIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, tracker.ErrMoveSourceLocation)
+			case errors.Is(tt.err, forge.ErrForbidden):
+				assertIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, forge.ErrForbidden)
+				assert.Contains(t, err.Error(), "refused to read issue "+cfg.source)
+			default:
 				assertNotIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, tt.err)
 			}
 			assert.Empty(t, fc.CreatedIssues)
 			assert.Empty(t, fc.ClosedIssues)
