@@ -490,6 +490,72 @@ func TestFetchURL_RetriesTransientErrors(t *testing.T) {
 			t.Fatalf("expected %d attempts, got %d", defaultMaxAttempts, attempts)
 		}
 	})
+
+	t.Run("DefaultSurvivesOutageLongerThanFourAttempts", func(t *testing.T) {
+		// Regression for #10751: dispatch failed after the old default of
+		// four attempts all received 503. Serving 503 four times must now
+		// still succeed with the default retry count.
+		var attempts int
+		srv, policy := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts++
+			if attempts <= 4 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "ok")
+		}))
+		policy.RetryBackoff = time.Millisecond
+
+		data, err := FetchURL(context.Background(), srv.URL+"/long-outage", policy)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if string(data) != "ok" {
+			t.Fatalf("unexpected body: %q", string(data))
+		}
+		if attempts != 5 {
+			t.Fatalf("expected 5 attempts, got %d", attempts)
+		}
+	})
+
+	t.Run("DefaultPersistent503ReportsAttemptCount", func(t *testing.T) {
+		var attempts int
+		srv, policy := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts++
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		policy.RetryBackoff = time.Millisecond
+
+		_, err := FetchURL(context.Background(), srv.URL+"/persistent", policy)
+		if err == nil {
+			t.Fatal("expected error for persistent 503")
+		}
+		want := fmt.Sprintf("after %d attempt(s)", defaultMaxAttempts)
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q in error, got: %v", want, err)
+		}
+		if attempts != defaultMaxAttempts {
+			t.Fatalf("expected %d attempts, got %d", defaultMaxAttempts, attempts)
+		}
+	})
+
+	t.Run("DefaultRetryWindowOutlastsShortOutages", func(t *testing.T) {
+		// The minimum total wait (every backoff jittered down to 50%)
+		// must cover a short upstream outage. The old defaults waited
+		// only 1.75 s in the worst case.
+		var minWait time.Duration
+		for attempt := range defaultMaxAttempts - 1 {
+			backoff := defaultRetryBackoff * time.Duration(1<<attempt)
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			minWait += backoff / 2
+		}
+		if minWait < 15*time.Second {
+			t.Fatalf("default retry window too short: minimum total wait %v, want >= 15s", minWait)
+		}
+	})
 }
 
 func TestIsTransientRequestError(t *testing.T) {
