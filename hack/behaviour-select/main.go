@@ -22,6 +22,7 @@ import (
 	"html"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -205,6 +206,22 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	if err != nil {
 		return sel, fmt.Errorf("selection.txt: %w", err)
 	}
+	lists, err := git(repo, "ls-tree", "-r", "--name-only", head, "--", suiteDir+"features")
+	if err != nil {
+		return sel, err
+	}
+	for _, file := range strings.Fields(lists) {
+		if path.Base(file) != folderFile {
+			continue
+		}
+		text, err := git(repo, "show", head+":"+file)
+		if err != nil {
+			return sel, err
+		}
+		if err := rules.parseFolder(strings.TrimPrefix(path.Dir(file), suiteDir), text); err != nil {
+			return sel, err
+		}
+	}
 	liveWorkflow, err := git(repo, "show", head+":"+liveWorkflowFile)
 	if err != nil {
 		return sel, err
@@ -247,7 +264,19 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			}
 			continue
 		}
+		owners := rules.owners(file)
+		for _, folder := range owners {
+			for _, s := range scenarios {
+				if strings.HasPrefix(s.Path, folder+"/") {
+					need(s.Path, "its folder lists "+file)
+				}
+			}
+		}
 		if !strings.HasSuffix(file, ".go") {
+			if len(owners) > 0 {
+				asked = true
+				continue
+			}
 			if live != nil && !live.MatchString(file) {
 				continue
 			}
@@ -260,11 +289,15 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		if err != nil {
 			return sel, err
 		}
+		if !known && len(owners) > 0 {
+			// Code newer than the recording: whoever ran any of the file too.
+			found, known = []use{{what: file, by: rec.ran(file)}}, true
+		}
 		if !known {
 			return all("the recording has no answer for " + file)
 		}
 		// The suite has code only a live run needs, such as its repo pool.
-		if strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return u.unrun }) {
+		if len(owners) == 0 && strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return u.unrun }) {
 			return all("no recorded scenario runs all the changed code in " + file)
 		}
 		uses, asked = append(uses, found...), true
@@ -368,6 +401,16 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 		hunks[i] = parseHunks(diff)
 	}
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
+}
+
+// ran returns the recorded scenarios that ran any code of file.
+func (rec recording) ran(file string) []int {
+	var by []int
+	for _, b := range rec.Files[file] {
+		by = append(by, b[2:]...)
+	}
+	slices.Sort(by)
+	return slices.Compact(by)
 }
 
 // ownCode says of every recorded scenario whether it ran any code that is

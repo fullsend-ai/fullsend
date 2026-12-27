@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // rules is a parsed selection.txt.
 type rules struct {
 	changes []rule
+	folders []rule   // from the feature folders' lists
 	basics  []string // names of the scenarios added whenever the recording answers for a file
 }
 
@@ -58,6 +60,37 @@ func parseRules(r io.Reader) (rules, error) {
 		out.changes = append(out.changes, ru)
 	}
 	return out, scanner.Err()
+}
+
+// folderFile lists, next to the scenarios of a feature folder, the paths whose
+// changes need all of them.
+const folderFile = "paths.txt"
+
+// parseFolder adds a folder's list to the rules: one path regexp per line.
+func (r *rules) parseFolder(folder, text string) error {
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		pattern, err := regexp.Compile(line)
+		if err != nil {
+			return fmt.Errorf("%s/%s: line %d: %w", folder, folderFile, i+1, err)
+		}
+		r.folders = append(r.folders, rule{pattern: pattern, paths: []string{folder}, line: i + 1})
+	}
+	return nil
+}
+
+// owners returns the feature folders that list file.
+func (r rules) owners(file string) []string {
+	var out []string
+	for _, ru := range r.folders {
+		if ru.pattern.MatchString(file) && !slices.Contains(out, ru.paths[0]) {
+			out = append(out, ru.paths[0])
+		}
+	}
+	return out
 }
 
 // match returns the first rule that matches file, with its feature paths

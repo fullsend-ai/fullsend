@@ -1,0 +1,6 @@
+# Paths whose changes need the scenarios of this folder. See "Scenario selection
+# by change" in docs/guides/dev/behaviour-testing.md.
+^internal/runtime/(codex|opencode|pi)[_.]
+# The suite's default runtime installs no hooks.
+^internal/security/hooks/
+^pkg/behaviourtest/steps/gateway\.go$

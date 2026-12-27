@@ -1,0 +1,10 @@
+# Paths whose changes need the scenarios of this folder. See "Scenario selection
+# by change" in docs/guides/dev/behaviour-testing.md.
+^internal/(jirapoll|jiradispatch|forge/jira)/
+^internal/tracker/(fake_)?jira
+^internal/cli/poll_jira
+^internal/scaffold/fullsend-repo/templates/jira-poll-
+^pkg/behaviourtest/drivers/jiramock/
+^pkg/behaviourtest/steps/jirapoll
+^\.github/scripts/jira-poll-
+^\.github/workflows/(reusable-poll-jira|jira-poll-)

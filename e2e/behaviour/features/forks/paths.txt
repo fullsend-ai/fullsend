@@ -1,0 +1,3 @@
+# Paths whose changes need the scenarios of this folder. See "Scenario selection
+# by change" in docs/guides/dev/behaviour-testing.md.
+^internal/scaffold/fullsend-repo/templates/fork-pr-per-repo\.yaml$

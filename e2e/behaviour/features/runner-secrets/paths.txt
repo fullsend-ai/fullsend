@@ -1,0 +1,6 @@
+# Paths whose changes need the scenarios of this folder. See "Scenario selection
+# by change" in docs/guides/dev/behaviour-testing.md.
+^internal/vaultsecrets/
+^internal/(cli|harness)/(runner|vault)_secrets\.go$
+^pkg/behaviourtest/drivers/install/openbao
+^pkg/behaviourtest/steps/(runner_secrets|vault)\.go$

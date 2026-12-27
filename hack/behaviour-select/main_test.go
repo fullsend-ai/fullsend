@@ -363,6 +363,65 @@ func TestParseRulesErrors(t *testing.T) {
 	}
 }
 
+// A feature folder's paths.txt answers for a file nothing else answers for.
+// The recording's answer is added, never dropped.
+func TestFolderListSelectsItsScenarios(t *testing.T) {
+	r, rec := newRepo(t)
+	base := r.commit(map[string]string{
+		suiteDir + "features/x/one.feature":   "Feature: x\n  Scenario: x1\n\n  Scenario: x2\n",
+		suiteDir + "features/x/" + folderFile: "# scripts\n^internal/app/(run\\.sh|app\\.go)$\n",
+	})
+	for _, tt := range []struct {
+		name, file, text, want string
+	}{
+		{"a script", "internal/app/run.sh", "false\n", "a live x1 x2"},
+		{"recorded code", "internal/app/app.go", strings.Replace(appGo, `"one"`, `"1"`, 1), "a b live x1 x2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r.git("checkout", "-q", base)
+			sel, err := selectScenarios(r.dir, base, r.commit(map[string]string{tt.file: tt.text}), rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := letters(sel.Scenarios); sel.All || got != tt.want {
+				t.Errorf("all %v (%s), selected %q, want %q", sel.All, sel.Reason, got, tt.want)
+			}
+		})
+	}
+}
+
+// Every line of the real lists still names a file, and every folder with a
+// list has scenarios.
+func TestFolderListsNameFiles(t *testing.T) {
+	out, err := git("../..", "ls-files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := strings.Fields(out)
+	lists, err := filepath.Glob("../../" + suiteDir + "features/*/" + folderFile)
+	if err != nil || len(lists) == 0 {
+		t.Fatalf("no lists: %v", err)
+	}
+	for _, list := range lists {
+		text, err := os.ReadFile(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r rules
+		if err := r.parseFolder(filepath.Base(filepath.Dir(list)), string(text)); err != nil {
+			t.Fatal(err)
+		}
+		for _, ru := range r.folders {
+			if !slices.ContainsFunc(files, ru.pattern.MatchString) {
+				t.Errorf("%s line %d matches no file", list, ru.line)
+			}
+		}
+		if features, _ := filepath.Glob(filepath.Join(filepath.Dir(list), "*.feature")); len(features) == 0 {
+			t.Errorf("%s has no features next to it", list)
+		}
+	}
+}
+
 func TestLiveFilterIsInTheWorkflow(t *testing.T) {
 	text, err := os.ReadFile("../../" + liveWorkflowFile)
 	if err != nil {
@@ -391,7 +450,7 @@ func TestSelectionRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const triage = "features/triage/triage.feature"
+	const triage = "features/pipeline/triage.feature"
 	for file, want := range map[string]*rule{
 		"internal/cli/run_test.go":                   {},
 		"docs/guides/dev/behaviour-testing.md":       {},

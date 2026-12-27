@@ -1153,7 +1153,7 @@ already cancelled skips the wait and uses none of the time.
 only a report and every scenario runs. A maintainer can turn it on for the
 [merge queue](#turning-the-selection-on).
 
-Three things answer, in this order:
+Four things answer, in this order:
 
 1. **Rules.** `e2e/behaviour/selection.txt` covers the certain cases, one per
    line: `<path regexp> <effect>`. The effect is `none`, `all`, or feature paths
@@ -1164,7 +1164,14 @@ Three things answer, in this order:
    function, since real GitHub may take it. A function none of them ran needs
    those that run its file. A change outside a function, such as a constant or an
    import replaced by another, needs the scenarios that run the package.
-3. **Everything.** These select every scenario:
+3. **The folder lists.** A feature folder is one topic. Its optional
+   `paths.txt` lists paths, one regexp per line, whose changes need all of the
+   folder's scenarios. It is for what the recording cannot answer: scripts,
+   embedded files, and code that only runs on real GitHub. For recorded code
+   the recording's answer is added, so a list can add scenarios to it but never
+   drop one. For any other file nothing checks the list, so name only paths
+   that no other folder's scenarios use.
+4. **Everything.** These select every scenario:
    - any other file, such as a workflow or a script. The exception is a file
      for which `e2e.yml` skips the live suite already: it needs nothing. The
      tool reads that filter from `e2e.yml`.
@@ -1172,12 +1179,13 @@ Three things answer, in this order:
      change that starts to import one from this repository, since Go
      initializes a package on import
    - code in `pkg/behaviourtest` that no recorded scenario runs, since a live
-     run may need it
-   - code newer than the recording, or a missing recording
+     run may need it, unless a folder lists it
+   - code newer than the recording, unless a folder lists it
+   - a missing recording, when Go code changed
 
-Whenever the recording answers, two groups are added: the scenarios that
-`selection.txt` names as `basic`, and every scenario without a recording, such
-as those that only run on real GitHub.
+Whenever the recording or a folder list answers, two groups are added: the
+scenarios that `selection.txt` names as `basic`, and every scenario without a
+recording, such as those that only run on real GitHub.
 
 Code that at least three quarters of the recorded scenarios run is shared, such
 as setup and dispatch. The scenarios that a change needs only because of shared
