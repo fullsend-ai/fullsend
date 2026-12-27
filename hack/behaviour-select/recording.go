@@ -13,8 +13,8 @@ import (
 
 const modulePrefix = "github.com/fullsend-ai/fullsend/"
 
-// recording says which scenario ran which lines of the fullsend binary, at
-// one commit. behaviour-recording.yml makes one from Go's coverage data.
+// recording says which scenario ran which lines of the fullsend binary and
+// of the suite, at one commit. behaviour-recording.yml makes one from Go's coverage data.
 type recording struct {
 	Commit    string   `json:"commit"`
 	Scenarios []string `json:"scenarios"` // "features/a.feature:12", as at Commit

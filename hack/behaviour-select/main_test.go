@@ -200,6 +200,7 @@ func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {
 	r, rec := newRepo(t)
 	c := slices.Index(rec.Scenarios, "features/c.feature:2")
 	rec.Files["internal/app/own.go"] = slices.DeleteFunc(rec.Files["internal/app/own.go"], func(b []int) bool { return b[2] == c })
+	rec.Files["internal/forge/own.go"] = [][]int{{1, 1, c}} // the suite's client
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
 	sel, err := selectScenarios(r.dir, rec.Commit, head, rec)
 	if err != nil {
@@ -207,6 +208,26 @@ func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {
 	}
 	if got := letters(sel.Scenarios); got != "a b c live" {
 		t.Errorf("selected %q, want %q", got, "a b c live")
+	}
+}
+
+// Code of the suite that no recorded scenario runs may be for live runs only.
+func TestUnrunSuiteCodeSelectsEveryScenario(t *testing.T) {
+	r, rec := newRepo(t)
+	file := suiteCode + "pool.go"
+	base := r.commit(map[string]string{file: "package x\n\nfunc F() {\n\t_ = 1\n}\n"})
+	rec.Commit = base
+	head := r.commit(map[string]string{file: "package x\n\nfunc F() {\n\t_ = 2\n}\n"})
+	for by, wantAll := range map[int]bool{-1: true, 1: false} {
+		block := []int{3, 5}
+		if by >= 0 {
+			block = append(block, by)
+		}
+		rec.Files[file] = [][]int{block}
+		sel, err := selectScenarios(r.dir, base, head, rec)
+		if err != nil || sel.All != wantAll {
+			t.Errorf("run by %d: all %v (%s, %v), want %v", by, sel.All, sel.Reason, err, wantAll)
+		}
 	}
 }
 
@@ -303,17 +324,21 @@ func TestSelectionRules(t *testing.T) {
 	}
 	const triage = "features/triage/triage.feature"
 	for file, want := range map[string]*rule{
-		"internal/cli/run_test.go":                {},
-		"docs/guides/dev/behaviour-testing.md":    {},
-		suiteDir + triage:                         {paths: []string{triage}},
-		suiteDir + "suite_test.go":                {all: true},
-		suiteDir + "selection.txt":                {all: true},
-		suiteDir + "github-emulator/shards.txt":   {all: true},
-		"pkg/behaviourtest/suite/suite.go":        {all: true},
-		".github/workflows/e2e.yml":               {all: true},
-		"go.mod":                                  {all: true},
-		"internal/cli/run.go":                     nil,
-		".github/workflows/reusable-dispatch.yml": nil,
+		"internal/cli/run_test.go":                   {},
+		"docs/guides/dev/behaviour-testing.md":       {},
+		suiteDir + triage:                            {paths: []string{triage}},
+		suiteDir + "suite_test.go":                   {all: true},
+		suiteDir + "selection.txt":                   {all: true},
+		suiteDir + "github-emulator/shards.txt":      {},
+		"internal/cli/testdata/a/b.json":             {},
+		".github/scripts/retry-with-backoff-test.sh": {},
+		".github/scripts/retry-with-backoff.sh":      nil,
+		"hack/behaviour-select/main.go":              {},
+		"pkg/behaviourtest/suite/suite.go":           nil,
+		".github/workflows/e2e.yml":                  {all: true},
+		"go.mod":                                     {all: true},
+		"internal/cli/run.go":                        nil,
+		".github/workflows/reusable-dispatch.yml":    nil,
 	} {
 		got, ok := rules.match(file)
 		if ok != (want != nil) || ok && (got.all != want.all || !reflect.DeepEqual(got.paths, want.paths)) {

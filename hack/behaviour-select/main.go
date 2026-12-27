@@ -27,7 +27,15 @@ import (
 	"strings"
 )
 
-const suiteDir = "e2e/behaviour/"
+const (
+	suiteDir  = "e2e/behaviour/"
+	suiteCode = "pkg/behaviourtest/"
+)
+
+// suiteUses is the suite's code and the product code it calls itself, in every
+// scenario, to set up and check: having run it says nothing about what a
+// scenario tests.
+var suiteUses = regexp.MustCompile(`^(` + suiteCode + `|internal/(config|forge|security)/)`)
 
 // Code that at least this share of the recorded scenarios runs is shared:
 // setup, dispatch and the like. The selection leaves out the scenarios that
@@ -194,6 +202,10 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		if !known {
 			return all("the recording has no answer for " + file)
 		}
+		// The suite has code only a live run needs, such as its repo pool.
+		if strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return len(u.by) == 0 }) {
+			return all("no recorded scenario runs all the changed code in " + file)
+		}
 		uses, asked = append(uses, found...), true
 	}
 
@@ -273,12 +285,15 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
 }
 
-// ownCode says of every recorded scenario whether it ran any code that is not
-// shared. One that did not tests something the recording cannot see, such as a
-// step that calls the code itself, so it counts as not recorded.
+// ownCode says of every recorded scenario whether it ran any code that is
+// neither shared nor used by the suite itself. One that did not tests something the recording
+// cannot see, so it counts as not recorded.
 func (rec recording) ownCode() []bool {
 	own := make([]bool, len(rec.Scenarios))
-	for _, blocks := range rec.Files {
+	for file, blocks := range rec.Files {
+		if suiteUses.MatchString(file) {
+			continue
+		}
 		for _, b := range blocks {
 			for _, i := range b[2:] {
 				own[i] = own[i] || !rec.shared(b[2:])

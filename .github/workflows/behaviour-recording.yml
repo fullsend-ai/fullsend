@@ -1,7 +1,7 @@
 name: behaviour-recording
 
-# Records which lines of the fullsend binary each behaviour scenario runs, for
-# hack/behaviour-select. Every scenario of the emulator run gets a VM of its
+# Records which lines of the fullsend binary and of the suite each behaviour
+# scenario runs, for hack/behaviour-select. Every scenario of the emulator run gets a VM of its
 # own, with Go's coverage on: the same setup as behaviour-github-emulator.yml,
 # and like there no secrets. The result is the behaviour-recording artifact.
 
@@ -106,8 +106,8 @@ jobs:
           GODOG_CONCURRENCY: ${{ matrix.scenario.workers }}
           SUITE_TIMEOUT: 40m
           AGENTS_SEED: "1"
-          # Every fullsend binary the run builds counts the lines it runs, and
-          # each process writes its counts here when it exits.
+          # The suite and every fullsend binary it builds count the lines they
+          # run, and each process writes its counts here when it exits.
           GOFLAGS: -cover
           GOCOVERDIR: ${{ runner.temp }}/cover
         run: |
@@ -140,16 +140,11 @@ jobs:
               echo "::error::a binary left no counts: $packages"
               exit 1
             fi
-            grep -qx github.com/fullsend-ai/fullsend/cmd/fullsend <<<"$packages" || continue
+            grep -qxE 'github.com/fullsend-ai/fullsend/(cmd/fullsend|pkg/behaviourtest)' <<<"$packages" || continue
             go tool covdata textfmt -i="$dir" -o="$dir/profile.txt"
             tail -n +2 "$dir/profile.txt" >> "$OUT/profile.txt"
           done
-          # Some scenarios call the code from the test process instead.
-          if [ -s "$OUT/profile.txt" ]; then
-            echo "$FEATURE" > "$OUT/scenario"
-          else
-            echo "::notice::$FEATURE starts no fullsend binary, so it is always selected"
-          fi
+          echo "$FEATURE" > "$OUT/scenario"
 
       - name: Upload what it ran
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

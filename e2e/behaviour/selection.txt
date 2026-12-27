@@ -13,16 +13,25 @@
 # fullsend binary it drives.
 ^(cmd|internal|pkg)/.*_test\.go$          none
 
-# The documentation site.
+^(cmd|internal|pkg)/.*/testdata/          none
+^\.github/scripts/[^/]+-test\.sh$         none
+
+# The documentation site, and tools no workflow or binary under test uses.
 ^docs/                                    none
+^hack/                                    none
 
 # A feature file affects its own scenarios.
 ^e2e/behaviour/(features/.+\.feature)$    $1
 
-# The suite itself and the workflows that run it.
+# How the emulator run is set up. The live suite does not use it, and the
+# emulator run always runs everything.
+^e2e/behaviour/github-emulator/           none
+^\.github/workflows/behaviour-(github-emulator|recording)\.yml$  none
+
+# What every scenario of the suite uses. The recording covers its Go code in
+# pkg/behaviourtest.
 ^e2e/behaviour/                           all
-^pkg/behaviourtest/                       all
-^\.github/workflows/(e2e|behaviour-github-emulator)\.yml$  all
+^\.github/workflows/e2e\.yml$             all
 ^go\.(mod|sum)$                           all
 
 # Run whenever the recording answers for a file: the agent pipeline from issue

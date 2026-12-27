@@ -87,10 +87,11 @@ var mintStatusTimeout = 3 * time.Minute
 // mintStatusPassthroughEnv are the only runner environment variables
 // the CLI inherits: what a process needs to find binaries, write
 // temporary files and reach the network through the runner's proxy and
-// trust store. Everything else, including OIDC, GCP and GitHub token
+// trust store, and where to write its coverage in a behaviour recording.
+// Everything else, including OIDC, GCP and GitHub token
 // variables, is withheld.
 var mintStatusPassthroughEnv = []string{
-	"PATH", "TMPDIR",
+	"PATH", "TMPDIR", "GOCOVERDIR",
 	"SSL_CERT_FILE", "SSL_CERT_DIR",
 	"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
 }

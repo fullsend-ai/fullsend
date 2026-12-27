@@ -207,7 +207,9 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 			return
 		}
 		by, found := run(oldLines(since, line))
-		if !found { // its signature or a brace: the whole function
+		if len(by) == 0 {
+			// Its signature or a brace, or a branch no recorded scenario
+			// took, though real GitHub may take it: whoever runs the function.
 			by, found = run(then.functions[i].first, then.functions[i].last)
 		}
 		missing = missing || !found

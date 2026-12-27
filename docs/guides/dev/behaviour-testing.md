@@ -1161,13 +1161,15 @@ Three things answer, in this order:
    relative to `e2e/behaviour`, which can use the regexp's capture groups. The
    first rule that matches a file decides for it.
 2. **The recording.** For Go code no rule covers, it looks up which scenarios
-   ran the changed lines. A change outside a function, such as a constant,
-   needs the scenarios that run the package.
-3. **Everything.** Any other file selects every scenario, such as a workflow,
-   a script or a Go package that is not in the fullsend binary. So does a
-   missing recording, and code newer than the recording. The exception is a
-   file for which `e2e.yml` skips the live suite already: it needs nothing. The
-   tool reads that filter from `e2e.yml`.
+   ran the changed lines. A branch none of them took needs those that run its
+   function, since real GitHub may take it. A change outside a function, such as
+   a constant, needs the scenarios that run the package.
+3. **Everything.** Any other file selects every scenario, such as a workflow, a
+   script or a Go package that is in neither the suite nor the fullsend binary.
+   So does a missing recording, code newer than the recording, and code in
+   `pkg/behaviourtest` that no recorded scenario runs. The exception is a file
+   for which `e2e.yml` skips the live suite already: it needs nothing. The tool
+   reads that filter from `e2e.yml`.
 
 Whenever the recording answers, two groups are added: the scenarios on the
 `basic` line of `selection.txt`, and every scenario without a recording, such
@@ -1179,16 +1181,18 @@ code are listed apart and not counted. This is the least certain part: a bug in
 shared code can break one scenario only.
 
 `behaviour-recording.yml` makes the recording each night on `main`. It runs
-every scenario of the emulator run alone on a VM, with `GOFLAGS=-cover`, so each
-fullsend process writes the lines it ran to `GOCOVERDIR`. A scenario that fails
-there is left out, and so is always selected. The recording cannot see:
+every scenario of the emulator run alone on a VM, with `GOFLAGS=-cover`, so the
+suite and each fullsend process write the lines they ran to `GOCOVERDIR`. A
+scenario that fails there is left out, and so is always selected. The recording
+cannot see:
 
 - code that is not Go, or that runs in another program such as the mint
 - a process that is killed before it writes its counts
-- code that a step calls from the test process, or runs in a fullsend process it
-  starts without `GOCOVERDIR`. A scenario with no code of its own in the
-  recording, only shared code, counts as not recorded.
 - what a scenario runs only on real GitHub
+
+A scenario with no code of its own in the recording counts as not recorded.
+Shared code is not its own, and neither is what the suite calls itself in every
+scenario, such as the GitHub client.
 
 The `behaviour selection (report only)` job of `behaviour-github-emulator.yml`
 looks each pull request and merge group up in the newest recording. The answer

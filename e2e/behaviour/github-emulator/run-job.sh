@@ -417,11 +417,23 @@ status=0
     GODOG_CONCURRENCY="${GODOG_CONCURRENCY:-1}" BEHAVIOUR_ARTIFACT_DIR="$STATE/bt-artifacts" \
     BEHAVIOUR_RUN_POLL_INTERVAL="${BEHAVIOUR_RUN_POLL_INTERVAL:-3s}" \
     BEHAVIOUR_NEGATIVE_SETTLE="${BEHAVIOUR_NEGATIVE_SETTLE:-20s}"
-  # -cover=false: behaviour-recording.yml sets GOFLAGS=-cover for the fullsend
-  # binaries the suite builds. go test itself must stay without it, or it
-  # gives them a GOCOVERDIR of its own and deletes it.
+  # behaviour-recording.yml sets GOFLAGS=-cover for the fullsend binaries the
+  # suite builds, and GOCOVERDIR for the counts. go test would give them a
+  # GOCOVERDIR of its own and delete it, so there the suite is compiled first
+  # and run by itself. It counts the project's code it calls as well.
+  run_suite() { # <build tag> <test>
+    if [ -z "${GOCOVERDIR:-}" ]; then
+      go test -tags "$1" -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run "$2"
+      return
+    fi
+    local packages
+    packages=$(go list -deps -test -tags "$1" ./e2e/behaviour/ | grep -E '^github.com/fullsend-ai/fullsend/(internal|pkg)/[^ ]*$' | paste -sd, -) &&
+      go test -c -o "$STATE/suite.test" -tags "$1" -coverpkg "$packages" ./e2e/behaviour/ &&
+      cd e2e/behaviour &&
+      "$STATE/suite.test" -test.gocoverdir "$GOCOVERDIR" -test.timeout "${SUITE_TIMEOUT:-40m}" -test.v -test.run "$2"
+  }
   if [ "$SUITE" = playback ]; then
-    go test -cover=false -tags playback -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestPlaybackSuite
+    run_suite playback TestPlaybackSuite
   elif [ "$SUITE" = agents ]; then
     # The agents suite builds against this checkout through a modfile in
     # $STATE, so the agents checkout's go.mod and go.sum stay as they are.
@@ -437,8 +449,8 @@ status=0
     FULLSEND_CHECKOUT="$ROOT" BEHAVIOUR_GOFLAGS="-modfile=$STATE/agents.mod" \
       make behaviour-test BEHAVIOUR_CAPABILITIES="$CAPABILITIES"
   else
-    BEHAVIOUR_FEATURES="${FEATURES[*]}" \
-      go test -cover=false -tags behaviour -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestBehaviourSuite
+    export BEHAVIOUR_FEATURES="${FEATURES[*]}"
+    run_suite behaviour TestBehaviourSuite
   fi
 ) 2>&1 | tee "$STATE/bt-run.log" || status=$?
 phase suite
