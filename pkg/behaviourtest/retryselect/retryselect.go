@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,14 +139,18 @@ func readReport(reportPath string) (behaviourfail.Report, error) {
 	return report, nil
 }
 
+// lineSuffix is the line of a godog "path:line" entry.
+var lineSuffix = regexp.MustCompile(`:\d+$`)
+
 // underAny reports whether feature is one of roots or inside one of them.
-// Both sides are slash-separated godog paths.
+// Both sides are slash-separated godog paths; a root may name one scenario
+// by its line.
 func underAny(feature string, roots []string) bool {
 	if !fs.ValidPath(feature) {
 		return false
 	}
 	for _, root := range roots {
-		root = path.Clean(root)
+		root = lineSuffix.ReplaceAllString(path.Clean(root), "")
 		if root == "." || feature == root || strings.HasPrefix(feature, root+"/") {
 			return true
 		}

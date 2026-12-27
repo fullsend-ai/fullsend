@@ -137,7 +137,7 @@ func run(repo, base, head, from, record, failures, out string) error {
 }
 
 // compare says which failed scenarios of a run the selection leaves out.
-func (s selection) compare(repo, file string) (string, error) {
+func (sel selection) compare(repo, file string) (string, error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return "", err
@@ -146,11 +146,11 @@ func (s selection) compare(repo, file string) (string, error) {
 	if err := json.Unmarshal(data, &report); err != nil {
 		return "", fmt.Errorf("%s: %w", file, err)
 	}
-	scenarios, err := readScenarios(repo, s.Head)
+	scenarios, err := readScenarios(repo, sel.Head)
 	if err != nil {
 		return "", err
 	}
-	run := strings.Fields(s.Features)
+	run := strings.Fields(sel.Features)
 	failed, missed := 0, []string{}
 	for _, f := range report.Failures {
 		if f.Feature == "" {
@@ -158,13 +158,25 @@ func (s selection) compare(repo, file string) (string, error) {
 		}
 		failed++
 		in := len(run) == 0 || slices.ContainsFunc(scenarios, func(p pick) bool {
-			return featureFile(p.Path) == f.Feature && p.Name == f.Scenario && slices.Contains(run, p.Path)
+			return featureFile(p.Path) == f.Feature && sameScenario(p.Name, f.Scenario) && slices.Contains(run, p.Path)
 		})
 		if !in {
 			missed = append(missed, fmt.Sprintf("- %s: %s (%s failure)\n", f.Feature, html.EscapeString(f.Scenario), f.Class))
 		}
 	}
 	return fmt.Sprintf("\n### Failed scenarios the selection leaves out: %d of %d\n\n%s", len(missed), failed, strings.Join(missed, "")), nil
+}
+
+var placeholder = regexp.MustCompile(`<[^<>]+>`)
+
+// sameScenario says whether a run's scenario name comes from this one in the
+// feature file. An outline's examples replace its placeholders.
+func sameScenario(inFile, inRun string) bool {
+	parts := placeholder.Split(inFile, -1)
+	for i, p := range parts {
+		parts[i] = regexp.QuoteMeta(p)
+	}
+	return regexp.MustCompile("^" + strings.Join(parts, ".*") + "$").MatchString(inRun)
 }
 
 func writeJSON(file string, v any) error {

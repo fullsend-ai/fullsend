@@ -291,6 +291,15 @@ func TestScenariosWithOneNameAreAlwaysSelected(t *testing.T) {
 	}
 }
 
+func TestSameScenario(t *testing.T) {
+	const outline = `<actor> comments "/fs-do" (<n>)`
+	for name, want := range map[string]bool{`outsider comments "/fs-do" (2)`: true, `outsider comments "/fs-do" 2`: false, outline: true} {
+		if sameScenario(outline, name) != want {
+			t.Errorf("%q: want %v", name, want)
+		}
+	}
+}
+
 func TestRunWithoutRecordingSelectsEveryScenario(t *testing.T) {
 	r, rec := newRepo(t)
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
