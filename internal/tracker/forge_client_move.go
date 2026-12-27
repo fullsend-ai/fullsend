@@ -163,10 +163,9 @@ func (c *ForgeClient) MoveIssue(ctx context.Context, sourceProject string, numbe
 
 // checkSourceLocation fails closed unless the fetched source issue reports
 // the number and repository the caller authorized. The URL path must be
-// exactly "<root>/<project>/issues/<n>" (GitHub) or
-// "<root>/<project>/-/issues/<n>" (GitLab), where root is only the path of
-// the instance URL (a GitLab relative URL root). Any other leading path is a
-// different namespace, not a URL root.
+// exactly <root>/<project> followed by /issues/<n> on GitHub or either
+// /-/issues/<n> or /-/work_items/<n> on GitLab. Only the configured
+// instance URL can supply the root. Any extra prefix changes the namespace.
 func (c *ForgeClient) checkSourceLocation(src *Issue, sourceProject string, number int) error {
 	ref := issueRef(sourceProject, number)
 	if src.Number > 0 && src.Number != number {
@@ -179,7 +178,7 @@ func (c *ForgeClient) checkSourceLocation(src *Issue, sourceProject string, numb
 	path := strings.ToLower(strings.TrimRight(u.Path, "/"))
 	base := c.instanceRoot + "/" + strings.ToLower(sourceProject)
 	n := strconv.Itoa(number)
-	if path != base+"/issues/"+n && path != base+"/-/issues/"+n {
+	if path != base+"/issues/"+n && path != base+"/-/issues/"+n && path != base+"/-/work_items/"+n {
 		return fmt.Errorf("source issue %s reports location %q; refusing to move an issue that changed location", ref, src.URL)
 	}
 	return nil

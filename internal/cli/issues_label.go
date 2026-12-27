@@ -451,6 +451,11 @@ func resolveForgeIssueProject(ctx context.Context, tc tracker.Client, trackerNam
 // FULLSEND_GITLAB_URL, GITLAB_API_URL or CI_SERVER_URL.
 func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 	u, err := url.Parse(rawURL)
+	if err == nil && trackerName == trackerGitLab {
+		// GitLab also returns work-item URLs for ordinary issues. Normalize
+		// only the terminal route, leaving the complete project path intact.
+		u.Path = gitLabWorkItemRoute.ReplaceAllString(u.Path, "/-/issues/$1")
+	}
 	if err != nil || u.Host == "" {
 		return "", false
 	}
@@ -477,3 +482,5 @@ func forgeIssueURLProject(trackerName, baseURL, rawURL string) (string, bool) {
 	}
 	return project, true
 }
+
+var gitLabWorkItemRoute = regexp.MustCompile(`/-/work_items/([1-9][0-9]*)/?$`)

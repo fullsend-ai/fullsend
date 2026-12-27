@@ -126,6 +126,25 @@ func TestRunIssuesMove_GitLabNestedAllowedByGroup(t *testing.T) {
 	assert.Equal(t, "grp/sub/project", result.DestProject)
 }
 
+// GitLab can return a work item URL on both the authorization read and
+// the move's final source read, even when the resource is an ordinary issue.
+func TestRunIssuesMove_GitLabWorkItem(t *testing.T) {
+	setIssueSourceEnv(t, "", "solo/src")
+	fc, tc := moveFixture(t)
+	fc.OpenIssues["solo/src"][0].URL = "https://gitlab.example.com/solo/src/-/work_items/3"
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitLab,
+		source:           "solo/src#3",
+		target:           "grp/sub/project",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, gitlabConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	require.Len(t, fc.CreatedIssues, 1)
+	assert.Equal(t, []forge.ClosedIssueRecord{{Owner: "solo", Repo: "src", Number: 3}}, fc.ClosedIssues)
+}
+
 func TestRunIssuesMove_DryRun(t *testing.T) {
 	setIssueSourceEnv(t, "acme/widgets", "")
 	fc, tc := moveFixture(t)
@@ -826,6 +845,9 @@ func TestRunIssuesMove_ForgeSourceMovedOutsideAllowlist(t *testing.T) {
 	}{
 		{"github moved to a denied owner", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/evil/widgets/issues/42", "acme/widgets", 42},
 		{"gitlab moved to a denied group", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/evil/proj/-/issues/3", "solo/src", 3},
+		{"gitlab work item moved to a denied group", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/evil/proj/-/work_items/3", "solo/src", 3},
+		{"gitlab merge request", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/grp/old/-/merge_requests/3", "solo/src", 3},
+		{"github work item path", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/acme/old/-/work_items/42", "acme/widgets", 42},
 		{"github response without a URL", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "", "acme/widgets", 42},
 		{"github unrecognized URL", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/acme/old/pull/42", "acme/widgets", 42},
 	}

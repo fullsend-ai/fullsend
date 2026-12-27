@@ -868,11 +868,13 @@ func TestForgeClient_MoveIssue_SourceLocationCaseInsensitiveAndGitLabRoot(t *tes
 		t.Fatalf("MoveIssue: %v", err)
 	}
 
-	fc = newMoveFake(true, true)
-	c = NewForgeClient(&transferredIssueForge{FakeClient: fc, url: "https://gitlab.example.com/gl/group/subgroup/src/-/issues/7"}).
-		WithInstanceURL("https://gitlab.example.com/GL/")
-	if _, err := c.MoveIssue(context.Background(), "group/subgroup/src", 7, "group/subgroup/project"); err != nil {
-		t.Fatalf("MoveIssue (relative URL root): %v", err)
+	for _, route := range []string{"issues", "work_items"} {
+		fc = newMoveFake(true, true)
+		c = NewForgeClient(&transferredIssueForge{FakeClient: fc, url: "https://gitlab.example.com/gl/group/subgroup/src/-/" + route + "/7"}).
+			WithInstanceURL("https://gitlab.example.com/GL/")
+		if _, err := c.MoveIssue(context.Background(), "group/subgroup/src", 7, "group/subgroup/project"); err != nil {
+			t.Fatalf("MoveIssue (relative URL root, %s): %v", route, err)
+		}
 	}
 }
 
@@ -888,6 +890,9 @@ func TestForgeClient_MoveIssue_SourceLocationExtraNamespacePrefixRefused(t *test
 		{"instance root plus extra namespace", "https://gitlab.example.com/gl", "https://gitlab.example.com/gl/evil/group/subgroup/src/-/issues/7"},
 		{"extra namespace instead of instance root", "https://gitlab.example.com/gl", "https://gitlab.example.com/evil/group/subgroup/src/-/issues/7"},
 		{"instance root without project", "https://gitlab.example.com/gl", "https://gitlab.example.com/gl/-/issues/7"},
+		{"work item in another namespace", "https://gitlab.example.com/gl", "https://gitlab.example.com/gl/evil/group/subgroup/src/-/work_items/7"},
+		{"work item with a different number", "", "https://gitlab.example.com/group/subgroup/src/-/work_items/8"},
+		{"work item with a trailing path", "", "https://gitlab.example.com/group/subgroup/src/-/work_items/7/notes"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -750,8 +750,10 @@ allowed). This check runs before any request is sent, including with
 `--dry-run`. Before any write, the source issue is read and the
 repository it currently lives in must be allowed too. That repository
 can differ from `--source` after a repository rename or an issue
-transfer. An allowed new location is moved under its new name and
-number. A location that the response does not report, or a tracker 403
+transfer. GitLab can report the same issue as `/-/issues/12` or
+`/-/work_items/12`. Both forms must match the authorized project and issue
+number when the move reads the source again. An allowed new location is
+moved under its new name and number. A missing location or a tracker 403
 on that read, exits `12`. On Jira, both the `--source` project and the
 project the source issue currently lives in (Jira resolves an issue's
 old keys after a move) must be in `allowed_targets.projects`, otherwise
