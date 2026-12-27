@@ -83,7 +83,8 @@ MOCKEOF
 #   $4 — login value
 #   $5 — trigger source
 #   $6 — labels (optional, comma-separated)
-#   $7 — expected policy_skip output (optional)
+#   $7 — expected annotation substring (optional)
+#   $8 — FULLSEND_APP_SET override (optional)
 #   $9 — expected policy_skip when it is not implied by the exit code.
 #        A policy skip exits 0 and sets policy_skip=true.
 run_test() {

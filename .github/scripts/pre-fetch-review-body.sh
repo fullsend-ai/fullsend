@@ -21,8 +21,9 @@
 # 30 reviews per page by default (100 at most), so on a PR with many
 # reviews the latest change request is often not on the first page (#8353).
 #
-# Exits 1 if the body exceeds the size limit, or if a bot-triggered run
-# finds no review body to act on.
+# Exits 0 when a bot-triggered run finds an empty review body and the fetch
+# succeeded. That sets policy_skip=true. Exits 1 when the body exceeds the
+# size limit, or when the review fetch failed.
 
 set -euo pipefail
 
