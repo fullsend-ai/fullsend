@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"path"
 	"regexp"
 	"slices"
@@ -73,11 +74,14 @@ type function struct {
 // source is what a Go file's lines are.
 type source struct {
 	functions []function
-	quiet     map[int]bool // blank, comment and import lines
+	quiet     map[int]bool      // blank, comment and import lines
+	imports   map[string]string // import path to the name the file uses, "" when the path cannot tell
 }
 
+var majorVersion = regexp.MustCompile(`/v\d+$`)
+
 func parseSource(text string) (source, error) {
-	src := source{quiet: map[int]bool{}}
+	src := source{quiet: map[int]bool{}, imports: map[string]string{}}
 	if text == "" { // the side of a diff where the file does not exist
 		return src, nil
 	}
@@ -88,20 +92,36 @@ func parseSource(text string) (source, error) {
 	}
 	at := func(p token.Pos) int { return fset.PositionFor(p, false).Line }
 	lines := strings.Split(text, "\n")
-	for i, line := range lines {
+	code := []byte(text) // without its comments
+	for _, group := range file.Comments {
+		for _, c := range group.List {
+			if strings.HasPrefix(c.Text, "//go:") || strings.HasPrefix(c.Text, "// +build") {
+				continue
+			}
+			for i := fset.Position(c.Pos()).Offset; i < fset.Position(c.End()).Offset; i++ {
+				if code[i] != '\n' {
+					code[i] = ' '
+				}
+			}
+		}
+	}
+	for i, line := range strings.Split(string(code), "\n") {
 		if strings.TrimSpace(line) == "" {
 			src.quiet[i+1] = true
 		}
 	}
-	for _, group := range file.Comments {
-		for _, c := range group.List {
-			directive := strings.HasPrefix(c.Text, "//go:") || strings.HasPrefix(c.Text, "// +build")
-			for l := at(c.Pos()); l <= at(c.End()) && !directive; l++ {
-				if text := strings.TrimSpace(lines[l-1]); strings.HasPrefix(text, "//") || l > at(c.Pos()) && l < at(c.End()) {
-					src.quiet[l] = true
-				}
-			}
+	for _, spec := range file.Imports {
+		from, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return src, err
 		}
+		name := ""
+		if spec.Name != nil {
+			name = spec.Name.Name
+		} else if first, _, _ := strings.Cut(from, "/"); !strings.Contains(first, ".") { // the standard library
+			name = path.Base(majorVersion.ReplaceAllString(from, ""))
+		}
+		src.imports[from] = name
 	}
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
@@ -113,7 +133,7 @@ func parseSource(text string) (source, error) {
 			src.functions = append(src.functions, f)
 		case *ast.GenDecl:
 			// What an import brings in only matters where it is used, except
-			// for a blank import.
+			// for a blank import. goFile looks for one that replaced another.
 			for l := at(d.Pos()); d.Tok == token.IMPORT && l <= at(d.End()); l++ {
 				if !strings.Contains(lines[l-1], `_ "`) {
 					src.quiet[l] = true
@@ -153,8 +173,9 @@ func (s source) has(name string) bool {
 
 // use is code a change touches and the recorded scenarios that run it.
 type use struct {
-	what string
-	by   []int
+	what  string
+	by    []int
+	unrun bool // no recorded scenario ran it; by is a guess
 }
 
 // goFile returns what a change to one Go file touches. known is false when
@@ -200,6 +221,21 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		return by, found
 	}
 	missing, outside := false, false
+	for from, was := range old.imports {
+		if name, ok := cur.imports[from]; ok && name == was {
+			continue
+		}
+		for to, name := range cur.imports {
+			if then, ok := old.imports[to]; ok && then == name {
+				continue
+			}
+			// One import for another. Unless their names are known to differ,
+			// the same calls may now reach other code.
+			if was == "" || name == "" || was == name {
+				outside = true
+			}
+		}
+	}
 	inFunction := func(f function, line int) {
 		i := slices.IndexFunc(then.functions, func(g function) bool { return g.name == f.name })
 		if i < 0 { // newer than the recording
@@ -212,8 +248,14 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 			// took, though real GitHub may take it: whoever runs the function.
 			by, found = run(then.functions[i].first, then.functions[i].last)
 		}
+		unrun := len(by) == 0
+		if unrun {
+			// No recorded scenario ran it, but on real GitHub one may get
+			// there from the code around it: whoever runs the file.
+			by, _ = run(1, math.MaxInt)
+		}
 		missing = missing || !found
-		uses = append(uses, use{f.name + " in " + file, by})
+		uses = append(uses, use{f.name + " in " + file, by, unrun})
 	}
 	for _, h := range change {
 		touched := false
@@ -258,7 +300,7 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		return nil, false, nil
 	}
 	if outside { // a type, variable or constant: whoever runs the package
-		uses = append(uses, use{"a declaration in " + file, pkg})
+		uses = append(uses, use{"a declaration in " + file, pkg, false})
 	}
 	for i := range uses {
 		slices.Sort(uses[i].by)

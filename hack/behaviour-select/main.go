@@ -203,7 +203,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			return all("the recording has no answer for " + file)
 		}
 		// The suite has code only a live run needs, such as its repo pool.
-		if strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return len(u.by) == 0 }) {
+		if strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return u.unrun }) {
 			return all("no recorded scenario runs all the changed code in " + file)
 		}
 		uses, asked = append(uses, found...), true
@@ -304,7 +304,7 @@ func (rec recording) ownCode() []bool {
 }
 
 // scenariosNow returns the present path of every recorded scenario, empty for
-// one that is gone or renamed.
+// one that is gone, renamed or shares its name with another.
 func (rec recording) scenariosNow(repo string, scenarios []pick) ([]string, error) {
 	then, err := readScenarios(repo, rec.Commit)
 	if err != nil {
@@ -316,10 +316,14 @@ func (rec recording) scenariosNow(repo string, scenarios []pick) ([]string, erro
 		if at < 0 {
 			return nil, fmt.Errorf("the recording names %s, which is no scenario at %s", recorded, rec.Commit)
 		}
+		var found []string
 		for _, s := range scenarios {
 			if featureFile(s.Path) == featureFile(recorded) && s.Name == then[at].Name {
-				out[i] = s.Path
+				found = append(found, s.Path)
 			}
+		}
+		if len(found) == 1 {
+			out[i] = found[0]
 		}
 	}
 	return out, nil

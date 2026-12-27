@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: behaviour-recording-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   list:

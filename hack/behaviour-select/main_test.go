@@ -143,7 +143,7 @@ func TestSelectScenarios(t *testing.T) {
 		shared  string
 	}{
 		{name: "code one scenario runs", change: edit(`"one"`, `"1"`), want: "a b live"},
-		{name: "code no scenario runs", change: edit(`"never"`, `"0"`), want: "a live"},
+		{name: "code no scenario runs", change: edit(`"never"`, `"0"`), want: "a live", shared: "b c d e"},
 		{name: "code every scenario runs", change: edit(`"shared"`, `"s"`), want: "a live", shared: "b c d e"},
 		{name: "a line added to a function", change: edit("\tfmt.Println(\"one\")\n", "\tfmt.Println(\"one\")\n\tfmt.Println(\"two\")\n"), want: "a b live"},
 		{name: "a removed function", change: edit("func One() {\n\tfmt.Println(\"one\")\n}\n", ""), want: "a b live"},
@@ -151,6 +151,13 @@ func TestSelectScenarios(t *testing.T) {
 		{name: "a new method can change behaviour by itself", change: edit("func One", "type T int\n\nfunc (T) String() string { return \"\" }\n\nfunc One"), want: "a live", shared: "b c d e"},
 		{name: "a constant", change: edit("limit = 3", "limit = 4"), want: "a live", shared: "b c d e"},
 		{name: "a comment", change: edit("is a setting", "is a limit"), want: "a live"},
+		{name: "a block comment's first and last line", since: edit("// limit is a setting.", "/* limit is\na setting. */"),
+			change: map[string]string{"internal/app/app.go": strings.Replace(appGo, "// limit is a setting.", "/* limit\nis a setting. */", 1)}, want: "a live"},
+		{name: "code beside a block comment", change: edit("const limit = 3", "/* x */ const limit = 4"), want: "a live", shared: "b c d e"},
+		{name: "a name imported from elsewhere", change: edit(`import "fmt"`, `import fmt "example.org/fmt"`), want: "a live", shared: "b c d e"},
+		{name: "an import replaced by one whose name is unknown", change: edit(`import "fmt"`, `import "example.org/fmt.v2"`), want: "a live", shared: "b c d e"},
+		{name: "an import replaced by one with another name", change: edit(`import "fmt"`, `import "os"`), want: "a live"},
+		{name: "one more import", change: edit(`import "fmt"`, "import \"fmt\"\nimport \"os\""), want: "a live"},
 		{name: "lines moved since the recording", since: edit("// limit", "// More.\n// Lines.\n// limit"),
 			change: map[string]string{"internal/app/app.go": strings.Replace(strings.Replace(appGo, "// limit", "// More.\n// Lines.\n// limit", 1), `"one"`, `"1"`, 1)}, want: "a b live"},
 		{name: "a function newer than the recording", since: edit("func One", "func Two() {\n\tfmt.Println(2)\n}\n\nfunc One"),
@@ -223,11 +230,25 @@ func TestUnrunSuiteCodeSelectsEveryScenario(t *testing.T) {
 		if by >= 0 {
 			block = append(block, by)
 		}
-		rec.Files[file] = [][]int{block}
+		rec.Files[file] = [][]int{block, {7, 9, 1}} // others run the rest of the file
 		sel, err := selectScenarios(r.dir, base, head, rec)
 		if err != nil || sel.All != wantAll {
 			t.Errorf("run by %d: all %v (%s, %v), want %v", by, sel.All, sel.Reason, err, wantAll)
 		}
+	}
+}
+
+// Two scenarios with one name cannot be told apart after lines have moved.
+func TestScenariosWithOneNameAreAlwaysSelected(t *testing.T) {
+	r, rec := newRepo(t)
+	r.commit(map[string]string{suiteDir + "features/b.feature": "Feature: b\n  Scenario: b\n\n  Scenario: b\n"})
+	base := r.commit(map[string]string{"README.md": "x\n"})
+	sel, err := selectScenarios(r.dir, base, r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, "limit = 3", "limit = 4", 1)}), rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := letters(sel.Scenarios); got != "a b b live" {
+		t.Errorf("selected %q, want %q", got, "a b b live")
 	}
 }
 

@@ -1162,8 +1162,9 @@ Three things answer, in this order:
    first rule that matches a file decides for it.
 2. **The recording.** For Go code no rule covers, it looks up which scenarios
    ran the changed lines. A branch none of them took needs those that run its
-   function, since real GitHub may take it. A change outside a function, such as
-   a constant, needs the scenarios that run the package.
+   function, since real GitHub may take it. A function none of them ran needs
+   those that run its file. A change outside a function, such as a constant or an
+   import replaced by another, needs the scenarios that run the package.
 3. **Everything.** Any other file selects every scenario, such as a workflow, a
    script or a Go package that is in neither the suite nor the fullsend binary.
    So does a missing recording, code newer than the recording, and code in
