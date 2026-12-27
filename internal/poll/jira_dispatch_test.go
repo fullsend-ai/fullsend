@@ -480,3 +480,35 @@ func TestGitLabWrapperAcceptsResourceKey_ShippedScaffold(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeJiraEventPayloadPreservesNativeProvenance(t *testing.T) {
+	for _, provenance := range []struct{ id, at string }{
+		{"", ""},
+		{"10999", "2026-12-21T12:30:01.123456789Z"},
+		{strings.Repeat("界", 255), "2026-12-21T12:30:01." + strings.Repeat("1", 43) + "Z"},
+	} {
+		event := jiraTestEvent("group/sub/project")
+		event.Source.EventID = provenance.id
+		event.Source.OccurredAt = provenance.at
+		if err := event.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := encodeJiraEventPayload("jira_changelog", event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, got := decodeJiraPayload(t, encoded)
+		if got.Source.EventID != provenance.id || got.Source.OccurredAt != provenance.at {
+			t.Fatalf("provenance changed: got %#v, want %#v", got.Source, provenance)
+		}
+		if provenance.id == "" {
+			raw, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), `"event_id"`) || strings.Contains(string(raw), `"occurred_at"`) {
+				t.Fatalf("fabricated provenance: %s", raw)
+			}
+		}
+	}
+}

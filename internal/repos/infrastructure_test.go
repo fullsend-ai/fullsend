@@ -588,7 +588,7 @@ func TestPreflight_UnloadablePresetFailsOnlyItsRepository(t *testing.T) {
 	m.GitHub.Repos[1].ConfigBase = ConfigBase{Source: filepath.Join(t.TempDir(), "missing.yaml")}
 	clients := newTestClientFactory(fc)
 
-	require.NoError(t, PreflightProposedManagedSafety(ctx, m, clients, nil, nil))
+	require.NoError(t, PreflightProposedManagedSafety(ctx, ManagedConfigWritebackConfig{Manifest: m}, clients))
 	require.NoError(t, PreflightEffectiveInfrastructure(ctx, m, clients, nil, nil, "test-inference", ""))
 
 	sc := &fakeScaffoldCommit{}

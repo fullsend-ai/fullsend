@@ -426,6 +426,15 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		return checkJiraAuthorizationEnvSupport(ctx, d, ConvergeConfig{UpstreamRef: dcfg.UpstreamRef, UpstreamTag: dcfg.UpstreamTag}, resolver)
 	}
 	if !anyComponentPresent(components) {
+		// A shared key and inherited WIF identifiers can conflict before
+		// installation. Report the conflict without flagging missing workflows.
+		for _, c := range components {
+			if c.Name == openAIWIFResidualComponent && !c.Match {
+				status.Drifts = append(status.Drifts, Drift{
+					Field: DriftFieldName(c.Name), Expected: c.Expected, Actual: c.Actual,
+				})
+			}
+		}
 		// Leftover credentials of an unselected method are drift even
 		// when none of the selected method's components exist.
 		checkObsoleteInferenceConfig(ctx, client, cfg, &status)

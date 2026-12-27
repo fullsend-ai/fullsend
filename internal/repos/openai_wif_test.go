@@ -501,6 +501,35 @@ func TestStatus_OpenAIAPIKeyReportsRetainedWIFVariables(t *testing.T) {
 	}
 }
 
+func TestStatus_SharedOpenAIKeyResidualWIFBeforeInstall(t *testing.T) {
+	for _, source := range []string{"organization variables", "config", "none"} {
+		t.Run(source, func(t *testing.T) {
+			fc := newFakeClientForBatch("acme/api")
+			fc.InheritedRepoSecrets = map[string]bool{"acme/api/" + forge.SecretOpenAIAPIKey: true}
+			switch source {
+			case "organization variables":
+				setOrgOpenAIWIFVariables(fc, "acme", openAIWIFVariables...)
+			case "config":
+				fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "private-audience"})
+			}
+			result, err := Status(context.Background(), singleRepoGitHubManifest(InferenceAuthOpenAIAPIKey), newTestClientFactory(fc), 1, nil)
+			require.NoError(t, err)
+			require.Len(t, result.Repos, 1)
+			status := result.Repos[0]
+			require.Empty(t, status.Error)
+			assert.False(t, status.Installed, "inherited credentials do not install Fullsend")
+			drifts := driftsByField(status)
+			assert.NotContains(t, drifts, "workflow")
+			drift, found := drifts["residual-identifiers"]
+			assert.Equal(t, source != "none", found, "drifts: %v", status.Drifts)
+			if found {
+				assert.Contains(t, drift.Actual, "API key")
+				assert.NotContains(t, drift.Actual, "private-audience")
+			}
+		})
+	}
+}
+
 func TestStatus_OpenAIAPIKeyResidualWIFConfig(t *testing.T) {
 	partial := config.OpenAIWIFConfig{Audience: "aud"}
 	full := config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"}

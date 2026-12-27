@@ -591,7 +591,7 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 		t.Run(forgeName+"/overlay relaxation on an installed repo", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, true, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte(managedConfigMarker + "kill_switch: true\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "acme/api")
 			assert.Contains(t, err.Error(), "kill_switch")
@@ -600,18 +600,18 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 		t.Run(forgeName+"/base relaxation on an installed repo", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, true, presetPath)
 			fc.FileContents["acme/api/"+preset.OverlayPath] = mustDesiredManaged(t, cfg.Manifest, "acme", "api")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "tracker.github.allowed_targets")
 		})
 		t.Run(forgeName+"/pristine first install passes", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, false, presetPath)
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc)))
 		})
 		t.Run(forgeName+"/pending install with a relaxing overlay is rejected", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, false, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte(managedConfigMarker + "kill_switch: true\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "kill_switch")
 		})
@@ -620,17 +620,17 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 			// reports it on its own (#8511).
 			fc, cfg := blockedInstallFixture(t, forgeName, true, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: false\n# hand-authored\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "adoption required")
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, []string{"acme/api"}))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest, ExcludeRepos: []string{"acme/api"}}, newTestClientFactory(fc)))
 			assertNoForgeWrites(t, fc)
 		})
 		t.Run(forgeName+"/unloadable preset is left to convergence", func(t *testing.T) {
 			// A preset load failure fails only that repository; convergence
 			// reloads it before any write and reports it there (#8516).
 			fc, cfg := blockedInstallFixture(t, forgeName, true, presetPath+".missing")
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc)))
 			assertNoForgeWrites(t, fc)
 		})
 	}

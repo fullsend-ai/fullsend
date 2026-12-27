@@ -2095,7 +2095,7 @@ func TestRunMintDeployRejectsAppIDOutsidePEMRoles(t *testing.T) {
 
 	t.Run("Cloudflare", func(t *testing.T) {
 		err := runMintDeployCloudflare(context.Background(), "", "", "", false,
-			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, "", "", "", false, "",
+			mintPEMOptions{AppIDs: map[string]int{"unknown-role": 123}}, "", "", "", false, "", false,
 			cf.StatusGitHubAuth{}, false, false, false, mintTracingConfig{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not included in the PEM bootstrap roles")
@@ -3834,6 +3834,105 @@ func TestMintDeployCmd_CloudflareCustomDomainWithPreviewRejectedNonDryRun(t *tes
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not supported for preview deploys",
 		"--custom-domain + --preview should be rejected at CLI level")
+}
+
+func TestMintDeployCmd_ReplaceConflictingDNSRequiresCustomDomain(t *testing.T) {
+	// --replace-conflicting-dns-records only applies to a custom-domain
+	// attachment, so it is rejected without --custom-domain.
+	withCFEnvVars(t)
+
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{
+		"mint", "deploy",
+		"--platform=cloudflare",
+		"--dry-run",
+		"--replace-conflicting-dns-records",
+	})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--replace-conflicting-dns-records requires --custom-domain")
+}
+
+func TestMintDeployCmd_ReplaceConflictingDNSWithPreviewRejected(t *testing.T) {
+	// The flag cannot sneak a custom domain into a preview deploy.
+	withCFEnvVars(t)
+
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{
+		"mint", "deploy",
+		"--platform=cloudflare",
+		"--dry-run",
+		"--custom-domain=mint.fullsend.sh",
+		"--replace-conflicting-dns-records",
+		"--preview=bt-test-42",
+	})
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported for preview deploys")
+}
+
+func TestMintDeployCmd_ReplaceConflictingDNSDryRun(t *testing.T) {
+	// Dry run reports the DNS replacement only when the flag is set.
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			withCFEnvVars(t)
+			sourceDir := createMinimalWorkerSourceDir(t)
+			withMintCFWrangler(t, &fakeCFWranglerRunner{})
+
+			args := []string{
+				"mint", "deploy",
+				"--platform=cloudflare",
+				"--source-dir=" + sourceDir,
+				"--custom-domain=mint.fullsend.sh",
+				"--dry-run",
+			}
+			if enabled {
+				args = append(args, "--replace-conflicting-dns-records")
+			}
+
+			oldStdout := os.Stdout
+			r, w, _ := os.Pipe()
+			os.Stdout = w
+
+			cmd := newRootCmd()
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+
+			w.Close()
+			os.Stdout = oldStdout
+			out, _ := io.ReadAll(r)
+
+			require.NoError(t, err)
+			const msg = "would delete A, AAAA and CNAME records named mint.fullsend.sh"
+			if enabled {
+				assert.Contains(t, string(out), msg)
+			} else {
+				assert.NotContains(t, string(out), msg)
+			}
+		})
+	}
+}
+
+func TestMintDeployCmd_ReplaceConflictingDNSWarnsOnGCP(t *testing.T) {
+	oldStderr := os.Stderr
+	r, w, _ := os.Pipe()
+	os.Stderr = w
+
+	cmd := newRootCmd()
+	cmd.SetArgs([]string{
+		"mint", "deploy",
+		"--platform=gcp",
+		"--project=my-project-id",
+		"--dry-run",
+		"--replace-conflicting-dns-records",
+	})
+	_ = cmd.Execute()
+
+	w.Close()
+	os.Stderr = oldStderr
+
+	out, _ := io.ReadAll(r)
+	assert.Contains(t, string(out), "--replace-conflicting-dns-records is a Cloudflare flag")
 }
 
 func TestMintDeployCmd_CustomDomainWarnsOnGCP(t *testing.T) {

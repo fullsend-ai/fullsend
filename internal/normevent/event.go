@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // Event is a forge-neutral routing input for fullsend dispatch.
@@ -228,6 +230,12 @@ type Source struct {
 	System    SourceSystem `json:"system"`
 	RawType   string       `json:"raw_type"`
 	RawAction string       `json:"raw_action,omitempty"`
+	// EventID is the provider-native event identity, scoped to its entity.
+	// Several events can share it: one Jira changelog entry can change
+	// several labels.
+	EventID string `json:"event_id,omitempty"`
+	// OccurredAt is the provider event time in RFC3339Nano, when available.
+	OccurredAt string `json:"occurred_at,omitempty"`
 }
 
 // ParseJSON unmarshals and validates a NormalizedEvent from JSON.
@@ -264,6 +272,14 @@ func (e *Event) Validate() error {
 	}
 	if strings.TrimSpace(e.Source.RawType) == "" {
 		return fmt.Errorf("normalized event: source.raw_type is required")
+	}
+	if utf8.RuneCountInString(e.Source.EventID) > 255 {
+		return fmt.Errorf("normalized event: source.event_id exceeds 255 characters")
+	}
+	if e.Source.OccurredAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, e.Source.OccurredAt); err != nil || len(e.Source.OccurredAt) > 64 {
+			return fmt.Errorf("normalized event: source.occurred_at must be RFC3339")
+		}
 	}
 	if e.Transition.Kind == "" {
 		return fmt.Errorf("normalized event: transition.kind is required")

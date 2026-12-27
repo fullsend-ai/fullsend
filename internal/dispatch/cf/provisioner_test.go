@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2057,9 +2058,43 @@ type fakeCloudflareAPIClient struct {
 	attachDomainErr error
 	removeDomainErr error
 
+	// attachDomainErrs, when non-empty, supplies the error for each
+	// successive AttachCustomDomain call (overriding attachDomainErr).
+	attachDomainErrs []error
+
 	// lookupZoneID controls the return value of LookupZoneID.
 	lookupZoneID    string
 	lookupZoneIDErr error
+
+	// DNS record fakes.
+	dnsRecords     []DNSRecord
+	listDNSErr     error
+	deleteDNSErr   error
+	listDNSCalls   []listDNSCall
+	deleteDNSCalls []deleteDNSCall
+}
+
+type listDNSCall struct {
+	zoneID   string
+	hostname string
+}
+
+type deleteDNSCall struct {
+	zoneID   string
+	recordID string
+}
+
+func (f *fakeCloudflareAPIClient) ListDNSRecords(_ context.Context, zoneID, hostname string) ([]DNSRecord, error) {
+	f.listDNSCalls = append(f.listDNSCalls, listDNSCall{zoneID: zoneID, hostname: hostname})
+	if f.listDNSErr != nil {
+		return nil, f.listDNSErr
+	}
+	return f.dnsRecords, nil
+}
+
+func (f *fakeCloudflareAPIClient) DeleteDNSRecord(_ context.Context, zoneID, recordID string) error {
+	f.deleteDNSCalls = append(f.deleteDNSCalls, deleteDNSCall{zoneID: zoneID, recordID: recordID})
+	return f.deleteDNSErr
 }
 
 type removeDomainCall struct {
@@ -2081,6 +2116,9 @@ func (f *fakeCloudflareAPIClient) AttachCustomDomain(_ context.Context, accountI
 		zoneID:     zoneID,
 		hostname:   hostname,
 	})
+	if n := len(f.attachDomainCalls); n <= len(f.attachDomainErrs) {
+		return f.attachDomainErrs[n-1]
+	}
 	return f.attachDomainErr
 }
 
@@ -2266,6 +2304,207 @@ func TestProvisioner_Provision_AttachDomainError(t *testing.T) {
 	_, err := p.Provision(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "attaching custom domain")
+}
+
+// dnsConflictErr mimics Cloudflare's response when a Workers Custom
+// Domain hostname already has externally managed DNS records.
+func dnsConflictErr() error {
+	return fmt.Errorf("attaching custom domain mint.fullsend.sh: %w",
+		newAPIError(http.StatusConflict, []byte(`{"success":false,"errors":[{"code":100117,"message":"Hostname already has externally managed DNS records"}]}`)))
+}
+
+func TestProvisioner_Provision_ReplaceConflictingDNS(t *testing.T) {
+	const host = "mint.fullsend.sh"
+	conflicting := []DNSRecord{
+		{ID: "rec-a", Name: host, Type: "A", Content: "192.0.2.1"},
+		{ID: "rec-aaaa", Name: "MINT.fullsend.sh.", Type: "AAAA", Content: "2001:db8::1"},
+		{ID: "rec-cname", Name: host, Type: "cname", Content: "old.example.com"},
+	}
+	unrelated := []DNSRecord{
+		{ID: "rec-txt", Name: host, Type: "TXT", Content: "v=spf1 -all"},
+		{ID: "rec-mx", Name: host, Type: "MX", Content: "mail.example.com"},
+		{ID: "rec-other-a", Name: "other.fullsend.sh", Type: "A", Content: "192.0.2.2"},
+		{ID: "rec-sub-a", Name: "x." + host, Type: "A", Content: "192.0.2.3"},
+	}
+
+	tests := []struct {
+		name        string
+		replace     bool
+		attachErrs  []error
+		records     []DNSRecord
+		listErr     error
+		deleteErr   error
+		wantErr     string
+		wantList    bool
+		wantDeleted []string
+		wantReplace []string
+		wantAttach  int
+	}{
+		{
+			name:       "default off never touches DNS",
+			replace:    false,
+			attachErrs: []error{dnsConflictErr()},
+			records:    conflicting,
+			wantErr:    "attaching custom domain",
+			wantAttach: 1,
+		},
+		{
+			name:        "conflict resolved and attachment retried",
+			replace:     true,
+			attachErrs:  []error{dnsConflictErr(), nil},
+			records:     append(append([]DNSRecord{}, conflicting...), unrelated...),
+			wantList:    true,
+			wantDeleted: []string{"rec-a", "rec-aaaa", "rec-cname"},
+			wantReplace: []string{"rec-a", "rec-aaaa", "rec-cname"},
+			wantAttach:  2,
+		},
+		{
+			name:       "no conflict does not look up DNS",
+			replace:    true,
+			wantAttach: 1,
+		},
+		{
+			name:       "non-conflict API error fails without DNS changes",
+			replace:    true,
+			attachErrs: []error{newAPIError(http.StatusConflict, []byte(`{"errors":[{"code":100116}]}`))},
+			records:    conflicting,
+			wantErr:    "attaching custom domain",
+			wantAttach: 1,
+		},
+		{
+			name:       "mixed error codes fail closed",
+			replace:    true,
+			attachErrs: []error{newAPIError(http.StatusConflict, []byte(`{"errors":[{"code":100117},{"code":10000}]}`))},
+			records:    conflicting,
+			wantErr:    "attaching custom domain",
+			wantAttach: 1,
+		},
+		{
+			name:       "untyped error fails closed",
+			replace:    true,
+			attachErrs: []error{fmt.Errorf("409 100117")},
+			records:    conflicting,
+			wantErr:    "attaching custom domain",
+			wantAttach: 1,
+		},
+		{
+			name:       "only unrelated records is ambiguous",
+			replace:    true,
+			attachErrs: []error{dnsConflictErr()},
+			records:    unrelated,
+			wantErr:    "refusing to delete DNS records for an unrecognized conflict",
+			wantList:   true,
+			wantAttach: 1,
+		},
+		{
+			name:       "record without ID is ambiguous",
+			replace:    true,
+			attachErrs: []error{dnsConflictErr()},
+			records:    []DNSRecord{conflicting[0], {Name: host, Type: "CNAME"}},
+			wantErr:    "has no ID",
+			wantList:   true,
+			wantAttach: 1,
+		},
+		{
+			name:       "list error fails safely",
+			replace:    true,
+			attachErrs: []error{dnsConflictErr()},
+			listErr:    fmt.Errorf("listing DNS records: HTTP 403"),
+			wantErr:    "replacing conflicting DNS records failed",
+			wantList:   true,
+			wantAttach: 1,
+		},
+		{
+			name:        "delete error stops after first failure",
+			replace:     true,
+			attachErrs:  []error{dnsConflictErr()},
+			records:     conflicting,
+			deleteErr:   fmt.Errorf("HTTP 403"),
+			wantErr:     "deleting A record for mint.fullsend.sh (0 of 3 records deleted)",
+			wantList:    true,
+			wantDeleted: []string{"rec-a"},
+			wantAttach:  1,
+		},
+		{
+			name:        "retry failure is returned",
+			replace:     true,
+			attachErrs:  []error{dnsConflictErr(), dnsConflictErr()},
+			records:     conflicting[:1],
+			wantErr:     "attaching custom domain after replacing conflicting DNS records",
+			wantList:    true,
+			wantDeleted: []string{"rec-a"},
+			wantReplace: []string{"rec-a"},
+			wantAttach:  2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubWASMBuild(t)
+			sourceDir := createFakeWorkerSourceDir(t)
+			fake := &fakeWranglerRunner{deployURL: "https://test-mint.test-sub.workers.dev"}
+			fakeCFAPI := &fakeCloudflareAPIClient{
+				attachDomainErrs: tt.attachErrs,
+				dnsRecords:       tt.records,
+				listDNSErr:       tt.listErr,
+				deleteDNSErr:     tt.deleteErr,
+			}
+
+			p := NewProvisioner(Config{
+				AccountID:             "abc123",
+				WorkerName:            "test-mint",
+				DeployMode:            DeployDurable,
+				SourceDir:             sourceDir,
+				ZoneID:                "zone-456",
+				CustomDomain:          host,
+				ReplaceConflictingDNS: tt.replace,
+			}, fake)
+			p.SetCloudflareAPI(fakeCFAPI)
+
+			result, err := p.Provision(context.Background())
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "https://"+host, result["FULLSEND_MINT_URL"])
+			}
+
+			assert.Len(t, fakeCFAPI.attachDomainCalls, tt.wantAttach)
+			if tt.wantList {
+				require.Len(t, fakeCFAPI.listDNSCalls, 1)
+				assert.Equal(t, listDNSCall{zoneID: "zone-456", hostname: host}, fakeCFAPI.listDNSCalls[0])
+			} else {
+				assert.Empty(t, fakeCFAPI.listDNSCalls, "DNS records must not be looked up")
+			}
+
+			var deleted []string
+			for _, c := range fakeCFAPI.deleteDNSCalls {
+				assert.Equal(t, "zone-456", c.zoneID)
+				deleted = append(deleted, c.recordID)
+			}
+			assert.Equal(t, tt.wantDeleted, deleted)
+
+			var replaced []string
+			for _, r := range p.ReplacedDNSRecords() {
+				replaced = append(replaced, r.ID)
+			}
+			assert.Equal(t, tt.wantReplace, replaced)
+		})
+	}
+}
+
+func TestProvisioner_Validate_ReplaceConflictingDNSRequiresCustomDomain(t *testing.T) {
+	p := NewProvisioner(Config{
+		AccountID:             "abc123",
+		WorkerName:            "test-mint",
+		DeployMode:            DeployDurable,
+		ReplaceConflictingDNS: true,
+	}, &fakeWranglerRunner{})
+
+	_, err := p.Provision(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "CustomDomain is required when ReplaceConflictingDNS is set")
 }
 
 func TestProvisioner_Teardown_DurableWithCustomDomain(t *testing.T) {

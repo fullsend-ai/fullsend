@@ -6779,3 +6779,96 @@ func TestConverge_PerRepoPresetOverrideAndDisable(t *testing.T) {
 		t.Error("disabled repo with an undeclared base must not be written")
 	}
 }
+
+func TestConverge_PreviewVersionPrerequisiteOnSuccess(t *testing.T) {
+	fc := newFakeClientForBatch("acme/api", "acme/web")
+	for _, repo := range []string{"api", "web"} {
+		markFullyInstalled(fc, "acme", repo)
+		populateScaffoldContent(t, fc, "acme", repo, "v1.0.0", "https://mint.example.com")
+	}
+	delete(fc.VariableValues, "acme/web/FULLSEND_MINT_URL")
+	cfg := withoutInferenceInputs(convergeCfgWithDefaults(newConvergeManifest("acme/api", "acme/web")))
+	cfg.DryRun, cfg.UpstreamTag = true, "v0.9.0"
+	sc := &fakeScaffoldCommit{}
+	batch, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+	require.NoError(t, err)
+	require.Empty(t, batch.Failed())
+	require.Len(t, batch.Results, 2)
+	for _, result := range batch.Results {
+		assert.Equal(t, result.Repo == "api", result.AlreadyCurrent, result.Repo)
+		assert.Equal(t, result.Repo == "web", result.Converged, result.Repo)
+		var pending []string
+		for _, action := range result.Actions {
+			if action.Component == "prerequisite:cli-version" {
+				pending = append(pending, action.Action)
+				assert.Equal(t, "CLI v0.9.0 is older than fullsend_ref v1.0.0", action.Detail)
+			}
+		}
+		assert.Equal(t, []string{ActionPending}, pending, result.Repo)
+	}
+	assert.False(t, sc.called)
+	assert.Empty(t, fc.Variables)
+}
+
+func TestConverge_PreviewVersionPrerequisite(t *testing.T) {
+	const (
+		older   = "prerequisite:cli-version"
+		unknown = "prerequisite:cli-version-unknown"
+	)
+	for _, tc := range []struct {
+		cli, pin            string
+		dryRun              bool
+		wantAPI, wantWorker string
+	}{
+		{"v0.9.0", "v1.0.0", true, older, ""},
+		{"v1.0.0", "v1.0.0", true, "", ""},
+		{"v1.0.1", "v1.0.0", true, "", ""},
+		{"v1.0.0-rc.1", "v1.0.0", true, older, ""},
+		{"v1.0.0", "v1.0.0-rc.1", true, "", ""},
+		{"v0.9.0", "main", true, "", ""},
+		{"v0.9.0", "0123456789abcdef0123456789abcdef01234567", true, "", ""},
+		{"", "v1.0.0", true, unknown, unknown},
+		{"dev", "v1.0.0", true, unknown, unknown},
+		{"", "main", true, "", unknown},
+		{"", "v1.0.0", false, "", ""},
+		{"v0.9.0", "v1.0.0", false, "", ""},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/dry=%t", tc.cli, tc.pin, tc.dryRun), func(t *testing.T) {
+			m := newConvergeManifest("acme/api", "acme/worker")
+			m.Defaults.Inference.Auth = ""
+			m.Defaults.Config = mustManagedConfig(t, gatewayAPIKeyYAML)
+			m.GitHub.FullsendRef = tc.pin
+			m.GitHub.Repos[1].FullsendRef = "v0.8.0"
+			require.NoError(t, m.Validate())
+			fc := newFakeClientForBatch("acme/api", "acme/worker")
+			cfg := withoutInferenceInputs(convergeCfgWithDefaults(m))
+			cfg.UpstreamTag = tc.cli
+			cfg.DryRun = tc.dryRun
+			sc := &fakeScaffoldCommit{}
+			batch, err := Converge(context.Background(), cfg, newTestClientFactory(fc), sc.fn(), noopProgress)
+			require.NoError(t, err)
+			require.Len(t, batch.Failed(), 2)
+			for _, result := range batch.Results {
+				actions := make(map[string]string)
+				for _, a := range result.Actions {
+					actions[a.Component] = a.Action
+				}
+				want := map[string]string{"api": tc.wantAPI, "worker": tc.wantWorker}
+				require.Contains(t, want, result.Repo)
+				for _, key := range []string{older, unknown} {
+					if key == want[result.Repo] {
+						assert.Equal(t, ActionPending, actions[key], result.Repo)
+					} else {
+						assert.NotContains(t, actions, key, result.Repo)
+					}
+				}
+				if tc.dryRun {
+					assert.Equal(t, "error", actions["missing-secret:"+forge.SecretInferenceGatewayAPIKey])
+				} else {
+					assert.Empty(t, actions)
+				}
+			}
+			assert.False(t, sc.called)
+		})
+	}
+}

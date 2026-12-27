@@ -1777,6 +1777,92 @@ func TestRootSpanEndAttrs(t *testing.T) {
 	}
 }
 
+// TestRootSpanEndAttrs_CostStatus: the run span says whether the cost it
+// carries was reported, so a missing cost does not read as a real $0
+// (#10006). Before any iteration is aggregated it says nothing.
+func TestRootSpanEndAttrs_CostStatus(t *testing.T) {
+	var agg aggregateMetrics
+	assert.NotContains(t, attrKeys(rootSpanEndAttrs(agg, 0)), attribute.Key(attrCostStatus))
+
+	reported := agentruntime.RunMetrics{TotalCostUSD: 0.3, CostReported: true}
+	aggregateRunMetrics(&agg, &reported, 1)
+	aggregateRunMetrics(&agg, &agentruntime.RunMetrics{InputTokens: 50}, 2)
+	a := rootSpanEndAttrs(agg, 2)
+	assert.Contains(t, a, costStatusPartial.attr())
+	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0.3), "the total covers the iteration that reported")
+}
+
+// TestAgentSpanEndAttrs_CostStatus: an iteration whose runtime reported no
+// cost (codex, or claude stopped before its result) is marked not_reported;
+// a reported cost of 0 is a real $0 (#10006).
+func TestAgentSpanEndAttrs_CostStatus(t *testing.T) {
+	var m agentruntime.RunMetrics
+	a := agentSpanEndAttrs(1, 0, "openai", "codex", &m)
+	assert.Contains(t, a, costStatusNotReported.attr())
+	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0))
+
+	m.CostReported = true
+	a = agentSpanEndAttrs(1, 0, "anthropic", "claude", &m)
+	assert.Contains(t, a, costStatusReported.attr())
+	assert.Contains(t, a, attribute.Float64("fullsend.cost_usd", 0))
+
+	m.TotalCostUSD, m.CostMissing = 0.25, true
+	a = agentSpanEndAttrs(1, 0, "anthropic-vertex", "pi", &m)
+	assert.Contains(t, a, costStatusPartial.attr(), "some usage reported no cost")
+}
+
+// TestAggregateRunMetrics_CostStatus: whether the run's cost was reported is
+// kept apart from its value. A run where only some iterations reported, or
+// where an iteration reported only part of its cost, is partial, and its
+// total still sums what was reported (#10006).
+func TestAggregateRunMetrics_CostStatus(t *testing.T) {
+	type iteration struct {
+		cost              float64
+		tokens            int
+		reported, missing bool
+	}
+	for _, tc := range []struct {
+		name       string
+		iterations []iteration
+		status     CostStatus
+		cost       float64
+	}{
+		{"codex reports no cost", []iteration{{0, 100, false, false}}, costStatusNotReported, 0},
+		{"claude reports a cost of 0", []iteration{{0, 100, true, false}}, costStatusReported, 0},
+		{"every iteration reports", []iteration{{0.25, 100, true, false}, {0.5, 100, true, false}}, costStatusReported, 0.75},
+		{"one iteration ended before its result", []iteration{{0.42, 100, true, false}, {0, 100, false, false}}, costStatusPartial, 0.42},
+		{"the first iteration ended before its result", []iteration{{0, 100, false, false}, {0.42, 100, true, false}}, costStatusPartial, 0.42},
+		{"no iteration reports", []iteration{{0, 100, false, false}, {0, 100, false, false}}, costStatusNotReported, 0},
+		{"every iteration reports only part", []iteration{{0.25, 100, true, true}, {0.5, 100, true, true}}, costStatusPartial, 0.75},
+		{"one iteration reports only part", []iteration{{0.25, 100, true, false}, {0.5, 100, true, true}}, costStatusPartial, 0.75},
+		// An iteration that used nothing, such as one that failed before the
+		// agent started, has no cost to miss.
+		{"an iteration that used nothing", []iteration{{0.42, 100, true, false}, {0, 0, false, false}}, costStatusReported, 0.42},
+		{"the first iteration used nothing", []iteration{{0, 0, false, false}, {0.42, 100, true, false}}, costStatusReported, 0.42},
+		{"a reported $0 for no tokens next to one not reported", []iteration{{0, 0, true, false}, {0, 100, false, false}}, costStatusNotReported, 0},
+		{"every iteration used nothing", []iteration{{0, 0, false, false}, {0, 0, false, false}}, costStatusNotReported, 0},
+		{"every iteration used nothing, one reporting $0", []iteration{{0, 0, false, false}, {0, 0, true, false}}, costStatusReported, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var agg aggregateMetrics
+			for i, it := range tc.iterations {
+				m := agentruntime.RunMetrics{TotalCostUSD: it.cost, InputTokens: it.tokens, CostReported: it.reported, CostMissing: it.missing}
+				aggregateRunMetrics(&agg, &m, i+1)
+			}
+			assert.Equal(t, tc.status, agg.CostStatus)
+			assert.InDelta(t, tc.cost, agg.TotalCostUSD, 1e-9)
+
+			data, err := json.Marshal(agg)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), `"cost_status":"`+tc.status+`"`)
+		})
+	}
+
+	empty, err := json.Marshal(aggregateMetrics{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(empty), "cost_status", "absent until an iteration is aggregated")
+}
+
 func TestAgentSpanEndAttrs(t *testing.T) {
 	var m agentruntime.RunMetrics
 	m.Model = "claude-opus-4-6"
@@ -2652,6 +2738,43 @@ func TestHandleRunCancellation(t *testing.T) {
 		assert.Empty(t, rec.Ended(), "the span must not be finalized when the run was not cancelled")
 		_, statErr := os.Stat(filepath.Join(runDir, metricsFile))
 		assert.True(t, os.IsNotExist(statErr), "metrics.json must not be written when the run was not cancelled")
+	})
+	t.Run("a cancelled iteration's cost is marked not reported", func(t *testing.T) {
+		// Claude reports cost only in its result event, which a cancelled
+		// iteration never gets. The metrics.json written here and the agent
+		// span say so; the earlier iteration's reported cost makes the run
+		// partial (#10006).
+		rec := tracetest.NewSpanRecorder()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+		t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+		_, span := tp.Tracer("test").Start(context.Background(), "agent")
+
+		var agg aggregateMetrics
+		first := agentruntime.RunMetrics{TotalCostUSD: 0.42, CostReported: true}
+		aggregateRunMetrics(&agg, &first, 1)
+		stopped := agentruntime.RunMetrics{InputTokens: 599, OutputTokens: 119}
+		aggregateRunMetrics(&agg, &stopped, 2)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		runDir := t.TempDir()
+		cancelled, _, err := handleRunCancellation(
+			ctx, nil, 2, 0, "anthropic", "claude",
+			&stopped, agg, runDir, span, nil, func(string) {}, ui.New(io.Discard), time.Second,
+		)
+		require.True(t, cancelled)
+		require.Error(t, err)
+
+		raw, err := os.ReadFile(filepath.Join(runDir, metricsFile))
+		require.NoError(t, err)
+		var written map[string]any
+		require.NoError(t, json.Unmarshal(raw, &written))
+		assert.Equal(t, string(costStatusPartial), written["cost_status"])
+		assert.InDelta(t, 0.42, written["total_cost_usd"], 1e-9)
+
+		agent := agent0(rec.Ended())
+		require.NotNil(t, agent)
+		assert.Equal(t, string(costStatusNotReported), spanAttrMap(agent)[attrCostStatus].AsString())
 	})
 	t.Run("cancellation ends open tool spans as unanswered in the file sink", func(t *testing.T) {
 		// The stop path is the one where a call has no result by design;

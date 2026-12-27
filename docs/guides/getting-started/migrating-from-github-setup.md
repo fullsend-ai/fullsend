@@ -133,6 +133,7 @@ These inputs are never written to `repos.yaml`:
 |---|---|
 | Secrets and sensitive provisioning | `--openai-api-key`, `--jira-token`, `--jira-email`, `--jira-client-id`, `--jira-client-secret`, `--vertex-project`, `--vertex-wif-provider`, `--gitlab-role-token role=token` (repeatable), `--gitlab-role-registry`, `--gitlab-token` (or `GITLAB_TOKEN`) |
 | Repository selection | `--changed-from` compares the manifest with an older file for this run. |
+| Workflow upgrades from a fork | `--scaffold-only` and the optional `--scaffold-fork owner/repo` apply to [existing non-vendored GitHub installations](../../cli/repos.md#upgrade-workflows-from-a-fork). |
 | Local vendoring artifacts | `--fullsend-binary`, `--fullsend-source`. Valid only when a selected repository resolves `vendor: true`; otherwise install fails and points at `fullsend repos set defaults.vendor true` |
 | One-run controls | `-f` / `--manifest`, `--dry-run`, `--json`, `--direct`, `--concurrency`, `--force`, `--reactivate-schedules`, `--rotate-gitlab-roles`, `--rotate-gitlab-role`, `--rotate-gitlab-trigger-token`, `--rotate-gitlab-trigger-account`, `--rotate-trace-signing-key` |
 
