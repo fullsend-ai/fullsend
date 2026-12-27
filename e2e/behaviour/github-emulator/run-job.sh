@@ -417,8 +417,11 @@ status=0
     GODOG_CONCURRENCY="${GODOG_CONCURRENCY:-1}" BEHAVIOUR_ARTIFACT_DIR="$STATE/bt-artifacts" \
     BEHAVIOUR_RUN_POLL_INTERVAL="${BEHAVIOUR_RUN_POLL_INTERVAL:-3s}" \
     BEHAVIOUR_NEGATIVE_SETTLE="${BEHAVIOUR_NEGATIVE_SETTLE:-20s}"
+  # -cover=false: behaviour-recording.yml sets GOFLAGS=-cover for the fullsend
+  # binaries the suite builds. go test itself must stay without it, or it
+  # gives them a GOCOVERDIR of its own and deletes it.
   if [ "$SUITE" = playback ]; then
-    go test -tags playback -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestPlaybackSuite
+    go test -cover=false -tags playback -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestPlaybackSuite
   elif [ "$SUITE" = agents ]; then
     # The agents suite builds against this checkout through a modfile in
     # $STATE, so the agents checkout's go.mod and go.sum stay as they are.
@@ -435,7 +438,7 @@ status=0
       make behaviour-test BEHAVIOUR_CAPABILITIES="$CAPABILITIES"
   else
     BEHAVIOUR_FEATURES="${FEATURES[*]}" \
-      go test -tags behaviour -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestBehaviourSuite
+      go test -cover=false -tags behaviour -count=1 -timeout "${SUITE_TIMEOUT:-40m}" -v ./e2e/behaviour/ -run TestBehaviourSuite
   fi
 ) 2>&1 | tee "$STATE/bt-run.log" || status=$?
 phase suite
