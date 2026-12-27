@@ -4,7 +4,8 @@
 # "none", "all", or feature paths relative to this directory, which may use the
 # regexp's capture groups. For Go code that no rule matches, the recording of
 # which scenario runs which lines answers. Any other file selects every
-# scenario, so add a rule only when its answer is certain.
+# scenario, or none if e2e.yml skips the live suite for it. Add a rule only when
+# its answer is certain.
 #
 # Report only: every scenario still runs.
 

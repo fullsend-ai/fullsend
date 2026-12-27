@@ -34,6 +34,10 @@ const suiteDir = "e2e/behaviour/"
 // only run shared code the change touches, and counts them.
 const sharedNum, sharedDen = 3, 4
 
+func (rec recording) shared(by []int) bool {
+	return len(by)*sharedDen >= len(rec.Scenarios)*sharedNum
+}
+
 // selection is the answer for one change.
 type selection struct {
 	Base     string `json:"base"`
@@ -132,6 +136,11 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	if err != nil {
 		return sel, fmt.Errorf("selection.txt: %w", err)
 	}
+	liveWorkflow, err := git(repo, "show", head+":"+liveWorkflowFile)
+	if err != nil {
+		return sel, err
+	}
+	live := liveFilter(liveWorkflow)
 	// Both names of a renamed file count as changed.
 	names, err := git(repo, "diff", "--name-only", "--no-renames", base, head)
 	if err != nil {
@@ -170,6 +179,9 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			continue
 		}
 		if !strings.HasSuffix(file, ".go") {
+			if live != nil && !live.MatchString(file) {
+				continue
+			}
 			return all("no rule covers " + file + ", and only Go code is recorded")
 		}
 		if rec.Commit == "" {
@@ -198,13 +210,18 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		if err != nil {
 			return sel, err
 		}
+		for i, own := range rec.ownCode() {
+			if !own {
+				now[i] = ""
+			}
+		}
 		for _, s := range scenarios {
 			if !slices.Contains(now, s.Path) {
 				need(s.Path, "has no recording")
 			}
 		}
 		for _, u := range uses {
-			if len(u.by)*sharedDen >= len(rec.Scenarios)*sharedNum {
+			if rec.shared(u.by) {
 				shared = append(shared, u)
 				continue
 			}
@@ -256,6 +273,21 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
 }
 
+// ownCode says of every recorded scenario whether it ran any code that is not
+// shared. One that did not tests something the recording cannot see, such as a
+// step that calls the code itself, so it counts as not recorded.
+func (rec recording) ownCode() []bool {
+	own := make([]bool, len(rec.Scenarios))
+	for _, blocks := range rec.Files {
+		for _, b := range blocks {
+			for _, i := range b[2:] {
+				own[i] = own[i] || !rec.shared(b[2:])
+			}
+		}
+	}
+	return own
+}
+
 // scenariosNow returns the present path of every recorded scenario, empty for
 // one that is gone or renamed.
 func (rec recording) scenariosNow(repo string, scenarios []pick) ([]string, error) {
@@ -276,6 +308,25 @@ func (rec recording) scenariosNow(repo string, scenarios []pick) ([]string, erro
 		}
 	}
 	return out, nil
+}
+
+const liveWorkflowFile = ".github/workflows/e2e.yml"
+
+var liveFilterLine = regexp.MustCompile(`grep -qE '(.*)'; then`)
+
+// liveFilter returns the filter with which e2e.yml decides whether a change
+// runs the live suite at all, nil if it is not there. A change that matches
+// nothing in it skips the suite already.
+func liveFilter(workflow string) *regexp.Regexp {
+	m := liveFilterLine.FindStringSubmatch(workflow)
+	if m == nil {
+		return nil
+	}
+	filter, err := regexp.Compile(m[1])
+	if err != nil {
+		return nil
+	}
+	return filter
 }
 
 func featureFile(path string) string { return path[:strings.LastIndex(path, ":")] }

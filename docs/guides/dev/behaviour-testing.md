@@ -1165,7 +1165,9 @@ Three things answer, in this order:
    needs the scenarios that run the package.
 3. **Everything.** Any other file selects every scenario, such as a workflow,
    a script or a Go package that is not in the fullsend binary. So does a
-   missing recording, and code newer than the recording.
+   missing recording, and code newer than the recording. The exception is a
+   file for which `e2e.yml` skips the live suite already: it needs nothing. The
+   tool reads that filter from `e2e.yml`.
 
 Whenever the recording answers, two groups are added: the scenarios on the
 `basic` line of `selection.txt`, and every scenario without a recording, such
@@ -1183,6 +1185,9 @@ there is left out, and so is always selected. The recording cannot see:
 
 - code that is not Go, or that runs in another program such as the mint
 - a process that is killed before it writes its counts
+- code that a step calls from the test process, or runs in a fullsend process it
+  starts without `GOCOVERDIR`. A scenario with no code of its own in the
+  recording, only shared code, counts as not recorded.
 - what a scenario runs only on real GitHub
 
 The `behaviour selection (report only)` job of `behaviour-github-emulator.yml`

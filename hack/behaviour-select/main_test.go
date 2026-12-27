@@ -83,6 +83,8 @@ func newRepo(t *testing.T) (testRepo, recording) {
 	files := map[string]string{
 		"internal/app/app.go":              appGo,
 		"internal/app/run.sh":              "true\n",
+		"LICENSE":                          "a\n",
+		liveWorkflowFile:                   "if echo \"$FILES\" | grep -qE '\\.go$|^internal/app/'; then\n",
 		"docs/a.md":                        "a\n",
 		suiteDir + "selection.txt":         testRules,
 		suiteDir + "features/live.feature": "Feature: live\n  Scenario: live\n",
@@ -91,7 +93,7 @@ func newRepo(t *testing.T) (testRepo, recording) {
 	}
 	names := []string{"a", "b", "c", "d", "e"}
 	records := t.TempDir()
-	for _, n := range names {
+	for i, n := range names {
 		files[suiteDir+"features/"+n+".feature"] = "Feature: " + n + "\n  Scenario: " + n + "\n"
 		one := "0"
 		if n == "b" {
@@ -103,7 +105,8 @@ func newRepo(t *testing.T) (testRepo, recording) {
 		}
 		profile := modulePrefix + "internal/app/app.go:8.15,10.2 1 1\n" +
 			modulePrefix + "internal/app/app.go:12.12,14.2 1 " + one + "\n" +
-			modulePrefix + "internal/app/app.go:16.14,18.2 1 0\n"
+			modulePrefix + "internal/app/app.go:16.14,18.2 1 0\n" +
+			modulePrefix + "internal/app/own.go:" + strconv.Itoa(i+1) + ".1," + strconv.Itoa(i+1) + ".9 1 1\n"
 		for name, text := range map[string]string{"scenario": "features/" + n + ".feature:2\n", "profile.txt": profile} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 				t.Fatal(err)
@@ -157,6 +160,8 @@ func TestSelectScenarios(t *testing.T) {
 			change: edit(`"one"`, `"1"`), want: "a b live"},
 		{name: "a package outside the binary", change: map[string]string{"internal/other/other.go": "package other\n\nfunc F() { _ = 1 }\n"}, wantAll: "no answer for internal/other/other.go"},
 		{name: "a file that is not Go", change: map[string]string{"internal/app/run.sh": "false\n"}, wantAll: "no rule covers internal/app/run.sh"},
+		{name: "a file for which the live suite does not run", change: map[string]string{"LICENSE": "b\n"}, want: ""},
+		{name: "no live filter to ask", since: map[string]string{liveWorkflowFile: "jobs:\n"}, change: map[string]string{"LICENSE": "b\n"}, wantAll: "no rule covers LICENSE"},
 		{name: "documentation", change: map[string]string{"docs/a.md": "b\n"}, want: ""},
 		{name: "a feature file", change: map[string]string{suiteDir + "features/c.feature": "Feature: c\n  Scenario: c\n    Given x\n"}, want: "c"},
 		{name: "a removed feature file", change: map[string]string{suiteDir + "features/c.feature": ""}, wantAll: "has no scenario"},
@@ -186,6 +191,22 @@ func TestSelectScenarios(t *testing.T) {
 				t.Errorf("all %v (%s), scenarios %q, shared only %q; want %q, %q", sel.All, sel.Reason, got, shared, tt.want, tt.shared)
 			}
 		})
+	}
+}
+
+// A scenario whose recording holds only shared code tests something the
+// recording cannot see.
+func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {
+	r, rec := newRepo(t)
+	c := slices.Index(rec.Scenarios, "features/c.feature:2")
+	rec.Files["internal/app/own.go"] = slices.DeleteFunc(rec.Files["internal/app/own.go"], func(b []int) bool { return b[2] == c })
+	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
+	sel, err := selectScenarios(r.dir, rec.Commit, head, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := letters(sel.Scenarios); got != "a b c live" {
+		t.Errorf("selected %q, want %q", got, "a b c live")
 	}
 }
 
@@ -248,6 +269,22 @@ func TestParseRulesErrors(t *testing.T) {
 	for _, text := range []string{"^a$", "( none", "^a$ none features/a.feature", "basic"} {
 		if _, err := parseRules(strings.NewReader(text)); err == nil {
 			t.Errorf("%q parses", text)
+		}
+	}
+}
+
+func TestLiveFilterIsInTheWorkflow(t *testing.T) {
+	text, err := os.ReadFile("../../" + liveWorkflowFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := liveFilter(string(text))
+	if filter == nil {
+		t.Fatal("e2e.yml has no filter to read: update liveFilterLine")
+	}
+	for file, want := range map[string]bool{"COMMITS.md": false, "action.yml": true, "internal/scaffold/fullsend-repo/x.yaml": true} {
+		if filter.MatchString(file) != want {
+			t.Errorf("%s: relevant %v, want %v", file, !want, want)
 		}
 	}
 }
