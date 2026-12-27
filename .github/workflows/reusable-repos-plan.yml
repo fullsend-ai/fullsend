@@ -119,6 +119,15 @@ jobs:
           go build -mod=readonly -ldflags "$flags" -o "$RUNNER_TEMP/plan-bin/fullsend" ./cmd/fullsend
           echo "$RUNNER_TEMP/plan-bin" >> "$GITHUB_PATH"
 
+      # A dry run still makes authenticated reads. Check the PR's server
+      # with the same manifest parser as the CLI before minting a token.
+      - name: Verify the manifest targets this GitHub server
+        if: steps.manifest.outputs.changed == 'true'
+        id: server
+        working-directory: fullsend
+        shell: bash
+        run: go run -mod=readonly ./hack/check-repos-preview
+
       # A push or close during the build can make this preview obsolete.
       - name: Confirm the PR head before requesting read access
         if: steps.manifest.outputs.changed == 'true'
@@ -132,7 +141,7 @@ jobs:
               data.head.repo?.full_name === pr.head.repo.full_name;
 
       - name: Request read access for this repository
-        if: steps.current.outputs.result == 'true'
+        if: steps.server.outcome == 'success' && steps.current.outputs.result == 'true'
         id: installer
         uses: ./fullsend/.github/actions/mint-token
         with:
@@ -142,7 +151,7 @@ jobs:
           mint_url: ${{ vars.FULLSEND_MINT_URL }}
 
       - name: Preview the proposed manifest
-        if: steps.current.outputs.result == 'true'
+        if: steps.server.outcome == 'success' && steps.current.outputs.result == 'true'
         id: preview
         uses: ./fullsend/.github/actions/repos-preview
         env:

@@ -145,13 +145,15 @@ func TestReposPlanWorkflow(t *testing.T) {
 			Outputs     map[string]string `yaml:"outputs"`
 			Permissions map[string]string `yaml:"permissions"`
 			Steps       []struct {
-				If              string            `yaml:"if"`
-				Shell           string            `yaml:"shell"`
-				ContinueOnError string            `yaml:"continue-on-error"`
-				Uses            string            `yaml:"uses"`
-				Run             string            `yaml:"run"`
-				With            map[string]string `yaml:"with"`
-				Env             map[string]string `yaml:"env"`
+				ID               string            `yaml:"id"`
+				WorkingDirectory string            `yaml:"working-directory"`
+				If               string            `yaml:"if"`
+				Shell            string            `yaml:"shell"`
+				ContinueOnError  string            `yaml:"continue-on-error"`
+				Uses             string            `yaml:"uses"`
+				Run              string            `yaml:"run"`
+				With             map[string]string `yaml:"with"`
+				Env              map[string]string `yaml:"env"`
 			} `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
@@ -168,7 +170,7 @@ func TestReposPlanWorkflow(t *testing.T) {
 		"report":           "${{ steps.preview.outputs.report }}",
 		"installer_access": "${{ steps.installer.outputs.token != '' && 'available' || 'unknown' }}",
 	}, plan.Outputs)
-	require.Len(t, plan.Steps, 8)
+	require.Len(t, plan.Steps, 9)
 	guard := plan.Steps[0]
 	assert.Empty(t, guard.If)
 	assert.Empty(t, guard.ContinueOnError)
@@ -179,7 +181,7 @@ func TestReposPlanWorkflow(t *testing.T) {
 	}, guard.Env)
 	require.NotEmpty(t, guard.Run)
 	testReposCallerIdentity(t, guard.Run)
-	for _, step := range plan.Steps[2:6] {
+	for _, step := range plan.Steps[2:7] {
 		assert.Equal(t, "steps.manifest.outputs.changed == 'true'", step.If)
 	}
 	reader, checkout, build := plan.Steps[1], plan.Steps[2], plan.Steps[4]
@@ -191,9 +193,15 @@ func TestReposPlanWorkflow(t *testing.T) {
 	assert.Equal(t, "false", checkout.With["persist-credentials"])
 	assert.Equal(t, "${{ job.workflow_sha }}", build.Env["WORKFLOW_SHA"])
 	assert.Contains(t, build.Run, `"$(git rev-parse HEAD)" == "$WORKFLOW_SHA"`)
-	current, installer, preview := plan.Steps[5], plan.Steps[6], plan.Steps[7]
+	server, current, installer, preview := plan.Steps[5], plan.Steps[6], plan.Steps[7], plan.Steps[8]
+	assert.Equal(t, "server", server.ID)
+	assert.Equal(t, "fullsend", server.WorkingDirectory)
+	assert.Equal(t, "go run -mod=readonly ./hack/check-repos-preview", server.Run)
+	assert.Empty(t, server.ContinueOnError)
+	assert.Empty(t, server.Env)
+	assert.Equal(t, "current", current.ID)
 	assert.Equal(t, reader.Uses, current.Uses)
-	assert.Equal(t, "steps.current.outputs.result == 'true'", installer.If)
+	assert.Equal(t, "steps.server.outcome == 'success' && steps.current.outputs.result == 'true'", installer.If)
 	assert.Equal(t, installer.If, preview.If)
 	assert.Equal(t, "./fullsend/.github/actions/mint-token", installer.Uses)
 	assert.Equal(t, map[string]string{

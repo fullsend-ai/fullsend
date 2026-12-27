@@ -95,9 +95,12 @@ differ from the merge commit. It checks the 1 MiB limit before downloading the b
 and verifies its byte count. It does not check out PR code or load files
 from the PR alongside the manifest. A manifest that needs a local preset can fail
 the preview. The job builds the CLI and loads the actions from the same
-upstream commit. After the build it checks that the PR is still open at
-the same head in the same repository. A stale run skips the token request
-and the comment. Only the preview step receives the installer read token.
+upstream commit. Before requesting a token, the plan uses the CLI's manifest
+parser to check that `github.url` matches the runner's `GITHUB_SERVER_URL`.
+An omitted URL defaults to `https://github.com`. A mismatch stops the plan
+before any authenticated dry-run reads. The plan then checks that the PR
+is still open at the same head in the same repository. A stale run skips
+the token request and the comment. Only the preview step receives the installer read token.
 The publisher receives a filtered report and an access status.
 
 ### Apply on merge
