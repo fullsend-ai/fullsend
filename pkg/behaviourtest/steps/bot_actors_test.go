@@ -444,7 +444,7 @@ func TestWhenBotActs_Failures(t *testing.T) {
 func TestBotActorAuthorizationFeature_RowsMatchSteps(t *testing.T) {
 	t.Parallel()
 
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "bot-actor-authorization.feature"))
+	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "authorization", "bot-actor-authorization.feature"))
 	require.NoError(t, err)
 	defer f.Close()
 

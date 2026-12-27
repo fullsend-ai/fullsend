@@ -264,7 +264,7 @@ func probeWorld(arrangement string, control, subject *world.MintProbeResult) *wo
 // probe step pattern and that every row value is accepted, so a typo in
 // the table fails here rather than after a pool lease.
 func TestMintScopeFeature_RowsMatchSteps(t *testing.T) {
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "mint-scope.feature"))
+	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "mint", "mint-scope.feature"))
 	require.NoError(t, err)
 	defer f.Close()
 

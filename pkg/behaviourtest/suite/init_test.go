@@ -697,7 +697,7 @@ func TestAfterScenario_FreshRepoNoRunRecordedAsInfrastructure(t *testing.T) {
 				LeasedRepoName: "test-repo-04", Org: "halfsend-18", RepoName: "test-repo-04",
 				RepoFreshlyInstalled: tc.fresh, CI: &countingListerCI{},
 				ScenarioName: "OWNERS approver is not authorized when not opted in",
-				ScenarioURI:  "features/dispatch/owners-auth.feature",
+				ScenarioURI:  "features/authorization/owners-auth.feature",
 				Failures:     rec, Logf: captureLogf(&logs),
 			}
 			ctx := world.WithWorld(context.Background(), w)
@@ -708,7 +708,7 @@ func TestAfterScenario_FreshRepoNoRunRecordedAsInfrastructure(t *testing.T) {
 			require.NoError(t, err)
 
 			record := requireRecordedFailure(t, rec, tc.want, w.ScenarioName)
-			assert.Equal(t, "features/dispatch/owners-auth.feature", record.Feature)
+			assert.Equal(t, "features/authorization/owners-auth.feature", record.Feature)
 			assert.Contains(t, record.Message, "was not dispatched")
 			lines := failureClassLines(logs)
 			require.Len(t, lines, 1)

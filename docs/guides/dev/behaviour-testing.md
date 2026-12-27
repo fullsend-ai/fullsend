@@ -129,7 +129,7 @@ uses no repository secrets, so it runs the same way in your own fork:
 
    ```console
    $ gh workflow run behaviour-github-emulator.yml --repo <your-user>/fullsend \
-       --ref <your-branch> -f features=features/triage/triage.feature
+       --ref <your-branch> -f features=features/pipeline/triage.feature
    https://github.com/<your-user>/fullsend/actions/runs/<run-id>
    ```
 
@@ -224,7 +224,7 @@ runner's `PATH`. If `.env` or a file it names cannot be read, the op fails with
 
 **`wait`:** `SECONDS` — sleeps for a whole number of seconds (1 to 1200) between the ops before and after it, for example to outlast a credential's lifetime before probing again.
 
-**`http_probe`:** `METHOD URL HEADER_ENV [BODY]` — `GET` or `POST` (body only with `POST`), sent through `node` from inside the sandbox with `Authorization: Bearer $HEADER_ENV`. `HEADER_ENV` must be `INFERENCE_GATEWAY_API_KEY` or `OPENAI_API_KEY`, the variables that hold OpenShell credential placeholders, so a scenario cannot send any other sandbox variable to a host of its choosing. `<gateway>` expands to `E2E_INFERENCE_GATEWAY_URL`. The HTTP status and the first 4 KiB of the response body are recorded in `behaviour-results.json` (the body is read only up to that limit); JWT-shaped substrings in the body are replaced by `<redacted-jwt>` and `body_had_jwt` records that one was there. The op succeeds only on a 2xx. Assert with `the agent's probe "<description>" returned HTTP <code>` and `... response contains|does not contain "<text>"`; a needle starting with `eyJ` also matches a redacted JWT. `features/runtime/inference-gateway-api-key.feature` runs the gateway's `api-key` mode (ADR 0138): `the test inference gateway is configured for the repository with an API key` commits `url` and `auth: api-key`, and the probe asserts that the echo upstream reports `STUB_KEY`, the gateway's own credential: a positive check, since the runner redacts the test key from the recorded results. It is gated on `inference-gateway-api-key` and skips when `E2E_INFERENCE_GATEWAY_TEST_KEY` is unset. The key must be authorised for the `echo` model only. The step sets it as the leased repository's `FULLSEND_INFERENCE_GATEWAY_API_KEY` secret, which the reusable workflow passes to the runner, and scenario cleanup deletes it, so the pool holds no standing key. Each gateway scenario starts with `the test inference gateway is available` (or `... available with an API key`), which skips before a repository is leased when the settings are unset, so runs without them spend no API calls on the gateway scenarios.
+**`http_probe`:** `METHOD URL HEADER_ENV [BODY]` — `GET` or `POST` (body only with `POST`), sent through `node` from inside the sandbox with `Authorization: Bearer $HEADER_ENV`. `HEADER_ENV` must be `INFERENCE_GATEWAY_API_KEY` or `OPENAI_API_KEY`, the variables that hold OpenShell credential placeholders, so a scenario cannot send any other sandbox variable to a host of its choosing. `<gateway>` expands to `E2E_INFERENCE_GATEWAY_URL`. The HTTP status and the first 4 KiB of the response body are recorded in `behaviour-results.json` (the body is read only up to that limit); JWT-shaped substrings in the body are replaced by `<redacted-jwt>` and `body_had_jwt` records that one was there. The op succeeds only on a 2xx. Assert with `the agent's probe "<description>" returned HTTP <code>` and `... response contains|does not contain "<text>"`; a needle starting with `eyJ` also matches a redacted JWT. `features/runtimes/inference-gateway-api-key.feature` runs the gateway's `api-key` mode (ADR 0138): `the test inference gateway is configured for the repository with an API key` commits `url` and `auth: api-key`, and the probe asserts that the echo upstream reports `STUB_KEY`, the gateway's own credential: a positive check, since the runner redacts the test key from the recorded results. It is gated on `inference-gateway-api-key` and skips when `E2E_INFERENCE_GATEWAY_TEST_KEY` is unset. The key must be authorised for the `echo` model only. The step sets it as the leased repository's `FULLSEND_INFERENCE_GATEWAY_API_KEY` secret, which the reusable workflow passes to the runner, and scenario cleanup deletes it, so the pool holds no standing key. Each gateway scenario starts with `the test inference gateway is available` (or `... available with an API key`), which skips before a repository is leased when the settings are unset, so runs without them spend no API calls on the gateway scenarios.
 
 **`assert_jq`:** `path, jq_filter` — runs `jq -e` with the filter (everything after the first comma) on the JSON file at `path`, relative to the sandbox workspace, and succeeds when the last output is neither `false` nor `null`. Use it where `assert_json`'s dotted field path is not enough, such as `any(.personas[]; .path == "sub-agents/security.md")` against `.fullsend/personas.json`. Filters that read the environment, other inputs or modules are refused. Write a `|` inside a table cell as `\|`.
 
@@ -249,7 +249,7 @@ And the agent will output issues.out with:
   """
 ```
 
-`Then the harness "<agent>" workflow logs contain "<text>"` (or `... do not contain "<text>"`) searches the harness workflow's job logs. A `do not contain` check fails when the log snapshot is incomplete or the poll window ended with no log output, rather than passing on missing data. `Then the harness "<agent>" workflow logs register persona "<name>" and not "<other>"` reads only the block of `subagents: <name> → <model>` lines pi prints when it registers personas: the block must be found with an ordinary log line on both sides, must list `<name>` and must not list `<other>`, so a job log truncated elsewhere does not fail it. `Given the repository allows remote resources from "<prefix>"` adds a prefix to the leased repository's `.fullsend/config.yaml` `allowed_remote_resources` for the scenario, so a custom harness can fetch URL skills; see `features/runtime/skill-overrides.feature`.
+`Then the harness "<agent>" workflow logs contain "<text>"` (or `... do not contain "<text>"`) searches the harness workflow's job logs. A `do not contain` check fails when the log snapshot is incomplete or the poll window ended with no log output, rather than passing on missing data. `Then the harness "<agent>" workflow logs register persona "<name>" and not "<other>"` reads only the block of `subagents: <name> → <model>` lines pi prints when it registers personas: the block must be found with an ordinary log line on both sides, must list `<name>` and must not list `<other>`, so a job log truncated elsewhere does not fail it. `Given the repository allows remote resources from "<prefix>"` adds a prefix to the leased repository's `.fullsend/config.yaml` `allowed_remote_resources` for the scenario, so a custom harness can fetch URL skills; see `features/harness/skill-overrides.feature`.
 
 ### Runtime steps
 
@@ -286,14 +286,14 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   behaviour tests](e2e-testing.md#wiring-it-into-the-behaviour-tests)) (a
   `Makefile` variable, so a change adding a gated scenario exercises it on its
   own `e2e.yml` run in the merge queue); `BEHAVIOUR_CAPABILITIES= make
-  behaviour-test` skips them. See `features/runtime/pi.feature`.
-  `features/runtime/pi-openai.feature` is the same shape on
+  behaviour-test` skips them. See `features/runtimes/pi.feature`.
+  `features/runtimes/pi-openai.feature` is the same shape on
   `openai/gpt-5.6-luna` with the `openai` provider instead of Vertex host files;
   it is gated on `runtime-pi-openai`, which is **not** declared by default
   because it needs an OpenAI organization mapped to the pool repositories plus
   their `FULLSEND_OPENAI_*` variables ([OpenAI Workload
   Identity](../infrastructure/openai-workload-identity.md)).
-  `features/runtime/codex-openai.feature` is that same shape on the codex
+  `features/runtimes/codex-openai.feature` is that same shape on the codex
   runtime — `And a codex agent "<name>" defined as:` for the agent, and `the
   codex output stream records at least one tool call`, which reads the tee'd
   `codex exec --json` stream (`output.jsonl`) rather than a session transcript.
@@ -302,7 +302,7 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   job — codex has **no default behaviour coverage at all** until that
   organization exists; its evidence until then is unit tests, recorded fixtures,
   local smoke runs and the on-demand `runtime-codex-gateway` scenario.
-  `features/runtime/codex-gateway.feature` is the same codex shape on a
+  `features/runtimes/codex-gateway.feature` is the same codex shape on a
   `gateway/` model through the test inference gateway (ADR 0137), pinned to
   `gateway/gpt-oss-120b`, which the test gateway serves on Responses (codex
   speaks nothing else, and fullsend renders no model catalog for it, so the id
@@ -312,13 +312,13 @@ Every scenario runs the stage under the dummy runtime selected at install time (
   requires a recorded turn instead (the workflow and tool-call steps prove the
   model answered). It is gated on `runtime-codex-gateway`, also undeclared by
   default, because it costs a real model run on the test gateway's own Vertex
-  service account. `features/runtime/claude-gateway.feature` runs Claude Code on
+  service account. `features/runtimes/claude-gateway.feature` runs Claude Code on
   `gateway/claude-haiku-5-5` through the test inference gateway in the `oidc`
   mode (no model list, no Vertex host files) and asserts the runtime and token
   metrics. It is gated on `runtime-claude-gateway`, which is **not** declared by
   default, skips when `E2E_INFERENCE_GATEWAY_URL` is unset, and should run
   against a sandbox image built from main.
-- **Per-agent (every run):** `Given the repository agents are configured with:` with a YAML docstring (`triage:\n  runtime: dummy`) sets runtime/model/effort/trigger on the leased repo's `agents:` entries (a name-only entry for a built-in, the sourced entry for a custom agent; only the settings given change) — validated the way `fullsend run` validates them — and CleanupScenario restores the pre-scenario `agents:` list. Pair it with `the repository runtime is "<real runtime>"` and pin every agent the scenario can dispatch (triage hands off to `code` via `fs:code:ready`) back to `dummy`, then assert `the run selected the "dummy" runtime from "agents.triage"`, which also checks `runtime_source` in `metrics.json` ends with that entry — proof the per-agent entry decided, at dummy cost. The gated second scenario in the same file leaves the repo on `dummy` and puts one custom agent on pi with `model: haiku` from its entry (the harness says `opus`); `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model` checks `requested_model`, `override_source`, the reported `model` and `num_turns` in `metrics.json`. See `features/runtime/agent-settings.feature`.
+- **Per-agent (every run):** `Given the repository agents are configured with:` with a YAML docstring (`triage:\n  runtime: dummy`) sets runtime/model/effort/trigger on the leased repo's `agents:` entries (a name-only entry for a built-in, the sourced entry for a custom agent; only the settings given change) — validated the way `fullsend run` validates them — and CleanupScenario restores the pre-scenario `agents:` list. Pair it with `the repository runtime is "<real runtime>"` and pin every agent the scenario can dispatch (triage hands off to `code` via `fs:code:ready`) back to `dummy`, then assert `the run selected the "dummy" runtime from "agents.triage"`, which also checks `runtime_source` in `metrics.json` ends with that entry — proof the per-agent entry decided, at dummy cost. The gated second scenario in the same file leaves the repo on `dummy` and puts one custom agent on pi with `model: haiku` from its entry (the harness says `opus`); `the run requested model "haiku" from "agents.<name>" and the provider reported a "haiku" model` checks `requested_model`, `override_source`, the reported `model` and `num_turns` in `metrics.json`. See `features/runtimes/agent-settings.feature`.
 
 Do not add runtime coverage behind new `fullsend admin` flags. Use the repository config steps above.
 
@@ -391,7 +391,7 @@ wrong result.
 `the harness "<agent>" workflow logs contain "<text>"` checks the logs of a
 run that succeeds. It fetches unusable logs again in the same way.
 
-`features/dispatch/runner-secret-overlay-guard.feature` uses these steps.
+`features/runner-secrets/runner-secret-overlay-guard.feature` uses these steps.
 Its refused scenario gives an overlay that references the runner secret
 and reads a shadowed `.event`, and expects the run to fail with the guard
 error. Its allowed scenario guards the same overlay on `runtime.forge`. It
@@ -492,10 +492,9 @@ change a driver or change a CI capability list. The generator reads these tags:
   "no driver" for that platform.
 - `@layer:forge` or `@layer:tracker` sets the layer of a whole feature. Put it
   on the line above `Feature:`; the generator rejects it on a scenario or rule.
-  Features under `code/`, `review/`, `runtime/` and `platform/` default to the
-  forge layer, and features under `triage/` and `actors/` default to the tracker
-  layer. `dispatch/` mixes both layers, so every feature there needs a `@layer`
-  tag. The generator fails on a feature in a new directory until you add the
+  Features under `jira/` default to the tracker layer, and features in other
+  directories to the forge layer. `triggers/` mixes both layers evenly, so every
+  feature there needs a `@layer` tag. The generator fails on a feature in a new directory until you add the
   directory to `areaLayers` in `pkg/behaviourtest/compatmatrix/compatmatrix.go`.
 - `@requires:capability:<name>` and `@playback` appear in the page's Gate
   column. A scenario that needs a capability no CI job declares shows "not run
@@ -648,7 +647,7 @@ scenario or when `-v` output from multiple scenarios would interleave.
 
 ### Playback suite
 
-The dummy-playback scenarios (`@playback`, e.g. `features/runtime/playback.feature`) run under their own target:
+The dummy-playback scenarios (`@playback`, e.g. `features/pipeline/playback.feature`) run under their own target:
 
 ```bash
 make playback-test
@@ -747,7 +746,7 @@ python3 -m venv /tmp/emu-venv
 uv export --frozen --no-dev --no-emit-project --format requirements-txt --project .emulator -o /tmp/emu-req.txt
 uv pip install --python /tmp/emu-venv/bin/python --require-hashes -r /tmp/emu-req.txt
 EMULATOR_DIR=$PWD/.emulator EMULATOR_PY=/tmp/emu-venv/bin/python \
-  e2e/behaviour/github-emulator/run-job.sh features/triage/triage.feature
+  e2e/behaviour/github-emulator/run-job.sh features/pipeline/triage.feature
 ```
 
 The script does these steps:
@@ -1002,7 +1001,7 @@ only), class, and redacted message:
     {
       "source": "scenario",
       "scenario": "issue triage is dispatched",
-      "feature": "features/triage/triage.feature",
+      "feature": "features/pipeline/triage.feature",
       "class": "infrastructure",
       "message": "…redacted failure message…"
     }
@@ -1445,7 +1444,7 @@ The annotation is the only sign on the workflow run summary that the Vault
 scenarios were skipped. With a named tunnel configured, there is no skip: every
 start failure is returned.
 
-`features/platform/vault-runner-secrets.feature` exercises the server. Its
+`features/runner-secrets/vault-runner-secrets.feature` exercises the server. Its
 steps live in `pkg/behaviourtest/steps/vault.go`:
 
 - `Given the Vault test server is running` binds the feature's server to the
@@ -1832,7 +1831,7 @@ The `fork-dispatch.feature` file defines the canonical fork-PR behaviour contrac
 
 **Consolidation pattern:** To conserve parallel execution slots, add negative-path harnesses (disabled agent, CEL exclusion) alongside the positive-path harness in a single scenario rather than creating separate scenarios. The positive harness wait acts as the settle window for negative assertions (piggyback pattern — see `negativeSettleDuration` in `dispatch.go`). The kill switch scenario cannot be consolidated because it blocks all harnesses.
 
-**Unauthorized-actor denial:** The row lives in `e2e/behaviour/features/platform/actor-authorization.feature`, the canonical default platform actor authorization matrix, rather than in `fork-dispatch.feature`. Fork pull request events never dispatch on `pull_request` (ADR 0164), and GitHub holds a first-time contributor's run for approval, so the denial is exercised through a comment on the fork pull request. The dispatch gate (`harnessdispatch.IsEventAuthorized`, then the per-harness `role:` threshold from `IsHarnessAuthorized`) applies the `fork-auth-probe` harness's `role: triage` threshold to the comment, and the scenario orders its steps as follows:
+**Unauthorized-actor denial:** The row lives in `e2e/behaviour/features/authorization/actor-authorization.feature`, the canonical default platform actor authorization matrix, rather than in `fork-dispatch.feature`. Fork pull request events never dispatch on `pull_request` (ADR 0164), and GitHub holds a first-time contributor's run for approval, so the denial is exercised through a comment on the fork pull request. The dispatch gate (`harnessdispatch.IsEventAuthorized`, then the per-harness `role:` threshold from `IsHarnessAuthorized`) applies the `fork-auth-probe` harness's `role: triage` threshold to the comment, and the scenario orders its steps as follows:
 
 1. The outsider comments `/fs-fork-auth` on its own fork pull request. The denial assertions (`the harness dispatch completes with an empty matrix`, then `dispatched exactly 0 times`) follow. The first is the one that checks the required outcome: the count also passes when the dispatch job errored or when no run was created, because it does not count a run without an agent job.
 2. The write actor then comments `/fs-fork-auth`, which must dispatch. This positive control shows that the harness is registered and its trigger matches the comment, so the denial cannot pass just because the harness never loaded.
@@ -2011,7 +2010,7 @@ The install driver's internal ensurer always re-vendors the CLI binary (`github 
 
 ## GitHub mint scope scenarios
 
-`e2e/behaviour/features/platform/mint-scope.feature` covers the GitHub per-repo mint request contract with real GitHub Actions OIDC tokens. It sends requests to the suite's own mint: the preview mint on `dev`, the stage mint on `stage`. A `Scenario Outline` holds the matrix, and each Examples row is one request and its expected result:
+`e2e/behaviour/features/mint/mint-scope.feature` covers the GitHub per-repo mint request contract with real GitHub Actions OIDC tokens. It sends requests to the suite's own mint: the preview mint on `dev`, the stage mint on `stage`. A `Scenario Outline` holds the matrix, and each Examples row is one request and its expected result:
 
 | Column | Values |
 |--------|--------|
@@ -2072,7 +2071,7 @@ Each row is a scenario that leases a pool repository, so the 18 rows add 18 leas
 
 ## CLI mint status scenarios
 
-`e2e/behaviour/features/platform/mint-status.feature` checks that an operator who knows only the mint address and has an authorized GitHub account gets the mint's status through the CLI: `fullsend mint status --mint-url <mint address>`. The target is the suite's own mint: the preview mint of the leased org's mint group on `dev`, the STAGE mint on `stage`. Both CF mint drivers deploy it with `--status-auth oidc,github --status-github-group <org>/mint-status`, where `<org>` is one pool org picked once per job, and the write actor is the only member of that team (see [Mint status team](e2e-testing.md#mint-status-team)). The steps get the address from the install driver through the lease: the scenarios lease a pool slot (`givenEnrolledTestRepository`) and read `RepoLease.MintURL`. The lease also carries the status group and the mint's workflow hosts (`World.MintStatusGroup`, `World.MintWorkflowHostRepos`), which the failure diagnostic and the facts check use instead of deriving them from the scenario's org. The optional `install.MintURLReporter` interface is the fallback for drivers that do not lease slots.
+`e2e/behaviour/features/mint/mint-status.feature` checks that an operator who knows only the mint address and has an authorized GitHub account gets the mint's status through the CLI: `fullsend mint status --mint-url <mint address>`. The target is the suite's own mint: the preview mint of the leased org's mint group on `dev`, the STAGE mint on `stage`. Both CF mint drivers deploy it with `--status-auth oidc,github --status-github-group <org>/mint-status`, where `<org>` is one pool org picked once per job, and the write actor is the only member of that team (see [Mint status team](e2e-testing.md#mint-status-team)). The steps get the address from the install driver through the lease: the scenarios lease a pool slot (`givenEnrolledTestRepository`) and read `RepoLease.MintURL`. The lease also carries the status group and the mint's workflow hosts (`World.MintStatusGroup`, `World.MintWorkflowHostRepos`), which the failure diagnostic and the facts check use instead of deriving them from the scenario's org. The optional `install.MintURLReporter` interface is the fallback for drivers that do not lease slots.
 
 The steps run the suite's CLI binary (`World.CLIBinary`) with only `--mint-url`, never `--project`. The CLI gets a clean environment. It inherits only `PATH`, `TMPDIR`, the proxy variables and `SSL_CERT_FILE`/`SSL_CERT_DIR`. It gets a fresh `HOME` and gh config directory, and `GH_TOKEN` set to the credential under test. The GitHub Actions OIDC variables, which the behaviour job has because it declares `id-token: write`, are withheld, so the CLI cannot authenticate with OIDC before it falls back to the user token. GCP project and credential variables, `GITHUB_TOKEN` and `FULLSEND_MINT_URL` are withheld too. The status facts are read from the CLI's output, and nothing calls `/v1/status` directly:
 
@@ -2099,7 +2098,7 @@ The steps register the credential with the secret redactor. They store only reda
 
 ## GitHub bot-role lookup scenarios
 
-`e2e/behaviour/features/platform/bot-role-lookup.feature` covers the GitHub bot-role lookup ([ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)): the mint's `POST /v1/bot-role`, called with a real GitHub Actions OIDC token, against the suite's own mint. It reuses the [mint probe topology](#probe-topology): the steps commit a reusable probe workflow (`pkg/behaviourtest/steps/bot_role_probe_workflow.yml`) as `.github/workflows/bot-role-probe.yml` to the slot's approved host `test-repo-NN-mint-host`, then push a shim to a temporary branch (`behaviour/bot-role-probe-<nonce>`) of the leased repository. The suite's mints accept any workflow basename (`ALLOWED_WORKFLOW_FILES` is `*` on the preview and stage mints). Each Examples row is one identity:
+`e2e/behaviour/features/mint/bot-role-lookup.feature` covers the GitHub bot-role lookup ([ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md)): the mint's `POST /v1/bot-role`, called with a real GitHub Actions OIDC token, against the suite's own mint. It reuses the [mint probe topology](#probe-topology): the steps commit a reusable probe workflow (`pkg/behaviourtest/steps/bot_role_probe_workflow.yml`) as `.github/workflows/bot-role-probe.yml` to the slot's approved host `test-repo-NN-mint-host`, then push a shim to a temporary branch (`behaviour/bot-role-probe-<nonce>`) of the leased repository. The suite's mints accept any workflow basename (`ALLOWED_WORKFLOW_FILES` is `*` on the preview and stage mints). Each Examples row is one identity:
 
 | Identity | Subject lookup | Expected outcome |
 |----------|----------------|------------------|

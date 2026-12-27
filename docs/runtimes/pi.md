@@ -62,7 +62,7 @@ attribute tokens and cost to the child provider; see
 > `gpt-5.6-luna`: placeholder in the sandbox, pi reading it from the runner-seeded `auth.json`, tool
 > calls through the hook adapter, run-scoped provider deleted at the end, expired in place under
 > `--keep-sandbox`), plus the placeholder-generation experiments recorded in the ADR. The WIF path
-> has no live run yet; `features/runtime/pi-openai.feature` stays gated on `runtime-pi-openai`
+> has no live run yet; `features/runtimes/pi-openai.feature` stays gated on `runtime-pi-openai`
 > until an OpenAI organization is mapped to the pool repositories.
 
 > **Any model through an inference gateway (experimental).** A `gateway/<model>` spec sends the

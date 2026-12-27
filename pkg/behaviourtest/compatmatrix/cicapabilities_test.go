@@ -36,7 +36,7 @@ func TestBuild_CapabilityOutsideCI(t *testing.T) {
 	t.Parallel()
 
 	fsys := fstest.MapFS{
-		"f/code/a.feature": {Data: []byte("Feature: a\n  @requires:capability:x\n  Scenario: in CI\n    Given x\n  @requires:capability:x @requires:capability:y\n  Scenario: not in CI\n    Given x\n")},
+		"f/pipeline/a.feature": {Data: []byte("Feature: a\n  @requires:capability:x\n  Scenario: in CI\n    Given x\n  @requires:capability:x @requires:capability:y\n  Scenario: not in CI\n    Given x\n")},
 	}
 	m, err := Build(fsys, "f", fixturePlatforms(), []string{"x"})
 	require.NoError(t, err)
@@ -56,7 +56,7 @@ func TestBuild_MockServesOnlyItsScenarios(t *testing.T) {
 	t.Parallel()
 
 	fsys := fstest.MapFS{
-		"f/triage/a.feature": {Data: []byte("Feature: a\n  Scenario: GitHub issue flow\n    Given x\n  @only:jira\n  Scenario: Jira flow\n    Given x\n")},
+		"f/jira/a.feature": {Data: []byte("Feature: a\n  Scenario: GitHub issue flow\n    Given x\n  @only:jira\n  Scenario: Jira flow\n    Given x\n")},
 	}
 	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
