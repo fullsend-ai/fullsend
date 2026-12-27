@@ -33,8 +33,9 @@ type FieldSchema struct {
 // FieldOption is an allowed value of a select field, as reported by the
 // issue edit metadata.
 type FieldOption struct {
-	ID    string `json:"id"`
-	Value string `json:"value"`
+	ID       string `json:"id"`
+	Value    string `json:"value"`
+	Disabled bool   `json:"disabled,omitempty"`
 }
 
 // EditMetaField is a field the issue's edit screen offers, with its

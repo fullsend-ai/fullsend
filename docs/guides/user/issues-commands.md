@@ -1186,6 +1186,29 @@ project.
 
 ## `fullsend issues get-fields` and `set-fields`
 
+To replace Jira rich-text fields without converting their contents, pass one
+`--field-file FIELD_ID=PATH` per field instead of `--field`. Each file must
+contain an Atlassian Document Format (ADF) document and be at most 1 MiB. Use
+`description` for the issue description or the `customfield_NNNNN` ID of an
+editable Jira textarea. Changed documents are sent together in one edit;
+other fields are left alone. This replaces documents rather than merging them.
+If all documents match, the command still checks permissions and editability
+but sends no edit.
+
+On Unix, `--field-file` also accepts pipes, including Bash process
+substitution. Close each pipe after writing its document. If the inputs do not
+finish within 30 seconds, or you cancel the command while it waits for a pipe,
+the command stops without contacting Jira.
+
+You cannot combine `--field-file` with `--field` or `--hidden`. On success,
+this mode prints `{"updated":true}`, including when nothing changed.
+
+```bash
+fullsend issues set-fields --from-url https://example.atlassian.net/browse/PROJ-42 \
+  --field-file customfield_10000=criteria.adf.json \
+  --field-file description=description.adf.json
+```
+
 Read or write typed fields of an issue, several fields in one call. Agents
 pass each field's name, type, and value; the CLI resolves the field IDs,
 the tracker's encoding, the connection, and the credentials. Agents do not
@@ -1361,10 +1384,25 @@ The `storage` output is `jira-field` or `jira-entity-property` on Jira,
 `github-issue-field`, `github-project-field`, or `github-issue-body` on
 GitHub, and `gitlab-custom-field` or `gitlab-issue-description` on GitLab.
 
-Rich-text Jira fields (the description, environment, and multi-line text
-custom fields) need Atlassian Document Format, so these commands do not
-support them. Multi-value fields are not supported either. Both cases
-fail with a validation error (`16`). You can't clear a field yet, so an
+Jira single-select writes require exactly one enabled option with a label that
+matches the value, including letter case. Jira must report a nonempty option ID
+without leading or trailing whitespace. If a previously accepted value now
+fails with exit code `16`:
+
+- **Only disabled options match:** Choose an enabled alternative or ask a Jira
+  administrator to enable the intended option.
+- **Multiple enabled options match:** Choose a different label or ask a Jira
+  administrator to rename or disable duplicates so only one enabled option
+  matches.
+- **The matching option ID is missing or padded:** Ask a Jira administrator to
+  correct the option configuration.
+
+A stored disabled option reads as `valid: false`, even if an enabled option
+shares its label.
+
+Typed `--field` operations do not support Jira rich-text or multi-value fields
+and fail with exit code `16`. To replace a visible description or textarea, use
+`set-fields --field-file` as shown above. You can't clear a field yet, so an
 empty value for a visible field also fails with `16`. Jira stores an
 empty text field as unset.
 
@@ -1494,7 +1532,8 @@ that includes the type.
 | `--github-project` | No (GitHub only) | `OWNER/NUMBER` of a GitHub Project whose fields are the visible fields, instead of the repository's native issue fields |
 | `--number` | Yes, unless `--from-url` | Issue number |
 | `--from-url` | No | Issue web URL used instead of `--tracker`, `--project`, and `--number`. See [Addressing an issue by URL](#addressing-an-issue-by-url) |
-| `--field` | Yes, repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, `date`, or `string/select` (a string that must be a single-select field). Commas in a value do not split it |
+| `--field` | Yes, unless `set-fields --field-file` is used; repeatable | A field to read (`NAME` or `NAME:TYPE`) or write (`NAME:TYPE=VALUE`). `TYPE` is `string`, `number`, `date`, or `string/select` (a string that must be a single-select field). Commas in a value do not split it |
+| `--field-file` | No; repeatable | Jira `set-fields` only. Replace a visible rich-text field from an ADF file (`FIELD_ID=PATH`); cannot be combined with `--field` or `--hidden` |
 | `--hidden` | No | Use hidden storage instead of visible tracker fields, for every field of the call |
 | `--token` | No | GitHub or GitLab token override (GitLab default: `GITLAB_TOKEN`). Not accepted for Jira, which reads its credentials from the environment |
 | `--fullsend-dir` | No | Path to the `.fullsend` config directory. Supplies the default `--tracker`, `allowed_targets`, and the connection settings (for GitLab, the instance `base_url`) |

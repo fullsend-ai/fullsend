@@ -59,7 +59,7 @@ func TestIssuesFieldCmds_RequiredFlags(t *testing.T) {
 		c.SetErr(&bytes.Buffer{})
 		err := c.Execute()
 		require.Error(t, err, tc.args)
-		assert.Regexp(t, `required flag|\[number from-url\] is required`, err.Error())
+		assert.Regexp(t, `required flag|\[(number from-url|field field-file)\] is required`, err.Error())
 	}
 }
 
