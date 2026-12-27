@@ -141,14 +141,27 @@ func (c *LiveClient) ListRepoPullRequests(ctx context.Context, owner, repo strin
 			// GitHub uses, and what callers compare HeadRepo against) via
 			// an extra lookup — mirroring the pattern GetPullRequestInfo
 			// already uses to resolve a fork's source project.
+			//
+			// A fork the caller cannot read (typically a contributor's
+			// private fork) answers that lookup with 404 or 403. Such an
+			// MR is still listed, with an empty HeadRepo: no caller can
+			// match it against a project it can read, so it is never
+			// mistaken for the target's own branch, and one unreadable
+			// fork does not hide every other MR. Any other lookup error
+			// still fails the listing.
 			headRepo := owner + "/" + repo
 			if mr.SourceProjectID != mr.TargetProjectID {
 				resolved, ok := forkPaths[mr.SourceProjectID]
 				if !ok {
 					resolved, err = c.resolveProjectPath(ctx, mr.SourceProjectID)
 					if err != nil {
-						return nil, fmt.Errorf("resolve source project %d for merge request !%d: %w",
+						if !forge.IsNotFound(err) && !forge.IsForbidden(err) {
+							return nil, fmt.Errorf("resolve source project %d for merge request !%d: %w",
+								mr.SourceProjectID, mr.IID, err)
+						}
+						log.Printf("WARNING: source project %d of merge request !%d is not readable (%v); listing it with an unknown head repo",
 							mr.SourceProjectID, mr.IID, err)
+						resolved = ""
 					}
 					forkPaths[mr.SourceProjectID] = resolved
 				}

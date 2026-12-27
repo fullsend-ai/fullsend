@@ -2118,6 +2118,32 @@ func TestRecreateStaleScaffoldBranch_UnrelatedForkSameNameIgnored(t *testing.T) 
 	assert.NotContains(t, buf.String(), "not authored by acme")
 }
 
+func TestRecreateStaleScaffoldBranch_UnreadableForkIgnored(t *testing.T) {
+	client := forge.NewFakeClient()
+	client.ExistingBranches["acme/widget/fullsend/scaffold-install"] = true
+	client.PullRequests = map[string][]forge.ChangeProposal{
+		"acme/widget": {
+			// An MR from a fork the installer cannot read: GitLab's
+			// ListRepoPullRequests lists it with an empty HeadRepo. It
+			// can't be using acme/widget's branch, so it must not block
+			// updating our own open scaffold PR.
+			{Number: 252, Title: "contribution", Head: "fullsend/scaffold-install", HeadRepo: "", Base: "main", Author: "outsider"},
+			{Number: 7, Title: "scaffold", Head: "fullsend/scaffold-install", HeadRepo: "acme/widget", Base: "main", Author: "acme"},
+		},
+	}
+	printer, buf := newTestPrinter()
+
+	created := 0
+	proceed, err := recreateStaleScaffoldBranch(context.Background(), client, printer,
+		"acme", "widget", "acme", "widget", "fullsend/scaffold-install", "acme",
+		func() error { created++; return nil })
+	require.NoError(t, err)
+	assert.True(t, proceed, "own open PR should update in place despite an unreadable fork MR")
+	assert.Equal(t, 0, created)
+	assert.Empty(t, client.DeletedBranches)
+	assert.NotContains(t, buf.String(), "not authored by acme")
+}
+
 func TestCommitScaffoldViaPR_SignedCommitsRequired(t *testing.T) {
 	client := forge.NewFakeClient()
 	client.AuthenticatedUser = "acme"

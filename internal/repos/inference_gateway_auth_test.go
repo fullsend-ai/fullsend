@@ -165,7 +165,7 @@ func TestConverge_GatewayOnlyFromPreset(t *testing.T) {
 	assertNoProviderCredentials(t, fc, "acme/api")
 
 	require.NoError(t, PreflightEffectiveInfrastructure(context.Background(), m, newTestClientFactory(fc), nil, nil, "", ""))
-	require.NoError(t, PreflightProposedManagedSafety(context.Background(), m, newTestClientFactory(fc), nil, nil))
+	require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: m}, newTestClientFactory(fc)))
 }
 
 func TestConverge_GatewayOnlyRejectsUnconsumedVertexInputs(t *testing.T) {

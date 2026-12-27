@@ -69,6 +69,8 @@ fullsend
 │   │   ├── --json                           #   Write one JSON document describing the outcome per repository to stdout (see docs/cli/repos-install.schema.json); progress goes to stderr
 │   │   ├── --concurrency <int>              #   Max parallel operations (1-32, default: 4)
 │   │   ├── --direct                         #   Push scaffold to default branch (skip PR)
+│   │   ├── --scaffold-only                  #   Propose only workflow updates from a GitHub fork
+│   │   ├── --scaffold-fork <owner/repo>     #   Use an existing fork for one --scaffold-only target
 │   │   ├── --force                          #   Allow scaffold ref downgrades
 │   │   ├── --reactivate-schedules           #   Re-enable disabled GitLab pipeline schedules
 │   │   ├── --require-manifest-protection    #   Refuse a repo whose rulesets the caller can't bypass don't protect repos.yaml with code owner review

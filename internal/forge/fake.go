@@ -320,7 +320,8 @@ type FakeClient struct {
 	OrgMemberships map[string]OrgMembership
 
 	// Org-level secret state
-	OrgSecrets map[string]bool // key: "org/name"
+	OrgSecrets           map[string]bool // key: "org/name"
+	InheritedRepoSecrets map[string]bool // key: "owner/repo/name"
 
 	// Org-level variable state
 	OrgVariables      map[string]bool   // key: "org/name"
@@ -2835,6 +2836,16 @@ func (f *FakeClient) GetOrgMembership(_ context.Context, org, username string) (
 		}
 	}
 	return OrgMembership{}, ErrNotFound
+}
+
+func (f *FakeClient) InheritedRepoSecretExists(_ context.Context, owner, repo, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if e := f.err("InheritedRepoSecretExists"); e != nil {
+		return false, e
+	}
+	return f.InheritedRepoSecrets[owner+"/"+repo+"/"+name], nil
 }
 
 func (f *FakeClient) OrgSecretExists(_ context.Context, org, name string) (bool, error) {
