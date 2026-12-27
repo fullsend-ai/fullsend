@@ -277,7 +277,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 				asked = true
 				continue
 			}
-			if live != nil && !live.MatchString(file) {
+			if live != nil && !live.MatchString(file) || file == "Makefile" && sameCommands(repo, base, head) {
 				continue
 			}
 			return all("no rule covers " + file + ", and only Go code is recorded")
@@ -375,6 +375,33 @@ func named(scenarios []pick, name string) []pick {
 		}
 	}
 	return out
+}
+
+// sameCommands says whether the make targets of a live run do the same at both
+// commits: behaviour-test, and go-build, with which action.yml builds the CLI.
+func sameCommands(repo, base, head string) bool {
+	// make -n prints the commands. This adds the shell and the environment they
+	// would get: a line with "+" runs even so.
+	const printEnv = "\ngo-build behaviour-test: behaviour-select-env\n" +
+		"behaviour-select-env:\n\t+@echo '$(SHELL) $(.SHELLFLAGS)'; env\n"
+	var plans [2]string
+	for i, ref := range []string{base, head} {
+		makefile, err := git(repo, "show", ref+":Makefile")
+		if err != nil {
+			return false
+		}
+		// One at a time, since a target can have an environment of its own.
+		for _, target := range []string{"go-build", "behaviour-test"} {
+			plan := exec.Command("make", "-n", "-f", "-", target)
+			plan.Dir, plan.Stdin = repo, strings.NewReader(makefile+printEnv)
+			out, err := plan.Output()
+			if err != nil {
+				return false
+			}
+			plans[i] += string(out)
+		}
+	}
+	return plans[0] == plans[1]
 }
 
 // lookUp asks the recording about one changed Go file.

@@ -30,6 +30,8 @@ func Never() {
 }
 `
 
+const testMakefile = "N ?= 1\ngo-build:\n\tgo build\nlint:\n\ttrue\nbehaviour-test:\n\tgo test $(N)\n"
+
 const testRules = `
 ^docs/ none
 ^e2e/behaviour/(features/.+\.feature)$ $1
@@ -84,8 +86,9 @@ func newRepo(t *testing.T) (testRepo, recording) {
 		"internal/app/app.go":              appGo,
 		"internal/app/run.sh":              "true\n",
 		"LICENSE":                          "a\n",
-		liveWorkflowFile:                   "if echo \"$FILES\" | grep -qE '\\.go$|^internal/app/'; then\n",
+		liveWorkflowFile:                   "if echo \"$FILES\" | grep -qE '\\.go$|^internal/app/|^Makefile$'; then\n",
 		"docs/a.md":                        "a\n",
+		"Makefile":                         testMakefile,
 		suiteDir + "selection.txt":         testRules,
 		suiteDir + "features/live.feature": "Feature: live\n  Scenario: live\n",
 		"internal/other/other.go":          "package other\n\nfunc F() {}\n",
@@ -171,6 +174,12 @@ func TestSelectScenarios(t *testing.T) {
 		{name: "a file that is not Go", change: map[string]string{"internal/app/run.sh": "false\n"}, wantAll: "no rule covers internal/app/run.sh"},
 		{name: "a file for which the live suite does not run", change: map[string]string{"LICENSE": "b\n"}, want: ""},
 		{name: "no live filter to ask", since: map[string]string{liveWorkflowFile: "jobs:\n"}, change: map[string]string{"LICENSE": "b\n"}, wantAll: "no rule covers LICENSE"},
+		{name: "a make target the suite does not run", change: map[string]string{"Makefile": strings.Replace(testMakefile, "true", "false", 1)}, want: ""},
+		{name: "a make variable the suite uses", change: map[string]string{"Makefile": strings.Replace(testMakefile, "1", "2", 1)}, wantAll: "no rule covers Makefile"},
+		{name: "a make variable the suite's environment gets", change: map[string]string{"Makefile": "export M := 1\n" + testMakefile}, wantAll: "no rule covers Makefile"},
+		{name: "one target's environment", change: map[string]string{"Makefile": testMakefile + "behaviour-test: export M := 1\n"}, wantAll: "no rule covers Makefile"},
+		{name: "another shell", change: map[string]string{"Makefile": "SHELL := /bin/bash\n" + testMakefile}, wantAll: "no rule covers Makefile"},
+		{name: "a broken Makefile", change: map[string]string{"Makefile": "behaviour-test\n"}, wantAll: "no rule covers Makefile"},
 		{name: "documentation", change: map[string]string{"docs/a.md": "b\n"}, want: ""},
 		{name: "a feature file", change: map[string]string{suiteDir + "features/c.feature": "Feature: c\n  Scenario: c\n    Given x\n"}, want: "c"},
 		{name: "a removed feature file", change: map[string]string{suiteDir + "features/c.feature": ""}, wantAll: "has no scenario"},

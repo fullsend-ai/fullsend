@@ -1172,9 +1172,11 @@ Four things answer, in this order:
    drop one. For any other file nothing checks the list, so name only paths
    that no other folder's scenarios use.
 4. **Everything.** These select every scenario:
-   - any other file, such as a workflow or a script. The exception is a file
-     for which `e2e.yml` skips the live suite already: it needs nothing. The
-     tool reads that filter from `e2e.yml`.
+   - any other file, such as a workflow or a script. Two exceptions need
+     nothing: a file for which `e2e.yml` skips the live suite already (the tool
+     reads that filter from `e2e.yml`), and a `Makefile` for which the targets
+     a live run uses still have the same commands, by `make -n`, and the same
+     environment.
    - a Go package that is in neither the suite nor the fullsend binary, and a
      change that starts to import one from this repository, since Go
      initializes a package on import
