@@ -4,161 +4,299 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/changeselect"
 )
 
-const (
-	kill = "features/dispatch/kill.feature:4"
-	jira = "features/dispatch/kill.feature:7"
-)
+const appGo = `package app
 
-// testRepo is a repository whose second commit changes the kill switch.
-func testRepo(t *testing.T) string {
+import "fmt"
+
+// limit is a setting.
+const limit = 3
+
+func Shared() {
+	fmt.Println("shared")
+}
+
+func One() {
+	fmt.Println("one")
+}
+
+func Never() {
+	fmt.Println("never")
+}
+`
+
+const testRules = `
+^docs/ none
+^e2e/behaviour/(features/.+\.feature)$ $1
+^e2e/behaviour/ all
+basic features/a.feature:2
+`
+
+type testRepo struct {
+	t   *testing.T
+	dir string
+}
+
+func (r testRepo) git(args ...string) string {
+	r.t.Helper()
+	out, err := git(r.dir, append([]string{"-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"}, args...)...)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return strings.TrimSpace(out)
+}
+
+// commit writes files (an empty text removes one) and returns the commit.
+func (r testRepo) commit(files map[string]string) string {
+	r.t.Helper()
+	for name, text := range files {
+		file := filepath.Join(r.dir, name)
+		if text == "" {
+			if err := os.Remove(file); err != nil {
+				r.t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			r.t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	r.git("add", "-A")
+	r.git("commit", "-q", "--no-verify", "-m", "change")
+	return r.git("rev-parse", "HEAD")
+}
+
+// newRepo has five recorded scenarios, a to e. All run Shared, only b runs
+// One, and none runs Never. The scenario "live" has no recording.
+func newRepo(t *testing.T) (testRepo, recording) {
 	t.Helper()
-	dir := t.TempDir()
-	for _, name := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
-		t.Setenv(name, "test@example.com")
+	r := testRepo{t, t.TempDir()}
+	r.git("init", "-q")
+	files := map[string]string{
+		"internal/app/app.go":              appGo,
+		"internal/app/run.sh":              "true\n",
+		"docs/a.md":                        "a\n",
+		suiteDir + "selection.txt":         testRules,
+		suiteDir + "features/live.feature": "Feature: live\n  Scenario: live\n",
+		"internal/other/other.go":          "package other\n\nfunc F() {}\n",
+		"internal/app/late.go":             "package app\n",
 	}
-	write := func(name, text string) {
-		t.Helper()
-		file := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	names := []string{"a", "b", "c", "d", "e"}
+	records := t.TempDir()
+	for _, n := range names {
+		files[suiteDir+"features/"+n+".feature"] = "Feature: " + n + "\n  Scenario: " + n + "\n"
+		one := "0"
+		if n == "b" {
+			one = "1"
+		}
+		dir := filepath.Join(records, n)
+		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run := func(args ...string) {
-		t.Helper()
-		if _, err := git(dir, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(suiteDir+"features/dispatch/kill.feature", "Feature: dispatch\n\n  @tag\n  Scenario: Kill switch blocks a fork\n    Given a fork\n\n  Scenario: Jira poll\n    Given a ticket\n")
-	write("internal/kill.go", "package internal\n")
-	write(suiteDir+"selection.txt", "^docs/ none\n^go[.]mod$ all\n^e2e/behaviour/(features/.+)$ $1\nbasic "+jira+"\n")
-	run("init", "-q")
-	run("add", ".")
-	run("commit", "-q", "--no-gpg-sign", "-m", "one")
-	write("internal/kill.go", "package internal\n\n// killSwitch stops a fork.\n")
-	write("internal/kill_test.go", "package internal // ticket\n")
-	run("add", ".")
-	run("commit", "-q", "--no-gpg-sign", "-m", "two")
-	return dir
-}
-
-func TestSelectPicks(t *testing.T) {
-	repo := testRepo(t)
-	seen := filepath.Join(t.TempDir(), "prompt")
-	answer := `Sure: {"scenarios": [{"id": "S002", "why": "polls"}]}`
-
-	picks, _, err := selectPicks(repo, "HEAD^", "HEAD", "fix: kill switch", "m", "cat > '"+seen+"'; echo '"+answer+"'")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{kill}; !reflect.DeepEqual(picks.Words, want) {
-		t.Errorf("Words = %v, want %v", picks.Words, want)
-	}
-	if want := []changeselect.ModelPick{{Path: jira, Why: "polls"}}; !reflect.DeepEqual(picks.Model, want) {
-		t.Errorf("Model = %v, want %v", picks.Model, want)
-	}
-	prompt, err := os.ReadFile(seen)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"Title: fix: kill switch\n",
-		"names only):\ninternal/kill_test.go\n",
-		"+// killSwitch stops a fork.",
-		"  @tag\n[S001] Scenario: Kill switch blocks a fork\n    Given a fork\n\n[S002] Scenario: Jira poll\n",
-	} {
-		if !strings.Contains(string(prompt), want) {
-			t.Errorf("prompt lacks %q:\n%s", want, prompt)
-		}
-	}
-	if strings.Contains(string(prompt), "// ticket") {
-		t.Error("prompt shows a unit test's content")
-	}
-}
-
-func TestSelectPicksFailsWithoutAUsableAnswer(t *testing.T) {
-	repo := testRepo(t)
-	for name, command := range map[string]string{
-		"command fails":    `echo '{"scenarios": []}'; exit 1`,
-		"no JSON":          `echo sorry`,
-		"no list":          `echo '{"behaviour": "x"}'`,
-		"unknown scenario": `echo '{"scenarios": [{"id": "S003"}]}'`,
-	} {
-		if _, _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", command); err == nil {
-			t.Errorf("%s: no error", name)
-		}
-	}
-	if picks, _, err := selectPicks(repo, "HEAD^", "HEAD", "", "m", `echo '{"scenarios": []}'`); err != nil || len(picks.Words) == 0 {
-		t.Errorf("empty list: picks %v, error %v; want the word matches", picks, err)
-	}
-}
-
-func TestReportWithoutAModel(t *testing.T) {
-	repo := testRepo(t)
-	commit := func(name, text string) {
-		t.Helper()
-		file := filepath.Join(repo, name)
-		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		for _, args := range [][]string{{"add", "."}, {"commit", "-q", "--no-gpg-sign", "-m", name}} {
-			if _, err := git(repo, args...); err != nil {
+		profile := modulePrefix + "internal/app/app.go:8.15,10.2 1 1\n" +
+			modulePrefix + "internal/app/app.go:12.12,14.2 1 " + one + "\n" +
+			modulePrefix + "internal/app/app.go:16.14,18.2 1 0\n"
+		for name, text := range map[string]string{"scenario": "features/" + n + ".feature:2\n", "profile.txt": profile} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	check := func(what string, want ...string) {
-		t.Helper()
-		// A command that fails: without a model name it must not run.
-		picks, scenarios, err := selectPicks(repo, "HEAD^", "HEAD", "", "", "exit 1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := report(repo, picks, scenarios)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, w := range append(want, "every scenario still runs") {
-			if !strings.Contains(got, w) {
-				t.Errorf("%s: report lacks %q:\n%s", what, w, got)
-			}
-		}
-	}
-	check("product code", "2 of 2.",
-		"- `"+kill+"` Kill switch blocks a fork (wording is close to the change)\n",
-		"- `"+jira+"` Jira poll (always runs)\n")
-	commit("docs/fork.md", "fork\n")
-	check("docs", "0 of 2.")
-	commit("go.mod", "module fork\n")
-	check("go.mod", "All 2: go.mod matches the rule on line 2.")
-	commit("internal/other.go", "package zzz\n")
-	check("no shared word", "All 2: no rule matches internal/other.go.")
-	commit(suiteDir+"features/new.feature", "Feature: new\n\n  Scenario: Fork <n>\n    Given a fork\n")
-	check("feature file", "1 of 3.", "- `features/new.feature:3` Fork &lt;n&gt; (its feature file changed)\n")
-}
-
-// The words the prompt and git put around a change must not match a scenario.
-func TestDescribeChangeWordsHoldOnlyTheChange(t *testing.T) {
-	repo := testRepo(t)
-	_, words, err := describeChange(repo, "HEAD^", "HEAD", "fix: kill switch")
+	commit := r.commit(files)
+	rec, err := readRecordings(records, commit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "fix: kill switch\ninternal/kill.go\ninternal/kill_test.go\n" +
-		"\n\n\n\n\n package internal\n+\n+// killSwitch stops a fork.\n"
-	if words != want {
-		t.Errorf("words = %q, want %q", words, want)
+	return r, rec
+}
+
+func letters(picks []pick) string {
+	var out []string
+	for _, p := range picks {
+		out = append(out, p.Name)
+	}
+	slices.Sort(out)
+	return strings.Join(out, " ")
+}
+
+func TestSelectScenarios(t *testing.T) {
+	edit := func(old, new string) map[string]string {
+		return map[string]string{"internal/app/app.go": strings.Replace(appGo, old, new, 1)}
+	}
+	tests := []struct {
+		name    string
+		since   map[string]string // merged after the recording
+		change  map[string]string
+		wantAll string
+		want    string
+		shared  string
+	}{
+		{name: "code one scenario runs", change: edit(`"one"`, `"1"`), want: "a b live"},
+		{name: "code no scenario runs", change: edit(`"never"`, `"0"`), want: "a live"},
+		{name: "code every scenario runs", change: edit(`"shared"`, `"s"`), want: "a live", shared: "b c d e"},
+		{name: "a line added to a function", change: edit("\tfmt.Println(\"one\")\n", "\tfmt.Println(\"one\")\n\tfmt.Println(\"two\")\n"), want: "a b live"},
+		{name: "a removed function", change: edit("func One() {\n\tfmt.Println(\"one\")\n}\n", ""), want: "a b live"},
+		{name: "a new function nothing calls yet", change: edit("func One", "func Two() {\n\tfmt.Println(2)\n}\n\nfunc One"), want: "a live"},
+		{name: "a new method can change behaviour by itself", change: edit("func One", "type T int\n\nfunc (T) String() string { return \"\" }\n\nfunc One"), want: "a live", shared: "b c d e"},
+		{name: "a constant", change: edit("limit = 3", "limit = 4"), want: "a live", shared: "b c d e"},
+		{name: "a comment", change: edit("is a setting", "is a limit"), want: "a live"},
+		{name: "lines moved since the recording", since: edit("// limit", "// More.\n// Lines.\n// limit"),
+			change: map[string]string{"internal/app/app.go": strings.Replace(strings.Replace(appGo, "// limit", "// More.\n// Lines.\n// limit", 1), `"one"`, `"1"`, 1)}, want: "a b live"},
+		{name: "a function newer than the recording", since: edit("func One", "func Two() {\n\tfmt.Println(2)\n}\n\nfunc One"),
+			change:  map[string]string{"internal/app/app.go": strings.Replace(appGo, "func One", "func Two() {\n\tfmt.Println(3)\n}\n\nfunc One", 1)},
+			wantAll: "no answer for internal/app/app.go"},
+		{name: "a scenario that moved since the recording", since: map[string]string{suiteDir + "features/b.feature": "Feature: b\n\n\n  Scenario: b\n"},
+			change: edit(`"one"`, `"1"`), want: "a b live"},
+		{name: "a package outside the binary", change: map[string]string{"internal/other/other.go": "package other\n\nfunc F() { _ = 1 }\n"}, wantAll: "no answer for internal/other/other.go"},
+		{name: "a file that is not Go", change: map[string]string{"internal/app/run.sh": "false\n"}, wantAll: "no rule covers internal/app/run.sh"},
+		{name: "documentation", change: map[string]string{"docs/a.md": "b\n"}, want: ""},
+		{name: "a feature file", change: map[string]string{suiteDir + "features/c.feature": "Feature: c\n  Scenario: c\n    Given x\n"}, want: "c"},
+		{name: "a removed feature file", change: map[string]string{suiteDir + "features/c.feature": ""}, wantAll: "has no scenario"},
+		{name: "the suite", change: map[string]string{suiteDir + "suite_test.go": "package x\n"}, wantAll: "matches the rule on line 4"},
+		{name: "a basic scenario that moved", change: map[string]string{
+			suiteDir + "features/a.feature": "Feature: a\n\n  Scenario: a\n", "internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)}, wantAll: "has moved"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r, rec := newRepo(t)
+			base := rec.Commit
+			if tt.since != nil {
+				base = r.commit(tt.since)
+			}
+			sel, err := selectScenarios(r.dir, base, r.commit(tt.change), rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantAll != "" {
+				if !sel.All || !strings.Contains(sel.Reason, tt.wantAll) || len(sel.Scenarios) != sel.Total {
+					t.Fatalf("all %v (%s), %d of %d; want all: %s", sel.All, sel.Reason, len(sel.Scenarios), sel.Total, tt.wantAll)
+				}
+				return
+			}
+			if got, shared := letters(sel.Scenarios), letters(sel.SharedOnly); sel.All || got != tt.want || shared != tt.shared {
+				t.Errorf("all %v (%s), scenarios %q, shared only %q; want %q, %q", sel.All, sel.Reason, got, shared, tt.want, tt.shared)
+			}
+		})
+	}
+}
+
+func TestRunWithoutRecordingSelectsEveryScenario(t *testing.T) {
+	r, rec := newRepo(t)
+	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
+	out := filepath.Join(t.TempDir(), "selection.json")
+	if err := run(r.dir, rec.Commit, head, "", "", out); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil || !strings.Contains(string(data), `"all":true`) {
+		t.Errorf("selection %s, %v; want every scenario", data, err)
+	}
+}
+
+func TestLoadRecordingRefusesWhatIsNone(t *testing.T) {
+	for _, text := range []string{"", "{}", `{"commit":"c","scenarios":["s"],"files":{"f.go":[[1,2,1]]}}`} {
+		file := filepath.Join(t.TempDir(), "recording.json")
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadRecording(file); err == nil {
+			t.Errorf("%q passes for a recording", text)
+		}
+	}
+}
+
+func TestReadRecordingsRefusesAnEmptyOne(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := readRecordings(dir, "c"); err == nil {
+		t.Error("no scenario passes for a recording")
+	}
+	one := filepath.Join(dir, "0")
+	if err := os.Mkdir(one, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"scenario": "features/a.feature:2", "profile.txt": modulePrefix + "a.go:1.1,2.2 1 0\n"} {
+		if err := os.WriteFile(filepath.Join(one, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := readRecordings(dir, "c"); err == nil {
+		t.Error("a scenario that ran no code passes for recorded")
+	}
+}
+
+func TestOldLines(t *testing.T) {
+	// Lines 3-4 became 3; line 7 was deleted; two lines were added after 9.
+	hunks := parseHunks("@@ -3,2 +3 @@ f\n@@ -7 +5,0 @@\n@@ -9,0 +8,2 @@\n")
+	want := map[int][2]int{1: {1, 1}, 3: {3, 4}, 4: {5, 5}, 5: {6, 6}, 6: {8, 8}, 7: {9, 9}, 8: {9, 10}, 9: {9, 10}, 10: {10, 10}}
+	for line, w := range want {
+		if first, last := oldLines(hunks, line); [2]int{first, last} != w {
+			t.Errorf("line %d was %d-%d, want %v", line, first, last, w)
+		}
+	}
+}
+
+func TestParseRulesErrors(t *testing.T) {
+	for _, text := range []string{"^a$", "( none", "^a$ none features/a.feature", "basic"} {
+		if _, err := parseRules(strings.NewReader(text)); err == nil {
+			t.Errorf("%q parses", text)
+		}
+	}
+}
+
+// TestSelectionRules pins what the suite's own selection.txt answers, and
+// that its basic scenarios exist.
+func TestSelectionRules(t *testing.T) {
+	f, err := os.Open("../../" + suiteDir + "selection.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rules, err := parseRules(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const triage = "features/triage/triage.feature"
+	for file, want := range map[string]*rule{
+		"internal/cli/run_test.go":                {},
+		"docs/guides/dev/behaviour-testing.md":    {},
+		suiteDir + triage:                         {paths: []string{triage}},
+		suiteDir + "suite_test.go":                {all: true},
+		suiteDir + "selection.txt":                {all: true},
+		suiteDir + "github-emulator/shards.txt":   {all: true},
+		"pkg/behaviourtest/suite/suite.go":        {all: true},
+		".github/workflows/e2e.yml":               {all: true},
+		"go.mod":                                  {all: true},
+		"internal/cli/run.go":                     nil,
+		".github/workflows/reusable-dispatch.yml": nil,
+	} {
+		got, ok := rules.match(file)
+		if ok != (want != nil) || ok && (got.all != want.all || !reflect.DeepEqual(got.paths, want.paths)) {
+			t.Errorf("%s: matched %v, all %v, paths %v; want %+v", file, ok, got.all, got.paths, want)
+		}
+	}
+	for _, p := range rules.basics {
+		data, err := os.ReadFile("../../" + suiteDir + featureFile(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for i, line := range strings.Split(string(data), "\n") {
+			found = found || strings.HasSuffix(p, ":"+strconv.Itoa(i+1)) && scenarioHeader.MatchString(line)
+		}
+		if !found {
+			t.Errorf("basic scenario %s has moved: update selection.txt", p)
+		}
+	}
+	if len(rules.basics) == 0 {
+		t.Error("selection.txt has no basic scenario")
 	}
 }

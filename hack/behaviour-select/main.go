@@ -1,330 +1,338 @@
-// Command behaviour-select picks the behaviour scenarios a change needs, by
-// comparing the change with the text of every scenario: the closest ones by
-// shared words, plus those a model adds when -model names one. It saves them
-// as a picks file, which the suite reads through BEHAVIOUR_PICKS
-// (pkg/behaviourtest/changeselect), and prints what the change selects once
-// the suite's rules are applied, as Markdown.
+// Command behaviour-select says which behaviour scenarios a change needs.
 //
-//	go run ./hack/behaviour-select -base origin/main -title "fix: ..." -o picks.json
+//	go run ./hack/behaviour-select -base origin/main -recording recording.json -o selection.json
 //
-// The rules are read from the checkout, so check out the change first. The
-// model can only add scenarios. If it fails or gives no usable answer the
-// command fails and writes no file, and a run without picks selects every
-// scenario.
+// The rules in e2e/behaviour/selection.txt answer first. For Go code they do
+// not cover, the recording answers: which scenarios ran the changed lines when
+// behaviour-recording.yml last ran each scenario alone with Go's coverage on.
+// Whatever neither can answer for selects every scenario, and so does a
+// missing recording. A scenario without a recording is always selected, such
+// as one that only runs on real GitHub.
+//
+// With -record it makes the recording from one directory per scenario.
 package main
 
 import (
 	"bytes"
-	"context"
-	_ "embed"
+	"cmp"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"html"
-	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
-	"time"
-
-	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/changeselect"
 )
 
-const (
-	suiteDir     = "e2e/behaviour/"
-	wordPicks    = 5
-	maxDiffBytes = 160_000
-	modelTimeout = 5 * time.Minute
+const suiteDir = "e2e/behaviour/"
 
-	// The report is for the environment every pull request runs in.
-	reportEnvironment = "github-emulator"
+// Code that at least this share of the recorded scenarios runs is shared:
+// setup, dispatch and the like. The selection leaves out the scenarios that
+// only run shared code the change touches, and counts them.
+const sharedNum, sharedDen = 3, 4
 
-	// The model gets no tools and no settings: the change is untrusted text.
-	defaultCommand = `claude -p --model "$MODEL" --system-prompt "$SYSTEM_PROMPT" --tools "" --setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence`
-)
+// selection is the answer for one change.
+type selection struct {
+	Base     string `json:"base"`
+	Head     string `json:"head"`
+	Recorded string `json:"recorded"` // the recording's commit; empty without one
 
-//go:embed instructions.txt
-var instructions string
+	// All is set when every scenario is needed, with the Reason.
+	All    bool   `json:"all"`
+	Reason string `json:"reason,omitempty"`
 
-var (
-	// The suite's own files are left out: selection.txt answers for them.
-	ownFiles = regexp.MustCompile(`^e2e/behaviour/|^docs/guides/dev/behaviour`)
+	Total     int    `json:"total"`
+	Scenarios []pick `json:"scenarios"`
 
-	// Files shown by name only.
-	nameOnly = regexp.MustCompile(`_test\.go$|_test\.(sh|py)$|-test\.sh$|^docs/|\.md$|testdata/|go\.sum$|\.lock$|^web/`)
+	// SharedOnly are the scenarios left out although they run code the
+	// change touches, because nearly every scenario runs that code.
+	SharedOnly []pick `json:"shared_only"`
+}
 
-	// What git adds around the changed lines. It says nothing about the
-	// change, but words such as "new", "file" and "index" are in scenarios.
-	diffMarkup = regexp.MustCompile(`(?m)^(diff --git |index |(new|deleted) file mode |(old|new) mode |(dis)?similarity index |(rename|copy) (from|to) |Binary files |--- (a/|/dev/null)|\+\+\+ (b/|/dev/null)|\\ No newline).*$|^@@ [^@]*@@`)
-
-	jsonObject = regexp.MustCompile(`(?s)\{.*\}`)
-)
+type pick struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+	Why  string `json:"why,omitempty"`
+}
 
 func main() {
-	repo := flag.String("repo", ".", "repository `directory`")
+	repo := flag.String("repo", ".", "repository `directory`, with the change checked out")
 	base := flag.String("base", "origin/main", "commit the change starts from")
 	head := flag.String("head", "HEAD", "commit with the change")
-	title := flag.String("title", "", "title of the pull request")
-	model := flag.String("model", "", "model to ask as well, passed to the command as $MODEL; empty matches words only")
-	command := flag.String("model-command", defaultCommand, "shell command that reads the prompt on stdin and prints the answer; $SYSTEM_PROMPT holds the instructions")
-	out := flag.String("o", "behaviour-picks.json", "picks `file` to write")
+	from := flag.String("recording", "", "recording `file`; empty selects every scenario unless the rules answer")
+	record := flag.String("record", "", "make a recording from this `directory` instead, one subdirectory per scenario")
+	out := flag.String("o", "", "`file` to write the selection or the recording to, as JSON")
 	flag.Parse()
 
-	picks, scenarios, err := selectPicks(*repo, *base, *head, *title, *model, *command)
-	var summary string
-	if err == nil {
-		summary, err = report(*repo, picks, scenarios)
-	}
-	if err == nil {
-		var data []byte
-		if data, err = json.MarshalIndent(picks, "", "  "); err == nil {
-			err = os.WriteFile(*out, append(data, '\n'), 0o644)
-		}
-	}
-	if err != nil {
+	if err := run(*repo, *base, *head, *from, *record, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "behaviour-select:", err)
 		os.Exit(1)
 	}
-	fmt.Print(summary)
 }
 
-func selectPicks(repo, base, head, title, model, command string) (changeselect.Picks, []changeselect.Scenario, error) {
-	var picks changeselect.Picks
+func run(repo, base, head, from, record, out string) error {
 	headSHA, err := git(repo, "rev-parse", "--verify", head+"^{commit}")
 	if err != nil {
-		return picks, nil, err
+		return err
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if record != "" {
+		rec, err := readRecordings(record, headSHA)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Recorded %d scenarios over %d files at %s.\n", len(rec.Scenarios), len(rec.Files), headSHA)
+		return writeJSON(out, rec)
 	}
 	// From the merge base, so what main gained since is not part of the change.
-	baseSHA, err := git(repo, "merge-base", base, head)
+	baseSHA, err := git(repo, "merge-base", base, headSHA)
 	if err != nil {
-		return picks, nil, err
+		return err
 	}
-	picks.Base, picks.Head, picks.ModelName = strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA), model
-
-	scenarios, catalogue, err := readScenarios(repo, picks.Head)
+	var rec recording
+	if from != "" {
+		if rec, err = loadRecording(from); err != nil {
+			return err
+		}
+	}
+	sel, err := selectScenarios(repo, strings.TrimSpace(baseSHA), headSHA, rec)
 	if err != nil {
-		return picks, nil, err
+		return err
 	}
-	change, words, err := describeChange(repo, picks.Base, picks.Head, title)
-	if err != nil {
-		return picks, nil, err
-	}
-	picks.Words = changeselect.MatchWords(scenarios, words, wordPicks)
-
-	if model == "" {
-		return picks, scenarios, nil
-	}
-	prompt := change + "\n<scenarios>" + catalogue + "\n</scenarios>\n"
-	answer, err := askModel(command, model, prompt)
-	if err != nil {
-		return picks, nil, err
-	}
-	picks.Model, err = parseAnswer(answer, scenarios)
-	return picks, scenarios, err
+	fmt.Print(sel.markdown())
+	return writeJSON(out, sel)
 }
 
-// report says, as Markdown, which scenarios the change selects: the suite's
-// rules decide first, and the picks answer for the files no rule matches.
-func report(repo string, picks changeselect.Picks, scenarios []changeselect.Scenario) (string, error) {
-	suite := os.DirFS(filepath.Join(repo, suiteDir))
-	rulesText, err := fs.ReadFile(suite, changeselect.RulesFile)
-	if err != nil {
-		return "", err
+func writeJSON(file string, v any) error {
+	if file == "" {
+		return nil
 	}
-	rules, err := changeselect.ParseRules(bytes.NewReader(rulesText))
+	data, err := json.Marshal(v)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", changeselect.RulesFile, err)
+		return err
+	}
+	return os.WriteFile(file, append(data, '\n'), 0o644)
+}
+
+func selectScenarios(repo, base, head string, rec recording) (selection, error) {
+	sel := selection{Base: base, Head: head, Recorded: rec.Commit, Scenarios: []pick{}, SharedOnly: []pick{}}
+	scenarios, err := readScenarios(repo, head)
+	if err != nil {
+		return sel, err
+	}
+	sel.Total = len(scenarios)
+	text, err := git(repo, "show", head+":"+suiteDir+"selection.txt")
+	if err != nil {
+		return sel, err
+	}
+	rules, err := parseRules(strings.NewReader(text))
+	if err != nil {
+		return sel, fmt.Errorf("selection.txt: %w", err)
 	}
 	// Both names of a renamed file count as changed.
-	names, err := git(repo, "diff", "--name-only", "--no-renames", picks.Base, picks.Head)
+	names, err := git(repo, "diff", "--name-only", "--no-renames", base, head)
 	if err != nil {
-		return "", err
+		return sel, err
 	}
-	changed := strings.FieldsFunc(names, func(r rune) bool { return r == '\n' })
-	sel := rules.Select(suite, []string{"features"}, changed, changeselect.Run{Environment: reportEnvironment, Picks: picks.Paths()})
 
-	const heading = "### Behaviour scenarios this change needs\n\n"
-	const shadow = " This is only a report: every scenario still runs.\n"
-	if sel.All {
-		return fmt.Sprintf("%sAll %d: %s.%s", heading, len(scenarios), sel.Reason, shadow), nil
+	all := func(why string) (selection, error) {
+		sel.All, sel.Reason, sel.Scenarios = true, why, scenarios
+		return sel, nil
 	}
-	why := map[string]string{}
-	for _, p := range rules.Basics {
-		why[p] = "always runs"
+	needed := map[string]string{} // path -> why
+	need := func(path, why string) {
+		if needed[path] == "" {
+			needed[path] = why
+		}
 	}
-	for _, m := range picks.Model {
-		why[m.Path] = "picked by the model"
-	}
-	for _, p := range picks.Words {
-		why[p] = "wording is close to the change"
-	}
-	var rows strings.Builder
-	n := 0
-	for _, s := range scenarios {
-		if !covers(sel.Paths, s.Path) {
+	var uses []use
+	asked := false // the recording answered for a file
+	for _, file := range strings.FieldsFunc(names, func(r rune) bool { return r == '\n' }) {
+		if ru, ok := rules.match(file); ok {
+			if ru.all {
+				return all(fmt.Sprintf("%s matches the rule on line %d", file, ru.line))
+			}
+			for _, p := range ru.paths {
+				found := false
+				for _, s := range scenarios {
+					if strings.HasPrefix(s.Path, p+":") {
+						need(s.Path, "its feature file changed")
+						found = true
+					}
+				}
+				if !found {
+					return all(p + " has no scenario")
+				}
+			}
 			continue
 		}
-		n++
-		reason := why[s.Path]
-		if reason == "" || !sel.Picked {
-			reason = "its feature file changed"
+		if !strings.HasSuffix(file, ".go") {
+			return all("no rule covers " + file + ", and only Go code is recorded")
 		}
-		_, name, _ := strings.Cut(firstLine(s.Text), ":")
-		fmt.Fprintf(&rows, "- `%s` %s (%s)\n", s.Path, html.EscapeString(strings.TrimSpace(name)), reason)
+		if rec.Commit == "" {
+			return all("there is no recording to look up " + file)
+		}
+		found, known, err := rec.lookUp(repo, base, head, file)
+		if err != nil {
+			return sel, err
+		}
+		if !known {
+			return all("the recording has no answer for " + file)
+		}
+		uses, asked = append(uses, found...), true
 	}
-	return fmt.Sprintf("%s%d of %d.%s\n%s", heading, n, len(scenarios), shadow, rows.String()), nil
+
+	var shared []use
+	if asked {
+		for _, p := range rules.basics {
+			if !slices.ContainsFunc(scenarios, func(s pick) bool { return s.Path == p }) {
+				return all("the basic scenario " + p + " has moved")
+			}
+			need(p, "always runs")
+		}
+		// Line numbers move, so a recorded scenario is found by its name.
+		now, err := rec.scenariosNow(repo, scenarios)
+		if err != nil {
+			return sel, err
+		}
+		for _, s := range scenarios {
+			if !slices.Contains(now, s.Path) {
+				need(s.Path, "has no recording")
+			}
+		}
+		for _, u := range uses {
+			if len(u.by)*sharedDen >= len(rec.Scenarios)*sharedNum {
+				shared = append(shared, u)
+				continue
+			}
+			for _, i := range u.by {
+				need(now[i], "runs "+u.what)
+			}
+		}
+		for _, u := range shared {
+			for _, i := range u.by {
+				at := slices.IndexFunc(scenarios, func(s pick) bool { return s.Path == now[i] })
+				seen := slices.ContainsFunc(sel.SharedOnly, func(s pick) bool { return s.Path == now[i] })
+				if at >= 0 && !seen && needed[now[i]] == "" {
+					sel.SharedOnly = append(sel.SharedOnly, pick{scenarios[at].Path, scenarios[at].Name, "runs " + u.what})
+				}
+			}
+		}
+	}
+	for _, s := range scenarios {
+		if why := needed[s.Path]; why != "" {
+			sel.Scenarios = append(sel.Scenarios, pick{s.Path, s.Name, why})
+		}
+	}
+	return sel, nil
 }
 
-// covers reports whether one of paths is scenario, its file or a directory
-// above it.
-func covers(paths []string, scenario string) bool {
-	for _, p := range paths {
-		if scenario == p || strings.HasPrefix(scenario, p+":") || strings.HasPrefix(scenario, p+"/") {
-			return true
+// lookUp asks the recording about one changed Go file.
+func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) {
+	var texts [3]string
+	for i, ref := range []string{rec.Commit, base, head} {
+		names, err := git(repo, "ls-tree", "--name-only", ref, "--", file)
+		if err != nil {
+			return nil, false, err
+		}
+		if names == "" {
+			continue
+		}
+		if texts[i], err = git(repo, "show", ref+":"+file); err != nil {
+			return nil, false, err
 		}
 	}
-	return false
+	var hunks [2][]hunk
+	for i, refs := range [][2]string{{rec.Commit, base}, {base, head}} {
+		diff, err := git(repo, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", refs[0], refs[1], "--", file)
+		if err != nil {
+			return nil, false, err
+		}
+		hunks[i] = parseHunks(diff)
+	}
+	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
 }
 
-// scenarioID is how the prompt names scenario i, and how the model answers.
-func scenarioID(i int) string { return fmt.Sprintf("S%03d", i+1) }
-
-// readScenarios returns every scenario at ref, and the feature files' text
-// with each scenario's id in front of its header.
-func readScenarios(repo, ref string) ([]changeselect.Scenario, string, error) {
-	files, err := git(repo, "ls-tree", "-r", "--name-only", ref, suiteDir+"features")
+// scenariosNow returns the present path of every recorded scenario, empty for
+// one that is gone or renamed.
+func (rec recording) scenariosNow(repo string, scenarios []pick) ([]string, error) {
+	then, err := readScenarios(repo, rec.Commit)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	var all []changeselect.Scenario
-	var catalogue strings.Builder
+	out := make([]string, len(rec.Scenarios))
+	for i, recorded := range rec.Scenarios {
+		at := slices.IndexFunc(then, func(s pick) bool { return s.Path == recorded })
+		if at < 0 {
+			return nil, fmt.Errorf("the recording names %s, which is no scenario at %s", recorded, rec.Commit)
+		}
+		for _, s := range scenarios {
+			if featureFile(s.Path) == featureFile(recorded) && s.Name == then[at].Name {
+				out[i] = s.Path
+			}
+		}
+	}
+	return out, nil
+}
+
+func featureFile(path string) string { return path[:strings.LastIndex(path, ":")] }
+
+var scenarioHeader = regexp.MustCompile(`^\s*Scenario(?: Outline)?:\s*(.*?)\s*$`)
+
+// readScenarios returns every scenario at ref.
+func readScenarios(repo, ref string) ([]pick, error) {
+	files, err := git(repo, "ls-tree", "-r", "--name-only", ref, "--", suiteDir+"features")
+	if err != nil {
+		return nil, err
+	}
+	var out []pick
 	for _, file := range strings.Fields(files) {
 		if !strings.HasSuffix(file, ".feature") {
 			continue
 		}
 		text, err := git(repo, "show", ref+":"+file)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		found := changeselect.ParseScenarios(strings.TrimPrefix(file, suiteDir), text)
-		fmt.Fprintf(&catalogue, "\n===== %s\n", file)
-		before := text
-		if len(found) > 0 {
-			before = strings.TrimSuffix(text, joinTexts(found))
-		}
-		catalogue.WriteString(before)
-		for i, s := range found {
-			if i > 0 {
-				catalogue.WriteString("\n")
+		for i, line := range strings.Split(text, "\n") {
+			if m := scenarioHeader.FindStringSubmatch(line); m != nil {
+				out = append(out, pick{Path: strings.TrimPrefix(file, suiteDir) + ":" + strconv.Itoa(i+1), Name: m[1]})
 			}
-			fmt.Fprintf(&catalogue, "[%s] %s", scenarioID(len(all)+i), strings.TrimSpace(firstLine(s.Text))+strings.TrimPrefix(s.Text, firstLine(s.Text)))
-		}
-		all = append(all, found...)
-	}
-	if len(all) == 0 {
-		return nil, "", fmt.Errorf("no scenarios at %s", ref)
-	}
-	return all, catalogue.String(), nil
-}
-
-func joinTexts(scenarios []changeselect.Scenario) string {
-	texts := make([]string, len(scenarios))
-	for i, s := range scenarios {
-		texts[i] = s.Text
-	}
-	return strings.Join(texts, "\n")
-}
-
-func firstLine(text string) string {
-	line, _, _ := strings.Cut(text, "\n")
-	return line
-}
-
-// describeChange returns the change as the model sees it, and the text the
-// word matching compares: the title, the file names and the diff's lines.
-func describeChange(repo, base, head, title string) (prompt, words string, err error) {
-	changed, err := git(repo, "diff", "--name-only", base, head)
-	if err != nil {
-		return "", "", err
-	}
-	var names, shown, all []string
-	for _, name := range strings.Split(strings.TrimSpace(changed), "\n") {
-		switch {
-		case name == "" || ownFiles.MatchString(name):
-		case nameOnly.MatchString(name):
-			names, all = append(names, name), append(all, name)
-		default:
-			all = append(all, name)
-			shown = append(shown, ":(literal)"+name)
 		}
 	}
-	diff := ""
-	if len(shown) > 0 {
-		if diff, err = git(repo, append([]string{"diff", "-U4", base, head, "--"}, shown...)...); err != nil {
-			return "", "", err
-		}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no scenarios at %s", ref)
 	}
-	cut := ""
-	if len(diff) > maxDiffBytes {
-		diff, cut = strings.ToValidUTF8(diff[:maxDiffBytes], ""), "\n[diff cut here]"
-	}
-	words = title + "\n" + strings.Join(all, "\n") + "\n" + diffMarkup.ReplaceAllString(diff, "")
-	return fmt.Sprintf("<pull_request>\nTitle: %s\n\nAlso changed (tests and docs, names only):\n%s\n\nDiff:\n%s\n</pull_request>\n",
-		title, strings.Join(names, "\n"), diff+cut), words, nil
+	return out, nil
 }
 
-func askModel(command, model, prompt string) (string, error) {
-	// An empty directory, so the command finds no project files to load.
-	dir, err := os.MkdirTemp("", "behaviour-select")
-	if err != nil {
-		return "", err
+func (sel selection) markdown() string {
+	const shadow = "This is only a report: every scenario still runs."
+	var b strings.Builder
+	b.WriteString("### Behaviour scenarios this change needs\n\n")
+	if sel.All {
+		fmt.Fprintf(&b, "All %d: %s. %s\n", sel.Total, sel.Reason, shadow)
+		return b.String()
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	ctx, cancel := context.WithTimeout(context.Background(), modelTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "MODEL="+model, "SYSTEM_PROMPT="+instructions)
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	answer, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("model command: %w: %s", err, strings.TrimSpace(stderr.String()+" "+string(answer)))
-	}
-	return string(answer), nil
-}
-
-// parseAnswer reads the model's JSON answer. An id that names no scenario is
-// an error: the answer cannot be trusted to mean what it says.
-func parseAnswer(answer string, scenarios []changeselect.Scenario) ([]changeselect.ModelPick, error) {
-	var parsed struct {
-		Scenarios *[]struct {
-			ID  string `json:"id"`
-			Why string `json:"why"`
-		} `json:"scenarios"`
-	}
-	if err := json.Unmarshal([]byte(jsonObject.FindString(answer)), &parsed); err != nil {
-		return nil, fmt.Errorf("model answer is not the JSON asked for: %w", err)
-	}
-	if parsed.Scenarios == nil {
-		return nil, fmt.Errorf("model answer has no scenarios list")
-	}
-	paths := map[string]string{}
-	for i, s := range scenarios {
-		paths[scenarioID(i)] = s.Path
-	}
-	picks := []changeselect.ModelPick{}
-	for _, s := range *parsed.Scenarios {
-		path, ok := paths[s.ID]
-		if !ok {
-			return nil, fmt.Errorf("model picked %q, which is no scenario", s.ID)
+	fmt.Fprintf(&b, "%d of %d. %s\n", len(sel.Scenarios), sel.Total, shadow)
+	list := func(picks []pick) {
+		b.WriteString("\n")
+		for _, p := range picks {
+			fmt.Fprintf(&b, "- `%s` %s (%s)\n", p.Path, html.EscapeString(p.Name), cmp.Or(p.Why, "needed"))
 		}
-		picks = append(picks, changeselect.ModelPick{Path: path, Why: s.Why})
 	}
-	return picks, nil
+	if len(sel.Scenarios) > 0 {
+		list(sel.Scenarios)
+	}
+	if n := len(sel.SharedOnly); n > 0 {
+		fmt.Fprintf(&b, "\n<details><summary>%d more only run code that nearly every scenario runs</summary>\n", n)
+		list(sel.SharedOnly)
+		b.WriteString("\n</details>\n")
+	}
+	return b.String()
 }
 
 func git(repo string, args ...string) (string, error) {

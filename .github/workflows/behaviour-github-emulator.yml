@@ -301,15 +301,17 @@ jobs:
             !${{ runner.temp }}/bt-github-emulator/stack/runner-*/_work/**
           if-no-files-found: warn
 
-  # Reports which scenarios the change needs, in the job summary. Shadow mode:
-  # the shards above run every scenario whatever it says. It compares words, so
-  # it needs no model and no secrets. Not in the result job's needs, and a
-  # failure here is only a warning.
+  # Reports which scenarios the change needs, in the job summary and as an
+  # artifact. The shards above run every scenario whatever it says. Not in the
+  # result job's needs, and a failure here is only a warning.
   behaviour-selection:
     name: behaviour selection (report only)
     if: ${{ !inputs.features }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # to download the recording
     steps:
       - name: Checkout fullsend
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -322,15 +324,37 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # The newest one made on this repository's own main: a pull request can
+      # upload an artifact of any name.
+      - name: Download the recording
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=behaviour-recording&per_page=100" --jq '
+            [.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main"
+              and .workflow_run.head_repository_id == .workflow_run.repository_id)] | max_by(.created_at).id // empty') || true
+          if [ -n "$id" ] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/recording.zip" &&
+            unzip -q "$RUNNER_TEMP/recording.zip" recording.json -d "$RUNNER_TEMP"; then
+            echo "RECORDING=$RUNNER_TEMP/recording.json" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No recording of the behaviour scenarios to look the change up in"
+          fi
+
       - name: Report the scenarios this change needs
         env:
           # A pull request is checked out merged into its base, HEAD^1.
           BASE: ${{ github.event.merge_group.base_sha || (github.event_name == 'pull_request' && 'HEAD^1') || 'origin/main' }}
-          TITLE: ${{ github.event.pull_request.title || github.event.merge_group.head_commit.message }}
         run: |
-          go run ./hack/behaviour-select -base "$BASE" -title "$TITLE" -o "$RUNNER_TEMP/picks.json" > "$RUNNER_TEMP/selection.md" ||
+          go run ./hack/behaviour-select -base "$BASE" -recording "${RECORDING:-}" -o "$RUNNER_TEMP/selection.json" > "$RUNNER_TEMP/selection.md" ||
             { echo "::warning::No behaviour selection for this change"; exit 0; }
           tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/selection.md"
+
+      - name: Upload the selection
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-selection
+          path: ${{ runner.temp }}/selection.json
+          if-no-files-found: ignore
 
   # The one check to require: green only when every shard and playback passed.
   behaviour-github-emulator-result:

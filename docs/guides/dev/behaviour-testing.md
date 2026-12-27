@@ -169,7 +169,6 @@ pkg/behaviourtest/   # RunSuite public entry (build tag: behaviour);
   suite/             # InitScenario (tags, hooks, step registration)
   failclass/         # Failure classification: infrastructure vs scenario
   retryselect/       # Feature paths for an infra retry: the failed scenarios
-  changeselect/      # Feature paths a change can affect (shadow mode)
 ```
 
 In-repo live-test infrastructure (not a public API):
@@ -1149,86 +1148,51 @@ uncovered time would exceed the budget, or is skipped if none is left. A
 wait cut short keeps the time it reserved. A scenario whose context is
 already cancelled skips the wait and uses none of the time.
 
-### Scenario selection by change (shadow mode)
+### Scenario selection by change (report only)
 
-The suite can report which scenarios a change can affect. Today it only
-reports: every scenario still runs. The reports show how much a run could
-skip, and whether a failure ever falls outside the selection, before any
-scenario is skipped.
+`hack/behaviour-select` says which scenarios a change needs. Today that is only
+a report: every scenario still runs. It lets us compare the answer with the
+scenarios that really fail before anything is skipped.
 
-`e2e/behaviour/selection.txt` holds the rules. A change rule is one line:
+Three things answer, in this order:
 
-```
-<path regexp> [@environment,...] <effect>
-```
+1. **Rules.** `e2e/behaviour/selection.txt` covers the certain cases, one per
+   line: `<path regexp> <effect>`. The effect is `none`, `all`, or feature paths
+   relative to `e2e/behaviour`, which can use the regexp's capture groups. The
+   first rule that matches a file decides for it.
+2. **The recording.** For Go code no rule covers, it looks up which scenarios
+   ran the changed lines. A change outside a function, such as a constant,
+   needs the scenarios that run the package.
+3. **Everything.** Any other file selects every scenario, such as a workflow,
+   a script or a Go package that is not in the fullsend binary. So does a
+   missing recording, and code newer than the recording.
 
-- The regexp matches changed paths, relative to the repository root.
-- `@dev,stage` limits a rule to those `ENVIRONMENT` values. Without it the
-  rule applies everywhere.
-- The effect is `none` (a change there cannot affect the suite), `all`, or
-  one or more feature paths relative to `e2e/behaviour`. A feature path can
-  use the regexp's capture groups, such as `$1`.
+Whenever the recording answers, two groups are added: the scenarios on the
+`basic` line of `selection.txt`, and every scenario without a recording, such
+as those that only run on real GitHub.
 
-The first rule that matches a changed file decides for that file. The
-selection fails open: a file that no rule matches selects every scenario, and
-so do an empty change list and a rule that names a feature path that does not
-exist. Add a rule only when its answer is certain. `TestSelectionRules` in
-`e2e/behaviour/selection_test.go` pins what the rules answer.
+Code that at least three quarters of the recorded scenarios run is shared, such
+as setup and dispatch. The scenarios that a change needs only because of shared
+code are listed apart and not counted. This is the least certain part: a bug in
+shared code can break one scenario only.
 
-Set `BEHAVIOUR_CHANGED_FILES` to a file that lists the changed paths, one per
-line. The suite (`pkg/behaviourtest/changeselect`) then logs a
-`[change-select] shadow:` line and, when `BEHAVIOUR_ARTIFACT_DIR` is set,
-writes `change-selection.json` there:
+`behaviour-recording.yml` makes the recording each night on `main`. It runs
+every scenario of the emulator run alone on a VM, with `GOFLAGS=-cover`, so each
+fullsend process writes the lines it ran to `GOCOVERDIR`. A scenario that fails
+there is left out, and so is always selected. The recording cannot see:
 
-```json
-{
-  "mode": "shadow",
-  "environment": "dev",
-  "changed_files": 3,
-  "all": false,
-  "paths": ["features/triage/triage.feature"],
-  "picked": false
-}
-```
+- code that is not Go, or that runs in another program such as the mint
+- a process that is killed before it writes its counts
+- what a scenario runs only on real GitHub
 
-`all` is true when the change selects every scenario, and `reason` then names
-the file that decided it. Otherwise `paths` lists the run's feature paths the
-change can affect; an empty list means none. A missing change list, or a
-change list or rules file that cannot be read, skips the report and never
-fails the run. An infra retry does not report.
-
-#### Picks
-
-No rule can say which scenarios a change to shared code needs. For those
-changes, `hack/behaviour-select` compares the change with the text of every
-scenario and saves the ones it picks:
+The `behaviour selection (report only)` job of `behaviour-github-emulator.yml`
+looks each pull request and merge group up in the newest recording. The answer
+is in the job summary and in the `behaviour-selection` artifact. To run it
+yourself, download the `behaviour-recording` artifact and unpack it:
 
 ```bash
-go run ./hack/behaviour-select -base origin/main -title "fix: the PR title" -o picks.json
+go run ./hack/behaviour-select -base origin/main -recording recording.json
 ```
-
-It picks the five scenarios that share the most telling words with the change.
-That needs no model and no credentials. `-model <name>` also asks a model,
-which can only add scenarios: through the `claude` CLI with no tools, or
-through any command that reads a prompt on stdin (`-model-command`). If the
-model fails or gives no usable answer, the command fails and writes no file.
-
-The command also applies the rules of the checked-out `selection.txt` and
-prints the scenarios the change needs, with the reason for each. The
-`behaviour selection (report only)` job of `behaviour-github-emulator.yml` puts
-that report in its job summary on every pull request and merge group, by words
-alone. The job is not a required check, and every scenario still runs.
-
-Set `BEHAVIOUR_PICKS` to the saved file. When no rule matches a changed file,
-the selection is then the picks, the scenarios other rules selected, and those
-on the `basic` line of `selection.txt`; `picked` is true in the report. Run the
-command once per commit and give every environment the same file. Without a
-usable file, or when a pick no longer points at a scenario, the change selects
-every scenario. So does a change to the suite itself, picks or not.
-
-In CI the live `behaviour` job passes the change list on `merge_group` and
-`/ok-to-test <sha> live` runs. A push to `main` and the emulator's suite jobs do
-not pass a change list yet.
 
 ### Repo allocation via the shared slot driver
 
