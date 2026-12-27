@@ -171,6 +171,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      actions: read # to download the behaviour recording
     outputs:
       # Read by e2e-ok-to-test.yml to complete the behaviour-live check run on the PR head.
       result: ${{ steps.result.outputs.result }}
@@ -251,6 +252,17 @@ jobs:
           workload_identity_provider: ${{ secrets.E2E_GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.E2E_GCP_SERVICE_ACCOUNT }}
 
+      # Off unless a maintainer sets the repository variable. Stage runs every
+      # scenario after the merge either way.
+      - name: Select the scenarios this change needs
+        id: select
+        if: >-
+          steps.changes.outputs.relevant != 'false' &&
+          github.event_name == 'merge_group' && vars.BEHAVIOUR_SELECTION == 'merge-queue'
+        uses: ./.github/actions/behaviour-select
+        with:
+          base: ${{ github.event.merge_group.base_sha }}
+
       - name: Run behaviour tests
         if: steps.changes.outputs.relevant != 'false'
         shell: bash
@@ -261,6 +273,7 @@ jobs:
           BEHAVIOUR_SCM: github
           BEHAVIOUR_CI: githubactions
           BEHAVIOUR_INSTALL_MODE: per-repo
+          BEHAVIOUR_FEATURES: ${{ steps.select.outputs.features }}
           BEHAVIOUR_ARTIFACT_DIR: ${{ runner.temp }}/behaviour-artifacts
           # Refuse the infra retry after a 50m attempt 1, so attempt 2 (up to
           # its own 45m -timeout) still finishes inside timeout-minutes.
@@ -364,6 +377,44 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
         run: echo "result=${JOB_STATUS}" >> "$GITHUB_OUTPUT"
+
+  # Whether hack/behaviour-select would have run the scenarios that failed.
+  # Informational: it only writes the job summary.
+  behaviour-selection-check:
+    needs: behaviour
+    if: >-
+      !cancelled() && needs.behaviour.result == 'failure' &&
+      (github.event_name == 'push' || github.event_name == 'merge_group')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # to download the behaviour recording
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      # Missing when the job died before the suite wrote it.
+      - name: Download the failed run's report
+        id: report
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: behaviour-artifacts-${{ github.run_id }}
+          path: ${{ runner.temp }}/behaviour-artifacts
+
+      - name: Compare the failures with the selection
+        if: steps.report.outcome == 'success'
+        uses: ./.github/actions/behaviour-select
+        with:
+          base: ${{ github.event.merge_group.base_sha || github.event.before }}
+          failures: ${{ runner.temp }}/behaviour-artifacts/failure-class.json
 
   forgejo-behaviour:
     # This check is informational; #9656 owns promotion to a required gate.

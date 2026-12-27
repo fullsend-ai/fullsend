@@ -223,6 +223,40 @@ func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {
 	}
 }
 
+func TestFeaturesAndFailures(t *testing.T) {
+	r, rec := newRepo(t)
+	shared := map[string]string{"internal/app/app.go": strings.Replace(appGo, `"shared"`, `"s"`, 1)}
+	head := r.commit(shared)
+	sel, err := selectScenarios(r.dir, rec.Commit, head, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(strings.Fields(sel.Features)); n != 6 {
+		t.Errorf("shared code runs %d scenarios (%s), want all 6", n, sel.Features)
+	}
+	one := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
+	if sel, err = selectScenarios(r.dir, rec.Commit, one, rec); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(t.TempDir(), "failure-class.json")
+	if err := os.WriteFile(report, []byte(`{"failures":[{"source":"bootstrap"},
+		{"feature":"features/b.feature","scenario":"b"},{"feature":"features/c.feature","scenario":"c","class":"scenario"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	text, err := sel.compare(r.dir, report)
+	if err != nil || !strings.Contains(text, "leaves out: 1 of 2") || !strings.Contains(text, "features/c.feature: c (scenario failure)") {
+		t.Errorf("comparison %q (%v), want c as the one left out", text, err)
+	}
+	head = one
+	docs := r.commit(map[string]string{"docs/a.md": "c\n"})
+	if sel, err = selectScenarios(r.dir, head, docs, rec); err != nil || sel.Features != "features/a.feature:2" {
+		t.Errorf("documentation runs %q (%v), want the basic scenario", sel.Features, err)
+	}
+	if sel, err = selectScenarios(r.dir, head, r.commit(map[string]string{suiteDir + "suite_test.go": "package x\n"}), rec); err != nil || !sel.All || sel.Features != "" {
+		t.Errorf("all %v, features %q (%v), want everything, which is no list", sel.All, sel.Features, err)
+	}
+}
+
 // Code of the suite that no recorded scenario runs may be for live runs only.
 func TestUnrunSuiteCodeSelectsEveryScenario(t *testing.T) {
 	r, rec := newRepo(t)
@@ -261,7 +295,7 @@ func TestRunWithoutRecordingSelectsEveryScenario(t *testing.T) {
 	r, rec := newRepo(t)
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
 	out := filepath.Join(t.TempDir(), "selection.json")
-	if err := run(r.dir, rec.Commit, head, "", "", out); err != nil {
+	if err := run(r.dir, rec.Commit, head, "", "", "", out); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)

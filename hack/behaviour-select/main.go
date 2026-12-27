@@ -9,7 +9,8 @@
 // missing recording. A scenario without a recording is always selected, such
 // as one that only runs on real GitHub.
 //
-// With -record it makes the recording from one directory per scenario.
+// With -record it makes the recording from one directory per scenario. With
+// -failures it compares the selection with a run's failure-class.json.
 package main
 
 import (
@@ -25,6 +26,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 )
 
 const (
@@ -38,8 +41,8 @@ const (
 var suiteUses = regexp.MustCompile(`^(` + suiteCode + `|internal/(config|forge|security)/)`)
 
 // Code that at least this share of the recorded scenarios runs is shared:
-// setup, dispatch and the like. The selection leaves out the scenarios that
-// only run shared code the change touches, and counts them.
+// setup, dispatch and the like. The scenarios a change needs only because of
+// shared code are listed apart, to show what the shared code costs.
 const sharedNum, sharedDen = 3, 4
 
 func (rec recording) shared(by []int) bool {
@@ -59,9 +62,14 @@ type selection struct {
 	Total     int    `json:"total"`
 	Scenarios []pick `json:"scenarios"`
 
-	// SharedOnly are the scenarios left out although they run code the
-	// change touches, because nearly every scenario runs that code.
+	// SharedOnly are the further scenarios that run code the change touches,
+	// but only code that nearly every scenario runs.
 	SharedOnly []pick `json:"shared_only"`
+
+	// Features is the selection for BEHAVIOUR_FEATURES, with the shared ones:
+	// nothing is skipped that runs changed code. Empty runs everything. A
+	// change that needs no scenario still gets the basic ones.
+	Features string `json:"features"`
 }
 
 type pick struct {
@@ -76,10 +84,11 @@ func main() {
 	head := flag.String("head", "HEAD", "commit with the change")
 	from := flag.String("recording", "", "recording `file`; empty selects every scenario unless the rules answer")
 	record := flag.String("record", "", "make a recording from this `directory` instead, one subdirectory per scenario")
+	failures := flag.String("failures", "", "failure-class.json `file` of a full run: also say which of its failed scenarios the selection leaves out")
 	out := flag.String("o", "", "`file` to write the selection or the recording to, as JSON")
 	flag.Parse()
 
-	if err := run(*repo, *base, *head, *from, *record, *out); err != nil {
+	if err := run(*repo, *base, *head, *from, *record, *failures, *out); err != nil {
 		// Quoted: a file name in it can hold a line break, and a line of its own
 		// could pass for a workflow command in a job's log.
 		fmt.Fprintf(os.Stderr, "behaviour-select: %q\n", err)
@@ -87,7 +96,7 @@ func main() {
 	}
 }
 
-func run(repo, base, head, from, record, out string) error {
+func run(repo, base, head, from, record, failures, out string) error {
 	headSHA, err := git(repo, "rev-parse", "--verify", head+"^{commit}")
 	if err != nil {
 		return err
@@ -117,7 +126,45 @@ func run(repo, base, head, from, record, out string) error {
 		return err
 	}
 	fmt.Print(sel.markdown())
+	if failures != "" {
+		text, err := sel.compare(repo, failures)
+		if err != nil {
+			return err
+		}
+		fmt.Print(text)
+	}
 	return writeJSON(out, sel)
+}
+
+// compare says which failed scenarios of a run the selection leaves out.
+func (s selection) compare(repo, file string) (string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	var report behaviourfail.Report
+	if err := json.Unmarshal(data, &report); err != nil {
+		return "", fmt.Errorf("%s: %w", file, err)
+	}
+	scenarios, err := readScenarios(repo, s.Head)
+	if err != nil {
+		return "", err
+	}
+	run := strings.Fields(s.Features)
+	failed, missed := 0, []string{}
+	for _, f := range report.Failures {
+		if f.Feature == "" {
+			continue // the suite did not start
+		}
+		failed++
+		in := len(run) == 0 || slices.ContainsFunc(scenarios, func(p pick) bool {
+			return featureFile(p.Path) == f.Feature && p.Name == f.Scenario && slices.Contains(run, p.Path)
+		})
+		if !in {
+			missed = append(missed, fmt.Sprintf("- %s: %s (%s failure)\n", f.Feature, html.EscapeString(f.Scenario), f.Class))
+		}
+	}
+	return fmt.Sprintf("\n### Failed scenarios the selection leaves out: %d of %d\n\n%s", len(missed), failed, strings.Join(missed, "")), nil
 }
 
 func writeJSON(file string, v any) error {
@@ -259,6 +306,19 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			sel.Scenarios = append(sel.Scenarios, pick{s.Path, s.Name, why})
 		}
 	}
+	var run []string
+	for _, name := range rules.basics {
+		for _, s := range named(scenarios, name) {
+			run = append(run, s.Path)
+		}
+	}
+	if picks := slices.Concat(sel.Scenarios, sel.SharedOnly); len(picks) > 0 {
+		run = nil
+		for _, p := range picks {
+			run = append(run, p.Path)
+		}
+	}
+	sel.Features = strings.Join(run, " ")
 	return sel, nil
 }
 
@@ -393,14 +453,13 @@ func readScenarios(repo, ref string) ([]pick, error) {
 }
 
 func (sel selection) markdown() string {
-	const shadow = "This is only a report: every scenario still runs."
 	var b strings.Builder
 	b.WriteString("### Behaviour scenarios this change needs\n\n")
 	if sel.All {
-		fmt.Fprintf(&b, "All %d: %s. %s\n", sel.Total, sel.Reason, shadow)
+		fmt.Fprintf(&b, "All %d: %s.\n", sel.Total, sel.Reason)
 		return b.String()
 	}
-	fmt.Fprintf(&b, "%d of %d. %s\n", len(sel.Scenarios), sel.Total, shadow)
+	fmt.Fprintf(&b, "%d of %d.\n", len(sel.Scenarios)+len(sel.SharedOnly), sel.Total)
 	list := func(picks []pick) {
 		b.WriteString("\n")
 		for _, p := range picks {
@@ -411,7 +470,7 @@ func (sel selection) markdown() string {
 		list(sel.Scenarios)
 	}
 	if n := len(sel.SharedOnly); n > 0 {
-		fmt.Fprintf(&b, "\n<details><summary>%d more only run code that nearly every scenario runs</summary>\n", n)
+		fmt.Fprintf(&b, "\n<details><summary>%d of them only run changed code that nearly every scenario runs</summary>\n", n)
 		list(sel.SharedOnly)
 		b.WriteString("\n</details>\n")
 	}
