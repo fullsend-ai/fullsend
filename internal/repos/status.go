@@ -469,6 +469,9 @@ func checkRepoStatus(ctx context.Context, cfg ResolvedConfig, dcfg DriftConfig, 
 		}
 		// A partial earlier installation can leave vendored assets behind.
 		checkStaleVendoredAssets(ctx, cfg, dcfg, resolver, true, &status)
+		if status.Error == "" {
+			checkCodeOwners(ctx, cfg, &status)
+		}
 		return status
 	}
 	status.Installed = true

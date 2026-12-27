@@ -180,7 +180,7 @@ func mergeCodeOwnersBlock(existing []byte, block, forgeName string) ([]byte, err
 		}
 		after := text[end+len(codeOwnersBlockEnd):]
 		if strings.Contains(after, codeOwnersBlockEnd) {
-			return nil, errors.New("the code owners file has an extra fullsend END marker. Keep one END line and run repos install again")
+			return nil, errors.New("the code owners file has an extra fullsend END marker; keep one END line and run repos install again")
 		}
 		after = strings.TrimPrefix(after, "\n")
 		prefix := text[:begin]

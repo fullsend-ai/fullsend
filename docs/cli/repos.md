@@ -2352,6 +2352,7 @@ conditional warning once when the lookup fails (see
 reported in `warnings` the same way and does not count as drift.
 
 For each GitHub repository that declares `code_owners`, status prints the privileged apply prerequisites (`met` or `not met`) and the ruleset that meets them or each missing prerequisite (see [Code owners and privileged apply](#code-owners-and-privileged-apply)). The JSON output has them in `manifest_protection`. They add no drift and do not change the exit code.
+Before the first install, a repository can show `not installed` alongside `code-owners` drift and an unmet protection requirement.
 
 **JSON output** (`--json`) returns the full `StatusResult` object with per-repo details and aggregate summary counts.
 

@@ -324,6 +324,28 @@ func TestStatus_RepoNotInstalled(t *testing.T) {
 	}
 }
 
+func TestStatus_NotInstalledReportsCodeOwnersAndManifestProtection(t *testing.T) {
+	const repoName = "acme/api"
+	fc := newFakeClientForBatch(repoName)
+	manifest := newConvergeManifest(repoName)
+	manifest.GitHub.Repos[0].CodeOwners = []string{"@alice"}
+
+	result, err := Status(context.Background(), manifest, newTestClientFactory(fc), 1, nil)
+	require.NoError(t, err)
+	require.Len(t, result.Repos, 1)
+	repo := result.Repos[0]
+	require.Empty(t, repo.Error)
+	assert.False(t, repo.Installed)
+	assert.Contains(t, repo.Drifts, Drift{
+		Field:    codeOwnersComponent,
+		Expected: "managed entries in .github/CODEOWNERS",
+		Actual:   "no code owners file",
+	})
+	require.NotNil(t, repo.ManifestProtection)
+	assert.False(t, repo.ManifestProtection.Satisfied)
+	assert.Contains(t, repo.ManifestProtection.Summary, "no active ruleset on main")
+}
+
 func TestStatus_MintURLDrift(t *testing.T) {
 	fc := forge.NewFakeClient()
 	m := newTestManifest()
