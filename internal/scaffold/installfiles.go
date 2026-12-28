@@ -37,6 +37,10 @@ func PerRepoThinCallerPaths() []string {
 	return out
 }
 
+// ReposCallerPath is shared by bootstrap, upgrades, CODEOWNERS and the
+// reusable workflows that verify the caller. It is separate from the agent dispatch shim.
+const ReposCallerPath = ".github/workflows/fullsend-repos.yml"
+
 // ForkPRStubPath is where a GitHub per-repo install puts the fork pull
 // request stub workflow. The stub runs on fork pull request events with no
 // permissions and no secrets; the shim's workflow_run trigger then resolves

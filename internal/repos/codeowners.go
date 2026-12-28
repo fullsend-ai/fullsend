@@ -109,7 +109,12 @@ func managedCodeOwnersPatterns(forgeName string, files []forge.TreeFile, vendore
 	for _, loc := range codeOwnersLocations(forgeName) {
 		set["/"+loc] = true
 	}
-	if forgeName == ForgeGitLab {
+	switch forgeName {
+	case ForgeGitHub:
+		// The caller is rendered separately from the dispatch shim. Name it
+		// even before bootstrap so a later PR adding it requires review.
+		set["/"+scaffold.ReposCallerPath] = true
+	case ForgeGitLab:
 		set["/.gitlab-ci.yml"] = true
 	}
 	// The managed workflow entries cover every shim path the forge
