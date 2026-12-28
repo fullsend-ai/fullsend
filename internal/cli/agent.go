@@ -468,6 +468,11 @@ func upsertAgentPin(agents []config.AgentEntry, name, newSource, newRef string) 
 		}
 		return agents
 	}
+	// A disabled agent is never pinned: mutating its suppression entry, or
+	// appending an enabled one after it, would change its effective state.
+	if config.IsAgentExplicitlyDisabled(agents, name) {
+		return agents
+	}
 	return append(agents, config.AgentEntry{Name: name, Source: newSource, Ref: newRef})
 }
 
@@ -737,6 +742,15 @@ func (e *nothingToPinError) Error() string {
 	return fmt.Sprintf("agent %q is a local path — nothing to update", e.name)
 }
 
+// disabledAgentError reports an agent whose effective state is disabled
+// (its last config entry is enabled: false). It is never re-pinned, and
+// `agent update --all` lists it as skipped rather than failed.
+type disabledAgentError struct{ name string }
+
+func (e *disabledAgentError) Error() string {
+	return fmt.Sprintf("agent %q is disabled in config — enable it before updating", e.name)
+}
+
 // agentUpdateResult is the outcome of re-pinning one agent. OldSHA is
 // empty when the previous URL carried no commit SHA. The ref and integrity
 // fields let the summary report a rewrite that kept the same commit.
@@ -875,7 +889,10 @@ func runAgentUpdateAll(ctx context.Context, requested, fullsendDir string, forge
 			res = plans[i].res
 		}
 		var nothing *nothingToPinError
+		var disabled *disabledAgentError
 		switch {
+		case errors.As(err, &disabled):
+			summary[i] = "skipped (disabled)"
 		case errors.As(err, &nothing):
 			summary[i] = "skipped (nothing to pin)"
 		case err != nil:
@@ -1002,13 +1019,18 @@ func markConflictingHarnesses(plans []*agentUpdatePlan, errs []error) {
 // group are not in the map.
 func applySharedHarnessGroups(plans []*agentUpdatePlan, errs []error) map[int]error {
 	byPath := make(map[string][]int)
+	var paths []string // harness paths in plan order, so groups apply deterministically
 	for i, p := range plans {
 		if p != nil && errs[i] == nil && p.harnessPath != "" {
+			if _, seen := byPath[p.harnessPath]; !seen {
+				paths = append(paths, p.harnessPath)
+			}
 			byPath[p.harnessPath] = append(byPath[p.harnessPath], i)
 		}
 	}
 	out := make(map[int]error)
-	for _, group := range byPath {
+	for _, path := range paths {
+		group := byPath[path]
 		if len(group) < 2 {
 			continue
 		}
@@ -1059,13 +1081,27 @@ func applyHarnessGroup(plans []*agentUpdatePlan, group []int) error {
 		}
 		err := fmt.Errorf("harness %s is shared with other agents and the group was rolled back: %w", first.harnessPath, applyErr)
 		for _, snap := range []fileSnapshot{harnessSnap, configSnap} {
-			if rerr := writeFileAtomic(snap.path, snap.data, snap.mode); rerr != nil {
+			if rerr := snap.restoreIfChanged(); rerr != nil {
 				err = fmt.Errorf("%w (restoring %s also failed: %v)", err, snap.path, rerr)
 			}
 		}
 		return err
 	}
 	return nil
+}
+
+// restoreIfChanged puts the snapshot back when the file no longer matches
+// it. A file the failed apply never wrote is left alone, so its inode is
+// not replaced and a read-only file or directory does not fail the
+// rollback.
+func (s fileSnapshot) restoreIfChanged() error {
+	cur, err := os.ReadFile(s.path)
+	if err == nil {
+		if info, serr := os.Stat(s.path); serr == nil && bytes.Equal(cur, s.data) && info.Mode().Perm() == s.mode {
+			return nil
+		}
+	}
+	return writeFileAtomic(s.path, s.data, s.mode)
 }
 
 // planAgentUpdate resolves one agent's new pin without writing anything.
@@ -1080,6 +1116,9 @@ func planAgentUpdate(ctx context.Context, agentName, requested, absDir string, f
 	agents := cfg.AgentEntries()
 	idx, found := findRegisteredAgent(agents, agentName)
 	if !found {
+		if config.IsAgentExplicitlyDisabled(agents, agentName) {
+			return nil, &disabledAgentError{name: agentName}
+		}
 		return nil, fmt.Errorf("agent %q not found in config", agentName)
 	}
 
@@ -1414,7 +1453,7 @@ func rewriteHarnessBaseURL(path, oldURL, newURL string) error {
 // temp file is chmodded before the rename, so the content is never visible
 // at looser permissions than mode.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".restore-harness-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".restore-*")
 	if err != nil {
 		return err
 	}
@@ -1760,18 +1799,18 @@ func buildRawURL(owner, repo, sha, path string) string {
 	return "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + sha + "/" + path
 }
 
-// findRegisteredAgent returns the entry that registers name: the last
-// enabled entry, so a suppression entry (enabled: false) ahead of the
-// enabled registration is left alone. It falls back to the first entry
-// of that name when none is enabled.
+// findRegisteredAgent returns the entry that registers name under
+// last-writer-wins: the last entry of that name, when it is enabled. An
+// agent whose last entry is enabled: false is effectively disabled, so it
+// is not registered, even when an earlier entry enabled it.
 func findRegisteredAgent(agents []config.AgentEntry, name string) (int, bool) {
 	lower := strings.ToLower(name)
 	for i := len(agents) - 1; i >= 0; i-- {
-		if agents[i].IsEnabled() && strings.ToLower(agents[i].DerivedName()) == lower {
-			return i, true
+		if strings.ToLower(agents[i].DerivedName()) == lower {
+			return i, agents[i].IsEnabled()
 		}
 	}
-	return findAgentByName(agents, name)
+	return -1, false
 }
 
 func findAgentByName(agents []config.AgentEntry, name string) (int, bool) {
