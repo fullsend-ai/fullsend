@@ -282,9 +282,100 @@ func TestOpenAIWIFWorkflowContract_SharedGCPSecrets(t *testing.T) {
 			setOpenAIWIFVariables(fc, "acme/api", openAIWIFVariables...)
 			fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"})
 			live, err := selectedCredentialContractLive(ctx,
-				ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: tc.auth, ForgeConfig: GitHubForgeConfig()}, fc)
+				ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: tc.auth, ForgeConfig: GitHubForgeConfig()}, fc, false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, live, tc.auth)
 		}
 	})
+}
+
+// Shared organization GCP secrets supply no inputs, so nothing but the
+// vertex-wif selection establishes FULLSEND_GCP_REGION: the effective
+// default is written where the variable is missing, and an existing
+// region is kept.
+func TestConverge_SharedVertexSecretsEstablishRegion(t *testing.T) {
+	ctx := context.Background()
+	regionKey := "acme/api/" + forge.VarGCPRegion
+	cfg := withoutInferenceInputs(convergeCfgWithDefaults(newConvergeManifest("acme/api")))
+
+	t.Run("fresh install writes the default region", func(t *testing.T) {
+		fc := newFakeClientForBatch("acme/api")
+		shareGCPSecrets(fc)
+		result, err := Converge(ctx, cfg, newTestClientFactory(fc), (&fakeScaffoldCommit{}).fn(), noopProgress)
+		require.NoError(t, err)
+		require.Empty(t, result.Failed(), "%+v", result.Results)
+		require.Len(t, result.Installed(), 1)
+		assert.Equal(t, config.DefaultPerRepoInferenceRegion, fc.VariableValues[regionKey])
+		assert.Empty(t, fc.CreatedSecrets, "shared secrets are not copied")
+	})
+
+	t.Run("switch from openai-api-key writes the default region", func(t *testing.T) {
+		fc := newFakeClientForBatch("acme/api")
+		markFullyInstalled(fc, "acme", "api")
+		populateScaffoldContent(t, fc, "acme", "api", "v1.0.0", "https://mint.example.com")
+		// The repository ran openai-api-key: no region, no GCP secrets.
+		delete(fc.VariableValues, regionKey)
+		fc.Secrets["acme/api/"+forge.SecretOpenAIAPIKey] = true
+		shareGCPSecrets(fc)
+
+		result, err := Converge(ctx, cfg, newTestClientFactory(fc), (&fakeScaffoldCommit{}).fn(), noopProgress)
+		require.NoError(t, err)
+		require.Empty(t, result.Failed(), "%+v", result.Results)
+		assert.Equal(t, config.DefaultPerRepoInferenceRegion, fc.VariableValues[regionKey])
+		assert.Empty(t, fc.CreatedSecrets, "shared secrets are not copied")
+	})
+
+	t.Run("existing region is preserved", func(t *testing.T) {
+		fc := newFakeClientForBatch("acme/api")
+		markFullyInstalled(fc, "acme", "api")
+		populateScaffoldContent(t, fc, "acme", "api", "v1.0.0", "https://mint.example.com")
+		fc.VariableValues[regionKey] = "europe-west4"
+		shareGCPSecrets(fc)
+
+		result, err := Converge(ctx, cfg, newTestClientFactory(fc), (&fakeScaffoldCommit{}).fn(), noopProgress)
+		require.NoError(t, err)
+		require.Empty(t, result.Failed(), "%+v", result.Results)
+		assert.Equal(t, "europe-west4", fc.VariableValues[regionKey])
+	})
+}
+
+// A supplied or declared Vertex project writes the GCP pair as repository
+// secrets, so obsolete-credential cleanup (including a dry run) must not
+// look up shared organization secrets, which can be forbidden.
+func TestRemoveObsoleteInferenceSecrets_SuppliedVertexProjectSkipsSharedLookup(t *testing.T) {
+	ctx := context.Background()
+	fc := forge.NewFakeClient()
+	populateInstalledRepo(t, fc, "acme", "api", "v1.0.0", "https://mint.example.com", "us-central1")
+	serveOpenAIWIFWorkflows(fc, "v1.0.0", true)
+	for _, path := range openAIWIFReusableWorkflows {
+		fc.FileContentsRef["fullsend-ai/fullsend/"+path+"@v1.0.0"] = reusableWorkflowFixture(true, true)
+	}
+	for _, name := range gcpSecretNames {
+		delete(fc.Secrets, "acme/api/"+name)
+	}
+	setOpenAIWIFVariables(fc, "acme/api", openAIWIFVariables...)
+	fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"})
+	fc.Secrets["acme/api/"+forge.SecretOpenAIAPIKey] = true
+	fc.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	forgeConfig := GitHubForgeConfig()
+	forgeConfig.Client = fc
+	resolved := ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub,
+		InferenceAuth: InferenceAuthVertexWIF + "," + InferenceAuthOpenAIWIF, ForgeConfig: forgeConfig}
+
+	errorActions := func(vertexSupplied bool) []ComponentAction {
+		var failed []ComponentAction
+		for _, a := range removeObsoleteInferenceSecrets(ctx, resolved, vertexSupplied, true, false, nil, noopProgress) {
+			if a.Action == "error" {
+				failed = append(failed, a)
+			}
+		}
+		return failed
+	}
+	assert.NotEmpty(t, errorActions(false), "an unsupplied project consults shared secrets")
+	assert.Empty(t, errorActions(true), "a supplied or declared project never does")
+
+	_, err := selectedCredentialContractLive(ctx, resolved, fc, false)
+	require.ErrorIs(t, err, forge.ErrForbidden)
+	_, err = selectedCredentialContractLive(ctx, resolved, fc, true)
+	require.NoError(t, err)
 }

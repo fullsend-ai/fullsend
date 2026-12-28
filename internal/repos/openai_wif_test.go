@@ -314,14 +314,14 @@ func TestConverge_SwitchToOpenAIWIFKeepsKeyWhileIdentifiersNotLive(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, ids.complete())
 
-	live, err := selectedCredentialContractLive(context.Background(), resolved, fc)
+	live, err := selectedCredentialContractLive(context.Background(), resolved, fc, false)
 	require.NoError(t, err)
 	assert.False(t, live)
 
 	// Once the configuration is merged, the API key may be removed.
 	fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t,
 		config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"})
-	live, err = selectedCredentialContractLive(context.Background(), resolved, fc)
+	live, err = selectedCredentialContractLive(context.Background(), resolved, fc, false)
 	require.NoError(t, err)
 	assert.True(t, live)
 }
@@ -832,12 +832,12 @@ func TestSelectedCredentialContractLive_OpenAIWIFNeedsForwardingWorkflows(t *tes
 	resolved := ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: InferenceAuthOpenAIWIF,
 		ForgeConfig: GitHubForgeConfig()}
 
-	live, err := selectedCredentialContractLive(ctx, resolved, fc)
+	live, err := selectedCredentialContractLive(ctx, resolved, fc, false)
 	require.NoError(t, err)
 	assert.True(t, live, "installed workflows forward the identifiers")
 
 	serveOpenAIWIFWorkflows(fc, "v1.0.0", false)
-	live, err = selectedCredentialContractLive(ctx, resolved, fc)
+	live, err = selectedCredentialContractLive(ctx, resolved, fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "complete identifiers are unusable behind legacy workflows")
 }
@@ -1208,7 +1208,7 @@ func TestConverge_OpenAIWIFLegacyPrioritizeCallerKeepsAPIKey(t *testing.T) {
 	serveOpenAIWIFWorkflows(fc, "v0.9.0", false)
 
 	live, err := selectedCredentialContractLive(context.Background(),
-		ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: InferenceAuthOpenAIWIF, ForgeConfig: GitHubForgeConfig()}, fc)
+		ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: InferenceAuthOpenAIWIF, ForgeConfig: GitHubForgeConfig()}, fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "a legacy caller must keep the credential route unestablished")
 	assert.Empty(t, fc.DeletedSecrets)
@@ -1223,7 +1223,7 @@ func TestConverge_OpenAIWIFRestrictedCallerPermissionsKeepAPIKey(t *testing.T) {
 	fc.FileContents["acme/api/.github/workflows/reusable-prioritize.yml"] = reusableWorkflowFixture(true, false)
 
 	live, err := selectedCredentialContractLive(context.Background(),
-		ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: InferenceAuthOpenAIWIF, ForgeConfig: GitHubForgeConfig()}, fc)
+		ResolvedConfig{Owner: "acme", Repo: "api", Forge: ForgeGitHub, InferenceAuth: InferenceAuthOpenAIWIF, ForgeConfig: GitHubForgeConfig()}, fc, false)
 	require.NoError(t, err)
 	assert.False(t, live, "a caller that denies id-token must keep the credential route unestablished")
 	assert.Empty(t, fc.DeletedSecrets)
