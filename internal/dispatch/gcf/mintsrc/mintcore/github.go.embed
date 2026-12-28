@@ -124,6 +124,14 @@ var canonicalRolePermissions = map[string]map[string]map[string]string{
 		LevelWrite: {"actions": "write", "actions_variables": "read", "contents": "write", "pull_requests": "write", "workflows": "write", "metadata": "read"},
 		LevelRead:  {"actions": "read", "actions_variables": "read", "contents": "read", "pull_requests": "read", "metadata": "read"},
 	},
+	// installer is the infrastructure role of the managed repos.yaml
+	// workflows (ADR 0101). Its levels are bound to specific workflows,
+	// events and the calling repository in installer.go. Workflows has no
+	// read level on GitHub Apps; contents:read reads workflow files.
+	RoleInstaller: {
+		LevelWrite: {"contents": "write", "pull_requests": "write", "workflows": "write", "actions_variables": "write", "secrets": "write", "metadata": "read"},
+		LevelRead:  {"contents": "read", "pull_requests": "read", "actions_variables": "read", "secrets": "read", "metadata": "read"},
+	},
 	"e2e": {
 		LevelWrite: {
 			"actions": "write", "actions_variables": "write", "administration": "write",
