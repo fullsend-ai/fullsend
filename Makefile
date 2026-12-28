@@ -2,7 +2,7 @@
 .PHONY: help bootstrap ensure-hooks lint lint-all check fmt \
        go-build go-test go-fmt go-vet go-tidy generate-compat-matrix \
        lint-md-links script-test test ci-local \
-       behaviour-test playback-test behaviour-test-unit \
+       behaviour-test behaviour-test-halves playback-test behaviour-test-unit \
        wasm-build wasm-stage wasm-stage-traced mint-cf-worker-test
 
 # Let Go automatically download the toolchain version required by go.mod.
@@ -315,6 +315,20 @@ BEHAVIOUR_CAPABILITIES ?= runtime-pi,inference-gateway,inference-gateway-api-key
 # timeout budgeting discussion in docs/guides/dev/behaviour-testing.md.
 behaviour-test:
 	BEHAVIOUR_CAPABILITIES="$(BEHAVIOUR_CAPABILITIES)" ./scripts/run-with-infra-retry.sh go test -tags behaviour -race -v -count=1 -timeout 45m ./e2e/behaviour/
+
+# The behaviour suite as two runs, one after the other. The STAGE org has 12
+# slots, so the whole suite needs about as long as go test's 45m -timeout and
+# its last waits are cut short; each half has its own -timeout and its own
+# infra retry. The halves are folders of about equal length; the second is
+# every folder the first does not name, so a new one is never left out. Both
+# always run, and each keeps its own artifact folder.
+BEHAVIOUR_HALF_1 := features/platform features/runtime features/triage
+BEHAVIOUR_HALF_2 := $(filter-out $(BEHAVIOUR_HALF_1),$(patsubst e2e/behaviour/%,%,$(wildcard e2e/behaviour/features/*)))
+behaviour-test-halves:
+	@status=0; \
+	BEHAVIOUR_FEATURES="$(BEHAVIOUR_HALF_1)" BEHAVIOUR_ARTIFACT_DIR="$${BEHAVIOUR_ARTIFACT_DIR:+$$BEHAVIOUR_ARTIFACT_DIR/half-1}" $(MAKE) behaviour-test || status=1; \
+	BEHAVIOUR_FEATURES="$(BEHAVIOUR_HALF_2)" BEHAVIOUR_ARTIFACT_DIR="$${BEHAVIOUR_ARTIFACT_DIR:+$$BEHAVIOUR_ARTIFACT_DIR/half-2}" $(MAKE) behaviour-test || status=1; \
+	exit $$status
 
 # Dummy-playback behaviour suite (e2e/behaviour/playback_suite_test.go ->
 # behaviourtest.RunPlaybackSuite). Built with -tags playback only, never
