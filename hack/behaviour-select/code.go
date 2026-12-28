@@ -236,6 +236,19 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 			}
 		}
 	}
+	for from := range cur.imports {
+		dir, own := strings.CutPrefix(from, modulePrefix)
+		if _, had := old.imports[from]; had || !own {
+			continue
+		}
+		// A package new to the recorded programs can change them by itself,
+		// when it is initialized.
+		linked := false
+		for f := range rec.Files {
+			linked = linked || path.Dir(f) == dir
+		}
+		missing = missing || !linked
+	}
 	inFunction := func(f function, line int) {
 		i := slices.IndexFunc(then.functions, func(g function) bool { return g.name == f.name })
 		if i < 0 { // newer than the recording

@@ -1167,8 +1167,10 @@ Three things answer, in this order:
    import replaced by another, needs the scenarios that run the package.
 3. **Everything.** Any other file selects every scenario, such as a workflow, a
    script or a Go package that is in neither the suite nor the fullsend binary.
-   So does a missing recording, code newer than the recording, and code in
-   `pkg/behaviourtest` that no recorded scenario runs. The exception is a file
+   So does a change that starts to import such a package from this repository,
+   since Go initializes a package on import. So do a missing recording, code
+   newer than the recording, and code in `pkg/behaviourtest` that no recorded
+   scenario runs. The exception is a file
    for which `e2e.yml` skips the live suite already: it needs nothing. The tool
    reads that filter from `e2e.yml`.
 

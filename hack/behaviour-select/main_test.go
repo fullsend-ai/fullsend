@@ -157,6 +157,8 @@ func TestSelectScenarios(t *testing.T) {
 		{name: "a name imported from elsewhere", change: edit(`import "fmt"`, `import fmt "example.org/fmt"`), want: "a live", shared: "b c d e"},
 		{name: "an import replaced by one whose name is unknown", change: edit(`import "fmt"`, `import "example.org/fmt.v2"`), want: "a live", shared: "b c d e"},
 		{name: "an import replaced by one with another name", change: edit(`import "fmt"`, `import "os"`), want: "a live"},
+		{name: "an import of a package new to the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \""+modulePrefix+"internal/other\""), wantAll: "no answer for internal/app/app.go"},
+		{name: "an import of a package already in the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \""+modulePrefix+"internal/app\""), want: "a live"},
 		{name: "one more import", change: edit(`import "fmt"`, "import \"fmt\"\nimport \"os\""), want: "a live"},
 		{name: "lines moved since the recording", since: edit("// limit", "// More.\n// Lines.\n// limit"),
 			change: map[string]string{"internal/app/app.go": strings.Replace(strings.Replace(appGo, "// limit", "// More.\n// Lines.\n// limit", 1), `"one"`, `"1"`, 1)}, want: "a b live"},
