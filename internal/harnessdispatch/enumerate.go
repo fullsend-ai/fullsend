@@ -229,11 +229,12 @@ func listTriggeredHarnesses(ctx context.Context, configDir string, cfg config.Co
 // instance parse as raw content, as they do for run, lint and lock.
 func newComposeOpts(configDir string, cfg config.ConfigReader, allowlist []string, policy fetch.FetchPolicy) harness.ComposeOpts {
 	return harness.ComposeOpts{
-		WorkspaceRoot: filepath.Dir(configDir),
-		OrgAllowlist:  allowlist,
-		FetchPolicy:   policy,
-		Config:        harness.BuildConfigMap(cfg),
-		GitHubURL:     forge.ConfiguredGitHubURL(),
+		WorkspaceRoot:         filepath.Dir(configDir),
+		OrgAllowlist:          allowlist,
+		FetchPolicy:           policy,
+		Config:                harness.BuildConfigMap(cfg),
+		GitHubURL:             forge.ConfiguredGitHubURL(),
+		SkipUnmatchedOverlays: true,
 	}
 }
 

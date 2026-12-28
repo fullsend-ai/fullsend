@@ -248,12 +248,13 @@ func evalMeasureFetchContext(fullsendDir string, offline bool, printer *ui.Print
 		policy.Offline = true
 	}
 	return harness.ComposeOpts{
-		WorkspaceRoot: abs,
-		FetchPolicy:   policy,
-		AuditLogPath:  filepath.Join(abs, ".fullsend-cache", "fetch-audit.jsonl"),
-		OrgAllowlist:  orgAllowlist,
-		GitToken:      token,
-		GitHubURL:     forge.ConfiguredGitHubURL(),
+		WorkspaceRoot:         abs,
+		FetchPolicy:           policy,
+		AuditLogPath:          filepath.Join(abs, ".fullsend-cache", "fetch-audit.jsonl"),
+		OrgAllowlist:          orgAllowlist,
+		GitToken:              token,
+		GitHubURL:             forge.ConfiguredGitHubURL(),
+		SkipUnmatchedOverlays: true,
 	}, newGitHubLiveClient(token, "")
 }
 

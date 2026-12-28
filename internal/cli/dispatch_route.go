@@ -241,11 +241,12 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 		policy = *o.fetchPolicy
 	}
 	composeOpts := harness.ComposeOpts{
-		WorkspaceRoot: absConfigDir,
-		OrgAllowlist:  allowlist,
-		FetchPolicy:   policy,
-		Config:        harness.BuildConfigMap(cfg),
-		GitHubURL:     forge.ConfiguredGitHubURL(),
+		WorkspaceRoot:         absConfigDir,
+		OrgAllowlist:          allowlist,
+		FetchPolicy:           policy,
+		Config:                harness.BuildConfigMap(cfg),
+		GitHubURL:             forge.ConfiguredGitHubURL(),
+		SkipUnmatchedOverlays: true,
 	}
 	forgeClient := o.forgeClient
 	if forgeClient == nil {
