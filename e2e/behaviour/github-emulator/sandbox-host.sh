@@ -18,7 +18,9 @@ scripts="$ROOT/.github/scripts"
 
 "$scripts/install-podman.sh"
 
-# Same as the action's "Configure rootless Podman" step.
+# Same as the action's "Configure rootless Podman" step, except for
+# configure-podman-dns.sh: sandboxes here need this VM's local resolver for
+# *.ghemu.localhost, so they must not be pointed past it.
 test -f /sys/fs/cgroup/cgroup.controllers || { echo "::error::cgroups v2 required"; exit 1; }
 user="$(whoami)"
 grep -q "^${user}:" /etc/subuid || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
