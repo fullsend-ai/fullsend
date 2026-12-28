@@ -281,7 +281,7 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 		}
 		hunks[i] = parseHunks(diff)
 	}
-	if new, err := rec.changesPackages(repo, base, head, file, texts[1], texts[2]); err != nil || new {
+	if pkgChanged, err := rec.changesPackages(repo, base, head, file, texts[1], texts[2]); err != nil || pkgChanged {
 		return nil, false, err
 	}
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])

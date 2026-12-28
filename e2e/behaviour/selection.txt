@@ -25,8 +25,9 @@
 # A feature file affects its own scenarios.
 ^e2e/behaviour/(features/.+\.feature)$    $1
 
-# How the emulator run is set up. The live suite does not use it, and the
-# emulator run always runs everything.
+# How the emulator run is set up. The emulator run always runs everything.
+# The live run uses only the shard lists: shards_test.go checks them there.
+^e2e/behaviour/github-emulator/[^/]+\.txt$  all
 ^e2e/behaviour/github-emulator/           none
 ^\.github/workflows/behaviour-(github-emulator|recording)\.yml$  none
 
