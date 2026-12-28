@@ -93,15 +93,15 @@ func useFakePreflightGitHubClock(t *testing.T) (*[]time.Duration, *fakePreflight
 	var slept []time.Duration
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := &fakePreflightClock{start: start, now: start}
-	origSleep, origNow := preflightGitHubSleep, preflightGitHubNow
+	origSleep, origNow := preflightGitHubSleep, preflightGitHubNowFn
 	preflightGitHubSleep = func(d time.Duration) {
 		slept = append(slept, d)
 		clock.now = clock.now.Add(d)
 	}
-	preflightGitHubNow = func() time.Time { return clock.now }
+	preflightGitHubNowFn = func() time.Time { return clock.now }
 	t.Cleanup(func() {
 		preflightGitHubSleep = origSleep
-		preflightGitHubNow = origNow
+		preflightGitHubNowFn = origNow
 	})
 	return &slept, clock
 }

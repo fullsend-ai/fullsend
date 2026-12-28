@@ -34,10 +34,11 @@ const (
 	// load the sandbox network can take 7 to 15 seconds to accept
 	// connections after the sandbox starts, and OpenShell can take about 15
 	// seconds to publish the policy DNS mapping for the GitHub host, so
-	// failures right after start are expected and must be waited out. No new
-	// attempt starts once this much time has passed since the first attempt;
-	// an attempt already running may still take up to preflightGitHubTimeout.
-	// See #9612.
+	// failures right after start are expected and must be waited out. The
+	// last wait is shortened to end at this deadline, and one final attempt
+	// runs when the wait window ends (slightly after it if the sleep
+	// overshoots); no attempt starts after that. Any attempt may take up to
+	// preflightGitHubTimeout. See #9612.
 	preflightGitHubWaitTimeout = 60 * time.Second
 
 	// preflightGitHubInitialDelay is the wait after the first retryable
@@ -57,10 +58,11 @@ var errPreflightGitHubDNS = errors.New("GitHub API unreachable from sandbox (DNS
 // failures. Tests replace it to skip real delays and to record the waits.
 var preflightGitHubSleep = time.Sleep
 
-// preflightGitHubNow is the clock used to enforce
-// preflightGitHubWaitTimeout. Tests replace it with a fake clock that
-// advances when preflightGitHubSleep is called.
-var preflightGitHubNow = time.Now
+// preflightGitHubNowFn is the clock used to enforce
+// preflightGitHubWaitTimeout. Override in tests to return a fake clock that
+// advances when preflightGitHubSleep is called or when the test advances it
+// explicitly, for example to simulate slow attempts.
+var preflightGitHubNowFn = time.Now
 
 // preflightGitHubExec runs commands inside the sandbox for the connectivity
 // check. Tests replace it with a fake runner.
@@ -134,7 +136,7 @@ func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, print
 	// GH_TOKEN is set and gh is available — test actual connectivity.
 	// Use /rate_limit as the lightest authenticated endpoint.
 	checkCmd := envLoad + " && " + trustedPath + " gh api /rate_limit --silent 2>&1"
-	start := preflightGitHubNow()
+	start := preflightGitHubNowFn()
 	deadline := start.Add(preflightGitHubWaitTimeout)
 	delay := preflightGitHubInitialDelay
 	var lastErr error
@@ -150,7 +152,7 @@ func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, print
 		if !isRetryablePreflightGitHubFailure(exitCode, err, output) {
 			return nil, lastErr
 		}
-		remaining := deadline.Sub(preflightGitHubNow())
+		remaining := deadline.Sub(preflightGitHubNowFn())
 		if remaining <= 0 {
 			break
 		}
@@ -163,7 +165,7 @@ func checkSandboxGitHubConnectivity(sandboxName string, hooksEnabled bool, print
 		preflightGitHubSleep(wait)
 		delay = min(delay*2, preflightGitHubMaxDelay)
 	}
-	waited := preflightGitHubNow().Sub(start).Round(time.Second)
+	waited := preflightGitHubNowFn().Sub(start).Round(time.Second)
 	return nil, fmt.Errorf(
 		"GitHub API connectivity check failed after %d attempts over %s (wait timeout %s exceeded): %w",
 		attempt, waited, preflightGitHubWaitTimeout, lastErr)
