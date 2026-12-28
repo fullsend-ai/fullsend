@@ -75,6 +75,7 @@ func newInferenceProvisionCmd() *cobra.Command {
 	var forgeName string
 	var gitlabProjectID string
 	var gitlabURL string
+	var qualifiedIdentity bool
 
 	cmd := &cobra.Command{
 		Use:   "provision <org|owner/repo|group/project>",
@@ -87,6 +88,14 @@ Org-scoped mode (e.g. 'fullsend inference provision acme'):
 
 Repo-scoped mode (e.g. 'fullsend inference provision acme/widget'):
   Creates a WIF pool and a dedicated provider scoped to a single repo.
+
+  With --forge-qualified-identity (opt-in), the provider's condition checks
+  both the GitHub OIDC issuer and the exact repository, attribute.repository
+  maps to the forge-qualified identity github.com/<owner>/<repo>, and
+  roles/aiplatform.user is granted on that same identity. Existing
+  configuration is never modified: if the provider or the IAM policy cannot
+  be read, or an existing provider or binding for the repo differs, the
+  command reports it and makes no changes.
 
 GitLab mode (e.g. 'fullsend inference provision acme/team/app --forge gitlab
 --gitlab-project-id 12345'):
@@ -135,6 +144,9 @@ Required IAM roles on the target project:
 				if cmd.Flags().Changed("provider") {
 					return fmt.Errorf("--provider is not supported with --forge gitlab (provider ID is auto-generated from the project path)")
 				}
+				if qualifiedIdentity {
+					return fmt.Errorf("--forge-qualified-identity is only supported with --forge github")
+				}
 				if gitlabProjectID == "" {
 					return fmt.Errorf("--gitlab-project-id is required with --forge gitlab (Settings → General → Project ID)")
 				}
@@ -167,6 +179,20 @@ Required IAM roles on the target project:
 
 			printer := ui.New(cmd.OutOrStdout())
 
+			if qualifiedIdentity {
+				if repo == "" {
+					return fmt.Errorf("--forge-qualified-identity requires a repo-scoped target (owner/repo)")
+				}
+				plan, err := gcf.PlanQualifiedGitHubRepoWIF(repo)
+				if err != nil {
+					return err
+				}
+				if dryRun {
+					return runInferenceProvisionQualifiedDryRun(printer, plan, project, pool)
+				}
+				return runInferenceProvisionQualified(cmd, printer, repo, project, pool, nil, nil)
+			}
+
 			if dryRun {
 				return runInferenceProvisionDryRun(cmd, printer, org, repo, project, pool, provider)
 			}
@@ -182,6 +208,7 @@ Required IAM roles on the target project:
 	cmd.Flags().StringVar(&forgeName, "forge", "github", "forge whose CI identities the provider trusts: github or gitlab")
 	cmd.Flags().StringVar(&gitlabProjectID, "gitlab-project-id", "", "numeric GitLab project ID (required with --forge gitlab)")
 	cmd.Flags().StringVar(&gitlabURL, "gitlab-url", gcf.DefaultGitLabURL, "GitLab instance URL used as the OIDC issuer (--forge gitlab only)")
+	cmd.Flags().BoolVar(&qualifiedIdentity, "forge-qualified-identity", false, "opt in to a github.com/<owner>/<repo> identity with an issuer-checking condition; never modifies existing configuration (GitHub repo-scoped only)")
 
 	return cmd
 }
@@ -245,6 +272,83 @@ func runInferenceProvisionGitLab(cmd *cobra.Command, printer *ui.Printer, gl gcf
 	printer.Blank()
 	printer.StepWarn("IAM policy changes may take up to 7 minutes to propagate")
 	printer.Blank()
+	return nil
+}
+
+func runInferenceProvisionQualifiedDryRun(printer *ui.Printer, plan *gcf.GitHubQualifiedRepoPlan, project, pool string) error {
+	printer.Banner(Version())
+	printer.Blank()
+	printer.Header("Dry run: provision WIF for repo-scoped inference (forge-qualified identity)")
+	printer.Blank()
+	printer.StepInfo(fmt.Sprintf("Repository:   %s", plan.Repo))
+	printer.StepInfo(fmt.Sprintf("Identity:     %s", plan.Identity))
+	printer.StepInfo(fmt.Sprintf("WIF provider: %s (repo-scoped)", plan.ProviderID))
+	printer.StepInfo(fmt.Sprintf("Issuer:       %s", plan.IssuerURI))
+	printer.StepInfo(fmt.Sprintf("Condition:    %s", plan.AttributeCondition))
+	printer.StepInfo(fmt.Sprintf("Mapping:      %s", gcf.FormatAttributeMapping(plan.AttributeMapping)))
+	printer.StepInfo(fmt.Sprintf("Principal:    %s", plan.Principal("<project-number>", pool)))
+	printer.Blank()
+	printer.StepInfo(fmt.Sprintf("GCP project:  %s", project))
+	printer.StepInfo(fmt.Sprintf("WIF pool:     %s", pool))
+	printer.Blank()
+	printer.StepInfo("Would create if missing (existing configuration is never modified):")
+	printer.StepInfo("  - GCP APIs (enabled if missing): " + strings.Join(gcf.RequiredInferenceAPIs, ", "))
+	printer.StepInfo(fmt.Sprintf("  - WIF pool: %s", pool))
+	printer.StepInfo(fmt.Sprintf("  - WIF OIDC provider: %s", plan.ProviderID))
+	printer.StepInfo(fmt.Sprintf("  - IAM binding: roles/aiplatform.user on %s", plan.PrincipalSetSuffix))
+	printer.Blank()
+	return nil
+}
+
+func runInferenceProvisionQualified(cmd *cobra.Command, printer *ui.Printer, repo, project, pool string, client gcf.GCFClient, serviceUsage gcf.ServiceUsageClient) error {
+	printer.Banner(Version())
+	printer.Blank()
+	printer.Header("Provisioning WIF for repo-scoped inference (forge-qualified identity): " + repo)
+	printer.Blank()
+
+	ctx := cmd.Context()
+	gcpClient, serviceUsage := inferenceClients(project, client, serviceUsage)
+	provisioner := gcf.NewProvisioner(gcf.Config{
+		ProjectID:   project,
+		Repo:        repo,
+		WIFPoolName: pool,
+	}, gcpClient)
+
+	apisEnabled := ensureInferenceAPIs(ctx, printer, serviceUsage, project)
+
+	printer.StepStart("Provisioning WIF infrastructure")
+	var result *gcf.QualifiedRepoWIFResult
+	wifProvider, err := provisionWithAPIRetry(ctx, printer, project, apisEnabled, func() (string, error) {
+		r, err := provisioner.ProvisionQualifiedGitHubRepoWIF(ctx)
+		if err != nil {
+			return "", err
+		}
+		result = r
+		return r.WIFProvider, nil
+	})
+	if err != nil {
+		printer.StepFail("WIF provisioning failed")
+		return fmt.Errorf("provisioning WIF for inference: %w", err)
+	}
+	if result.ProviderCreated || result.BindingGranted {
+		printer.StepDone("WIF infrastructure ready")
+	} else {
+		printer.StepDone("WIF provider and IAM binding already match; no changes made")
+	}
+	printer.Blank()
+
+	printer.KeyValue("WIF Provider", wifProvider)
+	printer.KeyValue("IAM Principal", result.Principal)
+	printer.Blank()
+	printer.StepInfo("Pass this value to the GitHub setup command:")
+	printer.StepInfo(fmt.Sprintf("  fullsend github setup %s \\", repo))
+	printer.StepInfo(fmt.Sprintf("    --inference-project=%s \\", project))
+	printer.StepInfo(fmt.Sprintf("    --inference-wif-provider=%s", wifProvider))
+	printer.Blank()
+	if result.BindingGranted {
+		printer.StepWarn("IAM policy changes may take up to 7 minutes to propagate")
+		printer.Blank()
+	}
 	return nil
 }
 

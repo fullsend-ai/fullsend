@@ -1631,33 +1631,15 @@ func (p *Provisioner) provisionRepoWIFProvider(ctx context.Context) (wifProvider
 	if !gcpProjectIDPattern.MatchString(p.cfg.ProjectID) {
 		return "", "", fmt.Errorf("invalid GCP project ID: %q", p.cfg.ProjectID)
 	}
-	if p.cfg.Repo == "" {
-		return "", "", fmt.Errorf("repo is required for per-repo WIF provisioning")
-	}
-
-	parts := strings.SplitN(p.cfg.Repo, "/", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("repo must be in owner/repo format, got %q", p.cfg.Repo)
-	}
-	partsLower := [2]string{strings.ToLower(parts[0]), strings.ToLower(parts[1])}
-	if !mintcore.GitHubOrgPattern.MatchString(partsLower[0]) || strings.Contains(partsLower[0], "--") {
-		return "", "", fmt.Errorf("invalid repo owner %q: must be a valid GitHub org/user name", parts[0])
-	}
-	if !githubRepoSlugPattern.MatchString(partsLower[1]) {
-		return "", "", fmt.Errorf("invalid repo name %q: must contain only alphanumeric, hyphens, dots, or underscores", parts[1])
-	}
-	if partsLower[1] == "." || partsLower[1] == ".." {
-		return "", "", fmt.Errorf("invalid repo name %q: cannot be \".\" or \"..\"", parts[1])
-	}
-	if strings.HasSuffix(partsLower[1], ".git") {
-		return "", "", fmt.Errorf("invalid repo name %q: cannot end with \".git\"", parts[1])
+	providerID, err := repoScopedProviderID(p.cfg.Repo)
+	if err != nil {
+		return "", "", err
 	}
 
 	projectNumber, err = p.gcpAPI.GetProjectNumber(ctx, p.cfg.ProjectID)
 	if err != nil {
 		return "", "", fmt.Errorf("getting project number: %w", err)
 	}
-	providerID := mintcore.BuildRepoProviderID(partsLower[0], partsLower[1])
 	desired := OIDCProviderConfig{
 		IssuerURI:          oidcIssuer,
 		AttributeCondition: fmt.Sprintf("assertion.repository == '%s'", p.cfg.Repo),
@@ -1688,6 +1670,34 @@ func (p *Provisioner) provisionRepoWIFProvider(ctx context.Context) (wifProvider
 	}
 
 	return wifProvider, projectNumber, nil
+}
+
+// repoScopedProviderID validates a GitHub owner/repo slug and returns its
+// dedicated per-repo WIF provider ID. The accepted character set excludes
+// quotes, so a valid repo is safe to embed in a CEL string literal.
+func repoScopedProviderID(repo string) (string, error) {
+	if repo == "" {
+		return "", fmt.Errorf("repo is required for per-repo WIF provisioning")
+	}
+
+	parts := strings.SplitN(repo, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", fmt.Errorf("repo must be in owner/repo format, got %q", repo)
+	}
+	partsLower := [2]string{strings.ToLower(parts[0]), strings.ToLower(parts[1])}
+	if !mintcore.GitHubOrgPattern.MatchString(partsLower[0]) || strings.Contains(partsLower[0], "--") {
+		return "", fmt.Errorf("invalid repo owner %q: must be a valid GitHub org/user name", parts[0])
+	}
+	if !githubRepoSlugPattern.MatchString(partsLower[1]) {
+		return "", fmt.Errorf("invalid repo name %q: must contain only alphanumeric, hyphens, dots, or underscores", parts[1])
+	}
+	if partsLower[1] == "." || partsLower[1] == ".." {
+		return "", fmt.Errorf("invalid repo name %q: cannot be \".\" or \"..\"", parts[1])
+	}
+	if strings.HasSuffix(partsLower[1], ".git") {
+		return "", fmt.Errorf("invalid repo name %q: cannot end with \".git\"", parts[1])
+	}
+	return mintcore.BuildRepoProviderID(partsLower[0], partsLower[1]), nil
 }
 
 // repoProviderMatches reports whether an existing per-repo provider already

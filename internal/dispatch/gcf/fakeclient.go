@@ -61,6 +61,9 @@ type fakeGCFClient struct {
 
 	// Captured project IAM binding arguments.
 	projectIAMBindings []projectIAMBinding
+
+	// projectIAMRoleBindings is returned by GetProjectIAMRoleBindings.
+	projectIAMRoleBindings []ProjectIAMRoleBinding
 }
 
 type projectIAMBinding struct {
@@ -177,6 +180,12 @@ func (f *fakeGCFClient) ReplaceSecretIAMBinding(_ context.Context, _, _, _ strin
 func (f *fakeGCFClient) SetProjectIAMBinding(_ context.Context, projectID, member, role string) error {
 	f.projectIAMBindings = append(f.projectIAMBindings, projectIAMBinding{projectID, member, role})
 	return f.record("SetProjectIAMBinding")
+}
+func (f *fakeGCFClient) GetProjectIAMRoleBindings(_ context.Context, _, _ string) ([]ProjectIAMRoleBinding, error) {
+	if err := f.record("GetProjectIAMRoleBindings"); err != nil {
+		return nil, err
+	}
+	return f.projectIAMRoleBindings, nil
 }
 func (f *fakeGCFClient) SetCloudRunInvoker(_ context.Context, _, _, _ string) error {
 	return f.record("SetCloudRunInvoker")
@@ -330,6 +339,12 @@ func WithFakeErrors(errs map[string]error) FakeGCFOption {
 
 func WithFakeWIFProvider(p *WIFProviderInfo) FakeGCFOption {
 	return func(f *fakeGCFClient) { f.wifProvider = p }
+}
+
+// WithFakeProjectIAMRoleBindings sets the bindings GetProjectIAMRoleBindings
+// returns.
+func WithFakeProjectIAMRoleBindings(bindings []ProjectIAMRoleBinding) FakeGCFOption {
+	return func(f *fakeGCFClient) { f.projectIAMRoleBindings = bindings }
 }
 
 // LastWIFProviderCondition returns the AttributeCondition passed to the most

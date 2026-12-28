@@ -86,6 +86,14 @@ type WIFProviderInfo struct {
 	Disabled bool
 }
 
+// ProjectIAMRoleBinding is one binding for a role in a project IAM policy.
+type ProjectIAMRoleBinding struct {
+	Members []string
+	// Condition is the binding's IAM condition expression; empty for an
+	// unconditional binding.
+	Condition string
+}
+
 // WIFProviderStateActive is the State of a provider that is not soft-deleted.
 const WIFProviderStateActive = "ACTIVE"
 
@@ -188,6 +196,10 @@ type GCFClient interface {
 	// project. This is intentionally additive (unlike ReplaceSecretIAMBinding)
 	// because project-level roles may have multiple legitimate members.
 	SetProjectIAMBinding(ctx context.Context, projectID, member, role string) error
+	// GetProjectIAMRoleBindings reads a project's IAM policy (version 3,
+	// so conditional bindings keep their conditions) and returns every
+	// binding for role. Read-only.
+	GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) ([]ProjectIAMRoleBinding, error)
 
 	// Cloud Run IAM (for function invoker policy)
 	SetCloudRunInvoker(ctx context.Context, projectID, region, serviceName string) error
@@ -1000,6 +1012,51 @@ func (c *LiveGCFClient) SetProjectIAMBinding(ctx context.Context, projectID, mem
 		}
 	}
 	return fmt.Errorf("project IAM policy update failed after %d retries", maxRetries)
+}
+
+// GetProjectIAMRoleBindings reads a project's IAM policy and returns the
+// bindings for role. It requests policy version 3: with version 1,
+// conditional bindings come back under a "<role>_withcond_<hash>" role
+// with their condition stripped.
+func (c *LiveGCFClient) GetProjectIAMRoleBindings(ctx context.Context, projectID, role string) ([]ProjectIAMRoleBinding, error) {
+	getURL := fmt.Sprintf("https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy",
+		url.PathEscape(projectID))
+	resp, err := c.Client.DoRequest(ctx, http.MethodPost, getURL, `{"options":{"requestedPolicyVersion":3}}`)
+	if err != nil {
+		return nil, fmt.Errorf("getting IAM policy: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, fmt.Errorf("getting IAM policy returned %d: %s", resp.StatusCode, gcp.ExtractErrorMessage(body))
+	}
+
+	var policy struct {
+		Bindings []struct {
+			Role      string   `json:"role"`
+			Members   []string `json:"members"`
+			Condition *struct {
+				Expression string `json:"expression"`
+			} `json:"condition"`
+		} `json:"bindings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&policy); err != nil {
+		return nil, fmt.Errorf("decoding IAM policy: %w", err)
+	}
+
+	var out []ProjectIAMRoleBinding
+	for _, b := range policy.Bindings {
+		if b.Role != role {
+			continue
+		}
+		binding := ProjectIAMRoleBinding{Members: b.Members}
+		if b.Condition != nil {
+			binding.Condition = b.Condition.Expression
+		}
+		out = append(out, binding)
+	}
+	return out, nil
 }
 
 // trySetIAMBinding performs a single read-modify-write IAM policy update.

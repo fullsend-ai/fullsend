@@ -877,6 +877,58 @@ func TestIAMRetryDelay(t *testing.T) {
 	})
 }
 
+// --- GetProjectIAMRoleBindings ---
+
+func TestLiveGCFClient_GetProjectIAMRoleBindings(t *testing.T) {
+	t.Run("requests v3 policy and filters by role", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Contains(t, r.URL.Path, "/v1/projects/my-project:getIamPolicy")
+			body, _ := io.ReadAll(r.Body)
+			assert.JSONEq(t, `{"options":{"requestedPolicyVersion":3}}`, string(body))
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{"version":3,"bindings":[
+				{"role":"roles/viewer","members":["user:a@example.com"]},
+				{"role":"roles/aiplatform.user","members":["principalSet://one"]},
+				{"role":"roles/aiplatform.user","members":["principalSet://two"],"condition":{"title":"t","expression":"request.time < timestamp('2030-01-01T00:00:00Z')"}}
+			]}`)
+		}))
+		defer srv.Close()
+
+		got, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.NoError(t, err)
+		assert.Equal(t, []ProjectIAMRoleBinding{
+			{Members: []string{"principalSet://one"}},
+			{Members: []string{"principalSet://two"}, Condition: "request.time < timestamp('2030-01-01T00:00:00Z')"},
+		}, got)
+	})
+
+	t.Run("error status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprintln(w, `{"error":{"message":"denied"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "403")
+		assert.Contains(t, err.Error(), "denied")
+	})
+
+	t.Run("malformed policy", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintln(w, `{not json`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).GetProjectIAMRoleBindings(context.Background(), "my-project", "roles/aiplatform.user")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decoding IAM policy")
+	})
+}
+
 // --- SetProjectIAMBinding ---
 
 func TestLiveGCFClient_SetProjectIAMBinding(t *testing.T) {

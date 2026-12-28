@@ -124,6 +124,12 @@ for, and `<gcp-project>` is your GCP project name. The output resembles:
 
 The important piece of information is the `WIF Provider` which you need to pass to the next step.
 
+If your WIF pool is shared with other forges or your onboarding checks require a forge-qualified
+identity, add `--forge-qualified-identity`. The provider then checks the GitHub OIDC issuer and maps
+the repository to `github.com/<org>/<repo>`, and the IAM binding targets that identity. This mode
+reports, rather than changes, any existing provider or binding that differs. See
+[`inference provision`](../../cli/inference.md#inference-provision).
+
 ## Inference gateway
 
 An inference gateway is an OpenAI/Anthropic-compatible endpoint that holds the upstream provider

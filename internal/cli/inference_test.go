@@ -1206,3 +1206,143 @@ func TestInferenceProvisionCmd_DryRunListsAPIs(t *testing.T) {
 		assert.Contains(t, buf.String(), "GCP APIs (enabled if missing): iam.googleapis.com, cloudresourcemanager.googleapis.com, aiplatform.googleapis.com")
 	}
 }
+
+// --- inference provision --forge-qualified-identity ---
+
+func TestInferenceProvisionCmd_QualifiedIdentityDryRun(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"inference", "provision", "acme/widget",
+		"--forge-qualified-identity",
+		"--project", "my-project",
+		"--dry-run"})
+	require.NoError(t, cmd.Execute())
+
+	out := buf.String()
+	assert.Contains(t, out, "forge-qualified identity")
+	assert.Contains(t, out, "gh-acme-widget")
+	assert.Contains(t, out, "assertion.iss == 'https://token.actions.githubusercontent.com' && assertion.repository == 'acme/widget'")
+	assert.Contains(t, out, "attribute.repository='github.com/' + assertion.repository")
+	assert.Contains(t, out, "principalSet://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/fullsend-inference/attribute.repository/github.com/acme/widget")
+	assert.Contains(t, out, "existing configuration is never modified")
+}
+
+func TestInferenceProvisionCmd_DryRunRepoWithoutOptInUnchanged(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetOut(&buf)
+	cmd.SetArgs([]string{"inference", "provision", "acme/widget",
+		"--project", "my-project",
+		"--dry-run"})
+	require.NoError(t, cmd.Execute())
+
+	out := buf.String()
+	assert.Contains(t, out, "assertion.repository == 'acme/widget'")
+	assert.NotContains(t, out, "github.com/acme/widget")
+	assert.NotContains(t, out, "assertion.iss")
+}
+
+func TestInferenceProvisionCmd_QualifiedIdentityValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "org target",
+			args:    []string{"acme", "--forge-qualified-identity"},
+			wantErr: "requires a repo-scoped target",
+		},
+		{
+			name:    "gitlab forge",
+			args:    []string{"acme/app", "--forge", "gitlab", "--gitlab-project-id", "1", "--forge-qualified-identity"},
+			wantErr: "only supported with --forge github",
+		},
+		{
+			name:    "invalid repo",
+			args:    []string{"acme/widget.git", "--forge-qualified-identity"},
+			wantErr: "cannot end with",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newRootCmd()
+			args := append([]string{"inference", "provision"}, tc.args...)
+			args = append(args, "--project", "my-project", "--dry-run")
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestRunInferenceProvisionQualified(t *testing.T) {
+	const principal = "principalSet://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/fullsend-inference/attribute.repository/github.com/acme/widget"
+
+	t.Run("creates provider and binding", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, newFakeServiceUsage())
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, "WIF infrastructure ready")
+		assert.Contains(t, out, "providers/gh-acme-widget")
+		assert.Contains(t, out, principal)
+		assert.Contains(t, out, "fullsend github setup acme/widget")
+		assert.Contains(t, out, "propagate")
+		assert.Equal(t, 1, gcf.ProjectIAMBindingCount(client))
+	})
+
+	t.Run("matching provider and binding makes no changes", func(t *testing.T) {
+		plan, err := gcf.PlanQualifiedGitHubRepoWIF("acme/widget")
+		require.NoError(t, err)
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeWIFProvider(&gcf.WIFProviderInfo{
+				AttributeCondition: plan.AttributeCondition,
+				AttributeMapping:   plan.AttributeMapping,
+				IssuerURI:          plan.IssuerURI,
+				AllowedAudiences: []string{"fullsend-mint",
+					"https://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/fullsend-inference/providers/gh-acme-widget"},
+				State: gcf.WIFProviderStateActive,
+			}),
+			gcf.WithFakeProjectIAMRoleBindings([]gcf.ProjectIAMRoleBinding{{Members: []string{principal}}}),
+		)
+		cmd, buf := newProvisionCmd()
+		err = runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, newFakeServiceUsage())
+		require.NoError(t, err)
+		assert.Contains(t, buf.String(), "no changes made")
+		assert.NotContains(t, buf.String(), "propagate")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+
+	t.Run("mismatch is reported without writes", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(
+			gcf.WithFakeWIFProvider(&gcf.WIFProviderInfo{
+				AttributeCondition: "assertion.repository == 'acme/widget'",
+				IssuerURI:          "https://token.actions.githubusercontent.com",
+				State:              gcf.WIFProviderStateActive,
+			}),
+		)
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, newFakeServiceUsage())
+		require.Error(t, err)
+		var mismatch *gcf.QualifiedIdentityMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Contains(t, err.Error(), "no changes were made")
+		assert.Contains(t, buf.String(), "WIF provisioning failed")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+
+	t.Run("inconclusive read is reported without writes", func(t *testing.T) {
+		client := gcf.NewFakeGCFClient(gcf.WithFakeErrors(map[string]error{
+			"GetProjectIAMRoleBindings": errors.New("permission denied"),
+		}))
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, newFakeServiceUsage())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "permission denied")
+		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+}
