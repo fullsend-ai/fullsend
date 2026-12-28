@@ -138,13 +138,29 @@ source that the installer cannot write, if repositories need both.
   `mint remove-role installer`), the mint honors the repository variables
   again, also the ones that an `installer` token wrote. Removing the role
   leaves the App installed on each repository, so the rule no longer applies
-  anywhere on that mint. The admin must therefore act in this order: first
-  review the existing `FULLSEND_FOREIGN_*` variables of each affected
-  repository, and remove each grant that is not approved, and only then remove
-  the repository from the App installation, uninstall the App, or remove or
-  replace the `installer` role. Reviewing after removal leaves a window in which
-  the mint honors an unapproved grant. `mint remove-role installer` should warn
-  about this and point to the review step.
+  anywhere on that mint. Reviewing the variables alone does not close this
+  window: an `installer`/`write` token that the mint issued earlier stays valid
+  until it expires or is revoked, and it can write a grant variable after the
+  review, also after the role is gone and the mint honors the variable again.
+  The admin must therefore act in this order:
+  1. Stop the mint from issuing new `installer`/`write` tokens for the affected
+     repositories, for example by disabling privileged apply there, while the
+     `installer` role stays configured and the App stays installed. The rule of
+     this ADR then still ignores repo-level grants.
+  2. Make sure that no issued `installer`/`write` token can still write:
+     revoke outstanding tokens, or wait until each token issued before step 1
+     has expired (a GitHub installation token lives at most one hour). Also
+     wait for any apply run that was in progress at step 1 to end.
+  3. Review the existing `FULLSEND_FOREIGN_*` variables of each affected
+     repository and remove each grant that is not approved.
+  4. Only then remove the repository from the App installation, uninstall the
+     App, or remove or replace the `installer` role.
+
+  Skipping step 1 or 2 leaves a window in which a token can write a grant that
+  the mint then honors. Skipping step 3 or doing it after step 4 leaves a window
+  in which the mint honors an unapproved grant. `mint remove-role installer`
+  should warn about this and point to these steps. It does not revoke issued
+  tokens, as it only changes the mint configuration.
 - A repository that receives `installer` tokens from a different mint is not
   covered by the check of this mint.
 - Each repo-level grant that the mint is about to honor adds one installation
