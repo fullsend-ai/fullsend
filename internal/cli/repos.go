@@ -763,6 +763,13 @@ func runReposInstall(ctx context.Context, opts *reposInstallConfig) error {
 // runReposInstallWithReport keeps the optional JSON recorder local to this
 // run. Text-mode callers pass nil and keep the usual progress stream.
 func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer) error {
+	return runReposInstallWithClient(ctx, opts, report, progress, nil)
+}
+
+// Managed apply supplies a repository-scoped client and must not use the
+// runner's ambient GitHub or Google credentials. In particular, a Vertex
+// installation must declare its WIF provider instead of looking it up.
+func runReposInstallWithClient(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer, managed forge.Client) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)
 	}
@@ -787,7 +794,7 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// is lazy: it runs only when a selected Vertex-using repo needs a
 	// derived provider, so OpenAI-only runs never call GCP.
 	var resolveProjectNumber func(ctx context.Context, projectID string) (string, error)
-	if opts.inferenceWIFProvider == "" {
+	if opts.inferenceWIFProvider == "" && managed == nil {
 		resolveProjectNumber = opts.testProjectNumberFn
 		if resolveProjectNumber == nil {
 			resolveProjectNumber = func(ctx context.Context, projectID string) (string, error) {
@@ -817,6 +824,8 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	// The factory creates each forge client lazily, on its first use.
 	var clients repos.ForgeClientFactory
 	switch {
+	case managed != nil:
+		clients = newSingleClientFactory(managed)
 	case opts.testFactory != nil:
 		clients = opts.testFactory
 	case opts.testClient != nil:

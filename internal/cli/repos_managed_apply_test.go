@@ -1,0 +1,351 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/mintclient"
+	"github.com/fullsend-ai/fullsend/internal/repos"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const applyPin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const applyBase = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const applyNewer = "cccccccccccccccccccccccccccccccccccccccc"
+
+// Exercise the real install, including its JSON recorder, local manifest
+// edits and scaffold delivery. Only the mint and remote forge are fakes.
+type applyForge struct {
+	*forge.FakeClient
+	body            string
+	failPR          bool
+	moveAfterCommit bool
+	afterScaffold   func()
+}
+
+func (f *applyForge) CreateChangeProposal(ctx context.Context, owner, repo, title, body, head, base string) (*forge.ChangeProposal, error) {
+	if strings.HasPrefix(head, "fullsend/repos-writeback-") {
+		f.body = body
+		if f.failPR {
+			return nil, errors.New("private forge diagnostics")
+		}
+	} else if f.afterScaffold != nil {
+		f.afterScaffold()
+	}
+	return f.FakeClient.CreateChangeProposal(ctx, owner, repo, title, body, head, base)
+}
+
+func (f *applyForge) CommitFilesToBranch(ctx context.Context, owner, repo, branch, msg string, files []forge.TreeFile) (bool, error) {
+	if f.moveAfterCommit && strings.HasPrefix(branch, "fullsend/repos-writeback-") {
+		f.BranchRefs["acme/api/main"] = applyNewer
+	}
+	return f.FakeClient.CommitFilesToBranch(ctx, owner, repo, branch, msg, files)
+}
+
+func setupApply(t *testing.T) (ManagedApply, *applyForge, InstallerClient) {
+	t.Helper()
+	old := upstreamRefOverride
+	upstreamRefOverride = applyPin
+	t.Cleanup(func() { upstreamRefOverride = old })
+	t.Setenv("TMPDIR", t.TempDir())
+	a := ManagedApply{
+		Target:       repos.ManagedTarget{Owner: "acme", Repo: "api", Revision: applyPin},
+		RepositoryID: 42, DefaultBranch: "main",
+		Reviewed: []byte(strings.NewReplacer("v1.0.0", applyPin, "vertex-wif", "openai-api-key").Replace(testManifestYAML)),
+	}
+	f := &applyForge{FakeClient: newInstallFakeClient("acme/api")}
+	serveInstallTemplates(f.FakeClient, applyPin)
+	f.Repos[0].ID = a.RepositoryID
+	f.Secrets["acme/api/"+forge.SecretOpenAIAPIKey] = true
+	f.BranchRefs["acme/api/main"] = applyBase
+	f.FileContentsRef["acme/api/repos.yaml@"+applyBase] = a.Reviewed
+	mint := func(_ context.Context, req mintclient.MintRequest) (forge.Client, error) {
+		require.Equal(t, mintclient.MintRequest{Role: "installer", Level: "write", Repos: []string{"api"}}, req)
+		return f, nil
+	}
+	return a, f, mint
+}
+
+func TestManagedApplyInstallAndWriteback(t *testing.T) {
+	a, f, mint := setupApply(t)
+	// With only a repository-level pin, install records the platform
+	// default from the verified build alongside the other generated keys.
+	manifest := strings.Replace(string(a.Reviewed), "  fullsend_ref: "+applyPin+"\n", "", 1)
+	a.Reviewed = []byte(manifest + "      fullsend_ref: " + applyPin + "\n")
+	f.FileContentsRef["acme/api/repos.yaml@"+applyBase] = a.Reviewed
+	// A concurrent push edits an unrelated key while install is running.
+	f.afterScaffold = func() {
+		f.BranchRefs["acme/api/main"] = applyNewer
+		f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = []byte(strings.Replace(string(a.Reviewed), "github:", "github:\n  # concurrent change\n  app_set: none", 1))
+	}
+	result, err := a.Run(t.Context(), mint)
+	require.NoError(t, err)
+	require.Empty(t, result.RecoveryPath)
+	require.Len(t, f.CreatedProposals, 2)
+	require.Equal(t, f.CreatedProposals[0].URL, result.ScaffoldURL)
+	require.Equal(t, f.CreatedProposals[1].URL, result.WritebackURL)
+	require.Contains(t, f.body, result.ScaffoldURL)
+	require.Contains(t, f.body, "github.fullsend_ref")
+	require.Contains(t, f.body, applyPin)
+	require.Contains(t, f.body, ".config.tracker")
+	require.Contains(t, f.body, ".config.trace_context")
+	require.Contains(t, f.body, "from _absent_ to")
+	require.NotContains(t, f.body, "app_set")
+	require.Equal(t, applyNewer, f.CreatedBranchSHAs[len(f.CreatedBranchSHAs)-1].SHA)
+	require.Empty(t, f.CommittedFiles, "no default branch commits")
+	wb := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
+	require.NotEqual(t, a.DefaultBranch, wb.Branch)
+	require.Equal(t, f.CreatedProposals[1].Head, wb.Branch)
+	require.Equal(t, "main", f.CreatedProposals[1].Base)
+	require.Len(t, wb.Files, 1)
+	require.Equal(t, "repos.yaml", wb.Files[0].Path)
+	content := wb.Files[0].Content
+	require.Contains(t, string(content), "# concurrent change")
+	require.Contains(t, string(content), "app_set: none")
+	requireNoTraceSeed(t, f.FakeClient, content)
+	requireNoTraceSeed(t, f.FakeClient, []byte(f.body))
+}
+
+func TestManagedApplyWritebackMergeIsNoOp(t *testing.T) {
+	a, f, _ := setupApply(t)
+	// Exercise the real OIDC and mint client against localhost. The first
+	// request models the current protection gate. Grant only in this mock.
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oidc":
+			assert.Equal(t, "bearer mock-request", r.Header.Get("Authorization"))
+			assert.Equal(t, "fullsend-mint", r.URL.Query().Get("audience"))
+			_, _ = io.WriteString(w, `{"value":"mock-oidc"}`)
+		case "/v1/token":
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.Equal(t, "Bearer mock-oidc", r.Header.Get("Authorization"))
+			var body map[string]any
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			assert.Equal(t, map[string]any{"role": "installer", "level": "write", "repos": []any{"api"}}, body)
+			if requests.Add(1) == 1 {
+				http.Error(w, "write withheld", http.StatusForbidden)
+				return
+			}
+			_, _ = io.WriteString(w, `{"token":"mock-installation"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", server.URL+"/oidc")
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "mock-request")
+	issue := func(ctx context.Context, r mintclient.MintRequest) (forge.Client, error) {
+		r.MintURL = server.URL
+		res, err := mintclient.MintToken(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		require.Equal(t, "mock-installation", res.Token)
+		return f, nil
+	}
+	denied, err := a.Run(t.Context(), issue)
+	require.ErrorContains(t, err, "installer/write was not granted")
+	require.Empty(t, denied)
+	require.Empty(t, f.CreatedProposals)
+	require.Empty(t, f.CreatedSecrets)
+	require.Empty(t, f.Variables)
+	first, err := a.Run(t.Context(), issue)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.WritebackURL)
+	require.NotContains(t, f.body, "mock-installation")
+	// Model a reviewed merge of both proposals. FakeClient already exposes
+	// the committed scaffold content through GetFileContent.
+	a.Reviewed = f.FileContents["acme/api/repos.yaml"]
+	f.BranchRefs["acme/api/main"] = applyNewer
+	f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = a.Reviewed
+	vars, err := f.ListRepoVariables(t.Context(), "acme", "api")
+	require.NoError(t, err)
+	secrets := maps.Clone(f.Secrets)
+	writes := len(f.CreatedSecrets)
+	f.CreatedProposals = nil
+	f.CommittedFilesToBranch = nil
+	second, err := a.Run(t.Context(), issue)
+	require.NoError(t, err)
+	require.Equal(t, int32(3), requests.Load())
+	require.Empty(t, second)
+	require.Empty(t, f.CreatedProposals)
+	require.Empty(t, f.CommittedFilesToBranch)
+	require.Equal(t, a.Reviewed, f.FileContents["acme/api/repos.yaml"])
+	now, err := f.ListRepoVariables(t.Context(), "acme", "api")
+	require.NoError(t, err)
+	require.Equal(t, vars, now)
+	require.Equal(t, secrets, f.Secrets)
+	require.Len(t, f.CreatedSecrets, writes)
+}
+
+func TestManagedApplyVertexWriteback(t *testing.T) {
+	a, f, mint := setupApply(t)
+	const provider = "projects/42/locations/global/workloadIdentityPools/pool/providers/declared"
+	manifest := strings.Replace(testManifestYAML, "v1.0.0", applyPin, 1) + `      config:
+        inference:
+          project: declared-project
+          region: europe-west1
+`
+	a.Reviewed = []byte(manifest)
+	f.FileContentsRef["acme/api/repos.yaml@"+applyBase] = a.Reviewed
+	// With no provider, managed install must not fall back to a runner's
+	// Google credentials to derive the project number.
+	failed, err := a.Run(t.Context(), mint)
+	require.ErrorContains(t, err, "managed install failed")
+	require.FileExists(t, failed.RecoveryPath)
+	require.Empty(t, f.CreatedProposals)
+	require.Empty(t, f.CreatedSecrets)
+
+	a.Reviewed = []byte(manifest + "          wif_provider: " + provider + "\n")
+	f.FileContentsRef["acme/api/repos.yaml@"+applyBase] = a.Reviewed
+	first, err := a.Run(t.Context(), mint)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.WritebackURL)
+	require.NotContains(t, f.body, provider)
+	require.NotContains(t, f.body, "declared-project")
+	a.Reviewed = f.FileContents["acme/api/repos.yaml"]
+	f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = a.Reviewed
+	f.BranchRefs["acme/api/main"] = applyNewer
+	f.CreatedProposals = nil
+	f.CommittedFilesToBranch = nil
+	variables := maps.Clone(f.VariableValues)
+	values := map[string]string{}
+	for _, secret := range f.CreatedSecrets {
+		values[secret.Name] = secret.Value
+	}
+	require.Equal(t, "declared-project", values[forge.SecretGCPProjectID])
+	require.Equal(t, provider, values[forge.SecretGCPWIFProvider])
+	initial := len(f.CreatedSecrets)
+	second, err := a.Run(t.Context(), mint)
+	require.NoError(t, err)
+	require.Empty(t, second)
+	require.Empty(t, f.CreatedProposals)
+	require.Empty(t, f.CommittedFilesToBranch)
+	require.Equal(t, a.Reviewed, f.FileContents["acme/api/repos.yaml"])
+	require.Equal(t, variables, f.VariableValues)
+	for _, secret := range f.CreatedSecrets[initial:] {
+		require.Contains(t, []string{forge.SecretGCPProjectID, forge.SecretGCPWIFProvider}, secret.Name)
+		require.True(t, values[secret.Name] == secret.Value, "the declared value changed")
+	}
+}
+
+func TestManagedApplyUpgrade(t *testing.T) {
+	a, f, mint := setupApply(t)
+	first, err := a.Run(t.Context(), mint)
+	require.NoError(t, err)
+	require.NotEmpty(t, first.WritebackURL)
+
+	// Start from the installed files and the merged generated values. A
+	// reviewed upgrade changes only the pin and the matching CLI build.
+	const upgrade = "dddddddddddddddddddddddddddddddddddddddd"
+	upstreamRefOverride = upgrade
+	a.Target.Revision = upgrade
+	serveInstallTemplates(f.FakeClient, upgrade)
+	a.Reviewed = []byte(strings.Replace(string(f.FileContents["acme/api/repos.yaml"]), applyPin, upgrade, 1))
+	f.BranchRefs["acme/api/main"] = applyNewer
+	f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = a.Reviewed
+	f.CreatedProposals = nil
+	f.CommittedFilesToBranch = nil
+
+	next, err := a.Run(t.Context(), mint)
+	require.NoError(t, err)
+	require.NotEmpty(t, next.ScaffoldURL)
+	require.Empty(t, next.WritebackURL)
+	require.Len(t, f.CreatedProposals, 1)
+	require.Equal(t, f.CreatedProposals[0].URL, next.ScaffoldURL)
+	require.Len(t, f.CommittedFilesToBranch, 1)
+	var pinned bool
+	for _, file := range f.CommittedFilesToBranch[0].Files {
+		require.NotEqual(t, "repos.yaml", file.Path)
+		pinned = pinned || strings.Contains(string(file.Content), upgrade)
+	}
+	require.True(t, pinned)
+}
+
+func TestManagedApplyStopsBeforeInstall(t *testing.T) {
+	for _, scenario := range []string{"denied", "missing client", "stale", "wrong build", "target changed", "unavailable", "fork", "different branch", "invalid manifest"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, f, mint := setupApply(t)
+			called := false
+			switch scenario {
+			case "wrong build":
+				upstreamRefOverride = applyBase
+			case "invalid manifest":
+				a.Reviewed = []byte("version: 1")
+			}
+			result, err := a.Run(t.Context(), func(ctx context.Context, req mintclient.MintRequest) (forge.Client, error) {
+				called = true
+				switch scenario {
+				case "denied":
+					return nil, errors.New("403 private mint diagnostics")
+				case "missing client":
+					return nil, nil
+				case "stale":
+					f.FileContentsRef["acme/api/repos.yaml@"+applyBase] = []byte("new")
+				case "target changed":
+					f.Repos[0].ID++
+				case "fork":
+					f.Repos[0].Fork = true
+				case "different branch":
+					f.Repos[0].DefaultBranch = "new"
+				case "unavailable":
+					f.Errors["GetFileContentAtRef"] = errors.New("failed")
+				}
+				return mint(ctx, req)
+			})
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "private")
+			require.Equal(t, scenario != "wrong build" && scenario != "invalid manifest", called)
+			require.Empty(t, result)
+			require.Empty(t, f.CreatedProposals)
+			require.Empty(t, f.CreatedBranches)
+			require.Empty(t, f.CreatedSecrets)
+			require.Empty(t, f.Variables)
+		})
+	}
+}
+
+func TestManagedApplyRetainsManifestOnFailure(t *testing.T) {
+	for _, scenario := range []string{"create PR", "branch collision", "commit", "moved", "unreadable"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, f, mint := setupApply(t)
+			switch scenario {
+			case "create PR":
+				f.failPR = true
+			case "branch collision":
+				f.afterScaffold = func() { f.Errors["CreateBranchFromSHA"] = forge.ErrAlreadyExists }
+			case "commit":
+				f.afterScaffold = func() { f.Errors["CommitFilesToBranch"] = errors.New("failed") }
+			case "moved":
+				f.moveAfterCommit = true
+			case "unreadable":
+				f.afterScaffold = func() { f.Errors["GetBranchRef"] = errors.New("failed") }
+			}
+			result, err := a.Run(t.Context(), mint)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "private forge diagnostics")
+			require.Len(t, f.CreatedProposals, 1)
+			require.Empty(t, result.WritebackURL)
+			require.NotEmpty(t, result.ScaffoldURL)
+			require.Equal(t, "repos.yaml", filepath.Base(result.RecoveryPath))
+			data, readErr := os.ReadFile(result.RecoveryPath)
+			require.NoError(t, readErr)
+			require.Contains(t, string(data), "trace_context")
+			requireNoTraceSeed(t, f.FakeClient, data)
+			require.Empty(t, f.DeletedBranches)
+		})
+	}
+}
