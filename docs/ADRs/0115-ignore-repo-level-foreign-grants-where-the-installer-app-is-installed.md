@@ -103,7 +103,10 @@ variable that an `installer` token can write never authorizes a token.
   cache that result.
 - The mint checks only its own `installer` App. When the mint has no
   `installer` role configured, it issues no `installer` token, and the rule
-  does not apply.
+  does not apply. This also holds when an admin removes or replaces the
+  `installer` role with `mint remove-role installer` while the App is still
+  installed on a repository: the repo-level grants of that repository then take
+  effect again.
 - Org-level grants (ADR 0060) do not change. They still authorize only
   installation-wide requests, as ADR 0083 decided, and an `installer` token
   cannot write them.
@@ -130,13 +133,18 @@ source that the installer cannot write, if repositories need both.
   the repository already has, so an admin must replace them or keep the App
   off that repository. `repos install` and `fullsend admin foreign` should
   report this.
-- When the `installer` App loses access to a repository, the mint honors the
-  repository variables again, also the ones that an `installer` token wrote.
-  The repository admin must therefore act in this order: first review the
-  existing `FULLSEND_FOREIGN_*` variables of the repository and remove each
-  grant that is not approved, and only then remove the repository from the App
-  installation or uninstall the App. Reviewing after removal leaves a window in
-  which the mint honors an unapproved grant.
+- When the `installer` App loses access to a repository, or an admin removes
+  or replaces the `installer` role in the mint configuration (for example with
+  `mint remove-role installer`), the mint honors the repository variables
+  again, also the ones that an `installer` token wrote. Removing the role
+  leaves the App installed on each repository, so the rule no longer applies
+  anywhere on that mint. The admin must therefore act in this order: first
+  review the existing `FULLSEND_FOREIGN_*` variables of each affected
+  repository, and remove each grant that is not approved, and only then remove
+  the repository from the App installation, uninstall the App, or remove or
+  replace the `installer` role. Reviewing after removal leaves a window in which
+  the mint honors an unapproved grant. `mint remove-role installer` should warn
+  about this and point to the review step.
 - A repository that receives `installer` tokens from a different mint is not
   covered by the check of this mint.
 - Each repo-level grant that the mint is about to honor adds one installation
