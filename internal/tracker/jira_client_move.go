@@ -49,16 +49,18 @@ func (c *JiraClient) MoveIssue(ctx context.Context, sourceProject string, number
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s: %w", issueKey(sourceProject, number), err)
 	}
-	// Jira resolves an issue's earlier keys after it moves, so the requested
-	// key can address an issue that already lives in the destination project.
-	if strings.EqualFold(src.ProjectKey, targetProject) {
-		return nil, fmt.Errorf("source issue %s already lives in project %q (now %s): refusing to move within the same project",
-			issueKey(sourceProject, number), src.ProjectKey, src.Key)
-	}
 	// From here on use the issue's current key, not the requested
 	// (possibly historical) one, so provenance and the result name the
 	// same issue whichever of its keys a retry is called with.
+	requestedKey := issueKey(sourceProject, number)
 	sourceProject, number = jiraCanonicalSource(src, sourceProject, number)
+	// Jira resolves an issue's earlier keys after it moves, so the requested
+	// key can address an issue that already lives in the destination project.
+	// Check the canonical project too, in case the response omits Fields.Project.
+	if strings.EqualFold(src.ProjectKey, targetProject) || strings.EqualFold(sourceProject, targetProject) {
+		return nil, fmt.Errorf("source issue %s already lives in project %q (now %s): refusing to move within the same project",
+			requestedKey, targetProject, src.Key)
+	}
 	raw, err := c.jira.GetIssue(ctx, issueKey(sourceProject, number))
 	if err != nil {
 		return nil, fmt.Errorf("getting source issue %s: %w", issueKey(sourceProject, number), wrapNotFound(err))
@@ -271,6 +273,9 @@ func (c *JiraClient) jiraBodyNamesMoveSource(ctx context.Context, body Body, sou
 	// The footer for the move being resumed is appended last.
 	for i := len(keys) - 1; i >= 0 && lookups < maxJiraMovedFromLookups; i-- {
 		key := keys[i]
+		if strings.EqualFold(key, sourceKey) {
+			return true, nil
+		}
 		if seen[strings.ToUpper(key)] {
 			continue
 		}
@@ -319,12 +324,13 @@ func jiraLeadingKey(s string) (string, bool) {
 	i := 0
 	for i < len(s) {
 		ch := s[i]
-		if ch == '\\' && i+1 < len(s) && s[i+1] == '_' {
+		if ch == '\\' && i+1 < len(s) && s[i+1] == '_' && b.Len() > 0 {
 			b.WriteByte('_')
 			i += 2
 			continue
 		}
-		if !(ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_') {
+		isLetter := ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z'
+		if !(isLetter || b.Len() > 0 && (ch >= '0' && ch <= '9' || ch == '_')) {
 			break
 		}
 		b.WriteByte(ch)

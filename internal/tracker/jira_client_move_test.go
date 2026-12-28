@@ -1135,12 +1135,62 @@ func TestJiraClient_MoveIssue_LegacyFooterLookupError(t *testing.T) {
 	}
 }
 
+func TestJiraClient_MoveIssue_ReusesLowercaseLegacyFooter(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	relocateJiraSource(t, f, "PROJ-42", "CUR-9")
+	seedOpenJiraIssue(t, f, "OPS-1", "Widget is broken",
+		"steps to reproduce\n\n---\n\nMoved from cur-9. Comments on the original were not copied.", "Bug")
+	if err := f.SetEntityProperty(context.Background(), "CUR-9", movePropertyKey, moveMarker{Dest: "OPS-1"}); err != nil {
+		t.Fatal(err)
+	}
+	f.CreateIssueError = errors.New("must not create again")
+
+	got, err := c.MoveIssue(context.Background(), "CUR", 9, "OPS")
+	if err != nil {
+		t.Fatalf("MoveIssue: %v", err)
+	}
+	if got.DestNumber != 1 || len(f.CreatedIssues) != 0 {
+		t.Fatalf("dest = OPS-%d, created = %d; want OPS-1 reused", got.DestNumber, len(f.CreatedIssues))
+	}
+}
+
+func TestJiraBodyNamesMoveSource_NonKeyTextNotResolved(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	// Any GetIssue call fails, so a lookup of non-key text would surface here.
+	f.GetIssueError, f.GetIssueErrorAfter = fmt.Errorf("get issue: %w", forge.ErrForbidden), f.GetIssueReads
+	body := Body("Moved from 2025-12 to 2026-01 and Moved from _BAD-1.")
+
+	named, err := c.jiraBodyNamesMoveSource(context.Background(), body, "CUR-9")
+	if err != nil || named {
+		t.Fatalf("named = %v, err = %v; want false, nil without any lookup", named, err)
+	}
+}
+
+func TestJiraClient_MoveIssue_SourceWithoutProjectFieldInDestinationRefused(t *testing.T) {
+	c, f := newJiraMoveClient(t)
+	issue := f.Issues["PROJ-42"]
+	issue.Key = "OPS-9"
+	issue.Fields.Project = nil
+	f.Issues["OPS-9"] = issue
+
+	_, err := c.MoveIssue(context.Background(), "PROJ", 42, "OPS")
+	if err == nil || !strings.Contains(err.Error(), "refusing to move within the same project") {
+		t.Fatalf("error = %v, want same-project refusal", err)
+	}
+	if len(f.CreatedIssues) != 0 {
+		t.Fatalf("created %d issues, want none", len(f.CreatedIssues))
+	}
+}
+
 func TestJiraBodyMovedFromKeys(t *testing.T) {
 	body := Body("x\n\nMoved from A-1. y\n\nMoved from FOO\\_BAR-42\nMoved from P-12x Moved from -3 Moved from Q- Moved from R-4")
 	got := jiraBodyMovedFromKeys(body)
 	want := []string{"A-1", "FOO_BAR-42", "R-4"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("keys = %v, want %v", got, want)
+	}
+	if got := jiraBodyMovedFromKeys("Moved from 2025-12 to 2026-01 Moved from _BAD-1. Moved from \\_BAD-1."); len(got) != 0 {
+		t.Fatalf("keys = %v, want none for keys without a leading letter", got)
 	}
 	if got := jiraBodyMovedFromKeys("no footer"); len(got) != 0 {
 		t.Fatalf("keys = %v, want none", got)

@@ -763,7 +763,9 @@ Closing the source uses the same Done/Closed/Resolved discovery as
 A recorded Jira destination is reused only while it still lives in the
 `--target` project. If that issue later moved (Jira keeps the old key),
 the command refuses instead of commenting on the relocated issue or
-closing the source against it.
+closing the source against it. For Jira, the JSON output reports the
+canonical (current) `source_project` and `source_number`, even when the
+command was called with an earlier key of the issue.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.
