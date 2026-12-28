@@ -295,6 +295,7 @@ func TestRunAgentSandboxReplacementGlue(t *testing.T) {
 	src := string(b)
 
 	for _, call := range []string{
+		"reportPreflightDNSEvidence(ctx, sandboxName, sandboxReplacements+1, connectErr, printer)",
 		"shouldReplaceSandboxAfterPreflight(connectErr, sandboxReplacements, keepSandbox)",
 		"newRunSandboxReplacement(ctx, sandboxName, allProviderNames, h.Image, h.Policy, readyTimeout,",
 		"replaceRunSandbox(sandboxName, runDir, sandboxReplacements, r, printer)",
@@ -305,6 +306,9 @@ func TestRunAgentSandboxReplacementGlue(t *testing.T) {
 	}
 	assert.Less(t, strings.Index(src, "sandboxReplacements := 0"), strings.Index(src, "\nbootstrapSandbox:\n"),
 		"the counter must be declared before the label, or each jump resets it")
+
+	assert.Less(t, strings.Index(src, "reportPreflightDNSEvidence("), strings.Index(src, "replaceRunSandbox("),
+		"the evidence is read from the failed sandbox, so it must come before the replacement")
 
 	start := strings.Index(src, "\nbootstrapSandbox:\n")
 	end := strings.Index(src, "goto bootstrapSandbox")

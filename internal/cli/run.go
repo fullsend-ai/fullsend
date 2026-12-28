@@ -3198,6 +3198,7 @@ bootstrapSandbox:
 		preflightStart := time.Now()
 		printer.StepStart("Checking GitHub API connectivity from sandbox")
 		result, connectErr := checkSandboxGitHubConnectivity(sandboxName, h.SecurityEnabled(), printer)
+		reportPreflightDNSEvidence(ctx, sandboxName, sandboxReplacements+1, connectErr, printer)
 		if shouldReplaceSandboxAfterPreflight(connectErr, sandboxReplacements, keepSandbox) {
 			// A DNS fault can last as long as the sandbox does. Replace it
 			// and repeat the setup from step 7 (#10474). The credential
