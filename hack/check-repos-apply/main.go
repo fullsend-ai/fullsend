@@ -14,6 +14,8 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/repos"
 )
 
+var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
 func main() {
 	if err := check(os.Getenv("GITHUB_WORKSPACE"), os.Getenv("GITHUB_REPOSITORY"),
 		os.Getenv("GITHUB_SERVER_URL"), os.Getenv("WORKFLOW_SHA")); err != nil {
@@ -25,11 +27,11 @@ func main() {
 func check(workspace, slug, server, sha string) error {
 	owner, repo, ok := strings.Cut(slug, "/")
 	if !filepath.IsAbs(workspace) || !ok || owner == "" || repo == "" || strings.Contains(repo, "/") ||
-		!regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(sha) || strings.Trim(sha, "0") == "" {
+		!commitSHA.MatchString(sha) || strings.Trim(sha, "0") == "" {
 		return fmt.Errorf("expected the Actions workspace, repository and upstream commit")
 	}
 	m, err := repos.LoadManifest(context.Background(), filepath.Join(workspace, "repos.yaml"))
-	if err != nil || m.GitHub == nil || m.ValidateStructure() != nil {
+	if err != nil || m.GitHub == nil || m.Validate() != nil {
 		return fmt.Errorf("expected a valid GitHub repos.yaml")
 	}
 	target := m.GitHub.URL

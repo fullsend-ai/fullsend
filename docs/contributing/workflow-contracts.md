@@ -32,14 +32,18 @@ The managed `.github/workflows/fullsend-repos.yml` caller invokes
 default branch of a non-fork repository qualifies. The job checks the
 caller path and commit, compares the root trees of the push, and reads
 only the new `repos.yaml` blob. It skips a removed or unchanged file.
+Creating the default branch has no base commit to compare, so the job
+skips that push without preparing a token request. Add the first manifest
+in a bootstrap PR against an existing branch.
 
 This first stage handles a single GitHub repository with a `fullsend_ref`
-pinned to the upstream workflow commit. It rejects presets and unresolved
+pinned to the upstream workflow commit. It runs the same manifest validation
+as `repos install`, including `inference.auth`, and rejects presets and unresolved
 refs. It builds the CLI from that commit and checks the current manifest
 again after the build. A later push to other files can leave the run valid.
 
-The job has only `contents: read`. A passing preflight means the request
-can be prepared. No token is requested and nothing is installed. Before
+The job has only `contents: read`. Only a qualifying push reaches request
+preparation. No token is requested and nothing is installed. Before
 enabling writes, verify the caller claims on a real push and rerun
 ([ADR 0184](../ADRs/0184-bind-installer-write-to-the-caller-and-the-manifest-push.md)),
 connect the installer policy, and recheck freshness before the first write.

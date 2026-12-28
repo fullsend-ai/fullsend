@@ -19,10 +19,11 @@ const ref = 'refs/heads/release/Main';
 const repo = {owner: 'acme', repo: 'api'};
 const repository = {id: 5, full_name: 'acme/api', fork: false, default_branch: 'release/Main'};
 const manifest = Buffer.from('version: 1\ngithub:\n  fullsend_ref: ' + pin + '\n  repos:\n    - name: acme/api\n');
-const sha = createHash('sha1').update('blob ' + manifest.length + '\0').update(manifest).digest('hex');
+const blobId = bytes => createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+const sha = blobId(manifest);
 const file = {path: 'repos.yaml', mode: '100644', type: 'blob', sha, size: manifest.length};
 const base = {
-  context: {eventName: 'push', ref, sha: after, repo, payload: {before, after, ref, deleted: false, repository}},
+  context: {eventName: 'push', ref, sha: after, repo, payload: {before, after, ref, created: false, deleted: false, repository}},
   env: {GITHUB_REPOSITORY: 'acme/api', CALLER_REF: 'Acme/API/.github/workflows/fullsend-repos.yml@' + ref,
         CALLER_SHA: after, GITHUB_SERVER_URL: 'https://github.com', WORKFLOW_SHA: pin},
   trees: {[before]: [{...file, sha: 'b'.repeat(40)}], [after]: [file], [later]: [{...file}]},
@@ -33,14 +34,17 @@ function mockGitHub(f) {
   const response = data => ({data});
   return {rest: {
     git: {
-      getCommit: ({commit_sha}) => response({sha: commit_sha, tree: {sha: commit_sha}}),
+      getCommit: ({commit_sha}) => {
+        f.reads.push(commit_sha);
+        return response({sha: commit_sha, tree: {sha: commit_sha}});
+      },
       getTree: ({tree_sha}) => {
         if (!f.trees[tree_sha]) throw new Error('Unavailable commit');
         return response({sha: tree_sha, truncated: !!f.truncated, tree: f.trees[tree_sha]});
       },
       getBlob: ({file_sha}) => {
-        assert.equal(file_sha, sha);
-        return response({sha, encoding: 'base64', content: f.content});
+        assert.equal(file_sha, f.trees[after][0].sha);
+        return response({sha: file_sha, encoding: 'base64', content: f.content});
       }
     },
     repos: {
@@ -87,7 +91,7 @@ async function exercise(f) {
   const core = {warning: () => {}};
   const blob = await run(snapshot)(github, f.context, core, load);
   if (blob === '') return;
-  assert.deepEqual(fs.readFileSync('repos.yaml'), manifest);
+  assert.deepEqual(fs.readFileSync('repos.yaml'), Buffer.from(f.content, 'base64'));
   execFileSync(path.join(tmp, 'check'), {stdio: 'pipe'});
   process.env.MANIFEST_BLOB = blob;
   const request = await run(prepare)(github, f.context, core, load);
@@ -96,10 +100,18 @@ async function exercise(f) {
 
 async function check(name, change, expected) {
   const f = structuredClone(base);
+  f.reads = [];
   change(f);
   process.chdir(fs.mkdtempSync(path.join(tmp, 'run-')));
-  if (expected === 'reject' || expected === 'denied') await assert.rejects(exercise(f), undefined, name);
+  if (expected === 'invalid manifest') {
+    await assert.rejects(exercise(f), err => err.stderr?.toString().includes('expected a valid GitHub repos.yaml'), name);
+    assert.deepEqual(f.reads, [before, after], name);
+  } else if (expected === 'reject' || expected === 'denied') await assert.rejects(exercise(f), undefined, name);
   else await exercise(f);
+  if (expected === 'skip creation') {
+    assert.deepEqual(f.reads, [], name);
+    assert.equal(fs.existsSync('repos.yaml'), false, name);
+  }
   const requested = expected === 'allow' || expected === 'denied';
   assert.equal(fs.existsSync('requests'), requested, name);
   if (requested) {
@@ -115,6 +127,15 @@ async function check(name, change, expected) {
 async function main() {
   await check('reviewed change', () => {}, 'allow');
   await check('first manifest', f => { f.trees[before] = []; }, 'allow');
+  await check('new default branch has no base to compare', f => {
+    f.context.payload.created = true;
+    f.context.payload.before = '0'.repeat(40);
+  }, 'skip creation');
+  await check('invalid inference auth stops before request preparation', f => {
+    const invalid = Buffer.concat([manifest, Buffer.from('  inference:\n    auth: invalid\n')]);
+    Object.assign(f.trees[after][0], {size: invalid.length, sha: blobId(invalid)});
+    f.content = invalid.toString('base64');
+  }, 'invalid manifest');
   await check('rerun after unrelated push', f => { f.head = later; f.env.GITHUB_RUN_ATTEMPT = '2'; }, 'allow');
   await check('mint denial', f => { f.deny = true; }, 'denied');
   await check('unchanged root', f => { f.trees[before] = [file]; }, 'skip');
@@ -134,6 +155,21 @@ async function main() {
     'other caller commit': f => { f.env.CALLER_SHA = before; },
     'wrong after': f => { f.context.payload.after = later; },
     'zero before': f => { f.context.payload.before = '0'.repeat(40); },
+    'zero before without creation flag': f => {
+      delete f.context.payload.created;
+      f.context.payload.before = '0'.repeat(40);
+    },
+    'creation with zero after': f => {
+      f.context.payload.created = true;
+      f.context.payload.before = f.context.payload.after = f.env.CALLER_SHA = f.context.sha = '0'.repeat(40);
+    },
+    'creation with a nonzero before': f => { f.context.payload.created = true; },
+    'creation with malformed before': f => { f.context.payload.created = true; f.context.payload.before = '0'; },
+    'creation with a different caller': f => {
+      f.context.payload.created = true;
+      f.context.payload.before = '0'.repeat(40);
+      f.env.CALLER_SHA = before;
+    },
     'unavailable before': f => { delete f.trees[before]; },
     'truncated tree': f => { f.truncated = true; },
     symlink: f => { f.trees[after][0].mode = '120000'; },

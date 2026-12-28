@@ -1,8 +1,11 @@
 // Run only from the verified upstream checkout. Never load adopter code.
+const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 
+const zeroSHA = '0'.repeat(40);
+
 function isSHA(value) {
-  return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value) && !/^0+$/.test(value);
+  return typeof value === 'string' && /^[a-f0-9]{40}$/.test(value) && value !== zeroSHA;
 }
 
 // Read the root tree, since a push payload or a paginated file comparison
@@ -21,7 +24,7 @@ async function manifestAt(github, repo, sha) {
 }
 
 async function snapshot(github, context, env) {
-  const {before, after, repository, ref, deleted} = context.payload;
+  const {before, after, repository, ref, created, deleted} = context.payload;
   const branch = repository?.default_branch;
   const repo = env.GITHUB_REPOSITORY;
   const caller = env.CALLER_REF || '';
@@ -33,9 +36,17 @@ async function snapshot(github, context, env) {
       (context.repo.owner + '/' + context.repo.repo).toLowerCase() !== repo.toLowerCase() ||
       slug.toLowerCase() !== repo.toLowerCase() ||
       caller !== slug + '/.github/workflows/fullsend-repos.yml@' + ref ||
-      !isSHA(before) || !isSHA(after) || after !== context.sha || env.CALLER_SHA !== after) {
+      !isSHA(after) || after !== context.sha || env.CALLER_SHA !== after) {
     throw new Error('Expected the managed caller at the default-branch push commit.');
   }
+
+  // ADR 0184 requires two commits. Branch creation has no previous tree.
+  // A bootstrap PR on an existing branch can still add the first manifest.
+  if (created === true && before === zeroSHA) {
+    console.log('Skipping apply on branch creation. No base commit to compare.');
+    return '';
+  }
+  if (created === true || !isSHA(before)) throw new Error('Expected a valid push base commit.');
 
   const previous = await manifestAt(github, context.repo, before);
   const file = await manifestAt(github, context.repo, after);
@@ -49,7 +60,7 @@ async function snapshot(github, context, env) {
   }
   const bytes = Buffer.from(blob.content, 'base64');
   // A Git blob ID covers the header and bytes, including any trailing newline.
-  const id = require('node:crypto').createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
+  const id = createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
   if (bytes.length !== file.size || id !== file.sha) throw new Error('Incomplete repos.yaml.');
   fs.writeFileSync('repos.yaml', bytes, {flag: 'wx'});
   return file.sha;

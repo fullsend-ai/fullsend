@@ -18,6 +18,10 @@ func TestCheckApplyManifest(t *testing.T) {
 		name, manifest, wantErr string
 	}{
 		{"pinned", manifest, ""},
+		{"valid auth", manifest + "  inference:\n    auth: vertex-wif\n", ""},
+		{"invalid auth in defaults", manifest + "defaults:\n  inference:\n    auth: sensitive\n", "valid GitHub"},
+		{"invalid auth on GitHub", manifest + "  inference:\n    auth: sensitive\n", "valid GitHub"},
+		{"invalid auth on repository", manifest + "      inference:\n        auth: sensitive\n", "valid GitHub"},
 		{"repo override", strings.Replace(manifest, sha, "main", 1) + "      fullsend_ref: " + sha + "\n", ""},
 		{"wrong override", manifest + "      fullsend_ref: main\n", "pin fullsend_ref"},
 		{"wrong commit", strings.Replace(manifest, sha, strings.Repeat("b", 40), 1), "pin fullsend_ref"},
