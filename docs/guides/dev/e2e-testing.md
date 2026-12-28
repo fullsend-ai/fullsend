@@ -1100,7 +1100,8 @@ the merge.
 
 The live jobs keep the behaviour relevance filter: on a PR with no
 behaviour-relevant change, `behaviour-live` reports success without running
-scenarios.
+scenarios. A change to only unit tests outside `e2e/`, or to only
+`e2e/behaviour/github-emulator/`, is not behaviour-relevant.
 
 ### Blocked runs
 
