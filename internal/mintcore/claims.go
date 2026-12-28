@@ -15,6 +15,11 @@ type Claims struct {
 	Repository      string   `json:"repository"`
 	RepositoryOwner string   `json:"repository_owner"`
 	JobWorkflowRef  string   `json:"job_workflow_ref"`
+	// JobWorkflowSHA, EventName and Ref bind installer levels to a
+	// workflow revision, event and branch (see installer.go).
+	JobWorkflowSHA string `json:"job_workflow_sha"`
+	EventName      string `json:"event_name"`
+	Ref            string `json:"ref"`
 }
 
 // Audience handles the OIDC aud claim which can be a string or array of strings.

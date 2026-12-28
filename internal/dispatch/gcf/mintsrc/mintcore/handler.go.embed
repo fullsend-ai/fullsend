@@ -400,6 +400,18 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	root.setStr("fullsend.mint.target_org", targetOrg)
 	root.setBool("fullsend.mint.cross_org", isTargetForeign)
 
+	// The installer role is limited to the calling repository and to its
+	// trusted workflows and events. Checking it before the repos scope
+	// means foreign grants are never consulted for it (ADR 0101).
+	if req.Role == RoleInstaller {
+		if err := authorizeInstallerRequest(claims, req.Level, isTargetForeign, req.Repos, h.workflowHostRepos); err != nil {
+			log.Printf("installer policy denied: source_repo=%s workflow_ref=%s event=%s level=%s: %v",
+				claims.Repository, claims.JobWorkflowRef, claims.EventName, req.Level, err)
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+
 	authzCtx, authzSpan := startSpan(ctx, "mint.authorize", stageAuthorization)
 	shape, scopeErr := validateReposScope(isTargetForeign, claims.Repository, req.Repos)
 	if scopeErr != nil && !isTargetForeign {
@@ -441,9 +453,15 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	var token, expiresAt string
 	var granted *GrantedScope
 
-	if !isTargetForeign {
+	err = nil
+	if req.Role == RoleInstaller && req.Level == LevelWrite {
+		err = h.checkInstallerWritePrerequisites(ctx, claims, callerOrg, req.Repos[0])
+	}
+	switch {
+	case err != nil:
+	case !isTargetForeign:
 		token, expiresAt, granted, err = h.mintToken(ctx, callerOrg, req.Role, req.Level, req.Repos)
-	} else {
+	default:
 		token, expiresAt, granted, err = h.mintTokenCrossOrg(ctx, claims, targetOrg, req.Role, req.Level, req.Repos)
 	}
 	if err != nil {
