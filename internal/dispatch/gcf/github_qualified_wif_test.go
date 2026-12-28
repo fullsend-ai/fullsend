@@ -87,7 +87,8 @@ func TestProvisionQualifiedGitHubRepoWIF_CreatesProviderAndBinding(t *testing.T)
 	cfg := fake.lastWIFProviderConfig
 	assert.Equal(t, oidcIssuer, cfg.IssuerURI)
 	assert.Equal(t, "assertion.iss == 'https://token.actions.githubusercontent.com' && assertion.repository == 'acme/widget'", cfg.AttributeCondition)
-	assert.Equal(t, cfg.AttributeCondition, cfg.RequiredConditionClause)
+	assert.True(t, cfg.CreateOnly)
+	assert.Empty(t, cfg.RequiredConditionClause)
 	assert.Equal(t, qualifiedGitHubAttributeMapping(), cfg.AttributeMapping)
 	assert.ElementsMatch(t, []string{"fullsend-mint", "https://iam.googleapis.com/" + qualifiedTestProvider}, cfg.AllowedAudiences)
 

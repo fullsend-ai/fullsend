@@ -191,6 +191,101 @@ func TestLiveGCFClient_CreateWIFProvider(t *testing.T) {
 		assert.Equal(t, 2, callCount)
 	})
 
+	t.Run("create-only conflict never writes", func(t *testing.T) {
+		plan, err := PlanQualifiedGitHubRepoWIF("acme/widget")
+		require.NoError(t, err)
+		cfg := plan.providerConfig("123", "pool")
+		// providerJSON renders the provider JSON the live GET returns, with
+		// the matching configuration and a per-case override applied.
+		providerJSON := func(mutate func(m map[string]interface{})) string {
+			m := map[string]interface{}{
+				"state":              "ACTIVE",
+				"attributeCondition": cfg.AttributeCondition,
+				"attributeMapping":   cfg.AttributeMapping,
+				"oidc": map[string]interface{}{
+					"issuerUri":        cfg.IssuerURI,
+					"allowedAudiences": cfg.AllowedAudiences,
+				},
+			}
+			mutate(m)
+			b, err := json.Marshal(m)
+			require.NoError(t, err)
+			return string(b)
+		}
+
+		cases := []struct {
+			name         string
+			mutate       func(m map[string]interface{})
+			wantMismatch string // empty means the provider matches exactly
+		}{
+			{"exact match succeeds without writes", func(map[string]interface{}) {}, ""},
+			{"extra condition restriction", func(m map[string]interface{}) {
+				m["attributeCondition"] = cfg.AttributeCondition + " && assertion.ref == 'refs/heads/main'"
+			}, "attribute condition"},
+			{"empty condition", func(m map[string]interface{}) { m["attributeCondition"] = "" }, "attribute condition"},
+			{"different mapping", func(m map[string]interface{}) {
+				m["attributeMapping"] = defaultGitHubAttributeMapping()
+			}, "attribute mapping"},
+			{"different issuer", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{"issuerUri": "https://other.example.com", "allowedAudiences": cfg.AllowedAudiences}
+			}, "issuer"},
+			{"different audiences", func(m map[string]interface{}) {
+				m["oidc"] = map[string]interface{}{"issuerUri": cfg.IssuerURI, "allowedAudiences": []string{"other"}}
+			}, "allowed audiences"},
+			{"disabled", func(m map[string]interface{}) { m["disabled"] = true }, "disabled"},
+			{"deleted", func(m map[string]interface{}) { m["state"] = "DELETED" }, "state is DELETED"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				callCount := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					callCount++
+					switch callCount {
+					case 1:
+						assert.Equal(t, http.MethodPost, r.Method)
+						w.WriteHeader(http.StatusConflict)
+					case 2:
+						assert.Equal(t, http.MethodGet, r.Method)
+						w.WriteHeader(http.StatusOK)
+						fmt.Fprintln(w, providerJSON(tc.mutate))
+					default:
+						t.Errorf("unexpected %s request %s after create conflict", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}))
+				defer srv.Close()
+
+				err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, cfg)
+				assert.Equal(t, 2, callCount, "expected only the create and the re-read")
+				if tc.wantMismatch == "" {
+					require.NoError(t, err)
+					return
+				}
+				var mismatch *QualifiedIdentityMismatchError
+				require.ErrorAs(t, err, &mismatch)
+				assert.Contains(t, strings.Join(mismatch.Mismatches, "\n"), tc.wantMismatch)
+			})
+		}
+
+		t.Run("provider gone on re-read", func(t *testing.T) {
+			callCount := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				callCount++
+				if callCount == 1 {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			err := newTestClient(srv).CreateWIFProvider(context.Background(), "123", "pool", plan.ProviderID, cfg)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not found on re-read")
+			assert.Equal(t, 2, callCount)
+		})
+	})
+
 	t.Run("already exists updates condition and audiences", func(t *testing.T) {
 		callCount := 0
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

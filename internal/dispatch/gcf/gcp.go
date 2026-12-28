@@ -55,6 +55,14 @@ type OIDCProviderConfig struct {
 	// clause. It closes the check-then-act window of callers that verified
 	// provider ownership before creating.
 	RequiredConditionClause string
+	// CreateOnly makes CreateWIFProvider never modify an existing provider.
+	// On a create conflict it re-reads the provider and succeeds without
+	// writes when the provider matches this config exactly (see
+	// qualifiedProviderMismatches); otherwise it returns a
+	// QualifiedIdentityMismatchError. It never undeletes, updates, or
+	// enables the provider, and takes precedence over
+	// RequiredConditionClause.
+	CreateOnly bool
 }
 
 // defaultGitHubAttributeMapping is the attribute mapping applied to WIF
@@ -421,6 +429,19 @@ func (c *LiveGCFClient) CreateWIFProvider(ctx context.Context, projectNumber, po
 
 	if resp.StatusCode == http.StatusConflict {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if cfg.CreateOnly {
+			existing, err := c.GetWIFProvider(ctx, projectNumber, poolID, providerID)
+			if err != nil {
+				return fmt.Errorf("re-reading WIF provider %s after create conflict: %w", providerID, err)
+			}
+			if existing == nil {
+				return fmt.Errorf("WIF provider %s reported as existing on create but not found on re-read", providerID)
+			}
+			if mismatches := qualifiedProviderMismatches(providerID, existing, cfg); len(mismatches) > 0 {
+				return &QualifiedIdentityMismatchError{Mismatches: mismatches}
+			}
+			return nil
+		}
 		if cfg.RequiredConditionClause != "" {
 			existing, err := c.GetWIFProvider(ctx, projectNumber, poolID, providerID)
 			if err != nil {

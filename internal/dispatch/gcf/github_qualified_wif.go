@@ -84,16 +84,16 @@ func (pl *GitHubQualifiedRepoPlan) legacyPrincipal(projectNumber, pool string) s
 }
 
 // providerConfig returns the OIDC provider configuration for the plan.
-// RequiredConditionClause makes CreateWIFProvider's create-conflict recovery
-// refuse to overwrite a provider created concurrently with another
-// condition.
+// CreateOnly makes CreateWIFProvider's create-conflict handling re-read the
+// provider and never write: a provider created concurrently is accepted only
+// when it matches the plan exactly.
 func (pl *GitHubQualifiedRepoPlan) providerConfig(projectNumber, pool string) OIDCProviderConfig {
 	return OIDCProviderConfig{
-		IssuerURI:               pl.IssuerURI,
-		AttributeCondition:      pl.AttributeCondition,
-		AllowedAudiences:        []string{mintconsts.OIDCAudience, iamAudience(projectNumber, pool, pl.ProviderID)},
-		AttributeMapping:        maps.Clone(pl.AttributeMapping),
-		RequiredConditionClause: pl.AttributeCondition,
+		IssuerURI:          pl.IssuerURI,
+		AttributeCondition: pl.AttributeCondition,
+		AllowedAudiences:   []string{mintconsts.OIDCAudience, iamAudience(projectNumber, pool, pl.ProviderID)},
+		AttributeMapping:   maps.Clone(pl.AttributeMapping),
+		CreateOnly:         true,
 	}
 }
 

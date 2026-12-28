@@ -37,6 +37,7 @@ fullsend
 ├── inference                                # Inference credentials (GCP Vertex, OpenAI)
 │   ├── provision    <org|owner/repo|group/project> # Create WIF pool/provider for Agent Platform
 │   │   ├── --forge <github|gitlab>          #   Forge whose CI identities the provider trusts (default: github)
+│   │   ├── --forge-qualified-identity       #   Opt in to forge-qualified repo identities (GitHub repo scope only)
 │   │   ├── --gitlab-project-id <id>         #   Numeric GitLab project ID (required with --forge gitlab)
 │   │   └── --gitlab-url <url>               #   GitLab instance URL used as OIDC issuer (--forge gitlab only)
 │   ├── deprovision  <org|owner/repo>        # Remove WIF access for org or repo
