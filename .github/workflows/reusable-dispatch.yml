@@ -771,19 +771,24 @@ jobs:
       # The opt-in step picks the agent whose CEL route covers this event
       # (review, retro, triage or prioritize) and looks for that entry; only
       # then do the other cel-* steps install the CLI and let `fullsend
-      # dispatch --route <agent>` decide. Every cel-* step continues on error.
+      # dispatch --route <agent>` decide. Code and fix have no CEL route.
+      # When bash chose one of them, this step still opts in if that entry
+      # sets trigger_modes, and --route only applies those modes (ADR 0110).
+      # Every cel-* step continues on error.
       # For ordinary events, "Finalize stage" keeps the bash stage when a
       # step or config fails; for closed-PR retro, it fails closed and clears
-      # the stage. A trigger that compiles but fails to evaluate on the event
-      # is a CEL decision (skip), not a step failure. Without a candidate
-      # entry "Finalize stage" passes the authorized bash stage through.
+      # the stage. A trigger_modes block that this step could read also fails
+      # closed when the route step does not succeed, so a disabled mode cannot
+      # fall through to bash. A trigger that compiles but fails to evaluate on
+      # the event is a CEL decision (skip), not a step failure. Without a
+      # candidate entry "Finalize stage" passes the authorized bash stage through.
       - name: Detect CEL route opt-in
         id: cel-opt-in
         # A fork or Dependabot PR on pull_request is never routed (see
         # "Determine stage"), by CEL either. A fork PR is routed through the
         # workflow_run event the shim gets once the fork PR stub completes,
         # as the pull_request event "Determine stage" rebuilt from the API.
-        if: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}
+        if: ${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'pull_request_review' || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}
         continue-on-error: true
         shell: bash
         env:
@@ -849,7 +854,11 @@ jobs:
             fits+=" prioritize"
           fi
           agent=""
-          if [[ -n "${BASH_STAGE}" ]]; then
+          # Code and fix are not in fits. Bash already chose the stage;
+          # --route only applies trigger_modes and otherwise leaves it.
+          if [[ "${BASH_STAGE}" == "code" || "${BASH_STAGE}" == "fix" ]]; then
+            agent="${BASH_STAGE}"
+          elif [[ -n "${BASH_STAGE}" ]]; then
             if [[ "${fits} " == *" ${BASH_STAGE} "* ]]; then
               agent="${BASH_STAGE}"
             fi
@@ -874,18 +883,26 @@ jobs:
             agent="review"
           fi
 
-          # A candidate is the agent's entry with an agents[].trigger, the only
-          # opt-in (a harness trigger: never routes a built-in), matched the
-          # way config.AgentEntry.DerivedName names entries: the name, else
-          # the source file name without its last #fragment and extension,
+          # A candidate is the agent's entry with an agents[].trigger, or with
+          # a trigger_modes block (ADR 0110). A harness trigger: never routes
+          # a built-in. Names match config.AgentEntry.DerivedName: the name,
+          # else the source file name without its last #fragment and extension,
           # case-insensitive. `fullsend dispatch --route` makes the decision.
+          # mode_gate is set only when a trigger_modes block is positively
+          # read. A yq failure opts in without it, so Finalize stage does not
+          # fail closed for every repository.
           # shellcheck disable=SC2016
-          query='[.agents[]? | select((tag == "!!map")
-            and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
-            and ((has("name") and ((.name | tostring | downcase) == strenv(AGENT)))
+          name_match='((has("name") and ((.name | tostring | downcase) == strenv(AGENT)))
               or (((has("name") | not) or ((.name | tostring) == "") or ((.name | tostring) == "null"))
                 and has("source")
-                and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$")))))] | length'
+                and (.source | tostring | sub("#[^#]*$"; "") | test("(?i)(^|/)" + strenv(AGENT) + "(\\.[^./]*)?$"))))'
+          query='[.agents[]? | select((tag == "!!map")
+            and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
+            and ('"${name_match}"'))] | length'
+          mode_query='[.agents[]? | select((tag == "!!map")
+            and (.trigger_modes | tag == "!!map")
+            and ((.trigger_modes | has("manual")) or (.trigger_modes | has("human")) or (.trigger_modes | has("bot")))
+            and ('"${name_match}"'))] | length'
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
           # and breaks up ::. Copied verbatim into each CEL route step that
@@ -898,6 +915,7 @@ jobs:
             printf '%s' "${v}"
           }
           opt_in=false
+          mode_gate=false
           if [[ -n "${agent}" && ! "${agent}" =~ ^[a-z][a-z0-9_-]*$ ]]; then
             echo "::error::CEL route: invalid agent name '$(gha_text "${agent}")' in the opt-in gate"
             exit 1
@@ -916,7 +934,15 @@ jobs:
               fi
               if [[ "${count}" != "0" ]]; then
                 opt_in=true
+              fi
+              if ! mode_count=$(AGENT="${agent}" yq "${mode_query}" "${f}" 2>"${yq_err}"); then
+                echo "::warning::Trigger modes: could not read ${f} with yq ($(gha_text "$(head -c 300 "${yq_err}")")); not failing closed"
+                opt_in=true
                 break
+              fi
+              if [[ "${mode_count}" != "0" ]]; then
+                opt_in=true
+                mode_gate=true
               fi
             done
             rm -f "${yq_err}"
@@ -924,6 +950,7 @@ jobs:
           {
             echo "agent=${agent}"
             echo "opt_in=${opt_in}"
+            echo "mode_gate=${mode_gate}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Checkout config for CEL route
@@ -1133,6 +1160,7 @@ jobs:
           CEL_ROUTE_DECISION: ${{ steps.cel-route.outputs.decision }}
           CEL_ROUTE_REASON: ${{ steps.cel-route.outputs.reason }}
           CEL_ROUTE_HARNESS: ${{ steps.cel-route.outputs.harness }}
+          MODE_GATE: ${{ steps.cel-opt-in.outputs.mode_gate }}
         run: |
           set -euo pipefail
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
@@ -1160,15 +1188,28 @@ jobs:
             return 1
           }
 
+          # A trigger_modes block this step could read cannot fall through to
+          # bash when the route command did not succeed. A decision of bash
+          # or skip is a success and is handled below.
+          fail_closed_mode_gate() {
+            if [[ "${MODE_GATE}" == "true" && "${STAGE}" == "${ROUTE_AGENT}" ]]; then
+              STAGE=""
+              TRIGGER_SOURCE=""
+              echo "::error::Trigger mode check failed; skipping $(gha_text "${ROUTE_AGENT}")"
+              return 0
+            fi
+            return 1
+          }
+
           # The cel-* steps did not run (no routable agent for this event,
           # or no candidate entry): pass the bash stage through.
           if [[ "${CEL_OPT_IN_OUTCOME}" == "failure" ]]; then
-            if ! fail_closed_pr_retro_on_cel_error; then
+            if ! fail_closed_pr_retro_on_cel_error && ! fail_closed_mode_gate; then
               echo "::error::CEL route opt-in check failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
             fi
           elif [[ -n "${CEL_CONFIG_OUTCOME}" && "${CEL_CONFIG_OUTCOME}" != "skipped" ]]; then
             if [[ ! "${ROUTE_AGENT}" =~ ^[a-z][a-z0-9_-]*$ || "${CEL_CONFIG_OUTCOME}" != "success" || "${CEL_ROUTE_OUTCOME}" != "success" ]]; then
-              if ! fail_closed_pr_retro_on_cel_error; then
+              if ! fail_closed_pr_retro_on_cel_error && ! fail_closed_mode_gate; then
                 echo "::error::CEL route failed; keeping the bash stage '$(gha_text "${STAGE}")'. See the CEL route steps."
               fi
             else

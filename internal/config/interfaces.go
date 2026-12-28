@@ -248,6 +248,9 @@ func (c *perRepoConfig) AgentEntries() []AgentEntry {
 			if strings.TrimSpace(oi.entry.Trigger) != "" {
 				merged.Trigger = oi.entry.Trigger
 			}
+			if oi.entry.TriggerModes.Set() {
+				merged.TriggerModes = mergeTriggerModes(merged.TriggerModes, oi.entry.TriggerModes)
+			}
 			// Subagents merge per key: overlay entries override or
 			// tombstone parent entries; unstated keys inherit.
 			// `merged := pa` shares the map header, so clone before

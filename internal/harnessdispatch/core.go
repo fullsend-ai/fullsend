@@ -10,6 +10,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/triggermode"
 )
 
 // Options configures a dispatch run.
@@ -69,6 +70,7 @@ func Dispatch(ctx context.Context, opts Options) ([]ExecutionRef, error) {
 		return nil, err
 	}
 	matched = dropGitHubRoutedBuiltins(matched, opts.Event)
+	matched = dropGitHubTriggerModes(matched, dirCfg, opts.Event)
 
 	var refs []ExecutionRef
 	for _, m := range matched {
@@ -89,6 +91,30 @@ func Dispatch(ctx context.Context, opts Options) ([]ExecutionRef, error) {
 // built-in agent here as well would run it twice. Other sources are left
 // untouched: Jira polling has no stage routing and registers built-in names
 // with triggers on purpose.
+// dropGitHubTriggerModes removes custom agents whose trigger_modes block
+// this GitHub event (ADR 0110). Other forges keep their current routers.
+// Built-in GitHub stages are already removed; the route job gates those.
+func dropGitHubTriggerModes(matched []TriggeredHarness, cfg config.ConfigReader, event *normevent.Event) []TriggeredHarness {
+	if event == nil || event.Source.System != normevent.SystemGitHub {
+		return matched
+	}
+	var kept []TriggeredHarness
+	for _, m := range matched {
+		entry, ok := config.AgentSettingsFor(cfg.AgentEntries(), m.Name)
+		var ep *config.AgentEntry
+		if ok {
+			ep = &entry
+		}
+		decision := triggermode.Decide(m.Name, triggermode.FromEntry(ep), event)
+		if !decision.Allow {
+			log.Printf("harness dispatch: %s skipped: %s", m.Name, decision.Reason)
+			continue
+		}
+		kept = append(kept, m)
+	}
+	return kept
+}
+
 func dropGitHubRoutedBuiltins(matched []TriggeredHarness, event *normevent.Event) []TriggeredHarness {
 	if event.Source.System != normevent.SystemGitHub {
 		return matched

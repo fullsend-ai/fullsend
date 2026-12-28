@@ -26,6 +26,7 @@ Common configuration goals:
 | Extend the sandbox with packages | Build a custom image and set `image:` |
 | Add executables to the sandbox | Use `host_files` to copy scripts to `/sandbox/workspace/bin` |
 | Disable a built-in agent | Set `enabled: false` in `config.yaml` |
+| Turn commands, human events, or bot events off without writing CEL | Set [`trigger_modes`](#turning-routes-on-or-off) on the agent entry. Omitted switches stay on |
 | Control status comments | Configure [`status_notifications`](../../reference/config-reference.md#status_notifications) in `config.yaml` |
 | Teach agents your conventions | Use [AGENTS.md](customizing-with-agents-md.md) (no harness change needed) |
 | Give an agent domain knowledge | Use [skills](customizing-with-skills.md) (no harness change needed) |
@@ -579,6 +580,39 @@ role name. The built-in agent names are: `code`, `triage`, `review`,
 `fix`, `retro`, `prioritize`. Note that the role `coder` maps to the
 agent named `code` — writing `name: coder` passes validation but
 disables nothing because no agent has that harness name.
+
+## Turning routes on or off
+
+`trigger_modes` on an agent entry has three switches: `manual`, `human`, and
+`bot`. Each defaults to on. Turning one off does not add a route, and a CEL
+`trigger` cannot start an agent whose mode is off.
+
+On GitHub, dispatch checks the switches for built-in jobs (including Code and
+Fix) and for custom harnesses. GitLab, Forgejo, and Jira still use their
+existing routers.
+
+A comment whose command asks that agent to run counts only as `manual`. With
+`manual: false`, `/fs-review` does not start review even when `human: true`.
+The same rule applies to `/fs-triage`, `/fs-code`, `/fs-fix`, `/fs-retro`,
+`/fs-prioritize`, and, for a custom agent, `/fs-<name>`. `/fs-fix-stop` stays
+available when manual runs are off. A direct `fullsend run`, and a scheduled
+evaluation that has no event, stay outside these switches, so a command-only
+review can still run from a scheduled evaluation with no event.
+
+When only `human` or only `bot` is on, dispatch skips the event if the account
+that made the change cannot be classified as a human or a bot. When both are
+on, routing is unchanged. When both are off, every automatic event is skipped.
+Triage adding `fs:code:ready` is a bot event for Code, so `bot: false` on Code
+skips that handoff.
+
+```yaml
+agents:
+  - name: review
+    trigger_modes:
+      manual: true
+      human: false
+      bot: false
+```
 
 ## Choosing when review runs
 

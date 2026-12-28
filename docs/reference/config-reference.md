@@ -50,7 +50,11 @@ agents:                              # Registered agent sources and per-agent tu
     subagents:                       # Per-agent sub-agent model map (pi, codex and Claude Code)
       default: sonnet                # Fallback model for personas without an explicit entry
       code-reviewer: opus            # Model for a specific persona
-    # trigger: <CEL expression>      # When the built-in review agent runs (review entry only)
+    # trigger: <CEL expression>      # Routes review, retro, triage, and prioritize only
+    # trigger_modes:                 # Turns existing GitHub routes on or off
+    #   manual: true                 # Commands such as /fs-review. Default true
+    #   human: true                  # Events from a human account. Default true
+    #   bot: true                    # Events from a bot account. Default true
     # harness:                       # Changes harness settings without a base: harness
     #   timeout_minutes: 90
 
@@ -333,6 +337,16 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   invalid `model` or `effort`, an invalid `trigger` makes every agent run in
   the repository fail with `invalid agent config`, not only built-in routing, so
   check the expression before you merge the change.
+- **`trigger_modes`** — Turns existing routes on or off without writing a
+  CEL expression ([ADR 0110](../ADRs/0110-per-agent-trigger-modes.md)).
+  `manual`, `human` and `bot` each inherit independently. An omitted field
+  stays on, and an omitted block leaves all three on. On GitHub, dispatch
+  checks the modes for built-in jobs and for custom harnesses. GitLab,
+  Forgejo and Jira keep their existing routers. A command that asks that
+  agent to run counts only as `manual`. `/fs-fix-stop`, a direct
+  `fullsend run`, and a scheduled evaluation with no event stay outside
+  these switches. A mode block alone makes a valid override-only entry.
+  See [Turning routes on or off](../guides/user/customizing-agents.md#turning-routes-on-or-off).
 - **`harness`** — A partial harness composed on the agent's harness as a
   child layer, as if it named that harness in `base:`, with nothing pinned
   ([ADR 0162](../ADRs/0162-agent-entries-may-carry-harness-overrides.md)).

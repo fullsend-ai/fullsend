@@ -156,6 +156,38 @@ const (
   "state": {"labels": []},
   "source": {"system": "github", "raw_type": "issue_comment", "raw_action": "created"}
 }`
+	routeCodeCommand = `{
+  "repo": "fullsend-ai/demo",
+  "entity": {"kind": "work_item", "id": 8, "url": "https://github.com/fullsend-ai/demo/issues/8"},
+  "transition": {"kind": "comment_added", "comment": {"id": "3", "command": "/fs-code", "body": "/fs-code"}},
+  "actor": {"id": "alice", "kind": "human", "role": "write", "is_entity_author": false},
+  "state": {"labels": []},
+  "source": {"system": "github", "raw_type": "issue_comment", "raw_action": "created"}
+}`
+	routePROpenedNoActor = `{
+  "repo": "fullsend-ai/demo",
+  "entity": {"kind": "change_proposal", "id": 7, "url": "https://github.com/fullsend-ai/demo/pull/7"},
+  "transition": {"kind": "opened"},
+  "actor": {"id": "alice", "kind": "", "role": "write", "is_entity_author": true},
+  "state": {"labels": []},
+  "source": {"system": "github", "raw_type": "pull_request_target", "raw_action": "opened"}
+}`
+	routeBotCodeLabel = `{
+  "repo": "fullsend-ai/demo",
+  "entity": {"kind": "work_item", "id": 8, "url": "https://github.com/fullsend-ai/demo/issues/8"},
+  "transition": {"kind": "label_changed", "label": {"name": "fs:code:ready", "action": "added"}},
+  "actor": {"id": "fullsend-ai-triage[bot]", "kind": "bot", "role": "none", "is_entity_author": false},
+  "state": {"labels": ["fs:code:ready"]},
+  "source": {"system": "github", "raw_type": "issues", "raw_action": "labeled"}
+}`
+	routeFixStop = `{
+  "repo": "fullsend-ai/demo",
+  "entity": {"kind": "change_proposal", "id": 7, "url": "https://github.com/fullsend-ai/demo/pull/7"},
+  "transition": {"kind": "comment_added", "comment": {"id": "4", "command": "/fs-fix-stop", "body": "/fs-fix-stop"}},
+  "actor": {"id": "alice", "kind": "human", "role": "write", "is_entity_author": false},
+  "state": {"labels": []},
+  "source": {"system": "github", "raw_type": "issue_comment", "raw_action": "created"}
+}`
 	routePROpenedNoRole = `{
   "repo": "fullsend-ai/demo",
   "entity": {"kind": "change_proposal", "id": 7, "url": "https://github.com/fullsend-ai/demo/pull/7"},
@@ -765,8 +797,8 @@ func TestRouteBuiltinAgent_Errors(t *testing.T) {
 		assert.Equal(t, routeRun, got.Decision, "reason: %s", got.Reason)
 	})
 	t.Run("unsupported agent", func(t *testing.T) {
-		_, err := routeBuiltinAgent(context.Background(), routeOpts{agent: "code", configDir: t.TempDir(), event: routeEvent(t, routePROpened)})
-		require.ErrorContains(t, err, `unsupported --route agent "code" (supported: prioritize, retro, review, triage)`)
+		_, err := routeBuiltinAgent(context.Background(), routeOpts{agent: "scribe", configDir: t.TempDir(), event: routeEvent(t, routePROpened)})
+		require.ErrorContains(t, err, `unsupported --route agent "scribe" (supported: code, fix, prioritize, retro, review, triage)`)
 	})
 	t.Run("nil event", func(t *testing.T) {
 		_, err := routeBuiltinAgent(context.Background(), routeOpts{agent: "review", configDir: t.TempDir()})
@@ -775,9 +807,170 @@ func TestRouteBuiltinAgent_Errors(t *testing.T) {
 }
 
 func TestRunDispatch_RouteRejectsUnsupportedAgent(t *testing.T) {
-	err := runDispatch(context.Background(), dispatchOpts{route: "code", inputDriver: "json"})
+	err := runDispatch(context.Background(), dispatchOpts{route: "scribe", inputDriver: "json"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `unsupported --route agent "code"`)
+	assert.Contains(t, err.Error(), `unsupported --route agent "scribe"`)
+}
+
+func TestRouteBuiltinAgent_TriggerModes(t *testing.T) {
+	off := false
+	on := true
+
+	t.Run("manual off blocks the command even when the trigger matches", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", Trigger: "true", TriggerModes: config.TriggerModes{Manual: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: routeEvent(t, routeReviewComment), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+		assert.Contains(t, got.Reason, "manual")
+	})
+
+	t.Run("human off skips an automatic event that has no trigger", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", TriggerModes: config.TriggerModes{Human: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: routeEvent(t, routePROpened), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+		assert.Contains(t, got.Reason, "human")
+	})
+
+	t.Run("both human and bot on leaves the bash route", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", TriggerModes: config.TriggerModes{Human: &on, Bot: &on},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: routeEvent(t, routePROpened), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision)
+		assert.Equal(t, "no agents[].trigger", got.Reason)
+	})
+
+	t.Run("code command is skipped when manual is off", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "code", TriggerModes: config.TriggerModes{Manual: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: dir, event: routeEvent(t, routeCodeCommand), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+	})
+
+	t.Run("code stays on the bash route when the kill switch is on", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{
+			killSwitch: true,
+			agents:     []config.AgentEntry{{Name: "code", TriggerModes: config.TriggerModes{Manual: &off}}},
+		})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: dir, event: routeEvent(t, routeCodeCommand), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision)
+		assert.Equal(t, "kill switch active", got.Reason)
+	})
+
+	t.Run("code stays on the bash route when the entry is disabled", func(t *testing.T) {
+		disabled := false
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "code", Enabled: &disabled, TriggerModes: config.TriggerModes{Manual: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: dir, event: routeEvent(t, routeCodeCommand), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision)
+		assert.Equal(t, "agent disabled in config", got.Reason)
+	})
+
+	t.Run("code with no modes stays on the bash route", func(t *testing.T) {
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: t.TempDir(), event: routeEvent(t, routeCodeCommand), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision)
+		assert.Equal(t, "trigger modes allow", got.Reason)
+	})
+
+	t.Run("an unclassified actor kind is skipped when only human is on", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", TriggerModes: config.TriggerModes{Bot: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: routeEvent(t, routePROpenedNoActor), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+		assert.Contains(t, got.Reason, "classified")
+	})
+
+	t.Run("an empty actor id is skipped when only human is on", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", TriggerModes: config.TriggerModes{Bot: &off},
+		}}})
+		ev := routeEvent(t, routePROpened)
+		ev.Actor.ID = ""
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: ev, printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+		assert.Contains(t, got.Reason, "classified")
+	})
+
+	t.Run("a bot label is skipped when bot is off", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "code", TriggerModes: config.TriggerModes{Bot: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: dir, event: routeEvent(t, routeBotCodeLabel), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeSkip, got.Decision)
+		assert.Contains(t, got.Reason, "bot")
+	})
+
+	t.Run("a bot label stays on the bash route when bot is on", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "code", TriggerModes: config.TriggerModes{Bot: &on},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "code", configDir: dir, event: routeEvent(t, routeBotCodeLabel), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision, "reason: %s", got.Reason)
+	})
+
+	t.Run("stop stays available when manual is off", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "fix", TriggerModes: config.TriggerModes{Manual: &off, Human: &off, Bot: &off},
+		}}})
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "fix", configDir: dir, event: routeEvent(t, routeFixStop), printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision, "reason: %s", got.Reason)
+	})
+
+	t.Run("gitlab events are not gated", func(t *testing.T) {
+		dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+			Name: "review", TriggerModes: config.TriggerModes{Human: &off, Bot: &off},
+		}}})
+		ev := routeEvent(t, routePROpened)
+		ev.Source.System = normevent.SystemGitLab
+		got, err := routeBuiltinAgent(context.Background(), routeOpts{
+			agent: "review", configDir: dir, event: ev, printer: ui.New(io.Discard),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, routeBash, got.Decision)
+		assert.Equal(t, "no agents[].trigger", got.Reason)
+	})
 }
 
 func TestRunDispatch_RoutePrintsOneJSONLine(t *testing.T) {

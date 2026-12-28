@@ -69,6 +69,51 @@ func TestPerRepoConfig_AgentEntries_TriggerLayeredMerge(t *testing.T) {
 	assert.Equal(t, parentTrigger, merged[0].Trigger, "a blank trigger inherits the parent's")
 }
 
+func TestPerRepoConfig_AgentEntries_TriggerModesLayeredMerge(t *testing.T) {
+	parentBot := false
+	parent := &perRepoConfig{
+		Agents: []AgentEntry{{Name: "code", TriggerModes: TriggerModes{Bot: &parentBot}}},
+	}
+
+	inherit := &perRepoConfig{parent: parent, Agents: []AgentEntry{{Name: "code", Model: "sonnet"}}}
+	merged := inherit.AgentEntries()
+	require.Len(t, merged, 1)
+	require.NotNil(t, merged[0].TriggerModes.Bot)
+	assert.False(t, *merged[0].TriggerModes.Bot, "an omitted mode inherits the parent's")
+	assert.Nil(t, merged[0].TriggerModes.Human)
+	assert.True(t, merged[0].HasSettings())
+
+	overlayManual := false
+	overlayHuman := false
+	overlayBot := true
+	override := &perRepoConfig{parent: parent, Agents: []AgentEntry{{
+		Name:         "code",
+		TriggerModes: TriggerModes{Manual: &overlayManual, Human: &overlayHuman, Bot: &overlayBot},
+	}}}
+	merged = override.AgentEntries()
+	require.Len(t, merged, 1)
+	require.NotNil(t, merged[0].TriggerModes.Manual)
+	require.NotNil(t, merged[0].TriggerModes.Human)
+	require.NotNil(t, merged[0].TriggerModes.Bot)
+	assert.False(t, *merged[0].TriggerModes.Manual)
+	assert.False(t, *merged[0].TriggerModes.Human, "an overlay mode replaces that field only")
+	assert.True(t, *merged[0].TriggerModes.Bot)
+	*merged[0].TriggerModes.Bot = false
+	assert.False(t, parentBot, "the merge must not write to the parent layer")
+}
+
+func TestAgentEntry_TriggerModesYAML(t *testing.T) {
+	var entry AgentEntry
+	require.NoError(t, yaml.Unmarshal([]byte("name: review\ntrigger_modes:\n  manual: false\n  human: true\n"), &entry))
+	require.NotNil(t, entry.TriggerModes.Manual)
+	require.NotNil(t, entry.TriggerModes.Human)
+	assert.Nil(t, entry.TriggerModes.Bot)
+	assert.False(t, *entry.TriggerModes.Manual)
+	assert.True(t, *entry.TriggerModes.Human)
+	assert.True(t, entry.TriggerModes.Set())
+	assert.True(t, entry.HasSettings())
+}
+
 func TestPerRepoConfig_AgentEntries_HarnessLayeredMerge(t *testing.T) {
 	w, err := ParsePerRepoConfigWriterLayered([]byte(`
 agents:

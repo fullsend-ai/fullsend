@@ -50,6 +50,10 @@ var validConfigAgentName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 // using the harness trigger:. An omitted or empty value inherits the parent
 // layer's.
 //
+// TriggerModes turns existing routes on or off without replacing them
+// (ADR 0110). Each boolean inherits independently. Nil means inherit; a
+// fully omitted block means all three stay on.
+//
 // Subagents maps persona names to model references, controlling which
 // model each sub-agent persona runs on. The "default" key sets the
 // fallback for personas without an explicit entry. A nil *string value
@@ -61,16 +65,17 @@ var validConfigAgentName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
 // layer (ADR 0162); see AgentHarness. The keyed merge keeps a parent
 // layer's block as a layer of its own beneath the overlay's.
 type AgentEntry struct {
-	Name      string             `yaml:"name,omitempty"`
-	Source    string             `yaml:"source,omitempty"`
-	Ref       string             `yaml:"ref,omitempty"`
-	Enabled   *bool              `yaml:"enabled,omitempty"`
-	Runtime   string             `yaml:"runtime,omitempty"`
-	Model     string             `yaml:"model,omitempty"`
-	Effort    string             `yaml:"effort,omitempty"`
-	Subagents map[string]*string `yaml:"subagents,omitempty"`
-	Trigger   string             `yaml:"trigger,omitempty"`
-	Harness   *AgentHarness      `yaml:"harness,omitempty"`
+	Name         string             `yaml:"name,omitempty"`
+	Source       string             `yaml:"source,omitempty"`
+	Ref          string             `yaml:"ref,omitempty"`
+	Enabled      *bool              `yaml:"enabled,omitempty"`
+	Runtime      string             `yaml:"runtime,omitempty"`
+	Model        string             `yaml:"model,omitempty"`
+	Effort       string             `yaml:"effort,omitempty"`
+	Subagents    map[string]*string `yaml:"subagents,omitempty"`
+	Trigger      string             `yaml:"trigger,omitempty"`
+	TriggerModes TriggerModes       `yaml:"trigger_modes,omitempty"`
+	Harness      *AgentHarness      `yaml:"harness,omitempty"`
 	// Entities binds the agent's harness entity slots to lists of entity
 	// source names (entity-source configuration v1). It composes by slot
 	// name across layers: an explicit list replaces that slot's list.
@@ -82,9 +87,51 @@ type AgentEntry struct {
 }
 
 // HasSettings reports whether the entry tunes runtime, model, effort,
-// subagents, trigger, harness or entities fields.
+// subagents, trigger, trigger modes, harness or entities fields.
 func (a AgentEntry) HasSettings() bool {
-	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
+	return a.Runtime != "" || a.Model != "" || a.Effort != "" || len(a.Subagents) > 0 || strings.TrimSpace(a.Trigger) != "" || a.TriggerModes.Set() || len(a.HarnessBlocks()) > 0 || len(a.Entities) > 0
+}
+
+// TriggerModes is the per-agent on/off switch for commands, human events,
+// and bot events (ADR 0110). A nil field inherits from the parent layer.
+type TriggerModes struct {
+	Manual *bool `yaml:"manual,omitempty"`
+	Human  *bool `yaml:"human,omitempty"`
+	Bot    *bool `yaml:"bot,omitempty"`
+}
+
+// Set reports whether the block sets any mode.
+func (m TriggerModes) Set() bool {
+	return m.Manual != nil || m.Human != nil || m.Bot != nil
+}
+
+// mergeTriggerModes copies each mode the overlay sets. Unset overlay fields
+// keep the parent's value. Every copied bool is a new pointer, so the merge
+// does not alias the parent layer.
+func mergeTriggerModes(parent, overlay TriggerModes) TriggerModes {
+	out := TriggerModes{
+		Manual: copyBoolPtr(parent.Manual),
+		Human:  copyBoolPtr(parent.Human),
+		Bot:    copyBoolPtr(parent.Bot),
+	}
+	if overlay.Manual != nil {
+		out.Manual = copyBoolPtr(overlay.Manual)
+	}
+	if overlay.Human != nil {
+		out.Human = copyBoolPtr(overlay.Human)
+	}
+	if overlay.Bot != nil {
+		out.Bot = copyBoolPtr(overlay.Bot)
+	}
+	return out
+}
+
+func copyBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 // HarnessBlocks returns the entry's non-empty harness: blocks in

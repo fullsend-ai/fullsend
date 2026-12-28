@@ -128,8 +128,8 @@ func isForgejoActionsRunner() bool {
 
 func runDispatch(ctx context.Context, opts dispatchOpts) error {
 	route := strings.ToLower(strings.TrimSpace(opts.route))
-	if _, ok := routableAgents[route]; opts.route != "" && !ok {
-		return fmt.Errorf("unsupported --route agent %q (supported: %s)", opts.route, routableAgentNames())
+	if opts.route != "" && !routableOrModeGate(route) {
+		return fmt.Errorf("unsupported --route agent %q (supported: %s)", opts.route, supportedRouteAgents())
 	}
 
 	inDriver := opts.inputDriver
