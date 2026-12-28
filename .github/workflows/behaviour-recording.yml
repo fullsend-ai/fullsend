@@ -38,7 +38,7 @@ jobs:
         run: |
           {
             awk '!/^#/ { for (i = 4; i <= NF; i++) print "behaviour", $2, $3, $i }' github-emulator/shards.txt
-            awk '/^ *Scenario/ { print "playback", 1, 4, FILENAME ":" FNR }' features/runtime/playback.feature
+            awk '/^ *Scenario/ { print "playback", 1, 4, FILENAME ":" FNR }' features/*/playback.feature
           } | jq -Rnc '[inputs | split(" ") | {suite: .[0], workers: .[1], runners: .[2], feature: .[3]}] | "scenarios=\(tojson)"' -r >> "$GITHUB_OUTPUT"
           sed -nE 's/^  EMULATOR_REF: ([0-9a-f]{40}) .*/emulator=\1/p' \
             ../../.github/workflows/behaviour-github-emulator.yml >> "$GITHUB_OUTPUT"

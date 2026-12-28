@@ -11,7 +11,7 @@ import (
 // rules is a parsed selection.txt.
 type rules struct {
 	changes []rule
-	basics  []string // scenarios added whenever the recording answers for a file
+	basics  []string // names of the scenarios added whenever the recording answers for a file
 }
 
 // rule says what a change to a matching file needs: every scenario (all),
@@ -35,7 +35,7 @@ func parseRules(r io.Reader) (rules, error) {
 			return rules{}, fmt.Errorf("line %d: want <path regexp> <effect>", n)
 		}
 		if fields[0] == "basic" {
-			out.basics = append(out.basics, fields[1:]...)
+			out.basics = append(out.basics, strings.Join(fields[1:], " "))
 			continue
 		}
 		pattern, err := regexp.Compile(fields[0])

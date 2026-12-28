@@ -150,7 +150,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	}
 	live := liveFilter(liveWorkflow)
 	// Both names of a renamed file count as changed.
-	names, err := git(repo, "diff", "--name-only", "--no-renames", base, head)
+	names, err := git(repo, "diff", "-z", "--name-only", "--no-renames", base, head)
 	if err != nil {
 		return sel, err
 	}
@@ -167,7 +167,7 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 	}
 	var uses []use
 	asked := false // the recording answered for a file
-	for _, file := range strings.FieldsFunc(names, func(r rune) bool { return r == '\n' }) {
+	for _, file := range strings.FieldsFunc(names, func(r rune) bool { return r == 0 }) {
 		if ru, ok := rules.match(file); ok {
 			if ru.all {
 				return all(fmt.Sprintf("%s matches the rule on line %d", file, ru.line))
@@ -211,11 +211,12 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 
 	var shared []use
 	if asked {
-		for _, p := range rules.basics {
-			if !slices.ContainsFunc(scenarios, func(s pick) bool { return s.Path == p }) {
-				return all("the basic scenario " + p + " has moved")
+		for _, name := range rules.basics {
+			found := named(scenarios, name)
+			if len(found) != 1 {
+				return all(fmt.Sprintf("%d scenarios have the basic one's name %q", len(found), name))
 			}
-			need(p, "always runs")
+			need(found[0].Path, "always runs")
 		}
 		// Line numbers move, so a recorded scenario is found by its name.
 		now, err := rec.scenariosNow(repo, scenarios)
@@ -257,6 +258,16 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		}
 	}
 	return sel, nil
+}
+
+func named(scenarios []pick, name string) []pick {
+	var out []pick
+	for _, s := range scenarios {
+		if s.Name == name {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // lookUp asks the recording about one changed Go file.

@@ -324,21 +324,23 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # The newest one made on this repository's own main: a pull request can
-      # upload an artifact of any name.
+      # The newest one behaviour-recording.yml made on this repository's own
+      # main: other runs can upload an artifact of any name. After three days it
+      # counts as none, since main may have gained calls it does not know.
       - name: Download the recording
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=behaviour-recording&per_page=100" --jq '
-            [.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "main"
-              and .workflow_run.head_repository_id == .workflow_run.repository_id)] | max_by(.created_at).id // empty') || true
-          if [ -n "$id" ] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/recording.zip" &&
-            unzip -q "$RUNNER_TEMP/recording.zip" recording.json -d "$RUNNER_TEMP"; then
-            echo "RECORDING=$RUNNER_TEMP/recording.json" >> "$GITHUB_ENV"
-          else
-            echo "::warning::No recording of the behaviour scenarios to look the change up in"
-          fi
+          since=$(date -u -d '3 days ago' +%FT%TZ)
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/behaviour-recording.yml/runs?branch=main&status=completed&created=>=$since" --jq '
+            .workflow_runs[] | select(.head_repository.id == .repository.id).id') || true
+          for run in $runs; do
+            if gh run download "$run" -R "$GITHUB_REPOSITORY" -n behaviour-recording -D "$RUNNER_TEMP"; then
+              echo "RECORDING=$RUNNER_TEMP/recording.json" >> "$GITHUB_ENV"
+              exit
+            fi
+          done
+          echo "::warning::No recent recording of the behaviour scenarios to look the change up in"
 
       - name: Report the scenarios this change needs
         env:

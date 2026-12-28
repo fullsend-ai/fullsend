@@ -1172,8 +1172,8 @@ Three things answer, in this order:
    for which `e2e.yml` skips the live suite already: it needs nothing. The tool
    reads that filter from `e2e.yml`.
 
-Whenever the recording answers, two groups are added: the scenarios on the
-`basic` line of `selection.txt`, and every scenario without a recording, such
+Whenever the recording answers, two groups are added: the scenarios that
+`selection.txt` names as `basic`, and every scenario without a recording, such
 as those that only run on real GitHub.
 
 Code that at least three quarters of the recorded scenarios run is shared, such
@@ -1189,7 +1189,13 @@ cannot see:
 
 - code that is not Go, or that runs in another program such as the mint
 - a process that is killed before it writes its counts
-- what a scenario runs only on real GitHub
+- what a scenario runs only on real GitHub. A Go file that no recorded scenario
+  runs, such as GitLab code, gets no scenario beyond the two groups above. If
+  the live suite uses such a file, `selection.txt` has to name it, as it does
+  for the commands that deploy the live mint.
+- a call that `main` gained since. If a change then breaks the called code, the
+  scenarios that reach it only through the new call are missing. A recording
+  older than three days therefore counts as none.
 
 A scenario with no code of its own in the recording counts as not recorded.
 Shared code is not its own, and neither is what the suite calls itself in every

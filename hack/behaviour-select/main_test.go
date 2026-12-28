@@ -34,7 +34,7 @@ const testRules = `
 ^docs/ none
 ^e2e/behaviour/(features/.+\.feature)$ $1
 ^e2e/behaviour/ all
-basic features/a.feature:2
+basic a
 `
 
 type testRepo struct {
@@ -174,7 +174,10 @@ func TestSelectScenarios(t *testing.T) {
 		{name: "a removed feature file", change: map[string]string{suiteDir + "features/c.feature": ""}, wantAll: "has no scenario"},
 		{name: "the suite", change: map[string]string{suiteDir + "suite_test.go": "package x\n"}, wantAll: "matches the rule on line 4"},
 		{name: "a basic scenario that moved", change: map[string]string{
-			suiteDir + "features/a.feature": "Feature: a\n\n  Scenario: a\n", "internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)}, wantAll: "has moved"},
+			suiteDir + "features/a.feature": "Feature: a\n\n  Scenario: a\n", "internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)}, want: "a b live"},
+		{name: "a basic scenario with a new name", change: map[string]string{
+			suiteDir + "features/a.feature": "Feature: a\n  Scenario: x\n", "internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)}, wantAll: `0 scenarios have the basic one's name "a"`},
+		{name: "a file name git quotes", change: map[string]string{"internal/app/a\tb.txt": "x\n"}, wantAll: "no rule covers internal/app/a\tb.txt"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -358,6 +361,12 @@ func TestSelectionRules(t *testing.T) {
 		"pkg/behaviourtest/suite/suite.go":           nil,
 		".github/workflows/e2e.yml":                  {all: true},
 		"go.mod":                                     {all: true},
+		"internal/mintcore/go.sum":                   {all: true},
+		"internal/dispatch/cf/provisioner.go":        {all: true},
+		"internal/cli/mint.go":                       {all: true},
+		"internal/cli/mint_delete.go":                {all: true},
+		"internal/cli/minttoken.go":                  nil,
+		".github/actions/mint-token/action.yml":      {all: true},
 		"internal/cli/run.go":                        nil,
 		".github/workflows/reusable-dispatch.yml":    nil,
 	} {
@@ -366,17 +375,13 @@ func TestSelectionRules(t *testing.T) {
 			t.Errorf("%s: matched %v, all %v, paths %v; want %+v", file, ok, got.all, got.paths, want)
 		}
 	}
-	for _, p := range rules.basics {
-		data, err := os.ReadFile("../../" + suiteDir + featureFile(p))
-		if err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for i, line := range strings.Split(string(data), "\n") {
-			found = found || strings.HasSuffix(p, ":"+strconv.Itoa(i+1)) && scenarioHeader.MatchString(line)
-		}
-		if !found {
-			t.Errorf("basic scenario %s has moved: update selection.txt", p)
+	scenarios, err := readScenarios("../..", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range rules.basics {
+		if n := len(named(scenarios, name)); n != 1 {
+			t.Errorf("%d scenarios have the basic one's name %q: update selection.txt", n, name)
 		}
 	}
 	if len(rules.basics) == 0 {
