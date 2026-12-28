@@ -135,6 +135,7 @@ func (m *VendorManifest) CleanupPaths(workflowPrefix string) []string {
 }
 
 var vendoredReusableWorkflows = []string{
+	"reusable-repos-drift.yml",
 	"reusable-dispatch.yml",
 	JiraPollDirectWorkflow,
 	"reusable-poll-jira.yml",
