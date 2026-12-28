@@ -226,7 +226,7 @@ fullsend
 │   │   ├── --from <key>                     #     Source issue key (e.g. PROJ-123)
 │   │   ├── --to <key>                       #     Target issue key (e.g. PROJ-456)
 │   │   ├── --type <name>                    #     Link type name (e.g. Blocks), passed through verbatim
-│   │   └── --fullsend-dir <path>            #     .fullsend config directory (resolves default --tracker)
+│   │   └── --fullsend-dir <path>            #     .fullsend config directory (default --tracker, Jira connection settings, allowed_targets.projects enforced for --from and --to; HTTP 403 exits 12)
 │   ├── add-label                            #   Add a label, keeping the others (idempotent)
 │   │   ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
 │   │   ├── --project <project>              #     owner/repo or an allowed Jira project key
