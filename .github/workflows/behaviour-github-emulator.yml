@@ -349,7 +349,8 @@ jobs:
         run: |
           go run ./hack/behaviour-select -base "$BASE" -recording "${RECORDING:-}" -o "$RUNNER_TEMP/selection.json" > "$RUNNER_TEMP/selection.md" ||
             { echo "::warning::No behaviour selection for this change"; exit 0; }
-          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/selection.md"
+          # Not to the log, where a file name could pass for a workflow command.
+          cat "$RUNNER_TEMP/selection.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
