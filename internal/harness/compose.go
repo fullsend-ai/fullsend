@@ -1128,6 +1128,9 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	if child.Model == "" {
 		child.Model = base.Model
 	}
+	if child.CommitStatus == "" {
+		child.CommitStatus = base.CommitStatus
+	}
 	if child.Effort == "" {
 		child.Effort = base.Effort
 	}

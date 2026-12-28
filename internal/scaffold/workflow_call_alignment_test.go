@@ -219,7 +219,7 @@ var dispatchStageConcurrencyExpectations = map[string]stageConcurrencyExpectatio
 // dispatchNonAgentJobs lists reusable-dispatch.yml jobs that intentionally
 // carry no concurrency expectation. Every other job in the workflow must have
 // an entry in dispatchStageConcurrencyExpectations.
-var dispatchNonAgentJobs = []string{"route", "harness-dispatch"}
+var dispatchNonAgentJobs = []string{"pr-relay", "route", "harness-dispatch"}
 
 // stepDeclRe matches a YAML step declaration line: "      - name: <marker>".
 var stepDeclRe = regexp.MustCompile(`(?m)^      - name: (.+)$`)
@@ -1553,7 +1553,7 @@ func TestShimScaffoldBranchFilter(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := string(tc.content(t))
-			assert.Contains(t, s, "github.event.pull_request.head.ref != 'fullsend/scaffold-install'",
+			assert.Contains(t, s, "github.event.workflow_run.head_branch != 'fullsend/scaffold-install'",
 				"%s dispatch job must filter scaffold branch PRs to prevent self-dispatch noise", tc.name)
 		})
 	}
@@ -1658,7 +1658,7 @@ func TestPerRepoShimAdmitsEmptyBodyReviewEvents(t *testing.T) {
 			require.NoError(t, yaml.Unmarshal(tc.content(t), &wf))
 			job, ok := wf.Jobs["dispatch"]
 			require.True(t, ok)
-			assert.Contains(t, job.If, "github.event_name != 'pull_request_review'")
+			assert.Contains(t, job.If, "github.event.workflow_run.event == 'pull_request_review'")
 			assert.NotContains(t, job.If, "github.event.action == 'submitted'",
 				"the workflow trigger already limits review events to submitted actions")
 			assert.NotContains(t, job.If, "github.event.review.state != 'commented'",
@@ -1930,7 +1930,7 @@ func TestActionReconcileStatusSupportsOlderCLIs(t *testing.T) {
 		if supportsReviewRun {
 			// Keep writing after the matching flag: grep -q closes its input
 			// early, which would make this producer fail with SIGPIPE.
-			help = "printf '%s\\n' --review-run; for _ in $(seq 1 100000); do printf 'more help output\\n'; done"
+			help = "printf '%s\\n' --review-run \"${TEST_RECONCILE_EXTRA_FLAG:-}\"; for _ in $(seq 1 100000); do printf 'more help output\\n'; done"
 		}
 		fake := "#!/usr/bin/env bash\nset -euo pipefail\n" +
 			"if [[ \"${1:-}\" == reconcile-status && \"${2:-}\" == --help ]]; then " + help + "; exit 0; fi\n" +
@@ -1969,6 +1969,22 @@ func TestActionReconcileStatusSupportsOlderCLIs(t *testing.T) {
 
 	assert.Contains(t, run(t, true, "workflow_dispatch", "", "explicit-head"), "--review-run", "a supporting CLI must receive --review-run even when help continues after the flag")
 	assert.NotContains(t, run(t, false, "workflow_dispatch", "", "explicit-head"), "--review-run", "older CLIs must still reconcile without the unknown flag")
+
+	t.Run("only interrupted review attempts send the status head", func(t *testing.T) {
+		t.Setenv("REVIEW_STATUS_SHA", "review-head")
+		t.Setenv("REVIEW_STATUS_FINALIZED", "")
+		// Released CLIs may support review comments but predate commit statuses.
+		legacy := run(t, true, "issue_comment", "", "")
+		assert.Contains(t, legacy, "--review-run")
+		assert.NotContains(t, legacy, "--review-status-sha")
+		t.Setenv("TEST_RECONCILE_EXTRA_FLAG", "--review-status-sha")
+		args := run(t, true, "issue_comment", "", "")
+		assert.Contains(t, args, "--review-status-sha")
+		assert.Contains(t, args, "review-head")
+		assert.NotContains(t, args, "merge-or-base")
+		t.Setenv("REVIEW_STATUS_FINALIZED", "true")
+		assert.NotContains(t, run(t, true, "issue_comment", "", ""), "--review-status-sha")
+	})
 
 	nativeEvent := `{"pull_request":{"number":7,"head":{"sha":"native-head"}}}`
 	assert.Contains(t, run(t, true, "pull_request", nativeEvent, "explicit-head"), "explicit-head",

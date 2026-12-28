@@ -72,6 +72,7 @@ them under `forge:` or `overlays:` is ignored, not an error:
 | `security`         | Security scanning                                  |
 | `allowed_remote_resources` | URL allowlist for resource fetching (ADR 0038) |
 | `description`      | Documentation, no runtime effect                   |
+| `commit_status`    | GitHub review status. A scalar inherited from the base harness. An explicit `off` overrides the base. See [settings](../guides/user/customizing-agents.md#publish-a-review-status-on-github). |
 | `role`             | Agent identity                                     |
 | `slug`             | Kept top-level; per-forge slug differences handled via `base` composition |
 | `base`             | Composition is a structural concern                |

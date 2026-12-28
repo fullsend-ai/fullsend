@@ -28,6 +28,18 @@ agents.
 
 If a prior review exists (e.g., re-review after fixes), it is injected into the sandbox so the agent can assess whether previous findings were addressed.
 
+## GitHub review status
+
+On GitHub the [PR event workflow](../guides/getting-started/repo-management.md#github-pr-jobs-in-actions)
+starts dispatch on the default branch. Find the review job under **Actions**.
+A green **Fullsend PR event** only confirms the event job succeeded.
+
+You can [publish a separate review status](../guides/user/customizing-agents.md#publish-a-review-status-on-github)
+on the PR head. In gate mode Fullsend checks that the review App submitted
+an approval on this commit during the current attempt. If GitHub cannot
+confirm it, the gate reports an error. The review comment stays visible
+and the command can still exit successfully.
+
 ## How it helps
 
 - Every non-draft GitHub PR gets a thorough review within minutes, regardless of team availability.

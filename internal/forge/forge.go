@@ -553,6 +553,26 @@ func IsDefinitiveRejection(err error) bool {
 	return false
 }
 
+// CommitStatus is a single named signal on a commit, independent of CI jobs.
+type CommitStatus struct {
+	// ID and CreatedAt are server-assigned. They distinguish otherwise
+	// identical writes and date the start of the current attempt.
+	ID          int64  `json:"id,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	Creator     string `json:"-"` // read-only login of the status publisher
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description,omitempty"`
+	TargetURL   string `json:"target_url,omitempty"`
+}
+
+const (
+	StatusPending = "pending"
+	StatusSuccess = "success"
+	StatusFailure = "failure"
+	StatusError   = "error"
+)
+
 // ErrNotSupported indicates that the forge implementation does not
 // support the requested operation.
 var ErrNotSupported = errors.New("operation not supported by this forge")
@@ -666,14 +686,18 @@ type ChangeProposal struct {
 
 // PullRequestInfo carries branch/repo context for dispatch enrichment.
 type PullRequestInfo struct {
-	Number   int
-	HTMLURL  string
-	HeadRepo string
-	BaseRepo string
-	HeadRef  string
-	BaseRef  string
-	HeadSHA  string
-	BaseSHA  string
+	// GitHub supplies the current routing state in the same snapshot as HeadSHA.
+	State             string
+	Draft, Merged     bool
+	Labels, Assignees []string
+	Number            int
+	HTMLURL           string
+	HeadRepo          string
+	BaseRepo          string
+	HeadRef           string
+	BaseRef           string
+	HeadSHA           string
+	BaseSHA           string
 	// ChangedFiles is the forge-reported total used to prove that a paginated
 	// file-diff listing is complete. Zero means the forge did not report it.
 	ChangedFiles int
@@ -1640,6 +1664,11 @@ type Client interface {
 	// label names for a pull request. Used by the e2e CI authorization gate.
 	GetPullRequestAuthorizationContext(ctx context.Context, owner, repo string, number int) (*PullRequestAuthorizationContext, error)
 	GetPullRequestHeadSHA(ctx context.Context, owner, repo string, number int) (string, error)
+
+	// SetCommitStatus appends a state for one context on an immutable commit.
+	SetCommitStatus(ctx context.Context, owner, repo, sha string, status CommitStatus) error
+	// GetCommitStatus returns the latest state for the context, or nil if absent.
+	GetCommitStatus(ctx context.Context, owner, repo, sha, name string) (*CommitStatus, error)
 	// ListPullRequestFiles returns the relative file paths changed by a pull
 	// request. On GitHub, the API caps results at 3000 files total.
 	ListPullRequestFiles(ctx context.Context, owner, repo string, number int) ([]string, error)

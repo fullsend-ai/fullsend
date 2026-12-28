@@ -1093,7 +1093,7 @@ fullsend-repo/                      (embedded template)
 
 | Category | Installed? | Source | Purpose |
 |----------|-----------|--------|---------|
-| **Installed** | Yes | Scaffold → target repo | `fullsend.yaml` shim (from `templates/shim-per-repo.yaml`), the `fullsend-fork-pr.yaml` fork PR stub (from `templates/fork-pr-per-repo.yaml`) and the `prioritize.yml` thin caller |
+| **Installed** | Yes | Scaffold → target repo | `fullsend.yaml` shim (from `templates/shim-per-repo.yaml`), the `fullsend-fork-pr.yaml` PR event workflow (from `templates/fork-pr-per-repo.yaml`) and the `prioritize.yml` thin caller |
 | **Layered** | No (runtime) or yes with `--vendor` | Upstream `@main` sparse checkout, or vendored at install | agents/, skills/, harness/, plugins/, scripts/, schemas/, env/ |
 | **Built in** | No | Embedded in the `fullsend` binary; `fullsend run` resolves a bare provider name to it | providers/, profiles/ |
 | **Upstream-only** | No (layered) or yes with `--vendor` | Referenced directly or vendored at install | .github/actions/, .github/scripts/ |

@@ -28,6 +28,16 @@ polls because an absent job may become visible later.
 
 **Composite action (`action.yml`):** The forge abstraction extends to `action.yml` bash scripts. New GitHub API operations in action steps should be implemented as `fullsend` CLI subcommands (under `internal/cli/`) that use `forge.Client`, not as inline `gh api` calls. Existing `gh api` calls in `action.yml` that predate this rule are grandfathered but should be migrated when touched. The startup-failure reporter is an explicit exception: it runs when installing the Fullsend CLI may itself have failed, so a CLI subcommand cannot be relied on to report that failure. It is limited to GitHub-originated events, validates its inputs, and uses the workflow token—or a separately supplied role token for an authorized cross-repository target—only for the target issue or pull request. The role token is passed through the dedicated reporting input and is not used for installation, cloning, provider credentials, or `fullsend run`.
 
+## Commit statuses
+
+`forge.Client.SetCommitStatus` publishes one context on a commit.
+`GetCommitStatus` returns its latest state or `nil` when absent. GitHub and
+Forgejo implement both. GitLab returns `forge.ErrNotSupported`. The GitHub
+review runner checks the PR head and the run attempt before finalizing a
+pending status. It rechecks ownership before retrying a write. The
+[GitHub API](https://docs.github.com/en/rest/commits/statuses) appends
+statuses and offers no atomic compare-and-set operation.
+
 ## Security considerations for destructive operations
 
 Forge methods that modify or destroy resources — closing PRs/MRs, deleting branches/refs, merging, force-pushing, and writing or committing new content to a branch or resource identified by a predictable name — require ownership or authorization verification at the **call site**, not inside the forge method itself. The forge method is a thin transport layer; it should not encode policy about who is allowed to act. The caller has the context to decide whether the operation is safe. The write itself is the consequential action even when no delete occurs: committing onto a well-known branch overwrites whoever currently occupies that ref.

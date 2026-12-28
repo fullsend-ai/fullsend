@@ -442,6 +442,9 @@ type FakeClient struct {
 	// Errors["CreatePipelineSchedule"]. A nil entry means no error for that call.
 	CreatePipelineScheduleErrSeq []error
 
+	// CommitStatuses stores the latest status per owner/repo, SHA and context.
+	CommitStatuses map[[3]string]CommitStatus
+
 	// Pull request head SHA for GetPullRequestHeadSHA.
 	PullRequestHeadSHA string
 
@@ -2304,6 +2307,8 @@ func (f *FakeClient) GetPullRequestInfo(_ context.Context, owner, repo string, n
 	if f.PullRequestInfos != nil {
 		key := fmt.Sprintf("%s/%s/%d", owner, repo, number)
 		if info, ok := f.PullRequestInfos[key]; ok {
+			info.Labels = slices.Clone(info.Labels)
+			info.Assignees = slices.Clone(info.Assignees)
 			return &info, nil
 		}
 	}
@@ -3668,4 +3673,41 @@ func (f *FakeClient) ReleaseProjectLease(_ context.Context, owner, repo, name, h
 		delete(f.ProjectLeases, key)
 	}
 	return nil
+}
+
+func (f *FakeClient) SetCommitStatus(ctx context.Context, owner, repo, sha string, s CommitStatus) error {
+	if guard := RetryGuard(ctx); guard != nil {
+		if err := guard(ctx); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.err("SetCommitStatus"); err != nil {
+		return err
+	}
+	if s.CreatedAt == "" {
+		s.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if s.Creator == "" {
+		s.Creator = f.AuthenticatedUser
+	}
+	if f.CommitStatuses == nil {
+		f.CommitStatuses = make(map[[3]string]CommitStatus)
+	}
+	f.CommitStatuses[[3]string{owner + "/" + repo, sha, strings.ToLower(s.Context)}] = s
+	return nil
+}
+
+func (f *FakeClient) GetCommitStatus(_ context.Context, owner, repo, sha, name string) (*CommitStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.err("GetCommitStatus"); err != nil {
+		return nil, err
+	}
+	s, ok := f.CommitStatuses[[3]string{owner + "/" + repo, sha, strings.ToLower(name)}]
+	if !ok {
+		return nil, nil
+	}
+	return &s, nil
 }

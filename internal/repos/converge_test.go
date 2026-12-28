@@ -1249,7 +1249,7 @@ func TestConverge_RefUpgradeWithThinCallers(t *testing.T) {
 
 // TestConverge_RefUpgradeDeliversFullShimTemplate covers #9714: a ref
 // upgrade of a shim whose template also changed (pull_request_target →
-// pull_request) must deliver the full template at the new pin in one
+// workflow_run) must deliver the full template at the new pin in one
 // pass, not a pin-only rewrite that leaves content drift for a second run.
 // The dry run must report the same shim repair.
 func TestConverge_RefUpgradeDeliversFullShimTemplate(t *testing.T) {
@@ -1264,9 +1264,9 @@ func TestConverge_RefUpgradeDeliversFullShimTemplate(t *testing.T) {
 		markFullyInstalled(fc, "acme", "api")
 		populateScaffoldContent(t, fc, "acme", "api", "v1.0.0", "https://mint.example.com")
 		shim := string(fc.FileContents["acme/api/"+shimPath])
-		oldShim := strings.Replace(shim, "\n  pull_request:\n", "\n  pull_request_target:\n", 1)
+		oldShim := strings.Replace(shim, "\n  workflow_run:\n", "\n  pull_request_target:\n", 1)
 		if oldShim == shim {
-			t.Fatal("shim template has no pull_request trigger to rewrite")
+			t.Fatal("shim template has no workflow_run trigger to rewrite")
 		}
 		if installedShim != shimPath {
 			delete(fc.FileContents, "acme/api/"+shimPath)
@@ -1327,8 +1327,8 @@ func TestConverge_RefUpgradeDeliversFullShimTemplate(t *testing.T) {
 			t.Fatalf("committed %d shim files, want exactly 1", len(shims))
 		}
 		got := string(shims[0].Content)
-		if strings.Contains(got, "pull_request_target:") || !strings.Contains(got, "\n  pull_request:\n") {
-			t.Errorf("committed shim does not use the pull_request trigger:\n%s", got)
+		if strings.Contains(got, "pull_request_target:") || !strings.Contains(got, "\n  workflow_run:\n") {
+			t.Errorf("committed shim does not use the workflow_run trigger:\n%s", got)
 		}
 		if ref := extractWorkflowRef(shims[0].Content, GitHubForgeConfig()); ref != "v2.0.0" {
 			t.Errorf("committed shim ref = %q, want the plain tag v2.0.0 (pin style kept)", ref)
@@ -5245,7 +5245,7 @@ func TestConverge_BranchRefConsistentAcrossBatch(t *testing.T) {
 	for _, c := range commits {
 		for _, f := range c.files {
 			content := string(f.Content)
-			if strings.Contains(content, "fullsend-ai/fullsend/") && strings.Contains(content, "@") {
+			if strings.Contains(content, "uses: fullsend-ai/fullsend/") {
 				// Check that the ref is @main, not @SHA.
 				if !strings.Contains(content, "@main") {
 					t.Errorf("%s/%s file %s uses a non-main ref — expected @main for branch-ref install",

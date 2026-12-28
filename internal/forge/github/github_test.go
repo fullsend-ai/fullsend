@@ -1155,6 +1155,9 @@ func TestGetPullRequestInfo(t *testing.T) {
 				"repo": map[string]any{"full_name": "owner/repo"},
 			},
 			"changed_files": 3,
+			"state":         "closed", "merged": true,
+			"labels":    []map[string]string{{"name": "one"}},
+			"assignees": []map[string]string{{"login": "alice"}},
 		})
 	}))
 	defer srv.Close()
@@ -1169,6 +1172,10 @@ func TestGetPullRequestInfo(t *testing.T) {
 	assert.Equal(t, "main", info.BaseRef)
 	assert.Equal(t, "base-sha", info.BaseSHA)
 	assert.Equal(t, 3, info.ChangedFiles)
+	assert.True(t, info.Merged)
+	assert.Equal(t, "closed", info.State)
+	assert.Equal(t, []string{"one"}, info.Labels)
+	assert.Equal(t, []string{"alice"}, info.Assignees)
 }
 
 func TestCreateChangeProposal(t *testing.T) {

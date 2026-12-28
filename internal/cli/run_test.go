@@ -10418,7 +10418,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	dir := t.TempDir()
 	for path, content := range map[string]string{
 		"agents/review.md":                "You are a review agent.",
-		"harness/review.yaml":             "agent: agents/review.md\nrole: review\npolicy: policies/base.yaml\n",
+		"harness/review.yaml":             "agent: agents/review.md\nrole: review\ncommit_status: gate\npolicy: policies/base.yaml\n",
 		"policies/base.yaml":              "version: 1\n",
 		"config.yaml":                     "agents:\n  - harness/review.yaml\n",
 		"behaviour/current-scenario.yaml": "ops:\n  - op: read_file\n    args: agent-run-marker\n  - op: wait\n    args: '1200'\n",
@@ -10433,7 +10433,10 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 		statusMintToken, statusNewForgeClientFn = origMint, origNewClient
 	})
 	var mintCalls atomic.Int32
-	statusMintToken = func(ctx context.Context, _ mintclient.MintRequest) (*mintclient.MintResult, error) {
+	statusMintToken = func(ctx context.Context, req mintclient.MintRequest) (*mintclient.MintResult, error) {
+		if req.Level == "status" {
+			return &mintclient.MintResult{Token: "ghs_status_token"}, nil
+		}
 		if mintCalls.Add(1) == 3 {
 			// The start-comment and agent-token mints are first; delay only
 			// finalizer minting beyond the HEAD budget but within its deadline.
@@ -10451,7 +10454,8 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 
 	t.Setenv("FULLSEND_RUNTIME", "dummy")
 	t.Setenv("GITHUB_RUN_ID", "run-42")
-	t.Setenv("PR_HEAD_SHA", "cancelled-head")
+	t.Setenv("PR_HEAD_SHA", reviewTestHead)
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "outputs"))
 	t.Setenv("PUSH_TOKEN", "")
 	t.Setenv("PUSH_TOKEN_SOURCE", "")
 	agentExecMarker := filepath.Join(t.TempDir(), "agent-exec")
@@ -10461,6 +10465,12 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	completedBeforeTeardown := false
 	printer := ui.New(runStatusEventWriter(func(line string) {
 		if strings.Contains(line, "Cleaning up sandbox") {
+			status, err := fc.GetCommitStatus(context.Background(), "org", "my-repo", reviewTestHead, "fullsend/review")
+			assert.NoError(t, err)
+			if assert.NotNil(t, status) {
+				assert.Equal(t, "error", status.State)
+				assert.Contains(t, status.Description, "cancelled")
+			}
 			comments, _ := fc.ListIssueComments(context.Background(), "org", "my-repo", 42)
 			for _, comment := range comments {
 				completedBeforeTeardown = completedBeforeTeardown || strings.Contains(comment.Body, "fullsend:status:terminal")
@@ -10472,6 +10482,7 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 	go func() {
 		done <- runAgent(ctx, "review", dir, "", repoDir, "", nil, false, "", "github", "", resolveFlags{maxDepth: 10, maxResources: 50}, statusOpts{
 			statusRepo:    "org/my-repo",
+			runURL:        "https://example.test/org/my-repo/actions/runs/42",
 			statusNum:     42,
 			mintURL:       "https://mint.example.com",
 			trackerSource: "github",
@@ -10493,6 +10504,10 @@ func TestRunAgent_CancelledReviewFinalizesBeforeSandboxTeardown(t *testing.T) {
 		case <-ticker.C:
 		}
 	}
+	pending, err := fc.GetCommitStatus(ctx, "org", "my-repo", reviewTestHead, "fullsend/review")
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	assert.Equal(t, "pending", pending.State)
 	cancel()
 	select {
 	case <-done:

@@ -4676,6 +4676,15 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	}
 
 	var pr struct {
+		State  string `json:"state"`
+		Draft  bool   `json:"draft"`
+		Merged bool   `json:"merged"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+		Assignees []struct {
+			Login string `json:"login"`
+		} `json:"assignees"`
 		Number  int    `json:"number"`
 		HTMLURL string `json:"html_url"`
 		User    struct {
@@ -4703,7 +4712,12 @@ func (c *LiveClient) GetPullRequestInfo(ctx context.Context, owner, repo string,
 	headRepo := pr.Head.Repo.FullName
 	baseRepo := pr.Base.Repo.FullName
 	isFork := headRepo == "" || baseRepo == "" || !strings.EqualFold(headRepo, baseRepo)
+	var assignees []string
+	for _, user := range pr.Assignees {
+		assignees = append(assignees, user.Login)
+	}
 	return &forge.PullRequestInfo{
+		State: pr.State, Draft: pr.Draft, Merged: pr.Merged, Labels: labelNames(pr.Labels), Assignees: assignees,
 		Number:       pr.Number,
 		HTMLURL:      pr.HTMLURL,
 		HeadRepo:     headRepo,

@@ -80,6 +80,9 @@ inputs:
       status comment tokens and agent runtime tokens (GH_TOKEN,
       PUSH_TOKEN, REVIEW_TOKEN) minted by mintAgentToken().
     default: ""
+  pr-base-sha:
+    description: Verified same-repository relay base checked out in the caller workspace.
+    default: ""
   pr-head-sha:
     description: >-
       PR head commit SHA, passed explicitly by per-repo (workflow_call)
@@ -694,6 +697,7 @@ runs:
         STATUS_COMMENT_ID: ${{ inputs.status-comment-id }}
         MINT_URL: ${{ inputs.mint-url }}
         PR_HEAD_SHA: ${{ inputs.pr-head-sha }}
+        FULLSEND_RELAY_BASE_SHA: ${{ inputs.pr-base-sha }}
         FULLSEND_GCP_WIF_PROVIDER: ${{ inputs.gcp_wif_provider }}
         FULLSEND_GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
         FULLSEND_GITHUB_RUNNER_SECRETS_FILE: ${{ steps.runner-secrets.outputs.path }}
@@ -790,7 +794,7 @@ runs:
         FULLSEND_DIR: ${{ inputs.fullsend-dir }}
         # For GetRef of agents@v0 (SHA pin). Not sent to raw.githubusercontent.com.
         GH_TOKEN: ${{ inputs.github_token }}
-        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_BASE_SHA: ${{ inputs.pr-base-sha || github.event.pull_request.base.sha }}
       run: |
         set -euo pipefail
         MEASURE_ARGS=(--agent "${AGENT}" --output-dir "${GITHUB_WORKSPACE}/output")
@@ -930,7 +934,7 @@ runs:
     - name: Finalize orphaned status comment
       # Runs last (after all other always() steps) so job.status reflects
       # the job's true final outcome, not just the fullsend run outcome.
-      if: always() && inputs.agent != '__install_only__' && inputs.status-repo != '' && inputs.status-number != '' && inputs.mint-url != ''
+      if: always() && inputs.agent != '__install_only__' && inputs.status-repo != '' && inputs.status-number != '' && (inputs.mint-url != '' || steps.run.outputs.review_status_sha != '')
       shell: bash
       env:
         MINT_URL: ${{ inputs.mint-url }}
@@ -940,6 +944,10 @@ runs:
         RUN_ID: ${{ github.run_id }}
         RUN_URL: ${{ inputs.run-url }}
         JOB_STATUS: ${{ job.status }}
+        REVIEW_STATUS_SHA: ${{ steps.run.outputs.review_status_sha }}
+        FULLSEND_REVIEW_CLAIM: ${{ steps.run.outputs.review_status_claim }}
+        FULLSEND_REVIEW_PRIOR_SUCCESS_ID: ${{ steps.run.outputs.review_status_prior_success }}
+        REVIEW_STATUS_FINALIZED: ${{ steps.run.outputs.review_status_finalized }}
         HARNESS_ROLE: ${{ steps.run.outputs.role }}
         SUPPLIED_ROLE: ${{ inputs.role }}
         WAS_SKIPPED: ${{ steps.run.outputs.skipped }}
@@ -1026,8 +1034,13 @@ runs:
         # reconciliation path working, but retain built-in-review retry
         # guidance whenever the installed CLI supports it.
         if [[ "${AGENT}" == "review" ]] \
-          && fullsend reconcile-status --help 2>&1 | grep -F -- '--review-run' >/dev/null; then
+          && RECONCILE_HELP=$(fullsend reconcile-status --help 2>&1) \
+          && [[ "$RECONCILE_HELP" == *--review-run* ]]; then
           RECONCILE_FLAGS+=(--review-run)
+          if [[ -n "${REVIEW_STATUS_SHA:-}" && "${REVIEW_STATUS_FINALIZED:-}" != "true" \
+            && "$RECONCILE_HELP" == *--review-status-sha* ]]; then
+            RECONCILE_FLAGS+=(--review-status-sha "${REVIEW_STATUS_SHA}")
+          fi
         fi
         fullsend reconcile-status "${RECONCILE_FLAGS[@]+"${RECONCILE_FLAGS[@]}"}" || {
           echo "::warning::Could not reconcile orphaned status comment"

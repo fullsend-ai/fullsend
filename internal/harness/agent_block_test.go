@@ -476,3 +476,22 @@ func TestRuntimeFetchLayer(t *testing.T) {
 	assert.Empty(t, h.AllowedRemoteResources)
 	assert.False(t, h.AllowRuntimeFetch)
 }
+
+func TestAgentBlockCommitStatus(t *testing.T) {
+	path := writeTestHarness(t, t.TempDir(), "review.yaml", blockTestHarness+"\ncommit_status: gate\n")
+	h, err := loadWithBlocks(t, path, ComposeOpts{}, "timeout_minutes: 90")
+	require.NoError(t, err)
+	assert.Equal(t, CommitStatusGate, h.CommitStatus)
+	h, err = loadWithBlocks(t, path, ComposeOpts{}, "commit_status: progress", "commit_status: off")
+	require.NoError(t, err)
+	assert.Equal(t, CommitStatusOff, h.CommitStatus)
+	_, err = loadWithBlocks(t, path, ComposeOpts{}, "commit_status: typo")
+	require.ErrorContains(t, err, "commit_status")
+}
+
+func TestReviewStatusPrivilegeIsHostOnly(t *testing.T) {
+	h := Harness{Role: "review", PrivilegeLevels: map[string]string{PrivilegeStageRuntime: "status"}}
+	require.ErrorContains(t, h.validatePrivilegeLevels(), "reserved for the host")
+	h.Role = "custom"
+	require.NoError(t, h.validatePrivilegeLevels())
+}

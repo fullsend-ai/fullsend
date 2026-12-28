@@ -17,7 +17,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/normevent"
 )
 
-// The fork pull request path (fullsend-fork-pr.yaml -> the shim's
+// The PR relay path (fullsend-fork-pr.yaml -> the shim's
 // workflow_run trigger -> reusable-dispatch.yml): stub and shim shape, the
 // route job's PR resolution and routing, and the wiring that hands the
 // resolved PR to the CEL route, the payload and the stage jobs.
@@ -32,6 +32,7 @@ type stubWorkflow struct {
 	Jobs        map[string]struct {
 		If    string `yaml:"if"`
 		Steps []struct {
+			If   string            `yaml:"if"`
 			Uses string            `yaml:"uses"`
 			Run  string            `yaml:"run"`
 			With map[string]string `yaml:"with"`
@@ -53,26 +54,27 @@ func TestForkPRStubTemplate(t *testing.T) {
 			var wf stubWorkflow
 			require.NoError(t, yaml.Unmarshal(content, &wf))
 			assert.Equal(t, ForkPRStubWorkflowName, wf.Name, "the shim's workflow_run trigger names the stub by its name")
-			require.Len(t, wf.On, 1, "the stub triggers on pull_request only")
-			require.Contains(t, wf.On, "pull_request")
-			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed"}, wf.On["pull_request"].Types)
-			assert.NotContains(t, wf.On["pull_request"].Types, "labeled", "a label never starts a fork PR review")
-			assert.NotNil(t, wf.Permissions)
-			assert.Empty(t, wf.Permissions, "the stub must have no permissions")
+			require.Len(t, wf.On, 2)
+			assert.ElementsMatch(t, []string{"opened", "synchronize", "ready_for_review", "closed", "labeled", "unlabeled"}, wf.On["pull_request"].Types)
+			assert.Equal(t, []string{"submitted"}, wf.On["pull_request_review"].Types)
+			require.NotNil(t, wf.Permissions)
+			require.Empty(t, wf.Permissions)
 			require.Len(t, wf.Jobs, 1)
-			for _, job := range wf.Jobs {
-				assert.Contains(t, job.If, "github.event.pull_request.head.repo.id != github.repository_id",
-					"the stub must skip same-repo PRs, which the shim handles directly")
-				assert.NotContains(t, job.If, "label")
-				for _, step := range job.Steps {
-					assert.Empty(t, step.Uses, "the stub runs no action: no checkout, no artifact upload")
-				}
+			job := wf.Jobs["fork-pr"]
+			require.Contains(t, job.If, "github.event.action != 'labeled' && github.event.action != 'unlabeled'")
+			require.Contains(t, job.If, "github.event_name == 'pull_request'")
+			require.Contains(t, job.If, "github.actor != 'dependabot[bot]'")
+			require.Len(t, job.Steps, 3)
+			assert.Equal(t, "github.event.pull_request.head.repo.id != github.repository_id", job.Steps[0].If)
+			assert.Empty(t, job.Steps[0].Uses)
+			for _, step := range job.Steps[1:] {
+				assert.Equal(t, "github.event.pull_request.head.repo.id == github.repository_id", step.If)
 			}
-			s := string(content)
-			assert.Contains(t, s, "runs-on: ubuntu-latest", "a GitHub-hosted runner, never a self-hosted one")
-			assert.NotContains(t, s, "secrets.")
-			assert.NotContains(t, s, "upload-artifact")
-			assert.NotContains(t, s, "checkout")
+			assert.Contains(t, job.Steps[2].Uses, "actions/upload-artifact@")
+			assert.Equal(t, "fullsend-pr-${{ github.run_attempt }}", job.Steps[2].With["name"])
+			assert.Contains(t, string(content), "runs-on: ubuntu-latest")
+			assert.NotContains(t, string(content), "secrets.")
+			assert.NotContains(t, string(content), "actions/checkout")
 		})
 	}
 }
@@ -100,13 +102,6 @@ func TestForkPRStubRender(t *testing.T) {
 	assert.Contains(t, paths, ForkPRStubPath, "per-repo installs ship the stub with the shim")
 }
 
-// stubGuard is the shim dispatch job's workflow_run clause.
-const stubGuard = "(github.event_name != 'workflow_run'\n" +
-	" || (github.event.workflow_run.event == 'pull_request'\n" +
-	"  && github.event.workflow_run.conclusion == 'success'\n" +
-	"  && github.event.workflow_run.path == '.github/workflows/fullsend-fork-pr.yaml'\n" +
-	"  && github.event.workflow_run.head_repository.id != github.repository_id))"
-
 func TestShimWorkflowRunTrigger(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -133,9 +128,9 @@ func TestShimWorkflowRunTrigger(t *testing.T) {
 			var wf callerWorkflow
 			require.NoError(t, yaml.Unmarshal(content, &wf))
 			dispatch := wf.Jobs["dispatch"]
-			assert.Contains(t, dispatch.If, stubGuard,
-				"the dispatch job runs workflow_run only for a successful pull_request run of the stub's path from a fork")
-			assert.Contains(t, stubGuard, ForkPRStubPath)
+			for _, guard := range []string{"github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.event == 'pull_request'", "github.event.workflow_run.path == '" + ForkPRStubPath + "'", "github.event.workflow_run.event == 'pull_request_review'", "github.event.workflow_run.head_repository.id == github.repository_id"} {
+				assert.Contains(t, dispatch.If, guard)
+			}
 		})
 	}
 }
@@ -747,6 +742,63 @@ func TestEvaluateCELRouteWorkflowRun(t *testing.T) {
 	}
 }
 
+func TestDetermineStagePRRelay(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	const reviewBot = "fullsend-ai-review[bot]"
+	for _, tc := range []struct {
+		action, sender, label, verdict, want string
+		draft                                bool
+	}{
+		{"synchronize", "writer", "", "", "review", false},
+		{"opened", "writer", "", "", "", true},
+		{"synchronize", "writer", "", "", "", true},
+		{"synchronize", "acme-coder[bot]", "", "", "review", true},
+		{"labeled", "writer", "fs:review:ready", "", "review", true},
+		{"labeled", "writer", "question", "", "", false},
+		{"labeled", "writer", "ready-for-review", "", "review", false},
+		{"closed", "writer", "", "", "retro", false},
+		{"closed", "triager", "", "", "", false},
+		{"submitted", reviewBot, "", "changes_requested", "fix", false},
+		{"submitted", reviewBot, "fullsend-no-fix", "changes_requested", "", false},
+		{"submitted", "writer", "", "changes_requested", "", false},
+		{"submitted", reviewBot, "", "approved", "", false},
+	} {
+		name := strings.Join([]string{tc.action, tc.sender, tc.label, tc.verdict}, "-")
+		if tc.draft {
+			name += "-draft"
+		}
+		t.Run(name, func(t *testing.T) {
+			ref := map[string]any{"repo": map[string]string{"full_name": "acme/widgets"}}
+			label := map[string]string{"name": tc.label}
+			sender := map[string]string{"login": tc.sender}
+			event := map[string]any{
+				"action": tc.action, "sender": sender, "label": label,
+				"pull_request": map[string]any{
+					"head": ref, "base": ref, "user": map[string]string{"login": "builder[bot]"},
+					"labels": []any{label}, "draft": tc.draft,
+				},
+			}
+			kind := "pull_request"
+			if tc.action == "submitted" {
+				kind = "pull_request_review"
+				event["review"] = map[string]any{"state": tc.verdict, "user": sender}
+			}
+			got := runRouteStep(t, "Determine stage", map[string]string{
+				"EVENT_NAME": "workflow_run", "EVENT_ACTION": "completed", "EVENT_SENDER_LOGIN": "outsider",
+				"GITHUB_REPOSITORY": "acme/widgets", "ORG_NAME": "acme", "ISSUE_LABELS": "",
+				"RELAY_EVENT": mustJSON(t, event), "RELAY_KIND": kind,
+			}, map[string]string{"bin/gh": permissionGHStub})
+			assert.Equal(t, tc.want, got.outputs["stage"])
+			if kind == "pull_request" {
+				assert.Equal(t, tc.action, got.outputs["event_action"])
+			} else {
+				assert.NotContains(t, got.outputs, "event_action", "reviews must not enter the built-in pull_request CEL route")
+			}
+		})
+	}
+}
+
 // The event payload of a fork PR's workflow_run carries the API PR, in the
 // shape the issue_comment path gives the stage jobs.
 func TestBuildEventPayloadWorkflowRun(t *testing.T) {
@@ -801,13 +853,21 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(content, &wf))
+	relay := wf.Jobs["pr-relay"]
+	assert.Equal(t, map[string]string{"actions": "read", "contents": "read", "pull-requests": "read"}, relay.Permissions)
+	assert.Contains(t, relay.If, "github.event.workflow_run.head_repository.id == github.repository_id")
+	assert.Contains(t, relay.If, "github.event.workflow_run.path == '"+ForkPRStubPath+"'")
+	for _, name := range []string{"route", "harness-dispatch"} {
+		assert.Contains(t, wf.Jobs[name].If, "needs.pr-relay.outputs.event != ''", name)
+	}
 	route := wf.Jobs["route"]
+	assert.Contains(t, route.If, "github.event.workflow_run.head_repository.id != github.repository_id")
 	order := map[string]int{}
 	for i, s := range route.Steps {
 		order[s.ID] = i
 		switch s.ID {
 		case "fork-pr":
-			assert.Equal(t, "github.event_name == 'workflow_run'", s.If)
+			assert.Equal(t, "github.event_name == 'workflow_run' && needs.pr-relay.outputs.event == ''", s.If)
 			assert.Equal(t, "${{ github.token }}", s.Env["GH_TOKEN"], "the lookup uses the read-only workflow token")
 			assert.Equal(t, ForkPRStubPath, s.Env["STUB_PATH"])
 		case "route":
@@ -825,7 +885,7 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 			assert.Equal(t, "steps.review-dedup-guard.outputs.allowed == 'true'", s.If, "step %q", s.Name)
 			assert.Less(t, order["review-dedup-guard"], i, "step %q needs the dedup guard", s.Name)
 			if s.ID == "review-diff" {
-				assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", s.Env["PR_NUMBER"])
+				assert.Equal(t, "${{ github.event.pull_request.number || needs.pr-relay.outputs.number || steps.fork-pr.outputs.number }}", s.Env["PR_NUMBER"])
 			}
 		case "payload":
 			assert.Equal(t, "${{ steps.pr-head.outputs.pr_json || steps.fork-pr.outputs.pr_json }}", s.Env["PR_HEAD_JSON"])
@@ -847,7 +907,7 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 		assert.Contains(t, st.If, "steps.route.outputs.stage == 'review'", "step %q", st.Name)
 		assert.Less(t, order["route"], i, "step %q needs the final stage", st.Name)
 		if pr, ok := st.Env["PR_NUMBER"]; ok {
-			assert.Equal(t, "${{ github.event.pull_request.number || steps.fork-pr.outputs.number }}", pr, "step %q", st.Name)
+			assert.Equal(t, "${{ github.event.pull_request.number || needs.pr-relay.outputs.number || steps.fork-pr.outputs.number }}", pr, "step %q", st.Name)
 		}
 	}
 	assert.Equal(t, 8, dedupSteps)
@@ -856,11 +916,127 @@ func TestForkPRWorkflowRunWiring(t *testing.T) {
 			assert.Less(t, order["fork-pr"], order[s.ID], "the PR is resolved before any token mint")
 		}
 	}
-	assert.Equal(t, "${{ steps.fork-pr.outputs.number }}", route.Outputs["pr_number"])
-	for _, job := range []string{"review", "retro"} {
-		assert.True(t, strings.HasSuffix(wf.Jobs[job].Concurrency.Group,
-			"${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}"), job)
+	assert.Equal(t, "${{ needs.pr-relay.outputs.number || steps.fork-pr.outputs.number }}", route.Outputs["pr_number"])
+	for _, job := range []string{"review", "fix", "retro"} {
+		assert.Contains(t, wf.Jobs[job].Concurrency.Group,
+			"${{ github.event.pull_request.number || github.event.issue.number || needs.route.outputs.pr_number }}", job)
 	}
+	assert.Contains(t, wf.Jobs["review"].Concurrency.Group, "fromJSON(needs.route.outputs.event_payload).pull_request.head.sha")
+	assert.Contains(t, wf.Jobs["harness-run"].Concurrency.Group, "matrix.event_payload.pull_request.head.sha")
 	assert.Contains(t, wf.Jobs["harness-dispatch"].If, "github.event_name != 'workflow_run'")
 	assert.NotContains(t, wf.Jobs["harness-run"].If, "workflow_run", "a precomputed matrix may come from any event")
+}
+
+// Exercise the shell exactly where each dispatch path invokes the CLI.
+// A missed override would feed a workflow_run "completed" event to the driver.
+func TestPRRelayDispatchInputs(t *testing.T) {
+	for _, tc := range []struct {
+		job, step, kind, action string
+	}{
+		{"route", "Evaluate CEL route", "pull_request", "labeled"},
+		{"harness-dispatch", "Run fullsend dispatch", "pull_request_review", "submitted"},
+	} {
+		t.Run(tc.job, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "fullsend")
+			require.NoError(t, os.Mkdir(bin, 0o755))
+			stub := `#!/usr/bin/env bash
+set -eu
+echo "$GITHUB_EVENT_NAME" > "$RUNNER_TEMP/event-name"
+echo "$*" > "$RUNNER_TEMP/args"
+cp "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/input.json"
+echo '{"decision":"run","include":[]}'
+`
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "fullsend"), []byte(stub), 0o755))
+			script := extractReusableDispatchStepScript(t, tc.job, tc.step)
+			script = strings.ReplaceAll(script, "${{ steps.triggers.outputs.has_triggers }}", "true")
+			body := mustJSON(t, map[string]any{
+				"action": tc.action, "sender": map[string]string{"login": "writer"},
+				"pull_request": map[string]int{"number": 7}, "label": map[string]string{"name": "ready-for-review"},
+				"review": map[string]string{"state": "approved"},
+			})
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = []string{
+				"PATH=" + bin + ":" + os.Getenv("PATH"), "RUNNER_TEMP=" + dir, "GITHUB_OUTPUT=" + filepath.Join(dir, "out"),
+				"GITHUB_EVENT_PATH=/nonexistent/workflow_run.json", "GITHUB_EVENT_NAME=workflow_run",
+				"EVENT_ACTION=completed", "ROUTE_AGENT=review", "ROUTED_ACTION=" + tc.action,
+				"RELAY_KIND=" + tc.kind, "RELAY_EVENT=" + body,
+			}
+			log, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(log))
+			read := func(name string) string {
+				b, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				return strings.TrimSpace(string(b))
+			}
+			assert.Equal(t, tc.kind, read("event-name"))
+			assert.Contains(t, read("args"), "--event-action "+tc.action)
+			assert.JSONEq(t, body, read("input.json"))
+		})
+	}
+}
+
+func TestPRRelayEmulatorOverlay(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("python3", "../../e2e/behaviour/github-emulator/pr-overlay.py", "fullsend-repo/templates", dir)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	var overlay struct{ Replace map[string]string }
+	raw, err := os.ReadFile(filepath.Join(dir, "pr-overlay.json"))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &overlay))
+	load := func(template string) stubWorkflow {
+		path, err := filepath.Abs(filepath.Join("fullsend-repo", template))
+		require.NoError(t, err)
+		raw, err := os.ReadFile(overlay.Replace[path])
+		require.NoError(t, err)
+		var wf stubWorkflow
+		require.NoError(t, yaml.Unmarshal(raw, &wf))
+		return wf
+	}
+	relay := load(ForkPRStubTemplate)
+	assert.True(t, strings.HasPrefix(relay.Jobs["fork-pr"].If, "false &&"))
+	shim := load("templates/shim-per-repo.yaml")
+	for event, config := range relay.On {
+		assert.Equal(t, config, shim.On[event], event)
+	}
+	assert.Contains(t, shim.Jobs["dispatch"].If, "github.event.pull_request.head.repo.id == github.repository_id")
+	assert.Contains(t, shim.Jobs["dispatch"].If, "fullsend/scaffold-install")
+}
+
+func TestPRRelayBaseSelection(t *testing.T) {
+	script := extractReusableDispatchStepScript(t, "pr-relay", "Verify PR selectors against GitHub")
+	for _, tc := range []struct {
+		branch, bases string
+		allowed       bool
+	}{
+		{"main", "", true},
+		{"release", "next\nrelease", true},
+		{"release", "release-candidate", false},
+		{"contributor", "", false},
+	} {
+		t.Run(tc.branch, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "pr-relay"), 0700))
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "fullsend"), 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "pr-relay", "pr-event.json"), []byte("{}"), 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fullsend", "fullsend"), []byte("#!/bin/sh\nprintf '%s\\n' \"$VERIFIED_EVENT\"\n"), 0700))
+			event := `{"pull_request":{"number":7,"base":{"ref":"` + tc.branch + `","sha":"` + forkHeadSHA + `"}}}`
+			output := filepath.Join(dir, "out")
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "RUNNER_TEMP=" + dir, "GITHUB_OUTPUT=" + output, "VERIFIED_EVENT=" + event, "DEFAULT_BRANCH=main", "TRUSTED_BASES=" + tc.bases}
+			log, err := cmd.CombinedOutput()
+			if !tc.allowed {
+				require.Error(t, err)
+				require.Contains(t, string(log), "FULLSEND_TRUSTED_PR_BASES")
+				require.NoFileExists(t, output)
+				return
+			}
+			require.NoError(t, err, string(log))
+			got, err := os.ReadFile(output)
+			require.NoError(t, err)
+			require.Contains(t, string(got), "base_sha="+forkHeadSHA+"\n")
+		})
+	}
 }

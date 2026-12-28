@@ -217,7 +217,7 @@ func mintedResult(role, level, host string) *world.MintProbeResult {
 		Level:               level,
 		Repos:               []string{"test-repo-07"},
 		Repository:          "halfsend-03/test-repo-07",
-		JobWorkflowRef:      "halfsend-03/" + host + "/.github/workflows/mint-probe.yml@refs/heads/main",
+		JobWorkflowRef:      "halfsend-03/" + host + "/.github/workflows/reusable-dispatch.yml@refs/heads/main",
 		RepositorySelection: "selected",
 		GrantedRepos:        []string{"halfsend-03/test-repo-07"},
 		GrantedPermissions:  perms,
@@ -231,7 +231,7 @@ func deniedResult(status int, message, host string) *world.MintProbeResult {
 		Message:        message,
 		OIDCVerified:   true,
 		Repository:     "halfsend-03/test-repo-07",
-		JobWorkflowRef: "halfsend-03/" + host + "/.github/workflows/mint-probe.yml@refs/heads/main",
+		JobWorkflowRef: "halfsend-03/" + host + "/.github/workflows/reusable-dispatch.yml@refs/heads/main",
 	}
 }
 
@@ -347,7 +347,7 @@ func TestMintScopeFeature_RowsMatchSteps(t *testing.T) {
 		}
 	}
 
-	// Every fullsend-test role mints at both levels, and every policy
+	// Every fullsend-test role mints at each of its levels, and every policy
 	// answer has a row.
 	for role, levels := range mintProbeRolePermissions {
 		for level := range levels {
@@ -405,8 +405,8 @@ func TestMintProbeWorkflow_InputsMatchShim(t *testing.T) {
 	require.Len(t, parsed.Jobs, 2)
 
 	control, subject := parsed.Jobs["control"], parsed.Jobs["subject"]
-	assert.Equal(t, "halfsend-03/test-repo-07-mint-host/.github/workflows/mint-probe.yml@main", control.Uses)
-	assert.Equal(t, "halfsend-03/test-repo-07-mint-unapproved/.github/workflows/mint-probe.yml@main", subject.Uses)
+	assert.Equal(t, "halfsend-03/test-repo-07-mint-host/.github/workflows/reusable-dispatch.yml@main", control.Uses)
+	assert.Equal(t, "halfsend-03/test-repo-07-mint-unapproved/.github/workflows/reusable-dispatch.yml@main", subject.Uses)
 	assert.Equal(t, `["test-repo-07"]`, control.With["repos_json"])
 	assert.Equal(t, `["*"]`, subject.With["repos_json"])
 	assert.Equal(t, mintProbeControlArtifact, control.With["artifact_name"])
@@ -489,7 +489,7 @@ func TestClassifyMintProbeResult(t *testing.T) {
 }
 
 func TestParseMintProbeResult(t *testing.T) {
-	res, err := parseMintProbeResult([]byte(`{"outcome":"denied","http_status":401,"message":"authentication failed","repository":"o/r","job_workflow_ref":"o/h/.github/workflows/mint-probe.yml@refs/heads/main"}`))
+	res, err := parseMintProbeResult([]byte(`{"outcome":"denied","http_status":401,"message":"authentication failed","repository":"o/r","job_workflow_ref":"o/h/.github/workflows/reusable-dispatch.yml@refs/heads/main"}`))
 	require.NoError(t, err)
 	assert.Equal(t, 401, res.HTTPStatus)
 	assert.Equal(t, "o/r", res.Repository)
@@ -498,6 +498,21 @@ func TestParseMintProbeResult(t *testing.T) {
 	assert.ErrorContains(t, err, "unknown outcome")
 	_, err = parseMintProbeResult([]byte(`not json`))
 	assert.Error(t, err)
+}
+
+func TestMintProbeReviewStatusPermissions(t *testing.T) {
+	status := mintedResult("review", "status", "h")
+	require.Equal(t, map[string]string{"statuses": "write", "metadata": "read"}, status.GrantedPermissions)
+	require.NoError(t, checkMintProbePermissions(status, "review", "status"))
+	delete(status.GrantedPermissions, "statuses")
+	require.NoError(t, checkMintProbePermissions(status, "review", "status"))
+	status.GrantedPermissions["contents"] = "read"
+	require.ErrorContains(t, checkMintProbePermissions(status, "review", "status"), "unexpected contents")
+	for _, level := range []string{"read", "write"} {
+		agent := mintedResult("review", level, "h")
+		agent.GrantedPermissions["statuses"] = "write"
+		require.ErrorContains(t, checkMintProbePermissions(agent, "review", level), "unexpected statuses")
+	}
 }
 
 func TestCheckMintProbePermissions(t *testing.T) {
@@ -568,11 +583,11 @@ func TestThenMintProbeOutcome(t *testing.T) {
 			expected: "scope-denied", wantErr: "infrastructure failure (oidc)"},
 		{name: "server failure cannot satisfy a denial", arrangement: "approved", control: control(),
 			subject: &world.MintProbeResult{Outcome: "error", Error: "http", HTTPStatus: 503, Repository: "halfsend-03/test-repo-07",
-				JobWorkflowRef: "halfsend-03/" + approved + "/.github/workflows/mint-probe.yml@refs/heads/main"},
+				JobWorkflowRef: "halfsend-03/" + approved + "/.github/workflows/reusable-dispatch.yml@refs/heads/main"},
 			expected: "scope-denied", wantErr: "infrastructure failure (server)"},
 		{name: "a subject-only OIDC verification failure cannot satisfy a host denial", arrangement: "unapproved", control: control(),
 			subject: &world.MintProbeResult{Outcome: "error", Error: "oidc", Message: "the OIDC token failed verification: signature does not verify", Repository: "halfsend-03/test-repo-07",
-				JobWorkflowRef: "halfsend-03/" + unapproved + "/.github/workflows/mint-probe.yml@refs/heads/main"},
+				JobWorkflowRef: "halfsend-03/" + unapproved + "/.github/workflows/reusable-dispatch.yml@refs/heads/main"},
 			expected: "host-denied", wantErr: "infrastructure failure (oidc)"},
 		{name: "a 401 for a token the probe did not verify cannot satisfy a host denial", arrangement: "unapproved", control: control(),
 			subject: func() *world.MintProbeResult {
@@ -847,7 +862,7 @@ func TestGivenMintProbe_CreatesHosts(t *testing.T) {
 	require.NoError(t, givenMintProbe(context.Background(), w, "github", "approved"))
 	assert.Equal(t, []string{"test-repo-07-mint-host"}, scmDriver.createdRepos)
 	assert.Equal(t, []string{"test-repo-07-mint-host"}, scmDriver.publicRepos)
-	assert.Equal(t, mintProbeWorkflow, scmDriver.commits["test-repo-07-mint-host:.github/workflows/mint-probe.yml"])
+	assert.Equal(t, mintProbeWorkflow, scmDriver.commits["test-repo-07-mint-host:.github/workflows/reusable-dispatch.yml"])
 	assert.Equal(t, "test-repo-07-mint-host", w.MintProbe.SubjectHostRepo)
 	assert.Equal(t, []string{"test-repo-07-mint-host"}, w.MintProbe.CreatedRepos)
 
@@ -856,7 +871,7 @@ func TestGivenMintProbe_CreatesHosts(t *testing.T) {
 	require.NoError(t, givenMintProbe(context.Background(), w, "github", "unapproved"))
 	assert.Equal(t, []string{"test-repo-07-mint-host", "test-repo-07-mint-unapproved"}, scmDriver.createdRepos)
 	assert.Equal(t, "test-repo-07-mint-unapproved", w.MintProbe.SubjectHostRepo)
-	assert.Contains(t, scmDriver.commits, "test-repo-07-mint-unapproved:.github/workflows/mint-probe.yml")
+	assert.Contains(t, scmDriver.commits, "test-repo-07-mint-unapproved:.github/workflows/reusable-dispatch.yml")
 }
 
 func TestGivenMintProbe_StaleHostRepo(t *testing.T) {
@@ -898,7 +913,7 @@ func TestGivenMintProbe_SlowStaleDeletion(t *testing.T) {
 	assert.Equal(t, 3, scmDriver.createCalls, "create is retried while the name is reserved")
 	assert.Equal(t, []string{"test-repo-07-mint-host"}, scmDriver.createdRepos)
 	assert.Equal(t, []string{"test-repo-07-mint-host"}, w.MintProbe.CreatedRepos)
-	assert.Contains(t, scmDriver.commits, "test-repo-07-mint-host:.github/workflows/mint-probe.yml")
+	assert.Contains(t, scmDriver.commits, "test-repo-07-mint-host:.github/workflows/reusable-dispatch.yml")
 
 	// A repository that never stops being visible fails before any create.
 	scmDriver = newFakeMintProbeSCM()
@@ -1209,7 +1224,7 @@ func signedProbeOIDC(t *testing.T, o probeOIDC) (token, jwks string) {
 		"nbf":              now - 10,
 		"iat":              now - 10,
 		"repository":       "o/r",
-		"job_workflow_ref": "o/h/.github/workflows/mint-probe.yml@refs/heads/main",
+		"job_workflow_ref": "o/h/.github/workflows/reusable-dispatch.yml@refs/heads/main",
 	}
 	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "probe-test-kid"}
 	for _, m := range []struct{ dst, src map[string]any }{{claims, o.claims}, {header, o.header}} {

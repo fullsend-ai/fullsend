@@ -1229,7 +1229,7 @@ registration setting.
 | triage | `contents:read`, `issues:write` |
 | coder | `checks:read`, `contents:write`, `issues:write`, `packages:read`, `pull_requests:write` |
 | fix | Reuses the coder app and PEM; the fix stage mints the `coder` role and therefore uses the coder permission set. |
-| review | `checks:read`, `contents:write`, `issues:write`, `pull_requests:write` |
+| review | `checks:read`, `contents:write`, `issues:write`, `pull_requests:write`, `statuses:write` |
 | retro | `actions:read`, `contents:read`, `issues:write`, `pull_requests:write` |
 | prioritize | `contents:read`, `issues:write`, `organization_projects:write` |
 
@@ -1237,6 +1237,11 @@ The `fix` row is a hosted-mint dispatch alias: fix workflows mint the `coder`
 role and reuse `fullsend-test-coder` and `TEST_CODER_PEM`; it is not a separate
 App registration in that setup. Per-repo setup may still request the literal
 `fix` role and create a role-specific App for that repository.
+
+The review host requests `statuses:write` on a separate `status` token
+limited to the calling repository. The regular `read` and `write` tokens
+keep their existing permissions. An installation awaiting approval can
+still run reviews, but it cannot publish the commit status.
 
 ### Operator notes
 

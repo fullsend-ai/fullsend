@@ -1303,3 +1303,12 @@ func (c *LiveClient) postApprovalFallbackNote(ctx context.Context, proj string, 
 	noteResp.Body.Close()
 	return nil
 }
+
+// External GitLab commit statuses create pipeline jobs with different state semantics.
+func (c *LiveClient) SetCommitStatus(context.Context, string, string, string, forge.CommitStatus) error {
+	return forge.ErrNotSupported
+}
+
+func (c *LiveClient) GetCommitStatus(context.Context, string, string, string, string) (*forge.CommitStatus, error) {
+	return nil, forge.ErrNotSupported
+}

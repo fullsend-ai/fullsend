@@ -667,3 +667,20 @@ func TestDotSegmentsAreRejected(t *testing.T) {
 	assert.True(t, forge.IsNotFound(err), "dots inside a segment are ordinary: %v", err)
 	assert.Len(t, f.reqs(), 1)
 }
+
+func TestCommitStatus(t *testing.T) {
+	f, c := newFakePulls(t)
+	f.handle("POST /statuses/head", respond(201, map[string]any{}))
+	f.handle("GET /commits/head/status", respond(200, map[string]any{"statuses": []map[string]string{{"context": "ci", "status": "success", "target_url": "https://example.test/review", "description": "Done"}}}))
+	want := forge.CommitStatus{Context: "ci", State: "success", TargetURL: "https://example.test/review", Description: "Done"}
+	require.NoError(t, c.SetCommitStatus(t.Context(), "o", "r", "head", want))
+	assert.Equal(t, "success", f.reqs()[0].Body["state"])
+	got, err := c.GetCommitStatus(t.Context(), "o", "r", "head", "ci")
+	require.NoError(t, err)
+	assert.Equal(t, &want, got)
+	got, err = c.GetCommitStatus(t.Context(), "o", "r", "head", "other")
+	require.NoError(t, err)
+	assert.Nil(t, got)
+	_, err = c.GetCommitStatus(t.Context(), "o", "r", "bad", "ci")
+	require.Error(t, err)
+}

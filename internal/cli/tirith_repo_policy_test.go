@@ -181,6 +181,21 @@ func TestAttachTirithRepoPolicy(t *testing.T) {
 	noEnv := func(string) string { return "" }
 	h := &harness.Harness{Agent: "agent.md"}
 
+	t.Run("uses the verified caller checkout even if the target lacks the release base", func(t *testing.T) {
+		boot, err := newHarnessBootstrap(h, nil, "sb", "agent", "", nil, nil, "", "/sandbox/workspace/repo", false)
+		require.NoError(t, err)
+		env := map[string]string{"GITHUB_WORKSPACE": dir, "GITHUB_EVENT_NAME": "workflow_run", "FULLSEND_RELAY_BASE_SHA": gitT(t, dir, "rev-parse", "HEAD")}
+		getenv := func(name string) string { return env[name] }
+		other := newPolicyRepo(t, map[string]string{tirithRepoPolicyPath: "wrong policy"})
+		_, err = attachTirithRepoPolicy(t.Context(), boot, other, getenv)
+		require.NoError(t, err)
+		files := security.HookFiles(boot.(*harnessBootstrapWithHooks).SandboxHookConfig())
+		require.Equal(t, testTirithPolicy, string(files[security.TirithRepoPolicyFile]))
+		env["FULLSEND_RELAY_BASE_SHA"] = strings.Repeat("a", 40)
+		_, err = attachTirithRepoPolicy(t.Context(), boot, other, getenv)
+		require.ErrorContains(t, err, "verified PR base unavailable")
+	})
+
 	t.Run("stages onto the hooks bootstrap", func(t *testing.T) {
 		boot, err := newHarnessBootstrap(h, nil, "sb", "agent", "", nil, nil, "", "/sandbox/workspace/repo", false)
 		require.NoError(t, err)

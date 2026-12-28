@@ -3,13 +3,18 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/fullsend-ai/fullsend/internal/appsetup"
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	"github.com/fullsend-ai/fullsend/internal/harness"
+	"github.com/fullsend-ai/fullsend/internal/mintcore"
 	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/sticky"
 	"github.com/fullsend-ai/fullsend/internal/ui"
@@ -65,12 +70,27 @@ func newReviewDedupCmd() *cobra.Command {
 			}
 
 			result := decideReviewDedup(cmd.Context(), client, owner, repoName, pr, appSet, appClientID)
+			var check *reviewStatus
+			if publish && result.Skip && forgeName == repos.ForgeGitHub {
+				check, err = dedupReviewStatus(owner, repoName, result)
+				if err != nil {
+					result = reviewDedupResult{Reason: err.Error(), Warning: true}
+				}
+			}
 			writeReviewDedupOutput(cmd, result)
 			if publish && result.Skip {
 				// Progress goes to stderr: stdout carries the key=value
 				// lines the workflow parses.
-				if err := publishReviewSkip(cmd.Context(), client, owner, repoName, pr, result.PriorURL, ui.New(cmd.ErrOrStderr())); err != nil {
-					fmt.Fprintln(cmd.ErrOrStderr(), "::warning::Could not publish review skip note; running review")
+				postNote := func(ctx context.Context) error {
+					return publishReviewSkip(ctx, client, owner, repoName, pr, result.PriorURL, ui.New(cmd.ErrOrStderr()))
+				}
+				if check != nil {
+					err = check.reuseApproval(cmd.Context(), client, pr, *result.Approval, postNote)
+				} else {
+					err = postNote(cmd.Context())
+				}
+				if err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "::warning::Could not publish review skip note or confirm status. Running a full review: %v\n", err)
 					fmt.Fprintln(cmd.OutOrStdout(), "skipped=false")
 					return nil
 				}
@@ -96,6 +116,8 @@ func newReviewDedupCmd() *cobra.Command {
 }
 
 type reviewDedupResult struct {
+	HeadSHA  string
+	Approval *forge.PullRequestReview
 	Skip     bool
 	PriorURL string
 	Reason   string
@@ -190,7 +212,8 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 		result.Reason, result.Warning = "formal reviews are unavailable", true
 		return result
 	}
-	if !hasApprovedReview(reviews, owner, appSet, priorHead, after.HeadSHA) {
+	approval := approvedReview(reviews, owner, appSet, priorHead, after.HeadSHA)
+	if approval == nil {
 		result.Reason = "no approved bot review for the reviewed head"
 		return result
 	}
@@ -209,6 +232,12 @@ func decideReviewDedup(ctx context.Context, client forge.Client, owner, repo str
 	if final.BaseSHA != after.BaseSHA || final.HeadSHA != after.HeadSHA {
 		result.Reason = "pull request changed before deduplication could be confirmed"
 		return result
+	}
+	result.HeadSHA = final.HeadSHA
+	// Legacy skips tolerate a dismissal on push. Publishing a new success
+	// requires an active approval by the App whose comment carries the hash.
+	if approval.ID > 0 && approval.State == "APPROVED" && approval.User == prior.Author {
+		result.Approval = approval
 	}
 	result.Skip = true
 	result.PriorURL = prior.HTMLURL
@@ -253,7 +282,7 @@ func reviewHashAndHead(body string) (string, string) {
 	return hash, head
 }
 
-// hasApprovedReview reports whether the bot's latest formal review is the
+// approvedReview returns the bot's latest formal review if it is the
 // approval of head. Besides a live APPROVED review it accepts one that GitHub
 // later marked DISMISSED, because repositories that dismiss stale approvals on
 // push do so before the synchronize dispatch runs. GitHub overwrites the
@@ -270,8 +299,18 @@ func reviewHashAndHead(body string) (string, string) {
 // a push. A manual dismissal followed by an unchanged-diff push is therefore
 // also treated as approved and its synchronize review is skipped; a manual
 // review trigger still forces a review.
-func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, currentHead string) bool {
-	logins := reviewBotLogins(owner, appSet)
+func approvedReview(reviews []forge.PullRequestReview, owner, appSet, head, currentHead string) *forge.PullRequestReview {
+	latest := latestBotReview(reviews, reviewBotLogins(owner, appSet))
+	if latest == nil || latest.CommitID == "" || !strings.EqualFold(latest.CommitID, head) {
+		return nil
+	}
+	if latest.State == "APPROVED" || (latest.State == "DISMISSED" && currentHead != "" && !strings.EqualFold(currentHead, head)) {
+		return latest
+	}
+	return nil
+}
+
+func latestBotReview(reviews []forge.PullRequestReview, logins map[string]bool) *forge.PullRequestReview {
 	var latest *forge.PullRequestReview
 	for i := range reviews {
 		review := &reviews[i]
@@ -289,17 +328,7 @@ func hasApprovedReview(reviews []forge.PullRequestReview, owner, appSet, head, c
 			latest = review
 		}
 	}
-	if latest == nil || latest.CommitID == "" || !strings.EqualFold(latest.CommitID, head) {
-		return false
-	}
-	switch latest.State {
-	case "APPROVED":
-		return true
-	case "DISMISSED":
-		return currentHead != "" && !strings.EqualFold(currentHead, head)
-	default:
-		return false
-	}
+	return latest
 }
 
 // publishReviewSkip posts a new skip note at the end of the thread for every
@@ -358,4 +387,123 @@ func reviewBotLogins(owner, appSet string) map[string]bool {
 		logins[appSet+"-review[bot]"] = true
 	}
 	return logins
+}
+
+// Route runs before the agent harness is fetched. Read only the trusted
+// repository layers. Do not fetch or execute a PR's harness to decide a skip.
+func dedupReviewStatus(owner, repo string, result reviewDedupResult) (*reviewStatus, error) {
+	dir := os.Getenv("FULLSEND_REVIEW_STATUS_DIR")
+	if dir == "" {
+		return nil, nil
+	}
+	cfg, err := config.LoadConfigWriter(dir, config.LoadOpts{MissingOK: true})
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve review status setting: %w", err)
+	}
+	var mode harness.CommitStatusMode
+	var role string
+	for _, block := range config.HarnessBlocksFor(cfg.AgentEntries(), "review") {
+		var h harness.Harness
+		if err := block.DecodeStrict(&h); err != nil {
+			return nil, err
+		}
+		if h.Role != "" {
+			role = h.Role
+		}
+		if h.CommitStatus != "" {
+			mode = h.CommitStatus
+		}
+	}
+	// A custom source can inherit an opt-in from its base. Route cannot
+	// inspect that remote harness safely. Run it unless the entry explicitly
+	// declares how to handle the status.
+	if entry, ok := config.AgentSettingsFor(cfg.AgentEntries(), "review"); ok && entry.Source != "" {
+		if mode == "" {
+			return nil, fmt.Errorf("review source may define its own commit status")
+		}
+		if mode.Enabled() && role == "" {
+			return nil, fmt.Errorf("cannot verify the custom review source's role")
+		}
+	}
+	if mode == "" || mode == harness.CommitStatusOff {
+		return nil, nil
+	}
+	if role != "" && role != "review" {
+		return nil, fmt.Errorf("only the review role can reuse a review status")
+	}
+	if !mode.Enabled() || result.Approval == nil || !hexSHARe.MatchString(result.Approval.CommitID) ||
+		!hexSHARe.MatchString(result.HeadSHA) || !strings.EqualFold(result.HeadSHA, os.Getenv("FULLSEND_REVIEW_HEAD_SHA")) {
+		return nil, fmt.Errorf("cannot reuse an approval on this PR head")
+	}
+	endpoint, _ := resolveMintURL(os.Getenv("FULLSEND_REVIEW_MINT_URL"), cfg, os.Getenv)
+	if endpoint == "" {
+		return nil, fmt.Errorf("no review status mint configured")
+	}
+	return &reviewStatus{owner: owner, repo: repo, sha: result.HeadSHA, mintURL: endpoint, target: result.PriorURL}, nil
+}
+
+func (s *reviewStatus) reuseApproval(ctx context.Context, reader forge.Client, pr int, approval forge.PullRequestReview, postNote func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c, err := newGitHubRoleClient(ctx, s.mintURL, "review", s.repo, mintcore.LevelStatus)
+	if err != nil {
+		return err
+	}
+	// The installation may have changed since the original approval.
+	login, err := c.GetAuthenticatedUser(ctx)
+	if err != nil {
+		return err
+	}
+	if login == "" || login != approval.User {
+		return fmt.Errorf("the review App did not author the approval")
+	}
+	approvedHead := approval.CommitID
+	var prior *forge.CommitStatus
+	// A failed or interrupted rerun supersedes the older approval even
+	// when its sticky comment is still present on the previous head.
+	if !strings.EqualFold(approvedHead, s.sha) {
+		prior, err = c.GetCommitStatus(ctx, s.owner, s.repo, approvedHead, reviewStatusName)
+		if err != nil {
+			return err
+		}
+		if prior != nil && (prior.State != forge.StatusSuccess || prior.Creator != login) {
+			return fmt.Errorf("the reviewed commit has no passing status")
+		}
+	}
+	current, err := c.GetCommitStatus(ctx, s.owner, s.repo, s.sha, reviewStatusName)
+	if err != nil {
+		return err
+	}
+	if current != nil && (current.State != forge.StatusSuccess || current.Creator != login) {
+		return fmt.Errorf("an earlier review on this commit did not pass")
+	}
+	// Do not advertise a skip before checking both heads, or publish
+	// success if the note fails and dispatch must run the review.
+	if err := postNote(ctx); err != nil {
+		return err
+	}
+	// A skip note and minimization can take several API calls. A new
+	// verdict on either head, or a dismissal, invalidates the original
+	// decision. Re-read the same review and statuses on every write retry.
+	verify := func(context.Context) error {
+		reviews, err := reader.ListPullRequestReviews(ctx, s.owner, s.repo, pr)
+		if err != nil {
+			return err
+		}
+		latest := latestBotReview(reviews, map[string]bool{login: true})
+		if latest == nil || latest.ID != approval.ID || latest.State != "APPROVED" || !strings.EqualFold(latest.CommitID, approvedHead) {
+			return fmt.Errorf("the original review is no longer approved")
+		}
+		if !strings.EqualFold(approvedHead, s.sha) {
+			if err := s.checkUnchanged(ctx, c, approvedHead, prior); err != nil {
+				return err
+			}
+		}
+		return s.checkUnchanged(ctx, c, s.sha, current)
+	}
+	if current != nil {
+		return verify(ctx)
+	}
+	guarded := forge.WithRetryGuard(ctx, verify)
+	return c.SetCommitStatus(guarded, s.owner, s.repo, s.sha, s.status(forge.StatusSuccess, "Unchanged diff. Reused the verified approval."))
 }

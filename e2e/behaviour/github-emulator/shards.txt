@@ -3,7 +3,7 @@
 # and a scenario takes two to three times longer under that load, so most
 # shards run two at a time. Balanced on measured scenario time, not count.
 # A Scenario Outline is listed by its own line, so its rows stay on one shard:
-# o holds mint-scope's 18 short rows, p bot-actor-authorization's three
+# o holds mint-scope's 19 short rows, p bot-actor-authorization's three
 # registered-bot rows.
 a 2 4 features/dispatch/fix-authorization.feature:47
 b 2 4 features/dispatch/fix-authorization.feature:16 features/dispatch/fork-dispatch.feature:114 features/platform/bot-role-lookup.feature:28

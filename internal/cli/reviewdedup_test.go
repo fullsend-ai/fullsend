@@ -189,30 +189,30 @@ func TestDecideReviewDedup_SkipsMatchingApprovedReview(t *testing.T) {
 	assert.False(t, result.Skip, "a head change before the final check must fail open")
 }
 
-func TestHasApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
+func TestApprovedReview_UsesLatestBotReviewWithoutAppMetadata(t *testing.T) {
 	const head = "0123456789012345678901234567890123456789"
 	reviews := []forge.PullRequestReview{
 		{User: "fullsend-ai-review[bot]", State: "APPROVED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 		{User: "fullsend-ai-review[bot]", State: "CHANGES_REQUESTED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 	}
-	assert.False(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
+	assert.Nil(t, approvedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
 	reviews[1].State = "APPROVED"
-	assert.True(t, hasApprovedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
+	assert.NotNil(t, approvedReview(reviews, "fullsend-ai", "fullsend-ai", head, head))
 }
 
-func TestHasApprovedReview_DismissedReview(t *testing.T) {
+func TestApprovedReview_DismissedReview(t *testing.T) {
 	const head = "0123456789012345678901234567890123456789"
 	const newHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	dismissed := []forge.PullRequestReview{
 		{User: "fullsend-ai-review[bot]", State: "DISMISSED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z"},
 	}
-	assert.True(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, newHead),
+	assert.NotNil(t, approvedReview(dismissed, "fullsend-ai", "fullsend-ai", head, newHead),
 		"a review dismissed after the head moved counts as the approval of the reviewed head")
-	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, head),
+	assert.Nil(t, approvedReview(dismissed, "fullsend-ai", "fullsend-ai", head, head),
 		"a dismissal while the reviewed head is current cannot come from a push")
-	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", head, ""),
+	assert.Nil(t, approvedReview(dismissed, "fullsend-ai", "fullsend-ai", head, ""),
 		"an unknown current head fails open")
-	assert.False(t, hasApprovedReview(dismissed, "fullsend-ai", "fullsend-ai", newHead, newHead),
+	assert.Nil(t, approvedReview(dismissed, "fullsend-ai", "fullsend-ai", newHead, newHead),
 		"a dismissed review for another commit does not count")
 }
 
@@ -340,7 +340,7 @@ func newValidReviewDedupFixture(t *testing.T) (*forge.FakeClient, string, string
 		CreatedAt: "2026-01-01T00:00:00Z", Body: "<!-- fullsend:review-agent -->\n<!-- fullsend:review-diff-hash:" + hash + " -->\n<!-- fullsend:review-head:" + head + " -->",
 	}}}
 	fc.PRReviews = map[string][]forge.PullRequestReview{"o/r/1": {{
-		User: "fullsend-ai-review[bot]", State: "APPROVED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z",
+		ID: 7, User: "fullsend-ai-review[bot]", State: "APPROVED", CommitID: head, SubmittedAt: "2026-01-01T00:00:01Z",
 	}}}
 	return fc, base, head
 }

@@ -37,10 +37,9 @@ func PerRepoThinCallerPaths() []string {
 	return out
 }
 
-// ForkPRStubPath is where a GitHub per-repo install puts the fork pull
-// request stub workflow. The stub runs on fork pull request events with no
-// permissions and no secrets; the shim's workflow_run trigger then resolves
-// the pull request from the default branch.
+// ForkPRStubPath retains the original fork workflow path across upgrades.
+// The permissionless relay now handles all PRs. The default branch checks
+// same-repo event selectors and resolves forks without reading artifacts.
 const ForkPRStubPath = ".github/workflows/fullsend-fork-pr.yaml"
 
 // ForkPRStubTemplate is the stub's template in the fullsend-repo scaffold.
