@@ -83,15 +83,14 @@ func (t ManagedTarget) Reconcile(reviewed, generated, latest []byte) (ManifestWr
 		return none, err
 	}
 
-	if before.GitHub.Repos[0].Name != current.GitHub.Repos[0].Name {
-		return none, errors.New("repository entry changed during install")
-	}
 	// A repository-level pin takes precedence in ResolveConfig. It must
 	// not hide a different platform default introduced by install.
 	if ref := after.GitHub.FullsendRef; ref != before.GitHub.FullsendRef && ref != t.Revision {
 		return none, errors.New("generated fullsend_ref does not match the reviewed revision")
 	}
-	entry := fmt.Sprintf("github.repos[%q].config.", before.GitHub.Repos[0].Name)
+	// parse has checked the same GitHub identity in all three snapshots.
+	// Use the latest spelling for the selector and the review summary.
+	entry := fmt.Sprintf("github.repos[%q].config.", current.GitHub.Repos[0].Name)
 	values := func(m *Manifest) (map[string]any, error) {
 		fields, err := plainYAMLMap(m.GitHub.Repos[0].Config)
 		if err != nil {

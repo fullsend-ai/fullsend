@@ -403,6 +403,85 @@ func TestManagedApplyRecoveryIncludesConcurrentEdits(t *testing.T) {
 	require.Zero(t, info.Mode().Perm()&0o077)
 }
 
+func TestManagedApplyRetryWriteback(t *testing.T) {
+	a, f, mint := setupApply(t)
+	f.failPR = true
+	result, err := a.Run(t.Context(), mint)
+	require.ErrorContains(t, err, "could not open")
+	first := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
+	require.True(t, strings.HasPrefix(first.Branch, "fullsend/repos-writeback-"))
+	// The commit succeeded, but there is no PR. Retry only the proposal
+	// from the saved file. Never trust or change the abandoned branch.
+	f.failPR = false
+	f.ExistingBranches = map[string]bool{"acme/api/" + first.Branch: true}
+	retry := func() (string, error) {
+		return a.writeBack(t.Context(), f, result.RecoveryPath, result.ScaffoldURL)
+	}
+	url, err := retry()
+	require.NoError(t, err)
+	require.NotEmpty(t, url)
+	second := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
+	require.NotEqual(t, first.Branch, second.Branch)
+	require.Equal(t, first.Files, second.Files)
+	require.Equal(t, applyBase, f.CreatedBranchSHAs[len(f.CreatedBranchSHAs)-1].SHA)
+	require.Empty(t, f.DeletedBranches)
+
+	// The response might also have been lost after GitHub opened the PR.
+	// Only return a fully verified single-file proposal for this base.
+	const repo, key = "acme/api", "acme/api/22"
+	f.PullRequests = map[string][]forge.ChangeProposal{
+		repo: {
+			{Number: 20, Head: "unrelated", HeadRepo: repo, Base: "main"},
+			{Number: 21, Head: second.Branch, HeadRepo: "fork/api", Base: "main"},
+			{Number: 22, Head: second.Branch, HeadRepo: repo, Base: "main"},
+		},
+	}
+	info := forge.PullRequestInfo{
+		Number: 22, HeadRepo: repo, BaseRepo: repo, HeadRef: second.Branch, BaseRef: "main",
+		HeadSHA: applyNewer, BaseSHA: applyBase, ChangedFiles: 1, HTMLURL: url,
+	}
+	f.PullRequestInfos = map[string]forge.PullRequestInfo{key: info}
+	f.PullRequestHeadSHA = info.HeadSHA
+	f.PRFiles = map[string][]string{key: {"repos.yaml"}}
+	f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = second.Files[0].Content
+	branches := len(f.CreatedBranches)
+	actual, err := retry()
+	require.NoError(t, err)
+	require.Equal(t, url, actual)
+	for _, scenario := range []string{"extra file", "fork", "different base", "unexpected file", "different content", "moved head", "list failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			changed := info
+			delete(f.Errors, "ListRepoPullRequests")
+			f.PullRequestHeadSHA = info.HeadSHA
+			f.PRFiles[key] = []string{"repos.yaml"}
+			f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = second.Files[0].Content
+			switch scenario {
+			case "extra file":
+				changed.ChangedFiles++
+			case "fork":
+				changed.HeadRepo = "fork/api"
+			case "different base":
+				changed.BaseSHA = applyPin
+			case "unexpected file":
+				f.PRFiles[key] = []string{"other.yaml"}
+			case "different content":
+				f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = a.Reviewed
+			case "moved head":
+				f.PullRequestHeadSHA = applyPin
+			case "list failed":
+				f.Errors["ListRepoPullRequests"] = errors.New("unavailable")
+			}
+			f.PullRequestInfos[key] = changed
+			got, err := retry()
+			require.Error(t, err)
+			require.Empty(t, got)
+		})
+	}
+	require.Len(t, f.CreatedBranches, branches)
+	require.Len(t, f.CreatedProposals, 2)
+	require.Empty(t, f.DeletedBranches)
+}
+
 func TestManagedApplyRetainsManifestOnFailure(t *testing.T) {
 	for _, scenario := range []string{"create PR", "branch collision", "commit", "moved", "unreadable"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -52,6 +52,34 @@ func TestManagedManifestReconcile(t *testing.T) {
 	require.Empty(t, noop)
 }
 
+func TestManagedManifestReconcileKeepsLatestSpelling(t *testing.T) {
+	target := ManagedTarget{"acme", "api", managedRevision}
+	latest := strings.Replace(managedOriginal, "acme/api", "Acme/API # reviewed", 1)
+	plan, err := target.Reconcile([]byte(managedOriginal), []byte(managedOriginal+managedTracker), []byte(latest))
+	require.NoError(t, err)
+	require.Contains(t, string(plan.Content), "Acme/API # reviewed")
+	require.Contains(t, string(plan.Content), "fullsend-ai/agents")
+	require.Contains(t, plan.Summary, `github.repos["Acme/API"].config.tracker`)
+}
+
+func TestManagedManifestReconcileRejectsSharedTraceContext(t *testing.T) {
+	target := ManagedTarget{"acme", "api", managedRevision}
+	generated := managedOriginal + "      config:\n" + nestedYAML(traceBlock(traceInstallA, newTraceKey(1)), 8)
+	require.NoError(t, target.ValidateManifest([]byte(generated)))
+
+	// Trace context belongs to one repository. A concurrent edit cannot
+	// introduce it through a shared layer, even if the entry is unchanged.
+	shared := "  config:\n" + nestedYAML(traceBlock(traceInstallB, newTraceKey(2)), 4)
+	for _, latest := range []string{
+		strings.Replace(managedOriginal, "github:\n", "defaults:\n"+shared+"github:\n", 1),
+		strings.Replace(managedOriginal, "github:\n", "github:\n"+shared, 1),
+	} {
+		plan, err := target.Reconcile([]byte(managedOriginal), []byte(generated), []byte(latest))
+		require.Error(t, err)
+		require.Empty(t, plan)
+	}
+}
+
 func TestManagedManifestReconcilePreservesConcurrentChanges(t *testing.T) {
 	target := ManagedTarget{"acme", "api", managedRevision}
 	old := managedOriginal

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -163,10 +164,14 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaf
 		return "", errors.New("could not save the reconciled manifest for recovery")
 	}
 
-	// Never reuse, overwrite or delete a pre-existing branch. A duplicate
-	// attempt with identical output collides instead of publishing twice.
+	// Serialized attempts share a content prefix, but never write to a
+	// pre-existing branch. A failed PR can leave its commit behind.
 	digest := sha256.Sum256(plan.Content)
-	branch := fmt.Sprintf("fullsend/repos-writeback-%x", digest[:12])
+	prefix := fmt.Sprintf("fullsend/repos-writeback-%x", digest[:12])
+	if url, err := a.findOpenWriteback(ctx, fc, prefix, base, plan.Content); err != nil || url != "" {
+		return url, err
+	}
+	branch := prefix + "-" + rand.Text()
 	if branch == a.DefaultBranch {
 		return "", errors.New("write-back branch is the default branch")
 	}
@@ -193,4 +198,44 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaf
 		return "", errors.New("could not open the manifest write-back PR")
 	}
 	return pr.URL, nil
+}
+
+// findOpenWriteback handles a lost response after GitHub created the PR. A
+// matching branch name alone cannot prove that it carries our proposal.
+func (a ManagedApply) findOpenWriteback(ctx context.Context, fc forge.Client, prefix, base string, content []byte) (string, error) {
+	t := a.Target
+	origin := t.Owner + "/" + t.Repo
+	prs, err := fc.ListRepoPullRequests(ctx, t.Owner, t.Repo)
+	if err != nil {
+		return "", errors.New("cannot check for an open write-back PR")
+	}
+	for _, pr := range prs {
+		if pr.Head != prefix && !strings.HasPrefix(pr.Head, prefix+"-") {
+			continue
+		}
+		if pr.HeadRepo != "" && !strings.EqualFold(pr.HeadRepo, origin) {
+			continue // A fork can choose the same branch name.
+		}
+		conflict := errors.New("cannot verify the existing write-back PR")
+		info, err := fc.GetPullRequestInfo(ctx, t.Owner, t.Repo, pr.Number)
+		if err != nil || info == nil || info.IsFork || !strings.EqualFold(info.HeadRepo, origin) ||
+			!strings.EqualFold(info.BaseRepo, origin) || info.HeadRef != pr.Head || !validApplyCommit(info.HeadSHA) ||
+			info.BaseRef != a.DefaultBranch || info.BaseSHA != base || info.ChangedFiles != 1 || info.HTMLURL == "" {
+			return "", conflict
+		}
+		files, err := fc.ListPullRequestFiles(ctx, t.Owner, t.Repo, pr.Number)
+		if err != nil || len(files) != 1 || files[0] != "repos.yaml" {
+			return "", conflict
+		}
+		data, err := fc.GetFileContentAtRef(ctx, t.Owner, t.Repo, "repos.yaml", info.HeadSHA)
+		if err != nil || !bytes.Equal(data, content) {
+			return "", conflict
+		}
+		head, err := fc.GetPullRequestHeadSHA(ctx, t.Owner, t.Repo, pr.Number)
+		if err != nil || head != info.HeadSHA {
+			return "", conflict
+		}
+		return info.HTMLURL, nil
+	}
+	return "", nil
 }
