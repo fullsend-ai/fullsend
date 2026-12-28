@@ -122,6 +122,19 @@ func TestCollectLogs_OpenshellNotInPath(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestCollectLogsContext_EndsWithItsContext(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "openshell"), []byte("#!/bin/sh\nexec sleep 20\n"), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := CollectLogsContext(ctx, "sb", "sandbox")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 10*time.Second)
+}
+
 func TestCollectLogs_InvalidSource(t *testing.T) {
 	// When openshell is not in PATH, any source should fail.
 	t.Setenv("PATH", "")

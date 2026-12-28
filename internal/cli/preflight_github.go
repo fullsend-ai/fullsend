@@ -211,12 +211,17 @@ func diagnosePreflightGitHubFailure(exitCode int, err error, output string) erro
 // (policy_dns_ineligible).
 var policyDNSReasonPattern = regexp.MustCompile(` DENIED api\.github\.com \[reason:(policy_dns_[a-z_]+)\]`)
 
-// preflightCollectLogs and preflightRunnerLookup are the inputs of
-// reportPreflightDNSEvidence. Tests replace them.
-var (
-	preflightCollectLogs  = sandbox.CollectLogs
-	preflightRunnerLookup = net.DefaultResolver.LookupIPAddr
-)
+// preflightCollectLogsFn reads a sandbox's OpenShell log. Override in tests to
+// avoid running openshell.
+var preflightCollectLogsFn = sandbox.CollectLogsContext
+
+// preflightRunnerLookupFn looks a host up on the machine running fullsend.
+// Override in tests to avoid real DNS.
+var preflightRunnerLookupFn = net.DefaultResolver.LookupIPAddr
+
+// preflightEvidenceTimeout limits each of the two reads, which normally take a
+// fraction of a second. The sandbox replacement waits for them.
+const preflightEvidenceTimeout = 5 * time.Second
 
 // reportPreflightDNSEvidence logs why the sandbox could not look up the
 // GitHub API host, when err is the DNS diagnosis: OpenShell's reason codes
@@ -233,17 +238,19 @@ func reportPreflightDNSEvidence(ctx context.Context, sandboxName string, n int, 
 	if !errors.Is(err, errPreflightGitHubDNS) {
 		return
 	}
+	logsCtx, cancelLogs := context.WithTimeout(ctx, preflightEvidenceTimeout)
+	defer cancelLogs()
 	reasons := "none"
-	if logs, logsErr := preflightCollectLogs(sandboxName, "sandbox"); logsErr != nil {
+	if logs, logsErr := preflightCollectLogsFn(logsCtx, sandboxName, "sandbox"); logsErr != nil {
 		reasons = "unavailable"
 	} else if found := policyDNSReasons(logs); found != "" {
 		reasons = found
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, preflightEvidenceTimeout)
+	defer cancelLookup()
 	answer := "none"
-	if addrs, lookupErr := preflightRunnerLookup(ctx, "api.github.com"); lookupErr == nil && len(addrs) > 0 {
+	if addrs, lookupErr := preflightRunnerLookupFn(lookupCtx, "api.github.com"); lookupErr == nil && len(addrs) > 0 {
 		answer = "other"
 		if slices.ContainsFunc(addrs, func(a net.IPAddr) bool { return a.IP.IsLoopback() }) {
 			answer = "loopback"

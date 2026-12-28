@@ -1969,14 +1969,20 @@ func DownloadFile(sandboxName, remotePath, localPath string) error {
 // the log output. The -n 0 flag requests all available log lines (no limit).
 // This is a host-side command that talks to the gateway — no SSH needed.
 func CollectLogs(name, source string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return CollectLogsContext(context.Background(), name, source)
+}
+
+// CollectLogsContext is CollectLogs for a caller whose ctx can end it sooner
+// than its own 30 seconds.
+func CollectLogsContext(ctx context.Context, name, source string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "openshell", "logs", name, "--source", source, "-n", "0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("openshell logs %q --source %s timed out after 30s", name, source)
+			return "", fmt.Errorf("openshell logs %q --source %s did not finish: %w", name, source, ctx.Err())
 		}
 		return "", fmt.Errorf("openshell logs %q --source %s: %s", name, source, string(out))
 	}

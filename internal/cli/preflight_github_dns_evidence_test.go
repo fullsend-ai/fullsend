@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -50,14 +51,16 @@ func TestReportPreflightDNSEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			origLogs, origLookup := preflightCollectLogs, preflightRunnerLookup
-			t.Cleanup(func() { preflightCollectLogs, preflightRunnerLookup = origLogs, origLookup })
-			preflightCollectLogs = func(name, source string) (string, error) {
+			origLogs, origLookup := preflightCollectLogsFn, preflightRunnerLookupFn
+			t.Cleanup(func() { preflightCollectLogsFn, preflightRunnerLookupFn = origLogs, origLookup })
+			preflightCollectLogsFn = func(ctx context.Context, name, source string) (string, error) {
 				calls++
+				limit, ok := ctx.Deadline()
+				assert.True(t, ok && time.Until(limit) <= preflightEvidenceTimeout, "reading the logs needs a short limit")
 				assert.Equal(t, []string{"sb", "sandbox"}, []string{name, source})
 				return tc.logs, tc.logsErr
 			}
-			preflightRunnerLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+			preflightRunnerLookupFn = func(_ context.Context, host string) ([]net.IPAddr, error) {
 				calls++
 				assert.Equal(t, "api.github.com", host)
 				var addrs []net.IPAddr
