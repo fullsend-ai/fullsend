@@ -1350,7 +1350,8 @@ of the `vault_*` fields:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
   destinations. `fullsend issues create`, `fullsend issues move`,
-  `fullsend issues add-label`, and `fullsend issues remove-label` enforce
+  `fullsend issues transition`, `fullsend issues add-label`, and
+  `fullsend issues remove-label` enforce
   it for the selected connection (`--connection`, or the connection named
   after `--tracker`) before any request is sent. `fullsend issues
   set-fields --tracker github` enforces the `github` connection's `repos`

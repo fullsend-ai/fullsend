@@ -278,7 +278,7 @@ fullsend
 │   │   └── (get-fields flags)               #     As get-fields; --field is NAME:TYPE=VALUE (repeatable)
 │   └── transition                           #   Change issue lifecycle state (rejects GitHub PR numbers)
 │       ├── --tracker <tracker>              #     Tracker backend: github, gitlab, or jira
-│       ├── --project <project>              #     owner/repo or an allowed Jira project key
+│       ├── --project <project>              #     owner/repo or Jira project key; checked against allowed_targets on every tracker (the source repository is always allowed)
 │       ├── --number <int>                   #     Issue number
 │       ├── --state started                  #     Jira only: move to an in-progress status; one selector required
 │       ├── --state closed                   #     Portable closure on all trackers; one selector required
@@ -288,8 +288,9 @@ fullsend
 │       ├── --reason <reason>                #     GitHub close reason: completed, not-planned, duplicate
 │       ├── --if-issue-type <name-or-id,...>  #     Jira-only allowlist; a mismatch skips the transition and comment
 │       ├── --comment <text>                 #     Optional Markdown explanation
+│       ├── --connection <name>              #     Named connection whose allowed_targets and base_url apply (default: the connection named after --tracker)
 │       ├── --token <token>                  #     GitHub/GitLab token; Jira uses runner credentials
-│       └── --fullsend-dir <path>            #     Config directory (Jira connection and allowed targets)
+│       └── --fullsend-dir <path>            #     Config directory (default --tracker, connection settings, allowed targets)
 ├── jira                                      # Jira project configuration for the Jira gateway
 │   ├── --jira-url <url>                      #   Jira site URL (persistent on the group, required by every subcommand; no config file is read)
 │   ├── grant                                 #   Manage the fullsend.grants project entity property
