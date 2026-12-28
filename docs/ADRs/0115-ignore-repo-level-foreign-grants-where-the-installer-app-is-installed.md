@@ -94,8 +94,13 @@ variable that an `installer` token can write never authorizes a token.
   installation. A repository that installs the App before it enables
   privileged apply is also covered.
 - The check fails closed. When the mint cannot tell whether its `installer`
-  App is installed, it treats the grant as absent. The mint may cache the
-  result for the same time as the foreign-grant cache.
+  App is installed, it treats the grant as absent. The mint may cache an
+  "App installed" result for the same time as the foreign-grant cache. A
+  cached "App not installed" result must not let the mint keep honoring a
+  grant after the App gains access to the repository. The mint therefore does
+  not rely on a cached "not installed" result when it honors a grant: it
+  confirms the result with a fresh installation lookup first, or it does not
+  cache that result.
 - The mint checks only its own `installer` App. When the mint has no
   `installer` role configured, it issues no `installer` token, and the rule
   does not apply.
@@ -125,11 +130,16 @@ source that the installer cannot write, if repositories need both.
   the repository already has, so an admin must replace them or keep the App
   off that repository. `repos install` and `fullsend admin foreign` should
   report this.
-- When an admin removes the `installer` App, the mint honors the repository
-  variables again, also the ones that an `installer` token wrote. The admin
-  must check the `FULLSEND_FOREIGN_*` variables of the repository when the App
-  is removed.
+- When the `installer` App loses access to a repository, the mint honors the
+  repository variables again, also the ones that an `installer` token wrote.
+  The repository admin must therefore act in this order: first review the
+  existing `FULLSEND_FOREIGN_*` variables of the repository and remove each
+  grant that is not approved, and only then remove the repository from the App
+  installation or uninstall the App. Reviewing after removal leaves a window in
+  which the mint honors an unapproved grant.
 - A repository that receives `installer` tokens from a different mint is not
   covered by the check of this mint.
-- Each uncached repo-level grant check adds one installation lookup for each
-  target repository.
+- Each repo-level grant that the mint is about to honor adds one installation
+  lookup for each target repository, unless a cached "App installed" result
+  already covers it. A cached "not installed" result is not enough to honor a
+  grant.
