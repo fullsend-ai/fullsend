@@ -35,7 +35,7 @@ ARTIFACT_DIR="$(cd "${ARTIFACT_DIR}" && pwd)"
 
 _read_text_file() {
   local file="$1"
-  /usr/bin/python3 -c "
+  /usr/bin/python3 -I -c "
 import pathlib
 import sys
 
@@ -80,8 +80,6 @@ _redact_patterns() {
 }
 
 _redact_literal_secrets() {
-  local detail="$1"
-
   local secret_names=(
     TEST_FULLSEND_PEM
     TEST_TRIAGE_PEM
@@ -103,37 +101,67 @@ _redact_literal_secrets() {
   )
 
   # One process for all secrets: one per secret and PEM line took 12 minutes in CI.
-  printf '%s' "${detail}" | /usr/bin/python3 -I -c '
+  /usr/bin/python3 -I -c '
+import json
 import os
+import re
 import sys
 
 min_line_len = int(sys.argv[1])
-tokens = set()
+secrets = {}
 for name in sys.argv[2:]:
-    value = os.environb.get(name.encode(), b"")
-    tokens.add(value)
-    if b"\n" in value:
-        tokens.update(l for l in value.split(b"\n") if len(l) >= min_line_len)
-tokens.discard(b"")
+    value = os.environb.get(name.encode(), b"").decode("utf-8", "surrogateescape")
+    # Artifacts are read with universal newlines, so CRLF would never match.
+    secrets[name] = value.replace("\r\n", "\n").strip("\r\n")
 
-data = sys.stdin.buffer.read()
-# Longest first, so a secret contained in another cannot split it.
-for token in sorted(tokens, key=len, reverse=True):
-    data = data.replace(token, b"[REDACTED]")
-sys.stdout.buffer.write(data)
+literals = set(secrets.values())
+for value in secrets.values():
+    if "\n" in value:
+        literals.update(l for l in value.split("\n") if len(l) >= min_line_len)
+
+# The gateway URL is secret because it embeds the GCP project number.
+url = secrets.get("E2E_INFERENCE_GATEWAY_URL", "").strip().rstrip("/")
+host = re.match(r"(?:https?://)?([^/:]+)", url)
+number = re.match(r"projects/(\d{6,})/", secrets.get("E2E_GCP_WIF_PROVIDER", ""))
+literals.update([url] + [m.group(1) for m in (host, number) if m])
+literals.discard("")
+
+# SYNC-WITH: registerSecretForms in pkg/behaviourtest/steps/debuglogs.go
+tokens = set(literals)
+for literal in literals:
+    quoted = json.dumps(literal, ensure_ascii=False)[1:-1]
+    go_json = re.sub("[<>&]", lambda m: "\\u%04x" % ord(m.group()), quoted)
+    tokens.update((quoted, go_json, json.dumps(literal)[1:-1]))
+
+data = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+spans = []
+for token in tokens:
+    start = data.find(token)
+    while start != -1:
+        spans.append((start, start + len(token)))
+        start = data.find(token, start + 1)
+
+# Merge overlapping matches, so replacing one secret cannot leave part of another.
+out = []
+end = 0
+for start, stop in sorted(spans):
+    if start >= end:
+        out += [data[end:start], "[REDACTED]"]
+    end = max(end, stop)
+out.append(data[end:])
+sys.stdout.buffer.write("".join(out).encode("utf-8", "surrogateescape"))
 ' "${LITERAL_SECRET_MIN_LINE_LEN}" "${secret_names[@]}"
 }
 
 _redact_text_content() {
-  local content="$1"
-  local redacted
-  redacted="$(printf '%s\n' "${content}" | _redact_multiline_pem | _redact_patterns)"
-  _redact_literal_secrets "${redacted}"
+  # Key blocks first: known keys share their BEGIN line with unknown ones.
+  # Patterns last: they can cut a known secret short and hide it from an exact match.
+  printf '%s\n' "$1" | _redact_multiline_pem | _redact_literal_secrets | _redact_patterns
 }
 
 _contains_nul_bytes() {
   local file="$1"
-  /usr/bin/python3 -c "import sys
+  /usr/bin/python3 -I -c "import sys
 try:
     data = open(sys.argv[1], 'rb').read()
 except OSError:
@@ -180,11 +208,54 @@ _replace_symlink_with_stub() {
 
 _remove_symlinks() {
   local dir="$1"
-  local link
+  local link list
 
+  # A failure of find inside < <(...) would go unnoticed and skip files.
+  list="$(mktemp)"
+  /usr/bin/find "${dir}" -type l -print0 >"${list}"
   while IFS= read -r -d '' link; do
     _replace_symlink_with_stub "${link}"
-  done < <(/usr/bin/find "${dir}" -type l -print0)
+  done <"${list}"
+  rm -f "${list}"
+}
+
+# Rename files and directories whose own name holds a secret. Callers may test
+# the result, which turns errexit off here, so every failure returns explicitly.
+_redact_names() {
+  local dir="$1"
+  local list redacted target i
+  local -a paths=() names=()
+
+  list="$(mktemp)" || return 1
+  # Children first, so a renamed directory does not change paths still to come.
+  /usr/bin/find "${dir}" -depth -mindepth 1 -print0 >"${list}" || return 1
+  mapfile -d '' -t paths <"${list}" || return 1
+  rm -f "${list}"
+  if [ "${#paths[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [[ "${paths[*]##*/}" == *$'\n'* ]]; then
+    echo "::warning::Artifact name contains a line break and cannot be redacted"
+    return 1
+  fi
+  redacted="$(printf '%s\n' "${paths[@]##*/}" | _redact_literal_secrets | _redact_patterns)" || return 1
+  mapfile -t names <<<"${redacted}" || return 1
+  if [ "${#names[@]}" -ne "${#paths[@]}" ]; then
+    return 1
+  fi
+
+  for i in "${!paths[@]}"; do
+    if [ "${names[i]}" = "${paths[i]##*/}" ]; then
+      continue
+    fi
+    # The index keeps two redacted names in one directory apart.
+    target="${paths[i]%/*}/${i}-${names[i]}"
+    if [ -e "${target}" ]; then
+      return 1
+    fi
+    mv "${paths[i]}" "${target}" || return 1
+  done
 }
 
 _safe_extract_archive() {
@@ -192,7 +263,7 @@ _safe_extract_archive() {
   local dest="$2"
   local format="$3"
 
-  /usr/bin/python3 - "${archive}" "${dest}" "${format}" "${ARCHIVE_PER_FILE_LIMIT}" "${ARCHIVE_TOTAL_LIMIT}" <<'PY'
+  /usr/bin/python3 -I - "${archive}" "${dest}" "${format}" "${ARCHIVE_PER_FILE_LIMIT}" "${ARCHIVE_TOTAL_LIMIT}" <<'PY'
 import pathlib
 import sys
 import tarfile
@@ -267,7 +338,7 @@ _decompress_gzip_capped() {
   local dst="$2"
   local limit="$3"
 
-  /usr/bin/python3 - "${src}" "${dst}" "${limit}" <<'PY'
+  /usr/bin/python3 -I - "${src}" "${dst}" "${limit}" <<'PY'
 import gzip
 import sys
 
@@ -370,6 +441,11 @@ _redact_zip_file() {
   fi
 
   _remove_symlinks "${workdir}"
+  if ! _redact_names "${workdir}"; then
+    rm -rf "${tmpdir}"
+    _stub_opaque_file "${abs_file}" "has entry names that could not be redacted"
+    return 0
+  fi
   _redact_tree "${workdir}"
   rm -f "${abs_file}"
   (cd "${workdir}" && /usr/bin/zip -qr "${abs_file}" .)
@@ -391,6 +467,11 @@ _redact_tar_gz_file() {
   fi
 
   _remove_symlinks "${workdir}"
+  if ! _redact_names "${workdir}"; then
+    rm -rf "${tmpdir}"
+    _stub_opaque_file "${file}" "has entry names that could not be redacted"
+    return 0
+  fi
   _redact_tree "${workdir}"
   rm -f "${file}"
   /usr/bin/tar -czf "${file}" -C "${workdir}" .
@@ -451,12 +532,15 @@ _redact_text_file() {
 
 _redact_tree() {
   local dir="$1"
-  local file
+  local file list
 
   _remove_symlinks "${dir}"
+  list="$(mktemp)"
+  /usr/bin/find "${dir}" -type f -print0 >"${list}"
   while IFS= read -r -d '' file; do
     _redact_path "${file}"
-  done < <(/usr/bin/find "${dir}" -type f -print0)
+  done <"${list}"
+  rm -f "${list}"
 }
 
 _redact_opaque_file() {
@@ -492,12 +576,19 @@ _redact_path() {
   esac
 }
 
+# Make directories listable. Any that stay unreadable fail the finds below, so
+# nothing is uploaded unscanned.
+/usr/bin/find "${ARTIFACT_DIR}" -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
 _remove_symlinks "${ARTIFACT_DIR}"
+_redact_names "${ARTIFACT_DIR}"
 
+file_list="$(mktemp)"
+/usr/bin/find "${ARTIFACT_DIR}" -type f -print0 >"${file_list}"
 file_count=0
 while IFS= read -r -d '' file; do
   _redact_path "${file}"
   file_count=$((file_count + 1))
-done < <(/usr/bin/find "${ARTIFACT_DIR}" -type f -print0)
+done <"${file_list}"
+rm -f "${file_list}"
 
 echo "::notice::Redacted secrets in ${file_count} behaviour artifact file(s)"
