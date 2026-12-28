@@ -161,6 +161,7 @@ var vendoredDefaultsInfraPaths = []string{
 	".github/actions/setup-gcp/action.yml",
 	".github/actions/validate-enrollment/action.yml",
 	".github/scripts/check-fix-eligibility.sh",
+	".github/scripts/configure-podman-dns.sh",
 	".github/scripts/count-fix-commits.jq",
 	".github/scripts/install-openshell.sh",
 	".github/scripts/install-podman.sh",
