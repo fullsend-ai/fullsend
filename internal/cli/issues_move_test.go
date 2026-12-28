@@ -126,6 +126,25 @@ func TestRunIssuesMove_GitLabNestedAllowedByGroup(t *testing.T) {
 	assert.Equal(t, "grp/sub/project", result.DestProject)
 }
 
+// GitLab can return a work item URL on both the authorization read and
+// the move's final source read, even when the resource is an ordinary issue.
+func TestRunIssuesMove_GitLabWorkItem(t *testing.T) {
+	setIssueSourceEnv(t, "", "solo/src")
+	fc, tc := moveFixture(t)
+	fc.OpenIssues["solo/src"][0].URL = "https://gitlab.example.com/solo/src/-/work_items/3"
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitLab,
+		source:           "solo/src#3",
+		target:           "grp/sub/project",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, gitlabConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	require.Len(t, fc.CreatedIssues, 1)
+	assert.Equal(t, []forge.ClosedIssueRecord{{Owner: "solo", Repo: "src", Number: 3}}, fc.ClosedIssues)
+}
+
 func TestRunIssuesMove_DryRun(t *testing.T) {
 	setIssueSourceEnv(t, "acme/widgets", "")
 	fc, tc := moveFixture(t)
@@ -776,4 +795,212 @@ func TestRunIssuesMove_JiraHistoricalKeyOutsideAllowlist(t *testing.T) {
 	comments, cerr := fake.ListComments(context.Background(), "PROJ-42")
 	require.NoError(t, cerr)
 	assert.Empty(t, comments)
+}
+
+// TestRunIssuesMove_ForgeDeniedSource covers a --source outside
+// allowed_targets while --target is the implicitly allowed source
+// repository: the move must be refused before any client is built, in both
+// dry-run and live runs.
+func TestRunIssuesMove_ForgeDeniedSource(t *testing.T) {
+	tests := []struct {
+		name, tracker, config, github, gitlab, source, target string
+	}{
+		{"github", trackerGitHub, githubConnectionsConfig, "acme/app", "", "evil/other#42", "acme/app"},
+		{"github no allowed_targets", trackerGitHub, "", "acme/app", "", "acme/other#42", "acme/app"},
+		{"gitlab", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "evil/other#3", "solo/src"},
+	}
+	for _, tt := range tests {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/dry-run=%v", tt.name, dryRun), func(t *testing.T) {
+				setIssueSourceEnv(t, tt.github, tt.gitlab)
+				var buf bytes.Buffer
+				cfg := &issuesMoveConfig{
+					trackerName:      tt.tracker,
+					source:           tt.source,
+					target:           tt.target,
+					dryRun:           dryRun,
+					testWriter:       &buf,
+					testConfigReader: parseTestConfig(t, tt.config),
+					testForgeClient: func(string, string, string) (tracker.Client, error) {
+						t.Fatal("tracker client built for a denied source")
+						return nil, nil
+					},
+				}
+				err := runIssuesMove(context.Background(), cfg)
+				assertIssueTargetDenied(t, err)
+				assert.Contains(t, err.Error(), "not allowed")
+				assert.Empty(t, buf.String())
+			})
+		}
+	}
+}
+
+// TestRunIssuesMove_ForgeSourceMovedOutsideAllowlist covers an allowed
+// --source whose issue now lives elsewhere after a repository rename or an
+// issue transfer: that location must be authorized before any write.
+func TestRunIssuesMove_ForgeSourceMovedOutsideAllowlist(t *testing.T) {
+	tests := []struct {
+		name, tracker, config, github, gitlab, source, project, url, target string
+		number                                                              int
+	}{
+		{"github moved to a denied owner", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/evil/widgets/issues/42", "acme/widgets", 42},
+		{"gitlab moved to a denied group", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/evil/proj/-/issues/3", "solo/src", 3},
+		{"gitlab work item moved to a denied group", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/evil/proj/-/work_items/3", "solo/src", 3},
+		{"gitlab merge request", trackerGitLab, gitlabConnectionsConfig, "", "solo/src", "grp/old#3", "grp/old", "https://gitlab.example.com/grp/old/-/merge_requests/3", "solo/src", 3},
+		{"github work item path", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/acme/old/-/work_items/42", "acme/widgets", 42},
+		{"github response without a URL", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "", "acme/widgets", 42},
+		{"github unrecognized URL", trackerGitHub, githubConnectionsConfig, "acme/widgets", "", "acme/old#42", "acme/old", "https://github.com/acme/old/pull/42", "acme/widgets", 42},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setIssueSourceEnv(t, tt.github, tt.gitlab)
+			fc, tc := moveFixture(t)
+			fc.OpenIssues[tt.project] = []forge.Issue{{Number: tt.number, Title: "Moved", URL: tt.url}}
+			cfg := &issuesMoveConfig{
+				trackerName:      tt.tracker,
+				source:           tt.source,
+				target:           tt.target,
+				testClient:       tc,
+				testWriter:       &bytes.Buffer{},
+				testConfigReader: parseTestConfig(t, tt.config),
+			}
+			assertIssueTargetDenied(t, runIssuesMove(context.Background(), cfg))
+			assert.Empty(t, fc.CreatedIssues)
+			assert.Empty(t, fc.ClosedIssues)
+			assert.Empty(t, fc.IssueComments)
+			assert.Empty(t, fc.UpdatedIssueBodies)
+		})
+	}
+}
+
+// TestRunIssuesMove_ForgeSourceMovedToAllowedRepo covers a rename redirect
+// that lands on an allowed repository: the issue is moved under the name it
+// has now, not through the old one.
+func TestRunIssuesMove_ForgeSourceMovedToAllowedRepo(t *testing.T) {
+	setIssueSourceEnv(t, "acme/app", "")
+	fc, tc := moveFixture(t)
+	fc.OpenIssues["acme/old"] = []forge.Issue{{
+		Number: 42,
+		Title:  "Widget is broken",
+		URL:    "https://github.com/acme/widgets/issues/42",
+	}}
+	var buf bytes.Buffer
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/old#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &buf,
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	require.NoError(t, runIssuesMove(context.Background(), cfg))
+	require.Len(t, fc.ClosedIssues, 1)
+	assert.Equal(t, forge.ClosedIssueRecord{Owner: "acme", Repo: "widgets", Number: 42}, fc.ClosedIssues[0])
+	result := decodeMoveResult(t, &buf)
+	assert.Equal(t, "acme/widgets", result.SourceProject)
+	assert.Equal(t, 42, result.SourceNumber)
+}
+
+func TestRunIssuesMove_ForgeSourceReadForbiddenIsDenied(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	fc.Errors = map[string]error{"GetIssue": forge.ErrForbidden}
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#42",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	assertIssueTargetDenied(t, err)
+	assert.ErrorIs(t, err, forge.ErrForbidden)
+	assert.Contains(t, err.Error(), "refused to read issue acme/widgets#42")
+	assert.Empty(t, fc.CreatedIssues)
+	assert.Empty(t, fc.ClosedIssues)
+}
+
+func TestRunIssuesMove_ForgeSourceReadErrorIsOrdinary(t *testing.T) {
+	setIssueSourceEnv(t, "acme/widgets", "")
+	fc, tc := moveFixture(t)
+	cfg := &issuesMoveConfig{
+		trackerName:      trackerGitHub,
+		source:           "acme/widgets#99",
+		target:           "acme/gadgets",
+		testClient:       tc,
+		testWriter:       &bytes.Buffer{},
+		testConfigReader: parseTestConfig(t, githubConnectionsConfig),
+	}
+	err := runIssuesMove(context.Background(), cfg)
+	require.Error(t, err)
+	assertNotIssueTargetDenied(t, err)
+	assert.Empty(t, fc.CreatedIssues)
+}
+
+// The authorization read succeeds, then MoveIssue has to read the source
+// again to verify that it has not moved before writing.
+type secondMoveReadForge struct {
+	*forge.FakeClient
+	reads int
+	reply *forge.Issue
+	err   error
+}
+
+func (f *secondMoveReadForge) GetIssue(ctx context.Context, owner, repo string, number int) (*forge.Issue, error) {
+	f.reads++
+	if f.reads == 2 {
+		return f.reply, f.err
+	}
+	return f.FakeClient.GetIssue(ctx, owner, repo, number)
+}
+
+func TestRunIssuesMove_FinalSourceRead(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		gitlab bool
+		reply  *forge.Issue
+		err    error
+	}{
+		{name: "github denied", err: forge.ErrForbidden},
+		{name: "gitlab denied", gitlab: true, err: forge.ErrForbidden},
+		{name: "ordinary error", err: errors.New("read failed")},
+		{name: "missing URL", reply: &forge.Issue{Number: 42}},
+		{name: "missing host", gitlab: true, reply: &forge.Issue{Number: 3, URL: "/solo/src/-/work_items/3"}},
+		{name: "changed namespace", gitlab: true, reply: &forge.Issue{Number: 3, URL: "https://gitlab.example.com/other/solo/src/-/work_items/3"}},
+		{name: "changed issue", reply: &forge.Issue{Number: 7, URL: "https://github.com/acme/widgets/issues/7"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fc, _ := moveFixture(t)
+			f := &secondMoveReadForge{FakeClient: fc, reply: tt.reply, err: tt.err}
+			cfg := &issuesMoveConfig{testClient: tracker.NewForgeClient(f), testWriter: &bytes.Buffer{}}
+			if tt.gitlab {
+				setIssueSourceEnv(t, "", "solo/src")
+				cfg.trackerName, cfg.source, cfg.target = trackerGitLab, "solo/src#3", "grp/sub/project"
+				cfg.testConfigReader = parseTestConfig(t, gitlabConnectionsConfig)
+			} else {
+				setIssueSourceEnv(t, "acme/widgets", "")
+				cfg.trackerName, cfg.source, cfg.target = trackerGitHub, "acme/widgets#42", "acme/gadgets"
+				cfg.testConfigReader = parseTestConfig(t, githubConnectionsConfig)
+			}
+			err := runIssuesMove(context.Background(), cfg)
+			require.Equal(t, 2, f.reads)
+			switch {
+			case tt.reply != nil:
+				assertIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, tracker.ErrMoveSourceLocation)
+			case errors.Is(tt.err, forge.ErrForbidden):
+				assertIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, forge.ErrForbidden)
+				assert.Contains(t, err.Error(), "refused to read issue "+cfg.source)
+			default:
+				assertNotIssueTargetDenied(t, err)
+				assert.ErrorIs(t, err, tt.err)
+			}
+			assert.Empty(t, fc.CreatedIssues)
+			assert.Empty(t, fc.ClosedIssues)
+			assert.Empty(t, fc.IssueComments)
+			assert.Empty(t, fc.UpdatedIssueBodies)
+		})
+	}
 }
