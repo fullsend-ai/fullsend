@@ -145,6 +145,9 @@ type fakeInterpreter struct {
 	// unless --ignore-installed is given, like Ubuntu's python3-jsonschema,
 	// which has no RECORD file.
 	distroInstalled bool
+	// oldPip makes pip reject --break-system-packages as an unknown option,
+	// like pip 21 on RHEL 9; it has no externally managed check either.
+	oldPip bool
 	// noPip makes `import pip` fail, as for a distro python3 without
 	// python3-pip.
 	noPip bool
@@ -152,6 +155,13 @@ type fakeInterpreter struct {
 	// root, as for a directory pip has not created yet; pip itself can still
 	// install there as root.
 	siteMissing bool
+	// purelibOffPath puts pip's default install target off the isolated
+	// sys.path, as /usr/local/lib/python3.X/site-packages is for a
+	// RHEL-family Python: a pip install without --prefix=/usr lands where
+	// python3 -I cannot import it. sysconfig's purelib still reports the
+	// site-packages directory that is on sys.path (the distro-patched pip
+	// of RHEL 9 disagrees with sysconfig that way).
+	purelibOffPath bool
 }
 
 // validationDepsEnv describes the runner a fake "Install validation
@@ -179,10 +189,12 @@ type validationDepsEnv struct {
 // interpreter against stub jsonschema distributions: `-I -c` sees only its
 // own site-packages, a plain `-c` sees the user site first. It answers the
 // site-packages writability probe from @WRITABLE@ (or sudo), the
-// site-packages path probe with its own site and the pip probe from @NO_PIP@.
+// site-packages path probe with its own site (which is on its sys.path even
+// with @PURELIB_OFF_PATH@) and the pip probe from @NO_PIP@.
 // A successful fake pip install writes jsonschema 4.26.0 into its own
-// site-packages; when that is not writable it fails with a permission error,
-// like pip with PIP_USER=0. Each pip call is logged as "[sudo ]@NAME@ args". When run through a link in
+// site-packages (or, with @PURELIB_OFF_PATH@ and no --prefix=/usr, into a
+// directory -I does not see); when that is not writable it fails with a
+// permission error, like pip with PIP_USER=0. Each pip call is logged as "[sudo ]@NAME@ args". When run through a link in
 // @DELEGATE_DIR@ it acts as the interpreter in @DELEGATE_SCRIPT@ instead.
 const fakePythonScript = `#!/bin/sh
 case "$0" in
@@ -213,6 +225,11 @@ fi
 if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
   if [ "$FAKE_VIA_SUDO" = "1" ]; then echo "sudo @NAME@ $args" >> "$FAKE_PIP_LOG"; else echo "@NAME@ $args" >> "$FAKE_PIP_LOG"; fi
   [ "@PIP_BROKEN@" = "1" ] && exit 1
+  if [ "@OLD_PIP@" = "1" ]; then
+    case "$*" in
+      *--break-system-packages*) echo "no such option: --break-system-packages" >&2; exit 2 ;;
+    esac
+  fi
   if [ "@EXTERNALLY_MANAGED@" = "1" ]; then
     case "$*" in
       *--break-system-packages*) ;;
@@ -228,6 +245,12 @@ if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
   if [ "$writable" != "1" ] && [ "@PIP_CAN_WRITE@" != "1" ]; then
     echo "ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied" >&2
     exit 1
+  fi
+  if [ "@PURELIB_OFF_PATH@" = "1" ]; then
+    case "$*" in
+      *--prefix=/usr*) ;;
+      *) install_into "@SYSTEM_SITE@-local"; exit 0 ;;
+    esac
   fi
   install_into "@SYSTEM_SITE@"
   exit 0
@@ -293,6 +316,8 @@ func runInstallValidationDeps(t *testing.T, script string, env validationDepsEnv
 			"@EXTERNALLY_MANAGED@", flag(fi.externallyManaged),
 			"@DISTRO@", flag(fi.distroInstalled),
 			"@NO_PIP@", flag(fi.noPip),
+			"@OLD_PIP@", flag(fi.oldPip),
+			"@PURELIB_OFF_PATH@", flag(fi.purelibOffPath),
 		).Replace(fakePythonScript)
 	}
 
@@ -432,14 +457,98 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	t.Run("a pip that always fails fails the step", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}})
 		require.Error(t, err)
-		require.Len(t, calls, 3, "every retry runs before the final check")
+		require.Len(t, calls, 8, "every retry, with and without --prefix=/usr, runs before the final check")
+		for _, c := range calls[:4] {
+			assert.NotContains(t, c, "--prefix")
+		}
+		for _, c := range calls[4:] {
+			assert.Contains(t, c, "--prefix=/usr")
+		}
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("root retries with --prefix=/usr when pip's default target is off the isolated path even though sysconfig purelib is on it", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		allVia(t, calls, "path ")
+		assert.NotContains(t, calls[0], "--prefix")
+		assert.Contains(t, calls[1], "--prefix=/usr")
+		assert.Contains(t, calls[1], "jsonschema>=4.18.0")
+		assert.Contains(t, out, "still not importable")
+	})
+
+	t.Run("an externally managed python retries --prefix=/usr with the override flag", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, externallyManaged: true}})
+		require.NoError(t, err)
+		require.Len(t, calls, 4)
+		assert.NotContains(t, calls[1], "--prefix")
+		assert.Contains(t, calls[2], "--prefix=/usr")
+		assert.NotContains(t, calls[2], "--break-system-packages")
+		assert.Contains(t, calls[3], "--prefix=/usr")
+		assert.Contains(t, calls[3], "--break-system-packages")
+	})
+
+	t.Run("a distro-installed jsonschema is replaced under --prefix=/usr with --ignore-installed", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, externallyManaged: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		require.Len(t, calls, 6)
+		assert.Contains(t, calls[2], "--ignore-installed")
+		assert.NotContains(t, calls[2], "--prefix")
+		for _, c := range calls[3:5] {
+			assert.Contains(t, c, "--prefix=/usr")
+			assert.NotContains(t, c, "--ignore-installed")
+		}
+		assert.Contains(t, calls[5], "--prefix=/usr")
+		assert.Contains(t, calls[5], "--break-system-packages")
+		assert.Contains(t, calls[5], "--ignore-installed")
+	})
+
+	t.Run("an old pip that rejects --break-system-packages replaces a distro package with --ignore-installed only", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{oldPip: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		last := calls[len(calls)-1]
+		assert.Contains(t, last, "--ignore-installed")
+		assert.NotContains(t, last, "--break-system-packages")
+	})
+
+	t.Run("an old pip replaces a distro package under --prefix=/usr without --break-system-packages", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, oldPip: true, distroInstalled: true, systemVersion: "4.10.3"}})
+		require.NoError(t, err)
+		last := calls[len(calls)-1]
+		assert.Contains(t, last, "--prefix=/usr")
+		assert.Contains(t, last, "--ignore-installed")
+		assert.NotContains(t, last, "--break-system-packages")
+	})
+
+	t.Run("sudo retries with --prefix=/usr when purelib is off the isolated path", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}, nonRoot: true, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		allVia(t, calls, "sudo path ")
+		assert.Contains(t, calls[1], "--prefix=/usr")
+	})
+
+	t.Run("a user-owned python never retries with --prefix=/usr", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true, writable: true}, nonRoot: true})
+		require.Error(t, err)
+		require.Len(t, calls, 1)
+		assert.NotContains(t, calls[0], "--prefix")
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("non-root without sudo never retries with --prefix=/usr", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{purelibOffPath: true}, nonRoot: true})
+		require.Error(t, err)
+		assert.Empty(t, calls)
+		assert.Contains(t, out, "passwordless sudo is not available")
 		assert.Contains(t, out, finalError)
 	})
 
 	t.Run("a failing sudo install still reaches the final check", func(t *testing.T) {
 		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}, nonRoot: true, hasSudo: true})
 		require.Error(t, err)
-		require.Len(t, calls, 3)
+		require.Len(t, calls, 8)
 		allVia(t, calls, "sudo path ")
 		assert.Contains(t, out, finalError)
 	})
@@ -551,7 +660,7 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 			hasSudo:      true,
 		})
 		require.NoError(t, err)
-		require.Len(t, calls, 4)
+		require.Len(t, calls, 9)
 		assert.NotContains(t, out, "::error::")
 		assert.Contains(t, out, "::warning::jsonschema>=4.18.0 is not importable by ")
 	})

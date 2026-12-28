@@ -131,16 +131,20 @@ site-packages of the `python3` on `PATH`.
   managed environment. If an older distro package such as Ubuntu's
   `python3-jsonschema` cannot be replaced, it retries with
   `--ignore-installed`, which installs the new version and its dependencies
-  in `/usr/local`, alongside the distro copies.
+  in `/usr/local`, alongside the distro copies. An older pip that does not
+  know `--break-system-packages` (pip 21 on RHEL 9) gets that retry without
+  the flag.
 - The step fails with `jsonschema>=4.18.0 is not importable by an isolated
   python3` if `python3 -I` still cannot import it. This happens, for example,
   on a non-root runner without passwordless sudo. Install the package in your
   runner image as root to fix it.
-- On a RHEL-family Python (UBI, Fedora, CentOS Stream), a root `pip install`
-  goes to `/usr/local/lib/python3.X/site-packages`, which `python3 -I` does
-  not see, so the step fails there too. Install the package in your runner
-  image with `pip install --prefix=/usr "jsonschema>=4.18.0"` instead. The
-  published `fullsend-runner` image already does this.
+- On a RHEL-family Python (RHEL, UBI, Fedora, CentOS Stream), a root
+  `pip install` goes to `/usr/local/lib/python3.X/site-packages`, which
+  `python3 -I` does not see. When the action installs as root or with
+  `sudo -n` and the package is still not importable by `python3 -I`, it
+  retries with `--prefix=/usr`, and with `--break-system-packages` and
+  `--ignore-installed` as well if that is refused, so the package lands in
+  `/usr/lib{,64}/python3.X/site-packages`.
 - The action also ensures `/usr/local/bin/python3` and `/usr/bin/python3` can
   import the package the same way when their site-packages differ from the
   `python3` on `PATH`, for example with `actions/setup-python`. It skips one
