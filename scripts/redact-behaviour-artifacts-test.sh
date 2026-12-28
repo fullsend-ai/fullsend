@@ -137,6 +137,25 @@ ARTIFACT_DIR="${TMPDIR}/artifacts" CLOUDFLARE_TUNNEL_API_TOKEN="literal-tunnel-a
 cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
 run_test "redacts-cloudflare-tunnel-api-token" "literal-tunnel-api-value" "named tunnel api [REDACTED] in log"
 
+cat >"${TMPDIR}/artifact.log" <<'EOF'
+deployed as runner@fake-proj.iam.example in fake-proj today
+EOF
+mkdir -p "${TMPDIR}/artifacts"
+cp "${TMPDIR}/artifact.log" "${TMPDIR}/artifacts/artifact.log"
+ARTIFACT_DIR="${TMPDIR}/artifacts" E2E_GCP_PROJECT_ID="fake-proj" E2E_GCP_SERVICE_ACCOUNT="runner@fake-proj.iam.example" bash "${REDACT_SCRIPT}" >/dev/null
+cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
+run_test "redacts-secret-containing-another-secret" "runner@" "deployed as [REDACTED] in [REDACTED] today"
+
+cat >"${TMPDIR}/artifact.log" <<'EOF'
+start literal-api-value mid fakekeybodyline2 then literal-write-pat end
+EOF
+mkdir -p "${TMPDIR}/artifacts"
+cp "${TMPDIR}/artifact.log" "${TMPDIR}/artifacts/artifact.log"
+ARTIFACT_DIR="${TMPDIR}/artifacts" CLOUDFLARE_API_TOKEN="literal-api-value" TEST_ACTOR_WRITE_PAT="literal-write-pat" \
+  TEST_CODER_PEM="$(fake_pem_block "RSA" $'fakekeybodyline1\nfakekeybodyline2')" bash "${REDACT_SCRIPT}" >/dev/null
+cp "${TMPDIR}/artifacts/artifact.log" "${TMPDIR}/artifact.log"
+run_test "redacts-several-secrets-on-one-line" "literal-" "start [REDACTED] mid [REDACTED] then [REDACTED] end"
+
 echo "==> Compressed artifact redaction"
 rm -rf "${TMPDIR}/artifacts"
 mkdir -p "${TMPDIR}/artifacts"

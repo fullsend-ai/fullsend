@@ -1082,7 +1082,8 @@ so attempt 2, with its own 45-minute `-timeout`, still finishes, writes
 its report, and releases its repos inside the job's `timeout-minutes: 100`
 (see [CI timeout budgeting](#ci-timeout-budgeting-for-lazy-provisioning)).
 The merge queue window is shorter than the job: a retry fits it only when
-attempt 1 plus the failed scenarios finish within 60 minutes.
+attempt 1, the failed scenarios, and the artifact redaction and upload that
+follow all finish within 60 minutes.
 
 #### Dispatch diagnostics
 

@@ -70,28 +70,6 @@ _redact_multiline_pem() {
   '
 }
 
-_redact_literal_token() {
-  local detail="$1"
-  local token="$2"
-
-  if [ -z "${token}" ]; then
-    printf '%s' "${detail}"
-    return 0
-  fi
-
-  REDACT_LITERAL_TOKEN="${token}" REDACT_LITERAL_REPL="[REDACTED]" /usr/bin/awk '
-    {
-      token = ENVIRON["REDACT_LITERAL_TOKEN"]
-      repl = ENVIRON["REDACT_LITERAL_REPL"]
-      s = $0
-      while ((i = index(s, token)) > 0) {
-        s = substr(s, 1, i - 1) repl substr(s, i + length(token))
-      }
-      print s
-    }
-  ' <<< "${detail}"
-}
-
 _redact_patterns() {
   /usr/bin/sed -E \
     -e 's/gh[a-z]_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
@@ -103,7 +81,6 @@ _redact_patterns() {
 
 _redact_literal_secrets() {
   local detail="$1"
-  local name value line
 
   local secret_names=(
     TEST_FULLSEND_PEM
@@ -125,22 +102,26 @@ _redact_literal_secrets() {
     E2E_INFERENCE_GATEWAY_TEST_KEY
   )
 
-  for name in "${secret_names[@]}"; do
-    value="${!name:-}"
-    if [ -z "${value}" ]; then
-      continue
-    fi
-    detail="$(_redact_literal_token "${detail}" "${value}")"
-    if [[ "${value}" == *$'\n'* ]]; then
-      while IFS= read -r line || [ -n "${line}" ]; do
-        if [ "${#line}" -ge "${LITERAL_SECRET_MIN_LINE_LEN}" ]; then
-          detail="$(_redact_literal_token "${detail}" "${line}")"
-        fi
-      done <<< "${value}"
-    fi
-  done
+  # One process for all secrets: one per secret and PEM line took 12 minutes in CI.
+  printf '%s' "${detail}" | /usr/bin/python3 -I -c '
+import os
+import sys
 
-  printf '%s' "${detail}"
+min_line_len = int(sys.argv[1])
+tokens = set()
+for name in sys.argv[2:]:
+    value = os.environb.get(name.encode(), b"")
+    tokens.add(value)
+    if b"\n" in value:
+        tokens.update(l for l in value.split(b"\n") if len(l) >= min_line_len)
+tokens.discard(b"")
+
+data = sys.stdin.buffer.read()
+# Longest first, so a secret contained in another cannot split it.
+for token in sorted(tokens, key=len, reverse=True):
+    data = data.replace(token, b"[REDACTED]")
+sys.stdout.buffer.write(data)
+' "${LITERAL_SECRET_MIN_LINE_LEN}" "${secret_names[@]}"
 }
 
 _redact_text_content() {
