@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"archive/tar"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -62,9 +64,11 @@ var sandboxEnvGates = map[string]string{
 	"FULLSEND_FETCH_URL":          "the runtime fetch service is enabled (ADR 0038)",
 	"FULLSEND_FETCH_TOKEN":        "the runtime fetch service is enabled (ADR 0038)",
 	"FULLSEND_TRACE_ID":           "trace-ID injection succeeds; the run warns and continues when it fails",
-	"TIRITH_FAIL_ON":              "security.sandbox_hooks.tirith.fail_on is set; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
-	"TIRITH_REQUIRED":             "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
-	"FULLSEND_EGRESS_ALLOWLIST":   "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; only the claude, codex, and pi bootstraps append hook env, so it is unreachable under opencode",
+	"GH_ENTERPRISE_TOKEN":         "GITHUB_SERVER_URL points to a GitHub server other than github.com; it carries the same GH_TOKEN placeholder, since gh reads only GH_ENTERPRISE_TOKEN on such a host",
+	"GH_HOST":                     "GITHUB_SERVER_URL points to a GitHub server other than github.com (GitHub Enterprise Server or a GitHub-compatible API)",
+	"TIRITH_FAIL_ON":              "security.sandbox_hooks.tirith.fail_on is set; OpenCode passes hook env to hook subprocesses through the plugin config",
+	"TIRITH_REQUIRED":             "Tirith scanning is required (security.sandbox_hooks.tirith.enabled, default true); OpenCode passes hook env to hook subprocesses through the plugin config",
+	"FULLSEND_EGRESS_ALLOWLIST":   "an SSRF egress allowlist is configured, including the auto-merged forge egress entry; OpenCode passes hook env to hook subprocesses through the plugin config",
 	"FULLSEND_ITERATION_DEADLINE": "writeIterationEnv succeeds; the run warns and continues when it fails",
 	"FULLSEND_TIMEOUT_MINUTES":    "writeIterationEnv succeeds; the run warns and continues when it fails",
 	"TRACEPARENT":                 "writeIterationEnv succeeds; the run warns and continues when it fails",
@@ -108,6 +112,8 @@ func TestEnvManifestCollector(t *testing.T) {
 			"FULLSEND_SLUG",
 			"FULLSEND_TIMEOUT_MINUTES",
 			"FULLSEND_TRACE_ID",
+			"GH_ENTERPRISE_TOKEN",
+			"GH_HOST",
 			"TIRITH_FAIL_ON",
 			"TIRITH_REQUIRED",
 			"TRACEPARENT",
@@ -136,6 +142,14 @@ func TestEnvManifestCollector(t *testing.T) {
 		}
 	})
 
+	t.Run("hook environment reaches OpenCode without becoming unconditional", func(t *testing.T) {
+		for _, key := range []string{"TIRITH_FAIL_ON", "TIRITH_REQUIRED", "FULLSEND_EGRESS_ALLOWLIST"} {
+			assert.Contains(t, m.Exports.ConditionalRuntimes[key], "opencode", "hook variable %s", key)
+			assert.NotEmpty(t, m.Exports.Conditional[key], "hook variable %s must retain its gate", key)
+			assert.NotContains(t, m.Exports.Always, key)
+		}
+	})
+
 	t.Run("runtime specific", func(t *testing.T) {
 		for _, tc := range []struct {
 			runtime string
@@ -158,6 +172,8 @@ func TestEnvManifestCollector(t *testing.T) {
 				"RUST_LOG",
 			}},
 			{"opencode", []string{
+				"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+				"FULLSEND_OPENCODE_HOOK_CONFIG",
 				"FULLSEND_RUNTIME",
 				"GOOGLE_APPLICATION_CREDENTIALS",
 				"GOOGLE_CLOUD_LOCATION",
@@ -165,7 +181,9 @@ func TestEnvManifestCollector(t *testing.T) {
 				"HOME",
 				"OPENCODE_CONFIG_CONTENT",
 				"OPENCODE_CONFIG_DIR",
+				"OPENCODE_DISABLE_DEFAULT_PLUGINS",
 				"OPENCODE_DISABLE_EXTERNAL_SKILLS",
+				"OPENCODE_DISABLE_MODELS_FETCH",
 				"OPENCODE_DISABLE_PROJECT_CONFIG",
 			}},
 			{"pi", []string{
@@ -238,6 +256,8 @@ func TestEnvManifestCollector(t *testing.T) {
 			"CURL_CA_BUNDLE",
 			"DYLD_INSERT_LIBRARIES",
 			"ENV",
+			"FULLSEND_BOT_ROLE_TOKEN",
+			"FULLSEND_BOT_ROLE_URL",
 			"FULLSEND_FETCH_TOKEN",
 			"FULLSEND_FETCH_URL",
 			"FULLSEND_GCP_OIDC_AUTH_FILE",
@@ -264,6 +284,7 @@ func TestEnvManifestCollector(t *testing.T) {
 			"FULLSEND_TIMEOUT_MINUTES",
 			"FULLSEND_TRACE_SIGNING_KEY",
 			"FULLSEND_TRIGGER_TOKEN",
+			"FULLSEND_VAULT_ID_TOKEN",
 			"FULLSEND_WEBHOOK_SECRET",
 			"GH_WORKFLOW_TOKEN",
 			"GIT_ASKPASS",
@@ -411,7 +432,8 @@ func collectSandboxEnvManifest(t *testing.T) *envmanifest.Manifest {
 		}
 	}
 	// Hook env is appended by the runtime bootstrap, not by bootstrapEnv,
-	// so only the runtimes whose Bootstrap reaches appendHookEnv emit it.
+	// so only runtimes whose Bootstrap reaches appendHookEnv or configHookEnv
+	// emit it. OpenCode carries configHookEnv in the adapter's plugin config.
 	// A hook key no shared emitter also produces is restricted to those
 	// runtimes.
 	sharedConditional := maps.Clone(conditional)
@@ -480,10 +502,16 @@ func collectSandboxEnvManifest(t *testing.T) *envmanifest.Manifest {
 // its emission is unconditional in practice.
 func bootstrapEnvExportKeys(t *testing.T, gated bool) map[string]bool {
 	t.Helper()
-	captureDir := envManifestCaptureDir(envManifestOpenshell(t))
+	execLog := envManifestOpenshell(t)
+	captureDir := envManifestCaptureDir(execLog)
 	h := &harness.Harness{Role: envManifestAgentName}
 	var fetch []fetchServiceEnv
+	// GH_HOST is gated on the run's GitHub server, read from the host
+	// environment; pin it so the manifest does not depend on where the
+	// tests run.
+	t.Setenv("GITHUB_SERVER_URL", "")
 	if gated {
+		t.Setenv("GITHUB_SERVER_URL", "https://ghes.example.com")
 		schemaFile := filepath.Join(t.TempDir(), "output-schema.json")
 		require.NoError(t, os.WriteFile(schemaFile, []byte(`{"type":"object"}`), 0o644))
 		h.Slug = envManifestAgentName + "-slug"
@@ -493,7 +521,7 @@ func bootstrapEnvExportKeys(t *testing.T, gated bool) map[string]bool {
 	}
 	require.NoError(t, bootstrapEnv(envManifestSandboxName, "/workspace/repo", h, nil, fetch...))
 	keys := map[string]bool{}
-	for _, key := range envmanifest.ExportedNames(envManifestCapturedEnv(t, captureDir)) {
+	for _, key := range envmanifest.ExportedNames(envManifestCapturedEnv(t, execLog, captureDir)) {
 		keys[key] = true
 	}
 	return keys
@@ -537,7 +565,7 @@ func hookEnvExportKeys(t *testing.T) []string {
 }
 
 // hookEnvRuntimes returns the production runtimes whose Bootstrap reaches
-// appendHookEnv, sorted. appendHookEnv is package-private to
+// appendHookEnv or configHookEnv, sorted. Both are package-private to
 // internal/runtime and some runtimes' bootstraps need a live sandbox to
 // drive, so the set comes from the package's static call graph: every
 // function and method body in internal/runtime, walked from
@@ -600,7 +628,7 @@ func hookEnvRuntimes(t *testing.T) []string {
 		for len(stack) > 0 {
 			fn := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if fn == "appendHookEnv" {
+			if fn == "appendHookEnv" || fn == "configHookEnv" {
 				return true
 			}
 			if seen[fn] {
@@ -722,7 +750,8 @@ func envManifestOpenshell(t *testing.T) (execLog string) {
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"sandbox\" ] && [ \"$2\" = \"upload\" ]; then\n" +
 		"  case \"$5\" in\n" +
-		"    *fullsend-env-*) cp \"$5\" '" + captureDir + "/' ;;\n" +
+		// The .env travels in a sandbox.UploadFiles archive.
+		"    *openshell-upload-*.tar) cp \"$5\" '" + captureDir + "/' ;;\n" +
 		"  esac\n" +
 		"  exit 0\n" +
 		"fi\n" +
@@ -730,6 +759,9 @@ func envManifestOpenshell(t *testing.T) (execLog string) {
 		"  for last; do :; done\n" +
 		"  printf '%s\\0' \"$last\" >> '" + execLog + "'\n" +
 		"  case \"$last\" in\n" +
+		// A sandbox.UploadFiles extraction: the archive was not kept, and
+		// the files it carries are not env writes.
+		"    \"mkdir -m 700 -- '/tmp/fs-upload-\"*\"tar -xf\"*) exit 0 ;;\n" +
 		"    \"mkdir -m 700 -- \"*|\"rm -f -- \"*) sh -c \"$last\"; exit $? ;;\n" +
 		"    \"test -f \"*) exit 0 ;;\n" +
 		"    *\"|fullsend-hook-sep|\"*) printf '%s|fullsend-hook-sep|%s\\n' /usr/bin/python3 /usr/local/bin:/usr/bin:/bin; exit 0 ;;\n" +
@@ -796,16 +828,43 @@ func sandboxEnvFileKeys(t *testing.T, cmds ...string) []string {
 	return envmanifest.ExportedNames(files...)
 }
 
+// envManifestMvRe matches the move of one archive member into place in a
+// sandbox.UploadFiles extraction command, capturing the member and its
+// destination.
+var envManifestMvRe = regexp.MustCompile(`mv -fT -- '[^']*/(f\d+)' '([^']*)'`)
+
 // envManifestCapturedEnv returns the .env content bootstrapEnv uploaded, and
-// fails when more or fewer than one env file was captured.
-func envManifestCapturedEnv(t *testing.T, captureDir string) string {
+// fails unless exactly one archive was captured and it holds the .env. The
+// .env shares its archive with the output schema and the host files, so the
+// member is found through the extraction command's destination.
+func envManifestCapturedEnv(t *testing.T, execLog, captureDir string) string {
 	t.Helper()
 	entries, err := os.ReadDir(captureDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "bootstrapEnv must upload exactly one .env file")
-	data, err := os.ReadFile(filepath.Join(captureDir, entries[0].Name()))
+	require.Len(t, entries, 1, "bootstrapEnv must upload exactly one archive")
+	logData, err := os.ReadFile(execLog)
 	require.NoError(t, err)
-	return string(data)
+	var member string
+	for _, m := range envManifestMvRe.FindAllStringSubmatch(string(logData), -1) {
+		if m[2] == sandbox.SandboxWorkspace+"/.env" {
+			member = m[1]
+		}
+	}
+	require.NotEmpty(t, member, "bootstrapEnv must extract a .env file")
+
+	f, err := os.Open(filepath.Join(captureDir, entries[0].Name()))
+	require.NoError(t, err)
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		require.NoError(t, err, "the archive holds member %s", member)
+		if hdr.Name == member {
+			data, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			return string(data)
+		}
+	}
 }
 
 // envManifestBootstrapInput implements runtime.BootstrapInput and

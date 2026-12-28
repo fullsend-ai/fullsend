@@ -267,9 +267,10 @@ func TestDiagnoseGitLabWebhook_SafetyAndReadinessContractsAreDrift(t *testing.T)
 			mutate:    func(c webhookFake) { c.PipelineVarOverrideRoles[key] = "developer" },
 			want:      []string{"ci_pipeline_variables_minimum_override_role", "revokes the managed webhook and trigger credential"},
 		},
-		"extra protected branch": {
-			mutate: func(c webhookFake) { c.ProtectedBranches[prefix+"release"] = true },
-			want:   []string{"release"},
+		"extra protected branch admitting the trigger owner": {
+			provision: true,
+			mutate:    func(c webhookFake) { c.ProtectedBranches[prefix+"release"] = true },
+			want:      []string{"release"},
 		},
 		"root CI missing": {
 			mutate: func(c webhookFake) { delete(c.FileContents, prefix+".gitlab-ci.yml") },

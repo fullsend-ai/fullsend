@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // githubUserAgent returns the User-Agent header value for outbound GitHub API
@@ -101,7 +102,10 @@ var canonicalRolePermissions = map[string]map[string]map[string]string{
 		LevelRead:  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
-		LevelWrite: {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+		// contents:write is required for the resolveReviewThread and
+		// unresolveReviewThread GraphQL mutations; pull_requests:write alone
+		// is rejected with FORBIDDEN for installation tokens (#9992).
+		LevelWrite: {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
 		LevelRead:  {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"fix": {
@@ -828,8 +832,10 @@ func createInstallationTokenWithPermissions(ctx context.Context, githubBaseURL, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("creating installation token returned status %d", resp.StatusCode)
+		// Keep a bounded excerpt of GitHub's message (for example the 422
+		// naming a repository that left the org) so callers can log it.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", newInstallationTokenStatusError(resp.StatusCode, string(raw))
 	}
 
 	var tokenResp installationTokenResponse
@@ -908,18 +914,40 @@ func InstallationAcceptHint(githubBaseURL, org string, installationID int64) str
 // rollout while installations catch up with an App permission update. Only
 // permissions in this map are dropped when ungranted; everything else in the
 // role's set is required and fails hard if missing — preserving the pre-PR
-// behavior where GitHub's 422 surfaced immediately.
+// behavior where GitHub's 422 surfaced immediately. An optional permission
+// the installation grants at a lower level (for example contents:read when
+// contents:write is requested) is kept at the granted level instead of being
+// dropped. Permissions also listed in downgradeOnlyRolePermissions are never
+// dropped entirely: an installation with no grant at all still fails.
 var optionalRolePermissions = map[string]map[string]bool{
 	"coder": {"packages": true},
 	"fix":   {"packages": true},
+	// review's contents upgrade from read to write (#9992): installations
+	// that have not accepted it keep minting with contents:read.
+	"review": {"contents": true},
+}
+
+// downgradeOnlyRolePermissions marks optional permissions that may be kept at a
+// lower granted level but never dropped entirely. review's contents is read
+// at every level, so an installation with no contents grant at all stays a
+// hard failure; only the write upgrade is a rollout aid.
+var downgradeOnlyRolePermissions = map[string]map[string]bool{
+	"review": {"contents": true},
 }
 
 // IsOptionalRolePermission reports whether the given permission may be omitted
 // from the role's requested set — and therefore only warned about — while
-// installations catch up with an App permission update. Every other permission
-// the role requests is required.
-func IsOptionalRolePermission(role, permission string) bool {
-	return optionalRolePermissions[role][permission]
+// installations catch up with an App permission update, when the installation
+// currently grants it at grantedLevel ("" when it grants nothing). Every other
+// permission the role requests is required.
+func IsOptionalRolePermission(role, permission, grantedLevel string) bool {
+	if !optionalRolePermissions[role][permission] {
+		return false
+	}
+	if downgradeOnlyRolePermissions[role][permission] {
+		return permRank[grantedLevel] > 0
+	}
+	return true
 }
 
 // ErrRequiredPermissionsMissing is returned by effectiveInstallationPermissions
@@ -953,7 +981,8 @@ func GrantedPermissionLevel(granted map[string]string, permission string) string
 
 // effectiveInstallationPermissions builds the permission map for a token POST.
 // Only permissions listed in optionalRolePermissions for the role may be
-// omitted when the installation has not yet granted them. All other permissions
+// omitted when the installation has not yet granted them, or downgraded to the
+// level the installation grants when that level is lower. All other permissions
 // are required: if any required permission is ungranted, the function returns
 // ErrRequiredPermissionsMissing. A nil or empty granted map means the lookup
 // response did not provide permission information, so the full requested set is
@@ -968,7 +997,6 @@ func effectiveInstallationPermissions(role string, requested, granted map[string
 		return effective, nil, nil
 	}
 
-	optional := optionalRolePermissions[role]
 	effective := make(map[string]string, len(requested))
 	var dropped []string
 	var missingRequired []string
@@ -977,7 +1005,12 @@ func effectiveInstallationPermissions(role string, requested, granted map[string
 			effective[perm] = level
 			continue
 		}
-		if optional[perm] {
+		if IsOptionalRolePermission(role, perm, GrantedPermissionLevel(granted, perm)) {
+			if g := GrantedPermissionLevel(granted, perm); permRank[g] > 0 {
+				effective[perm] = g
+				dropped = append(dropped, fmt.Sprintf("%s:%s (granted %s)", perm, level, g))
+				continue
+			}
 			dropped = append(dropped, fmt.Sprintf("%s:%s", perm, level))
 			continue
 		}
@@ -1042,9 +1075,24 @@ func createInstallationToken(ctx context.Context, githubBaseURL, jwt string, ins
 		return "", "", nil, err
 	}
 	if status != http.StatusCreated {
-		return "", "", nil, &installationTokenStatusError{status: status, body: truncateForLog(body, 256)}
+		return "", "", nil, newInstallationTokenStatusError(status, body)
 	}
 	return token, expiresAt, tokenGranted, nil
+}
+
+// newInstallationTokenStatusError builds an installationTokenStatusError
+// from a non-201 status and its raw body. The body is collapsed to a single
+// line (control characters become spaces) and truncated, so an upstream
+// message can neither flood nor forge log lines.
+func newInstallationTokenStatusError(status int, body string) *installationTokenStatusError {
+	body = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, body)
+	body = strings.Join(strings.Fields(body), " ")
+	return &installationTokenStatusError{status: status, body: truncateForLog(body, 256)}
 }
 
 // installationTokenStatusError reports a non-201 installation token

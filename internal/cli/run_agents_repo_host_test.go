@@ -207,6 +207,12 @@ func newAgentsRepoHostServer(t *testing.T, sha string, files map[string][]byte) 
 		s.auth = append(s.auth, r.Header.Get("Authorization"))
 		s.mu.Unlock()
 
+		// The ref lookup of an unauthenticated client goes through git's
+		// smart-HTTP protocol first.
+		if r.URL.Path == "/fullsend-ai/agents.git/info/refs" {
+			_, _ = w.Write([]byte(gpAdvert(sha + " refs/heads/main")))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/v3/repos/fullsend-ai/agents/git/ref/heads/main" {
 			_ = json.NewEncoder(w).Encode(map[string]any{

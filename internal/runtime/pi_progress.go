@@ -38,14 +38,16 @@ type piCost struct {
 	Total float64 `json:"total"`
 }
 
-// piUsage matches packages/ai/src/types.ts Usage (camelCase).
+// piUsage matches packages/ai/src/types.ts Usage (camelCase). Cost is nil
+// when the message's usage has no cost object, so a missing cost is not read
+// as $0.
 type piUsage struct {
-	Input      int    `json:"input"`
-	Output     int    `json:"output"`
-	CacheRead  int    `json:"cacheRead"`
-	CacheWrite int    `json:"cacheWrite"`
-	Reasoning  *int   `json:"reasoning"`
-	Cost       piCost `json:"cost"`
+	Input      int     `json:"input"`
+	Output     int     `json:"output"`
+	CacheRead  int     `json:"cacheRead"`
+	CacheWrite int     `json:"cacheWrite"`
+	Reasoning  *int    `json:"reasoning"`
+	Cost       *piCost `json:"cost"`
 }
 
 func (u piUsage) reasoningTokens() int {
@@ -93,6 +95,97 @@ type piToolExecutionStartEvent struct {
 // before result), so the call's id survives in the prefix the parser keeps
 // when the whole line exceeds streamBufSize.
 var piOversizedEndRe = regexp.MustCompile(`^\{"type":"tool_execution_end","toolCallId":"([^"\\]{1,256})","toolName":"([^"\\]{1,256})"`)
+
+// Pi writes type and messages first, then adds willRetry to the outer event.
+var piAgentEndHeader = regexp.MustCompile(`^\s*\{\s*"type"\s*:\s*"agent_end"\s*,\s*"messages"\s*:\s*\[`)
+var piNonAssistantMessage = regexp.MustCompile(`^\s*\{\s*"role"\s*:\s*"(user|toolResult|system|custom)"`)
+
+// readPiAgentEnd retains the last assistant and the fields after messages
+// (including willRetry). It reads one history entry at a time, so a long
+// session does not require buffering the whole line. fragment starts after '['.
+func readPiAgentEnd(br *bufio.Reader, fragment []byte) ([]byte, error) {
+	const header = `{"type":"agent_end","messages":[`
+	var message, lastAssistant, tail []byte
+	var quoted, escaped, oversized bool
+	depth := 0
+	valid := true
+	appendPart := func(part []byte) {
+		n := min(len(part), streamBufSize-len(message))
+		message = append(message, part[:n]...)
+		oversized = oversized || n < len(part)
+	}
+	finishMessage := func() {
+		if oversized {
+			// An oversized non-assistant entry is skipped. An oversized
+			// assistant is the latest outcome we cannot read, so drop any
+			// earlier assistant and keep scanning for a later readable one.
+			if !piNonAssistantMessage.Match(message) {
+				lastAssistant = lastAssistant[:0]
+			}
+		} else {
+			var msg piWireMessage
+			if err := json.Unmarshal(message, &msg); err != nil {
+				valid = false
+			} else if msg.Role == "assistant" {
+				lastAssistant = append(lastAssistant[:0], message...)
+			}
+		}
+		message = message[:0]
+		oversized = false
+	}
+
+	for more := true; ; {
+		start := 0
+		for i, b := range fragment {
+			if !valid || tail != nil {
+				break
+			}
+			switch {
+			case escaped:
+				escaped = false
+			case quoted && b == '\\':
+				escaped = true
+			case b == '"':
+				quoted = !quoted
+			case quoted:
+				continue
+			case b == '{' || b == '[':
+				depth++
+			case depth == 0 && (b == ',' || b == ']'):
+				appendPart(fragment[start:i])
+				finishMessage()
+				start = i + 1
+				if b == ']' {
+					tail = []byte{']'}
+				}
+			case b == '}' || b == ']':
+				depth--
+			}
+		}
+		if valid {
+			if tail == nil {
+				appendPart(fragment[start:])
+			} else if len(tail)+len(fragment[start:]) <= streamBufSize {
+				tail = append(tail, fragment[start:]...)
+			} else {
+				valid = false
+			}
+		}
+		if !more {
+			break
+		}
+		var err error
+		fragment, more, err = br.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !valid || tail == nil || len(lastAssistant) == 0 {
+		return nil, nil
+	}
+	line := append([]byte(header), lastAssistant...)
+	return append(line, tail...), nil
+}
 
 // piToolCall is what tool_execution_start leaves for the matching
 // tool_execution_end.
@@ -359,6 +452,8 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	var (
 		numTurns        int
 		totalCostUSD    float64
+		sawCost         bool
+		sawUnpriced     bool
 		totalInput      int
 		totalOutput     int
 		totalReasoning  int
@@ -390,6 +485,8 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		compacting    bool
 		sawAgentEnd   bool
 		emittedInit   bool
+		// A recovered end waits for Pi to confirm that the prompt settled.
+		awaitingSettled bool
 		// In-flight tool calls, keyed by toolCallId; an entry exists for
 		// every start seen, even when the context is "".
 		toolCalls   = map[string]piToolCall{}
@@ -410,7 +507,18 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		}
 		emitInit(msg.Model)
 		numTurns++
-		totalCostUSD += msg.Usage.Cost.Total
+		msgCost := 0.0
+		if msg.Usage.Cost != nil {
+			msgCost = msg.Usage.Cost.Total
+			totalCostUSD += msgCost
+			sawCost = true
+		}
+		msgTokens := msg.Usage.Input + msg.Usage.Output + msg.Usage.CacheRead +
+			msg.Usage.CacheWrite + msg.Usage.reasoningTokens()
+		if msgTokens > 0 && msgCost <= 0 {
+			// A model with no price, for example after a fallback.
+			sawUnpriced = true
+		}
 		totalInput += msg.Usage.Input
 		totalOutput += msg.Usage.Output
 		totalReasoning += msg.Usage.reasoningTokens()
@@ -454,9 +562,13 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	}
 
 	buildResult := func(isErr bool, errMsg, subtype string) *ResultEvent {
+		allTokens := totalInput + totalOutput + totalCacheRead + totalCacheWrite + totalReasoning
+		reported := priceListCostReported(sawCost, totalCostUSD, allTokens)
 		return &ResultEvent{
 			NumTurns:                 numTurns,
 			TotalCostUSD:             totalCostUSD,
+			CostReported:             reported,
+			CostMissing:              reported && sawUnpriced,
 			IsError:                  isErr,
 			ErrorMessage:             errMsg,
 			Subtype:                  subtype,
@@ -474,6 +586,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 		pendingResult = nil
 		compacting = false
 		sawAgentEnd = false
+		awaitingSettled = false
 		checkpoint(nil)
 	}
 
@@ -544,9 +657,8 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 	// have been running, so an unsettled result is not evidence of completion.
 	finish := func(lost bool) {
 		reportUnfinishedCalls()
-		if compacting || (lost && pendingResult != nil) {
-			// Died mid-compaction (pi may have been about to retry) or the
-			// stream was lost before agent_settled.
+		if compacting || ((lost || awaitingSettled) && pendingResult != nil) {
+			// Pi may still have been retrying, or the recovered end never settled.
 			discardPending()
 		}
 		switch {
@@ -582,6 +694,14 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 
 	for {
 		line, isPrefix, err := br.ReadLine()
+		recoveredEnd := false
+		if isPrefix {
+			if header := piAgentEndHeader.Find(line); header != nil {
+				line, err = readPiAgentEnd(br, line[len(header):])
+				isPrefix = false
+				recoveredEnd = true
+			}
+		}
 		if err == io.EOF {
 			break
 		}
@@ -589,11 +709,8 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 			finish(true)
 			return sessionID, err
 		}
-		// Skip lines exceeding the buffer (same pattern as other parsers). A
-		// tool_execution_end line is not skipped silently: its retained prefix
-		// carries the call id, so the call is reported as answered with its
-		// result lost (ToolResultEvent.Oversized), as on Claude, rather than
-		// left open and reported as unanswered when the stream stops.
+		// Other oversized lines are skipped. A tool_execution_end still
+		// carries the call id in its prefix, so report that it was answered.
 		if isPrefix {
 			// Copied out now: the next ReadLine reuses the buffer line points into.
 			var lostID, lostName string
@@ -734,6 +851,7 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 				checkpoint(evt.Messages)
 				continue
 			}
+			awaitingSettled = recoveredEnd
 			sawAgentEnd = true
 			if msg, ok := piLastAssistant(evt.Messages); ok {
 				lastStopReason = msg.StopReason
@@ -757,6 +875,19 @@ func parsePiStream(r io.Reader, onEvent func(AgentEvent)) (sessionID string, err
 			pendingResult = buildResult(isErr, errMsg, lastStopReason)
 
 		case "agent_settled":
+			if awaitingSettled {
+				var settled struct {
+					Aborted bool `json:"aborted"`
+				}
+				if json.Unmarshal(line, &settled) != nil {
+					continue
+				}
+				if pendingResult != nil && settled.Aborted && !pendingResult.IsError {
+					pendingResult.IsError = true
+					pendingResult.Subtype = "aborted"
+				}
+				awaitingSettled = false
+			}
 			// Settled implies the post-run compaction, if any, is over.
 			compacting = false
 			if pendingResult != nil {

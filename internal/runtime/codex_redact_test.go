@@ -301,7 +301,7 @@ func TestCodexIsRolloutFile_ValidatesEveryLine(t *testing.T) {
 	assert.Contains(t, err.Error(), "line 2")
 }
 
-func TestCodexReadBounded_RefusesAnOversizedArtifact(t *testing.T) {
+func TestCodexReadRegular_RefusesAnOversizedArtifact(t *testing.T) {
 	t.Parallel()
 
 	// Sparse: the size is what matters, not the bytes.
@@ -311,10 +311,270 @@ func TestCodexReadBounded_RefusesAnOversizedArtifact(t *testing.T) {
 	require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
 	require.NoError(t, f.Close())
 
-	_, err = codexReadBounded(path)
+	_, _, err = codexReadRegular(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "artifact limit")
 
 	require.Error(t, codexRedactFile(path))
 	require.Error(t, codexIsRolloutFile(path))
+}
+
+// debugLogBody is a debug log carrying a credential the redaction masks.
+const debugLogBody = "fetch GET /user\nAuthorization: token " + codexTestSecret + "\n"
+
+// fakeDirectoryDownload stands in for the sandbox CLI downloading a remote
+// path that is a directory: like `openshell sandbox download`, it unpacks the
+// directory's contents straight into the destination directory (the directory
+// of the localPath it is given), not into a subdirectory named after it.
+func fakeDirectoryDownload(t *testing.T, contents map[string]string) downloadFunc {
+	t.Helper()
+	return func(_, _, dst string) error {
+		for name, body := range contents {
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(dst), name), []byte(body), 0o644))
+		}
+		return nil
+	}
+}
+
+// assertDirHolds checks dir holds exactly the given files with the given
+// bodies: no temporary directory, nothing extra.
+func assertDirHolds(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	got := map[string]string{}
+	for _, e := range entries {
+		require.True(t, e.Type().IsRegular(), "%s is not a regular file", e.Name())
+		got[e.Name()] = readFileString(t, filepath.Join(dir, e.Name()))
+	}
+	assert.Equal(t, want, got)
+}
+
+func TestDownloadRedactedDebugLog_RedactsAndMovesIntoPlace(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "agent-debug.log")
+	err := downloadRedactedDebugLogWith(func(_, remote, dst string) error {
+		// The sandbox CLI is sent a fresh directory, not localPath's own.
+		assert.NotEqual(t, dir, filepath.Dir(dst))
+		assert.Equal(t, dir, filepath.Dir(filepath.Dir(dst)))
+		assert.Equal(t, filepath.Base(remote), filepath.Base(dst))
+		return os.WriteFile(dst, []byte(debugLogBody), 0o640)
+	}, "sb", "/sandbox/workspace/debug.log", localPath)
+	require.NoError(t, err)
+
+	got := readFileString(t, localPath)
+	assert.NotContains(t, got, codexTestSecret)
+	assert.Contains(t, got, "fetch GET /user")
+	info, err := os.Stat(localPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "the redacted log is owner-only, whatever the download's mode")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "no temporary file or directory is left next to the log")
+}
+
+// The temporary download directory has a hidden name the sweep and the
+// artifact copy both match.
+func TestDownloadSingleRegularFile_TempDirNameIsAWorkingName(t *testing.T) {
+	t.Parallel()
+
+	var base string
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		base = filepath.Base(filepath.Dir(dst))
+		return os.WriteFile(dst, []byte(debugLogBody), 0o644)
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(t.TempDir(), "agent-debug.log"))
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(base, "."), "%q is hidden", base)
+	assert.True(t, isDownloadLeftover(base), "%q matches downloadLeftoverPatterns", base)
+}
+
+// A transfer that fails after writing part of the log leaves nothing behind.
+func TestDownloadRedactedDebugLog_FailedDownloadLeavesNothing(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		require.NoError(t, os.WriteFile(dst, []byte(debugLogBody), 0o644))
+		return errors.New("transfer cut")
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "downloading /sandbox/workspace/debug.log: transfer cut")
+	assertDirHolds(t, dir, map[string]string{})
+}
+
+// A download that reports success but writes nothing (an empty directory at
+// the remote path) is refused, and leaves nothing behind.
+func TestDownloadRedactedDebugLog_RefusesAnEmptyDownload(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(fakeDirectoryDownload(t, nil),
+		"sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "did not arrive as a single file (0 entries)")
+	assertDirHolds(t, dir, map[string]string{})
+}
+
+// A remote path that is a directory unpacks its contents into the
+// destination. Whatever it holds — a file named like the log, a file named
+// like another artifact, anything else — is refused and discarded, and the
+// artifacts already in the directory stay as they were.
+func TestDownloadRedactedDebugLog_RefusesADirectorySource(t *testing.T) {
+	t.Parallel()
+
+	const transcript = "agent-rollout.jsonl"
+	tests := map[string]map[string]string{
+		"an extra file only":         {"other.log": debugLogBody},
+		"the same name plus extras":  {"debug.log": debugLogBody, transcript: debugLogBody, "other.log": debugLogBody},
+		"an artifact name overwrite": {transcript: debugLogBody},
+	}
+	for name, contents := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, transcript), []byte("kept\n"), 0o644))
+			err := downloadRedactedDebugLogWith(fakeDirectoryDownload(t, contents),
+				"sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+			require.ErrorContains(t, err, "did not arrive as a single file")
+			assertDirHolds(t, dir, map[string]string{transcript: "kept\n"})
+		})
+	}
+}
+
+// A directory whose only entry is a subdirectory named like the log is
+// refused as not a regular file.
+func TestDownloadRedactedDebugLog_RefusesANestedDirectory(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		require.NoError(t, os.Mkdir(dst, 0o755))
+		return os.WriteFile(filepath.Join(dst, "inner.log"), []byte(debugLogBody), 0o644)
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "not a regular file")
+	assertDirHolds(t, dir, map[string]string{})
+}
+
+// A download that is a symlink is neither read nor written through: the file
+// it points at stays as it was, and nothing is left behind.
+func TestDownloadRedactedDebugLog_RefusesASymlink(t *testing.T) {
+	t.Parallel()
+
+	outside := filepath.Join(t.TempDir(), "host-file")
+	require.NoError(t, os.WriteFile(outside, []byte(debugLogBody), 0o600))
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		return os.Symlink(outside, dst)
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "not a regular file")
+
+	assert.Equal(t, debugLogBody, readFileString(t, outside), "the symlink target is untouched")
+	info, statErr := os.Stat(outside)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	assertDirHolds(t, dir, map[string]string{})
+}
+
+// A log the redaction refuses is not kept.
+func TestDownloadRedactedDebugLog_UnredactableLogIsNotKept(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		f, err := os.Create(dst)
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(codexMaxArtifactBytes+1))
+		return f.Close()
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "redacting debug.log")
+	assert.ErrorContains(t, err, "artifact limit")
+	assertDirHolds(t, dir, map[string]string{})
+}
+
+// The steps around the download report their own failures: a remote path
+// with no file name (the download is not run), a destination directory that
+// does not exist, and a final move onto a non-empty directory.
+func TestDownloadRedactedDebugLog_ReportsSetupAndMoveFailures(t *testing.T) {
+	t.Parallel()
+
+	noDownload := func(_, _, _ string) error {
+		t.Error("the download must not run")
+		return nil
+	}
+	dir := t.TempDir()
+	for _, remote := range []string{"/", "/sandbox/..", "."} {
+		err := downloadRedactedDebugLogWith(noDownload, "sb", remote, filepath.Join(dir, "agent-debug.log"))
+		require.ErrorContains(t, err, "does not name a file", remote)
+	}
+	assertDirHolds(t, dir, map[string]string{})
+
+	err := downloadRedactedDebugLogWith(noDownload, "sb", "/sandbox/workspace/debug.log",
+		filepath.Join(dir, "absent", "agent-debug.log"))
+	require.ErrorContains(t, err, "creating a download directory")
+
+	blocker := filepath.Join(dir, "agent-debug.log")
+	require.NoError(t, os.MkdirAll(filepath.Join(blocker, "child"), 0o755))
+	err = downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		return os.WriteFile(dst, []byte(debugLogBody), 0o644)
+	}, "sb", "/sandbox/workspace/debug.log", blocker)
+	require.Error(t, err)
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	require.Len(t, entries, 1, "only the directory in the way is left")
+	assert.Equal(t, "agent-debug.log", entries[0].Name())
+}
+
+// A temporary directory that cannot be removed is reported together with the
+// failure that caused the cleanup.
+func TestDownloadRedactedDebugLog_ReportsRemovalFailure(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	// The directory's own mode is restored before removal, so the parent is
+	// what blocks it.
+	dir := t.TempDir()
+	err := downloadRedactedDebugLogWith(func(_, _, dst string) error {
+		tmp := filepath.Dir(dst)
+		require.NoError(t, os.WriteFile(dst, []byte(debugLogBody), 0o644))
+		// Registered before the chmod, so a failing assertion below still
+		// leaves a directory t.TempDir can remove.
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755); _ = os.Chmod(tmp, 0o755) })
+		require.NoError(t, os.Chmod(tmp, 0o555))
+		require.NoError(t, os.Chmod(dir, 0o555))
+		return errors.New("transfer cut")
+	}, "sb", "/sandbox/workspace/debug.log", filepath.Join(dir, "agent-debug.log"))
+	require.ErrorContains(t, err, "transfer cut")
+	assert.ErrorIs(t, err, os.ErrPermission, "the failed removal is reported too")
+}
+
+// A redaction that cannot write its result reports that and leaves the file
+// as it was.
+func TestCodexRedactTextFile_ReportsAWriteFailure(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-debug.log")
+	require.NoError(t, os.WriteFile(path, []byte(debugLogBody), 0o644))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	require.NoError(t, os.Chmod(dir, 0o555))
+
+	require.ErrorIs(t, codexRedactTextFile(path), os.ErrPermission)
+	assert.Equal(t, debugLogBody, readFileString(t, path))
+}
+
+func TestCodexReadRegular_ReportsAnUnreadableFile(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+
+	path := filepath.Join(t.TempDir(), "locked.log")
+	require.NoError(t, os.WriteFile(path, []byte(debugLogBody), 0o000))
+	_, _, err := codexReadRegular(path)
+	assert.ErrorIs(t, err, os.ErrPermission)
 }

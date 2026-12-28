@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/preset"
 	"github.com/fullsend-ai/fullsend/internal/repos"
-	"github.com/fullsend-ai/fullsend/internal/scaffold"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,13 +92,8 @@ func githubManagedInstallOpts(manifestPath string, fc *forge.FakeClient) *reposI
 // shim at the v1.0.0 and v2.0.0 pins these tests use that forwards the key.
 func useOpenAIInputs(opts *reposInstallConfig) *reposInstallConfig {
 	if fc, ok := opts.testClient.(*forge.FakeClient); ok {
-		shim, err := scaffold.PerRepoShimTemplate()
-		if err != nil {
-			panic(err)
-		}
-		for _, ref := range []string{"v1.0.0", "v2.0.0"} {
-			fc.FileContentsRef["fullsend-ai/fullsend/internal/scaffold/fullsend-repo/templates/shim-per-repo.yaml@"+ref] = shim
-		}
+		serveInstallTemplates(fc, "v1.0.0")
+		serveInstallTemplates(fc, "v2.0.0")
 	}
 	opts.inferenceProject = ""
 	opts.inferenceProjectNumber = ""
@@ -243,15 +238,27 @@ func TestRunReposInstall_ManagedConfigFreshInstallDryRun(t *testing.T) {
 
 // A repository with no config key is still managed: the first install
 // persists the upstream tracking default in its manifest entry and
-// renders exactly that into the marked sparse overlay (#8218).
+// renders exactly that into the marked sparse overlay (#8218), next to
+// the trace_context the fresh install generates (ADR 0154).
 func TestRunReposInstall_NoConfigKeyWritesSparseManagedOverlay(t *testing.T) {
 	manifestPath := writeTestManifest(t, githubUnmanagedManifestYAML)
 	fc := newInstallFakeClient("acme/api")
 
 	require.NoError(t, runReposInstall(context.Background(), githubManagedInstallOpts(manifestPath, fc)))
 
+	manifest := mustReadFile(t, manifestPath)
+	installationID, active := traceValue(traceInstallationIDRe, manifest), traceValue(traceActiveKeyRe, manifest)
+	require.NotEmpty(t, installationID, "the fresh install records trace_context in repos.yaml")
+	require.NotEmpty(t, active)
 	overlay := fc.FileContents[overlayPath("acme/api")]
-	assert.Equal(t, managedConfigMarker+"tracker:\n    github:\n        allowed_targets:\n            repos:\n                - fullsend-ai/fullsend\n                - fullsend-ai/agents\n", string(overlay))
+	// The trace values are random, and YAML quotes an installation ID that
+	// reads as a number, so they are masked in the whole-file comparison;
+	// TestRunReposInstall_TraceKeyOutputShowsIDsNeverSeed checks them against
+	// repos.yaml.
+	masked := regexp.MustCompile(`(?m)^( +(?:installation_id|active): ).+$`).ReplaceAllString(string(overlay), "${1}<generated>")
+	assert.Equal(t, managedConfigMarker+"tracker:\n    github:\n        allowed_targets:\n            repos:\n                - fullsend-ai/fullsend\n                - fullsend-ai/agents\n"+
+		"trace_context:\n    installation_id: <generated>\n    signing_key:\n        secret: "+forge.SecretTraceSigningKey+
+		"\n    verification_keys:\n        active: <generated>\n", masked)
 
 	reloaded, err := repos.LoadManifest(context.Background(), manifestPath)
 	require.NoError(t, err)
@@ -487,7 +494,7 @@ github:
 func TestRunReposStatus_NoConfigKeyMarkerlessOverlayRequiresAdoption(t *testing.T) {
 	manifestPath := writeTestManifest(t, githubUnmanagedManifestYAML)
 	fc := newInstalledFakeClientCLI("acme/api")
-	fc.FileContents[overlayPath("acme/api")] = []byte("keep_history: true\n# local\n")
+	fc.FileContents[overlayPath("acme/api")] = []byte("kill_switch: true\n# local\n")
 
 	result, _ := statusJSON(t, manifestPath, fc)
 	d, found := overlayDrift(t, result, "acme/api")

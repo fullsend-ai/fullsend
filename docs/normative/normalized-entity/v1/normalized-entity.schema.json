@@ -3229,7 +3229,7 @@
           ]
         }
       },
-      "description": "Current forge approval requirement only, evaluated for this proposal revision after harness actor admission; independent of CI, conflicts, and other merge blockers."
+      "description": "Forge-native approval-policy result for this proposal revision, as the forge evaluates its applicable review requirements; independent of harness actor admission, CI, conflicts, and other merge blockers."
     },
     "extension_option": {
       "type": "object",

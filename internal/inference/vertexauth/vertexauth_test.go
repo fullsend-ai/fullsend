@@ -208,7 +208,9 @@ func TestFetchOIDCTokenRejectsInvalidResponses(t *testing.T) {
 		{name: "HTTP error", status: http.StatusUnauthorized, body: []byte("secret body"), wantErr: "HTTP 401"},
 		{name: "malformed JSON", status: http.StatusOK, body: []byte("not-json"), wantErr: "invalid token response"},
 		{name: "empty token", status: http.StatusOK, body: []byte(`{"value":""}`), wantErr: "invalid token response"},
-		{name: "oversized", status: http.StatusOK, body: bytes.Repeat([]byte("x"), maxResponseBytes+1), wantErr: "exceeds"},
+		// A valid token followed by padding past the 64 KiB read limit must be
+		// rejected for its size, not accepted as a truncated prefix.
+		{name: "oversized", status: http.StatusOK, body: append([]byte(`{"value":"tok"}`), bytes.Repeat([]byte(" "), 1<<20)...), wantErr: "exceeds 65536 bytes"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

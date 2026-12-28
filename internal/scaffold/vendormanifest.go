@@ -135,9 +135,12 @@ func (m *VendorManifest) CleanupPaths(workflowPrefix string) []string {
 }
 
 var vendoredReusableWorkflows = []string{
+	"reusable-repos-drift.yml",
 	"reusable-dispatch.yml",
+	JiraPollDirectWorkflow,
 	"reusable-poll-jira.yml",
 	"reusable-prioritize.yml",
+	"reusable-repos-preview.yml",
 }
 
 // retiredVendoredReusableWorkflows are no longer shipped, but remain in the
@@ -163,8 +166,8 @@ var vendoredDefaultsInfraPaths = []string{
 	".github/scripts/install-podman.sh",
 	".github/scripts/openshell-version.sh",
 	".github/scripts/pre-fetch-review-body.sh",
-	".github/scripts/review-diff-hash.sh",
 	".github/scripts/retry-with-backoff.sh",
+	".github/scripts/report-agent-startup-failure.sh",
 }
 
 // enumerateVendoredPaths returns embed-derived paths for a current --vendor install layout.

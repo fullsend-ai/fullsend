@@ -109,7 +109,7 @@ func TestBuildRunCommand_HooksGuardPlacement(t *testing.T) {
 
 	t.Run("hooks disabled adds no guard", func(t *testing.T) {
 		cmd := buildRunCommand(RunParams{AgentBaseName: "agent", RepoDir: "/repo"})
-		assert.True(t, strings.HasPrefix(cmd, "cd '/repo' && "+claudeBinaryPin()+" && "+envSource+" && unset -f claude && "+claudeLoaderEnvUnset+" && "+claudeSettingsEnvUnset+" && export "+claudeNonessentialTrafficEnv+"=1 && "+launch+" --print"), cmd)
+		assert.True(t, strings.HasPrefix(cmd, "cd '/repo' && "+claudeBinaryPin(false)+" && "+envSource+" && unset -f claude && "+claudeLoaderEnvUnset+" && "+claudeSettingsEnvUnset+" && export "+claudeNonessentialTrafficEnv+"=1 && "+launch+" --print"), cmd)
 		assert.NotContains(t, cmd, "sha256sum")
 	})
 
@@ -121,7 +121,7 @@ func TestBuildRunCommand_HooksGuardPlacement(t *testing.T) {
 			HooksSettingsPath: security.SandboxHooksSettings,
 		}, d)
 		guard := claudeHooksGuard(d, true)
-		want := "cd '/repo' && " + claudeBinaryPin() + " && " + guard + " && " + envSource +
+		want := "cd '/repo' && " + claudeBinaryPin(true) + " && " + guard + " && " + envSource +
 			" && unset -f claude test [ command cut wc sha256sum find echo && " + claudeLoaderEnvUnset +
 			" && " + claudeSettingsEnvUnset + " && " + guard + " && " + hookEnvExports(nil) + " && export " + claudeNonessentialTrafficEnv + "=1 && " + launch + " --print"
 		assert.True(t, strings.HasPrefix(cmd, want), cmd)

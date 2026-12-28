@@ -221,9 +221,7 @@ func newTestPoolDriver(t *testing.T, layout PoolLayout) *testPoolDriver {
 	}
 	d, err := newComposedDriver(cfg, setup)
 	require.NoError(t, err)
-	// Leasing tests see only slot repo calls; orglock_test.go and
-	// slotgc_test.go cover the shared e2e-lock bridge and GC.
-	d.alloc.orgLock = nil
+	// Leasing tests see only slot repo calls; slotgc_test.go covers GC.
 	d.alloc.gc = nil
 	td.composedDriver = d
 	return td
@@ -404,6 +402,7 @@ func TestComposedDriver_NeverResetsOrDeletesOccupiedSlot(t *testing.T) {
 	l, err := td.AllocateLease(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "test-repo-02", l.Repo, "the occupied slot is skipped")
+	assert.True(t, l.FreshInstall, "the claim created the repo and the allocation installed it (#9779)")
 	require.NoError(t, td.DeallocateLease(ctx, l.Org, l.Repo))
 
 	got, err := td.pool.fc.GetRepo(ctx, org, "test-repo-01")

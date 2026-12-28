@@ -103,8 +103,48 @@ func ValidateSlotClean(w *world.World) error {
 	return nil
 }
 
+// cleanupContextTimeout bounds the whole cleanup: the guarded cleanup
+// mutations, each ownership check at entry (a check is refused before
+// it starts once the cleanup context is done; a check already in
+// flight is the one exception — once started it runs detached on
+// leaseVerifyTimeout, which replaces the caller's deadline, so a
+// check begun just under this ceiling can finish past it, see
+// verifyLeaseCtx), and the cleanup-time
+// preparatory forge reads the mutations prepare — the reaction
+// notifications probe, the owners-auth, dispatch (kill-switch) and
+// runtime / allowed-resources / agents config reads — which run on
+// the cleanup context, so a hanging forge read is cut at the same
+// ceiling instead of holding the After hook past its bound (a read
+// cut there fails its guarded step, logged, fail-closed; the reaction
+// probe, cut there, reads as no reactions and skips the disable with
+// the cut logged).
+// Cleanup detaches from the scenario's context (see CleanupScenario),
+// so it needs its own ceiling: a normal scenario's cleanup finishes in
+// seconds, and the bound — well under the behaviour suite's per-attempt
+// go test timeout — is a hang ceiling that exists so detached cleanup
+// cannot run forever when a forge hangs, not an above-worst-case
+// budget: the forge client honours Retry-After waits across its own
+// retries, so a pathologically rate-limited sweep can exceed this bound
+// and is then truncated mid-mutation, fail-closed; what it leaves behind
+// in the leased repo goes with that repo, which the next lease recreates
+// (a sibling repo the sweep did not reach — the harness-hosting repo —
+// stays; the next scenario adopts it as-is).
+// A value, not a const, so the truncation test can shrink the bound and
+// observe the cut (cleanup_truncation_test.go). Tests that shrink this
+// value or cleanupBaseDelay mutate those globals without
+// synchronization and restore them through t.Cleanup, so a test
+// holding a shrunk value must not use t.Parallel: the shrinking tests
+// stay sequential, and a parallel test in this package could read
+// either global mid-shrink.
+var cleanupContextTimeout = 10 * time.Minute
+
 // CleanupScenario undoes the scenario's changes to the leased repository
-// and the repositories named after it. Every mutation is made by name,
+// and the repositories named after it. It runs on ctx, the scenario's
+// context, detached: the After hook still has to return the slot usable
+// when the scenario itself was cancelled or timed out, so cleanup
+// verifies and mutates under a context WithoutCancel(ctx) that carries
+// its own timeout (cleanupContextTimeout) instead of inheriting the
+// scenario's cancellation or deadline. Every mutation is made by name,
 // and the slot may have been taken over by another holder since the
 // scenario began (a lessee that outlives the pool's GC deadline, for
 // example). When World.LeaseOwned is set, each mutation, each retry of
@@ -113,25 +153,28 @@ func ValidateSlotClean(w *world.World) error {
 // the mutation (logged) rather than touching the new holder's
 // resources. Local cleanup (mock servers, artifact directories) is
 // unaffected.
-func CleanupScenario(w *world.World) {
-	ctx := mutationCtx(w)
+func CleanupScenario(ctx context.Context, w *world.World) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupContextTimeout)
+	defer cancel()
+
+	mctx := mutationCtx(ctx, w)
 
 	// --- Inference gateway config cleanup ---
 	// Restore the pre-scenario config.yaml first, while the leased repo
 	// still exists (suite.afterScenario deallocates it after this returns).
-	if err := guardedCleanupRetry(w, "restore config after inference gateway scenario", func() error {
-		return restoreGatewayConfig(w)
+	if err := guardedCleanupRetry(ctx, w, "restore config after inference gateway scenario", func() error {
+		return restoreGatewayConfig(ctx, w)
 	}); err != nil {
 		worldLogf(w, "behaviour cleanup: restore config after inference gateway scenario: %v", err)
 	}
-	if err := guardedCleanupRetry(w, "delete inference gateway api-key secret", func() error {
-		return deleteGatewayAPIKeySecret(w)
+	if err := guardedCleanupRetry(ctx, w, "delete inference gateway api-key secret", func() error {
+		return deleteGatewayAPIKeySecret(ctx, w)
 	}); err != nil {
 		worldLogf(w, "behaviour cleanup: delete inference gateway api-key secret: %v", err)
 	}
 	// --- Runner secrets cleanup ---
-	if err := guardedCleanupRetry(w, "delete runner secrets secret", func() error {
-		return deleteRunnerSecretsSecret(w)
+	if err := guardedCleanupRetry(ctx, w, "delete runner secrets secret", func() error {
+		return deleteRunnerSecretsSecret(ctx, w)
 	}); err != nil {
 		worldLogf(w, "behaviour cleanup: delete runner secrets secret: %v", err)
 	}
@@ -139,16 +182,16 @@ func CleanupScenario(w *world.World) {
 	// --- Issue / PR cleanup ---
 	if w.IssueNumber > 0 {
 		desc := fmt.Sprintf("close issue #%d", w.IssueNumber)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.CloseIssue(ctx, w.RepoOwner, w.RepoName, w.IssueNumber)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.CloseIssue(mctx, w.RepoOwner, w.RepoName, w.IssueNumber)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
 		}
 	}
 	for _, number := range w.CreatedIssueNumbers {
 		desc := fmt.Sprintf("close agent-filed issue #%d", number)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.CloseIssue(ctx, w.RepoOwner, w.RepoName, number)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.CloseIssue(mctx, w.RepoOwner, w.RepoName, number)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
 		}
@@ -156,8 +199,8 @@ func CleanupScenario(w *world.World) {
 	if w.ForkPRNumber > 0 {
 		// Fork PRs are opened against the base repo, so close on base repo.
 		desc := fmt.Sprintf("close fork PR #%d", w.ForkPRNumber)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.CloseIssue(ctx, w.RepoOwner, w.RepoName, w.ForkPRNumber)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.CloseIssue(mctx, w.RepoOwner, w.RepoName, w.ForkPRNumber)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
 		}
@@ -179,9 +222,9 @@ func CleanupScenario(w *world.World) {
 		}
 		var prs []forge.ChangeProposal
 		desc := "list open PRs for namespace sweep"
-		if err := guardedCleanupRetry(w, desc, func() error {
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
 			var listErr error
-			prs, listErr = w.SCM.ListOpenChangeProposals(ctx, w.RepoOwner, w.RepoName)
+			prs, listErr = w.SCM.ListOpenChangeProposals(mctx, w.RepoOwner, w.RepoName)
 			return listErr
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -206,8 +249,8 @@ func CleanupScenario(w *world.World) {
 		}
 		closedPR[number] = true
 		desc := fmt.Sprintf("close PR #%d", number)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.CloseIssue(ctx, w.RepoOwner, w.RepoName, number)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.CloseIssue(mctx, w.RepoOwner, w.RepoName, number)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
 		}
@@ -219,8 +262,8 @@ func CleanupScenario(w *world.World) {
 		}
 		deletedBranch[branch] = true
 		desc := fmt.Sprintf("delete branch %s", branch)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.DeleteBranch(ctx, w.RepoOwner, w.RepoName, branch)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.DeleteBranch(mctx, w.RepoOwner, w.RepoName, branch)
 		}); err != nil {
 			if !forge.IsNotFound(err) {
 				worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -246,8 +289,8 @@ func CleanupScenario(w *world.World) {
 	// and name together so it still protects only the base repo.
 	if w.ForkPRBranch != "" && w.ForkOwner != "" && w.ForkRepo != "" {
 		desc := fmt.Sprintf("delete fork branch %s", w.ForkPRBranch)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return forkSCM(w).DeleteBranch(ctx, w.ForkOwner, w.ForkRepo, w.ForkPRBranch)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return forkSCM(w).DeleteBranch(mctx, w.ForkOwner, w.ForkRepo, w.ForkPRBranch)
 		}); err != nil {
 			if !forge.IsNotFound(err) {
 				worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -256,8 +299,8 @@ func CleanupScenario(w *world.World) {
 	}
 	if w.ForkOwner != "" && w.ForkRepo != "" && (w.ForkOwner != w.RepoOwner || w.ForkRepo != w.RepoName) {
 		desc := fmt.Sprintf("delete fork repo %s/%s", w.ForkOwner, w.ForkRepo)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return forkSCM(w).DeleteRepo(ctx, w.ForkOwner, w.ForkRepo)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return forkSCM(w).DeleteRepo(mctx, w.ForkOwner, w.ForkRepo)
 		}); err != nil {
 			if !forge.IsNotFound(err) {
 				worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -271,8 +314,8 @@ func CleanupScenario(w *world.World) {
 	// test repo itself.
 	if w.URLHarnessRepoOwner != "" && w.URLHarnessRepoName != "" && w.URLHarnessRepoName != w.RepoName {
 		desc := fmt.Sprintf("delete harness-hosting repo %s/%s", w.URLHarnessRepoOwner, w.URLHarnessRepoName)
-		if err := guardedCleanupRetry(w, desc, func() error {
-			return w.SCM.DeleteRepo(ctx, w.URLHarnessRepoOwner, w.URLHarnessRepoName)
+		if err := guardedCleanupRetry(ctx, w, desc, func() error {
+			return w.SCM.DeleteRepo(mctx, w.URLHarnessRepoOwner, w.URLHarnessRepoName)
 		}); err != nil {
 			if !forge.IsNotFound(err) {
 				worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -291,8 +334,8 @@ func CleanupScenario(w *world.World) {
 				continue
 			}
 			desc := fmt.Sprintf("delete %s host repo %s/%s", label, w.Org, repo)
-			if err := guardedCleanupRetry(w, desc, func() error {
-				return w.SCM.DeleteRepo(ctx, w.Org, repo)
+			if err := guardedCleanupRetry(ctx, w, desc, func() error {
+				return w.SCM.DeleteRepo(mctx, w.Org, repo)
 			}); err != nil {
 				if !forge.IsNotFound(err) {
 					worldLogf(w, "behaviour cleanup: %s: %v", desc, err)
@@ -342,15 +385,15 @@ func CleanupScenario(w *world.World) {
 	// because the kill switch is a repo-level config that affects all
 	// harnesses.
 	if w.KillSwitchActivated {
-		if err := guardedCleanupRetry(w, "deactivate kill switch", func() error {
-			return DeactivateKillSwitch(w)
+		if err := guardedCleanupRetry(ctx, w, "deactivate kill switch", func() error {
+			return DeactivateKillSwitch(ctx, w)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: deactivate kill switch: %v", err)
 		}
 	}
 	if w.KillSwitchBaseActivated {
-		if err := guardedCleanupRetry(w, "deactivate kill switch in config.base.yaml", func() error {
-			return DeactivateKillSwitchBase(w)
+		if err := guardedCleanupRetry(ctx, w, "deactivate kill switch in config.base.yaml", func() error {
+			return DeactivateKillSwitchBase(ctx, w)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: deactivate kill switch in config.base.yaml: %v", err)
 		}
@@ -360,8 +403,8 @@ func CleanupScenario(w *world.World) {
 	// Restore the install-time runtime so a later scenario on this slot
 	// does not silently run under pi (or whatever this one selected).
 	if w.RuntimeOverridden {
-		if err := guardedCleanupRetry(w, "restore runtime", func() error {
-			return RestoreRuntime(w)
+		if err := guardedCleanupRetry(ctx, w, "restore runtime", func() error {
+			return RestoreRuntime(ctx, w)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: restore runtime: %v", err)
 		}
@@ -374,8 +417,8 @@ func CleanupScenario(w *world.World) {
 	// after a positive URL scenario sees the stale prefix and the
 	// config validates when it should fail.
 	if w.AllowedResourcesOverridden {
-		if err := guardedCleanupRetry(w, "restore allowed_remote_resources", func() error {
-			return RestoreAllowedResources(w)
+		if err := guardedCleanupRetry(ctx, w, "restore allowed_remote_resources", func() error {
+			return RestoreAllowedResources(ctx, w)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: restore allowed_remote_resources: %v", err)
 		}
@@ -387,8 +430,8 @@ func CleanupScenario(w *world.World) {
 	// from the previous lessee. Without this, harness registrations
 	// accumulate on the config overlay for the rest of the run.
 	if w.AgentsOverridden {
-		if err := guardedCleanupRetry(w, "restore agents", func() error {
-			return RestoreAgents(w)
+		if err := guardedCleanupRetry(ctx, w, "restore agents", func() error {
+			return RestoreAgents(ctx, w)
 		}); err != nil {
 			worldLogf(w, "behaviour cleanup: restore agents: %v", err)
 		}
@@ -396,16 +439,33 @@ func CleanupScenario(w *world.World) {
 
 	// --- OWNERS auth cleanup ---
 	if w.OwnersAuthActivated {
-		cleanupOwnersAuth(w)
+		cleanupOwnersAuth(ctx, w)
 	}
 
 	// --- Reaction notification cleanup ---
 	// Disable reaction notifications so the next scenario on this slot
-	// is not affected by sticky config state.
-	if reactionsEnabledInConfig(w) {
-		if err := verifyLease(w); err != nil {
-			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
-		} else if err := DisableReactionNotifications(w); err != nil {
+	// is not affected by sticky config state. The probe is a read, so
+	// it takes no lease check of its own and runs through cleanupRetry;
+	// the disable runs through guardedCleanupRetry like the other
+	// config restores, verifying the lease on every attempt. One
+	// transient forge error on the probe's read or the disable's
+	// read-modify-commit is retried instead of skipping the reset, and
+	// the skip stays fail-closed and is logged once, after the retries
+	// run out (a read cut at the cleanup ceiling is not transient, so
+	// the bound still fails fast).
+	var reactionsEnabled bool
+	probeErr := cleanupRetry(w.Logf, "probe reaction notifications", func() error {
+		var err error
+		reactionsEnabled, err = reactionsEnabledInConfig(ctx, w)
+		return err
+	})
+	if probeErr != nil {
+		worldLogf(w, "behaviour cleanup: probe reaction notifications: %v", probeErr)
+	}
+	if reactionsEnabled {
+		if err := guardedCleanupRetry(ctx, w, "disable reaction notifications", func() error {
+			return DisableReactionNotifications(ctx, w)
+		}); err != nil {
 			worldLogf(w, "behaviour cleanup: disable reaction notifications: %v", err)
 		}
 	}
@@ -415,9 +475,9 @@ func CleanupScenario(w *world.World) {
 		if w.Org == "" || w.RepoName == "" {
 			worldLogf(w, "behaviour cleanup: clear dummy script: no repo configured; call 'Given the enrolled test repository' first")
 		} else {
-			if err := guardedCleanupRetry(w, "clear dummy script", func() error {
+			if err := guardedCleanupRetry(ctx, w, "clear dummy script", func() error {
 				empty := []byte("ops: []\n")
-				return w.SCM.CommitFile(ctx, w.Org, w.RepoName, w.BehaviourScriptPath(), "behaviour: clear dummy agent script", empty)
+				return w.SCM.CommitFile(mctx, w.Org, w.RepoName, w.BehaviourScriptPath(), "behaviour: clear dummy agent script", empty)
 			}); err != nil {
 				worldLogf(w, "behaviour cleanup: clear dummy script: %v", err)
 			}

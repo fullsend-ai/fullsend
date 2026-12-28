@@ -457,6 +457,12 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	provider := piModelProvider(model, params.ModelAliases)
 	vertex := provider == piDefaultProvider
 	xaiVertex := provider == piXaiVertexProvider
+	// Gemini on Vertex is reachable from the parent's own model or from an
+	// Agent-tool child: children spawn pi from this process's environment,
+	// so a manifest that admits google-vertex children needs the same
+	// project mirror as a google-vertex parent.
+	googleVertex := provider == piGoogleVertexProvider ||
+		(agentEnabled && len(m.Agent.ProviderModels[piGoogleVertexProvider]) > 0)
 	// The openai safeguards below (config-dir guard, placeholder seed,
 	// OPENAI_* cleanup) cover the children too: children spawn pi from this
 	// process's environment and config dir, so a run whose manifest admits
@@ -481,7 +487,10 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	// PATH and run agent code after the guards, and the .env read drops an
 	// assignment to the pinned name (envDataLoad's extra drop names).
 	// The launch below uses the path, which no function or alias can shadow.
-	parts = append(parts, "&& "+piBinaryPin())
+	parts = append(parts, "&& "+piBinaryPin(hooksEnabled))
+	if m.Tools != nil {
+		parts = append(parts, "&& "+piToolSelectionGuard(r.ConfigDir()+"/"+piToolSelectionExtensionFile))
+	}
 	if hooksEnabled {
 		// Before .env: that file is agent-writable and could otherwise
 		// shadow the guard's tools with functions or a PATH entry.
@@ -553,10 +562,19 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 		// pi's built-in google-vertex (Gemini) provider resolves credentials
 		// from GOOGLE_APPLICATION_CREDENTIALS + GOOGLE_CLOUD_PROJECT +
 		// GOOGLE_CLOUD_LOCATION, all required; the fleet exports the region
-		// as CLOUD_ML_REGION (what the Anthropic-on-Vertex extension reads),
-		// so mirror it and Gemini on Vertex is just a model name.
+		// as CLOUD_ML_REGION (what the Anthropic-on-Vertex extension reads)
+		// and the project as ANTHROPIC_VERTEX_PROJECT_ID, so mirror them and
+		// Gemini on Vertex is just a model name.
 		`&& export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-$CLOUD_ML_REGION}"`,
 	)
+	if googleVertex && !vertex {
+		// The project mirror is gated on google-vertex so a direct provider
+		// keeps an environment free of GCP settings. An explicit
+		// GOOGLE_CLOUD_PROJECT still wins. The anthropic-vertex block below
+		// already pins GOOGLE_CLOUD_PROJECT for its children, so it is not
+		// repeated there.
+		parts = append(parts, `&& export GOOGLE_CLOUD_PROJECT="${GOOGLE_CLOUD_PROJECT:-$ANTHROPIC_VERTEX_PROJECT_ID}"`)
+	}
 	if vertex {
 		// Claude-on-Vertex: the vendored extension reads none of these -- it
 		// builds its endpoint from the region and takes its credential from
@@ -637,6 +655,9 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 			"&& export "+piManifestSumEnv+"="+shellQuote(manifestSum),
 		)
 	}
+	if m.Tools != nil {
+		parts = append(parts, "&& unset -f test [ command sha256sum cut", "&& "+piToolSelectionGuard(r.ConfigDir()+"/"+piToolSelectionExtensionFile))
+	}
 	// Declared extensions' env goes last, which protects nothing on its
 	// own: it is exported after the runtime's pins and the provider
 	// hygiene, and pi hands its whole environment to every hook script it
@@ -698,8 +719,7 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	if agentEnabled {
 		// After the adapter, so its PreToolUse hooks see Agent calls
 		// (Claude Code runs the same hooks on its Agent tool). Children
-		// get their -e list from the manifest; they load this file only
-		// in child-only mode to restore inherited active tools.
+		// load the strict tool selector to restore inherited active tools.
 		parts = append(parts, "-e "+shellQuote(agentExt))
 	}
 	if editRepair {
@@ -715,11 +735,13 @@ func buildPiRunCommand(params RunParams, m *piManifest, exts []piManifestExtensi
 	// PreToolUse hooks see every call before any declared extension does.
 	parts = append(parts, piExtensionArgs(exts)...)
 	if m.Tools != nil {
+		parts = append(parts, "-e "+shellQuote(r.ConfigDir()+"/"+piToolSelectionExtensionFile))
+	}
+	if m.Tools != nil {
 		tools := m.Tools
 		if len(tools) == 0 {
-			// An agent that lists only tools pi cannot provide (or only
-			// Skill) gets no built-in tools rather than the defaultTools set.
-			parts = append(parts, "--no-builtin-tools")
+			// An explicit empty selection excludes extension tools too.
+			parts = append(parts, "--tools ''")
 		} else {
 			parts = append(parts, "--tools "+shellQuote(strings.Join(tools, ",")))
 			if excluded := piMCPExclusions(tools); excluded != "" {
@@ -833,7 +855,7 @@ func piChildLaunchExport() string {
 // different file while the extension source, its tree hash
 // (piExtensionsGuard) and the hook adapter's SHA-256 (piHooksGuard) all
 // stay clean, because none of them can see the substitution. Verified on
-// pi 0.84.4, re-checked on 0.85.0 and 1.5.0 (jiti 2.7.0 throughout); the
+// pi 0.84.4, re-checked on 0.85.0, 1.5.0 and 1.6.0 (jiti 2.7.0 throughout); the
 // shell half is
 // internal/runtime/testdata/pi/jiti-cache-check.sh.
 //
@@ -860,8 +882,8 @@ func piLoaderEnvUnset() string {
 
 // piBinaryPin is the POSIX sh fragment that records where pi is; see
 // binaryPin for why it holds.
-func piBinaryPin() string {
-	return binaryPin(piBinaryVar, piNodeVar, "pi")
+func piBinaryPin(hooksEnabled bool) string {
+	return binaryPin(piBinaryVar, piNodeVar, "pi", hooksEnabled)
 }
 
 // piPlaceholderPrefix is the namespace of OpenShell gateway placeholders,
@@ -1053,7 +1075,7 @@ type piRunResult struct {
 // selects the successful attempt. timeout is what is left of the run's
 // budget, and mayFallBack holds the attempt's events back (attemptGate)
 // when a later model could still replace it.
-func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManifest, exts []piManifestExtension, manifestSum, modelSpec string, timeout time.Duration, mayFallBack bool, handler func(AgentEvent), printer *ui.Printer) (res piRunResult) {
+func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManifest, exts []piManifestExtension, manifestSum, modelSpec string, timeout time.Duration, mayFallBack bool, agentStderr io.Writer, handler func(AgentEvent), printer *ui.Printer) (res piRunResult) {
 	gate := &attemptGate{next: handler, hold: mayFallBack}
 	defer func() { res.held, res.answered = gate.held, gate.answered }()
 
@@ -1064,7 +1086,12 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	attemptParams.Model = modelSpec
 	cmd := buildPiRunCommand(attemptParams, m, exts, manifestSum)
 
-	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, os.Stderr)
+	// pi's stderr goes to the job log, or at quiet to the stderr file; mask
+	// credentials on the way (stderr_redact.go). Flushed when the attempt
+	// ends, before the next attempt writes to the same sink.
+	stderrW := newStderrRedactingWriter(agentStderr)
+	defer func() { _ = stderrW.Flush() }()
+	stdout, execCmd, cancel, err := sandbox.ExecStreamReader(ctx, params.SandboxName, cmd, timeout, stderrW)
 	if err != nil {
 		return piRunResult{exitCode: -1, execErr: err, modelSpec: modelSpec}
 	}
@@ -1105,6 +1132,7 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	}
 
 	waitErr := execCmd.Wait()
+	_ = stderrW.Flush()
 	exitCode := -1
 	if execCmd.ProcessState != nil {
 		exitCode = execCmd.ProcessState.ExitCode()
@@ -1121,6 +1149,9 @@ func (r PiRuntime) piExecModel(ctx context.Context, params RunParams, m *piManif
 	}
 	if exitCode == piEditRepairTamperedExit && piEditRepairEnabled(m.Tools) {
 		return piRunResult{exitCode: exitCode, modelSpec: modelSpec, guardErr: fmt.Errorf("pi edit-repair extension %s missing or modified in %s; refusing to run (was Bootstrap run, or did the agent change it?)", piEditRepairExtensionFile, r.ConfigDir())}
+	}
+	if exitCode == piToolSelectionExit && m.Tools != nil {
+		return piRunResult{exitCode: exitCode, modelSpec: modelSpec, guardErr: fmt.Errorf("pi strict tool selection failed or selector changed; refusing inference")}
 	}
 	if exitCode == piManifestTamperedExit {
 		return piRunResult{exitCode: exitCode, modelSpec: modelSpec, guardErr: fmt.Errorf("the pi manifest at %s is not the one Bootstrap wrote; refusing to run because it configures the hook plan and the sub-agent children (did the agent or a rewritten .env change it?)", r.piManifestPath())}
@@ -1233,10 +1264,13 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		return -1, err
 	}
 	manifestSum := piManifestHash(params.SandboxName)
+	if manifestSum == "" && (m.Tools != nil || (m.Agent != nil && m.Agent.ToolSelector != "")) {
+		return -1, fmt.Errorf("pi strict tool selection requires the manifest digest for sandbox %s; run Bootstrap in the same process before Run", params.SandboxName)
+	}
 
 	handler := params.OnEvent
 	if handler == nil {
-		renderer := NewEventRenderer(printer)
+		renderer := newEventRendererAt(printer, params.ProgressVerbosity)
 		handler = renderer.Handle
 	}
 
@@ -1261,6 +1295,8 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		case ResultEvent:
 			metrics.NumTurns = e.NumTurns
 			metrics.TotalCostUSD = e.TotalCostUSD
+			metrics.CostReported = e.CostReported
+			metrics.CostMissing = e.CostMissing
 			metrics.InputTokens = e.InputTokens
 			metrics.OutputTokens = e.OutputTokens
 			metrics.ReasoningTokens = e.ReasoningTokens
@@ -1277,8 +1313,12 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 	// otherwise be extracted with the transcripts and reported as an error
 	// on a run that went on to succeed, so it is removed before the next;
 	// when that fails, the abandoned attempt's error is the run's result.
+	// Every model attempt writes to the same stderr sink, so at quiet a
+	// fallback run keeps one file and prints one count line.
+	agentStderr, endAgentStderr := openAgentStderr(params, printer)
+	defer endAgentStderr()
 	attempt := func(modelSpec string, timeout time.Duration, mayFallBack bool) piRunResult {
-		return r.piExecModel(ctx, params, m, exts, manifestSum, modelSpec, timeout, mayFallBack, metricsHandler, printer)
+		return r.piExecModel(ctx, params, m, exts, manifestSum, modelSpec, timeout, mayFallBack, agentStderr, metricsHandler, printer)
 	}
 	onFallback := func(prev, next string, budget time.Duration) bool {
 		// sandbox.Exec reports a command that ran and failed through its
@@ -1289,7 +1329,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 			cerr = fmt.Errorf("exit %d: %s", code, strings.TrimSpace(stderr))
 		}
 		if cerr != nil {
-			printer.StepWarn(fmt.Sprintf("model %s is not available (%s); not falling back to %s because the abandoned attempt's session files could not be cleared: %s", sanitizeOutput(piBareModelID(prev)), fallbackReasonText(fallbackReasonNotServed), sanitizeOutput(piBareModelID(next)), sanitizeOutput(cerr.Error())))
+			printer.StepWarn(detailWarning(fmt.Sprintf("model %s is not available (%s); not falling back to %s because the abandoned attempt's session files could not be cleared", sanitizeOutput(piBareModelID(prev)), fallbackReasonText(fallbackReasonNotServed), sanitizeOutput(piBareModelID(next))), sanitizeOutput(cerr.Error()), params.ProgressVerbosity))
 			return false
 		}
 		printer.StepWarn(modelFallbackWarning(piBareModelID(prev), piBareModelID(next), fallbackReasonNotServed))
@@ -1332,7 +1372,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		// only record of what they spent. A read failure is not fatal —
 		// losing the breakdown must not fail an iteration that succeeded.
 		if usage, _, _, uerr := sandbox.Exec(params.SandboxName, piSubagentUsageReadCommand(m.Agent.UsageFile), 10*time.Second); uerr != nil {
-			printer.StepWarn("Could not read the sub-agent usage file: " + sanitizeOutput(uerr.Error()))
+			printer.StepWarn(detailWarning("Could not read the sub-agent usage file", sanitizeOutput(uerr.Error()), params.ProgressVerbosity))
 		} else {
 			// Unconditional: the parent's own entry belongs in the
 			// breakdown even when this iteration dispatched nothing, or
@@ -1352,7 +1392,7 @@ func (r PiRuntime) Run(ctx context.Context, params RunParams, printer *ui.Printe
 		if msg == "" {
 			msg = "stopReason " + result.lastResult.Subtype
 		}
-		printer.StepWarn("pi exited 0 but the stream reports an error: " + sanitizeOutput(msg))
+		printer.StepWarn(exitedZeroStreamError("pi", msg, result.lastResult.Subtype, params.ProgressVerbosity))
 		return 1, nil
 	}
 	return result.exitCode, nil

@@ -23,6 +23,10 @@ type ComponentStatus struct {
 	// Present is true when the component exists on the forge.
 	Present bool
 
+	// Inherited is true when an organization secret shared with the
+	// repository satisfies the requirement without a repository secret.
+	Inherited bool
+
 	// Expected is the manifest's desired value. Empty when value
 	// checking does not apply (e.g., secrets whose values cannot be
 	// read back, or when no expected value was provided).
@@ -31,6 +35,13 @@ type ComponentStatus struct {
 	// Actual is the component's current value on the forge. Empty
 	// when the component is not present or its value is opaque.
 	Actual string
+
+	// ActualSensitive is true when the stored value must not be echoed
+	// in human-visible output: the forge marks it masked or delivers it
+	// as a file (GitLab CI/CD masked flag, variable_type "file"). GitHub
+	// managed variables are never masked. The raw value still drives
+	// drift comparison.
+	ActualSensitive bool
 
 	// Match is true when the component meets its requirement. When no
 	// inference.auth is selected, both GCP secrets absent is also a match
@@ -72,19 +83,58 @@ func DriftFieldName(componentName string) string {
 // expectedVarValues maps variable names to their expected values for
 // value-level drift detection. Pass nil for presence-only checking.
 func ProbeComponents(ctx context.Context, client forge.Client, owner, repo, forgeName string, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
-	return ProbeComponentsForAuth(ctx, client, owner, repo, forgeName, "", fc, expectedVarValues)
+	return probeComponents(ctx, client, owner, repo, forgeName, "", credentialProbe{}, fc, expectedVarValues)
 }
 
 // ProbeComponentsForAuth is ProbeComponents for a repository whose
 // effective inference.auth is known. The secrets probed are the ones
 // that carry the selected method's credentials (inferenceSecretsForAuth),
-// and each must be present to match. An empty auth keeps the legacy
-// behavior: the GCP pair is probed and both absent counts as a match.
+// and each must be present to match. An empty auth is a gateway-only
+// repository (past RequireInferenceAuth, its inference.gateway route
+// authenticates on its own): it probes no provider secrets, so a leftover
+// GCP secret never reports drift that convergence cannot clear. Use
+// ProbeComponents for the legacy optional-Vertex probe.
 // openai-wif probes the GCP pair the same optional way and adds an
 // openai-wif:identifiers component that matches only when a complete set
 // of OpenAI WIF identifiers is live on the default branch. Installed repos
-// also report openai-wif:workflows for their live workflow contract.
+// also report openai-wif:workflows for their live workflow contract. A
+// mix probes the secrets of every selected method; the GCP pair is
+// required only when vertex-wif is among them.
 func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
+	return probeComponents(ctx, client, owner, repo, forgeName, auth, credentialProbe{gatewayOnly: auth == ""}, fc, expectedVarValues)
+}
+
+// ProbeComponentsForConfig is ProbeComponentsForAuth for a resolved
+// repository configuration. It differs only for a gateway-only repository
+// whose inference.gateway block uses the api-key mode: the gateway API key
+// secret (FULLSEND_INFERENCE_GATEWAY_API_KEY, which setup never writes) is
+// then probed and must be present to match, because runs fail without it.
+// An oidc gateway-only repository needs no secret.
+func ProbeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
+	return probeComponentsForConfig(ctx, client, cfg, fc, expectedVarValues, false)
+}
+
+// probeComponentsForConfig checks the credentials selected by the manifest.
+// For a supplied OpenAI key, check only the local destination of the write.
+func probeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string, openAIKeySupplied bool) ([]ComponentStatus, error) {
+	creds := credentialProbe{
+		gatewayOnly:       cfg.InferenceAuth == "",
+		gatewayAPIKey:     cfg.requiresGatewayAPIKey(),
+		openAIKeySupplied: openAIKeySupplied,
+	}
+	return probeComponents(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.InferenceAuth, creds, fc, expectedVarValues)
+}
+
+type credentialProbe struct {
+	gatewayOnly       bool
+	gatewayAPIKey     bool
+	openAIKeySupplied bool
+}
+
+// probeComponents implements ProbeComponents, ProbeComponentsForAuth, and
+// ProbeComponentsForConfig. A gateway-only probe skips provider secrets
+// and checks the gateway key only when the gateway requires it.
+func probeComponents(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, creds credentialProbe, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
 	var results []ComponentStatus
 
 	// Workflow presence is the current carrier (WorkflowPaths).
@@ -133,6 +183,23 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 		}
 	}
 
+	// The fork pull request stub (GitHub only). Only a shim that triggers
+	// on the stub's runs needs it, so an install from a release before the
+	// stub does not report it missing; an unchanged-ref rollout that has
+	// not yet rewritten the shim is covered by CheckFileContentDrift.
+	if (forgeName == ForgeGitHub || forgeName == "") && scaffold.ShimReferencesForkPRStub(content) {
+		_, stubErr := client.GetFileContent(ctx, owner, repo, scaffold.ForkPRStubPath)
+		if stubErr != nil && !forge.IsNotFound(stubErr) {
+			return nil, fmt.Errorf("checking fork pull request stub %s: %w", scaffold.ForkPRStubPath, stubErr)
+		}
+		present := stubErr == nil
+		results = append(results, ComponentStatus{
+			Name:    "scaffold:" + scaffold.ForkPRStubPath,
+			Present: present,
+			Match:   present,
+		})
+	}
+
 	// Per-repo thin callers (GitHub only).
 	if forgeName == ForgeGitHub || forgeName == "" {
 		for _, tcPath := range scaffold.PerRepoThinCallerPaths() {
@@ -160,20 +227,21 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 	probedVars := make(map[string]bool)
 	for _, varName := range requiredVarsForForge(forgeName) {
 		probedVars[varName] = true
-		val, exists, err := client.GetRepoVariable(ctx, owner, repo, varName)
+		v, exists, err := client.GetRepoVariableInfo(ctx, owner, repo, varName)
 		if err != nil {
 			return nil, fmt.Errorf("checking variable %s: %w", varName, err)
 		}
 		cs := ComponentStatus{
-			Name:    "var:" + varName,
-			Present: exists,
-			Actual:  val,
-			Match:   exists,
+			Name:            "var:" + varName,
+			Present:         exists,
+			Actual:          v.Value,
+			ActualSensitive: v.Masked || v.FileType,
+			Match:           exists,
 		}
 		if expectedVarValues != nil {
 			if expected, hasExpected := expectedVarValues[varName]; hasExpected && expected != "" {
 				cs.Expected = expected
-				cs.Match = exists && val == expected
+				cs.Match = exists && v.Value == expected
 			}
 		}
 		results = append(results, cs)
@@ -193,7 +261,7 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 	sort.Strings(extraVarNames)
 	for _, varName := range extraVarNames {
 		expected := expectedVarValues[varName]
-		val, exists, err := client.GetRepoVariable(ctx, owner, repo, varName)
+		v, exists, err := client.GetRepoVariableInfo(ctx, owner, repo, varName)
 		if err != nil {
 			return nil, fmt.Errorf("checking variable %s: %w", varName, err)
 		}
@@ -216,11 +284,12 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 		}
 		if exists {
 			results = append(results, ComponentStatus{
-				Name:     "var:" + varName,
-				Present:  true,
-				Expected: expected,
-				Actual:   val,
-				Match:    val == expected,
+				Name:            "var:" + varName,
+				Present:         true,
+				Expected:        expected,
+				Actual:          v.Value,
+				ActualSensitive: v.Masked || v.FileType,
+				Match:           v.Value == expected,
 			})
 		}
 	}
@@ -266,8 +335,15 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 	if auth != "" {
 		probedSecrets = inferenceSecretsForAuth(auth)
 	}
+	if creds.gatewayOnly {
+		probedSecrets = nil
+		if creds.gatewayAPIKey {
+			probedSecrets = []string{forge.SecretInferenceGatewayAPIKey}
+		}
+	}
 	for _, secretName := range probedSecrets {
-		if auth == InferenceAuthOpenAIAPIKey && secretName == forge.SecretOpenAIAPIKey {
+		if (inferenceAuthHas(auth, InferenceAuthOpenAIAPIKey) && secretName == forge.SecretOpenAIAPIKey) ||
+			(creds.gatewayOnly && secretName == forge.SecretInferenceGatewayAPIKey) {
 			// Existence alone is not readiness: jobs only get a masked,
 			// protected, wildcard-scoped environment variable. Present
 			// keeps meaning "exists"; Match reports usability.
@@ -279,6 +355,17 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 				Name:    "secret:" + secretName,
 				Present: prot.Exists,
 				Match:   prot.Exists,
+			}
+			if !prot.Exists && !creds.openAIKeySupplied && forgeName == ForgeGitHub && secretName == forge.SecretOpenAIAPIKey {
+				// Only the effective credential check may inherit a key.
+				// Cleanup and orphan detection must stay repository-local.
+				shared, err := client.InheritedRepoSecretExists(ctx, owner, repo, secretName)
+				if err != nil {
+					return nil, fmt.Errorf("checking %s shared with %s/%s: %w", secretName, owner, repo, err)
+				}
+				cs.Inherited = shared
+				cs.Present = shared
+				cs.Match = shared
 			}
 			if defect := openAIKeyDefect(prot); defect != "" {
 				cs.Expected = "masked, protected environment variable"
@@ -298,10 +385,11 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 			Match:   exists,
 		})
 	}
-	if auth == InferenceAuthOpenAIWIF {
+	if inferenceAuthHas(auth, InferenceAuthOpenAIWIF) {
 		// Readiness is a complete identifier set on the default branch,
-		// not a secret. The probed GCP pair stays optional below so
-		// Vertex sub-agents of an OpenAI parent keep working.
+		// not a secret. The probed GCP pair stays optional below (unless
+		// vertex-wif is also selected) so Vertex sub-agents of an OpenAI
+		// parent keep working.
 		ids, err := probeOpenAIWIFIdentifiers(ctx, client, owner, repo)
 		if err != nil {
 			return nil, err
@@ -314,7 +402,8 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 			}
 			results = append(results, contract)
 		}
-	} else if auth == InferenceAuthOpenAIAPIKey && anyComponentPresent(results) {
+	} else if usesOpenAIKeyRoute(auth) && (anyComponentPresent(results) || hasComponent(results, "secret:"+forge.SecretOpenAIAPIKey)) {
+		// A shared key can conflict with WIF even before the first install.
 		// Check inherited identifiers and unread scopes on both forges.
 		// Layered configuration overrides the key only on GitHub; the
 		// residual probe ignores that source on GitLab.
@@ -324,13 +413,16 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 		}
 		results = append(results, conflict...)
 		return results, nil
-	} else if auth != "" {
-		// The selected method's credentials are required.
+	}
+	if creds.gatewayOnly || (auth != "" && (!inferenceAuthHas(auth, InferenceAuthOpenAIWIF) || inferenceAuthHas(auth, InferenceAuthVertexWIF))) {
+		// The selected methods' credentials are required; a gateway-only
+		// repository has none to probe.
 		return results, nil
 	}
-	// Without a selected inference.auth (or with openai-wif), Vertex is
-	// optional. Keep both GCP components visible so a partial pair remains
-	// detectable and convergence can repair it when values are supplied.
+	// Without a selected inference.auth (or with openai-wif and no
+	// vertex-wif), Vertex is optional. Keep both GCP components visible so
+	// a partial pair remains detectable and convergence can repair it when
+	// values are supplied.
 	var projectIndex, wifIndex = -1, -1
 	for i := range results {
 		switch results[i].Name {

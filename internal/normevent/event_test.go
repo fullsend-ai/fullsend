@@ -1,9 +1,12 @@
 package normevent
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,6 +45,37 @@ func TestParseJSON_Examples(t *testing.T) {
 		parsed++
 	}
 	assert.GreaterOrEqual(t, parsed, 10)
+}
+
+// TestJiraPollAdapterExample_MatchesExampleFile keeps the label-added
+// example on the Jira poll adapter page the same event as
+// examples/jira-label-added.json, which the Jira tests build their
+// label-added events from.
+func TestJiraPollAdapterExample_MatchesExampleFile(t *testing.T) {
+	dir := examplesDir(t)
+	md, err := os.ReadFile(filepath.Join(dir, "..", "jira-poll-adapter.md"))
+	require.NoError(t, err)
+	i := bytes.Index(md, []byte("\n## Example\n"))
+	require.GreaterOrEqual(t, i, 0, "jira-poll-adapter.md must have an Example section")
+	section := md[i:]
+	const start = "```json\n"
+	j := bytes.Index(section, []byte(start))
+	require.GreaterOrEqual(t, j, 0, "the Example section must include a json example")
+	rest := section[j+len(start):]
+	k := bytes.Index(rest, []byte("\n```"))
+	require.GreaterOrEqual(t, k, 0)
+	pageJSON := rest[:k]
+
+	fileJSON, err := os.ReadFile(filepath.Join(dir, "jira-label-added.json"))
+	require.NoError(t, err)
+
+	var page, file any
+	require.NoError(t, json.Unmarshal(pageJSON, &page))
+	require.NoError(t, json.Unmarshal(fileJSON, &file))
+	assert.Equal(t, file, page, "jira-poll-adapter.md's example must match examples/jira-label-added.json")
+
+	_, err = ParseJSON(fileJSON)
+	require.NoError(t, err)
 }
 
 func TestIsWriteAuthorized(t *testing.T) {
@@ -249,4 +283,28 @@ func TestToMap_OmitsUnsetBotRoleFields(t *testing.T) {
 	actor := m["actor"].(map[string]any)
 	assert.NotContains(t, actor, "bot_role")
 	assert.NotContains(t, actor, "role_verified")
+}
+
+func TestParseJSONSourceProvenance(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(examplesDir(t), "issue-opened.json"))
+	require.NoError(t, err)
+	event, err := ParseJSON(data)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		id, at string
+		valid  bool
+	}{
+		{"123", "2026-12-21T12:30:01.123456789Z", true},
+		{"", "", true},
+		{strings.Repeat("x", 256), "", false},
+		{"123", "yesterday", false},
+		{"123", "2026-12-21T12:30:01." + strings.Repeat("1", 65) + "Z", false},
+	} {
+		event.Source.EventID = tc.id
+		event.Source.OccurredAt = tc.at
+		encoded, err := json.Marshal(event)
+		require.NoError(t, err)
+		_, err = ParseJSON(encoded)
+		require.Equal(t, tc.valid, err == nil, "id=%q at=%q err=%v", tc.id, tc.at, err)
+	}
 }

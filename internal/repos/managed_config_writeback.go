@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -15,7 +16,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// ManagedConfigWritebackConfig holds inputs for EnsureManagedConfigDefaults.
+// ManagedConfigWritebackConfig holds the selection and install inputs shared
+// by EnsureManagedConfigDefaults and PreflightProposedManagedSafety.
 type ManagedConfigWritebackConfig struct {
 	Manifest *Manifest
 	// ManifestPath is the manifest location. Empty means the manifest is
@@ -33,6 +35,20 @@ type ManagedConfigWritebackConfig struct {
 	// manifest edit, such as repositories install skips because their
 	// overlay needs adoption (#8511).
 	ExcludeRepos []string
+	// RecordEdit, when set, receives each edit of a repository's manifest
+	// entry, or the new entry copied from a glob.
+	RecordEdit ManifestEditFunc
+	// OpenAIKeySupplied tells both preflights to check only the destination
+	// of a repository override. The key itself stays with the installer.
+	OpenAIKeySupplied bool
+}
+
+// probeInstallState keeps the auth-only checks of ProbeComponentsForAuth
+// and skips the shared key lookup when install will write a local key.
+func (cfg ManagedConfigWritebackConfig) probeInstallState(ctx context.Context, resolved ResolvedConfig) ([]ComponentStatus, error) {
+	fc := resolved.ForgeConfig
+	creds := credentialProbe{gatewayOnly: resolved.InferenceAuth == "", openAIKeySupplied: cfg.OpenAIKeySupplied}
+	return probeComponents(ctx, fc.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.InferenceAuth, creds, fc, nil)
 }
 
 // selectManifestRepos returns the manifest repositories selected by filter:
@@ -124,7 +140,7 @@ func PreflightManagedConfig(ctx context.Context, m *Manifest, clients ForgeClien
 }
 
 // PreflightProposedManagedSafety runs the layered safety comparison that
-// convergence applies per repository against the proposed manifest m: the
+// convergence applies per repository against the proposed manifest: the
 // declared preset is loaded, the proposed base replacement and the proposed
 // managed overlay are each compared with the installed layers, and an
 // implicit security relaxation fails the install. `repos install` calls it
@@ -132,36 +148,19 @@ func PreflightManagedConfig(ctx context.Context, m *Manifest, clients ForgeClien
 // a rejection leaves the manifest file untouched (#8218). Every offending
 // repository is reported. A repository whose preset cannot be loaded is
 // skipped: convergence reports that failure for the repository alone.
-// Repositories named in exclude (owner/repo) are not checked: install skips
+// Repositories named in ExcludeRepos (owner/repo) are not checked: install skips
 // them, as it does those that need adoption (#8511).
-func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients ForgeClientFactory, filter, exclude []string) error {
-	selected, err := selectManifestRepos(ctx, m, clients, filter)
+func PreflightProposedManagedSafety(ctx context.Context, cfg ManagedConfigWritebackConfig, clients ForgeClientFactory) error {
+	m := cfg.Manifest
+	selected, err := selectManifestRepos(ctx, m, clients, cfg.RepoFilter)
 	if err != nil {
 		return err
 	}
-	selected = withoutRepos(selected, exclude)
+	selected = withoutRepos(selected, cfg.ExcludeRepos)
 	var errs []error
 	store := newPresetCache()
 	for _, rr := range selected {
 		resolved := m.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
-		// Convergence reports a repository with no inference authentication
-		// before any write; it has nothing to compare here.
-		if resolved.RequireInferenceAuth() != nil {
-			continue
-		}
-		name := rr.Owner + "/" + rr.Repo
-		fc, err := clients.ConfigFor(rr.Forge)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("creating %q client for %s: %w", rr.Forge, name, err))
-			continue
-		}
-		resolved.ForgeConfig = fc
-		components, err := ProbeComponentsForAuth(ctx, fc.Client, rr.Owner, rr.Repo, rr.Forge, resolved.InferenceAuth, fc, nil)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: probing components: %w", name, err))
-			continue
-		}
-		resolved.FreshInstall = pristineInstallation(components)
 		var presetBytes []byte
 		if resolved.Config != "" {
 			data, loadErr := store.Load(ctx, resolved.Config, resolved.ConfigHash)
@@ -175,6 +174,26 @@ func PreflightProposedManagedSafety(ctx context.Context, m *Manifest, clients Fo
 			presetBytes = data
 			resolved.ProposedBase = data
 		}
+		// Convergence reports a repository with no inference authentication
+		// (and no inference.gateway route, which the preset may supply)
+		// before any write; it has nothing to compare here.
+		if resolved.RequireInferenceAuth() != nil {
+			continue
+		}
+		name := rr.Owner + "/" + rr.Repo
+		fc, err := clients.ConfigFor(rr.Forge)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("creating %q client for %s: %w", rr.Forge, name, err))
+			continue
+		}
+		fc = fc.ForUpstreamRepo(rr.Forge, resolved.FullsendRepo)
+		resolved.ForgeConfig = fc
+		components, err := cfg.probeInstallState(ctx, resolved)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: probing components: %w", name, err))
+			continue
+		}
+		resolved.FreshInstall = pristineInstallation(components)
 		if baseErr := checkDeclaredBase(ctx, resolved, presetBytes); baseErr != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, baseErr))
 			continue
@@ -240,7 +259,7 @@ func preflightManagedConfigRepos(ctx context.Context, m *Manifest, clients Forge
 			case readErr != nil:
 				repoErrs = append(repoErrs, fmt.Errorf("%s: reading %s: %w", name, preset.BasePath, readErr))
 			case found:
-				if validErr := validateExistingBase(existing); validErr != nil {
+				if validErr := validateInstalledBase(resolved.Owner, resolved.Repo, existing); validErr != nil {
 					repoErrs = append(repoErrs, fmt.Errorf("%s: %w", name, validErr))
 				}
 			}
@@ -279,7 +298,7 @@ func preflightOverlay(ctx context.Context, store *presetCache, client forge.Clie
 	if !found {
 		return "", nil
 	}
-	if err := validateExistingOverlay(existing, resolved.Forge); err != nil {
+	if err := validateInstalledOverlay(resolved.Owner, resolved.Repo, existing, resolved.Forge); err != nil {
 		return "", fmt.Errorf("%s: %w: fix or remove it, then re-run; nothing was written", name, err)
 	}
 	if !overlayNeedsAdoption(found, existing) {
@@ -320,7 +339,8 @@ type pendingWriteback struct {
 // A declared preset keeps inheriting its own tracker, and an
 // explicit manifest value is never overridden. A repository covered only
 // by a glob gets its own explicit entry copied from the glob so sibling
-// repositories are unaffected. Existing overlays are not touched here
+// repositories are unaffected, and progress names that entry and the
+// glob. Existing overlays are not touched here
 // (install excludes a repository whose markerless overlay needs adoption).
 //
 // The in-memory manifest is always updated so rendering sees the values.
@@ -347,7 +367,10 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 		resolved := m.ResolveConfigForEntry(rr.Owner, rr.Repo, rr.Forge, rr.Entry)
 		// A repository whose install will fail validation before any
 		// write (no inference authentication selected) must not gain
-		// manifest edits; convergence reports its error.
+		// manifest edits; convergence reports its error. A gateway route
+		// supplied only by a declared preset is not seen here, but such a
+		// repository takes no install defaults anyway (see
+		// installDefaultsPossible).
 		if resolved.RequireInferenceAuth() != nil {
 			continue
 		}
@@ -370,7 +393,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 			// injection.
 			continue
 		}
-		pristine, err := pristineRepository(ctx, fc, resolved)
+		pristine, err := cfg.pristineRepository(ctx, fc, resolved)
 		if err != nil {
 			return nil, fmt.Errorf("%s/%s: %w", rr.Owner, rr.Repo, err)
 		}
@@ -393,22 +416,28 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 	}
 
 	names := make([]string, 0, len(pending))
+	// globs[i] names the glob entry pending[i]'s new entry is copied from.
+	globs := make([]string, len(pending))
 	needsNewEntry := make(map[string]bool, len(pending))
-	for _, p := range pending {
+	for i, p := range pending {
 		name := p.rr.Owner + "/" + p.rr.Repo
 		entry := findExplicitEntry(m, name)
 		if entry == nil {
 			needsNewEntry[name] = true
-			carved, _, err := carveOutForForge(m, name, p.rr.Forge)
+			carved, glob, err := carveOutForForge(m, name, p.rr.Forge, "")
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
 			if carved == nil {
 				return nil, fmt.Errorf("no manifest entry or glob covers %q", name)
 			}
-			entry = carved
+			entry, globs[i] = carved, glob
 		}
+		before := *entry
 		entry.Config = p.cfg
+		if err := recordEntryEdits(cfg.RecordEdit, p.rr.Forge, p.rr.Owner, p.rr.Repo, needsNewEntry[name], before, *entry); err != nil {
+			return nil, err
+		}
 		names = append(names, name)
 	}
 	if err := validateManifestManaged(m); err != nil {
@@ -424,7 +453,7 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 		if cfg.DryRun && !cfg.Deferred {
 			verb = "Would persist"
 		}
-		progress(names[i], "manifest", fmt.Sprintf("%s config.%s in the manifest entry", verb, strings.Join(p.what, ", config.")))
+		progress(names[i], "manifest", fmt.Sprintf("%s config.%s in %s", verb, strings.Join(p.what, ", config."), manifestEntryWhere(names[i], globs[i])))
 	}
 	return names, nil
 }
@@ -436,7 +465,8 @@ func EnsureManagedConfigDefaults(ctx context.Context, cfg ManagedConfigWriteback
 // no overlay exists. An existing or partially installed repository is not
 // pristine, so install defaults that widen permissions are not granted to
 // it implicitly.
-func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
+func (cfg ManagedConfigWritebackConfig) pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedConfig) (bool, error) {
+	fc = fc.ForUpstreamRepo(resolved.Forge, resolved.FullsendRepo)
 	resolved.ForgeConfig = fc
 	_, baseFound, err := readManagedConfigBaseFile(ctx, resolved)
 	if err != nil {
@@ -445,7 +475,7 @@ func pristineRepository(ctx context.Context, fc ForgeConfig, resolved ResolvedCo
 	if baseFound {
 		return false, nil
 	}
-	components, err := ProbeComponentsForAuth(ctx, fc.Client, resolved.Owner, resolved.Repo, resolved.Forge, resolved.InferenceAuth, fc, nil)
+	components, err := cfg.probeInstallState(ctx, resolved)
 	if err != nil {
 		return false, fmt.Errorf("probing components: %w", err)
 	}
@@ -475,16 +505,19 @@ func installDefaultsFor(rr ResolvedRepo, resolved ResolvedConfig, pristine bool)
 
 // installDefaultsPossible reports whether the resolved configuration alone
 // leaves room for an install default: no declared preset (which keeps
-// inheriting its own tracker) and no explicit tracker setting.
+// inheriting its own tracker), no explicit tracker setting, and no entity
+// connection or entity source, which declares the canonical creation policy
+// and cannot be combined with a tracker default.
 // It needs no forge read, so EnsureManagedConfigDefaults checks it before
 // reading layers or probing components.
 func installDefaultsPossible(resolved ResolvedConfig) bool {
-	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil
+	return resolved.Config == "" && resolved.Managed.IssueTracking() == nil &&
+		!config.DeclaresEntityConfig(resolved.Managed)
 }
 
 // ManifestReadOnly reports whether the manifest at path cannot be written:
 // an HTTP(S) source, a pipe, FIFO or device (as -f <(cmd) gives), or a
-// local file without write permission.
+// local file without write permission or on a read-only file system.
 func ManifestReadOnly(m *Manifest, path string) bool {
 	lower := strings.ToLower(path)
 	if m.sourceRemote || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
@@ -509,10 +542,16 @@ func ManifestReadOnly(m *Manifest, path string) bool {
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
-		return errors.Is(err, fs.ErrPermission)
+		return isWriteDenied(err)
 	}
 	_ = f.Close()
 	return false
+}
+
+// isWriteDenied reports whether an open for writing failed because the file
+// cannot be written: no write permission, or a read-only file system.
+func isWriteDenied(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
 func findExplicitEntryIn(platform *PlatformConfig, name string) *RepoEntry {
@@ -548,7 +587,7 @@ func newEntrySuggestion(m *Manifest, p pendingWriteback) RepoEntry {
 		entry = *existing
 	} else if platform := m.PlatformFor(p.rr.Forge); platform != nil {
 		scratch := &PlatformConfig{Repos: slices.Clone(platform.Repos)}
-		if carved, _ := carveOutGlobEntry([]*PlatformConfig{scratch}, name); carved != nil {
+		if carved, _, _ := carveOutGlobEntry([]*PlatformConfig{scratch}, name, ""); carved != nil {
 			entry = *carved
 		}
 	}

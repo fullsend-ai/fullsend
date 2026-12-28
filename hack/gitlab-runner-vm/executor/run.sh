@@ -79,10 +79,27 @@ run_in_container() {
   )
 }
 
-# The script lives on the host — copy it into the container before executing.
+# The script lives on the host — stream it into the container before
+# executing. One exec creates the directory and writes the file, replacing a
+# separate `podman exec mkdir` and `podman cp` (one podman process fewer per
+# stage). The paths and mode are positional arguments to `sh -c`, so odd
+# characters in SCRIPT_PATH cannot change the command. To match `podman cp`,
+# which keeps the host file's mode and chowns to the container's primary user:
+# the exec runs as that user, and chmod applies the host mode. mkdir runs
+# under the default umask, as before; umask 077 then keeps the file private
+# until the chmod.
 BUILD_SCRIPT_DIR=$(dirname "${SCRIPT_PATH}")
-podman exec "${CONTAINER_NAME}" mkdir -p "${BUILD_SCRIPT_DIR}" || exit "${SYSTEM_FAILURE_EXIT_CODE}"
-podman cp "${SCRIPT_PATH}" "${CONTAINER_NAME}:${SCRIPT_PATH}" || exit "${SYSTEM_FAILURE_EXIT_CODE}"
+SCRIPT_MODE=$(stat -c '%a' "${SCRIPT_PATH}") || {
+  echo "ERROR: cannot read build script ${SCRIPT_PATH}" >&2
+  exit "${SYSTEM_FAILURE_EXIT_CODE}"
+}
+# shellcheck disable=SC2094 # Reads the host file; writes the container's copy.
+podman exec -i "${CONTAINER_NAME}" sh -c \
+  'mkdir -p "$1" && umask 077 && cat > "$2" && chmod "$3" "$2"' \
+  sh "${BUILD_SCRIPT_DIR}" "${SCRIPT_PATH}" "${SCRIPT_MODE}" < "${SCRIPT_PATH}" || {
+  echo "ERROR: could not copy build script ${SCRIPT_PATH} into container ${CONTAINER_NAME}" >&2
+  exit "${SYSTEM_FAILURE_EXIT_CODE}"
+}
 
 # Translate exit codes per the custom-executor contract.
 # podman reserves 125 for its own failures. 126/127 are NOT distinguishable

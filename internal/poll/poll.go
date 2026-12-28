@@ -27,11 +27,13 @@ type Poller struct {
 	dispatches        []Dispatch
 	warnedNoHMAC      bool
 	slashCommandsOnly bool
-	labelBase         LabelState       // LabelState snapshot the current cycle's label delta derives from
-	discoveryErrs     []error          // label-event lookup failures of the current discovery, reported by Run after state is persisted
-	unresolvedLabels  LabelState       // label additions whose occurrence lookup failed during discovery; their concurrently recorded presence is removed at persist
-	issueOpenCutoff   time.Time        // events discovery emits only issue opens created after this instant (the installation boundary); zero disables recovery
-	now               func() time.Time // clock for webhook freshness checks; nil uses time.Now
+	labelBase         LabelState                // LabelState snapshot the current cycle's label delta derives from
+	discoveryErrs     []error                   // label-event lookup failures of the current discovery, reported by Run after state is persisted
+	unresolvedLabels  LabelState                // label additions whose occurrence lookup failed during discovery; their concurrently recorded presence is removed at persist
+	issueOpenCutoff   time.Time                 // events discovery emits only issue opens created after this instant (the installation boundary); zero disables recovery
+	now               func() time.Time          // clock for webhook freshness checks; nil uses time.Now
+	newAgentRuns      map[string]agentRunRecord // agent pipelines dispatched since the last agentRunDeltas call
+	knownAgentRuns    map[string]agentRunRecord // the mode's agent-run records as readDedupState loaded them
 }
 
 // New creates a Poller for the given project.
@@ -77,6 +79,8 @@ func (p *Poller) Run(ctx context.Context) error {
 	}
 
 	p.slashCommandsOnly = p.opts.Mode == "slash"
+	p.newAgentRuns = nil
+	p.knownAgentRuns = nil
 	switch p.opts.Mode {
 	case "slash":
 		log.Printf("poll mode: slash (slash commands only)")
@@ -366,12 +370,16 @@ func (p *Poller) Run(ctx context.Context) error {
 			where := fmt.Sprintf("%s event on IID %d", event.Type, event.IID)
 			normalizedEvent.State.Labels = dispatch.LogBoundTransportLabels(where, normalizedEvent.State.Labels)
 			logBoundTransportEventStrings(where, &normalizedEvent)
-			stages, err = p.router.Route(&normalizedEvent)
+			var reason string
+			stages, reason, err = routeWithReason(p.router, &normalizedEvent)
 			if err != nil {
 				log.Printf("dispatch core error for %s: %v", eventKey, err)
 				recordEventFailure(&cycleErrs, failedKeys, mirrors, event, &minFailedAt, failedLabelEvents,
 					fmt.Errorf("dispatch core error for %s: %w", eventKey, err))
 				continue
+			}
+			if len(stages) == 0 {
+				log.Printf("  no stages routed for %s: %s", eventKey, reason)
 			}
 		}
 
@@ -524,6 +532,15 @@ func (p *Poller) Run(ctx context.Context) error {
 		maxUpdatedAt = time.Now()
 	}
 
+	// Record the agent pipelines dispatched this cycle and act on those
+	// earlier cycles dispatched: retry one whose job failed before its
+	// script ran (see agent_run_retry.go). This runs after the dispatch loop
+	// so a newer dispatch of a stage supersedes its pending retry, and after
+	// the watermark decision above so a failed re-dispatch fails the cycle
+	// without holding discovery back.
+	agentRuns, agentRunErrs := p.agentRunDeltas(ctx, p.knownAgentRuns, true)
+	cycleErrs = append(cycleErrs, agentRunErrs...)
+
 	// Clear exactly the pending occurrences this cycle resolved, or whose
 	// retry budget is spent. Nothing else is touched, so a handoff written
 	// after this cycle read state survives the CAS merge.
@@ -664,7 +681,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		// their keys recorded: pendingClear below drops them from the retry
 		// queue, so without their keys a fresh webhook replay would dispatch
 		// them again.
-		deltas := persistDeltas{failed: failedKeys, pendingClear: pendingClear, pendingAdd: pendingAdd, mirrors: mirrors}
+		deltas := persistDeltas{failed: failedKeys, pendingClear: pendingClear, pendingAdd: pendingAdd, mirrors: mirrors, agentRuns: agentRuns}
 		deltas.failedPresence = failedPresence
 		deltas.issueOpenCutoff = newIssueOpenCutoff()
 		if len(newDispatchedKeys) > 0 {
@@ -726,6 +743,7 @@ func (p *Poller) Run(ctx context.Context) error {
 		pendingClear: pendingClear,
 		pendingAdd:   pendingAdd,
 		mirrors:      mirrors,
+		agentRuns:    agentRuns,
 	}
 	if len(reconcile) > 0 {
 		cycle.reconcile = reconcile
@@ -748,6 +766,17 @@ func (p *Poller) Run(ctx context.Context) error {
 		return fmt.Errorf("poll cycle: %w", err)
 	}
 	return nil
+}
+
+// routeWithReason routes event through router and, when router implements
+// dispatch.ReasonRouter, also returns why no stage was selected so the poll
+// log names a reason instead of only counting the event as undispatched.
+func routeWithReason(router dispatch.EventRouter, event *dispatch.NormalizedEvent) ([]string, string, error) {
+	if rr, ok := router.(dispatch.ReasonRouter); ok {
+		return rr.RouteWithReason(event)
+	}
+	stages, err := router.Route(event)
+	return stages, "router selected no stages", err
 }
 
 // pendingLabelIsCurrent reports whether a successfully retried pending label

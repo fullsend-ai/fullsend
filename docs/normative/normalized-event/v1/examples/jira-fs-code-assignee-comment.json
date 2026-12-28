@@ -16,7 +16,7 @@
   "actor": {
     "id": "557058:assignee789",
     "kind": "human",
-    "role": "write",
+    "role": "none",
     "is_entity_author": false,
     "is_entity_assignee": true
   },

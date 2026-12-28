@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
@@ -647,6 +648,104 @@ func TestTraceCollector_FailedStartCleanupPending(t *testing.T) {
 	failRm = false
 	require.NoError(t, tc.Stop(context.Background()))
 	assert.False(t, tc.cleanupPending())
+}
+
+// newRateLimitedTunnelCollector returns a collector whose quick tunnel
+// never reports a hostname. When rateLimited is set, the tunnel output
+// shows Cloudflare's 1015 rate limit. It also returns the collected log
+// lines.
+func newRateLimitedTunnelCollector(t *testing.T, f *fakeCollectorEnv, rateLimited bool) (*traceCollector, *[]string) {
+	t.Helper()
+	f.tunnelHost = ""
+	tc := newTestTraceCollector(t, f, forge.NewFakeClient(), t.TempDir())
+	var logs []string
+	var logMu sync.Mutex
+	tc.logf = func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+	run := tc.run
+	tc.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "logs" && strings.HasPrefix(args[len(args)-1], "bt-cloudflared-") {
+			f.mu.Lock()
+			f.calls = append(f.calls, append([]string{name}, args...))
+			f.mu.Unlock()
+			out := "INF Requesting new quick Tunnel on trycloudflare.com...\n"
+			if rateLimited {
+				out += quickTunnelRateLimitLine + "\n"
+			}
+			return []byte(out), nil
+		}
+		return run(ctx, env, name, args...)
+	}
+	return tc, &logs
+}
+
+// StartRateLimitedTraceCollectorForTest runs the real Start against a
+// quick tunnel that Cloudflare rate-limited and returns its error, for
+// the classification test in the external test package.
+func StartRateLimitedTraceCollectorForTest(t *testing.T) error {
+	t.Helper()
+	tc, _ := newRateLimitedTunnelCollector(t, newFakeCollectorEnv(t), true)
+	return tc.Start(context.Background())
+}
+
+func TestTraceCollector_RateLimitedTunnelStopsAtOnce(t *testing.T) {
+	f := newFakeCollectorEnv(t)
+	tc, logs := newRateLimitedTunnelCollector(t, f, true)
+	tc.readyTimeout = 10 * time.Minute
+
+	// The receiver checks finish on their first poll, so a long interval
+	// only delays a tunnel wait that does not stop at once.
+	tc.pollInterval = time.Minute
+	started := time.Now()
+	err := tc.Start(context.Background())
+	assert.Less(t, time.Since(started), tc.pollInterval, "Start returns within one poll interval")
+
+	require.Error(t, err)
+	assert.True(t, behaviourfail.Is(err), "a rate-limited tunnel is an infrastructure failure")
+	var infra *behaviourfail.InfraError
+	require.ErrorAs(t, err, &infra)
+	assert.Equal(t, quickTunnelRateLimitReason, infra.Reason)
+	assert.Contains(t, err.Error(), "rate-limited by Cloudflare")
+	assert.Contains(t, err.Error(), "cloudflared logged: "+quickTunnelRateLimitLine)
+
+	tunnelRuns, tunnelRemoved := 0, false
+	for _, c := range f.commands() {
+		if len(c) > 1 && c[1] == "run" && argAfter(c, "--name") == tc.tunnelName {
+			tunnelRuns++
+		}
+		if len(c) == 4 && c[1] == "rm" && c[3] == tc.tunnelName {
+			tunnelRemoved = true
+		}
+	}
+	assert.Equal(t, 1, tunnelRuns)
+	assert.True(t, tunnelRemoved, "Start's cleanup removes the tunnel")
+
+	joined := strings.Join(*logs, "\n")
+	assert.Equal(t, 1, strings.Count(joined, quickTunnelRateLimitLine), "the tunnel output is logged once")
+	assert.Contains(t, joined, tc.tunnelName+" output:\n")
+}
+
+func TestTraceCollector_StalledTunnelKeepsTimeout(t *testing.T) {
+	f := newFakeCollectorEnv(t)
+	tc, logs := newRateLimitedTunnelCollector(t, f, false)
+	tc.readyTimeout = 100 * time.Millisecond
+
+	err := tc.Start(context.Background())
+	require.Error(t, err)
+	assert.False(t, behaviourfail.Is(err), "a stall without a rate limit keeps its current handling")
+	assert.EqualError(t, err, "timed out after 100ms waiting for cloudflared quick tunnel")
+
+	scans := 0
+	for _, c := range f.commands() {
+		if len(c) == 5 && c[1] == "logs" && c[3] == cloudflaredScanLines && c[4] == tc.tunnelName {
+			scans++
+		}
+	}
+	assert.Positive(t, scans, "the tunnel output is checked while waiting")
+	assert.NotContains(t, strings.Join(*logs, "\n"), tc.tunnelName+" output:")
 }
 
 func TestScrubTokenInTree_FailsClosed(t *testing.T) {

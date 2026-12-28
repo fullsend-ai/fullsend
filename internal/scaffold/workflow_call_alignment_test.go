@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"github.com/fullsend-ai/fullsend/internal/forge"
 )
 
 // reusableWorkflow represents the workflow_call interface of a reusable workflow.
@@ -43,6 +45,75 @@ func TestReviewWorkflowKeepsThreadFetchAgentOwned(t *testing.T) {
 	assert.Contains(t, section, "FULLSEND_APP_SET: ${{ vars.FULLSEND_APP_SET || 'fullsend-ai' }}")
 	assert.NotContains(t, section, "HUMAN_RESOLVED_FILE:")
 	assert.NotContains(t, section, "HUMAN_RESOLVED_FETCH_SCRIPT:")
+}
+
+// TestStartupFailureReportingGuards verifies the workflow conditions that keep
+// policy skips and cancellations from being reported as setup failures.
+func TestStartupFailureReportingGuards(t *testing.T) {
+	dispatch, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-dispatch.yml"))
+	require.NoError(t, err)
+	dispatchText := string(dispatch)
+
+	for _, agent := range []string{"triage", "code", "review", "fix", "retro", "prioritize", "harness"} {
+		assert.Contains(t, dispatchText, "Report "+agent+" launch failure")
+	}
+	assert.Contains(t, dispatchText, "Report harness dispatch failure")
+	assert.Contains(t, dispatchText, "steps.dispatch.outcome != 'success'")
+	for _, line := range strings.Split(dispatchText, "\n") {
+		if strings.Contains(line, "if: ${{ failure()") && strings.Contains(line, "steps.run-agent.outcome") {
+			assert.Contains(t, line, "!cancelled()", "startup failure reporters must not run after cancellation")
+		}
+	}
+	assert.Contains(t, dispatchText, "id: fork_guard")
+	assert.Contains(t, dispatchText, "id: eligibility")
+	assert.Contains(t, dispatchText, "steps.fork_guard.outputs.policy_skip != 'true'")
+	assert.Contains(t, dispatchText, "steps.eligibility.outputs.policy_skip != 'true'")
+	assert.Contains(t, dispatchText, "steps.review-body.outputs.policy_skip != 'true'")
+	assert.NotContains(t, dispatchText, "fromJSON(matrix.event_payload)",
+		"matrix.event_payload is already a structured object")
+	assert.Contains(t, dispatchText, "source-system: ${{ matrix.event_payload._normalized_event.source.system || 'github' }}")
+	assert.Contains(t, dispatchText, "status-comment-id: ${{ matrix.event_payload.comment.id }}")
+	harnessDispatchStart := strings.Index(dispatchText, "\n  harness-dispatch:\n")
+	harnessRunStart := strings.Index(dispatchText, "\n  harness-run:\n")
+	require.NotEqual(t, -1, harnessDispatchStart, "harness-dispatch job must be present")
+	require.NotEqual(t, -1, harnessRunStart, "harness-run job must be present")
+	harnessDispatchText := dispatchText[harnessDispatchStart:harnessRunStart]
+	harnessCheckoutSection := extractStepSection(t, harnessDispatchText, "Checkout caller repository")
+	assert.Contains(t, harnessCheckoutSection,
+		".defaults/.github/scripts/report-agent-startup-failure.sh",
+		"harness-dispatch sparse checkout must include the vendored reporter")
+	assert.Contains(t, harnessCheckoutSection,
+		".fullsend/.defaults/.github/scripts/report-agent-startup-failure.sh",
+		"harness-dispatch sparse checkout must include the .fullsend vendored reporter")
+	harnessFailureSection := extractStepSection(t, dispatchText, "Report harness dispatch failure")
+	assert.Contains(t, harnessFailureSection, `FULLSEND_FAILURE_SUMMARY="Harness dispatch failed; agents may not have run"`)
+	assert.Contains(t, harnessFailureSection, `FULLSEND_FAILURE_STABLE_MARKER="true"`)
+	prioritizeFailureSection := extractStepSection(t, dispatchText, "Report prioritize launch failure")
+	assert.NotContains(t, prioritizeFailureSection, "FULLSEND_FAILURE_SUMMARY=")
+	assert.NotContains(t, prioritizeFailureSection, "FULLSEND_FAILURE_STABLE_MARKER=")
+	assert.GreaterOrEqual(t, strings.Count(dispatchText, `export FULLSEND_FAILURE_ROLE="coder"`), 2,
+		"code and fix reporters must use the shared coder bot role")
+
+	prioritize, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "reusable-prioritize.yml"))
+	require.NoError(t, err)
+	prioritizeText := string(prioritize)
+	assert.Contains(t, prioritizeText, "failure-repo: ${{ inputs.source_repo }}")
+	assert.NotContains(t, prioritizeText, "status-repo: ${{ inputs.source_repo }}")
+	section := extractStepSection(t, prioritizeText, "Run prioritize agent")
+	assert.Contains(t, section, "failure-repo:")
+	assert.Contains(t, section, "failure-number:")
+	assert.Contains(t, section, "source-system:")
+	assert.Contains(t, section, "github_token: ${{ github.token }}")
+	assert.Contains(t, section, "failure-token: ${{ steps.app-token.outputs.token || github.token }}")
+
+	for _, agent := range []string{"code", "fix"} {
+		t.Run(agent+" uses coder role for startup reporting", func(t *testing.T) {
+			section := extractStepSection(t, dispatchText, "Run "+agent+" agent")
+			assert.Contains(t, section, "agent: "+agent)
+			assert.Contains(t, section, "role: coder",
+				"the %s composite path must use the coder identity for startup-failure deduplication", agent)
+		})
+	}
 }
 
 type workflowInput struct {
@@ -638,6 +709,7 @@ func TestRetiredJiraSecretsNotForwarded(t *testing.T) {
 	}{
 		{"scaffold/templates/shim-per-repo.yaml", loadScaffoldFile("templates/shim-per-repo.yaml")},
 		{"scaffold/templates/jira-poll-per-repo.yaml", loadScaffoldFile("templates/jira-poll-per-repo.yaml")},
+		{"scaffold/templates/jira-poll-direct-per-repo.yaml", loadScaffoldFile("templates/jira-poll-direct-per-repo.yaml")},
 		{"scaffold/prioritize.yml", loadScaffoldFile(".github/workflows/prioritize.yml")},
 		{"fullsend.yaml", loadRepoFile(".github/workflows/fullsend.yaml")},
 		{"reusable-dispatch.yml", loadRepoFile(".github/workflows/reusable-dispatch.yml")},
@@ -686,6 +758,7 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 	}{
 		{"scaffold/templates/shim-per-repo.yaml", loadScaffoldFile("templates/shim-per-repo.yaml")},
 		{"scaffold/templates/jira-poll-per-repo.yaml", loadScaffoldFile("templates/jira-poll-per-repo.yaml")},
+		{"scaffold/templates/jira-poll-direct-per-repo.yaml", loadScaffoldFile("templates/jira-poll-direct-per-repo.yaml")},
 		{"scaffold/prioritize.yml", loadScaffoldFile(".github/workflows/prioritize.yml")},
 		{"fullsend.yaml", loadRepoFile(".github/workflows/fullsend.yaml")},
 		{"prioritize.yml", loadRepoFile(".github/workflows/prioritize.yml")},
@@ -719,17 +792,76 @@ func TestJiraCredentialSecretThreading(t *testing.T) {
 			for _, marker := range markers {
 				t.Run(marker, func(t *testing.T) {
 					section := extractStepSection(t, body, marker)
-					payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
-					if marker == "Run harness agent" {
-						payloadExpr = "matrix.event_payload"
-					} else if wf == ".github/workflows/reusable-prioritize.yml" {
-						payloadExpr = "fromJSON(inputs.event_payload)"
+					// The retro stage always receives the credential set:
+					// it may file proposals in Jira from a forge event
+					// (#9860). The harness matrix path forwards it for a
+					// retro role or a Jira-originated run. Every other
+					// stage forwards it only for Jira-originated runs.
+					var expr func(name string) string
+					switch marker {
+					case "Run retro agent":
+						expr = func(name string) string { return "secrets." + name }
+					case "Run harness agent":
+						expr = func(name string) string {
+							return "(matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets." + name + " || ''"
+						}
+					default:
+						payloadExpr := "fromJSON(needs.route.outputs.event_payload)"
+						if wf == ".github/workflows/reusable-prioritize.yml" {
+							payloadExpr = "fromJSON(inputs.event_payload)"
+						}
+						expr = func(name string) string {
+							return payloadExpr + "._normalized_event.source.system == 'jira' && secrets." + name + " || ''"
+						}
 					}
-					assert.Contains(t, section, "jira-token: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+token+" || '' }}", "%s must pass the Jira token only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-email: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets."+email+" || '' }}", "%s must pass the optional Jira email only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-id: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_ID || '' }}", "%s must pass the OAuth client ID only for Jira-originated runs", marker)
-					assert.Contains(t, section, "jira-client-secret: ${{ "+payloadExpr+"._normalized_event.source.system == 'jira' && secrets.FULLSEND_JIRA_CLIENT_SECRET || '' }}", "%s must pass the OAuth client secret only for Jira-originated runs", marker)
+					assert.Contains(t, section, "jira-token: ${{ "+expr(token)+" }}", "%s must pass the Jira token for the runs it serves", marker)
+					assert.Contains(t, section, "jira-email: ${{ "+expr(email)+" }}", "%s must pass the optional Jira email for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-id: ${{ "+expr("FULLSEND_JIRA_CLIENT_ID")+" }}", "%s must pass the OAuth client ID for the runs it serves", marker)
+					assert.Contains(t, section, "jira-client-secret: ${{ "+expr("FULLSEND_JIRA_CLIENT_SECRET")+" }}", "%s must pass the OAuth client secret for the runs it serves", marker)
+					if marker == "Run retro agent" {
+						// The site URL is exported through GITHUB_ENV only
+						// when configured. An empty step env entry would
+						// satisfy ${JIRA_BASE_URL} and let Jira-filing
+						// scripts run with no site URL (#9860 review).
+						assert.NotContains(t, section, "JIRA_BASE_URL:",
+							"the retro step must not export an empty Jira site URL")
+						resolve := extractStepSection(t, body, "Resolve Jira site URL")
+						assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+						assert.Contains(t, resolve, `if [[ "${JIRA_BASE_URL_INPUT}" == *$'\n'*`,
+							"a newline in the site URL must be rejected")
+						assert.Contains(t, resolve, `trimmed="${JIRA_BASE_URL_INPUT#"${JIRA_BASE_URL_INPUT%%[![:space:]]*}"}"`,
+							"the site URL must be trimmed before the emptiness check")
+						assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+							"an absent or whitespace-only site URL must not reach the helper env")
+						assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+						assert.Contains(t, resolve, "::notice::",
+							"the skip path must announce an unset site URL")
+						// GITHUB_ENV reaches only later steps in the same
+						// job, so the resolve step must precede the retro
+						// step for the export to take effect.
+						assert.Less(t, strings.Index(body, "- name: Resolve Jira site URL"),
+							strings.Index(body, "- name: Run retro agent"),
+							"the site URL must be resolved before the retro step runs")
+					}
 				})
+			}
+			if wf == ".github/workflows/reusable-dispatch.yml" {
+				// The matrix path can carry a retro role on a forge event,
+				// so it gets the same conditional site URL export instead
+				// of a set-but-empty entry (#9860 review).
+				section := extractStepSection(t, body, "Run harness agent")
+				assert.NotContains(t, section, "JIRA_BASE_URL:",
+					"the matrix agent step must not export an empty Jira site URL")
+				resolve := extractStepSection(t, body, "Resolve matrix Jira site URL")
+				assert.Contains(t, resolve, "JIRA_BASE_URL_INPUT: ${{ inputs.jira_base_url || vars.JIRA_BASE_URL }}")
+				assert.Contains(t, resolve, `if [[ -z "${trimmed}" ]]; then`,
+					"an absent or whitespace-only site URL must not reach the helper env")
+				assert.Contains(t, resolve, `printf 'JIRA_BASE_URL=%s\n' "${trimmed}" >> "${GITHUB_ENV}"`)
+				assert.Contains(t, resolve, "::notice::",
+					"the matrix skip path must announce an unset site URL")
+				assert.Less(t, strings.Index(body, "- name: Resolve matrix Jira site URL"),
+					strings.Index(body, "- name: Run harness agent"),
+					"the matrix site URL must be resolved before the agent step runs")
 			}
 		})
 	}
@@ -913,8 +1045,8 @@ func TestJiraSecretsActionWiring(t *testing.T) {
 		"jira-client-id":     "FULLSEND_JIRA_CLIENT_ID",
 		"jira-client-secret": "FULLSEND_JIRA_CLIENT_SECRET",
 	} {
-		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ matrix.event_payload._normalized_event.source.system == 'jira' && secrets.%s || '' }}", input, secretName),
-			"Run harness agent must pass %s as the %s action input only for Jira events", secretName, input)
+		assert.Contains(t, with, fmt.Sprintf("          %s: ${{ (matrix.role == 'retro' || matrix.event_payload._normalized_event.source.system == 'jira') && secrets.%s || '' }}", input, secretName),
+			"Run harness agent must pass %s as the %s action input for retro and Jira events", secretName, input)
 	}
 
 	shim := string(loadScaffoldFile("templates/shim-per-repo.yaml")(t))
@@ -927,22 +1059,54 @@ func TestJiraSecretsActionWiring(t *testing.T) {
 // TestJiraPollWorkflowSecretThreading validates the GitHub poller workflow
 // contract and its scaffold caller. OAuth credentials must reach the poll
 // step, while the caller also forwards them to reusable-dispatch for Jira
-// run-status updates.
+// run-status updates. The jira authorization list secrets (#9132) reach the
+// poll step under their own names.
 func TestJiraPollWorkflowSecretThreading(t *testing.T) {
 	content := string(loadRepoFile(".github/workflows/reusable-poll-jira.yml")(t))
-	var parsed reusableWorkflow
+	direct := string(loadRepoFile(".github/workflows/reusable-poll-jira-direct.yml")(t))
+	var parsed, parsedDirect reusableWorkflow
 	require.NoError(t, yaml.Unmarshal([]byte(content), &parsed))
-	for _, name := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
-		secret, ok := parsed.On.WorkflowCall.Secrets[name]
-		require.True(t, ok, "reusable-poll-jira.yml must declare %s", name)
-		assert.False(t, secret.Required, "%s must be optional so either credential type can be used", name)
-		assert.Contains(t, content, name+": ${{ secrets."+name+" }}", "poll step must receive %s", name)
+	require.NoError(t, yaml.Unmarshal([]byte(direct), &parsedDirect))
+	credentials := []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"}
+	names := append(append([]string{}, credentials...), JiraAuthorizationSecrets...)
+	// Scoped to the step: the check step also reads the credentials.
+	for _, wf := range []struct {
+		content string
+		parsed  reusableWorkflow
+	}{{content, parsed}, {direct, parsedDirect}} {
+		pollStep := extractStepSection(t, wf.content, "Poll Jira")
+		for _, name := range names {
+			secret, ok := wf.parsed.On.WorkflowCall.Secrets[name]
+			require.True(t, ok, "Jira poll workflow must declare %s", name)
+			assert.False(t, secret.Required, "%s must be optional: either credential type can be used, and the lists are opt-in", name)
+			assert.Contains(t, pollStep, name+": ${{ secrets."+name+" }}", "poll step must receive %s", name)
+		}
+	}
+	// The check step looks for every credential in the dispatches. It must
+	// not get a list secret: a list holds the ID of the account that acted.
+	checkStep := extractStepSection(t, content, "Check dispatches")
+	for _, name := range credentials {
+		assert.Contains(t, checkStep, name+": ${{ secrets."+name+" }}", "check step must receive %s", name)
+	}
+	for _, name := range JiraAuthorizationSecrets {
+		assert.NotContains(t, checkStep, name, "check step must not look for %s", name)
 	}
 
-	caller := string(loadScaffoldFile("templates/jira-poll-per-repo.yaml")(t))
-	for _, name := range []string{"FULLSEND_JIRA_TOKEN", "FULLSEND_JIRA_EMAIL", "FULLSEND_JIRA_CLIENT_ID", "FULLSEND_JIRA_CLIENT_SECRET"} {
-		assert.Contains(t, caller, name+": ${{ secrets."+name+" }}", "managed poll caller must forward %s", name)
+	for _, template := range []string{"templates/jira-poll-per-repo.yaml", "templates/jira-poll-direct-per-repo.yaml"} {
+		caller := string(loadScaffoldFile(template)(t))
+		for _, name := range names {
+			assert.Contains(t, caller, name+": ${{ secrets."+name+" }}", "%s must forward %s", template, name)
+		}
 	}
+
+	// The direct path (#9746): the poll step signs the records it sends and
+	// the record's run checks them, both with FULLSEND_DISPATCH_SECRET.
+	secret, ok := parsed.On.WorkflowCall.Secrets[forge.SecretDispatch]
+	require.True(t, ok, "reusable-poll-jira.yml must declare %s", forge.SecretDispatch)
+	assert.False(t, secret.Required, "%s must be optional: the matrix path has no key", forge.SecretDispatch)
+	signingKeyEnv := forge.SecretDispatch + ": ${{ secrets." + forge.SecretDispatch + " }}"
+	assert.Contains(t, extractStepSection(t, direct, "Poll Jira"), signingKeyEnv)
+	assert.Contains(t, extractStepSection(t, content, "Check record"), signingKeyEnv)
 }
 
 // TestOTELVariableForwarding validates that OTEL variables (#5886) are
@@ -1717,8 +1881,16 @@ func TestActionReconcileStatusUsesSuppliedRoleFallback(t *testing.T) {
 		"action.yml must declare the optional role supplied by matrix dispatch")
 	assert.Contains(t, s, "SUPPLIED_ROLE: ${{ inputs.role }}",
 		"reconcile step must receive the supplied role")
+	assert.Contains(t, s, "ROLE: ${{ inputs.role || inputs.agent }}",
+		"startup failure reporter must receive a role even when the run step is skipped")
+	assert.Contains(t, s, "FAILURE_REPO: ${{ inputs.failure-repo != '' && inputs.failure-number != '' && inputs.failure-repo || inputs.status-repo }}",
+		"startup failure reporter must select the failure repository and number as a pair")
+	assert.Contains(t, s, "FAILURE_NUMBER: ${{ inputs.failure-repo != '' && inputs.failure-number != '' && inputs.failure-number || inputs.status-number }}",
+		"startup failure reporter must select the failure repository and number as a pair")
 	assert.Contains(t, s, "RESOLVED_ROLE=\"${HARNESS_ROLE:-${SUPPLIED_ROLE:-${AGENT}}}\"",
 		"reconciliation must use the supplied role when an early failure prevents the harness from reporting one")
+	assert.NotContains(t, s, "        GH_TOKEN: ${{ inputs.github_token }}\n        MINT_URL:",
+		"status reconciliation mints its own token and must not receive the workflow token")
 }
 
 func TestActionReconcileStatusSupportsOlderCLIs(t *testing.T) {
@@ -1904,6 +2076,8 @@ func TestReusableDispatchStatusCommentPassthrough(t *testing.T) {
 				"%s agent step must pass status-repo to action.yml", stage)
 			assert.Contains(t, section, "status-number:",
 				"%s agent step must pass status-number to action.yml", stage)
+			assert.Contains(t, section, "source-system:",
+				"%s agent step must pass source-system to action.yml", stage)
 		})
 	}
 
@@ -1916,7 +2090,14 @@ func TestReusableDispatchStatusCommentPassthrough(t *testing.T) {
 			"harness-run agent step must pass status-repo to action.yml")
 		assert.Contains(t, section, "status-number:",
 			"harness-run agent step must pass status-number to action.yml")
+		assert.Contains(t, section, "source-system:",
+			"harness-run agent step must pass source-system to action.yml")
+		assert.Contains(t, section, "github_token: ${{ github.token }}",
+			"harness-run must keep the workflow token as github_token")
+		assert.Contains(t, section, "failure-token: ${{ steps.app-token.outputs.token || github.token }}",
+			"harness-run must pass the minted token only to failure reporting")
 	})
+
 }
 
 // TestShimPerRepoProjectNumberPassthrough validates that the per-repo shim
@@ -2236,7 +2417,7 @@ func TestWorkflowDispatchInputsHaveDescriptions(t *testing.T) {
 
 	checked := 0
 	require.NoError(t, fs.WalkDir(content, "fullsend-repo", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.Contains(path, ".github/workflows/") {
+		if err != nil || d.IsDir() || (!strings.Contains(path, ".github/workflows/") && !strings.HasPrefix(path, "fullsend-repo/templates/")) {
 			return err
 		}
 		raw, err := content.ReadFile(path)

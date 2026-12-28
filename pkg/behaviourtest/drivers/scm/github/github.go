@@ -197,6 +197,14 @@ func (d *Driver) GetPullRequestHeadSHA(ctx context.Context, owner, repo string, 
 	return d.Client.GetPullRequestHeadSHA(ctx, owner, repo, number)
 }
 
+var _ scm.CommentMinimizedReader = (*Driver)(nil)
+
+// ListCommentMinimizedStates reports which comments on an issue or pull
+// request are minimized, keyed by comment node ID.
+func (d *Driver) ListCommentMinimizedStates(ctx context.Context, owner, repo string, number int) (map[string]bool, error) {
+	return d.Client.ListCommentMinimizedStates(ctx, owner, repo, number)
+}
+
 // ParseRepo splits "owner/repo" into owner and repo name.
 func ParseRepo(fullName string) (owner, repo string, err error) {
 	return scm.ParseRepo(fullName)

@@ -501,6 +501,35 @@ func TestStatus_OpenAIAPIKeyReportsRetainedWIFVariables(t *testing.T) {
 	}
 }
 
+func TestStatus_SharedOpenAIKeyResidualWIFBeforeInstall(t *testing.T) {
+	for _, source := range []string{"organization variables", "config", "none"} {
+		t.Run(source, func(t *testing.T) {
+			fc := newFakeClientForBatch("acme/api")
+			fc.InheritedRepoSecrets = map[string]bool{"acme/api/" + forge.SecretOpenAIAPIKey: true}
+			switch source {
+			case "organization variables":
+				setOrgOpenAIWIFVariables(fc, "acme", openAIWIFVariables...)
+			case "config":
+				fc.FileContents["acme/api/"+preset.OverlayPath] = openAIWIFConfigYAML(t, config.OpenAIWIFConfig{Audience: "private-audience"})
+			}
+			result, err := Status(context.Background(), singleRepoGitHubManifest(InferenceAuthOpenAIAPIKey), newTestClientFactory(fc), 1, nil)
+			require.NoError(t, err)
+			require.Len(t, result.Repos, 1)
+			status := result.Repos[0]
+			require.Empty(t, status.Error)
+			assert.False(t, status.Installed, "inherited credentials do not install Fullsend")
+			drifts := driftsByField(status)
+			assert.NotContains(t, drifts, "workflow")
+			drift, found := drifts["residual-identifiers"]
+			assert.Equal(t, source != "none", found, "drifts: %v", status.Drifts)
+			if found {
+				assert.Contains(t, drift.Actual, "API key")
+				assert.NotContains(t, drift.Actual, "private-audience")
+			}
+		})
+	}
+}
+
 func TestStatus_OpenAIAPIKeyResidualWIFConfig(t *testing.T) {
 	partial := config.OpenAIWIFConfig{Audience: "aud"}
 	full := config.OpenAIWIFConfig{Audience: "aud", IdentityProviderID: "idp", ServiceAccountID: "sa"}
@@ -1143,6 +1172,22 @@ func TestInstalledOpenAIWIFWorkflowsForward_ResolvesEachCallersTarget(t *testing
 		fc.FileContents["acme/api/"+prioritize] = []byte("permissions: {}\njobs:\n  prioritize:\n    permissions:\n      id-token: write\n    uses: ./.github/workflows/reusable-prioritize.yml\n")
 		fc.FileContents["acme/api/.github/workflows/reusable-prioritize.yml"] = reusableWorkflowFixture(true, false)
 		ok, err := installedOpenAIWIFWorkflowsForward(ctx, resolved, fc, nil)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+	t.Run("caller of the configured fullsend_repo reads the configured repository", func(t *testing.T) {
+		fc, resolved := newFixture(t)
+		fc.FileContents["acme/api/"+prioritize] = []byte("permissions:\n  id-token: write\njobs:\n  prioritize:\n    uses: myorg/fullsend-fork/.github/workflows/reusable-prioritize.yml@v9.9.9\n")
+		for _, path := range openAIWIFReusableWorkflows {
+			fc.FileContentsRef["myorg/fullsend-fork/"+path+"@v9.9.9"] = reusableWorkflowFixture(true, false)
+		}
+		// Without the configuration the fork is an unknown target.
+		ok, err := installedOpenAIWIFWorkflowsForward(ctx, resolved, fc, nil)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		resolved.ForgeConfig = resolved.ForgeConfig.ForUpstreamRepo(ForgeGitHub, "myorg/fullsend-fork")
+		ok, err = installedOpenAIWIFWorkflowsForward(ctx, resolved, fc, nil)
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})

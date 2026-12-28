@@ -485,9 +485,6 @@ func TestEnsureGitLabWebhookFastPath_DeferredGates(t *testing.T) {
 		"wrapper mentions dispatcher outside an include": func(c webhookFake) {
 			c.FileContents[prefix+fullsendPipelineInclude] = []byte("# " + fullsendDispatcherTemplatePath + "\ninclude: []\n")
 		},
-		"other protected branch rule": func(c webhookFake) {
-			c.ProtectedBranches[prefix+"release"] = true
-		},
 		"root CI empty rules": func(c webhookFake) {
 			c.FileContents[prefix+".gitlab-ci.yml"] = []byte(webhookRootCIWithRules("    []\n"))
 		},
@@ -1799,7 +1796,7 @@ func TestEnsureGitLabWebhookFastPath_SafetyRevocationKeepsUserHooks(t *testing.T
 // invariant is just a deferral.
 func TestEnsureGitLabWebhookFastPath_SafetyViolationWithoutCredentialsIsDeferral(t *testing.T) {
 	c := newWebhookFake()
-	c.ProtectedBranches[webhookTestOwner+"/"+webhookTestRepo+"/release"] = true
+	c.ProtectedTags[webhookTestOwner+"/"+webhookTestRepo+"/release"] = true
 	needs, err := GitLabWebhookNeedsProvisioning(context.Background(), c, webhookTestBase, webhookTestOwner, webhookTestRepo)
 	require.NoError(t, err)
 	assert.True(t, needs)

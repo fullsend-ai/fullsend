@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -10,8 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	scmgh "github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/scm/github"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/failclass"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
@@ -102,7 +105,7 @@ func TestGivenTestInferenceGateway_RecordsOriginalOnWorld(t *testing.T) {
 	require.NoError(t, givenTestInferenceGateway(w))
 	assert.Equal(t, original, w.GatewayConfigOriginal)
 
-	require.NoError(t, restoreGatewayConfig(w))
+	require.NoError(t, restoreGatewayConfig(context.Background(), w))
 	assert.Equal(t, original, scmDriver.commits[len(scmDriver.commits)-1].content)
 	assert.False(t, w.GatewayConfigOverridden)
 	assert.Nil(t, w.GatewayConfigOriginal)
@@ -177,12 +180,12 @@ func TestGivenTestInferenceGatewayAPIKey(t *testing.T) {
 	t.Setenv(envInferenceGatewayURL, "https://gw.example")
 	t.Setenv(envInferenceGatewayTestKey, "")
 	w, fc := newWorld()
-	assert.ErrorIs(t, givenTestInferenceGatewayAPIKey(w, ""), godog.ErrSkip, "no key: skip")
+	assert.ErrorIs(t, givenTestInferenceGatewayAPIKey(context.Background(), w, ""), godog.ErrSkip, "no key: skip")
 	assert.Empty(t, fc.CreatedSecrets, "no key: no secret")
 
 	t.Setenv(envInferenceGatewayTestKey, "test-gateway-key-value")
 	w, fc = newWorld()
-	require.NoError(t, givenTestInferenceGatewayAPIKey(w, ""))
+	require.NoError(t, givenTestInferenceGatewayAPIKey(context.Background(), w, ""))
 	assert.Equal(t, []forge.SecretRecord{{Owner: "org", Repo: "repo", Name: forge.SecretInferenceGatewayAPIKey, Value: "test-gateway-key-value"}},
 		fc.CreatedSecrets, "the step sets the enrolled repo's key secret")
 	assert.True(t, w.GatewayAPIKeySecretSet)
@@ -197,23 +200,23 @@ func TestGivenTestInferenceGatewayAPIKey(t *testing.T) {
 		gw["models"].(map[string]any)["claude-haiku-5-5"], "pi runs offline: the model list is committed")
 	assert.NotContains(t, string(committed), "test-gateway-key-value", "the key is never committed")
 
-	require.NoError(t, deleteGatewayAPIKeySecret(w))
+	require.NoError(t, deleteGatewayAPIKeySecret(context.Background(), w))
 	assert.Equal(t, []forge.SecretRecord{{Owner: "org", Repo: "repo", Name: forge.SecretInferenceGatewayAPIKey}},
 		stripSecretValues(fc.DeletedSecrets), "cleanup deletes the secret")
 	assert.False(t, w.GatewayAPIKeySecretSet)
-	require.NoError(t, deleteGatewayAPIKeySecret(w), "a second cleanup is a no-op")
+	require.NoError(t, deleteGatewayAPIKeySecret(context.Background(), w), "a second cleanup is a no-op")
 	assert.Len(t, fc.DeletedSecrets, 1)
 
 	// Under a path prefix, the committed url carries it.
 	w, fc = newWorld()
-	require.NoError(t, givenTestInferenceGatewayAPIKey(w, "/e2e-prefix"))
+	require.NoError(t, givenTestInferenceGatewayAPIKey(context.Background(), w, "/e2e-prefix"))
 	doc = nil
 	require.NoError(t, yaml.Unmarshal(fc.FileContents[cfgKey], &doc))
 	assert.Equal(t, "https://gw.example/e2e-prefix", doc["inference"].(map[string]any)["gateway"].(map[string]any)["url"])
 
 	t.Setenv(envInferenceGatewayURL, "")
 	w, fc = newWorld()
-	assert.ErrorIs(t, givenTestInferenceGatewayAPIKey(w, ""), godog.ErrSkip, "no URL: skip")
+	assert.ErrorIs(t, givenTestInferenceGatewayAPIKey(context.Background(), w, ""), godog.ErrSkip, "no URL: skip")
 	assert.Empty(t, fc.CreatedSecrets, "no URL: no secret")
 }
 
@@ -221,15 +224,60 @@ func TestGivenTestInferenceGatewayAPIKey_RequiresGitHub(t *testing.T) {
 	t.Setenv(envInferenceGatewayURL, "https://gw.example")
 	t.Setenv(envInferenceGatewayTestKey, "test-gateway-key-value")
 	w := &world.World{Org: "org", RepoName: "repo", SCM: &fakeCleanupSCM{fileContent: []byte("runtime: dummy\n")}}
-	assert.ErrorContains(t, givenTestInferenceGatewayAPIKey(w, ""), "requires GitHub SCM driver")
+	assert.ErrorContains(t, givenTestInferenceGatewayAPIKey(context.Background(), w, ""), "requires GitHub SCM driver")
 	assert.False(t, w.GatewayAPIKeySecretSet)
+}
+
+// The api-key create runs on the lease guard (mutationCtx), like the
+// runner-secret step's create: a slot this scenario no longer holds gets
+// no name-based secret write.
+func TestGivenTestInferenceGatewayAPIKey_LostLeaseStopsTheWrite(t *testing.T) {
+	const cfgKey = "org/repo/.fullsend/config.yaml"
+	client := &guardedSecretClient{FakeClient: forge.NewFakeClient()}
+	client.FileContents[cfgKey] = []byte("runtime: dummy\n")
+	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(client)}
+	w.LeaseOwned = func(context.Context) (bool, error) { return false, nil }
+	t.Setenv(envInferenceGatewayURL, "https://gw.example")
+	t.Setenv(envInferenceGatewayTestKey, "test-gateway-key-value")
+
+	err := givenTestInferenceGatewayAPIKey(context.Background(), w, "")
+	require.ErrorIs(t, err, errLeaseLost)
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err),
+		"a lost lease is an environment condition, so the scenario keeps its single infrastructure retry")
+	assert.Zero(t, client.writes, "no secret is written to a slot this scenario no longer holds")
+}
+
+// A scenario that still holds its lease keeps the behaviour it had: the
+// create runs through the lease guard, the secret is written and the
+// gateway config committed.
+func TestGivenTestInferenceGatewayAPIKey_HeldLeaseWritesSecretAndCommitsConfig(t *testing.T) {
+	const cfgKey = "org/repo/.fullsend/config.yaml"
+	client := &guardedSecretClient{FakeClient: forge.NewFakeClient()}
+	client.FileContents[cfgKey] = []byte("runtime: dummy\n")
+	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(client)}
+	w.LeaseOwned = func(context.Context) (bool, error) { return true, nil }
+	t.Setenv(envInferenceGatewayURL, "https://gw.example")
+	t.Setenv(envInferenceGatewayTestKey, "test-gateway-key-value")
+
+	require.NoError(t, givenTestInferenceGatewayAPIKey(context.Background(), w, ""))
+	assert.NotZero(t, client.guardChecks, "the create runs on the lease guard, like the runner-secret step's")
+	assert.Equal(t, 1, client.writes)
+	assert.Equal(t, []forge.SecretRecord{{Owner: "org", Repo: "repo", Name: forge.SecretInferenceGatewayAPIKey, Value: "test-gateway-key-value"}},
+		client.CreatedSecrets, "the step still sets the enrolled repo's key secret")
+	assert.True(t, w.GatewayAPIKeySecretSet)
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal(client.FileContents[cfgKey], &doc))
+	gw := doc["inference"].(map[string]any)["gateway"].(map[string]any)
+	assert.Equal(t, "https://gw.example", gw["url"])
+	assert.Equal(t, "api-key", gw["auth"])
+	assert.NotContains(t, string(client.FileContents[cfgKey]), "test-gateway-key-value", "the key is never committed")
 }
 
 func TestDeleteGatewayAPIKeySecret_NotFoundIsFine(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"DeleteRepoSecret": fmt.Errorf("%w: secret", forge.ErrNotFound)}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc), GatewayAPIKeySecretSet: true}
-	require.NoError(t, deleteGatewayAPIKeySecret(w), "an already-deleted secret is not an error")
+	require.NoError(t, deleteGatewayAPIKeySecret(context.Background(), w), "an already-deleted secret is not an error")
 	assert.False(t, w.GatewayAPIKeySecretSet)
 }
 
@@ -237,7 +285,7 @@ func TestDeleteGatewayAPIKeySecret_ErrorKeepsFlagForRetry(t *testing.T) {
 	fc := forge.NewFakeClient()
 	fc.Errors = map[string]error{"DeleteRepoSecret": errors.New("boom")}
 	w := &world.World{Org: "org", RepoName: "repo", SCM: scmgh.New(fc), GatewayAPIKeySecretSet: true}
-	require.ErrorContains(t, deleteGatewayAPIKeySecret(w), "boom")
+	require.ErrorContains(t, deleteGatewayAPIKeySecret(context.Background(), w), "boom")
 	assert.True(t, w.GatewayAPIKeySecretSet, "a failed delete is retried by cleanupRetry")
 }
 

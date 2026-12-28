@@ -26,8 +26,8 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 		id      string
 		wantLog string
 	}{
-		{"non-numeric id", "not-a-number", "WARNING: skipping event comment-1 for issue PROJ-123"},
-		{"negative id", "-1", `WARNING: skipping event comment-1 for issue PROJ-123: normalized event: entity.id must be >= 1 (Jira issue id "-1")`},
+		{"non-numeric id", "not-a-number", "WARNING: skipping event label-PROJ-123-ready-to-code-added-entry-1 for issue PROJ-123"},
+		{"negative id", "-1", `WARNING: skipping event label-PROJ-123-ready-to-code-added-entry-1 for issue PROJ-123: normalized event: entity.id must be >= 1 (Jira issue id "-1")`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,19 +45,14 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 					},
 				},
 			}
-			mc.comments["PROJ-123"] = []jira.Comment{
-				{
-					ID:      "1",
-					Body:    "/fs-code fix it",
-					Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-					Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-				},
+			mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+				labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 			}
 
 			p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-				TargetRepo:  "acme/platform",
-				JiraBaseURL: "https://acme.atlassian.net",
-				JiraProject: "PROJ",
+				TargetRepo:   "acme/platform",
+				JiraBaseURL:  "https://acme.atlassian.net",
+				JiraProjects: []string{"PROJ"},
 			})
 			logBuf := captureLog(t)
 			if err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "failed normalized-event validation") {
@@ -66,8 +61,8 @@ func TestRun_InvalidEventSkippedWithoutRoster(t *testing.T) {
 			if mc.roleActorsCalls != 0 {
 				t.Errorf("GetProjectRoleActors called %d times, want 0", mc.roleActorsCalls)
 			}
-			if !strings.Contains(logBuf.String(), tc.wantLog) {
-				t.Errorf("poll log lacks %q:\n%s", tc.wantLog, logBuf.String())
+			if want := tc.wantLog; !strings.Contains(logBuf.String(), want) {
+				t.Errorf("poll log lacks %q:\n%s", want, logBuf.String())
 			}
 			if got, err := p.readLastCheck(context.Background(), "PROJ-123"); err != nil || !got.IsZero() {
 				t.Errorf("PROJ-123 lastCheck = %v (err %v), want held at zero so the cycle retries the events", got, err)
@@ -105,20 +100,15 @@ func TestRun_MixedInvalidEventsCycleSucceeds(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "PROJ-123"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	logBuf := captureLog(t)
 	if err := p.Run(context.Background()); err != nil {
@@ -154,7 +144,7 @@ type rawSearchClient struct {
 	*mockClient
 }
 
-func (c *rawSearchClient) SearchIssues(ctx context.Context, jql string, limit int) ([]jira.Issue, error) {
+func (c *rawSearchClient) SearchIssues(ctx context.Context, jql string, limit int, properties ...string) ([]jira.Issue, error) {
 	if c.searchErr != nil {
 		return nil, c.searchErr
 	}
@@ -190,20 +180,15 @@ func TestRun_NilLabelsTreatedAsUnlabeled(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "PROJ-123"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
 	p := newTestPoller(&rawSearchClient{mc}, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	logBuf := captureLog(t)
 	if err := p.Run(context.Background()); err != nil {
@@ -277,13 +262,8 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 			},
 		}
 		for _, key := range []string{"PROJ-122", "PROJ-123"} {
-			mc.comments[key] = []jira.Comment{
-				{
-					ID:      "1",
-					Body:    "/fs-code fix it",
-					Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-					Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-				},
+			mc.changelog[key] = []jira.ChangelogEntry{
+				labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 			}
 		}
 		return mc
@@ -291,9 +271,9 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 
 	t.Run("all events fail matching", func(t *testing.T) {
 		p := newTestPoller(newClient(), &stubMatcher{agents: []string{"code"}, err: fmt.Errorf("matcher: trigger evaluation failed")}, Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ"},
 		})
 		logBuf := captureLog(t)
 		err := p.Run(context.Background())
@@ -315,10 +295,10 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 	})
 
 	t.Run("one issue's events fail matching", func(t *testing.T) {
-		p := newTestPoller(newClient(), &errOnStatusMatcher{stubMatcher: stubMatcher{agents: []string{"code"}}, failStatus: "10042"}, Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ",
+		p := newTestPoller(newClient(), perLabelMatcher{&errOnStatusMatcher{stubMatcher: stubMatcher{agents: []string{"code"}}, failStatus: "10042"}}, Options{
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ"},
 		})
 		logBuf := captureLog(t)
 		if err := p.Run(context.Background()); err != nil {
@@ -353,9 +333,9 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 		mc := newClient()
 		mc.searchResult[1].ID = "not-a-number" // PROJ-123's events fail validation; PROJ-122's fail matching
 		p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}, err: fmt.Errorf("matcher: trigger evaluation failed")}, Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ"},
 		})
 		logBuf := captureLog(t)
 		const wantErr = "all 4 events this cycle were dropped before dispatch (2 failed normalized-event validation, 2 failed matching)"
@@ -390,10 +370,9 @@ func TestRun_MatcherErrEventsDroppedNotLost(t *testing.T) {
 // through a custom tracker.jira.poll.query, and on a legacy Server/Data
 // Center deployment whose project key is a single character (which the
 // config gate's jiraProjectKeyRe accepts) through the scoped default query
-// too: the CLI always sets a JQL, so the project-key check in
-// searchCandidates (which runs only with no JQL at all) never intercepts
-// it. The mock serves the issue regardless of the JQL, as Jira does for
-// either query.
+// too: the poller's project-set check accepts the same keys as that gate,
+// so it never intercepts it. The mock serves the issue regardless of the
+// JQL, as Jira does for either query.
 func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	mc := newMockClient()
@@ -418,26 +397,21 @@ func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 		},
 	}
 	for _, key := range []string{"PROJ-122", "P-1"} {
-		mc.comments[key] = []jira.Comment{
-			{
-				ID:      "1",
-				Body:    "/fs-code fix it",
-				Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-				Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-			},
+		mc.changelog[key] = []jira.ChangelogEntry{
+			labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 		}
 	}
 
-	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+	p := newTestPoller(mc, perLabelMatcher{&stubMatcher{agents: []string{"code"}}}, Options{
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	logBuf := captureLog(t)
 	if err := p.Run(context.Background()); err != nil {
 		t.Fatalf("Run() error = %v, want a cycle with a valid issue to succeed", err)
 	}
-	const wantLog = `WARNING: skipping event comment-1 for issue P-1: normalized event: entity.key "P-1" is not a Jira work item key like PROJ-123`
+	const wantLog = `WARNING: skipping event label-P-1-ready-to-code-added-entry-1 for issue P-1: normalized event: entity.key "P-1" is not a Jira work item key like PROJ-123`
 	if !strings.Contains(logBuf.String(), wantLog) {
 		t.Errorf("poll log lacks %q:\n%s", wantLog, logBuf.String())
 	}
@@ -460,7 +434,7 @@ func TestRun_MalformedKeyEventSkipped(t *testing.T) {
 // the next cycle re-detects the same event and fails again. The repeat is the
 // guard's intent (nothing is lost behind a green run) and is bounded: it ends
 // when the event ages past the first-poll backfill floor (24h by default) or
-// another selected issue produces a valid event. Reviewed on PR #9191
+// another issue produces a valid event. Reviewed on PR #9191
 // (thread 4526836669): this pins the one-issue-alone outcome as intended.
 func TestRun_LoneBadEventFailsEveryCycle(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
@@ -476,19 +450,14 @@ func TestRun_LoneBadEventFailsEveryCycle(t *testing.T) {
 			},
 		},
 	}
-	mc.comments["PROJ-123"] = []jira.Comment{
-		{
-			ID:      "1",
-			Body:    "/fs-code fix it",
-			Created: now.Add(-30 * time.Minute).Format("2006-01-02T15:04:05.000-0700"),
-			Author:  jira.User{AccountID: "u1", AccountType: "atlassian"},
-		},
+	mc.changelog["PROJ-123"] = []jira.ChangelogEntry{
+		labelAdd("1", jira.User{AccountID: "u1", AccountType: "atlassian"}, now.Add(-30*time.Minute), "ready-to-code"),
 	}
 
 	p := newTestPoller(mc, &stubMatcher{agents: []string{"code"}}, Options{
-		TargetRepo:  "acme/platform",
-		JiraBaseURL: "https://acme.atlassian.net",
-		JiraProject: "PROJ",
+		TargetRepo:   "acme/platform",
+		JiraBaseURL:  "https://acme.atlassian.net",
+		JiraProjects: []string{"PROJ"},
 	})
 	for cycle := 1; cycle <= 2; cycle++ {
 		logBuf := captureLog(t)

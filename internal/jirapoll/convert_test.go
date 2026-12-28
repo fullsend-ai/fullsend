@@ -23,14 +23,17 @@ func TestToNormalizedEvent_MatchesFixture(t *testing.T) {
 		t.Fatalf("unmarshal fixture: %v", err)
 	}
 
+	// The commenter is a project Developer, but a comment starts no agent on
+	// Jira (ADR 0096), so it needs no role and the fixture's actor.role is
+	// none.
 	p := &Poller{
 		opts: Options{
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -116,9 +119,9 @@ func TestToNormalizedEvent_CommentWithSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -185,9 +188,9 @@ func TestToNormalizedEvent_CommentWithoutSlashCommand(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -224,9 +227,9 @@ func TestToNormalizedEvent_LabelAdded(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -271,7 +274,7 @@ func TestToNormalizedEvent_BotActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	event := JiraEvent{
@@ -484,9 +487,9 @@ func TestToNormalizedEvent_IsEntityAuthor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"user1": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -520,11 +523,11 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"reporter-r": "Developers",
 			"assignee-a": "Developers",
 			"other-b":    "Developers",
-		},
+		}),
 	}
 	comment := func(author string, assignee jira.User) JiraEvent {
 		return JiraEvent{
@@ -554,8 +557,8 @@ func TestToNormalizedEvent_IsEntityAssignee(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ne := p.toNormalizedEvent(tc.event)
-			if ne.Actor.Role != normevent.RoleWrite {
-				t.Errorf("actor.role = %q, want write", ne.Actor.Role)
+			if ne.Actor.Role != normevent.RoleNone {
+				t.Errorf("actor.role = %q, want none (a comment needs no role)", ne.Actor.Role)
 			}
 			if ne.Actor.IsEntityAuthor != tc.wantAuthor {
 				t.Errorf("actor.is_entity_author = %v, want %v", ne.Actor.IsEntityAuthor, tc.wantAuthor)
@@ -756,7 +759,7 @@ func TestExtractPlainText_MultiParagraphADF(t *testing.T) {
 	}
 }
 
-func TestExtractCommand(t *testing.T) {
+func TestExtractCommand_CommandAndInstruction(t *testing.T) {
 	tests := []struct {
 		name            string
 		body            string
@@ -851,9 +854,9 @@ func TestToNormalizedEvent_JSONRoundTrip(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"557058:abc123def456": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
@@ -899,7 +902,7 @@ func TestToNormalizedEvent_JSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestMapJiraRole(t *testing.T) {
+func TestMapJiraRole_ByName(t *testing.T) {
 	tests := []struct {
 		roleName string
 		want     string
@@ -929,17 +932,17 @@ func TestResolveRole_ExternalActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"known-user": "Developers",
-		},
+		}),
 	}
 
 	// Actor not in membership map should resolve to "external".
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "unknown-user",
 			AccountType: "atlassian",
 		},
@@ -957,7 +960,7 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{},
+		rosters: testRosters("PROJ", map[string]string{}),
 	}
 
 	// Event with no actor ID should resolve to "external".
@@ -978,25 +981,25 @@ func TestResolveRole_EmptyActorID(t *testing.T) {
 }
 
 func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
-	// roleMembership was loaded for PROJ1 only. An actor who is a Developer
+	// The roster was loaded for PROJ1 only. An actor who is a Developer
 	// there must not inherit that role on an issue from a different project
-	// matched by a multi-project --jql (see PR #5778 review).
+	// (see PR #5778 review).
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ2-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1011,20 +1014,20 @@ func TestResolveRole_CrossProjectFailsClosed(t *testing.T) {
 func TestResolveRole_SameProjectSucceeds(t *testing.T) {
 	p := &Poller{
 		opts: Options{
-			TargetRepo:  "acme/platform",
-			JiraBaseURL: "https://acme.atlassian.net",
-			JiraProject: "PROJ1",
+			TargetRepo:   "acme/platform",
+			JiraBaseURL:  "https://acme.atlassian.net",
+			JiraProjects: []string{"PROJ1"},
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ1", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ1-7",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "dev-user",
 			AccountType: "atlassian",
 		},
@@ -1042,16 +1045,16 @@ func TestResolveRole_AdminActor(t *testing.T) {
 			TargetRepo:  "acme/platform",
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"admin-user": "Administrators",
-		},
+		}),
 	}
 
 	event := JiraEvent{
-		Type:     "comment_added",
+		Type:     "opened",
 		IssueID:  "10042",
 		IssueKey: "PROJ-123",
-		CommentAuthor: jira.User{
+		Reporter: jira.User{
 			AccountID:   "admin-user",
 			AccountType: "atlassian",
 		},
@@ -1080,9 +1083,9 @@ func TestToNormalizedEvent_CommandBodyCarriedWhole(t *testing.T) {
 			TargetForge: TargetForgeGitLab,
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	commandBody := "/fs-triage review the acceptance criteria\n" +
@@ -1147,9 +1150,9 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 			TargetForge: TargetForgeGitHub,
 			JiraBaseURL: "https://acme.atlassian.net",
 		},
-		roleMembership: map[string]string{
+		rosters: testRosters("PROJ", map[string]string{
 			"dev-user": "Developers",
-		},
+		}),
 	}
 
 	commandBody := "/fs-triage review the acceptance criteria\n" +
@@ -1176,5 +1179,64 @@ func TestToNormalizedEvent_GitHubTargetCommandBodyCapped(t *testing.T) {
 	if got, want := ne.Transition.Comment.Body, truncate(commandBody, 4096); got != want {
 		t.Errorf("GitHub-target command body carried as %d runes, want the %d-rune adapter cap",
 			len([]rune(got)), len([]rune(want)))
+	}
+}
+
+func TestLabelNormalizedEventPreservesNativeProvenance(t *testing.T) {
+	p := &Poller{opts: Options{TargetRepo: "acme/platform"}}
+	occurred := time.Date(2026, 12, 21, 12, 30, 1, 123456789, time.FixedZone("offset", 7200))
+	for _, action := range []string{"added", "removed"} {
+		event := JiraEvent{Type: "label_changed", ChangelogID: "10999", UpdatedAt: occurred, IssueID: "10042", IssueKey: "PROJ-123", IssueURL: "https://example.com/PROJ-123", ChangedLabel: "ready", LabelAction: action, Labels: []string{"ready"}}
+		got := p.toNormalizedEvent(event)
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields struct {
+			Source map[string]any `json:"source"`
+		}
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if fields.Source["event_id"] != "10999" {
+			t.Errorf("event_id = %v", fields.Source["event_id"])
+		}
+		if fields.Source["occurred_at"] != occurred.UTC().Format(time.RFC3339Nano) {
+			t.Errorf("occurred_at = %v", fields.Source["occurred_at"])
+		}
+	}
+	// Legacy input carries no invented identity or timestamp.
+	got := p.toNormalizedEvent(JiraEvent{Type: "label_changed", IssueID: "10042", IssueKey: "PROJ-123", ChangedLabel: "ready", LabelAction: "added"})
+	data, _ := json.Marshal(got)
+	if strings.Contains(string(data), `"event_id"`) || strings.Contains(string(data), `"occurred_at"`) {
+		t.Fatalf("invented provenance: %s", data)
+	}
+}
+
+func TestLabelNormalizedEventProvenanceBounds(t *testing.T) {
+	p := &Poller{opts: Options{TargetRepo: "acme/platform"}}
+	occurred := time.Date(2026, 12, 21, 12, 30, 1, 123000000, time.UTC)
+	for _, tc := range []struct {
+		name, changelogID, wantID string
+		updatedAt                 time.Time
+		wantAt                    string
+	}{
+		{"255 runes kept", strings.Repeat("界", 255), strings.Repeat("界", 255), occurred, "2026-12-21T12:30:01.123Z"},
+		{"256 runes dropped", strings.Repeat("界", 256), "", occurred, "2026-12-21T12:30:01.123Z"},
+		{"zero time omitted", "10999", "10999", time.Time{}, ""},
+		{"both absent", "", "", time.Time{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := p.toNormalizedEvent(JiraEvent{Type: "label_changed", ChangelogID: tc.changelogID, UpdatedAt: tc.updatedAt, ChangeAuthor: jira.User{AccountID: "acct-1", DisplayName: "Dev"}, IssueID: "10042", IssueKey: "PROJ-123", IssueURL: "https://example.com/PROJ-123", ChangedLabel: "ready", LabelAction: "added", Labels: []string{"ready"}})
+			if got.Source.EventID != tc.wantID {
+				t.Errorf("event_id = %q, want %q", got.Source.EventID, tc.wantID)
+			}
+			if got.Source.OccurredAt != tc.wantAt {
+				t.Errorf("occurred_at = %q, want %q", got.Source.OccurredAt, tc.wantAt)
+			}
+			if err := got.Validate(); err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+		})
 	}
 }

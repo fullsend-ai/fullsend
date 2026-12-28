@@ -155,6 +155,43 @@ func TestRenderPerRepoShimPinnedSHA(t *testing.T) {
 	assertFreeOfRenderPlaceholders(t, out)
 }
 
+func TestRenderUpstreamRepo(t *testing.T) {
+	opts := RenderOptions{UpstreamRef: "abc123def456", UpstreamTag: "v0.19.0", UpstreamRepo: "myorg/fullsend-fork"}
+
+	thin, err := FullsendRepoFile(".github/workflows/prioritize.yml")
+	require.NoError(t, err)
+	rendered, err := RenderTemplate(".github/workflows/prioritize.yml", thin, opts)
+	require.NoError(t, err)
+	assert.Contains(t, string(rendered), "uses: myorg/fullsend-fork/.github/workflows/reusable-prioritize.yml@abc123def456  # v0.19.0")
+	assert.NotContains(t, string(rendered), "fullsend-ai/fullsend/.github/workflows/")
+
+	shim, err := PerRepoShimTemplate()
+	require.NoError(t, err)
+	rendered, err = RenderTemplate("templates/shim-per-repo.yaml", shim, opts)
+	require.NoError(t, err)
+	assert.Contains(t, string(rendered), "uses: myorg/fullsend-fork/.github/workflows/reusable-dispatch.yml@abc123def456  # v0.19.0")
+	assert.NotContains(t, string(rendered), "fullsend-ai/fullsend/.github/workflows/")
+
+	// A vendored caller references its local copy whatever the repository.
+	opts.Vendored = true
+	rendered, err = RenderTemplate("templates/shim-per-repo.yaml", shim, opts)
+	require.NoError(t, err)
+	assert.Contains(t, string(rendered), "uses: ./.github/workflows/reusable-dispatch.yml")
+	assert.NotContains(t, string(rendered), "myorg/fullsend-fork")
+
+	files, err := CollectPerRepoInstallFilesWith(RenderOptions{UpstreamRef: "abc123def456", UpstreamRepo: "myorg/fullsend-fork"})
+	require.NoError(t, err)
+	callers := 0
+	for _, f := range files {
+		if strings.Contains(string(f.Content), "/.github/workflows/reusable-") {
+			assert.Contains(t, string(f.Content), "uses: myorg/fullsend-fork/.github/workflows/reusable-", f.Path)
+			assert.NotContains(t, string(f.Content), "fullsend-ai/fullsend/.github/workflows/", f.Path)
+			callers++
+		}
+	}
+	assert.Equal(t, 2, callers, "the shim and the prioritize thin caller")
+}
+
 func TestRenderDefaultRunner(t *testing.T) {
 	raw, err := FullsendRepoFile(".github/workflows/prioritize.yml")
 	require.NoError(t, err)

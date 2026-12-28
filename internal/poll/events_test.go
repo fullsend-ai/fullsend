@@ -1377,6 +1377,21 @@ func TestFilterRoutableLabels(t *testing.T) {
 			labels: []string{"ready-to-code", "ready-for-review"},
 			want:   []string{"ready-to-code", "ready-for-review"},
 		},
+		{
+			name:   "canonical queues",
+			labels: []string{"fs:code:ready", "fs:triage:ready", "fs:review:ready"},
+			want:   []string{"fs:code:ready", "fs:review:ready"},
+		},
+		{
+			name:   "mixed aliases preserve occurrence names",
+			labels: []string{"fs:code:ready", "ready-to-code", "fs:review:ready", "ready-for-review"},
+			want:   []string{"fs:code:ready", "ready-to-code", "fs:review:ready", "ready-for-review"},
+		},
+		{
+			name:   "no new triage route or case normalization",
+			labels: []string{"ready-for-triage", "fs:triage:ready", "FS:CODE:READY", "fs:review:ready/extra"},
+			want:   nil,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

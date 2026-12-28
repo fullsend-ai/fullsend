@@ -486,10 +486,9 @@ func TestRateLimitedUnlessCancelled(t *testing.T) {
 	assert.False(t, rateLimited, "429 with a cancelled context is not a rate limit")
 }
 
-// seedSharedLock lays out a shared lock the way the behaviour install
-// driver's bridge (pkg/behaviourtest/drivers/install/orglock.go, #8620)
-// writes it: README.md holds a generation UUID, and the shared-mode flag
-// and holder state live in separate files.
+// seedSharedLock lays out a shared lock the way the former behaviour
+// install driver bridge (#8620) wrote it: README.md holds a generation
+// UUID, and the shared-mode flag and holder state live in separate files.
 func seedSharedLock(t *testing.T, fake *forge.FakeClient, org, generation string) {
 	t.Helper()
 	ctx := context.Background()

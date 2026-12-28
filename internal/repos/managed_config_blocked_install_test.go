@@ -30,7 +30,7 @@ func assertNoForgeWrites(t *testing.T, fc *forge.FakeClient) {
 	assert.Empty(t, fc.ForceCommittedFiles, "no forced commits")
 	assert.Empty(t, fc.CreatedBranches, "no branches")
 	assert.Empty(t, fc.CreatedProposals, "no PR/MR")
-	assert.Empty(t, fc.CreatedSecrets, "no secret writes")
+	assert.Zero(t, len(fc.CreatedSecrets), "no secret writes")
 	assert.Empty(t, fc.DeletedSecrets, "no secret deletions")
 	assert.Empty(t, fc.Variables, "no variable writes")
 	assert.Empty(t, fc.UpdatedVariables, "no variable updates")
@@ -395,7 +395,7 @@ func TestStatus_MarkerlessOverlayErrorsAndGuidance(t *testing.T) {
 		m := newConvergeManifest("acme/api")
 		m.Defaults.ConfigBase = ConfigBase{Source: presetPath}
 		fc := newFakeClientForBatch("acme/api")
-		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: false\n")
+		fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 		fc.FileContents["acme/api/"+preset.BasePath] = []byte(wideningPreset)
 		result, err := Status(ctx, m, newTestClientFactory(fc), 1, []string{"acme/api"})
 		require.NoError(t, err)
@@ -410,18 +410,19 @@ func TestStatus_MarkerlessOverlayErrorsAndGuidance(t *testing.T) {
 		require.NotEmpty(t, detail, "drifts: %+v", r.Drifts)
 		assert.Contains(t, detail, "file settings difference")
 		assert.Contains(t, detail, "effective layered configuration change")
-		// keep_history is dropped by adoption, so the layered default returns.
-		assert.Contains(t, detail, "- keep_history: false")
-		assert.Contains(t, detail, "+ keep_history: true")
+		// The overlay's kill_switch is dropped by adoption, so the
+		// layered default returns.
+		assert.Contains(t, detail, "- kill_switch: true")
+		assert.Contains(t, detail, "+ kill_switch: false")
 	})
 }
 
 func TestPreflightManagedConfig_AdoptionGuidanceUsesDeclaredPreset(t *testing.T) {
-	presetPath := writePresetFile(t, "version: \"1\"\nkeep_history: false\n")
+	presetPath := writePresetFile(t, "version: \"1\"\nkill_switch: false\n")
 	m := newConvergeManifest("acme/api")
 	m.Defaults.ConfigBase = ConfigBase{Source: presetPath}
 	fc := newFakeClientForBatch("acme/api")
-	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
+	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 
 	adoption, err := PreflightManagedConfig(context.Background(), m, newTestClientFactory(fc), nil)
 	require.NoError(t, err)
@@ -429,9 +430,9 @@ func TestPreflightManagedConfig_AdoptionGuidanceUsesDeclaredPreset(t *testing.T)
 	msg := adoption[0].Guidance
 	assert.Contains(t, msg, "effective layered configuration change")
 	// The preset the install would add changes the effective value once the
-	// overlay stops declaring keep_history.
-	assert.Contains(t, msg, "- keep_history: true")
-	assert.Contains(t, msg, "+ keep_history: false")
+	// overlay stops declaring kill_switch.
+	assert.Contains(t, msg, "- kill_switch: true")
+	assert.Contains(t, msg, "+ kill_switch: false")
 }
 
 func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
@@ -440,7 +441,7 @@ func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
 	currentBase := []byte("version: \"1\"\nruntime: pi\n")
 	proposedBase := []byte("version: \"1\"\nruntime: claude\n")
 
-	got := adoptionProposal(adoptionCfg(), []byte("keep_history: true\n"), desired, currentBase, proposedBase)
+	got := adoptionProposal(adoptionCfg(), []byte("kill_switch: true\n"), desired, currentBase, proposedBase)
 	assert.Contains(t, got, "effective layered configuration change")
 	assert.Contains(t, got, "- runtime: pi")
 	assert.Contains(t, got, "+ runtime: claude")
@@ -454,7 +455,7 @@ func TestAdoptionProposal_EffectiveChangeLayersBases(t *testing.T) {
 
 	// An unparseable layer reports the comparison as unavailable instead of
 	// dropping the section.
-	bad := adoptionProposal(adoptionCfg(), []byte("keep_history: true\n"), desired, []byte(": bad ["), nil)
+	bad := adoptionProposal(adoptionCfg(), []byte("kill_switch: true\n"), desired, []byte(": bad ["), nil)
 	assert.Contains(t, bad, "effective layered configuration change")
 	assert.Contains(t, bad, "unavailable")
 
@@ -590,7 +591,7 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 		t.Run(forgeName+"/overlay relaxation on an installed repo", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, true, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte(managedConfigMarker + "kill_switch: true\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "acme/api")
 			assert.Contains(t, err.Error(), "kill_switch")
@@ -599,18 +600,18 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 		t.Run(forgeName+"/base relaxation on an installed repo", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, true, presetPath)
 			fc.FileContents["acme/api/"+preset.OverlayPath] = mustDesiredManaged(t, cfg.Manifest, "acme", "api")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "tracker.github.allowed_targets")
 		})
 		t.Run(forgeName+"/pristine first install passes", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, false, presetPath)
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc)))
 		})
 		t.Run(forgeName+"/pending install with a relaxing overlay is rejected", func(t *testing.T) {
 			fc, cfg := blockedInstallFixture(t, forgeName, false, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte(managedConfigMarker + "kill_switch: true\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "kill_switch")
 		})
@@ -619,17 +620,17 @@ func TestPreflightProposedManagedSafety(t *testing.T) {
 			// reports it on its own (#8511).
 			fc, cfg := blockedInstallFixture(t, forgeName, true, "")
 			fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: false\n# hand-authored\n")
-			err := PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil)
+			err := PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "adoption required")
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, []string{"acme/api"}))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest, ExcludeRepos: []string{"acme/api"}}, newTestClientFactory(fc)))
 			assertNoForgeWrites(t, fc)
 		})
 		t.Run(forgeName+"/unloadable preset is left to convergence", func(t *testing.T) {
 			// A preset load failure fails only that repository; convergence
 			// reloads it before any write and reports it there (#8516).
 			fc, cfg := blockedInstallFixture(t, forgeName, true, presetPath+".missing")
-			require.NoError(t, PreflightProposedManagedSafety(context.Background(), cfg.Manifest, newTestClientFactory(fc), nil, nil))
+			require.NoError(t, PreflightProposedManagedSafety(context.Background(), ManagedConfigWritebackConfig{Manifest: cfg.Manifest}, newTestClientFactory(fc)))
 			assertNoForgeWrites(t, fc)
 		})
 	}

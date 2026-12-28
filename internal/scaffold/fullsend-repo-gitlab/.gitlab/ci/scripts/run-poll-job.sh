@@ -71,6 +71,13 @@ FULLSEND_JOB_KIND=poller
 # pin-ci-job-identity.sh.
 fullsend_resolve_gitlab_analyst_user_id
 
+# Export the registered Coder's numeric user ID the same way (#7421):
+# `fullsend poll` classifies an MR author as the coder identity — the one
+# author exempt from the fullsend-fix opt-in gate on bot-triggered
+# changes-requested markers — from this ID. See
+# fullsend_resolve_gitlab_coder_user_id in pin-ci-job-identity.sh.
+fullsend_resolve_gitlab_coder_user_id
+
 # Blank sibling role secrets for the rest of the poller job's
 # lifetime. GitLab injects every registered role secret
 # (FULLSEND_GITLAB_ANALYST_TOKEN, FULLSEND_GITLAB_CODER_TOKEN, any
@@ -152,6 +159,10 @@ if [ "${FULLSEND_POLL_MODE:-events}" = "jira" ]; then
   # tracker.jira in .fullsend/config.yaml; the credentials from
   # FULLSEND_JIRA_TOKEN and the optional FULLSEND_JIRA_EMAIL, or from a
   # service account's FULLSEND_JIRA_CLIENT_ID and FULLSEND_JIRA_CLIENT_SECRET.
+  # Built-in agent lookup also inherits the operator's GITHUB_TOKEN CI/CD
+  # variable, as install-fullsend-cli.sh does. The CLI prefers GH_TOKEN when
+  # both are set; without either or gh auth, it uses anonymous GitHub access.
+  # GitLab job/role tokens are separate and cannot authenticate this lookup.
   fullsend poll \
     --input-driver jira-poll \
     --target-forge gitlab \

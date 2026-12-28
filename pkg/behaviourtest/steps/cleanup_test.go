@@ -47,7 +47,7 @@ func TestCleanupScenario_ClosesForkPR(t *testing.T) {
 		ForkPRNumber: 42,
 		SCM:          scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, scmDriver.closedIssues, 1)
 	assert.Equal(t, "org", scmDriver.closedIssues[0].owner)
 	assert.Equal(t, "repo", scmDriver.closedIssues[0].repo)
@@ -64,7 +64,7 @@ func TestCleanupScenario_ClosesAgentFiledIssues(t *testing.T) {
 		CreatedIssueNumbers: []int{13, 14},
 		SCM:                 scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	var closed []int
 	for _, rec := range scmDriver.closedIssues {
 		closed = append(closed, rec.number)
@@ -86,7 +86,7 @@ func TestCleanupScenario_RestoresGatewayConfig(t *testing.T) {
 		GatewayConfigOriginal:   original,
 	}
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, scmDriver.commits, 1)
 	assert.Equal(t, "org", scmDriver.commits[0].owner)
 	assert.Equal(t, "repo", scmDriver.commits[0].repo)
@@ -111,7 +111,7 @@ func TestCleanupScenario_GatewayRestoreFailureKeepsOriginal(t *testing.T) {
 		GatewayConfigOriginal:   []byte("runtime: dummy\n"),
 	}
 
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, w.GatewayConfigOverridden, "a failed restore keeps the original for a retry")
 	assert.Equal(t, []byte("runtime: dummy\n"), w.GatewayConfigOriginal)
 	require.NotEmpty(t, logs)
@@ -122,7 +122,7 @@ func TestCleanupScenario_NoGatewayRestoreWithoutBlock(t *testing.T) {
 	t.Parallel()
 
 	scmDriver := &fakeCleanupSCM{}
-	CleanupScenario(&world.World{Org: "org", RepoName: "repo", SCM: scmDriver})
+	CleanupScenario(context.Background(), &world.World{Org: "org", RepoName: "repo", SCM: scmDriver})
 	assert.False(t, scmDriver.commitFileCalled)
 }
 
@@ -138,7 +138,7 @@ func TestCleanupScenario_ClosesForkPR_Error(t *testing.T) {
 		SCM:          scmDriver,
 		Logf:         func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "close fork PR #42")
 }
@@ -152,7 +152,7 @@ func TestCleanupScenario_SkipsForkCleanupWhenNotSet(t *testing.T) {
 		RepoName:  "repo",
 		SCM:       scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.Empty(t, scmDriver.closedIssues)
 }
 
@@ -169,7 +169,7 @@ func TestCleanupScenario_DeletesForkBranch(t *testing.T) {
 		ForkPRBranch: "test-branch",
 		SCM:          scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scmDriver.closedIssues, 1)
 	assert.Equal(t, 10, scmDriver.closedIssues[0].number)
@@ -194,7 +194,7 @@ func TestCleanupScenario_DeleteBranchNotFound_SilentlyIgnored(t *testing.T) {
 		SCM:          scmDriver,
 		Logf:         func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	// 404/ErrNotFound is silently ignored — no log output for branch deletion.
 	for _, msg := range logged {
@@ -216,7 +216,7 @@ func TestCleanupScenario_DeleteBranchError_Logged(t *testing.T) {
 		SCM:          scmDriver,
 		Logf:         func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "delete fork branch bad-branch")
@@ -234,7 +234,7 @@ func TestCleanupScenario_DeletesForkRepo(t *testing.T) {
 		ForkRepo:  "repo-fork",
 		SCM:       scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scmDriver.deletedRepos, 1)
 	assert.Equal(t, "org", scmDriver.deletedRepos[0].owner)
@@ -254,7 +254,7 @@ func TestCleanupScenario_DeleteForkRepoNotFound_SilentlyIgnored(t *testing.T) {
 		SCM:       scmDriver,
 		Logf:      func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	for _, msg := range logged {
 		assert.NotContains(t, msg, "fork repo", "ErrNotFound should be silently ignored")
@@ -274,7 +274,7 @@ func TestCleanupScenario_DeleteForkRepoError_Logged(t *testing.T) {
 		SCM:       scmDriver,
 		Logf:      func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "delete fork repo org/repo-fork")
@@ -292,7 +292,7 @@ func TestCleanupScenario_SkipsForkRepoDelete_WhenForkRepoEqualsRepoName(t *testi
 		ForkRepo:  "repo", // same as RepoName — must not be deleted
 		SCM:       scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scmDriver.deletedRepos, "repo deletion should be skipped when ForkRepo == RepoName")
 }
@@ -312,7 +312,7 @@ func TestCleanupScenario_ActorOwnedForkDeletedThroughForkSCM(t *testing.T) {
 		SCM:          e2eSCM,
 		ForkSCM:      outsiderSCM,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	// The fork PR lives on the base repo, so the e2e identity closes it.
 	require.Len(t, e2eSCM.closedIssues, 1)
@@ -359,7 +359,7 @@ func TestCleanupScenario_SkipsForkRepoDelete_WhenFieldsMissing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			scm := tt.world.SCM.(*fakeCleanupSCM)
-			CleanupScenario(tt.world)
+			CleanupScenario(context.Background(), tt.world)
 			assert.Empty(t, scm.deletedRepos, "repo deletion should be skipped when fields are missing")
 		})
 	}
@@ -407,7 +407,7 @@ func TestCleanupScenario_SkipsBranchDelete_WhenFieldsMissing(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			scm := tt.world.SCM.(*fakeCleanupSCM)
-			CleanupScenario(tt.world)
+			CleanupScenario(context.Background(), tt.world)
 			assert.Empty(t, scm.deletedBranches, "branch deletion should be skipped when fields are missing")
 		})
 	}
@@ -426,7 +426,7 @@ func TestCleanupScenario_DeletesHostingRepo(t *testing.T) {
 		URLHarnessRepoName:  "test-repo-07-url-harness-host",
 		SCM:                 scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	require.Len(t, scmDriver.deletedRepos, 1)
 	assert.Equal(t, "org", scmDriver.deletedRepos[0].owner)
@@ -444,7 +444,7 @@ func TestCleanupScenario_SkipsHostingRepoDelete_WhenEqualsRepoName(t *testing.T)
 		URLHarnessRepoName:  "repo", // same as RepoName — must not be deleted
 		SCM:                 scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	assert.Empty(t, scmDriver.deletedRepos, "repo deletion should be skipped when URLHarnessRepoName == RepoName")
 }
@@ -479,7 +479,7 @@ func TestCleanupScenario_SkipsHostingRepoDelete_WhenFieldsMissing(t *testing.T) 
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			scm := tt.world.SCM.(*fakeCleanupSCM)
-			CleanupScenario(tt.world)
+			CleanupScenario(context.Background(), tt.world)
 			assert.Empty(t, scm.deletedRepos, "repo deletion should be skipped when hosting repo fields are missing")
 		})
 	}
@@ -498,7 +498,7 @@ func TestCleanupScenario_DeleteHostingRepoNotFound_SilentlyIgnored(t *testing.T)
 		SCM:                 scmDriver,
 		Logf:                func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	for _, msg := range logged {
 		assert.NotContains(t, msg, "harness-hosting repo", "ErrNotFound should be silently ignored")
@@ -518,7 +518,7 @@ func TestCleanupScenario_DeleteHostingRepoError_Logged(t *testing.T) {
 		SCM:                 scmDriver,
 		Logf:                func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	// The shared deleteRepoErr causes log messages for both hosting repo
 	// (no fork fields set, so only hosting repo cleanup fires).
@@ -724,7 +724,7 @@ func TestCleanupScenario_ClosesIssue(t *testing.T) {
 		IssueNumber: 10,
 		SCM:         scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, scmDriver.closedIssues, 1)
 	assert.Equal(t, "org", scmDriver.closedIssues[0].owner)
 	assert.Equal(t, "repo", scmDriver.closedIssues[0].repo)
@@ -743,7 +743,7 @@ func TestCleanupScenario_ClosesIssue_Error(t *testing.T) {
 		SCM:         scmDriver,
 		Logf:        func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "close issue #7")
 }
@@ -761,7 +761,7 @@ func TestCleanupScenario_RemovesArtifactDir(t *testing.T) {
 		ArtifactDir: dir,
 		SCM:         scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	// Verify the directory no longer exists.
 	assert.NoDirExists(t, dir)
 }
@@ -779,7 +779,7 @@ func TestCleanupScenario_ClearsDummyOps(t *testing.T) {
 		DummyOps:  []runtime.BehaviourOperation{{Op: "echo", Args: "hello"}},
 		SCM:       scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, scmDriver.commitFileCalled, "should commit empty ops to clear dummy script")
 }
 
@@ -796,7 +796,7 @@ func TestCleanupScenario_ClearsDummyOps_Error(t *testing.T) {
 		SCM:       scmDriver,
 		Logf:      func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "clear dummy script")
 }
@@ -816,7 +816,7 @@ func TestCleanupScenario_ClearsDummyOps_EmptyIdentity(t *testing.T) {
 		SCM:      scmDriver,
 		Logf:     func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.False(t, scmDriver.commitFileCalled, "should not call CommitFile with empty Org")
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "no repo configured")
@@ -837,7 +837,7 @@ func TestCleanupScenario_DeactivatesKillSwitch(t *testing.T) {
 		KillSwitchActivated: true,
 		SCM:                 scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, scmDriver.commitFileCalled, "should commit config to deactivate kill switch")
 }
 
@@ -851,7 +851,7 @@ func TestCleanupScenario_SkipsKillSwitchWhenNotActivated(t *testing.T) {
 		KillSwitchActivated: false,
 		SCM:                 scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.False(t, scmDriver.commitFileCalled, "should not commit when kill switch was not activated")
 }
 
@@ -871,7 +871,7 @@ func TestCleanupScenario_DeactivateKillSwitch_Error(t *testing.T) {
 		SCM:                 scmDriver,
 		Logf:                func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "deactivate kill switch")
 }
@@ -889,7 +889,7 @@ func TestCleanupScenario_DeactivatesKillSwitchBase(t *testing.T) {
 		KillSwitchBaseActivated: true,
 		SCM:                     scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, scmDriver.commitFileCalled, "should commit config.base.yaml to deactivate kill switch")
 }
 
@@ -903,7 +903,7 @@ func TestCleanupScenario_SkipsKillSwitchBaseWhenNotActivated(t *testing.T) {
 		KillSwitchBaseActivated: false,
 		SCM:                     scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.False(t, scmDriver.commitFileCalled, "should not commit when config.base.yaml kill switch was not activated")
 }
 
@@ -923,7 +923,7 @@ func TestCleanupScenario_DeactivateKillSwitchBase_Error(t *testing.T) {
 		SCM:                     scmDriver,
 		Logf:                    func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "deactivate kill switch in config.base.yaml")
 }
@@ -944,7 +944,7 @@ func TestCleanupScenario_RestoresAllowedResources(t *testing.T) {
 		AllowedResourcesOriginal:   []string{"https://raw.githubusercontent.com/fullsend-ai/fullsend/"},
 		SCM:                        scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, scmDriver.commitFileCalled, "should commit config to restore allowed_remote_resources")
 }
 
@@ -958,7 +958,7 @@ func TestCleanupScenario_SkipsAllowedResourcesWhenNotOverridden(t *testing.T) {
 		AllowedResourcesOverridden: false,
 		SCM:                        scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.False(t, scmDriver.commitFileCalled, "should not commit when allowed resources were not overridden")
 }
 
@@ -979,7 +979,7 @@ func TestCleanupScenario_RestoreAllowedResources_Error(t *testing.T) {
 		SCM:                        scmDriver,
 		Logf:                       func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "restore allowed_remote_resources")
 }
@@ -1000,7 +1000,7 @@ func TestCleanupScenario_RestoresAgents(t *testing.T) {
 		AgentsOriginal:   nil, // restore to empty (install-time default)
 		SCM:              scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.True(t, scmDriver.commitFileCalled, "should commit config to restore agents")
 }
 
@@ -1014,7 +1014,7 @@ func TestCleanupScenario_SkipsAgentsWhenNotOverridden(t *testing.T) {
 		AgentsOverridden: false,
 		SCM:              scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.False(t, scmDriver.commitFileCalled, "should not commit when agents were not overridden")
 }
 
@@ -1035,7 +1035,7 @@ func TestCleanupScenario_RestoreAgents_Error(t *testing.T) {
 		SCM:              scmDriver,
 		Logf:             func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	require.Len(t, logged, 1)
 	assert.Contains(t, logged[0], "restore agents")
 }
@@ -1057,7 +1057,7 @@ func TestCleanupScenario_BranchScenarioSweep(t *testing.T) {
 			70, // decoy PR tracked at Given time
 		},
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	var closed []int
 	for _, rec := range scmDriver.closedIssues {
@@ -1090,7 +1090,7 @@ func TestCleanupScenario_BranchScenarioSweep_DedupesAlreadyTrackedPR(t *testing.
 		CreatedBranches:  []string{"agent/7-impl"},
 		CreatedPRNumbers: []int{71},
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	closedCount := 0
 	for _, rec := range scmDriver.closedIssues {
@@ -1124,7 +1124,7 @@ func TestCleanupScenario_BranchScenarioSweep_RunsWithoutBranchSteps(t *testing.T
 		IssueNumber: 7,
 		SCM:         scmDriver,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 
 	var closed []int
 	for _, rec := range scmDriver.closedIssues {
@@ -1218,7 +1218,7 @@ func TestCleanupScenario_RetriesTransientCloseIssue(t *testing.T) {
 		IssueNumber: 42,
 		SCM:         scm,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.Equal(t, 2, calls, "should have retried on transient error")
 }
 
@@ -1243,7 +1243,7 @@ func TestCleanupScenario_RetriesTransientCommitFile(t *testing.T) {
 		DummyOps:  []runtime.BehaviourOperation{{Op: "echo", Args: "hello"}},
 		SCM:       scm,
 	}
-	CleanupScenario(w)
+	CleanupScenario(context.Background(), w)
 	assert.Equal(t, 2, calls, "should have retried commit on transient error")
 }
 

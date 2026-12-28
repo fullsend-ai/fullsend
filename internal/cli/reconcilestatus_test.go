@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
@@ -837,10 +836,8 @@ func TestNewReconcileStatusCmd_Jira(t *testing.T) {
 		return nil
 	}
 	var gotBaseURL string
-	reconcileNewJiraTrackerClient = func(tracking *config.TrackingConfig) (tracker.Client, error) {
-		if tracking != nil && tracking.Jira != nil {
-			gotBaseURL = tracking.Jira.BaseURL
-		}
+	reconcileNewJiraTrackerClient = func(jc jiraConn) (tracker.Client, error) {
+		gotBaseURL = jc.conn.BaseURL
 		return tracker.NewForgeClient(gh.New("fake")), nil // stub; type doesn't matter for this test
 	}
 	t.Cleanup(func() {
@@ -932,7 +929,7 @@ func TestNewReconcileStatusCmd_Jira_ViaGitHubEventPath(t *testing.T) {
 		gotNumber = number
 		return nil
 	}
-	reconcileNewJiraTrackerClient = func(*config.TrackingConfig) (tracker.Client, error) {
+	reconcileNewJiraTrackerClient = func(jiraConn) (tracker.Client, error) {
 		return tracker.NewForgeClient(gh.New("fake")), nil
 	}
 	t.Cleanup(func() {

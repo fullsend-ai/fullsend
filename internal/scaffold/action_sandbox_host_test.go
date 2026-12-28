@@ -124,14 +124,125 @@ func TestActionLocalSandboxHostStepsAreGated(t *testing.T) {
 	assert.NotContains(t, run.If, "sandbox-host", "Run fullsend must run whichever sandbox host the runner uses")
 }
 
+// fakeInterpreter describes one python3 a fake "Install validation
+// dependencies" run sees.
+type fakeInterpreter struct {
+	// systemVersion is the jsonschema version in the interpreter's own
+	// site-packages (seen by python3 and python3 -I); empty means not
+	// installed there.
+	systemVersion string
+	// userVersion is the jsonschema version in the user site (seen by a
+	// plain python3 only, as python3 -I ignores the user site); empty means
+	// not installed there.
+	userVersion string
+	// writable makes the interpreter's site-packages writable by a non-root
+	// user, as with actions/setup-python or a venv. Root can always write it.
+	writable bool
+	// externallyManaged makes pip refuse an install without
+	// --break-system-packages; pipBroken makes every pip install fail.
+	externallyManaged, pipBroken bool
+	// distroInstalled makes pip fail to replace the installed jsonschema
+	// unless --ignore-installed is given, like Ubuntu's python3-jsonschema,
+	// which has no RECORD file.
+	distroInstalled bool
+	// noPip makes `import pip` fail, as for a distro python3 without
+	// python3-pip.
+	noPip bool
+	// siteMissing makes the site-packages writability probe fail even for
+	// root, as for a directory pip has not created yet; pip itself can still
+	// install there as root.
+	siteMissing bool
+}
+
+// validationDepsEnv describes the runner a fake "Install validation
+// dependencies" run sees.
+type validationDepsEnv struct {
+	// pathPython is the python3 first on PATH.
+	pathPython fakeInterpreter
+	// systemPython, when set, is a separate system interpreter the step's
+	// system_pythons list points at (as /usr/bin/python3 is next to an
+	// actions/setup-python toolcache Python). When nil the list is empty.
+	systemPython *fakeInterpreter
+	// systemIsPathPython lists the PATH python3 itself in system_pythons, as
+	// when the PATH python3 is /usr/bin/python3.
+	systemIsPathPython bool
+	// systemLinksToPath makes the system interpreter's binary a symlink to
+	// the PATH python3 while each keeps its own site-packages, as a venv's
+	// python3 links to /usr/bin/python3. Needs systemPython.
+	systemLinksToPath bool
+	// nonRoot runs the step as a non-root user; hasSudo gives that user
+	// passwordless sudo.
+	nonRoot, hasSudo bool
+}
+
+// fakePythonScript is a python3 stand-in. It runs `-c` probes with the real
+// interpreter against stub jsonschema distributions: `-I -c` sees only its
+// own site-packages, a plain `-c` sees the user site first. It answers the
+// site-packages writability probe from @WRITABLE@ (or sudo), the
+// site-packages path probe with its own site and the pip probe from @NO_PIP@.
+// A successful fake pip install writes jsonschema 4.26.0 into its own
+// site-packages; when that is not writable it fails with a permission error,
+// like pip with PIP_USER=0. Each pip call is logged as "[sudo ]@NAME@ args". When run through a link in
+// @DELEGATE_DIR@ it acts as the interpreter in @DELEGATE_SCRIPT@ instead.
+const fakePythonScript = `#!/bin/sh
+case "$0" in
+  "@DELEGATE_DIR@"/*) exec /bin/sh "@DELEGATE_SCRIPT@" "$@" ;;
+esac
+install_into() {
+  rm -rf "$1"/jsonschema "$1"/jsonschema-*.dist-info
+  mkdir -p "$1/jsonschema" "$1/jsonschema-4.26.0.dist-info"
+  echo "Draft202012Validator = object" > "$1/jsonschema/__init__.py"
+  printf 'Metadata-Version: 2.1\nName: jsonschema\nVersion: 4.26.0\n' > "$1/jsonschema-4.26.0.dist-info/METADATA"
+}
+writable=@WRITABLE@
+[ "$FAKE_VIA_SUDO" = "1" ] && writable=1
+args="$*"
+[ "$1" = "-I" ] && [ "$2" = "-m" ] && shift
+if [ "$1" = "-I" ] && [ "$2" = "-c" ]; then
+  case "$3" in
+    "import pip") [ "@NO_PIP@" != "1" ]; exit $? ;;
+    *os.access*) [ "$writable" = "1" ]; exit $? ;;
+    *purelib*) echo "@SYSTEM_SITE@"; exit 0 ;;
+  esac
+  shift
+  PYTHONPATH="@SYSTEM_SITE@" exec "$FAKE_REAL_PYTHON" "$@"
+fi
+if [ "$1" = "-c" ]; then
+  PYTHONPATH="@USER_SITE@:@SYSTEM_SITE@" exec "$FAKE_REAL_PYTHON" "$@"
+fi
+if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+  if [ "$FAKE_VIA_SUDO" = "1" ]; then echo "sudo @NAME@ $args" >> "$FAKE_PIP_LOG"; else echo "@NAME@ $args" >> "$FAKE_PIP_LOG"; fi
+  [ "@PIP_BROKEN@" = "1" ] && exit 1
+  if [ "@EXTERNALLY_MANAGED@" = "1" ]; then
+    case "$*" in
+      *--break-system-packages*) ;;
+      *) echo "error: externally-managed-environment" >&2; exit 1 ;;
+    esac
+  fi
+  if [ "@DISTRO@" = "1" ]; then
+    case "$*" in
+      *--ignore-installed*) ;;
+      *) echo "ERROR: Cannot uninstall jsonschema 4.10.3, RECORD file not found." >&2; exit 1 ;;
+    esac
+  fi
+  if [ "$writable" != "1" ] && [ "@PIP_CAN_WRITE@" != "1" ]; then
+    echo "ERROR: Could not install packages due to an OSError: [Errno 13] Permission denied" >&2
+    exit 1
+  fi
+  install_into "@SYSTEM_SITE@"
+  exit 0
+fi
+exit 2
+`
+
 // runInstallValidationDeps runs the "Install validation dependencies" step
-// script with a fake python3 on PATH. The fake runs `-c` probes with the real
-// interpreter against a stub jsonschema distribution of version installed (an
-// empty installed makes the import fail), refuses `-m pip install`
-// without --break-system-packages when externallyManaged is true, and fails
-// every pip install when pipBroken is true. It returns the pip invocations and
-// the script's error.
-func runInstallValidationDeps(t *testing.T, script, installed string, externallyManaged, pipBroken bool) ([]string, error) {
+// script with fake python3, id and sudo commands on PATH, and with the
+// step's system_pythons list pointed at the fake system interpreter (or
+// emptied). The fake sudo resets the environment and PATH like real sudo, so
+// only an absolute interpreter path reaches a fake python3. It returns the
+// pip invocations, each "[sudo ]<interpreter> args" with interpreter "path"
+// or "system", the script's output and its error.
+func runInstallValidationDeps(t *testing.T, script string, env validationDepsEnv) ([]string, string, error) {
 	t.Helper()
 	bash, err := exec.LookPath("bash")
 	require.NoError(t, err)
@@ -139,49 +250,8 @@ func runInstallValidationDeps(t *testing.T, script, installed string, externally
 	require.NoError(t, err)
 
 	dir := t.TempDir()
-	binDir := filepath.Join(dir, "bin")
-	require.NoError(t, os.Mkdir(binDir, 0o700))
 	logPath := filepath.Join(dir, "pip.log")
 	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
-
-	sitePath := filepath.Join(dir, "site")
-	require.NoError(t, os.Mkdir(sitePath, 0o700))
-	// The stub package shadows any jsonschema on the host interpreter: it
-	// imports when a version is given and raises ImportError otherwise.
-	pkgDir := filepath.Join(sitePath, "jsonschema")
-	require.NoError(t, os.Mkdir(pkgDir, 0o700))
-	initSrc := ""
-	if installed == "" {
-		initSrc = "raise ImportError('jsonschema is not installed')\n"
-	}
-	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "__init__.py"), []byte(initSrc), 0o600))
-	if installed != "" {
-		distDir := filepath.Join(sitePath, "jsonschema-"+installed+".dist-info")
-		require.NoError(t, os.Mkdir(distDir, 0o700))
-		meta := "Metadata-Version: 2.1\nName: jsonschema\nVersion: " + installed + "\n"
-		require.NoError(t, os.WriteFile(filepath.Join(distDir, "METADATA"), []byte(meta), 0o600))
-	}
-
-	fake := `#!/bin/sh
-if [ "$1" = "-c" ]; then
-  PYTHONPATH="$FAKE_SITE" exec "$FAKE_REAL_PYTHON" "$@"
-fi
-if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
-  echo "$*" >> "$FAKE_PIP_LOG"
-  [ "$FAKE_PIP_BROKEN" = "1" ] && exit 1
-  if [ "$FAKE_EXTERNALLY_MANAGED" = "1" ]; then
-    case "$*" in
-      *--break-system-packages*) exit 0 ;;
-      *) echo "error: externally-managed-environment" >&2; exit 1 ;;
-    esac
-  fi
-  exit 0
-fi
-exit 2
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "python3"), []byte(fake), 0o700))
-	scriptPath := filepath.Join(dir, "step.sh")
-	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
 
 	flag := func(b bool) string {
 		if b {
@@ -189,16 +259,114 @@ exit 2
 		}
 		return "0"
 	}
+	// writeSite holds a stub jsonschema package that shadows any jsonschema
+	// on the host interpreter: it imports, with Draft202012Validator, when a
+	// version is given and raises ImportError otherwise.
+	writeSite := func(site, version string) {
+		pkgDir := filepath.Join(site, "jsonschema")
+		require.NoError(t, os.MkdirAll(pkgDir, 0o700))
+		initSrc := "raise ImportError('jsonschema is not installed')\n"
+		if version != "" {
+			initSrc = "Draft202012Validator = object\n"
+			distDir := filepath.Join(site, "jsonschema-"+version+".dist-info")
+			require.NoError(t, os.Mkdir(distDir, 0o700))
+			meta := "Metadata-Version: 2.1\nName: jsonschema\nVersion: " + version + "\n"
+			require.NoError(t, os.WriteFile(filepath.Join(distDir, "METADATA"), []byte(meta), 0o600))
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "__init__.py"), []byte(initSrc), 0o600))
+	}
+	// renderInterpreter returns the source of a fake python3 named name.
+	renderInterpreter := func(name string, fi fakeInterpreter, delegateDir, delegateScript string) string {
+		systemSite := filepath.Join(dir, name+"-site")
+		userSite := filepath.Join(dir, name+"-user-site")
+		writeSite(systemSite, fi.systemVersion)
+		writeSite(userSite, fi.userVersion)
+		return strings.NewReplacer(
+			"@DELEGATE_DIR@", delegateDir,
+			"@DELEGATE_SCRIPT@", delegateScript,
+			"@NAME@", name,
+			"@SYSTEM_SITE@", systemSite,
+			"@USER_SITE@", userSite,
+			"@WRITABLE@", flag((!env.nonRoot && !fi.siteMissing) || fi.writable),
+			"@PIP_CAN_WRITE@", flag(!env.nonRoot || fi.writable),
+			"@PIP_BROKEN@", flag(fi.pipBroken),
+			"@EXTERNALLY_MANAGED@", flag(fi.externallyManaged),
+			"@DISTRO@", flag(fi.distroInstalled),
+			"@NO_PIP@", flag(fi.noPip),
+		).Replace(fakePythonScript)
+	}
+
+	binDir := filepath.Join(dir, "bin")
+	sysBinDir := filepath.Join(dir, "sysbin")
+	require.NoError(t, os.Mkdir(binDir, 0o700))
+	require.NoError(t, os.Mkdir(sysBinDir, 0o700))
+	pathPython := filepath.Join(binDir, "python3")
+	systemPython := filepath.Join(sysBinDir, "python3")
+	delegateDir, delegateScript := filepath.Join(dir, "no-delegate"), ""
+	if env.systemPython != nil && env.systemLinksToPath {
+		// The system binary is a symlink to the PATH one; the PATH fake hands
+		// calls made through the link to the system fake's script.
+		delegateDir, delegateScript = sysBinDir, filepath.Join(dir, "system-python.sh")
+		require.NoError(t, os.WriteFile(delegateScript, []byte(renderInterpreter("system", *env.systemPython, filepath.Join(dir, "no-delegate"), "")), 0o600))
+		require.NoError(t, os.Symlink(pathPython, systemPython))
+	} else if env.systemPython != nil {
+		require.NoError(t, os.WriteFile(systemPython, []byte(renderInterpreter("system", *env.systemPython, delegateDir, delegateScript)), 0o700))
+	}
+	require.NoError(t, os.WriteFile(pathPython, []byte(renderInterpreter("path", env.pathPython, delegateDir, delegateScript)), 0o700))
+	var systemPythons []string
+	if env.systemPython != nil {
+		systemPythons = append(systemPythons, systemPython)
+	}
+	if env.systemIsPathPython {
+		systemPythons = append(systemPythons, pathPython)
+	}
+
+	fakeID := `#!/bin/sh
+[ "$1" = "-u" ] && { echo "$FAKE_UID"; exit 0; }
+exit 2
+`
+	fakeSudo := `#!/bin/sh
+[ "$FAKE_HAS_SUDO" = "1" ] || exit 1
+[ "$1" = "-n" ] && shift
+[ "$1" = "true" ] && exit 0
+exec env -i PATH="$FAKE_TOOLS_DIR" FAKE_VIA_SUDO=1 FAKE_UID=0 \
+  FAKE_TOOLS_DIR="$FAKE_TOOLS_DIR" FAKE_PIP_LOG="$FAKE_PIP_LOG" \
+  FAKE_REAL_PYTHON="$FAKE_REAL_PYTHON" "$@"
+`
+	for name, src := range map[string]string{"id": fakeID, "sudo": fakeSudo} {
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, name), []byte(src), 0o700))
+	}
+	// toolsDir holds only the host tools the step and the fakes need, so no
+	// path in the test, including a sudo-reset PATH, reaches a real python3
+	// (which would run a real pip install on the host).
+	toolsDir := filepath.Join(dir, "tools")
+	require.NoError(t, os.Mkdir(toolsDir, 0o700))
+	for _, tool := range []string{"env", "rm", "mkdir"} {
+		hostTool, err := exec.LookPath(tool)
+		require.NoError(t, err)
+		require.NoError(t, os.Symlink(hostTool, filepath.Join(toolsDir, tool)))
+	}
+
+	const systemLine = "system_pythons=(/usr/local/bin/python3 /usr/bin/python3)"
+	require.Contains(t, script, systemLine, "the step must declare the system interpreters it prepares")
+	script = strings.Replace(script, systemLine, "system_pythons=("+strings.Join(systemPythons, " ")+")", 1)
+	scriptPath := filepath.Join(dir, "step.sh")
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o600))
+
+	uid := "0"
+	if env.nonRoot {
+		uid = "1001"
+	}
 	cmd := exec.Command(bash, scriptPath)
 	cmd.Env = []string{
-		"PATH=" + binDir,
+		"PATH=" + binDir + ":" + toolsDir,
+		"FAKE_TOOLS_DIR=" + toolsDir,
 		"FAKE_PIP_LOG=" + logPath,
-		"FAKE_SITE=" + sitePath,
 		"FAKE_REAL_PYTHON=" + realPython,
-		"FAKE_EXTERNALLY_MANAGED=" + flag(externallyManaged),
-		"FAKE_PIP_BROKEN=" + flag(pipBroken),
+		"FAKE_UID=" + uid,
+		"FAKE_HAS_SUDO=" + flag(env.hasSudo),
 	}
-	_, runErr := cmd.CombinedOutput()
+	out, runErr := cmd.CombinedOutput()
 
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)
@@ -208,7 +376,7 @@ exit 2
 			calls = append(calls, line)
 		}
 	}
-	return calls, runErr
+	return calls, string(out), runErr
 }
 
 func TestActionInstallValidationDependenciesStep(t *testing.T) {
@@ -216,36 +384,44 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	step, ok := steps["Install validation dependencies"]
 	require.True(t, ok, "action.yml must have an Install validation dependencies step")
 	require.NotEmpty(t, step.Run)
+	const finalError = "::error::jsonschema>=4.18.0 is not importable by an isolated python3"
+	allVia := func(t *testing.T, calls []string, prefix string) {
+		t.Helper()
+		for _, c := range calls {
+			assert.True(t, strings.HasPrefix(c, prefix), "want prefix %q: %q", prefix, c)
+		}
+	}
 
 	t.Run("already installed at the floor skips pip", func(t *testing.T) {
-		calls, err := runInstallValidationDeps(t, step.Run, "4.18.0", true, false)
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{systemVersion: "4.18.0", externallyManaged: true}})
 		require.NoError(t, err)
 		assert.Empty(t, calls)
 	})
 
 	t.Run("already installed above the floor skips pip", func(t *testing.T) {
-		calls, err := runInstallValidationDeps(t, step.Run, "4.26.0", true, false)
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{systemVersion: "4.26.0", externallyManaged: true}})
 		require.NoError(t, err)
 		assert.Empty(t, calls)
 	})
 
 	t.Run("importable but outdated package triggers install", func(t *testing.T) {
-		calls, err := runInstallValidationDeps(t, step.Run, "4.17.3", false, false)
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{systemVersion: "4.17.3"}})
 		require.NoError(t, err)
 		require.Len(t, calls, 1)
 		assert.Contains(t, calls[0], "jsonschema>=4.18.0")
 	})
 
 	t.Run("plain install succeeds without the override flag", func(t *testing.T) {
-		calls, err := runInstallValidationDeps(t, step.Run, "", false, false)
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{})
 		require.NoError(t, err)
 		require.Len(t, calls, 1)
 		assert.NotContains(t, calls[0], "--break-system-packages")
 		assert.Contains(t, calls[0], "jsonschema>=4.18.0")
+		assert.Contains(t, calls[0], "path -I -m pip install", "pip must run isolated")
 	})
 
 	t.Run("externally managed environment retries with the override flag", func(t *testing.T) {
-		calls, err := runInstallValidationDeps(t, step.Run, "", true, false)
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{externallyManaged: true}})
 		require.NoError(t, err)
 		require.Len(t, calls, 2)
 		assert.NotContains(t, calls[0], "--break-system-packages")
@@ -254,7 +430,167 @@ func TestActionInstallValidationDependenciesStep(t *testing.T) {
 	})
 
 	t.Run("a pip that always fails fails the step", func(t *testing.T) {
-		_, err := runInstallValidationDeps(t, step.Run, "", false, true)
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}})
 		require.Error(t, err)
+		require.Len(t, calls, 3, "every retry runs before the final check")
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("a failing sudo install still reaches the final check", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{pipBroken: true}, nonRoot: true, hasSudo: true})
+		require.Error(t, err)
+		require.Len(t, calls, 3)
+		allVia(t, calls, "sudo path ")
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("a user-site copy does not count as installed", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{userVersion: "4.26.0"}, nonRoot: true, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "sudo path ")
+	})
+
+	t.Run("non-root with passwordless sudo installs through sudo", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{externallyManaged: true}, nonRoot: true, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		allVia(t, calls, "sudo path ")
+		assert.Contains(t, calls[1], "--break-system-packages")
+	})
+
+	t.Run("root never goes through sudo", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{externallyManaged: true}, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		allVia(t, calls, "path ")
+	})
+
+	t.Run("root installs even when site-packages does not exist yet", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{siteMissing: true}})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "path ")
+	})
+
+	t.Run("a user-owned python installs without sudo", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{writable: true}, nonRoot: true, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "path ")
+	})
+
+	t.Run("a distro-installed jsonschema below the floor is installed alongside", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{systemVersion: "4.10.3", externallyManaged: true, distroInstalled: true}, nonRoot: true, hasSudo: true})
+		require.NoError(t, err)
+		require.Len(t, calls, 3)
+		allVia(t, calls, "sudo path ")
+		assert.Contains(t, calls[2], "--break-system-packages")
+		assert.Contains(t, calls[2], "--ignore-installed")
+		assert.NotContains(t, calls[1], "--ignore-installed")
+	})
+
+	t.Run("non-root without sudo or a writable site fails without trying pip", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{pathPython: fakeInterpreter{externallyManaged: true}, nonRoot: true})
+		require.Error(t, err)
+		assert.Empty(t, calls, "pip cannot install there, so it must not run")
+		assert.Contains(t, out, "passwordless sudo is not available")
+		assert.Contains(t, out, finalError)
+	})
+
+	t.Run("a different python3 on PATH also prepares the system interpreter", func(t *testing.T) {
+		// actions/setup-python on ubuntu-24.04-arm: a user-owned toolcache
+		// python3 first on PATH, and a system python3 with Ubuntu's
+		// python3-jsonschema 4.10.3.
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:   fakeInterpreter{writable: true},
+			systemPython: &fakeInterpreter{systemVersion: "4.10.3", externallyManaged: true, distroInstalled: true},
+			nonRoot:      true,
+			hasSudo:      true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 4)
+		assert.True(t, strings.HasPrefix(calls[0], "path "), "PATH python3 installs directly: %q", calls[0])
+		allVia(t, calls[1:], "sudo system ")
+		assert.Contains(t, calls[3], "--ignore-installed")
+	})
+
+	t.Run("a venv python3 linked to the system binary still prepares the system interpreter", func(t *testing.T) {
+		// A venv's python3 is a symlink to /usr/bin/python3, but each has its
+		// own site-packages, so the same binary must not count as done.
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:        fakeInterpreter{writable: true},
+			systemPython:      &fakeInterpreter{systemVersion: "4.10.3", externallyManaged: true, distroInstalled: true},
+			systemLinksToPath: true,
+			nonRoot:           true,
+			hasSudo:           true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 4)
+		assert.True(t, strings.HasPrefix(calls[0], "path "), "PATH python3 installs directly: %q", calls[0])
+		allVia(t, calls[1:], "sudo system ")
+	})
+
+	t.Run("a system interpreter that already imports jsonschema is left alone", func(t *testing.T) {
+		calls, _, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:   fakeInterpreter{writable: true},
+			systemPython: &fakeInterpreter{systemVersion: "4.19.2"},
+			nonRoot:      true,
+			hasSudo:      true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "path ")
+	})
+
+	t.Run("a failing system interpreter only warns", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:   fakeInterpreter{writable: true},
+			systemPython: &fakeInterpreter{pipBroken: true},
+			nonRoot:      true,
+			hasSudo:      true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 4)
+		assert.NotContains(t, out, "::error::")
+		assert.Contains(t, out, "::warning::jsonschema>=4.18.0 is not importable by ")
+	})
+
+	t.Run("a system interpreter without sudo access only warns, without trying pip", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:   fakeInterpreter{writable: true},
+			systemPython: &fakeInterpreter{},
+			nonRoot:      true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "path ")
+		assert.NotContains(t, out, "::error::")
+		assert.Contains(t, out, "::warning::jsonschema>=4.18.0 is not importable by ")
+	})
+
+	t.Run("a system interpreter without pip is skipped quietly", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:   fakeInterpreter{writable: true},
+			systemPython: &fakeInterpreter{noPip: true},
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		allVia(t, calls, "path ")
+		assert.NotContains(t, out, "::warning::")
+		assert.Contains(t, out, "has no pip; skipping it")
+	})
+
+	t.Run("the PATH python3 listed as a system interpreter is handled once", func(t *testing.T) {
+		calls, out, err := runInstallValidationDeps(t, step.Run, validationDepsEnv{
+			pathPython:         fakeInterpreter{externallyManaged: true},
+			systemIsPathPython: true,
+			nonRoot:            true,
+			hasSudo:            true,
+		})
+		require.NoError(t, err)
+		require.Len(t, calls, 2)
+		allVia(t, calls, "sudo path ")
+		assert.NotContains(t, out, "skipping install", "the PATH python3 must not be probed a second time")
 	})
 }

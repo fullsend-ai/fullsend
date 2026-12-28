@@ -108,7 +108,11 @@ type TokensEvent struct {
 
 func (TokensEvent) agentEvent() {}
 
-// ResultEvent is emitted once at stream end with final metrics.
+// ResultEvent carries a run's metrics. It is emitted once at stream end,
+// except on claude, which emits one per result in the stream: each holds the
+// totals so far, so the last one is final (its token counts are totals when
+// the result carries modelUsage; without it, on Claude Code 2.1.306, they are
+// the last segment's).
 type ResultEvent struct {
 	NumTurns                 int
 	TotalCostUSD             float64
@@ -124,6 +128,16 @@ type ResultEvent struct {
 	// Only the claude parser fills it (from the result's modelUsage); it is
 	// nil otherwise.
 	PerModelUsage map[string]ModelUsage
+	// CostReported is true when the runtime reported TotalCostUSD, so a 0
+	// there is a real cost rather than a missing one (#10006). Codex never
+	// reports a cost.
+	CostReported bool
+	// CostMissing is true when the cost was reported for some usage but not
+	// for other usage that used tokens, such as a pi or OpenCode message
+	// from a model with no price after a fallback. The cost is then partial:
+	// TotalCostUSD covers only the usage that was priced, plus on Claude its
+	// guess at the default model's rate for a model with no price (#10006).
+	CostMissing bool
 }
 
 func (ResultEvent) agentEvent() {}

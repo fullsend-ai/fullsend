@@ -252,6 +252,36 @@ func (pc *PollClient) ListMergeRequestDiffVersions(ctx context.Context, owner, r
 	return result, nil
 }
 
+// ListMergeRequestCommits returns every commit of the given merge request
+// in the order the merge request commits API returns them.
+func (pc *PollClient) ListMergeRequestCommits(ctx context.Context, owner, repo string, mrIID int) ([]poll.Commit, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.Commit
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/merge_requests/%d/commits?per_page=%d&page=%d",
+			proj, mrIID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list merge request commits page %d: %w", page, err)
+		}
+
+		var raw []poll.Commit
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode merge request commits page %d: %w", page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
+}
+
 // ListResourceLabelEvents returns all resource label events for the
 // given issue in ascending ID order.
 func (pc *PollClient) ListResourceLabelEvents(ctx context.Context, owner, repo string, issueIID int) ([]poll.ResourceLabelEvent, error) {
@@ -333,6 +363,56 @@ func (pc *PollClient) CreateNoteAwardEmoji(ctx context.Context, owner, repo stri
 	return nil
 }
 
+// CreateMergeRequestNote posts a note on a merge request, independent of
+// the client's WithNoteTarget configuration (the poller reads notes on
+// both issues and merge requests).
+func (pc *PollClient) CreateMergeRequestNote(ctx context.Context, owner, repo string, mrIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "merge_requests", mrIID, body); err != nil {
+		return fmt.Errorf("create note on merge request !%d: %w", mrIID, err)
+	}
+	return nil
+}
+
+// CreateIssueNote posts a note on an issue, independent of the client's
+// WithNoteTarget configuration.
+func (pc *PollClient) CreateIssueNote(ctx context.Context, owner, repo string, issueIID int, body string) error {
+	if _, err := pc.createNote(ctx, owner, repo, "issues", issueIID, body); err != nil {
+		return fmt.Errorf("create note on issue #%d: %w", issueIID, err)
+	}
+	return nil
+}
+
+// ListPipelineJobs returns every job of the given pipeline, with the raw
+// GitLab status, failure_reason and started_at the poller's agent-run
+// retry check reads. Results are paginated; all pages are fetched.
+func (pc *PollClient) ListPipelineJobs(ctx context.Context, owner, repo string, pipelineID int64) ([]poll.PipelineJob, error) {
+	proj := projectPath(owner, repo)
+	var result []poll.PipelineJob
+
+	for page := 1; page <= 100; page++ {
+		path := fmt.Sprintf("/projects/%s/pipelines/%d/jobs?per_page=%d&page=%d",
+			proj, pipelineID, pollPerPage, page)
+
+		resp, err := pc.get(ctx, path)
+		if err != nil {
+			return nil, fmt.Errorf("list pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		var raw []poll.PipelineJob
+		if err := decodeJSON(resp, &raw); err != nil {
+			return nil, fmt.Errorf("decode pipeline %d jobs page %d: %w", pipelineID, page, err)
+		}
+
+		result = append(result, raw...)
+
+		if len(raw) < pollPerPage {
+			break
+		}
+	}
+
+	return result, nil
+}
+
 // GetIssue returns a single issue by its project-scoped IID.
 // This method shadows LiveClient.GetIssue to return *poll.Issue
 // instead of *forge.Issue.
@@ -412,8 +492,8 @@ func (pc *PollClient) GetMergeRequest(ctx context.Context, owner, repo string, m
 // CreatePipelineWithInputs creates a new pipeline on the given ref using
 // typed GitLab CI/CD pipeline inputs instead of user-defined pipeline
 // variables. Returns the pipeline ID and web URL.
-func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
-	p, err := pc.LiveClient.CreatePipelineWithInputs(ctx, owner, repo, ref, inputs)
+func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+	p, err := pc.LiveClient.createPipelineWithInputs(ctx, deadline, owner, repo, ref, inputs)
 	if err != nil {
 		return 0, "", err
 	}
@@ -424,8 +504,8 @@ func (pc *PollClient) CreatePipelineWithInputs(ctx context.Context, owner, repo,
 // pipeline on ref, authenticated by jobToken (the running job's
 // CI_JOB_TOKEN) and parameterized by typed pipeline inputs. Returns the
 // pipeline ID and web URL.
-func (pc *PollClient) CreateChildPipelineWithInputs(ctx context.Context, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
-	p, err := pc.LiveClient.TriggerPipelineWithJobToken(ctx, owner, repo, ref, jobToken, inputs)
+func (pc *PollClient) CreateChildPipelineWithInputs(ctx context.Context, deadline time.Time, owner, repo, ref, jobToken string, inputs map[string]forge.PipelineInputValue) (int64, string, error) {
+	p, err := pc.LiveClient.TriggerPipelineWithJobToken(ctx, deadline, owner, repo, ref, jobToken, inputs)
 	if err != nil {
 		return 0, "", err
 	}

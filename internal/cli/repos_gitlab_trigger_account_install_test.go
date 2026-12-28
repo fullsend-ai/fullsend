@@ -57,7 +57,7 @@ func (triggerInstallBaseURLClient) BaseURL() string { return "https://gitlab.exa
 // has no GitLab post-install work (which needs the live client) and the install
 // reaches the role and trigger-account stages with local fakes.
 func seedPipelineSchedules(fc *forge.FakeClient) {
-	for i, spec := range repos.PipelineScheduleSpecs() {
+	for i, spec := range repos.PipelineScheduleSpecsFor("group", "project") {
 		fc.PipelineSchedules["group/project"] = append(fc.PipelineSchedules["group/project"], forge.PipelineSchedule{
 			ID: int64(i + 1), Description: spec.Description, Ref: "main", Cron: spec.Cron, Active: true,
 		})

@@ -205,17 +205,27 @@ func FilterAuthorizedHarnesses(harnesses []TriggeredHarness, event *normevent.Ev
 // FilterAuthorizedHarnessesWith is FilterAuthorizedHarnesses under the
 // policy in opts.
 func FilterAuthorizedHarnessesWith(harnesses []TriggeredHarness, event *normevent.Event, opts AuthOptions) []TriggeredHarness {
-	var out []TriggeredHarness
+	allowed, _ := PartitionAuthorizedHarnessesWith(harnesses, event, opts)
+	return allowed
+}
+
+// PartitionAuthorizedHarnessesWith splits harnesses, in order, into those
+// the event's actor may start under the policy in opts and those they may
+// not, so a caller that needs both sets decides each harness as
+// FilterAuthorizedHarnessesWith does.
+func PartitionAuthorizedHarnessesWith(harnesses []TriggeredHarness, event *normevent.Event, opts AuthOptions) (allowed, refused []TriggeredHarness) {
 	for _, m := range harnesses {
 		role := ""
 		if m.Harness != nil {
 			role = m.Harness.Role
 		}
 		if IsHarnessAuthorizedWith(event, role, opts) {
-			out = append(out, m)
+			allowed = append(allowed, m)
+		} else {
+			refused = append(refused, m)
 		}
 	}
-	return out
+	return allowed, refused
 }
 
 // IsRecognizedBot reports whether actor is a bot whose bot-role lookup

@@ -7,7 +7,7 @@
   && event.transition.kind in ["opened", "synchronized", "marked_ready"])
 || (event.entity.kind == "change_proposal"
   && event.transition.kind == "label_changed"
-  && event.transition.label.name == "ready-for-review"
+  && event.transition.label.name in ["ready-for-review", "fs:review:ready"]
   && event.transition.label.action == "added")
 || (event.transition.kind == "comment_added"
   && has(event.transition.comment.command)

@@ -274,6 +274,8 @@ func (f *fakeGCFClient) GetServiceRevisionInfo(_ context.Context, _, _, _ string
 		TrafficRevisionShort:   "fullsend-mint-00001-abc",
 		TrafficAllocType:       "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST",
 		TemplateMatchesTraffic: true,
+		TemplateImage:          "gcr.io/project/mint@sha256:abc",
+		TrafficImage:           "gcr.io/project/mint@sha256:abc",
 	}, nil
 }
 func (f *fakeGCFClient) WaitForOperation(_ context.Context, _ string) error {

@@ -90,7 +90,7 @@ func TestPreflightManagedConfig_PresetLoadFailureIsReportedInGuidance(t *testing
 	m := newConvergeManifest("acme/api")
 	m.Defaults.ConfigBase.Source = filepath.Join(t.TempDir(), "missing-preset.yaml")
 	fc := newFakeClientForBatch("acme/api")
-	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("keep_history: true\n")
+	fc.FileContents["acme/api/"+preset.OverlayPath] = []byte("kill_switch: true\n")
 
 	adoption, err := PreflightManagedConfig(context.Background(), m, newTestClientFactory(fc), nil)
 	require.NoError(t, err)

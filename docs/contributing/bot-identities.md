@@ -47,7 +47,15 @@ The `gh pr view --json author` CLI command uses a different schema than raw Grap
 
 ### Configured app-set identities
 
-When `FULLSEND_APP_SET` is configured, dispatch and prior-review lookup also accept `${FULLSEND_APP_SET}-review[bot]`. Automatic fix eligibility accepts the matching coder identity, `${FULLSEND_APP_SET}-coder[bot]`, without requiring the `fullsend-fix` label. In `gh pr view --json` output, that coder login is `app/${FULLSEND_APP_SET}-coder`; always require `.author.is_bot == true` and use the `app/`-prefixed form when comparing CLI output. Human authors and unrelated bots remain subject to the normal `fullsend-fix` label and permission checks.
+When `FULLSEND_APP_SET` is configured, dispatch and prior-review lookup also
+accept `${FULLSEND_APP_SET}-review[bot]`. Automatic fix eligibility accepts
+the matching coder identity, `${FULLSEND_APP_SET}-coder[bot]`, without
+requiring the `fs:fix:opt-in` (legacy `fullsend-fix`) label. In
+`gh pr view --json` output, that coder login is
+`app/${FULLSEND_APP_SET}-coder`. Always require `.author.is_bot == true`
+and use the `app/`-prefixed form when comparing CLI output. Human authors
+and unrelated bots remain subject to the normal `fs:fix:opt-in` (legacy
+`fullsend-fix`) label and permission checks.
 
 ## GitLab responsibility identities
 

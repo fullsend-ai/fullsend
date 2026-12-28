@@ -8,6 +8,7 @@
 # review the opened pull request, so no review on open shows the trigger
 # decided. The e2e installation identity is a bot, which the CEL path skips
 # for comments and does not yet authorize for pull requests (#8329).
+@layer:forge
 Feature: Review routing by a config trigger
 
   Scenario: an on-demand review trigger skips the automatic review and keeps /fs-review

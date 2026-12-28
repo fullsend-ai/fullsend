@@ -9,7 +9,7 @@ sandbox, the credentials, and the verdict.
 | **[`claude`](runtimes/claude.md)** | Production agent runs (Claude Code) | Default |
 | **[`pi`](runtimes/pi.md)** | Second runtime, opt-in per repo — Claude, Grok and Gemini on Vertex; GPT via OpenAI WIF (wired, not yet exercised live) | Supported for all roles |
 | **[`codex`](runtimes/codex.md)** | Third runtime, opt-in per repo or agent — OpenAI models via the same secretless credential path (wired, not yet exercised live), or Responses-capable models through an inference gateway (`gateway/<model>`) | Opt-in |
-| **[`opencode`](runtimes/opencode.md)** | Fourth runtime, opt-in per repo or agent — reads `AGENTS.md` natively | Experimental; read-only agents (`triage`, `prioritize`) until the security-hook adapter lands (#7824) |
+| **[`opencode`](runtimes/opencode.md)** | Fourth runtime, opt-in per repo or agent — reads `AGENTS.md` natively | OpenCode 1.19.1; shared sandbox hooks and write-capable agents; security must remain enabled |
 | `dummy` | Behaviour tests — scripted ops, no inference | Internal |
 | `dummy-playback` | Behaviour tests — replays canned agent results from a playlist, no inference | Internal |
 
@@ -55,10 +55,10 @@ sequenceDiagram
 | | Claude Code | pi | codex |
 |---|---|---|---|
 | Models | Anthropic on Vertex; any Messages-capable model through an [inference gateway](runtimes/claude.md#inference-gateway-route) (`gateway/<model>`) | Claude, **Grok** and **Gemini** on Vertex; **GPT** via OpenAI WIF (opt-in, [not yet exercised live](runtimes/pi.md#models-and-providers)) | **GPT**, via OpenAI WIF ([not yet exercised live](runtimes/codex.md#not-yet-exercised)); any Responses-capable model through an [inference gateway](runtimes/codex.md#models-through-an-inference-gateway-experimental) (`gateway/<model>`, experimental) |
-| Sub-agents | Native (`Agent` tool) | `Agent`/`Task` via a fullsend extension | Native Codex children under a runner-owned policy, for an agent whose tools include `Agent` (or that declares no `tools:`), with harness security on, on a parent model Codex resolves to collaboration V1 on the direct route ([Sub-agents](runtimes/codex.md#sub-agents)) |
+| Sub-agents | Native (`Agent` tool) | `Agent`/`Task` via a fullsend extension | Native Codex children under a runner-owned policy, for an agent whose tools include `Agent` (or that declares no `tools:`), with harness security on, on a parent model Codex resolves to collaboration V1 or V2 on the direct route ([Sub-agents](runtimes/codex.md#sub-agents)) |
 | Default alias models | `opus`/`sonnet`/`haiku` → `claude-*-5-5`, passed as the id; `fable` by Claude Code's own table; sub-agent frontmatter resolved by Claude Code | `opus`/`sonnet`/`haiku` → `claude-*-5-5`, `fable` → `claude-fable-5-1`, children included | Not applicable — OpenAI models only |
 | Fallback model chain | Alias requests retried by the runner when Vertex does not serve the model (Claude Code's own "model not available" result naming the model, or Vertex's [two 404/403 messages](runtimes/claude.md#models)): `FULLSEND_FALLBACK_MODELS`, else the alias's built-in chain (`opus` → `claude-opus-4-6`, `sonnet` → `claude-sonnet-4-6`, `haiku` → `claude-haiku-4-5`); only an explicit `FULLSEND_FALLBACK_MODELS` is also passed as `--fallback-model`, never the built-in chain; pinned ids, retargets and sub-agents fail loudly | The same chain, same provider only; sub-agent children asking for an alias use its built-in chain; pinned ids and retargets fail loudly | Ignored with a warning |
-| Roles | All | All; `review`/`retro` at `--thinking medium` by default | Same recommendation as before until a fleet-shaped run completes ([Sub-agents](runtimes/codex.md#sub-agents)) |
+| Roles | All | All; `review`/`retro` at `--thinking medium` by default | All; some `review` runs have dropped a sub-agent the skill selects without saying so, or findings its challenger kept ([#9073](https://github.com/fullsend-ai/fullsend/issues/9073), [#9657](https://github.com/fullsend-ai/fullsend/issues/9657)) |
 | Effort | `--effort low..max` | `--thinking`, same levels (`high` when unset) | `model_reasoning_effort`, same levels |
 | Tools | Native Claude permission syntax | `--tools` (strict) + a first-token Bash allowlist | Shell + `apply_patch` only; `tools:` is recorded, not enforced (the allowlist hook is opt-in) |
 | Security controls | Full matrix | Full matrix; stricter on failed-call sanitizing | Full matrix; post-tool hooks detect and block but cannot rewrite output |
@@ -66,13 +66,13 @@ sequenceDiagram
 | Cost in `metrics.json` | Reported | Reported | Not reported — codex sends none |
 | Content capture (Level 3) | Text, reasoning, tool calls with their arguments, and tool results (correlating ids); the retry prompt under `feedback_mode: append` | Text, reasoning, tool calls with their arguments, and tool results (correlating ids), for the parent process only — sub-agents are separate pi processes; the retry prompt, as on Claude | Text, reasoning, tool calls (no correlating ids) — codex's parser emits no ids, arguments or tool results ([#7414](https://github.com/fullsend-ai/fullsend/issues/7414)); the retry prompt, as on Claude |
 | Tool spans (`execute_tool`) | One per id-bearing tool call (server-side tools get none), up to 1,024 per iteration, a child of the iteration's `agent` span, timed at receipt | One per tool call in the parent process, same cap and parent, timed from when `tool_execution_start` was read | None — the parser emits no call ids ([#7414](https://github.com/fullsend-ai/fullsend/issues/7414)) |
+| Usage spans (`usage <model>`) | Mixed-model iterations when `modelUsage` is reported; request count is `0` | Mixed-model Agent iterations: one child per `per_model_usage` entry ([tracing reference](guides/infrastructure/distributed-tracing.md#per-model-usage-components)) | Mixed-model iterations when child rollouts report usage; dollar cost is `0` |
 
 All four run unattended in the same sandbox, behind the same egress allowlist. Choose `pi` when you
 want a non-Anthropic model, several vendors from one runtime, or its `Agent`/`Task` sub-agent roster.
 Choose `codex` when you want OpenAI models specifically and codex's shell-centric way of working.
-Choose `opencode` for an experimental open-source runtime backed by configurable providers; it is
-currently limited to read-only agents (`triage`, `prioritize`) until the security-hook adapter
-lands ([#7824](https://github.com/fullsend-ai/fullsend/issues/7824)).
+Choose `opencode` for an open-source runtime backed by configurable providers. Its native plugin
+bridges the shared sandbox hooks on OpenCode 1.19.1; all roles require security enabled.
 
 ## Selecting a runtime and model
 
@@ -108,7 +108,8 @@ the agent's `agents:` entry in `.fullsend/config.yaml` instead. Harness `env.run
 ### Per-agent runtime, model and effort
 
 The `agents:` list is the per-agent place in `config.yaml`: an entry names an
-agent and can set its `runtime`, `model`, `effort`, `subagents` and `trigger`
+agent and can set its `runtime`, `model`, `effort`, `subagents`, a `harness:`
+block of harness settings and `trigger`
 (on `review`, `retro`, `triage` and `prioritize`, decides routing for that
 agent; see
 [Choosing when review runs](guides/user/customizing-agents.md#choosing-when-review-runs),
@@ -161,10 +162,12 @@ agent gets its settings on its own entry.
 
 Precedence: flag > env var > the agent's `agents:` entry > repo-wide `runtime:` / harness
 `model:` `effort:` > default. Entries merge per field across the layered config (`config.yaml`
-over `config.base.yaml`), so a preset base can tune agents too. `fullsend run` validates the
-whole `agents:` list in every layer (names, runtime, model syntax, effort) and fails the run with
-an error naming the file and entry rather than silently skipping a mistyped entry or handing a
-bad value to the runtime.
+over `config.base.yaml`), so a preset base can tune agents too. The `harness:` block is the
+exception: each file's block stays a layer of its own (see the
+[layered config reference](guides/infrastructure/layered-config-reference.md)).
+`fullsend run` validates the whole `agents:` list in every layer (names, runtime, model
+syntax, effort) and fails the run with an error naming the file and entry rather than
+silently skipping a mistyped entry or handing a bad value to the runtime.
 
 A value that came from here shows up as `<config path> agents.<name>` wherever the selection is
 surfaced (plan block, stderr, `metrics.json` — see below); the path is the effective config file.
@@ -212,10 +215,13 @@ Harness `model:` and `agents:` entry `model:` values accept provider-qualified `
 Point an alias at a different model for one repo with `models.aliases` in `.fullsend/config.yaml`
 — `sonnet: claude-sonnet-5` changes `sonnet` and leaves the other aliases alone. Works on both
 runtimes; the override applies to the parent run and to sub-agent dispatch on pi (children
-resolve aliases through the same merged table). See [Pi › Per-repo alias
-overrides](runtimes/pi.md#per-repo-alias-overrides) for the syntax and what the plan block shows,
-and [Claude Code › Models](runtimes/claude.md#models) for the one limit there (sub-agent `model:`
-frontmatter is not remapped).
+resolve aliases through the same merged table). On Claude Code it reaches sub-agents only when the
+agent's `agents[].subagents` block has a live entry: the runner then resolves persona models
+through `models.aliases`. Without that block, sub-agent `model:` frontmatter is not remapped. See
+[Pi › Per-repo alias overrides](runtimes/pi.md#per-repo-alias-overrides) for the syntax and what
+the plan block shows, and [Claude Code › Models](runtimes/claude.md#models) and
+[Claude Code › Per-persona models](runtimes/claude.md#per-persona-models) for the Claude Code
+limit.
 
 ## Where the selection appears
 
@@ -244,14 +250,18 @@ and are omitted from this table.
 |---|---|---|---|---|
 | `model` | `--model` | alias table (merged with `models.aliases`), then `provider/id`; see [Models](#models) | `--model <id>`; OpenAI ids and `gateway/<model>` only | alias table, then `provider/model` (default provider `google-vertex-anthropic`); passthrough for `provider/model` |
 | `effort` | `--effort` | `--thinking` (superset of the harness levels; `high` when unset) | `model_reasoning_effort` (same levels) | `--variant` (model reasoning variant) |
-| `tools:` | Native Claude permission syntax | `--tools` (strict) + a first-token Bash allowlist | No native allowlist. `Bash(...)` lists are recorded but not enforced, entries with no codex tool are dropped with a warning, and the tool-allowlist hook is opt-in (`FULLSEND_TOOL_ALLOWLIST`) | agent frontmatter `permission:` record (`{toolID: "allow"\|"deny"}`); Claude names mapped to OpenCode IDs; per-argument Bash restrictions collapse to plain `bash` with a warning; restrict commands with a policy pattern map |
-| `skills` | `CLAUDE_CONFIG_DIR/skills/` | `PI_CODING_AGENT_DIR/skills/`, discovered natively | `CODEX_HOME/skills/`, discovered natively | `OPENCODE_CONFIG_DIR/skills/`, discovered natively |
+| `tools:` | Native Claude permission syntax | `--tools` (strict) + a first-token Bash allowlist | No native allowlist. `Bash(...)` lists are recorded but not enforced, entries with no codex tool are dropped with a warning, and the tool-allowlist hook is opt-in (`FULLSEND_TOOL_ALLOWLIST`) | Native agent permissions capped by trusted policy; `Bash(...)` command restrictions enforced by patterns and the hook adapter, including nested sessions |
+| `skills` | `CLAUDE_CONFIG_DIR/skills/` | `PI_CODING_AGENT_DIR/skills/`, discovered natively | `CODEX_HOME/skills/`, discovered natively | `OPENCODE_CONFIG_DIR/skills/`, uploaded during bootstrap and discovered natively |
 | `plugins` | Loads the `plugin.json` directories (marketplace layout) | Loads the extension directories: uploaded to `PI_CODING_AGENT_DIR/extensions/`, tree-hash preflight, `-e` ([Plugins](runtimes/pi.md#plugins-pi-extensions), ADR 0094) | Unsupported — warned and skipped | Unsupported — warned and skipped |
-| `security.sandbox_hooks` | `hooks.json` via `--settings` | Hook scripts + manifest + adapter extension | `hooks.json` + adapter script under `CODEX_HOME` | Not wired yet (#7824) |
+| `security.sandbox_hooks` | `hooks.json` via `--settings` | Hook scripts + manifest + adapter extension | `hooks.json` + adapter script under `CODEX_HOME` | Native plugin invoking shared scripts from `HookPlan`; policy is runner-held and files are digest-checked |
 | `validation_loop.feedback_mode` | Replaces the prompt on retry | Same | Same | Same (`RunParams.Prompt` honored) |
 
 On OpenCode the `OPENCODE_CONFIG_CONTENT` policy must allow every tool the agent needs: without a
 TTY, OpenCode rejects any tool call the policy does not allow ([OpenCode](runtimes/opencode.md)).
+The adapter and selected scripts are uploaded into `/sandbox/opencode-config`, following pi's
+bootstrap pattern. Runner-held digests detect changes; this writable tree is not an OS-level
+permission boundary. The runner restores instructions/config on retries and rejects additional
+native plugins.
 
 Full per-key detail, including the exact `--tools` mapping and allowlist parsing rules, is in
 [Implementing an agent runtime](contributing/runtime-implementation.md).

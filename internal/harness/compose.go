@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/fetch"
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/gitfetch"
@@ -129,6 +130,37 @@ type ComposeOpts struct {
 	// records them, never cache paths. Nil disables pinning.
 	LockedPins map[string]LockedPin
 
+	// Blocks are the harness: blocks of the agent's agents: entry, outermost
+	// config layer first (config.AgentEntry.HarnessBlocks). LoadWithBase
+	// composes them on the agent's harness as child layers (ADR 0162).
+	Blocks []*config.AgentHarness
+	// Agent names the agent in errors about Blocks.
+	Agent string
+
+	// LockUpdateCommand is the command pin-mismatch and offline-miss errors
+	// advise, naming the harness (`fullsend lock <name> --update`, with
+	// --fullsend-dir when the dir is not the default) so it succeeds as
+	// written. Empty keeps the generic `fullsend lock --update`.
+	LockUpdateCommand string
+
+	// BypassURLIndex makes URL resolution skip the URL index's cached
+	// mappings and re-resolve every URL from its source, so
+	// `fullsend lock --update` records upstream changes on the cache that
+	// wrote the lock instead of re-recording the index's old copy. Lock
+	// pins still win: a pinned URL resolves to its pinned content
+	// regardless.
+	BypassURLIndex bool
+
+	// ResolvedKeys, when not nil, is the set of URL index keys this
+	// invocation has already re-resolved from the source, shared across
+	// every pass of lock's per-forge compose loop (lock runs LoadWithBase
+	// once per platform from lockForgePlatforms): BypassURLIndex skips a
+	// key's index entry only until the pass that re-resolved it wrote
+	// the fresh one, so a URL shared by several forge platforms is
+	// fetched once per invocation, not once per platform. nil keeps every
+	// key bypassed on every pass.
+	ResolvedKeys map[string]bool
+
 	// allowSelfAllowlist permits using the child harness's own AllowedRemoteResources
 	// when OrgAllowlist is empty. This is for testing only; production callers should
 	// always provide OrgAllowlist from config.yaml. Unexported to prevent misuse.
@@ -192,20 +224,92 @@ func (opts ComposeOpts) lockedDirPin(rawURL string) (string, bool) {
 // matching file has been cached; the caller serves it via fetchBaseFile.
 var errLockedSingleFilePin = errors.New("lock pins a single-file fetch of this script")
 
+// lockUpdateCommand returns the command lock-advice errors quote: the
+// caller's `fullsend lock <name> --update` (with --fullsend-dir when the dir
+// is not the default) when set, else the generic short form.
+func (opts ComposeOpts) lockUpdateCommand() string {
+	if opts.LockUpdateCommand == "" {
+		return "fullsend lock --update"
+	}
+	return opts.LockUpdateCommand
+}
+
+// skipURLIndex reports whether URL resolution must skip the URL index's
+// cached mappings: `fullsend lock --update` re-resolves every URL from its
+// source — but only when fetching is allowed. Offline there is nothing to
+// fetch, so `--update` re-pins from the index cache instead of failing (as
+// on main). Lock pins still win either way.
+func (opts ComposeOpts) skipURLIndex() bool {
+	return opts.BypassURLIndex && !opts.FetchPolicy.Offline
+}
+
+// bypassIndexKey reports whether the URL index entry for key must be
+// skipped: `fullsend lock --update` re-resolves from the source, but only
+// until this invocation has re-resolved the key and written the fresh
+// index entry (opts.ResolvedKeys, marked at the urlIndexPut sites) —
+// later forge passes use that entry, so a URL shared by several platforms
+// is fetched once per invocation, not once per platform. Offline there is
+// nothing to fetch (see skipURLIndex).
+func (opts ComposeOpts) bypassIndexKey(key string) bool {
+	return opts.skipURLIndex() && !opts.ResolvedKeys[key]
+}
+
+// markIndexResolved records that key's fresh index entry was just written
+// by this invocation's re-resolve, so later forge passes take the index
+// hit instead of re-fetching. Called only after a successful urlIndexPut.
+func (opts ComposeOpts) markIndexResolved(key string) {
+	if opts.ResolvedKeys != nil {
+		opts.ResolvedKeys[key] = true
+	}
+}
+
+// offlineMissAdvice is the advice a non-locked offline cache miss appends:
+// the command that re-pins, or — under BypassURLIndex (`fullsend lock
+// --update`), which re-resolves from the source — a note that
+// re-resolution needs the network, since advising the lock command the
+// user just ran would be self-referential.
+func (opts ComposeOpts) offlineMissAdvice() string {
+	if opts.BypassURLIndex {
+		return "re-resolving from the source requires network access; rerun without --offline"
+	}
+	return fmt.Sprintf("run %s first", opts.lockUpdateCommand())
+}
+
 // lockedNotCachedError reports a locked URL whose pinned content is not in
-// the cache while offline mode forbids fetching it.
-func lockedNotCachedError(field, rawURL, hash string) error {
-	return fmt.Errorf("base %s: URL %s is pinned in the lock file with sha256=%s, but that content is not in cache and offline mode is enabled (run 'fullsend lock --update' first)", field, rawURL, hash)
+// the cache while offline mode forbids fetching it. Restoring the pinned
+// content needs a network fetch the lock checks (rerun without --offline);
+// `fullsend lock --update` re-pins to whatever the source now serves, so it
+// is named only as that.
+func (opts ComposeOpts) lockedNotCachedError(field, rawURL, hash string) error {
+	return fmt.Errorf("base %s: URL %s is pinned in the lock file with sha256=%s, but that content is not in cache and offline mode is enabled (rerun without --offline to fetch the pinned content, or run %s to re-pin to its source)", field, rawURL, hash, opts.lockUpdateCommand())
 }
 
 // checkLockedHash returns an error when pin is set and differs from got,
 // the hash of the content just fetched for rawURL.
-func checkLockedHash(field, rawURL, pin, got string) error {
+func (opts ComposeOpts) checkLockedHash(field, rawURL, pin, got string) error {
 	if pin == "" || pin == got {
 		return nil
 	}
-	return fmt.Errorf("base %s: content fetched from %s has sha256=%s, but the lock file pins sha256=%s (run 'fullsend lock --update' to re-pin)", field, rawURL, got, pin)
+	return fmt.Errorf("base %s: content fetched from %s has sha256=%s, but the lock file pins sha256=%s (run %s to re-pin)", field, rawURL, got, pin, opts.lockUpdateCommand())
 }
+
+// LoadError wraps a harness load failure that occurred after the raw
+// harness's field-type diagnostics were captured (#8723). Diags carries
+// that snapshot — the same diagnostics Lint() reports on a successful
+// load — so a failed load does not silently drop declared field-type
+// violations: fullsend lint reports them alongside the load error, each
+// invalid path-typed field once at its declared position. Consumers that
+// cannot report diagnostics (run, lock, dispatch) treat a *LoadError as
+// any other load error: Error and Unwrap expose the underlying failure
+// unchanged.
+type LoadError struct {
+	Err   error
+	Diags []Diagnostic
+}
+
+func (e *LoadError) Error() string { return e.Err.Error() }
+
+func (e *LoadError) Unwrap() error { return e.Err }
 
 // LoadWithBase loads a harness with base composition and conditional
 // configuration resolution (forge blocks and CEL-guarded overlays).
@@ -216,23 +320,50 @@ func checkLockedHash(field, rawURL, pin, got string) error {
 //
 // Pipeline:
 //  1. LoadRaw(path) — preserves forge map
-//  2. If base absent: resolve URL-sourced resources → ResolveForge → ResolveOverlays → Validate → return
+//  2. If base absent: resolve URL-sourced resources → compose opts.Blocks
+//     (step 5) → ResolveForge → ResolveOverlays → Validate → return
 //  3. If base present: loadBaseChain recursively (each base layer resolves its
 //     own forge/overlays via resolveBaseForgeAndOverlays before merging into
 //     the next layer), then mergeBaseIntoChild with the flat base
 //  4. Resolve remaining URL-sourced resources and scripts (child's own relative paths)
-//  5. ResolveForge and ResolveOverlays on child's own forge/overlay blocks
-//  6. Validate
+//  5. Compose opts.Blocks, the harness: blocks of the agent's agents: entry,
+//     as further child layers (composeAgentBlocks, ADR 0162)
+//  6. ResolveForge and ResolveOverlays on the result's own forge/overlay blocks
+//  7. Validate
 //
-// When base is absent, this behaves identically to LoadWithOpts.
+// When base is absent and opts.Blocks is empty, this behaves identically to
+// LoadWithOpts.
+//
+// On failure the returned harness is nil. When the failure happened after
+// the raw parse captured field-type diagnostics (step 1), the returned
+// error is a *LoadError carrying them, so a load failure does not hide
+// declared field-type violations (#8723).
 func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness, []Dependency, error) {
+	child, deps, err := loadWithBase(ctx, path, opts)
+	if err != nil {
+		if child != nil && len(child.fieldTypeDiags) > 0 {
+			err = &LoadError{Err: err, Diags: child.lintFieldTypes()}
+		}
+		return nil, nil, err
+	}
+	return child, deps, nil
+}
+
+// loadWithBase is the pipeline body of LoadWithBase. Unlike the exported
+// wrapper, it returns the partially composed child alongside an error so
+// the wrapper can attach the captured field-type diagnostics.
+func loadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness, []Dependency, error) {
 	childDir := filepath.Dir(path)
 
 	child, err := LoadRaw(path)
 	if err != nil {
 		return nil, nil, err
 	}
-
+	// Snapshot the declared field values before composition rewrites them
+	// (skill sources absolutized below, URL fetches replacing scripts and
+	// resources with cache paths): Lint() must judge the declared values,
+	// not the resolved ones (#8723).
+	child.captureFieldTypeViolations()
 	// A local harness's relative skill paths are resolved against the
 	// workspace root now, so every merge below compares declared names;
 	// ResolveRelativeTo later finds them absolute. The root comes from the
@@ -240,7 +371,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// harness's skills are fetched instead, below.
 	if opts.SourceURL == "" && opts.WorkspaceRoot != "" {
 		if err := child.resolveSkillSourcesWithin(opts.WorkspaceRoot); err != nil {
-			return nil, nil, err
+			return child, nil, err
 		}
 	}
 
@@ -253,62 +384,71 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 		if opts.SourceURL != "" {
 			scriptDeps, err := resolveBaseScripts(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced scripts: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced scripts: %w", err)
 			}
 			deps = append(deps, scriptDeps...)
 
 			resourceDeps, err := resolveBaseResources(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced resources: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced resources: %w", err)
 			}
 			deps = append(deps, resourceDeps...)
 
 			hostFileDeps, err := resolveBaseHostFiles(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced host_files: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced host_files: %w", err)
 			}
 			deps = append(deps, hostFileDeps...)
 
 			profileDeps, err := resolveBaseProfiles(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced profiles: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced profiles: %w", err)
 			}
 			deps = append(deps, profileDeps...)
 
 			providerDeps, err := resolveBaseProviders(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced providers: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced providers: %w", err)
 			}
 			deps = append(deps, providerDeps...)
 
 			pluginDeps, err := resolveBasePlugins(ctx, child, opts.SourceURL, opts.OrgAllowlist, opts)
 			if err != nil {
-				return nil, nil, fmt.Errorf("resolving URL-sourced plugins: %w", err)
+				return child, nil, fmt.Errorf("resolving URL-sourced plugins: %w", err)
 			}
 			deps = append(deps, pluginDeps...)
 		}
 
+		child, err = composeAgentBlocks(child, opts)
+		if err != nil {
+			return child, nil, err
+		}
 		if err := child.validateForge(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		if err := child.validateOverlays(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		if err := ValidateOverlayRunnerSecretRefs(child.Overlays, opts.RunnerSecretNames); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
 		// Capture forge presence before ResolveForge nils the map so Lint()
 		// can emit the forge deprecation warning; LoadWithOpts does the same.
-		child.hadForgeBeforeResolve = child.Forge != nil
+		// OR semantics: composeAgentBlocks may have carried the marker from
+		// the agent's harness to a block.
+		if child.Forge != nil {
+			child.hadForgeBeforeResolve = true
+		}
 		if err := child.ResolveForge(opts.ForgePlatform); err != nil {
-			return nil, nil, fmt.Errorf("resolving forge config: %w", err)
+			return child, nil, fmt.Errorf("resolving forge config: %w", err)
 		}
 		if err := child.ResolveOverlays(opts.Event, opts.ForgePlatform, opts.Config); err != nil {
-			return nil, nil, fmt.Errorf("resolving overlays: %w", err)
+			return child, nil, fmt.Errorf("resolving overlays: %w", err)
 		}
 		if err := child.Validate(); err != nil {
-			return nil, nil, fmt.Errorf("invalid harness: %w", err)
+			return child, nil, fmt.Errorf("invalid harness: %w", err)
 		}
+		child.restoreUnresolvedForge()
 		return child, deps, nil
 	}
 
@@ -317,7 +457,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// self-authorization (child harness declaring its own allowed URLs).
 	allowlist := opts.OrgAllowlist
 	if len(allowlist) == 0 && IsURL(child.Base) && !opts.allowSelfAllowlist {
-		return nil, nil, fmt.Errorf("URL base requires config-level allowed_remote_resources")
+		return child, nil, fmt.Errorf("URL base requires config-level allowed_remote_resources")
 	}
 	// For testing, allowSelfAllowlist permits using the child's own list.
 	if opts.allowSelfAllowlist && len(allowlist) == 0 {
@@ -327,13 +467,13 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	visited := make(map[string]bool)
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolving absolute path: %w", err)
+		return child, nil, fmt.Errorf("resolving absolute path: %w", err)
 	}
 	visited[absPath] = true // Mark child as visited to detect self-reference
 
 	base, deps, err := loadBaseChain(ctx, child.Base, childDir, allowlist, opts, visited, 1)
 	if err != nil {
-		return nil, nil, fmt.Errorf("loading base chain: %w", err)
+		return child, nil, fmt.Errorf("loading base chain: %w", err)
 	}
 
 	// A URL-sourced child's relative skill paths are resolved before the
@@ -345,7 +485,7 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	if opts.SourceURL != "" {
 		skillDeps, err := resolveBaseResources(ctx, &Harness{Skills: child.Skills}, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced skills before base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced skills before base composition: %w", err)
 		}
 		deps = append(deps, skillDeps...)
 	}
@@ -356,12 +496,12 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	// base reference for the error label; it is cleared below. A failure
 	// here fails the load, so no merge runs.
 	if err := checkSchemaVersionsCompose(base, child, child.Base); err != nil {
-		return nil, nil, err
+		return child, nil, err
 	}
 
 	// Merge base into child (child overrides base)
 	if err := mergeBaseIntoChild(base, child); err != nil {
-		return nil, nil, fmt.Errorf("merging base harness %s: %w", child.Base, err)
+		return child, nil, fmt.Errorf("merging base harness %s: %w", child.Base, err)
 	}
 
 	// Clear the base field (consumed)
@@ -386,50 +526,55 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 	if opts.SourceURL != "" {
 		scriptDeps, err := resolveBaseScripts(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced scripts after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced scripts after base composition: %w", err)
 		}
 		deps = append(deps, scriptDeps...)
 
 		resourceDeps, err := resolveBaseResources(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced resources after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced resources after base composition: %w", err)
 		}
 		deps = append(deps, resourceDeps...)
 
 		hostFileDeps, err := resolveBaseHostFiles(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced host_files after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced host_files after base composition: %w", err)
 		}
 		deps = append(deps, hostFileDeps...)
 
 		profileDeps, err := resolveBaseProfiles(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced profiles after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced profiles after base composition: %w", err)
 		}
 		deps = append(deps, profileDeps...)
 
 		providerDeps, err := resolveBaseProviders(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced providers after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced providers after base composition: %w", err)
 		}
 		deps = append(deps, providerDeps...)
 
 		pluginDeps, err := resolveBasePlugins(ctx, child, opts.SourceURL, allowlist, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolving URL-sourced plugins after base composition: %w", err)
+			return child, nil, fmt.Errorf("resolving URL-sourced plugins after base composition: %w", err)
 		}
 		deps = append(deps, pluginDeps...)
 	}
 
+	child, err = composeAgentBlocks(child, opts)
+	if err != nil {
+		return child, nil, err
+	}
+
 	// ResolveForge and ResolveOverlays once on the merged result
 	if err := child.validateForge(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	if err := child.validateOverlays(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	if err := ValidateOverlayRunnerSecretRefs(child.Overlays, opts.RunnerSecretNames); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
 	// mergeBaseIntoChild already propagated the base chain's marker; capture
 	// the child's own forge presence before ResolveForge nils the map.
@@ -437,14 +582,15 @@ func LoadWithBase(ctx context.Context, path string, opts ComposeOpts) (*Harness,
 		child.hadForgeBeforeResolve = true
 	}
 	if err := child.ResolveForge(opts.ForgePlatform); err != nil {
-		return nil, nil, fmt.Errorf("resolving forge config: %w", err)
+		return child, nil, fmt.Errorf("resolving forge config: %w", err)
 	}
 	if err := child.ResolveOverlays(opts.Event, opts.ForgePlatform, opts.Config); err != nil {
-		return nil, nil, fmt.Errorf("resolving overlays: %w", err)
+		return child, nil, fmt.Errorf("resolving overlays: %w", err)
 	}
 	if err := child.Validate(); err != nil {
-		return nil, nil, fmt.Errorf("invalid harness: %w", err)
+		return child, nil, fmt.Errorf("invalid harness: %w", err)
 	}
+	child.restoreUnresolvedForge()
 
 	return child, deps, nil
 }
@@ -493,6 +639,14 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("parsing base harness from %s: %w", cleanURL, err)
 		}
+		// Snapshot the base's declared field values before the fetch steps
+		// below rewrite them to cache paths or clear agent_input: Lint()
+		// must judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
+		// A URL base is upstream content the linted repo cannot edit, so its
+		// findings are warnings: they must not fail every consumer's lint
+		// (#10191). A local base stays at error severity.
+		base.markFieldTypeDiagsUpstream()
 
 		// Resolve script fields in the base by fetching them from the base's
 		// source URL. Must run before resolveBaseForgeAndOverlays, which nils
@@ -619,6 +773,10 @@ func loadBaseChain(
 		if err != nil {
 			return nil, nil, fmt.Errorf("loading base harness %s: %w", resolvedBasePath, err)
 		}
+		// Snapshot the base's declared field values before its skill sources
+		// are absolutized against the workspace root below: Lint() must
+		// judge the declared values, not the resolved ones (#8723).
+		base.captureFieldTypeViolations()
 		// Same root as the child's skills: a local base's relative skill
 		// paths resolve against the workspace root after the merge.
 		if opts.WorkspaceRoot != "" {
@@ -683,6 +841,21 @@ func loadBaseChain(
 // used by a child that runs on github only). The non-matching platform's
 // config is simply discarded when the forge map is niled.
 func resolveBaseForgeAndOverlays(base *Harness, opts ComposeOpts) error {
+	return resolveLayerForgeAndOverlays(base, opts, true)
+}
+
+// resolveLayerForgeAndOverlays is resolveBaseForgeAndOverlays for any
+// layer a child composes on: a base: ancestor (isBase), or the agent's own
+// harness beneath an agents: entry's harness: block (ADR 0162), whose
+// errors read as they do without a block.
+func resolveLayerForgeAndOverlays(base *Harness, opts ComposeOpts, isBase bool) error {
+	invalid, resolving, forge := "invalid harness", "resolving overlays", "resolving forge config"
+	if isBase {
+		invalid, resolving, forge = "invalid base harness", "resolving base overlays", "invalid base harness"
+	}
+	// Record this layer's declared env names before its non-matching
+	// forge: blocks and overlays are discarded below (ADR 0162).
+	base.recordDeclaredEnv()
 	// Capture forge presence before the map is niled below so the
 	// deprecation marker survives for Lint(); mergeBaseIntoChild propagates
 	// it up the chain. OR semantics: an ancestor's marker may already be
@@ -694,16 +867,27 @@ func resolveBaseForgeAndOverlays(base *Harness, opts ComposeOpts) error {
 	// forge and overlay blocks are still present (#8742). No-op when an
 	// ancestor merge in loadBaseChain already captured them.
 	base.captureDeprecatedIssueURL()
+	base.captureFieldTypeViolations()
+	// Record this layer's forge keys before the map is niled below so
+	// callers can still see which platforms the base chain configures
+	// (fullsend lock locks each of them; #8988). mergeBaseIntoChild
+	// propagates them up the chain.
+	for key := range base.Forge {
+		if base.baseForgePlatforms == nil {
+			base.baseForgePlatforms = make(map[string]bool)
+		}
+		base.baseForgePlatforms[key] = true
+	}
 	// Validate forge and overlays before resolving. Validation must run
 	// while both are still present so mutual-exclusion checks fire.
 	if base.Forge != nil {
 		if err := base.validateForge(); err != nil {
-			return fmt.Errorf("invalid base harness: %w", err)
+			return fmt.Errorf("%s: %w", invalid, err)
 		}
 	}
 	if len(base.Overlays) > 0 {
 		if err := base.validateOverlays(); err != nil {
-			return fmt.Errorf("invalid base harness: %w", err)
+			return fmt.Errorf("%s: %w", invalid, err)
 		}
 	}
 
@@ -717,9 +901,16 @@ func resolveBaseForgeAndOverlays(base *Harness, opts ComposeOpts) error {
 	// ResolveForge("") would also be a no-op, and keeping the base's
 	// forge map around would violate the mergeBaseIntoChild precondition.
 	if base.Forge != nil && opts.ForgePlatform != "" {
+		// Unlike a base, the agent's own harness must configure the
+		// platform, as ResolveForge requires of it without a block.
+		if !isBase {
+			if _, err := base.forgeConfigFor(opts.ForgePlatform); err != nil {
+				return fmt.Errorf("%s: %w", forge, err)
+			}
+		}
 		if fc, ok := base.Forge[opts.ForgePlatform]; ok && fc != nil {
 			if err := mergeForgeConfig(base, fc); err != nil {
-				return fmt.Errorf("invalid base harness: forge.%s: %w", opts.ForgePlatform, err)
+				return fmt.Errorf("%s: forge.%s: %w", forge, opts.ForgePlatform, err)
 			}
 		}
 	}
@@ -729,10 +920,10 @@ func resolveBaseForgeAndOverlays(base *Harness, opts ComposeOpts) error {
 	// entries into top-level fields.
 	if len(base.Overlays) > 0 {
 		if err := ValidateOverlayRunnerSecretRefs(base.Overlays, opts.RunnerSecretNames); err != nil {
-			return fmt.Errorf("invalid base harness: %w", err)
+			return fmt.Errorf("%s: %w", invalid, err)
 		}
 		if err := base.ResolveOverlays(opts.Event, opts.ForgePlatform, opts.Config); err != nil {
-			return fmt.Errorf("resolving base overlays: %w", err)
+			return fmt.Errorf("%s: %w", resolving, err)
 		}
 	}
 	base.Overlays = nil
@@ -872,6 +1063,7 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	if base.hadForgeBeforeResolve {
 		child.hadForgeBeforeResolve = true
 	}
+	child.mergeDeclaredEnv(base)
 
 	// GITHUB_ISSUE_URL diagnostics (#8742): record the child's own before
 	// base fields are merged into its top level, then append the base's
@@ -882,6 +1074,22 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	for _, d := range base.lintDeprecatedIssueURL() {
 		d.Field = "base." + d.Field
 		child.issueURLDiags = append(child.issueURLDiags, d)
+	}
+	for key := range base.baseForgePlatforms {
+		if child.baseForgePlatforms == nil {
+			child.baseForgePlatforms = make(map[string]bool)
+		}
+		child.baseForgePlatforms[key] = true
+	}
+
+	// Field-type violations (ADR 0127 Decision 3, #8723): the same split —
+	// the child's own capture before base fields are merged into its top
+	// level, then the base's snapshot appended under a "base." prefix,
+	// which keeps its overlay indices distinct from the child's.
+	child.captureFieldTypeViolations()
+	for _, d := range base.lintFieldTypes() {
+		d.Field = "base." + d.Field
+		child.fieldTypeDiags = append(child.fieldTypeDiags, d)
 	}
 
 	// Scalars: child overrides if non-zero
@@ -926,11 +1134,22 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	if child.Trigger == "" {
 		child.Trigger = base.Trigger
 	}
+	// InputSource (#9509) inherits only when the base declares external, so
+	// a base keeps its children external unless they say otherwise, but a
+	// base that declares maintainer cannot override FULLSEND_INPUT_SOURCE
+	// for a child that leaves the field unset. Top level only, not a
+	// ForgeConfig field, so mergeForgeConfig needs no matching slot.
+	if child.InputSource == "" && base.InputSource == InputSourceExternal {
+		child.InputSource = base.InputSource
+	}
 	if child.PreScript == "" {
 		child.PreScript = base.PreScript
 	}
 	if child.PostScript == "" {
 		child.PostScript = base.PostScript
+	}
+	if strings.TrimSpace(child.PreflightCheck) == "" {
+		child.PreflightCheck = base.PreflightCheck
 	}
 	if child.AgentInput == "" {
 		child.AgentInput = base.AgentInput
@@ -984,6 +1203,8 @@ func mergeBaseIntoChild(base, child *Harness) error {
 	// NOT merged from base harnesses to prevent privilege escalation: a base
 	// cannot inject arbitrary URL prefixes or enable runtime fetching in the
 	// child. The child must declare its own allowlist and fetch settings.
+	// AllowForgeWrite (#9509) is not merged for the same reason: a base
+	// cannot grant an external-input child a forge-write provider.
 	// AllowCIVariableCredential is not merged either, so a base cannot
 	// silence the GitLab CI/CD-variable credential warning.
 	if base.APIServers != nil {
@@ -1079,20 +1300,21 @@ func isFullsendCachePath(p, workspaceRoot string) bool {
 }
 
 // resolveBaseScripts fetches script fields from a URL-referenced base harness.
-// For each script field (pre_script, post_script, validation_loop.script) that
-// is a non-empty relative path, the script's containing directory is fetched
-// (via git sparse checkout) so that companion files are co-located at the
-// BASH_SOURCE-relative path. When the URL cannot be parsed for directory-level
-// fetching (e.g., non-raw.githubusercontent.com URLs), the script is fetched
-// as a single file via fetchBaseFile as a fallback.
-// Forge-level scripts are also resolved. agent_input is excluded because
-// runtime treats it as a directory (uploaded recursively).
+// For each script field (pre_script, post_script, validation_loop.script,
+// api_servers[].script) that is a non-empty relative path, the script's
+// containing directory is fetched (via git sparse checkout) so that companion
+// files are co-located at the BASH_SOURCE-relative path. When the URL cannot
+// be parsed for directory-level fetching (e.g., non-raw.githubusercontent.com
+// URLs), the script is fetched as a single file via fetchBaseFile as a
+// fallback. validation_loop.schema is always fetched as a single file via
+// fetchBaseFile. Forge-level scripts are also resolved. agent_input is
+// excluded because runtime treats it as a directory (uploaded recursively).
 //
 // A field is skipped (left unchanged) when it's a URL or already resolved to
 // a path inside fullsend's own cache (see isFullsendCachePath) — both cases
 // mean an earlier step already handled it. Any other absolute path is
-// untrusted and is rejected by validateBaseRelPath, since these fields are
-// executed on the host, not just read as data.
+// untrusted and is rejected by validateBaseRelPath, since these fields run or
+// are planned to run on the host, not just read as data.
 //
 // Returns additional dependencies for the fetched scripts.
 func resolveBaseScripts(ctx context.Context, base *Harness, baseURL string, allowlist []string, opts ComposeOpts) ([]Dependency, error) {
@@ -1109,12 +1331,23 @@ func resolveBaseScripts(ctx context.Context, base *Harness, baseURL string, allo
 
 	// agent_input is excluded: runtime treats it as a directory (uploaded
 	// recursively), so single-file fetch is not appropriate.
-	scriptFields := []struct {
+	type scriptField struct {
 		name string
 		ptr  *string
-	}{
+	}
+	scriptFields := []scriptField{
 		{"pre_script", &base.PreScript},
 		{"post_script", &base.PostScript},
+	}
+	// Top-level API server scripts are planned to run on the host like
+	// pre_script, so they get the same fetch treatment. Without this the
+	// merged harness keeps the relative path, which ResolveRelativeTo then
+	// resolves against the local .fullsend directory instead of the base's
+	// source.
+	for i := range base.APIServers {
+		scriptFields = append(scriptFields, scriptField{
+			fmt.Sprintf("api_servers[%d].script", i), &base.APIServers[i].Script,
+		})
 	}
 
 	for _, f := range scriptFields {
@@ -1801,6 +2034,13 @@ func fetchBaseFile(ctx context.Context, field, baseURLDir, relPath string, allow
 		return fetchBaseFileFromPinnedTree(ctx, field, baseURLDir, relPath, allowedBy, allowlist, opts, depType, treePin, executable)
 	}
 	hash, indexHit := urlIndexLookup(opts.WorkspaceRoot, fileURL)
+	if opts.bypassIndexKey(fileURL) {
+		// --update re-resolves from the source, not the index (offline it
+		// re-pins from the cache instead; see skipURLIndex); the fresh
+		// entry this pass writes lets later forge passes take the hit
+		// (bypassIndexKey).
+		indexHit = false
+	}
 	lockedHash, locked := opts.lockedFilePin(fileURL)
 	if locked {
 		hash, indexHit = lockedHash, true
@@ -1849,9 +2089,9 @@ func fetchBaseFile(ctx context.Context, field, baseURLDir, relPath string, allow
 
 	if opts.FetchPolicy.Offline {
 		if locked {
-			return Dependency{}, "", lockedNotCachedError(field, fileURL, lockedHash)
+			return Dependency{}, "", opts.lockedNotCachedError(field, fileURL, lockedHash)
 		}
-		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (run 'fullsend lock --update' first)", field, fileURL)
+		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (%s)", field, fileURL, opts.offlineMissAdvice())
 	}
 
 	fetchFile := opts.FetchFile
@@ -1866,7 +2106,7 @@ func fetchBaseFile(ctx context.Context, field, baseURLDir, relPath string, allow
 	}
 
 	hash = fetch.ComputeSHA256(content)
-	if err := checkLockedHash(field, fileURL, lockedHash, hash); err != nil {
+	if err := opts.checkLockedHash(field, fileURL, lockedHash, hash); err != nil {
 		return Dependency{}, "", err
 	}
 
@@ -1898,6 +2138,8 @@ func fetchBaseFile(ctx context.Context, field, baseURLDir, relPath string, allow
 	if iErr := urlIndexPut(opts.WorkspaceRoot, fileURL, hash); iErr != nil {
 		return Dependency{}, "", fmt.Errorf("base %s: updating URL index: %w", field, iErr)
 	}
+	// The fresh entry is in: later forge passes take the hit (bypassIndexKey).
+	opts.markIndexResolved(fileURL)
 
 	fetchedAt := time.Now().UTC()
 	if aErr := auditBaseFetch(opts, fileURL, hash, allowedBy, false, fetchedAt, depType); aErr != nil {
@@ -1926,11 +2168,11 @@ func fetchBaseFileFromPinnedTree(ctx context.Context, field, baseURLDir, relPath
 	cacheHit := err == nil && treePath != ""
 	if !cacheHit {
 		if opts.FetchPolicy.Offline {
-			return Dependency{}, "", lockedNotCachedError(field, fileURL, treeHash)
+			return Dependency{}, "", opts.lockedNotCachedError(field, fileURL, treeHash)
 		}
 		_, parseErr := opts.parseRawURL(baseURLDir + dir)
 		if dir == "." || parseErr != nil {
-			return Dependency{}, "", fmt.Errorf("base %s: URL %s is pinned in the lock file to directory sha256=%s, which cannot be fetched from this URL (run 'fullsend lock --update' to re-pin)", field, fileURL, treeHash)
+			return Dependency{}, "", fmt.Errorf("base %s: URL %s is pinned in the lock file to directory sha256=%s, which cannot be fetched from this URL (run %s to re-pin)", field, fileURL, treeHash, opts.lockUpdateCommand())
 		}
 		// fetchBaseScriptDirTree verifies the fetched tree against the pin.
 		if _, _, err := fetchBaseScriptDirTree(ctx, field, baseURLDir+dir, fileURL, name, allowedBy, allowlist, opts); err != nil {
@@ -1951,7 +2193,7 @@ func fetchBaseFileFromPinnedTree(ctx context.Context, field, baseURLDir, relPath
 	}
 	contentPath := filepath.Join(treePath, name)
 	if _, err := os.Stat(contentPath); err != nil {
-		return Dependency{}, "", fmt.Errorf("base %s: directory sha256=%s pinned for %s has no %s (run 'fullsend lock --update' to re-pin)", field, treeHash, fileURL, name)
+		return Dependency{}, "", fmt.Errorf("base %s: directory sha256=%s pinned for %s has no %s (run %s to re-pin)", field, treeHash, fileURL, name, opts.lockUpdateCommand())
 	}
 	if executable {
 		if chErr := os.Chmod(contentPath, 0o755); chErr != nil {
@@ -2002,7 +2244,14 @@ func fetchBaseScriptOrDir(ctx context.Context, field, baseURLDir, relPath string
 			treeHashes = []string{dirPin}
 		case fileLocked:
 		default:
+			// --update re-resolves from the source, not the index (offline
+			// it re-pins from the cache instead; see skipURLIndex); the
+			// fresh entries this pass writes let later forge passes take
+			// the hits (bypassIndexKey).
 			for _, cacheKey := range []string{"scriptdir:" + scriptDirURL, fileURL} {
+				if opts.bypassIndexKey(cacheKey) {
+					continue
+				}
 				if treeHash, indexHit := urlIndexLookup(opts.WorkspaceRoot, cacheKey); indexHit {
 					treeHashes = append(treeHashes, treeHash)
 				}
@@ -2074,9 +2323,9 @@ func fetchBaseScriptOrDir(ctx context.Context, field, baseURLDir, relPath string
 		// The single-file path cannot satisfy a directory pin.
 		if dirLocked {
 			if opts.FetchPolicy.Offline {
-				return Dependency{}, "", lockedNotCachedError(field, fileURL, dirPin)
+				return Dependency{}, "", opts.lockedNotCachedError(field, fileURL, dirPin)
 			}
-			return Dependency{}, "", fmt.Errorf("base %s: URL %s is pinned in the lock file to directory sha256=%s, which cannot be fetched from this URL (run 'fullsend lock --update' to re-pin)", field, fileURL, dirPin)
+			return Dependency{}, "", fmt.Errorf("base %s: URL %s is pinned in the lock file to directory sha256=%s, which cannot be fetched from this URL (run %s to re-pin)", field, fileURL, dirPin, opts.lockUpdateCommand())
 		}
 	}
 
@@ -2121,14 +2370,14 @@ func fetchBaseScriptDirTree(ctx context.Context, field, scriptDirURL, scriptFile
 		return Dependency{}, "", fmt.Errorf("base %s: caching script directory %s: %w", field, forgeInfo.Path, err)
 	}
 	dirPin, _ := opts.lockedDirPin(scriptFileURL)
-	if err := checkLockedHash(field, scriptFileURL, dirPin, treeHash); err != nil {
+	if err := opts.checkLockedHash(field, scriptFileURL, dirPin, treeHash); err != nil {
 		return Dependency{}, "", err
 	}
 	// A file pin comes from a lock taken when the script fell back to a
 	// single-file fetch: cache the script for that path when it matches.
 	if filePin, ok := opts.lockedFilePin(scriptFileURL); ok {
 		got := fetch.ComputeSHA256(files[scriptName])
-		if err := checkLockedHash(field, scriptFileURL, filePin, got); err != nil {
+		if err := opts.checkLockedHash(field, scriptFileURL, filePin, got); err != nil {
 			return Dependency{}, "", err
 		}
 		if pErr := fetch.CachePut(opts.WorkspaceRoot, scriptFileURL, files[scriptName]); pErr != nil {
@@ -2161,6 +2410,9 @@ func fetchBaseScriptDirTree(ctx context.Context, field, scriptDirURL, scriptFile
 	if iErr := urlIndexPut(opts.WorkspaceRoot, "scriptdir:"+scriptDirURL, treeHash); iErr != nil {
 		return Dependency{}, "", fmt.Errorf("base %s: updating URL index for script dir: %w", field, iErr)
 	}
+	// The fresh entries are in: later forge passes take the hits (bypassIndexKey).
+	opts.markIndexResolved(scriptFileURL)
+	opts.markIndexResolved("scriptdir:" + scriptDirURL)
 
 	fetchedAt := time.Now().UTC()
 	if aErr := auditBaseFetch(opts, scriptFileURL, treeHash, allowedBy, false, fetchedAt, "script"); aErr != nil {
@@ -2194,6 +2446,13 @@ func fetchBaseSkill(ctx context.Context, field, baseURLDir, skillPath string, al
 	// locked skill URL resolves to its pinned tree, never to the URL index,
 	// and its pinned tree is served as is (#8979).
 	hash, indexHit := urlIndexLookup(opts.WorkspaceRoot, skillFileURL)
+	if opts.bypassIndexKey(skillFileURL) {
+		// --update re-resolves from the source, not the index (offline it
+		// re-pins from the cache instead; see skipURLIndex); the fresh
+		// entry this pass writes lets later forge passes take the hit
+		// (bypassIndexKey).
+		indexHit = false
+	}
 	lockedHash, locked := opts.lockedDirPin(skillFileURL)
 	if locked {
 		indexHit = true
@@ -2242,9 +2501,9 @@ func fetchBaseSkill(ctx context.Context, field, baseURLDir, skillPath string, al
 			return *staleFallback, staleFallbackPath, nil
 		}
 		if locked {
-			return Dependency{}, "", lockedNotCachedError(field, skillFileURL, lockedHash)
+			return Dependency{}, "", opts.lockedNotCachedError(field, skillFileURL, lockedHash)
 		}
-		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (run 'fullsend lock --update' first)", field, skillFileURL)
+		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (%s)", field, skillFileURL, opts.offlineMissAdvice())
 	}
 
 	dep, dirPath, err := fetchBaseSkillDir(ctx, field, skillDirURL, skillFileURL, skillPath, allowedBy, allowlist, opts)
@@ -2299,7 +2558,7 @@ func fetchBaseSkillDir(ctx context.Context, field, skillDirURL, skillFileURL, sk
 		return Dependency{}, "", fmt.Errorf("base %s: caching skill directory: %w", field, err)
 	}
 	pin, _ := opts.lockedDirPin(skillFileURL)
-	if err := checkLockedHash(field, skillFileURL, pin, treeHash); err != nil {
+	if err := opts.checkLockedHash(field, skillFileURL, pin, treeHash); err != nil {
 		return Dependency{}, "", err
 	}
 
@@ -2323,6 +2582,9 @@ func fetchBaseSkillDir(ctx context.Context, field, skillDirURL, skillFileURL, sk
 	if iErr := urlIndexPut(opts.WorkspaceRoot, "skill:"+skillFileURL, treeHash); iErr != nil {
 		return Dependency{}, "", fmt.Errorf("base %s: updating URL index for skill tree: %w", field, iErr)
 	}
+	// The fresh entries are in: later forge passes take the hits (bypassIndexKey).
+	opts.markIndexResolved(skillFileURL)
+	opts.markIndexResolved("skill:" + skillFileURL)
 
 	fetchedAt := time.Now().UTC()
 	if aErr := auditBaseFetch(opts, skillFileURL, treeHash, allowedBy, false, fetchedAt, "skill"); aErr != nil {
@@ -2396,12 +2658,19 @@ func fetchBaseDir(ctx context.Context, kind baseDirKind, field, baseURLDir, dirP
 	// A locked directory URL resolves to its pinned tree, never to the URL
 	// index, and its pinned tree is served as is (#8979).
 	hash, indexHit := urlIndexLookup(opts.WorkspaceRoot, keyURL)
+	if opts.bypassIndexKey(keyURL) {
+		// --update re-resolves from the source, not the index (offline it
+		// re-pins from the cache instead; see skipURLIndex); the fresh
+		// entry this pass writes lets later forge passes take the hit
+		// (bypassIndexKey).
+		indexHit = false
+	}
 	lockedHash, locked := opts.lockedDirPin(keyURL)
 	if locked {
 		indexHit = true
 	}
 	indexKey := keyURL
-	if !indexHit {
+	if !indexHit && !opts.bypassIndexKey(keyURL) {
 		// Indexes written before the plugins key carried pi entries were
 		// keyed on the Claude marker file. Honour those so an offline run
 		// against an existing cache does not fail until it can re-lock.
@@ -2456,9 +2725,9 @@ func fetchBaseDir(ctx context.Context, kind baseDirKind, field, baseURLDir, dirP
 		// is always nil here; skip the nil guard and go straight to the
 		// cache-miss error.
 		if locked {
-			return Dependency{}, "", lockedNotCachedError(field, keyURL, lockedHash)
+			return Dependency{}, "", opts.lockedNotCachedError(field, keyURL, lockedHash)
 		}
-		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (run 'fullsend lock --update' first)", field, keyURL)
+		return Dependency{}, "", fmt.Errorf("base %s: URL %s not in cache and offline mode is enabled (%s)", field, keyURL, opts.offlineMissAdvice())
 	}
 
 	dep, dirPath, err := fetchBaseDirTree(ctx, kind, field, dirURL, keyURL, dirPath, allowedBy, allowlist, opts)
@@ -2508,7 +2777,7 @@ func fetchBaseDirTree(ctx context.Context, kind baseDirKind, field, dirURL, keyU
 		return Dependency{}, "", fmt.Errorf("base %s: caching %s directory: %w", field, kind.label, err)
 	}
 	pin, _ := opts.lockedDirPin(keyURL)
-	if err := checkLockedHash(field, keyURL, pin, treeHash); err != nil {
+	if err := opts.checkLockedHash(field, keyURL, pin, treeHash); err != nil {
 		return Dependency{}, "", err
 	}
 
@@ -2528,6 +2797,9 @@ func fetchBaseDirTree(ctx context.Context, kind baseDirKind, field, dirURL, keyU
 	if iErr := urlIndexPut(opts.WorkspaceRoot, kind.label+":"+keyURL, treeHash); iErr != nil {
 		return Dependency{}, "", fmt.Errorf("base %s: updating URL index for %s tree: %w", field, kind.label, iErr)
 	}
+	// The fresh entries are in: later forge passes take the hits (bypassIndexKey).
+	opts.markIndexResolved(keyURL)
+	opts.markIndexResolved(kind.label + ":" + keyURL)
 
 	fetchedAt := time.Now().UTC()
 	if aErr := auditBaseFetch(opts, keyURL, treeHash, allowedBy, false, fetchedAt, kind.label); aErr != nil {

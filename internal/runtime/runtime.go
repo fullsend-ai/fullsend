@@ -11,6 +11,8 @@ import (
 )
 
 // RunMetrics collects execution statistics from stream parsing.
+// ReasoningTokens is part of OutputTokens on some runtimes and counted on
+// top of it on others; OutputExcludesReasoning says which.
 type RunMetrics struct {
 	ToolCalls                atomic.Int32
 	NumTurns                 int     `json:"num_turns"`
@@ -41,6 +43,19 @@ type RunMetrics struct {
 	// example "claude_code:last_resort"). Add entries with recordFallback
 	// so the two stay aligned.
 	FallbackReasons []string `json:"fallback_reasons,omitempty"`
+	// CostReported is true when the runtime reported TotalCostUSD (see
+	// ResultEvent.CostReported). It stays false for an iteration that ended
+	// before its runtime reported a cost, and on codex. On pi it is true
+	// when the parent's or any sub-agent's cost was reported; each
+	// PerModelUsage entry carries its own. metrics.json states it once, as
+	// the run's cost_status.
+	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some of the
+	// iteration's usage but not for other usage that used tokens, so
+	// TotalCostUSD covers only part of it (see ResultEvent.CostMissing). On
+	// pi it also covers the sub-agents. Like CostReported, it is not written
+	// to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
 // ModelUsage is one model's token and cost contribution to a run. Requests
@@ -48,22 +63,85 @@ type RunMetrics struct {
 // iteration, one per sub-agent call); the claude runtime has no source for
 // it and leaves it zero.
 type ModelUsage struct {
-	Requests                 int     `json:"requests"`
-	InputTokens              int     `json:"input_tokens"`
-	OutputTokens             int     `json:"output_tokens"`
-	CacheCreationInputTokens int     `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens     int     `json:"cache_read_input_tokens"`
-	CostUSD                  float64 `json:"cost_usd"`
+	Requests                 int `json:"requests"`
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	// ReasoningTokens is this model's reasoning share, filled only by
+	// runtimes whose OutputTokens exclude reasoning (see
+	// OutputExcludesReasoning), so a per-model span can add it back the way
+	// the agent span does. Runtimes that count reasoning inside output
+	// leave it zero.
+	ReasoningTokens int     `json:"reasoning_tokens,omitempty"`
+	CostUSD         float64 `json:"cost_usd"`
+	// CostReported is true when a record added to this entry carried a cost
+	// from its runtime (#10006). A record that carried none has a cost of 0,
+	// except a Claude model with no price, which keeps Claude Code's guess
+	// at the default model's rate. A pi sub-agent's record says so for its
+	// own process, so it can differ from the parent's. Like
+	// RunMetrics.CostReported, it is not written to metrics.json.
+	CostReported bool `json:"-"`
+	// CostMissing is true when the cost was reported for some records added
+	// to this entry but not for others that used tokens, so CostUSD covers
+	// only part of the usage. Not written to metrics.json.
+	CostMissing bool `json:"-"`
 }
 
-// Add accumulates other into u.
+// used is whether u counts any tokens or cost.
+func (u ModelUsage) used() bool {
+	tokens := u.InputTokens + u.OutputTokens + u.CacheCreationInputTokens +
+		u.CacheReadInputTokens + u.ReasoningTokens
+	return tokens > 0 || u.CostUSD > 0
+}
+
+// costMissing is whether u has usage that used tokens with no cost
+// reported.
+func (u ModelUsage) costMissing() bool {
+	return u.CostMissing || (u.used() && !u.CostReported)
+}
+
+// Add accumulates other into u. The sum's cost is reported when a record
+// added to it that used tokens or cost was: one that was not adds a cost of
+// 0. A record that used nothing, such as a pi sub-agent whose first request
+// failed, reported a real $0 for itself but says nothing about the tokens
+// of the others, so it counts only while no record added has used any. A
+// reported sum is missing part of its cost when either side had usage with
+// no cost reported.
 func (u *ModelUsage) Add(other ModelUsage) {
+	missing := u.costMissing() || other.costMissing()
+	switch {
+	case !other.used():
+		if !u.used() {
+			u.CostReported = u.CostReported || other.CostReported
+		}
+	case !u.used():
+		u.CostReported = other.CostReported
+	default:
+		u.CostReported = u.CostReported || other.CostReported
+	}
+	u.CostMissing = u.CostReported && missing
 	u.Requests += other.Requests
 	u.InputTokens += other.InputTokens
 	u.OutputTokens += other.OutputTokens
 	u.CacheCreationInputTokens += other.CacheCreationInputTokens
 	u.CacheReadInputTokens += other.CacheReadInputTokens
+	u.ReasoningTokens += other.ReasoningTokens
 	u.CostUSD += other.CostUSD
+}
+
+// priceListCostReported says whether a cost from pi or OpenCode was
+// reported. Both price usage from their own model price list and always send
+// a cost: pi 1.7.0's Usage.cost and OpenCode 1.19.1's StepFinishPart.cost
+// are required fields (pinned in images/sandbox/Containerfile). A model with
+// no price-list entry, such as a custom or inference-gateway model, gets 0.
+// So a cost of 0 for non-zero tokens is read as a missing price (#10006). A
+// model the price list prices at $0, such as a free tier, also gets 0 and
+// cannot be told apart, so its real $0 is not reported either. sawCost is
+// whether any message or step carried a cost at all. A cost above 0 is
+// reported even without it, so a cost that is not reported is always 0.
+func priceListCostReported(sawCost bool, cost float64, tokens int) bool {
+	return cost > 0 || (sawCost && tokens == 0)
 }
 
 // DefaultAgentPrompt is the prompt handed to the agent CLI when RunParams
@@ -105,6 +183,16 @@ type RunParams struct {
 	Timeout           time.Duration
 	OutputPath        string           // if set, tee stream-json stdout to this file
 	OnEvent           func(AgentEvent) // if non-nil, called with normalized events during Run
+	// ProgressVerbosity is the live progress log level (ADR 0163) for the
+	// runtime's default renderer, used when OnEvent is nil. Empty means
+	// full. A caller that sets OnEvent applies the level in its own
+	// renderer instead.
+	ProgressVerbosity string
+	// StderrPath is where the agent CLI's stderr goes at the quiet progress
+	// level, instead of the job log. The runner sets it to AgentStderrFile
+	// beside OutputPath. Other levels ignore it. Empty at quiet drops the
+	// stderr.
+	StderrPath string
 	// Prompt overrides DefaultAgentPrompt. The validation loop sets it on a
 	// retry iteration to inject the previous iteration's failure so the agent
 	// can self-correct instead of re-running blindly. See #1050, #6494.
@@ -163,6 +251,14 @@ func (te TranscriptError) DisplayMessage() string {
 		msg = fmt.Sprintf("agent terminated with error (subtype: %s)", sanitizeOutput(truncateError(te.Subtype)))
 	}
 	return msg
+}
+
+// QuietDisplayMessage returns the transcript error as printed at the quiet
+// progress level (ADR 0163): the error type (subtype), if it is a known
+// one (quietErrorType), without ErrorMessage. Telemetry keeps using
+// DisplayMessage.
+func (te TranscriptError) QuietDisplayMessage() string {
+	return fmt.Sprintf("agent terminated with error (subtype: %s)", quietErrorType(te.Subtype, "unknown"))
 }
 
 // Runtime is an agent execution backend (LLM tool-use loop) inside the sandbox.

@@ -13,31 +13,40 @@ import (
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/world"
 )
 
-func TestJiraPoll_CommentSlashCommand(t *testing.T) {
-	t.Parallel()
+// The triggers jira-poll-dispatch.feature's Background registers: on Jira a
+// person asks for an agent with a label (ADR 0096).
+const (
+	jiraPollTriageTrigger = `event.transition.kind == "label_changed" && event.transition.label.action == "added" && event.transition.label.name == "ready-for-triage"`
+	jiraPollCodeTrigger   = `event.transition.kind == "label_changed" && event.transition.label.action == "added" && event.transition.label.name == "ready-to-code"`
+)
 
+func newJiraPollWorld(t *testing.T) *world.World {
+	t.Helper()
 	w := &world.World{Logf: t.Logf}
-
 	require.NoError(t, givenMockJiraServer(w))
 	t.Cleanup(func() {
-		CleanupScenario(w)
+		CleanupScenario(context.Background(), w)
 	})
+	require.NoError(t, givenLocalHarness(w, "triage", "triage", jiraPollTriageTrigger))
+	require.NoError(t, givenLocalHarness(w, "code", "coder", jiraPollCodeTrigger))
+	return w
+}
+
+// TestJiraPoll_TriageLabel mirrors "Jira ready-for-triage label produces
+// triage dispatch".
+func TestJiraPoll_TriageLabel(t *testing.T) {
+	t.Parallel()
+	w := newJiraPollWorld(t)
 
 	require.NoError(t, givenJiraIssue(w, "PROJ-101", "bug"))
-	require.NoError(t, whenJiraComment(w, "PROJ-101", "/fs-triage check acceptance criteria"))
+	require.NoError(t, whenJiraLabelAdded(w, "PROJ-101", "ready-for-triage"))
 	require.NoError(t, whenJiraPollerRuns(context.Background(), w))
 	require.NoError(t, thenDispatchContains(w, "triage", "PROJ-101"))
 }
 
 func TestJiraPoll_LabelChange(t *testing.T) {
 	t.Parallel()
-
-	w := &world.World{Logf: t.Logf}
-
-	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() {
-		CleanupScenario(w)
-	})
+	w := newJiraPollWorld(t)
 
 	require.NoError(t, givenJiraIssue(w, "PROJ-202", "backlog"))
 	require.NoError(t, whenJiraLabelAdded(w, "PROJ-202", "ready-to-code"))
@@ -46,37 +55,44 @@ func TestJiraPoll_LabelChange(t *testing.T) {
 	require.NoError(t, thenDispatchNotContains(w, "PROJ-999"))
 }
 
+// TestJiraPoll_GroupBackedRoleMember mirrors "Jira label from a group-backed
+// role member resolves the correct role": the mock adds labels as
+// changer-001, a direct member of the Developers role (write), so the admin
+// role can only come from the group behind the Administrators role.
+func TestJiraPoll_GroupBackedRoleMember(t *testing.T) {
+	t.Parallel()
+	w := newJiraPollWorld(t)
+
+	require.NoError(t, givenJiraIssue(w, "PROJ-303", "bug"))
+	require.NoError(t, givenRoleBackedByGroup(w, "Administrators", "admin-group-001"))
+	require.NoError(t, givenUserInGroup(w, "changer-001", "admin-group-001"))
+	require.NoError(t, whenJiraLabelAdded(w, "PROJ-303", "ready-for-triage"))
+	require.NoError(t, whenJiraPollerRuns(context.Background(), w))
+	require.NoError(t, thenDispatchContains(w, "triage", "PROJ-303"))
+	require.NoError(t, thenDispatchActorRole(w, "PROJ-303", "changer-001", "admin"))
+	assert.ErrorContains(t, thenDispatchActorRole(w, "PROJ-303", "changer-001", "write"), `role = "admin", want "write"`)
+	assert.ErrorContains(t, thenDispatchActorRole(w, "PROJ-999", "changer-001", "admin"), "no dispatch found for issue PROJ-999")
+}
+
 func TestJiraPoll_NoDispatchForUnknownIssue(t *testing.T) {
 	t.Parallel()
-
-	w := &world.World{Logf: t.Logf}
-
-	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() {
-		CleanupScenario(w)
-	})
+	w := newJiraPollWorld(t)
 
 	require.NoError(t, givenJiraIssue(w, "PROJ-300", "bug"))
-	// No comment or label change — only "opened" event, which doesn't route.
+	// No comment or label change — only "opened" event, which no trigger matches.
 	require.NoError(t, whenJiraPollerRuns(context.Background(), w))
 	require.NoError(t, thenDispatchNotContains(w, "PROJ-300"))
 }
 
 func TestJiraPoll_InvalidEventSkipped(t *testing.T) {
 	t.Parallel()
-
-	w := &world.World{Logf: t.Logf}
-
-	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() {
-		CleanupScenario(w)
-	})
+	w := newJiraPollWorld(t)
 
 	require.NoError(t, givenJiraIssue(w, "PROJ-505", "bug"))
 	require.NoError(t, givenJiraIssueID(w, "PROJ-505", "not-a-number"))
 	require.NoError(t, givenJiraIssue(w, "PROJ-506", "bug"))
-	require.NoError(t, whenJiraComment(w, "PROJ-505", "/fs-triage check"))
-	require.NoError(t, whenJiraComment(w, "PROJ-506", "/fs-triage check"))
+	require.NoError(t, whenJiraLabelAdded(w, "PROJ-505", "ready-for-triage"))
+	require.NoError(t, whenJiraLabelAdded(w, "PROJ-506", "ready-for-triage"))
 	require.NoError(t, whenJiraPollerRuns(context.Background(), w))
 	require.NoError(t, thenDispatchNotContains(w, "PROJ-505"))
 	require.NoError(t, thenPollLogSaysEventSkipped(w, "PROJ-505"))
@@ -88,6 +104,54 @@ func TestJiraPoll_InvalidEventSkipped(t *testing.T) {
 	assert.Contains(t, err.Error(), "poll log lacks")
 }
 
+// TestJiraPoll_CycleLimit mirrors "Jira poll cycle stops at its dispatch
+// record limit and the next cycle serves the rest".
+func TestJiraPoll_CycleLimit(t *testing.T) {
+	t.Parallel()
+	w := newJiraPollWorld(t)
+
+	for _, key := range []string{"PROJ-601", "PROJ-602", "PROJ-603", "PROJ-604"} {
+		require.NoError(t, givenJiraIssue(w, key, "backlog"))
+	}
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-601", "documentation", 40))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-602", "ready-to-code", 10))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-603", "ready-to-code", 20))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-604", "ready-to-code", 30))
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 2))
+	require.NoError(t, thenDispatchCount(w, 2))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-604"))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-603"))
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 2))
+	require.NoError(t, thenDispatchCount(w, 1))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-602"))
+}
+
+// The cycle limit step refuses a limit the configuration refuses, and the
+// label step refuses a label 60 or more minutes old.
+func TestJiraPoll_CycleLimitStepBounds(t *testing.T) {
+	t.Parallel()
+	w := newJiraPollWorld(t)
+
+	require.NoError(t, givenJiraIssue(w, "PROJ-611", "backlog"))
+	require.NoError(t, givenJiraIssue(w, "PROJ-612", "backlog"))
+	require.Error(t, givenJiraLabelAddedAgo(w, "PROJ-611", "ready-to-code", 60))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-611", "ready-to-code", 59))
+	require.NoError(t, givenJiraLabelAddedAgo(w, "PROJ-612", "ready-to-code", 30))
+	for _, limit := range []int{0, 251} {
+		require.Error(t, whenJiraPollerRunsWithLimit(context.Background(), w, limit), "limit %d", limit)
+	}
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 1))
+	require.NoError(t, thenDispatchCount(w, 1))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-611"))
+
+	require.NoError(t, whenJiraPollerRunsWithLimit(context.Background(), w, 250))
+	require.NoError(t, thenDispatchCount(w, 1))
+	require.NoError(t, thenDispatchContains(w, "code", "PROJ-612"))
+}
+
 func TestJiraPoll_IssueIDUnknownIssue(t *testing.T) {
 	t.Parallel()
 
@@ -95,7 +159,7 @@ func TestJiraPoll_IssueIDUnknownIssue(t *testing.T) {
 
 	require.NoError(t, givenMockJiraServer(w))
 	t.Cleanup(func() {
-		CleanupScenario(w)
+		CleanupScenario(context.Background(), w)
 	})
 
 	err := givenJiraIssueID(w, "PROJ-404", "1")
@@ -108,7 +172,7 @@ func TestJiraPollCLI_RefusalRecordedAndChecked(t *testing.T) {
 	t.Parallel()
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 
 	assert.ErrorContains(t, thenJiraPollCLIFails(w, "x"), "has not run")
 
@@ -133,7 +197,7 @@ func TestJiraPollCLI_Preconditions(t *testing.T) {
 	assert.ErrorContains(t, whenJiraPollCLIRuns(context.Background(), &world.World{}, "a/b"), "not initialized")
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 	assert.ErrorContains(t, whenJiraPollCLIRuns(context.Background(), w, "a/b"), "no fullsend CLI binary")
 }
 
@@ -184,7 +248,7 @@ func TestJiraPollCLI_WritesTrackerConfig(t *testing.T) {
 	t.Parallel()
 	w := &world.World{Logf: t.Logf}
 	require.NoError(t, givenMockJiraServer(w))
-	t.Cleanup(func() { CleanupScenario(w) })
+	t.Cleanup(func() { CleanupScenario(context.Background(), w) })
 	w.CLIBinary = writeFakeCLI(t, t.TempDir(), fmt.Sprintf("printf '%%s\\n' %q\nexit %d", "refused", 1))
 
 	require.NoError(t, whenJiraPollCLIRuns(context.Background(), w, "test-org/.."))

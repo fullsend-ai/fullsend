@@ -50,6 +50,29 @@ func TestInfraClassWorkflowNeverSettled(t *testing.T) {
 	assert.Contains(t, err.Error(), "workflow not active", "the terminal message survives wrapping for diagnosis")
 }
 
+// TestInfraClassWorkflowReadinessGate pins the readiness gate's two
+// outcomes (#9779): GetWorkflow can report "active" before Actions reacts
+// to events, so the gate needs two active polls in a row. A workflow that
+// stays active is ready; one whose active polls are never confirmed
+// before the settle timeout is infrastructure and still wraps
+// errWorkflowNotReady, so AllocateLease claims a fresh repo.
+func TestInfraClassWorkflowReadinessGate(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		calls, err := install.AwaitWorkflowConfirmedReadyForTest(t)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), calls, "the first active poll is confirmed by a second one")
+	})
+	t.Run("never ready", func(t *testing.T) {
+		err := install.AwaitWorkflowActiveNeverConfirmedForTest(t)
+		require.Error(t, err, "a workflow never confirmed active must fail the ensure")
+		assert.True(t, install.IsWorkflowNotReadyForTest(err), "AllocateLease must claim a fresh repo")
+		assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+		var infra *behaviourfail.InfraError
+		require.ErrorAs(t, err, &infra)
+		assert.Equal(t, "setup: workflow never settled", infra.Reason)
+	})
+}
+
 // TestInfraClassProvisionQuotaErrorThroughEnsurePath covers task 2.2's
 // ensure-path gap: provisionUnderGate calls common.RunInferenceProvision
 // directly, bypassing ResolveInferenceWIFProvider, so the mark must
@@ -164,9 +187,10 @@ func TestInfraClassSetup404Exhaustion(t *testing.T) {
 	})
 }
 
-// TestInfraClassSetupGitHubTransient pins #9497: a `github setup`
-// subprocess that fails on a GitHub 5xx the client gave up on, or on an
-// HTTP/2 CANCEL stream reset, is infrastructure, in a single attempt.
+// TestInfraClassSetupGitHubTransient pins #9497 and #10324: a `github
+// setup` subprocess that fails on a GitHub 5xx the client gave up on, on
+// an HTTP/2 CANCEL stream reset, or on a 404 from git data or the
+// secrets public key, is infrastructure, in a single attempt.
 // Any other setup failure stays scenario, and the same texts outside
 // setup — or beside a scenario cause in a join — stay scenario too.
 func TestInfraClassSetupGitHubTransient(t *testing.T) {
@@ -189,8 +213,18 @@ func TestInfraClassSetupGitHubTransient(t *testing.T) {
 			wantClass:  behaviourfail.Infrastructure,
 			wantReason: "setup: github server error",
 		},
-		"404": {
-			cliOutput: "Error: committing scaffold files: create tree: github api: 404 Not Found",
+		"404 on create commit of a fresh repo": {
+			cliOutput:  "Error: committing scaffold files: create commit: github api: 404 Not Found",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on get public key of a fresh repo": {
+			cliOutput:  "Error: setting repo secret FULLSEND_GCP_WIF_PROVIDER: get public key: github api: 404 Not Found",
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on another step": {
+			cliOutput: "Error: looking up app installation: github api: 404 Not Found",
 			wantClass: behaviourfail.Scenario,
 		},
 		"422 validation": {

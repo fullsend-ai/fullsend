@@ -82,7 +82,7 @@ type GitLabTriggerPushGrant struct {
 //     dispatched pipeline rewrite the code later protected pipelines run.
 //     An enabled, unreadable, or unreported setting defers.
 //  4. The committed CI files run no unrelated job in a trigger or agent
-//     child (source=pipeline) pipeline (gitlabDispatchExtraWorkProblem).
+//     child (source=pipeline) pipeline (GitLabDispatchExtraWorkProblems).
 //  5. The trigger account (DiagnoseGitLabTriggerAccount) is ready on branch,
 //     verified against live project state.
 //  6. The committed poll, identity, agent and dispatcher scripts and the
@@ -139,13 +139,14 @@ func CheckGitLabTriggerDispatchGate(ctx context.Context, client forge.Client, ap
 		// Schedule ownership only: a trigger account without merge access
 		// can still start webhook pipelines through its deploy-key grant.
 		scheduleOwnerDeferred = gitlabTriggerScheduleMergeAccessProblem(ctx, client, owner, repo, branch)
-		// Unrelated user jobs must not run in the trigger or agent child
-		// (source=pipeline) pipelines: they would receive the protected
-		// credentials those pipelines carry.
-		if problem, err := gitlabDispatchExtraWorkProblem(ctx, client, owner, repo, branch); err != nil {
+		// Unrelated user jobs must not run in the trigger, agent child
+		// (source=pipeline) or scheduled pipelines: they would receive the
+		// protected credentials those pipelines carry. Every source's
+		// finding is listed (#9708).
+		if problems, err := GitLabDispatchExtraWorkProblems(ctx, client, owner, repo, branch); err != nil {
 			deferred = append(deferred, "could not verify that unrelated jobs are excluded from trigger and agent child pipelines: "+err.Error())
-		} else if problem != "" {
-			deferred = append(deferred, problem)
+		} else {
+			deferred = append(deferred, problems...)
 		}
 	}
 	if reason := gitlabDispatchRouteScaffoldProblem(ctx, client, owner, repo, manifest); reason != "" {
@@ -316,8 +317,12 @@ func GitLabScheduleReactivationDeferral(ctx context.Context, client forge.Client
 	if !landed {
 		return "compatible agent and poll templates have not landed on the default branch"
 	}
-	if err := requireGitLabRestrictionBeforeDelivery(ctx, client, owner, repo); err != nil {
-		return "the pipeline-variable override restriction is not verified as no_one_allowed"
+	refusal, err := gitlabRestrictionDeliveryProblem(ctx, client, owner, repo)
+	if err != nil {
+		return "could not verify the pipeline-variable override restriction: " + err.Error()
+	}
+	if refusal != "" {
+		return refusal
 	}
 	project, err := client.GetRepo(ctx, owner, repo)
 	if err != nil || project == nil || project.DefaultBranch == "" {
@@ -477,7 +482,11 @@ func gitlabManagedSourceAdmissionProblem(ctx context.Context, client forge.Clien
 		return "the committed " + fullsendPollTemplatePath + " changes the shipped schedule-name input contract; merge the scaffold repair first"
 	}
 	for _, path := range []string{".gitlab-ci.yml", fullsendPipelineInclude, fullsendAgentTemplatePath} {
-		if !gitlabDispatchInputContractMatches(committed[path], shipped[path]) {
+		matches := gitlabDispatchInputContractMatches(committed[path], shipped[path])
+		if path == ".gitlab-ci.yml" {
+			matches = gitlabDispatchInputsMatch(committed[path], shipped[path], true)
+		}
+		if !matches {
 			return "the committed " + path + " changes the shipped dispatch input constraints; merge the scaffold repair first"
 		}
 	}
@@ -544,9 +553,15 @@ func gitlabFirstDocument(content []byte) *yaml.Node {
 }
 
 // gitlabDispatchInputContractMatches compares every managed input's schema
-// and rejects extras: the root already uses GitLab's 20-input pipeline limit.
+// and rejects extras in managed wrappers.
 // Each layer validates values before expand_vars job-name interpolation.
 func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
+	return gitlabDispatchInputsMatch(committed, shipped, false)
+}
+
+// Root extensions must have defaults: Fullsend dispatch sends only owned inputs.
+// The GitLab server remains authoritative on the permitted total input count.
+func gitlabDispatchInputsMatch(committed, shipped []byte, allowRootExtensions bool) bool {
 	inputs := func(content []byte) *yaml.Node {
 		first := gitlabFirstDocument(content)
 		if first == nil || first.Kind != yaml.MappingNode || duplicateMappingKeyProblem(first) != "" {
@@ -566,7 +581,7 @@ func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
 	if got == nil || want == nil {
 		return false
 	}
-	if len(got.Content) != len(want.Content) || len(got.Content)/2 != len(gitlabDispatchInputNames) {
+	if len(want.Content)/2 != len(gitlabDispatchInputNames) || (!allowRootExtensions && len(got.Content) != len(want.Content)) {
 		return false
 	}
 	for _, name := range gitlabDispatchInputNames {
@@ -574,6 +589,20 @@ func gitlabDispatchInputContractMatches(committed, shipped []byte) bool {
 		wantEntry, wantOK := effectiveMappingValue(want, name)
 		if !gotOK || !wantOK || !gitlabSameYAMLNode(gotEntry, wantEntry) {
 			return false
+		}
+	}
+	if allowRootExtensions {
+		for i := 0; i+1 < len(got.Content); i += 2 {
+			if owned, ok := effectiveMappingValue(want, got.Content[i].Value); ok && owned != nil {
+				continue
+			}
+			definition := resolveAlias(got.Content[i+1])
+			if definition == nil || definition.Kind != yaml.MappingNode || duplicateMappingKeyProblem(definition) != "" {
+				return false
+			}
+			if fallback, ok := effectiveMappingValue(definition, "default"); !ok || fallback == nil {
+				return false
+			}
 		}
 	}
 	return true
@@ -638,6 +667,13 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 		"__AGENT_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabAgentRunnerTags(manifest)),
 		"__CONTROL_RUNNER_TAGS__", scaffold.FormatRunnerTags(gitlabControlRunnerTags(manifest)),
 	).Replace(string(shipped)))
+	// The installer merges gitlab.control_runner_variables into the control
+	// jobs' variables: block, so compare against the same rendering.
+	renderedVars, err := scaffold.RenderControlRunnerVariables(job.templatePath, string(shipped), gitlabControlRunnerVariables(manifest))
+	if err != nil {
+		return "could not verify the shipped " + job.templatePath + " " + job.label + " contract: " + err.Error()
+	}
+	shipped = []byte(renderedVars)
 	// The installer also renders the runner image tag from fullsend_ref
 	// (#8865). The tag only selects which Fullsend-published runner image
 	// runs the job, and the gate does not know the effective ref, so it
@@ -647,12 +683,17 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 	// Fullsend, and a tag that no longer matches fullsend_ref is reported
 	// as content drift by `repos status` and repaired by `repos install`.
 	// A committed image whose tag is not one of those forms, including the
-	// unrendered placeholder, cannot run and so defers activation.
+	// unrendered placeholder, cannot run and so defers activation. Control
+	// jobs run the image scaffold.ControlImageRef selects for that tag and
+	// the manifest's runner tags, as the installer renders it. The runner
+	// image is also accepted for control jobs as a legacy form (see below).
 	tag, ok := gitlabCommittedRunnerImageTag(committed, job.jobName)
 	if !ok {
 		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 	}
-	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag))
+	controlOnAgentRunners := scaffold.ControlJobsOnAgentRunners(gitlabAgentRunnerTags(manifest), gitlabControlRunnerTags(manifest))
+	shippedUnrenderedImage := shipped
+	shipped = []byte(scaffold.RenderRunnerImageTag(string(shipped), tag, controlOnAgentRunners))
 	if job.templatePath == fullsendAgentTemplatePath {
 		// The installer also renders config.inference.wif_audience into the
 		// agent job's id_tokens audience. The audience only selects which
@@ -665,10 +706,21 @@ func gitlabJobChainProblem(ctx context.Context, client forge.Client, owner, repo
 			}
 		}
 	}
-	if !gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
-		return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
+	if gitlabJobRunsShippedScript(committed, shipped, job.jobName) {
+		return ""
 	}
-	return ""
+	// A control job committed before the control image existed, or fetched
+	// for a pin that predates it, runs the runner image. That is a
+	// compatible legacy form (`repos status` still reports it as drift until
+	// `repos install` re-renders it), so accept it when the rest of the job
+	// matches the shipped scaffold.
+	if job.templatePath != fullsendAgentTemplatePath && !controlOnAgentRunners {
+		legacy := []byte(scaffold.RenderRunnerImageTag(string(shippedUnrenderedImage), tag, true))
+		if gitlabJobRunsShippedScript(committed, legacy, job.jobName) {
+			return ""
+		}
+	}
+	return "the committed " + job.label + " in " + job.templatePath + " does not run " + job.scriptPath + " under the shipped job configuration, so " + job.consequence + "; merge the scaffold repair first"
 }
 
 // gitlabCommittedAgentAudience returns the literal FULLSEND_ID_TOKEN audience
@@ -699,9 +751,12 @@ func gitlabCommittedAgentAudience(committed []byte, jobName string) (string, boo
 }
 
 // gitlabCommittedRunnerImageTag returns the tag of the committed job's
-// image when it is a literal scaffold.RunnerImageRepository reference with
-// a tag the installer renders (scaffold.IsRunnerImageTag). ok is false for
-// any other image or one that cannot be read as a literal scalar.
+// image when it is a literal scaffold.RunnerImageRepository or
+// scaffold.ControlImageRepository reference with a tag the installer renders
+// (scaffold.IsRunnerImageTag). ok is false for any other image or one that
+// cannot be read as a literal scalar. Which of the two repositories a job
+// may run is not decided here: the caller renders the tag into the shipped
+// job and compares the whole job, image included.
 func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bool) {
 	job, ok := gitlabJobNode(committed, jobName)
 	if !ok {
@@ -721,6 +776,9 @@ func gitlabCommittedRunnerImageTag(committed []byte, jobName string) (string, bo
 		return "", false
 	}
 	tag, found := strings.CutPrefix(name, scaffold.RunnerImageRepository+":")
+	if !found {
+		tag, found = strings.CutPrefix(name, scaffold.ControlImageRepository+":")
+	}
 	if !found || !scaffold.IsRunnerImageTag(tag) {
 		return "", false
 	}
@@ -929,7 +987,8 @@ func isManagedPipelineSchedule(description string) bool {
 }
 
 // gitlabTriggerDispatchOverrideRoleProblem returns a deferral reason unless
-// the live override role is exactly no_one_allowed.
+// the live override role is no_one_allowed, or a reported weaker role the
+// manifest opted in to (allow_insecure_pipeline_variables).
 func gitlabTriggerDispatchOverrideRoleProblem(ctx context.Context, client forge.Client, owner, repo string) string {
 	role, err := client.GetPipelineVariablesMinimumOverrideRole(ctx, owner, repo)
 	switch {
@@ -937,7 +996,7 @@ func gitlabTriggerDispatchOverrideRoleProblem(ctx context.Context, client forge.
 		return "ci_pipeline_variables_minimum_override_role is not supported on this GitLab instance, so pipeline variable overrides cannot be shown to be disabled"
 	case err != nil:
 		return "could not read ci_pipeline_variables_minimum_override_role: " + safeAPIError("reading the pipeline-variable override role", err).Error()
-	case role != forge.PipelineVarOverrideNoOneAllowed:
+	case !gitlabPipelineVarRoleAccepted(ctx, owner, repo, role):
 		return fmt.Sprintf("ci_pipeline_variables_minimum_override_role is %s, not no_one_allowed; to apply the restriction, %s", displayPipelineVarRole(role), gitlabPipelineVarRestrictionHint)
 	}
 	return ""

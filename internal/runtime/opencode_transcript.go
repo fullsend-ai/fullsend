@@ -21,7 +21,8 @@ const openCodeOutputFile = "output.jsonl"
 // ExtractTranscripts downloads the tee'd output.jsonl into outputDir as
 // <agentLabel>-output.jsonl, with the same path containment as the Claude and
 // pi handlers.
-func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir string) error {
+func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir, progressVerbosity string) error {
+	rep := newTranscriptReport(agentLabel, progressVerbosity)
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return fmt.Errorf("creating output dir: %w", err)
 	}
@@ -33,41 +34,45 @@ func (r OpenCodeRuntime) ExtractTranscripts(sandboxName, agentLabel, outputDir s
 
 	remotePath := openCodeSandboxTranscriptPath()
 	stdout, _, _, err := sandbox.Exec(sandboxName,
-		fmt.Sprintf("test -f %s && echo found || true", shellQuote(remotePath)),
+		fmt.Sprintf("test -f %s && test ! -L %s && echo found || true", shellQuote(remotePath), shellQuote(remotePath)),
 		10*time.Second,
 	)
 	if err != nil {
 		return fmt.Errorf("checking transcript: %w", err)
 	}
+	defer rep.end()
 	if strings.TrimSpace(stdout) != "found" {
-		fmt.Fprintf(os.Stderr, "  [%s] No transcript found\n", agentLabel)
+		rep.noneFound("No transcript found")
 		return nil
 	}
 
 	localName := fmt.Sprintf("%s-%s", agentLabel, openCodeOutputFile)
 	f, createErr := root.Create(localName)
 	if createErr != nil {
-		fmt.Fprintf(os.Stderr, "  [%s] Skipping (path rejected): %s: %v\n", agentLabel, localName, createErr)
+		rep.skip("Skipping (path rejected): %s: %v", localName, createErr)
 		return nil
 	}
 	f.Close()
 	localPath := filepath.Join(outputDir, localName)
 	os.Remove(localPath)
-	if dlErr := sandbox.DownloadFile(sandboxName, remotePath, localPath); dlErr != nil {
-		fmt.Fprintf(os.Stderr, "  [%s] Failed to copy transcript: %v\n", agentLabel, dlErr)
+	// The path can change after the test above, so the download goes through
+	// a temporary directory: a directory there would otherwise unpack its
+	// contents into outputDir.
+	if dlErr := downloadSingleRegularFile(sandbox.DownloadFile, sandboxName, remotePath, localPath, nil); dlErr != nil {
+		rep.skip("Failed to copy transcript: %v", dlErr)
 		return nil
 	}
-	fmt.Fprintf(os.Stderr, "  [%s] Saved transcript: %s\n", agentLabel, localName)
+	rep.saved("Saved transcript: %s", localName)
 	return nil
 }
 
 // ExtractDebugLog downloads OpenCode's stderr capture written when --debug is
-// set.
+// set, redacted (downloadRedactedDebugLog).
 func (r OpenCodeRuntime) ExtractDebugLog(sandboxName, localPath, debug string) error {
 	if debug == "" {
 		return nil
 	}
-	return sandbox.DownloadFile(sandboxName, r.WorkspaceDir()+"/"+openCodeDebugLogFile, localPath)
+	return downloadRedactedDebugLog(sandboxName, r.WorkspaceDir()+"/"+openCodeDebugLogFile, localPath)
 }
 
 // ParseTranscriptErrors scans every JSONL file in transcriptDir (the extracted

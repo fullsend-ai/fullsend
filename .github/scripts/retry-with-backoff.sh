@@ -66,8 +66,12 @@ retry_with_backoff() {
 # _download_attempt <url> <output-path>
 #
 # One download attempt. Classifies failures for retry_with_backoff:
-# connection errors, timeouts, HTTP 408/429 and 5xx are transient; any
-# other non-2xx response (e.g. 404) is permanent.
+# connection errors, timeouts, HTTP 408/429 and 5xx are transient. HTTP
+# 403 is transient only for GitHub release-asset URLs
+# (https://github.com/*/releases/download/*), where GitHub returns it for
+# secondary rate limits (#10333); from any other host it is treated as a
+# real authorization failure. Any other non-2xx response (e.g. 404) is
+# permanent.
 _download_attempt() {
   local url="$1" out="$2" http_code curl_status=0
   http_code="$(curl -sSL --connect-timeout 30 --max-time 600 \
@@ -83,6 +87,14 @@ _download_attempt() {
     408 | 429 | 5??)
       RETRY_FAILURE_CATEGORY="transient HTTP ${http_code}"
       return 1
+      ;;
+    403)
+      if [[ "${url}" == https://github.com/*/releases/download/* ]]; then
+        RETRY_FAILURE_CATEGORY="transient HTTP ${http_code}"
+        return 1
+      fi
+      RETRY_FAILURE_CATEGORY="HTTP ${http_code}"
+      return "${RETRY_PERMANENT_STATUS}"
       ;;
     *)
       RETRY_FAILURE_CATEGORY="HTTP ${http_code}"

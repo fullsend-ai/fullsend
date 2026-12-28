@@ -880,9 +880,13 @@ echo "  OK: files copied"
 # ----------------------------------------------------------------------
 echo "==> Running setup.sh on ${vm_name}"
 
+# Recorded on the VM so prepare.sh can log which fullsend commit the executor
+# scripts come from.
+FULLSEND_COMMIT=$(fullsend_checkout_commit "${REPO_ROOT}")
+
 # Write env vars to a file on the VM to avoid exposing secrets in the process list.
 # Values are single-quoted to prevent interpretation of special characters.
-for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}"; do
+for val in "${REGISTRATION_TOKEN}" "${GITLAB_URL}" "${RUNNER_TAG}" "${RUNNER_IMAGE}" "${OPENSHELL_VERSION}" "${GITLAB_RUNNER_VERSION}" "${FULLSEND_COMMIT}"; do
   if [[ "${val}" == *"'"* ]] || [[ "${val}" == *\\* ]] || [[ "${val}" =~ [[:cntrl:]] ]]; then
     echo "ERROR: environment variable values must not contain single quotes, backslashes, or control characters" >&2
     cleanup_runner
@@ -910,6 +914,7 @@ run_setup_on_vm() {
     printf "RUNNER_IMAGE='%s'\n" "${RUNNER_IMAGE}"
     printf "OPENSHELL_VERSION='%s'\n" "${OPENSHELL_VERSION}"
     printf "GITLAB_RUNNER_VERSION='%s'\n" "${GITLAB_RUNNER_VERSION}"
+    printf "FULLSEND_COMMIT='%s'\n" "${FULLSEND_COMMIT}"
   } | timeout 1200 gcloud compute ssh "${vm_name}" \
     --project="${GCP_PROJECT}" \
     --zone="${GCP_ZONE}" \

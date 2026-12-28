@@ -804,7 +804,7 @@ func TestCheckInstallComponents_VariableCheckError(t *testing.T) {
 	fc := newFakeClientWithRepo()
 	fc.FileContents["acme/widgets/.github/workflows/fullsend.yaml"] = []byte("name: fullsend")
 	addThinCallerFiles(fc, "acme", "widgets")
-	fc.Errors["GetRepoVariable"] = fmt.Errorf("API rate limit")
+	fc.Errors["GetRepoVariableInfo"] = fmt.Errorf("API rate limit")
 
 	installed, err := checkInstallComponents(context.Background(), fc, "acme", "widgets", ForgeGitHub, defaultForgeConfig, nil)
 	if err == nil {

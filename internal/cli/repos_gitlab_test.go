@@ -62,13 +62,14 @@ func TestSetupGitLabPipelineSchedules(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, fake.CreatedSchedules, 2)
 
-		// Slash poll: every 5 minutes.
-		assert.Equal(t, "*/5 * * * *", fake.CreatedSchedules[0].Cron)
+		// Slash poll: every 5 minutes, at group/project's staggered
+		// minute offset.
+		assert.Equal(t, "1-59/5 * * * *", fake.CreatedSchedules[0].Cron)
 		assert.Equal(t, "fullsend slash poll", fake.CreatedSchedules[0].Description)
 		assert.Empty(t, fake.CreatedSchedules[0].Variables)
 
-		// Event poll: offset cron to avoid collision with slash poll.
-		assert.Equal(t, "2,17,32,47 * * * *", fake.CreatedSchedules[1].Cron)
+		// Event poll: every 15 minutes, offset from the slash poll.
+		assert.Equal(t, "13-59/15 * * * *", fake.CreatedSchedules[1].Cron)
 		assert.Equal(t, "fullsend event poll", fake.CreatedSchedules[1].Description)
 		assert.Empty(t, fake.CreatedSchedules[1].Variables)
 	})
@@ -172,8 +173,8 @@ func TestSetupGitLabPipelineSchedules_DeletesExisting(t *testing.T) {
 	require.Len(t, fake.CreatedSchedules, 2)
 }
 
-// The Jira poll schedule is converged from tracker.jira.poll.enabled by
-// repos install (#9108), so recreating the managed polling schedules must
+// The Jira poll schedule is converged from the effective Jira discovery
+// setting by repos install (#9108), so recreating the managed polling schedules must
 // leave it alone, while uninstall cleanup still removes it.
 func TestGitLabPipelineSchedules_JiraPollSchedule(t *testing.T) {
 	ctx := context.Background()
@@ -931,7 +932,7 @@ func TestAnnotateGitLabRoleLifecycleReportsPipelineRefDrift(t *testing.T) {
 
 	result := &repos.StatusResult{
 		Repos: []repos.RepoStatus{{
-			Owner: "group", Repo: "project"}},
+			Owner: "group", Repo: "project", Installed: true}},
 	}
 	annotateGitLabRoleLifecycle(ctx, newSingleClientFactory(glClient), result)
 	assert.True(t, varsCalled, "variables handler was not called")
@@ -990,7 +991,7 @@ func TestAnnotateGitLabRoleLifecycleReportsPipelineRefWithoutRoleMode(t *testing
 
 	result := &repos.StatusResult{
 		Repos: []repos.RepoStatus{{
-			Owner: "group", Repo: "project",
+			Owner: "group", Repo: "project", Installed: true,
 		}},
 	}
 	annotateGitLabRoleLifecycle(ctx, newSingleClientFactory(glClient), result)
@@ -1047,7 +1048,7 @@ func TestAnnotateGitLabRoleLifecyclePipelineRefWithoutTokenList(t *testing.T) {
 
 	result := &repos.StatusResult{
 		Repos: []repos.RepoStatus{{
-			Owner: "group", Repo: "project"}},
+			Owner: "group", Repo: "project", Installed: true}},
 	}
 	annotateGitLabRoleLifecycle(ctx, newSingleClientFactory(glClient), result)
 	assert.True(t, tokensCalled, "access_tokens handler was not called")

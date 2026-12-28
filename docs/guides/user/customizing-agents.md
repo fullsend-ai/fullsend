@@ -18,7 +18,8 @@ Common configuration goals:
 
 | Goal | How |
 |------|-----|
-| Change model, timeout, or image | Override scalar fields via `base:` composition |
+| Change a setting of an agent's harness, such as a timeout or a variable it declares (for example `REVIEW_FINDING_SEVERITY_THRESHOLD`) | Set it in the agent entry's [`harness:` block](../../reference/config-reference.md#agents) in `config.yaml`; no `base:` harness needed, and the agent keeps getting updates |
+| Change model, timeout, or image in a harness file of your own | Override scalar fields via `base:` composition |
 | Add org-specific skills | Add entries to the `skills:` list |
 | Add environment variables | Add entries under `env.runner` or `env.sandbox` |
 | Install GitHub Packages npm dependencies | Add a repo-level GitHub Packages provider (see [Private registries and GitHub Packages](#private-registries-and-github-packages)) |
@@ -74,7 +75,7 @@ Because config-registered agents take precedence over built-in agents on name co
 
 To re-pin the `base:` URL to a new upstream commit (and recompute the integrity hash), run `fullsend agent update code`. That writes the new SHA into the local harness file and leaves `config.yaml` unchanged.
 
-Test it locally first (add `--forge github` or `--forge gitlab` only if this
+Test it locally first (add `--forge github`, `--forge gitlab`, or `--forge forgejo` only if this
 repo's `.fullsend/config.yaml` does not already set `forge:`):
 ```bash
 fullsend run code --target-repo ./my-repo --env-file .env.local
@@ -114,7 +115,17 @@ validation_loop:
   schema: schemas/my-custom-schema.json
 ```
 
-Setting `validation_loop.preflight_check` swaps the dependency probe. It runs in a minimal, credential-safe environment, and an out-of-scope `${VAR}` reference fails the run before the probe executes. See the [harness reference](../../reference/harness-reference.md) for the full contract.
+Setting a top-level `preflight_check` adds an early dependency gate on top of
+the harness:
+
+1. Set `preflight_check` as a top-level harness field with the probe command.
+2. The command runs once per run, before `pre_script` and sandbox creation.
+3. During migration, an inherited nested `validation_loop.preflight_check`
+   still runs after the top-level gate. The nested field is deprecated:
+   `fullsend lint` warns and names the top-level replacement.
+
+See the [harness reference](../../reference/harness-reference.md) for the full
+contract, including the command form, its environment, and failure behavior.
 
 ### What you can override
 
@@ -378,23 +389,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends rustc \
 ```
 
 Use `ghcr.io/fullsend-ai/fullsend-code:latest` as the parent instead when you
-also need the Go toolchain. Pin the parent tag to a digest before CI use.
+also need the toolchains it adds (Go, a JDK and Maven, Kerberos headers for
+Python C extensions, ruff and mypy). Pin the parent tag to a digest before CI use.
+
+The published images run as the non-root `sandbox` user. If your image
+switches to `USER root` to install packages, switch back with `USER sandbox`
+at the end. With sandbox hooks on, a run whose agent user owns `/` stops with
+`fullsend: sandbox hooks need a non-root agent user; no PATH directory can be
+protected from the agent`.
 
 The image can be a **private** package on `ghcr.io` for the code and fix
 agents, whose shipped workflows grant `packages: read`. On GitHub Actions,
 `fullsend run` pulls the image with the job's workflow token
 (`GH_WORKFLOW_TOKEN`) before it creates the sandbox. Prerequisites and
 failure behaviour: [GitHub Packages credentials](../../cli/run.md#github-packages-credentials).
+On GitLab CI, an image on the instance's container registry (`CI_REGISTRY`) is
+pulled with the job's `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`.
 
 ### Adding executables
 
 On Claude and pi runs the sandbox already has `/sandbox/workspace/bin` on its
 `PATH`, after the image's own directories. A file there adds a command; it
 does not replace a command the image already provides, such as `git`,
-`python3` or `node`. Codex and OpenCode runs restore the `PATH` from before
-the workspace `.env` is read, so `/sandbox/workspace/bin` is not on the codex
-or OpenCode agent's `PATH`; call the script by its absolute path there. To make a script
-available as a command on Claude and pi runs, drop it there:
+`python3` or `node`. Codex restores the `PATH` from before the workspace `.env`
+is read, so call scripts by their absolute path there. OpenCode Bash tool calls
+append `/sandbox/workspace/bin` to a fixed trusted system path, but do not
+inherit `.env.d` PATH additions. To make a script available as a command on
+Claude and pi runs, drop it there:
 
 1. Create your script (e.g. `scripts/my-tool.sh`):
 
@@ -421,7 +442,7 @@ fails with `dest "..." is reserved for the runner` when a `dest` is one of:
 - `/sandbox/workspace/bin/` followed by `claude`, `codex`, `pi`, `opencode`,
   `fullsend` or `fullsend-check-output`
 - anything under `/sandbox/claude-config`, `/sandbox/codex-config`,
-  `/sandbox/pi-config`, `/sandbox/workspace/.fullsend`,
+  `/sandbox/pi-config`, `/sandbox/opencode-config`, `/sandbox/workspace/.fullsend`,
   `/sandbox/workspace/.security`, `/sandbox/.venv` or `/sandbox/go/bin`
 
 `dest` must also be an absolute path under `/sandbox/` or `/tmp/` with no `..`
@@ -561,13 +582,20 @@ disables nothing because no agent has that harness name.
 
 ## Choosing when review runs
 
-By default, the dispatch workflow decides when the review agent runs: when a
-pull request is opened, pushed to or marked ready, when the
-`ready-for-review` label is added, and on a `/fs-review` comment. To decide it
-yourself, give the `review` entry in `.fullsend/config.yaml` a `trigger`: a
-[CEL expression](cel-triggers-reference.md) over the event. The review still
-runs in the same `Review` job; the trigger only decides whether that job
-starts.
+On GitHub, the dispatch workflow starts review by default when a pull request
+is opened or pushed to outside draft state, or when it is marked ready. The fix
+agent's pushes can also trigger review on a same-repo draft. Fork pull
+requests go through
+[`fullsend-fork-pr.yaml`](../getting-started/repo-management.md#fork-pull-requests);
+Dependabot pull requests need a `/fs-review` comment. Adding the
+`fs:review:ready` label (same-repo PRs) or commenting `/fs-review` also
+starts review. To decide when review runs, give the `review` entry in
+`.fullsend/config.yaml` a `trigger`: a
+[CEL expression](cel-triggers-reference.md) over the event. The trigger replaces
+the default rules, so it does not inherit the draft gate: it reviews only
+the events its expression matches, but it sees no draft field. A trigger
+matching `opened` or `synchronize` cannot exclude drafts. Review still runs
+in the same `Review` job; the trigger only decides whether that job starts.
 
 To stop the automatic review on every pull request but keep `/fs-review`, add
 this entry to `.fullsend/config.yaml` on your default branch:
@@ -595,14 +623,15 @@ job, and how to
 
 ## Choosing when retro runs
 
-By default, the dispatch workflow starts the retro agent when a pull request
-is closed, merged or not, and on a `/fs-retro` comment on an issue or a pull
-request. To decide it yourself, give the `retro` entry in
+By default, the dispatch workflow starts the retro agent when a
+same-repository pull request is closed, merged or not, and on a `/fs-retro`
+comment on an issue or a pull request (on GitHub a fork pull request also gets it on close, through `fullsend-fork-pr.yaml`). To decide it yourself, give the `retro` entry in
 `.fullsend/config.yaml` a `trigger`. The retro still runs in the same `Retro`
 job; the trigger only decides whether that job starts.
 
-Closing or merging a pull request starts retro only when the event actor has
-write access. Merge-queue events follow the same rule, and a CEL routing
+Closing or merging a same-repository pull request starts retro only when the
+event actor has write access; on GitHub the same holds for the closer of a
+fork pull request. Merge-queue events follow the same rule, and a CEL routing
 failure skips retro for that close event.
 The `/fs-retro` command also requires write access, regardless of a lower
 `role:` on the retro harness; CEL cannot promote a command the Bash route
@@ -628,7 +657,7 @@ in the CEL Triggers Reference.
 ## Choosing when triage and prioritize run
 
 By default, the dispatch workflow starts triage when an issue is opened or
-edited, when the `ready-for-triage` label is added to an issue, and on a
+edited, when the `fs:triage:ready` label is added to an issue, and on a
 `/fs-triage` comment. It starts prioritize on a `/fs-prioritize` comment. To
 decide it yourself, give the `triage` or `prioritize` entry in
 `.fullsend/config.yaml` a `trigger`. Each agent opts in on its own: a `triage`
@@ -648,7 +677,7 @@ agents:
       && event.actor.kind == "human"
 ```
 
-This trigger leaves out the `ready-for-triage` label, which the triage agent
+This trigger leaves out the `fs:triage:ready` label, which the triage agent
 adds to each sub-issue it creates when it splits an issue. For a label arm
 that keeps splits triaged, which trigger decides each event, and the built-in
 triage rules written as a trigger, see
@@ -692,6 +721,12 @@ Callers that run `fullsend dispatch` outside the shipped dispatch workflow,
 or an older shim, must provide a mint URL and grant the job `id-token: write`;
 without them the lookup fails and every bot actor is denied. See
 [ADR 0107](../../ADRs/0107-bot-identity-resolution-for-dispatch-authorization.md).
+
+On Jira, the thresholds above also apply to a label that the poller's own
+account adds, or that a bot the `jira` authorization entry lists by account
+ID adds, except under `labels: jira_editors`, the default for a `jira` entry,
+where no threshold applies to any label (see
+[Labels that bots add](jira-integration.md#labels-that-bots-add)).
 
 GitLab uses its own stage router, which applies the same triage and write
 split to slash commands. The GitLab agent job also requires the event actor

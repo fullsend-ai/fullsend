@@ -9,10 +9,13 @@ import (
 
 // RenderOptions controls install-time substitution for shim and thin-caller templates.
 type RenderOptions struct {
-	Vendored    bool
-	UpstreamRef string // commit SHA to pin workflow refs to; empty = use DefaultUpstreamRef
-	UpstreamTag string // version tag for traceability comment (e.g. "v0.19.0")
-	RunnerImage string // GitHub Actions runner image; empty = use DefaultGHRunner
+	Vendored bool
+	// UpstreamRepo is the owner/repo slug that hosts the reusable workflows
+	// non-vendored callers reference; empty = config.DefaultUpstreamRepo.
+	UpstreamRepo string
+	UpstreamRef  string // commit SHA to pin workflow refs to; empty = use DefaultUpstreamRef
+	UpstreamTag  string // version tag for traceability comment (e.g. "v0.19.0")
+	RunnerImage  string // GitHub Actions runner image; empty = use DefaultGHRunner
 }
 
 // RenderOptionsForInstall builds render options from the --vendor flag.
@@ -87,6 +90,13 @@ func resolvedRef(opts RenderOptions) string {
 	return config.DefaultUpstreamRef
 }
 
+func resolvedUpstreamRepo(opts RenderOptions) string {
+	if opts.UpstreamRepo != "" {
+		return opts.UpstreamRepo
+	}
+	return config.DefaultUpstreamRepo
+}
+
 func resolvedRefWithComment(opts RenderOptions) string {
 	ref := resolvedRef(opts)
 	if opts.UpstreamTag != "" && opts.UpstreamTag != ref {
@@ -100,7 +110,7 @@ func reusableWorkflowUses(stage string, opts RenderOptions) string {
 		return "./.github/workflows/reusable-" + stage + ".yml"
 	}
 	ref := resolvedRef(opts)
-	uses := config.DefaultUpstreamRepo + "/.github/workflows/reusable-" + stage + ".yml@" + ref
+	uses := resolvedUpstreamRepo(opts) + "/.github/workflows/reusable-" + stage + ".yml@" + ref
 	if opts.UpstreamTag != "" && opts.UpstreamTag != ref {
 		uses += "  # " + opts.UpstreamTag
 	}
@@ -112,7 +122,7 @@ func reusableDispatchUses(opts RenderOptions) string {
 		return "./.github/workflows/reusable-dispatch.yml"
 	}
 	ref := resolvedRef(opts)
-	uses := config.DefaultUpstreamRepo + "/.github/workflows/reusable-dispatch.yml@" + ref
+	uses := resolvedUpstreamRepo(opts) + "/.github/workflows/reusable-dispatch.yml@" + ref
 	if opts.UpstreamTag != "" && opts.UpstreamTag != ref {
 		uses += "  # " + opts.UpstreamTag
 	}

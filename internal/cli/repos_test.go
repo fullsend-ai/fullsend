@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
@@ -95,8 +96,9 @@ func TestReposCommand_HasSubcommands(t *testing.T) {
 	assert.True(t, names["uninstall"], "expected uninstall subcommand")
 	assert.True(t, names["status"], "expected status subcommand")
 	assert.True(t, names["set"], "expected set subcommand")
+	assert.True(t, names["migrate-tracker"], "expected migrate-tracker subcommand")
 	assert.False(t, names["set-default"], "set-default was replaced by set")
-	assert.Equal(t, 4, len(names), "expected exactly 4 subcommands")
+	assert.Equal(t, 5, len(names), "expected exactly 5 subcommands")
 }
 
 func TestReposCommand_RegisteredInRoot(t *testing.T) {
@@ -326,6 +328,37 @@ func TestPrintStatusTable_GitLabWebhook(t *testing.T) {
 	assert.Contains(t, output, "group/deferred GitLab webhook fast path: deferred\n  the pipeline wrapper does not include the dispatcher yet\n")
 	assert.Contains(t, output, "group/drifted GitLab webhook fast path: drifted\n  hook differs\n")
 	assert.NotContains(t, output, "group/ready GitLab webhook fast path")
+}
+
+// Unrelated CI work in Fullsend pipelines is listed per repository as a
+// warning, one finding per line, without adding drift (#9708).
+func TestPrintStatusTable_GitLabUnrelatedCIWork(t *testing.T) {
+	result := &repos.StatusResult{
+		Repos: []repos.RepoStatus{
+			{Owner: "group", Repo: "clean", Forge: repos.ForgeGitLab, Installed: true},
+			{
+				Owner: "group", Repo: "noisy", Forge: repos.ForgeGitLab, Installed: true,
+				GitLabUnrelatedCIWork: []string{
+					`the committed .gitlab-ci.yml has job "build" that a trigger pipeline would run`,
+					"the committed .gitlab-ci.yml has job \"build\x1b[31m\" that a scheduled pipeline (source=schedule) would run",
+				},
+			},
+		},
+		Summary: repos.StatusSummary{Total: 2, Installed: 2},
+	}
+
+	var buf bytes.Buffer
+	cmd := newReposStatusCmd()
+	cmd.SetOut(&buf)
+	printStatusTable(cmd, result)
+
+	output := buf.String()
+	assert.Contains(t, output, "\n2 installed, 0 drifted, 0 not installed\n")
+	assert.Contains(t, output, "group/noisy GitLab unrelated CI work in Fullsend pipelines (warning; polling stays the dispatch path, but the managed polling schedules run it on the protected default branch):\n"+
+		`  the committed .gitlab-ci.yml has job "build" that a trigger pipeline would run`+"\n")
+	assert.Contains(t, output, "scheduled pipeline (source=schedule) would run\n")
+	assert.NotContains(t, output, "\x1b")
+	assert.NotContains(t, output, "group/clean GitLab unrelated CI work")
 }
 
 func TestPrintStatusTable_NotInstalled(t *testing.T) {
@@ -633,8 +666,21 @@ func writeTestManifest(t *testing.T, content string) string {
 	return p
 }
 
+// Serve the upstream templates that match the test manifest's pin.
+func serveInstallTemplates(fc *forge.FakeClient, ref string) {
+	paths := []string{"templates/shim-per-repo.yaml", scaffold.ForkPRStubTemplate}
+	for _, path := range append(paths, scaffold.PerRepoThinCallerPaths()...) {
+		raw, err := scaffold.FullsendRepoFile(path)
+		if err != nil {
+			panic(err)
+		}
+		fc.FileContentsRef["fullsend-ai/fullsend/internal/scaffold/fullsend-repo/"+path+"@"+ref] = raw
+	}
+}
+
 func newInstallFakeClient(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Set a bot identity and write permissions so commitScaffoldViaPR
 	// takes the direct-push path. Without this, an empty
@@ -848,6 +894,7 @@ func TestReposUninstallCmd_RequiresArgs(t *testing.T) {
 
 func newInstalledFakeClientCLI(repoNames ...string) *forge.FakeClient {
 	fc := forge.NewFakeClient()
+	serveInstallTemplates(fc, "v1.0.0")
 	fc.InstallationToken = true
 	// Simulate a GitHub App bot identity with write access to each repo.
 	// Without this, commitScaffoldViaPR falls into the fork path and
@@ -1154,7 +1201,12 @@ func TestReposInstallCmd_FullsendBinarySourceFlags(t *testing.T) {
 	assert.Equal(t, "", sourceFlag.DefValue)
 }
 
+// Install checks the vendoring flags after its forge reads, so this command
+// test selects no repository: the run reaches the check without the forge,
+// and the token stub makes any forge access fail instead of using the host's
+// credentials.
 func TestReposInstallCmd_VendorArtifactsWithoutDeclaredVendor(t *testing.T) {
+	stubMissingGitHubToken(t)
 	for _, flag := range []string{"--fullsend-binary", "--fullsend-source"} {
 		t.Run(flag, func(t *testing.T) {
 			cmd := newRootCmd()
@@ -1162,7 +1214,7 @@ func TestReposInstallCmd_VendorArtifactsWithoutDeclaredVendor(t *testing.T) {
 			cmd.SetErr(io.Discard)
 			cmd.SetArgs([]string{
 				"repos", "install",
-				"--manifest", writeTestManifest(t, testManifestYAML),
+				"--manifest", writeTestManifest(t, emptyReposManifestYAML),
 				flag, "/tmp/fullsend",
 			})
 			err := cmd.Execute()
@@ -1554,6 +1606,49 @@ func TestRunReposInstall_DerivesProjectNumber(t *testing.T) {
 		"WIF provider should use the project number from testProjectNumberFn")
 	assert.Equal(t, "global", fc.VariableValues["acme/api/FULLSEND_GCP_REGION"],
 		"inference region should default to global")
+}
+
+type orgLookupCounter struct {
+	*forge.FakeClient
+	calls atomic.Int32
+}
+
+func (c *orgLookupCounter) InheritedRepoSecretExists(ctx context.Context, owner, repo, name string) (bool, error) {
+	c.calls.Add(1)
+	return c.FakeClient.InheritedRepoSecretExists(ctx, owner, repo, name)
+}
+
+func TestRunReposInstall_ExplicitOpenAIKeySkipsOrgLookup(t *testing.T) {
+	path := writeTestManifest(t, `version: 1
+github:
+  inference:
+    auth: openai-api-key
+  repos:
+    - name: acme/api
+`)
+	client := &orgLookupCounter{FakeClient: newInstallFakeClient("acme/api")}
+	client.Errors["InheritedRepoSecretExists"] = forge.ErrForbidden
+	opts := &reposInstallConfig{
+		manifest: path, concurrency: 1, direct: true, dryRun: true,
+		openAIAPIKey: "test-local-override", testClient: client,
+	}
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "dry run must skip the shared key lookup")
+	assert.Empty(t, client.CreatedSecrets)
+	preview, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, preview)
+
+	opts.dryRun = false
+	require.NoError(t, runReposInstallWithReport(context.Background(), opts, nil, io.Discard))
+	assert.Zero(t, client.calls.Load(), "install must skip the shared key lookup")
+	assert.True(t, client.Secrets["acme/api/"+forge.SecretOpenAIAPIKey])
+	assert.Empty(t, client.DeletedOrgSecrets)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(after), opts.openAIAPIKey)
 }
 
 func TestRunReposInstall_OpenAIOnlySkipsProjectNumberLookup(t *testing.T) {

@@ -599,10 +599,12 @@ func setupCLIErr(output string) error {
 }
 
 // TestMarkGitHubSetupTransient pins the anchored signatures behind the
-// GitHub 5xx and stream-reset marks on `github setup` failures (#9497):
+// GitHub 5xx and stream-reset marks on `github setup` failures (#9497)
+// and the fresh-repo 404 on git data or the secrets public key (#10324):
 // the observed CLI texts are marked with their reason, and every other
-// setup failure — a 4xx, a validation error, a non-GitHub error, an
-// unobserved transport error, a panic — passes through unmarked.
+// setup failure — another 404 or 4xx, a validation error, a non-GitHub
+// error, an unobserved transport error, a panic — passes through
+// unmarked.
 func TestMarkGitHubSetupTransient(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err        error
@@ -628,8 +630,55 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 			err: setupCLIErr("Error: github api: 500 retryable error after 5 attempts on GET /repos/org/repo\n" +
 				"Error: committing scaffold files: update ref: github api: 422 Validation Failed (Reference update failed)"),
 		},
-		"404": {
-			err: setupCLIErr("Error: committing scaffold files: create tree: github api: 404 Not Found"),
+		"404 on create blob for a vendored file": {
+			err:        setupCLIErr("[setup] committing scaffold files\nError: committing scaffold files: create blob for .fullsend/bin/fullsend: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on create blob for in-memory content": {
+			err:        setupCLIErr("Error: committing scaffold files: create blob for .fullsend/config.yaml: create blob: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on create tree": {
+			err:        setupCLIErr("Error: committing scaffold files: create tree: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on create commit": {
+			err:        setupCLIErr("Error: committing scaffold files: create commit: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on update ref": {
+			err:        setupCLIErr("Error: committing scaffold files: update ref: github api: 404 Not Found\r\n"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on get public key": {
+			err:        setupCLIErr("Error: setting repo secret FULLSEND_GCP_WIF_PROVIDER: get public key: github api: 404 Not Found"),
+			wantReason: "setup: github not found on fresh repo",
+		},
+		"404 on repo lookup": {
+			err: setupCLIErr("Error: getting repo info: get repo org/repo: github api: 404 Not Found"),
+		},
+		"404 on app installation": {
+			err: setupCLIErr("Error: looking up app installation: github api: 404 Not Found"),
+		},
+		"404 on graphql create commit on branch": {
+			err: setupCLIErr("Error: committing scaffold files: create commit on branch: github api: 404 Not Found"),
+		},
+		"403 on create commit": {
+			err: setupCLIErr("Error: committing scaffold files: create commit: forbidden: github api: 403 Resource not accessible by integration"),
+		},
+		"422 on create tree": {
+			err: setupCLIErr("Error: committing scaffold files: create tree: github api: 422 Unprocessable Entity"),
+		},
+		"404 with trailing text after the status": {
+			err: setupCLIErr("Error: committing scaffold files: create tree: github api: 404 Not Found (Branch not found)"),
+		},
+		"step 404 on an earlier line only": {
+			err: setupCLIErr("Error: committing scaffold files: create commit: github api: 404 Not Found\n" +
+				"Error: getting repo info: get repo org/repo: github api: 404 Not Found"),
+		},
+		"step 404 in log output before a different final error": {
+			err: setupCLIErr("[setup] create blob for x: github api: 404 Not Found\n" +
+				"Error: committing scaffold files: update ref: github api: 422 Validation Failed (Reference update failed)"),
 		},
 		"422 validation": {
 			err: setupCLIErr("Error: committing scaffold files: update ref: github api: 422 Validation Failed (Reference update failed)"),
@@ -654,7 +703,7 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 			err: setupCLIErr("signal: killed"),
 		},
 		"signature outside the error line": {
-			err: setupCLIErr("[setup] retried: stream error: stream ID 3; CANCEL; received from peer\nError: committing scaffold files: create tree: github api: 404 Not Found"),
+			err: setupCLIErr("[setup] retried: stream error: stream ID 3; CANCEL; received from peer\nError: committing scaffold files: create tree: github api: 422 Unprocessable Entity"),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

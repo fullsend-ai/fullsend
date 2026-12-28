@@ -79,6 +79,27 @@ jobs:
       - name: Test frontmatter to real pi MCP launch
         run: go test -race -count=1 -timeout 120s ./internal/runtime -run TestPiBootstrap_DirectMCPRealPi
 
+      # The sandbox-pinned OpenCode binary on the host runner: the native hook
+      # probe runs on every PR, not only when sandbox-images.yml triggers.
+      - name: Install sandbox-pinned OpenCode for the native hook probe
+        run: |
+          OPENCODE_VERSION=$(awk -F= '/^ARG OPENCODE_VERSION=/{print $2}' images/sandbox/Containerfile)
+          OPENCODE_SHA256_AMD64=$(awk -F= '/^ARG OPENCODE_SHA256_AMD64=/{print $2}' images/sandbox/Containerfile)
+          test -n "$OPENCODE_VERSION"
+          test -n "$OPENCODE_SHA256_AMD64"
+          mkdir -p "$RUNNER_TEMP/opencode-test"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
+            -o "$RUNNER_TEMP/opencode-test/opencode.tar.gz"
+          echo "${OPENCODE_SHA256_AMD64}  $RUNNER_TEMP/opencode-test/opencode.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/opencode-test/opencode.tar.gz" -C "$RUNNER_TEMP/opencode-test" opencode
+
+      - name: Test OpenCode native hooks against the pinned binary
+        run: go test -race -count=1 -timeout 5m ./internal/runtime -run '^TestOpenCodeNativeHooks$' -v
+        env:
+          FULLSEND_REQUIRE_OPENCODE_PROBE: "1"
+          OPENCODE_HOOK_PROBE_BINARY: ${{ runner.temp }}/opencode-test/opencode
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:

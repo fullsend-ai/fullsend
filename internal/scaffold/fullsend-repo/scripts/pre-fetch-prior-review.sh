@@ -109,7 +109,11 @@ fi
 echo "prior_review_file=${PRIOR_FILE}" >> "${GITHUB_OUTPUT:-/dev/null}"
 
 if [[ "${BYTE_COUNT}" -gt 1 ]]; then
-    # Extract SHA from current section only (before sticky history sentinels)
+    # Extract SHA from current section only (before sticky history sentinels).
+    # Read-side shim: pre-#9334 CLIs folded prior results below the
+    # <!-- sticky:history-start --> sentinel when they edited one comment in
+    # place; #9517 removed the writer, and this cut stays until those old
+    # review comments have aged out of open PRs.
     CURRENT_SECTION="$(awk '/<!-- sticky:history-start -->/{exit} {print}' "${PRIOR_FILE}")"
     # sed -nE, not grep -oP: BSD grep (macOS) has no -P, so the PCRE
     # lookbehind exited with "invalid option" and the `|| true` swallowed

@@ -43,6 +43,12 @@ func envGitHubToken() string {
 	return ""
 }
 
+// githubEnvTokensForRedaction includes the lower-priority value even when
+// both variables are set. Do not run gh just to populate a scrubber.
+func githubEnvTokensForRedaction() []string {
+	return []string{envGHToken(), os.Getenv("GITHUB_TOKEN")}
+}
+
 // ghAuthTokenFn runs 'gh auth token'. Override in tests to avoid a
 // real GitHub CLI subprocess.
 var ghAuthTokenFn = func() ([]byte, error) {
@@ -218,6 +224,21 @@ func githubAPIURLForServer(serverBase, apiURL string) string {
 // two disagreeing) GITHUB_API_URL alone can never redirect a token.
 func configuredGitHubAPIURL() string {
 	return githubAPIURLForServer(githubServerBaseURLFn(), os.Getenv("GITHUB_API_URL"))
+}
+
+// checkGitHubServerUsable refuses a GITHUB_SERVER_URL that names a GitHub
+// instance whose API this CLI cannot use, such as one over plain HTTP or
+// one without its own GITHUB_API_URL: newConfiguredHostGitHubClient would
+// send that instance's token to api.github.com instead.
+func checkGitHubServerUsable() error {
+	server := strings.TrimSpace(os.Getenv("GITHUB_SERVER_URL"))
+	if server == "" || configuredGitHubAPIURL() != "" {
+		return nil
+	}
+	if u, err := url.Parse(server); err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+		return fmt.Errorf("GITHUB_SERVER_URL %q names a GitHub instance whose API this CLI cannot use (it needs https and GITHUB_API_URL set to that instance's API)", server)
+	}
+	return nil
 }
 
 // newConfiguredHostGitHubClient builds a GitHub API client for token that

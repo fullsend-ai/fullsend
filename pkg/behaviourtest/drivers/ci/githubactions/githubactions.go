@@ -9,16 +9,24 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/fullsend-ai/fullsend/internal/behaviourfail"
 	"github.com/fullsend-ai/fullsend/internal/config"
 	"github.com/fullsend-ai/fullsend/internal/forge"
+	gh "github.com/fullsend-ai/fullsend/internal/forge/github"
 	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/ci"
+	"github.com/fullsend-ai/fullsend/pkg/behaviourtest/drivers/env"
 )
 
+// pollInterval is how often a harness-run wait polls the run once it has
+// been detected. BEHAVIOUR_RUN_POLL_INTERVAL overrides it (a Go duration),
+// for a local forge where runs finish in seconds.
+var pollInterval = env.MustDuration("BEHAVIOUR_RUN_POLL_INTERVAL", 15*time.Second)
+
 const (
-	pollInterval = 15 * time.Second
 	// dispatchWait bounds how long WaitForHarnessAgent and friends wait
 	// for a harness run to settle. Raised from 12 to 20 minutes to give
 	// longer-running playback scenarios (which replay a full dummy-agent
@@ -67,6 +75,23 @@ const (
 	// Used to scope fail-fast and diagnostic queries to harness runs only,
 	// avoiding false positives from unrelated workflow failures.
 	harnessWorkflowFile = "fullsend.yaml"
+
+	// emptyMatrixGrace is how long WaitForHarnessAgent waits, once every
+	// harness run since the trigger has settled with an empty matrix and
+	// dispatched nothing, for a newer run (a redelivery or a second
+	// dispatch of the event) before it ends the wait (#10485). The wait
+	// also never ends this way before dispatchTimeout has passed since
+	// the trigger, the window the suite allows for a run to be created.
+	emptyMatrixGrace = 2 * time.Minute
+
+	// suiteDeadlineMargin is how long before the go test deadline
+	// (Driver.SuiteDeadline) every wait is capped to end, so a stuck wait
+	// fails one scenario with an infrastructure error instead of running
+	// into the suite timeout, which panics every running scenario and is
+	// never retried (#10485). It covers the timeout diagnostics
+	// (timeoutDiagnosticsBudget) and the scenario's log collection and
+	// teardown that follow a failed wait.
+	suiteDeadlineMargin = 5 * time.Minute
 )
 
 // Driver implements ci.Driver against GitHub Actions.
@@ -84,10 +109,87 @@ type Driver struct {
 	// the timeout branch — and the diagnostics it builds — can be
 	// exercised without waiting out dispatchWait on the wall clock.
 	nowFunc func() time.Time
+
+	// SuiteDeadline is the go test deadline of the suite the driver
+	// serves (testing.T.Deadline), or zero for none. Every wait is capped
+	// to end suiteDeadlineMargin before it, and a wait the cap ends
+	// returns an infrastructure-marked error (#10485), except a harness
+	// wait whose runs had all settled with an empty matrix (see
+	// WaitForHarnessAgent). It is set once at construction and never
+	// changed, so the driver stays safe to share.
+	SuiteDeadline time.Time
 }
 
 func New(client forge.Client, token string) ci.Driver {
 	return &Driver{Client: client, Token: token, afterFunc: time.After, nowFunc: time.Now}
+}
+
+// NewWithSuiteDeadline is New with Driver.SuiteDeadline set to
+// suiteDeadline. A zero suiteDeadline leaves the waits uncapped.
+func NewWithSuiteDeadline(client forge.Client, token string, suiteDeadline time.Time) ci.Driver {
+	return &Driver{Client: client, Token: token, afterFunc: time.After, nowFunc: time.Now, SuiteDeadline: suiteDeadline}
+}
+
+// waitDeadline is the deadline of one wait: its own budget from now, or
+// the suite cap (SuiteDeadline less suiteDeadlineMargin) when that comes
+// first.
+type waitDeadline struct {
+	at time.Time
+	// capped reports that the suite cap, not the wait's own budget, set
+	// at, so a wait that runs out of time was ended by the cap.
+	capped bool
+	suite  time.Time
+	// budget is how long the wait may last from its start: the wait's
+	// own budget, or less when the cap set at. Timeout messages report
+	// it, so a capped wait does not claim it ran for its full budget.
+	budget time.Duration
+}
+
+// deadlineFor returns the deadline of a wait that may last budget from
+// now, capped by SuiteDeadline (#10485).
+func (d *Driver) deadlineFor(budget time.Duration) waitDeadline {
+	now := d.now()
+	wd := waitDeadline{at: now.Add(budget), budget: budget}
+	if d.SuiteDeadline.IsZero() {
+		return wd
+	}
+	if limit := d.SuiteDeadline.Add(-suiteDeadlineMargin); limit.Before(wd.at) {
+		wd = waitDeadline{at: limit, capped: true, suite: d.SuiteDeadline, budget: max(limit.Sub(now), 0).Round(time.Second)}
+	}
+	return wd
+}
+
+// suiteCapText describes the cap for a timeout message that does not
+// wrap the wait's usual error.
+func (wd waitDeadline) suiteCapText() string {
+	return fmt.Sprintf("the wait was cut short at %s, %s before the go test deadline %s",
+		wd.at.UTC().Format(time.RFC3339), suiteDeadlineMargin, wd.suite.UTC().Format(time.RFC3339))
+}
+
+// timeout returns err, the error of a wait that ran out of time. When the
+// suite cap set the deadline, err is instead wrapped with the cap's
+// details and marked infrastructure (behaviourfail.Mark), so the suite's
+// infrastructure retry can rerun the scenario instead of the whole suite
+// panicking at its timeout (#10485).
+func (wd waitDeadline) timeout(err error) error {
+	if !wd.capped || err == nil {
+		return err
+	}
+	return behaviourfail.Mark(fmt.Errorf("%w; %s", err, wd.suiteCapText()), "wait cut short by the suite deadline")
+}
+
+// pollBound bounds one poll's API calls by what is left of the wait, so a
+// slow call or the client's rate-limit retries cannot run past the wait's
+// deadline, and with it past the suite cap.
+func (d *Driver) pollBound(ctx context.Context, wd waitDeadline) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, wd.at.Sub(d.now()))
+}
+
+// pollCutShort reports that a poll failed because pollBound's bound ran
+// out, not because the caller's ctx ended: the wait has run out of time.
+func pollCutShort(ctx, pollCtx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil &&
+		errors.Is(pollCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
 }
 
 // now returns the current time from nowFunc, falling back to time.Now
@@ -118,22 +220,54 @@ func nextBackoff(current, max time.Duration) time.Duration {
 	return next
 }
 
+// WaitForWorkflow waits for a run of workflowFile triggered by event after
+// the trigger time to be dispatched (within dispatchTimeout) and then to
+// complete successfully (within dispatchWait). Each poll's API calls are
+// bounded by the phase's deadline, so a rate-limited client cannot
+// stretch one poll past it, and a core quota exhausted until after the
+// deadline ends the wait at once (quotaExhaustedError, #10310).
+//
+// The dispatch phase compares the reset against its own 5-minute
+// deadline. A reset 5 to 10 minutes away, which an unbounded cached
+// listing used to sleep through, now ends the wait as infrastructure,
+// so the suite reruns the scenario on a fresh slot instead of waiting.
+//
+// Both phases are capped by SuiteDeadline (#10485). A phase the cap ends
+// returns an infrastructure-marked error; in the dispatch phase it does
+// not wrap ci.ErrWorkflowNotDispatched, like the quota error.
 func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile string, after time.Time, event string) (*forge.WorkflowRun, error) {
 	workflowFile = filepath.Base(workflowFile)
 	var triageRun *forge.WorkflowRun
 	var listErrs pollErrors
-	deadline := d.now().Add(dispatchTimeout)
+	// The quota error names the usual timeout but does not wrap
+	// ci.ErrWorkflowNotDispatched: a caller that retries a dispatch
+	// timeout would only meet the same exhausted quota.
+	dispatchHead := (&ci.NotDispatchedError{WorkflowFile: workflowFile, Event: event}).Error()
+	wd := d.deadlineFor(dispatchTimeout)
+	deadline := wd.at
 	interval := dispatchPollInit
-	for d.now().Before(deadline) {
+	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-d.timerAfter(interval):
 		}
 		interval = nextBackoff(interval, dispatchPollMax)
-		runs, err := d.Client.ListWorkflowRuns(ctx, owner, repo, workflowFile)
-		listErrs.record(ctx, err)
+		remaining := deadline.Sub(d.now())
+		if remaining < pollMinBudget {
+			break
+		}
+		if err := d.quotaExhaustedError(ctx, dispatchHead, owner, deadline, nil); err != nil {
+			return nil, err
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, remaining)
+		runs, err := d.Client.ListWorkflowRuns(pollCtx, owner, repo, workflowFile)
+		listErrs.record(pollCtx, err)
+		cancel()
 		if err != nil {
+			if qerr := d.quotaExhaustedError(ctx, dispatchHead, owner, deadline, takeRateLimited(&listErrs)); qerr != nil {
+				return nil, qerr
+			}
 			continue
 		}
 		if candidate := selectWorkflowRun(runs, after, event); candidate != nil {
@@ -147,32 +281,68 @@ func (d *Driver) WaitForWorkflow(ctx context.Context, owner, repo, workflowFile 
 	if triageRun == nil {
 		// The poll-error tail tells a blind wait (every listing failed)
 		// apart from one that listed successfully and found no run.
+		if wd.capped {
+			// Like the quota error, this does not wrap
+			// ci.ErrWorkflowNotDispatched: retrying the wait would only
+			// meet the same cap.
+			return nil, behaviourfail.Mark(fmt.Errorf("%s%s; %s", dispatchHead, listErrs.describe(nil, "polls"), wd.suiteCapText()),
+				"wait cut short by the suite deadline")
+		}
 		return nil, &ci.NotDispatchedError{WorkflowFile: workflowFile, Event: event, Detail: listErrs.describe(nil, "polls")}
 	}
 
-	deadline = time.Now().Add(dispatchWait)
-	for time.Now().Before(deadline) {
+	wd = d.deadlineFor(dispatchWait)
+	deadline = wd.at
+	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-d.timerAfter(pollInterval):
 		}
-		run, err := d.Client.GetWorkflowRun(ctx, owner, repo, triageRun.ID)
+		remaining := deadline.Sub(d.now())
+		if remaining < pollMinBudget {
+			break
+		}
+		head := fmt.Sprintf("workflow %s run %d did not complete within deadline", workflowFile, triageRun.ID)
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, nil); err != nil {
+			return nil, err
+		}
+		run, replacement, err := d.workflowCompletionPoll(ctx, remaining, owner, repo, workflowFile, triageRun.ID, after, event)
 		if err != nil {
+			if qerr := d.quotaExhaustedError(ctx, head, owner, deadline, err); qerr != nil {
+				return nil, qerr
+			}
 			continue
 		}
 		if run.Status == "completed" {
 			if run.Conclusion == "success" {
 				return run, nil
 			}
-			if replacement := selectSuccessfulWorkflowRun(latestRuns(ctx, d, owner, repo, workflowFile), after, event); replacement != nil && replacement.ID > triageRun.ID {
+			if replacement != nil && replacement.ID > triageRun.ID {
 				triageRun = replacement
 				continue
 			}
 			return run, fmt.Errorf("workflow %s run %d concluded with %q", workflowFile, run.ID, run.Conclusion)
 		}
 	}
-	return nil, fmt.Errorf("workflow %s run %d did not complete within deadline", workflowFile, triageRun.ID)
+	return nil, wd.timeout(fmt.Errorf("workflow %s run %d did not complete within deadline", workflowFile, triageRun.ID))
+}
+
+// workflowCompletionPoll performs one WaitForWorkflow completion poll
+// with its API calls bounded by the remaining wait budget. When the run
+// completed without success, it also returns the newest successful run
+// that could replace it, or nil.
+func (d *Driver) workflowCompletionPoll(ctx context.Context, remaining time.Duration, owner, repo, workflowFile string, runID int, after time.Time, event string) (run, replacement *forge.WorkflowRun, err error) {
+	ctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	run, err = d.Client.GetWorkflowRun(ctx, owner, repo, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if run.Status == "completed" && run.Conclusion != "success" {
+		replacement = selectSuccessfulWorkflowRun(latestRuns(ctx, d, owner, repo, workflowFile), after, event)
+	}
+	return run, replacement, nil
 }
 
 func latestRuns(ctx context.Context, d *Driver, owner, repo, workflowFile string) []forge.WorkflowRun {
@@ -247,9 +417,14 @@ func workflowRunMatches(run forge.WorkflowRun, triggerTime time.Time, event stri
 
 func (d *Driver) FindCompletedWorkflowRun(ctx context.Context, owner, repo, workflowFile string, after time.Time) (*forge.WorkflowRun, error) {
 	workflowFile = filepath.Base(workflowFile)
-	deadline := time.Now().Add(artifactRunWait)
-	for time.Now().Before(deadline) {
-		run, err := d.findCompletedWorkflowRunOnce(ctx, owner, repo, workflowFile, after)
+	wd := d.deadlineFor(artifactRunWait)
+	for d.now().Before(wd.at) {
+		pollCtx, cancel := d.pollBound(ctx, wd)
+		run, err := d.findCompletedWorkflowRunOnce(pollCtx, owner, repo, workflowFile, after)
+		cancel()
+		if pollCutShort(ctx, pollCtx, err) {
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -262,7 +437,7 @@ func (d *Driver) FindCompletedWorkflowRun(ctx context.Context, owner, repo, work
 		case <-d.timerAfter(artifactRunPoll):
 		}
 	}
-	return nil, fmt.Errorf("no completed workflow run for %s after %s", workflowFile, after.Format(time.RFC3339))
+	return nil, wd.timeout(fmt.Errorf("no completed workflow run for %s after %s", workflowFile, after.Format(time.RFC3339)))
 }
 
 func (d *Driver) findCompletedWorkflowRunOnce(ctx context.Context, owner, repo, workflowFile string, after time.Time) (*forge.WorkflowRun, error) {
@@ -431,10 +606,16 @@ func (d *Driver) DownloadAgentArtifactsAfter(ctx context.Context, owner, repo, a
 }
 
 func (d *Driver) downloadArtifactAfter(ctx context.Context, owner, repo, artifactName string, after time.Time, destDir string, waitForRun bool, matches func(string) bool) error {
-	deadline := time.Now().Add(artifactRunWait)
+	wd := d.deadlineFor(artifactRunWait)
+	deadline := wd.at
 	var lastNewestCreatedAt string
-	for time.Now().Before(deadline) {
-		arts, err := d.Client.ListRepositoryArtifacts(ctx, owner, repo, 100)
+	for d.now().Before(deadline) {
+		pollCtx, cancel := d.pollBound(ctx, wd)
+		arts, err := d.Client.ListRepositoryArtifacts(pollCtx, owner, repo, 100)
+		cancel()
+		if pollCutShort(ctx, pollCtx, err) {
+			break
+		}
 		if err != nil {
 			return err
 		}
@@ -468,10 +649,28 @@ func (d *Driver) downloadArtifactAfter(ctx context.Context, owner, repo, artifac
 				// they finish, so wait for the run to reach a terminal
 				// status before listing it, or a partial set is downloaded.
 				if err := d.waitForRunCompleted(ctx, owner, repo, runID, deadline); err != nil {
+					// Its only errors are a cancelled ctx, the (already
+					// marked) quota error and running out of time.
+					if ctx.Err() == nil && !behaviourfail.Is(err) {
+						err = wd.timeout(err)
+					}
 					return err
 				}
 			}
-			return d.downloadArtifactsFromRun(ctx, owner, repo, runID, artifactName, destDir, matches)
+			if d.SuiteDeadline.IsZero() {
+				return d.downloadArtifactsFromRun(ctx, owner, repo, runID, artifactName, destDir, matches)
+			}
+			// The download is a transfer, not a poll, so the discovery
+			// budget does not bound it, but the suite cap does: a stalled
+			// listing or download must not run into the go test deadline.
+			capWD := waitDeadline{at: d.SuiteDeadline.Add(-suiteDeadlineMargin), capped: true, suite: d.SuiteDeadline}
+			dlCtx, cancel := d.pollBound(ctx, capWD)
+			defer cancel()
+			err := d.downloadArtifactsFromRun(dlCtx, owner, repo, runID, artifactName, destDir, matches)
+			if pollCutShort(ctx, dlCtx, err) {
+				return capWD.timeout(fmt.Errorf("artifact %q download from run %d did not finish: %w", artifactName, runID, err))
+			}
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -479,26 +678,47 @@ func (d *Driver) downloadArtifactAfter(ctx context.Context, owner, repo, artifac
 		case <-d.timerAfter(artifactRunPoll):
 		}
 	}
-	return fmt.Errorf("artifact %q not found after %s", artifactName, after.Format(time.RFC3339))
+	return wd.timeout(fmt.Errorf("artifact %q not found after %s", artifactName, after.Format(time.RFC3339)))
 }
 
 // waitForRunCompleted polls the run until it is completed, the context ends,
 // or the deadline passes. If completion is not confirmed by the deadline it
 // returns a timeout error (wrapping the last run lookup error, if any), so the
 // caller never reports a possibly partial artifact set as complete.
+//
+// Each lookup is bounded by the deadline, a lookup cut short by it is not
+// reported as the last error, and a core quota exhausted until after the
+// deadline ends the wait at once (quotaExhaustedError, #10310).
 func (d *Driver) waitForRunCompleted(ctx context.Context, owner, repo string, runID int, deadline time.Time) error {
 	var lastErr error
 	lastStatus := ""
-	for time.Now().Before(deadline) {
-		run, err := d.Client.GetWorkflowRun(ctx, owner, repo, runID)
-		if err == nil {
+	head := fmt.Sprintf("workflow run %d did not complete before the artifact wait deadline", runID)
+	for {
+		remaining := deadline.Sub(d.now())
+		if remaining <= 0 {
+			break
+		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, nil); err != nil {
+			return err
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, remaining)
+		run, err := d.Client.GetWorkflowRun(pollCtx, owner, repo, runID)
+		cutShort := err != nil && errors.Is(pollCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+		cancel()
+		switch {
+		case err == nil:
 			if run.Status == "completed" {
 				return nil
 			}
 			lastErr = nil
 			lastStatus = run.Status
-		} else {
+		case !cutShort:
 			lastErr = err
+		}
+		if err != nil {
+			if qerr := d.quotaExhaustedError(ctx, head, owner, deadline, err); qerr != nil {
+				return qerr
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -800,6 +1020,12 @@ func (d *Driver) describeAgentJob(ctx context.Context, owner, repo string, runID
 	if err != nil {
 		return fmt.Sprintf("job lookup failed: %v", err)
 	}
+	return describeAgentJobs(jobs, agent)
+}
+
+// describeAgentJobs is describeAgentJob for a run's job list that has
+// already been read.
+func describeAgentJobs(jobs []forge.WorkflowJob, agent string) string {
 	if len(jobs) == 0 {
 		return "no jobs listed for run (not populated yet?)"
 	}
@@ -885,6 +1111,11 @@ type pollErrors struct {
 	failed   int
 	cutShort int
 	last     error
+
+	// rateLimited is the first GitHub rate-limit failure recorded since
+	// the last takeRateLimited, so a wait loop can check, after each
+	// poll, whether that poll hit an exhausted quota.
+	rateLimited error
 }
 
 // record classifies the outcome of one call made under ctx.
@@ -899,6 +1130,78 @@ func (p *pollErrors) record(ctx context.Context, err error) {
 	}
 	p.failed++
 	p.last = err
+	if p.rateLimited == nil && gh.IsRateLimitError(err) {
+		p.rateLimited = err
+	}
+}
+
+// takeRateLimited returns the first rate-limit failure any of ps
+// recorded since the previous call, and clears it from all of them.
+func takeRateLimited(ps ...*pollErrors) error {
+	var first error
+	for _, p := range ps {
+		if first == nil {
+			first = p.rateLimited
+		}
+		p.rateLimited = nil
+	}
+	return first
+}
+
+// quotaExhaustedError ends a wait whose org's primary GitHub core quota
+// is exhausted until after the wait's deadline, since no poll can
+// succeed before then (#10310). The waits call it before each poll and
+// after each poll that did not settle, whatever that poll returned. A
+// poll does not reliably fail with a rate-limit error on such a quota:
+// an uncached request fails at once when the reset is past its context
+// deadline, but the cached listings (ListWorkflowRuns,
+// ListRepositoryArtifacts and friends) fetch detached under the
+// client's own 10-minute bound, so with a reset inside that bound the
+// poll sleeps towards the reset and is cut short by the wait's deadline
+// instead. Both cases leave the client's last rate-limit reading
+// (forge.RateLimitReporter) at remaining=0 with the reset, which is
+// what this checks.
+//
+// The returned error contains head, the wait's usual timeout text,
+// names the org (owner) and the reset time, wraps pollErr when it is a
+// GitHub rate-limit error, and is marked as an infrastructure failure
+// (the mark prefixes the text) so the suite's infrastructure retry can
+// rerun the scenario on a fresh slot.
+//
+// The reading is client-wide. The behaviour suite builds one client per
+// org, so it is the same org's quota; a concurrent request can replace
+// it with another resource's reading, and then the wait keeps today's
+// behaviour. It returns nil, keeping today's behaviour, unless the
+// client reports a core quota (or an unnamed resource) with remaining=0
+// and a reset after deadline: a reset before the deadline is waited out
+// by the client within a poll, secondary rate limits leave remaining
+// above zero, and a client that reports no reading gives no reset time
+// to compare. A cancelled ctx also returns nil, so the wait reports the
+// cancellation, which stays a scenario failure.
+func (d *Driver) quotaExhaustedError(ctx context.Context, head, owner string, deadline time.Time, pollErr error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+	reporter, ok := d.Client.(forge.RateLimitReporter)
+	if !ok {
+		return nil
+	}
+	rl, seen := reporter.RateLimit()
+	if !seen || rl.Remaining != 0 || rl.Reset.IsZero() || !rl.Reset.After(deadline) {
+		return nil
+	}
+	if rl.Resource != "" && rl.Resource != "core" {
+		return nil
+	}
+	msg := fmt.Sprintf("%s; github core quota for org %q is exhausted until %s, after the wait deadline %s (github rate limit: %s)",
+		head, owner, rl.Reset.UTC().Format(time.RFC3339), deadline.UTC().Format(time.RFC3339), rl)
+	var err error
+	if pollErr != nil && gh.IsRateLimitError(pollErr) {
+		err = fmt.Errorf("%s: %w", msg, pollErr)
+	} else {
+		err = errors.New(msg)
+	}
+	return behaviourfail.Mark(err, "github core quota exhausted")
 }
 
 // lastDelayRe strips the jittered retry delay the GitHub client embeds
@@ -1244,11 +1547,25 @@ func (d *Driver) runHasAgentJob(ctx context.Context, owner, repo string, runID i
 //
 // Listing failures never end the wait — the loop keeps polling — but they
 // are counted and reported on timeout so that a wait spent rate limited
-// is not mistaken for a harness that never ran (#6697).
+// is not mistaken for a harness that never ran (#6697). The one exception
+// is a core quota exhausted until after the wait's deadline, read before
+// and after each poll: that ends the wait at once (quotaExhaustedError,
+// #10310).
+//
+// The wait also ends early, returning the newest run with the empty-matrix
+// diagnosis, once every harness run since the trigger has completed
+// without dispatching anything and no newer run has appeared for
+// emptyMatrixGrace (settledEmptyMatrix, #10485): such a wait can never
+// succeed. A wait capped by SuiteDeadline that runs out of time returns an
+// infrastructure-marked error, unless every run had already settled with
+// an empty matrix: that stays the unmarked empty-matrix diagnosis.
 func (d *Driver) WaitForHarnessAgent(ctx context.Context, owner, repo, agent string, after time.Time) (*forge.WorkflowRun, error) {
-	deadline := d.now().Add(dispatchWait)
+	wd := d.deadlineFor(dispatchWait)
+	deadline := wd.at
 	interval := dispatchPollInit
 	var artifactErrs, runsErrs, lookupErrs pollErrors
+	var watch emptyMatrixWatch
+	head := fmt.Sprintf("harness agent %q did not complete successfully", agent)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1262,14 +1579,237 @@ func (d *Driver) WaitForHarnessAgent(ctx context.Context, owner, repo, agent str
 		if remaining < pollMinBudget {
 			break
 		}
-		run, done, err := d.harnessPollOnce(ctx, remaining, owner, repo, agent, after, &artifactErrs, &runsErrs, &lookupErrs)
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, nil); err != nil {
+			return nil, err
+		}
+		// Only a poll that checks the settled state again may confirm it.
+		watch.confirmed = false
+		run, done, err := d.harnessPollOnce(ctx, remaining, owner, repo, agent, after, &artifactErrs, &runsErrs, &lookupErrs, &watch)
 		if done {
 			return run, err
 		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, takeRateLimited(&artifactErrs, &runsErrs, &lookupErrs)); err != nil {
+			return nil, err
+		}
 	}
 
-	return nil, fmt.Errorf("harness agent %q did not complete successfully; %s",
-		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, artifactErrs, lookupErrs))
+	if wd.capped && watch.confirmed {
+		// The cap ended the wait during the grace period, after the last
+		// poll confirmed the settled state with every check the early end
+		// makes except the grace: dispatchTimeout had passed and the
+		// paginated listing showed no other run. That is the early end's
+		// diagnosis, not an infrastructure failure: it stays scenario, so
+		// a real deny (such as the mint 5xx of #9473) is not retried away
+		// (#10472).
+		return watch.newest, fmt.Errorf("harness agent %q will not run: %s, and the suite deadline ended the wait before the %s grace for a newer run was up (%s); %s",
+			agent, watch.diag, emptyMatrixGrace, wd.suiteCapText(), watch.runDiag)
+	}
+	return nil, wd.timeout(fmt.Errorf("harness agent %q did not complete successfully; %s",
+		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, artifactErrs, lookupErrs)))
+}
+
+// emptyMatrixWatch is WaitForHarnessAgent's state between polls for
+// settledEmptyMatrix.
+type emptyMatrixWatch struct {
+	// verdicts caches the decided verdict of each completed run attempt,
+	// so a settled run's jobs are not listed again on every poll.
+	verdicts map[runAttempt]emptyMatrixVerdict
+	// runs names the set of runs the settled state was last seen with,
+	// and since is when it was first seen with that set.
+	runs  string
+	since time.Time
+	// newest, diag and runDiag are the newest run of the settled set and
+	// the diagnosis an early end would return, kept so a wait the suite
+	// cap ends during the grace period still reports it as a scenario
+	// failure (see WaitForHarnessAgent).
+	newest  *forge.WorkflowRun
+	diag    string
+	runDiag string
+	// confirmed reports that the latest poll found the settled state
+	// with every check the early end makes except the grace period.
+	// WaitForHarnessAgent clears it before each poll.
+	confirmed bool
+}
+
+type runAttempt struct{ id, attempt int }
+
+// emptyMatrixVerdict says whether a completed run dispatched nothing,
+// keeping its jobs for the diagnosis when it did not.
+type emptyMatrixVerdict struct {
+	empty bool
+	jobs  []forge.WorkflowJob
+}
+
+func (w *emptyMatrixWatch) reset() {
+	w.runs = ""
+	w.since = time.Time{}
+	w.newest = nil
+	w.diag, w.runDiag = "", ""
+	w.confirmed = false
+}
+
+// emptyMatrixVerdictFor classifies a completed run's jobs. The run is
+// empty when its Harness dispatch job succeeded, the unexpanded matrix
+// job (harnessJobPlaceholder) is listed, and every job other than Route
+// and Harness dispatch was skipped: no harness and no built-in stage ran,
+// so nothing in the run can still produce the agent or an event that
+// would. decided is false when the listing may still lag (a job missing
+// or not yet completed), so the verdict must not be cached.
+func emptyMatrixVerdictFor(jobs []forge.WorkflowJob) (v emptyMatrixVerdict, decided bool) {
+	var dispatch, placeholder bool
+	for _, j := range jobs {
+		switch {
+		case strings.HasSuffix(j.Name, harnessDispatchJobSuffix):
+			if j.Status != "completed" {
+				return emptyMatrixVerdict{}, false
+			}
+			if j.Conclusion != "success" {
+				return emptyMatrixVerdict{}, true
+			}
+			dispatch = true
+		case strings.HasSuffix(j.Name, "Route"):
+			// Route only decides which built-in stages run; a stage it
+			// scheduled shows as a job of its own.
+		case j.Status != "completed":
+			return emptyMatrixVerdict{}, false
+		case j.Conclusion != "skipped":
+			return emptyMatrixVerdict{}, true
+		case strings.HasSuffix(j.Name, harnessJobPlaceholder):
+			placeholder = true
+		}
+	}
+	if !dispatch || !placeholder {
+		return emptyMatrixVerdict{}, false
+	}
+	return emptyMatrixVerdict{empty: true, jobs: jobs}, true
+}
+
+// settledEmptyMatrix ends WaitForHarnessAgent early when the wait can
+// never succeed (#10485): every harness run since the trigger that was
+// not cancelled and ran a job has completed with an empty matrix and
+// nothing else run (emptyMatrixVerdictFor), and that same set of runs
+// has held for emptyMatrixGrace, so no newer run — a redelivery or a
+// second dispatch for the event — has appeared. It also waits until
+// dispatchTimeout has passed since the trigger, the window the suite
+// allows a run to be created, in case the settled run belongs to an
+// earlier event and the trigger's own run is still to come.
+//
+// runs is one page of the newest runs (listHarnessRunsAfter), enough to
+// start the grace period. Once dispatchTimeout has passed, the check
+// lists every run back to the trigger instead, on every poll: a run the
+// page no longer shows may be the agent's own, still in progress, pushed
+// off by newer runs its events created. A poll that passes every check
+// but the grace marks the watch confirmed (see WaitForHarnessAgent's
+// suite-cap case).
+//
+// It returns the newest of those runs, so the caller can save its logs,
+// and an error carrying describeAgentJob's diagnosis; nil when the wait
+// should go on. A lookup that fails leaves the watch as it is.
+func (d *Driver) settledEmptyMatrix(ctx context.Context, owner, repo, agent string, after time.Time, runs []forge.WorkflowRun, w *emptyMatrixWatch, lookupErrs *pollErrors) (*forge.WorkflowRun, error) {
+	now := d.now()
+	complete := !now.Before(after.Add(dispatchTimeout))
+	if complete {
+		// A run still going on the page already rules the early end out
+		// on the full listing too, so skip paging for it: that is the
+		// usual state of a healthy wait, and paging costs quota.
+		for _, r := range runs {
+			if !runOutOfEmptyMatrixSet(r) && r.Status != "completed" {
+				w.reset()
+				return nil, nil
+			}
+		}
+		all, err := d.listHarnessRunsAfterPaginated(ctx, owner, repo, after)
+		lookupErrs.record(ctx, err)
+		if err != nil {
+			return nil, nil
+		}
+		runs = all
+	}
+	var eligible []forge.WorkflowRun
+	for _, r := range runs {
+		if runOutOfEmptyMatrixSet(r) {
+			continue
+		}
+		if r.Status != "completed" {
+			w.reset()
+			return nil, nil
+		}
+		eligible = append(eligible, r)
+	}
+	if len(eligible) == 0 {
+		w.reset()
+		return nil, nil
+	}
+	var newest forge.WorkflowRun
+	var newestJobs []forge.WorkflowJob
+	keys := make([]string, 0, len(eligible))
+	seen := make(map[runAttempt]bool, len(eligible))
+	for _, r := range eligible {
+		key := runAttempt{id: r.ID, attempt: r.RunAttempt}
+		if seen[key] {
+			// A paginated listing can repeat a run that moved pages.
+			continue
+		}
+		seen[key] = true
+		v, ok := d.emptyMatrixVerdictOf(ctx, owner, repo, r, w, lookupErrs)
+		if !ok {
+			return nil, nil
+		}
+		if !v.empty {
+			w.reset()
+			return nil, nil
+		}
+		keys = append(keys, fmt.Sprintf("%d:%d", r.ID, r.RunAttempt))
+		if len(keys) == 1 || workflowRunNewer(r, newest) {
+			newest, newestJobs = r, v.jobs
+		}
+	}
+	slices.Sort(keys)
+	set := strings.Join(keys, ",")
+	if w.since.IsZero() || w.runs != set {
+		w.runs, w.since = set, now
+	}
+	if !complete {
+		return nil, nil
+	}
+	w.newest = &newest
+	w.diag = fmt.Sprintf("%d harness run(s) since the trigger completed without dispatching anything", len(keys))
+	w.runDiag = fmt.Sprintf("run %d (url=%s): %s", newest.ID, newest.HTMLURL, describeAgentJobs(newestJobs, agent))
+	w.confirmed = true
+	if now.Sub(w.since) < emptyMatrixGrace {
+		return nil, nil
+	}
+	return &newest, fmt.Errorf("harness agent %q will not run: %s, and no newer run appeared within %s; %s",
+		agent, w.diag, emptyMatrixGrace, w.runDiag)
+}
+
+// emptyMatrixVerdictOf returns the empty-matrix verdict of a completed
+// run, from the watch's cache or by listing the run's jobs. ok is false
+// when the job lookup failed.
+func (d *Driver) emptyMatrixVerdictOf(ctx context.Context, owner, repo string, r forge.WorkflowRun, w *emptyMatrixWatch, lookupErrs *pollErrors) (v emptyMatrixVerdict, ok bool) {
+	key := runAttempt{id: r.ID, attempt: r.RunAttempt}
+	if v, cached := w.verdicts[key]; cached {
+		return v, true
+	}
+	jobs, err := d.Client.ListWorkflowRunJobs(ctx, owner, repo, r.ID)
+	lookupErrs.record(ctx, err)
+	if err != nil {
+		return emptyMatrixVerdict{}, false
+	}
+	v, decided := emptyMatrixVerdictFor(jobs)
+	if decided {
+		if w.verdicts == nil {
+			w.verdicts = make(map[runAttempt]emptyMatrixVerdict)
+		}
+		w.verdicts[key] = v
+	}
+	return v, true
+}
+
+// runOutOfEmptyMatrixSet reports a run settledEmptyMatrix leaves out: a
+// cancelled run, or one that ran no job.
+func runOutOfEmptyMatrixSet(r forge.WorkflowRun) bool {
+	return (r.Status == "completed" && r.Conclusion == "cancelled") || runRanNoJob(r)
 }
 
 // harnessPollOnce performs one WaitForHarnessAgent poll with its API
@@ -1277,8 +1817,9 @@ func (d *Driver) WaitForHarnessAgent(ctx context.Context, owner, repo, agent str
 // retries (up to five, each waiting on Retry-After) cannot stretch a
 // poll past the deadline — attempt 1 of the #6647 flake ran 26 minutes
 // against a 12-minute dispatchWait. done reports whether the wait should
-// end with the returned run/error.
-func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, owner, repo, agent string, after time.Time, artifactErrs, runsErrs, lookupErrs *pollErrors) (run *forge.WorkflowRun, done bool, err error) {
+// end with the returned run/error. watch carries settledEmptyMatrix's
+// state between polls; nil skips that check.
+func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, owner, repo, agent string, after time.Time, artifactErrs, runsErrs, lookupErrs *pollErrors, watch *emptyMatrixWatch) (run *forge.WorkflowRun, done bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, remaining)
 	defer cancel()
 	artifactName := "fullsend-" + agent
@@ -1348,8 +1889,8 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 	// but only attribute failure to runs that actually scheduled
 	// this agent's harness job. A newer pending or successful run
 	// for the same agent supersedes an earlier failure (#7574).
-	recentRuns, err := d.listHarnessRunsAfter(ctx, owner, repo, after)
-	runsErrs.record(ctx, err)
+	recentRuns, runsErr := d.listHarnessRunsAfter(ctx, owner, repo, after)
+	runsErrs.record(ctx, runsErr)
 	for _, r := range recentRuns {
 		if r.Status != "completed" || !isTerminalFailure(r.Conclusion) {
 			continue
@@ -1373,6 +1914,11 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 		return &failed, true, fmt.Errorf("harness agent %q: workflow run %d concluded with %q before producing artifact (url=%s)",
 			agent, r.ID, r.Conclusion, r.HTMLURL)
 	}
+	if watch != nil && runsErr == nil {
+		if settled, err := d.settledEmptyMatrix(ctx, owner, repo, agent, after, recentRuns, watch, lookupErrs); err != nil {
+			return settled, true, err
+		}
+	}
 	return nil, false, nil
 }
 
@@ -1385,9 +1931,11 @@ func (d *Driver) harnessPollOnce(ctx context.Context, remaining time.Duration, o
 // so a terminal failure on an eligible, not-yet-consumed run is reported
 // directly.
 func (d *Driver) WaitForHarnessAgentRound(ctx context.Context, owner, repo, agent string, after time.Time, consumed map[int]bool) (*forge.WorkflowRun, error) {
-	deadline := d.now().Add(dispatchWait)
+	wd := d.deadlineFor(dispatchWait)
+	deadline := wd.at
 	interval := dispatchPollInit
 	var runsErrs, lookupErrs pollErrors
+	head := fmt.Sprintf("harness agent %q did not complete a new round successfully", agent)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1399,13 +1947,19 @@ func (d *Driver) WaitForHarnessAgentRound(ctx context.Context, owner, repo, agen
 		if remaining < pollMinBudget {
 			break
 		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, nil); err != nil {
+			return nil, err
+		}
 		run, done, err := d.harnessRoundPollOnce(ctx, remaining, owner, repo, agent, after, consumed, &runsErrs, &lookupErrs)
 		if done {
 			return run, err
 		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, takeRateLimited(&runsErrs, &lookupErrs)); err != nil {
+			return nil, err
+		}
 	}
-	return nil, fmt.Errorf("harness agent %q did not complete a new round successfully; %s",
-		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, pollErrors{}, lookupErrs))
+	return nil, wd.timeout(fmt.Errorf("harness agent %q did not complete a new round successfully; %s",
+		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, pollErrors{}, lookupErrs)))
 }
 
 // harnessRoundPollOnce performs one WaitForHarnessAgentRound poll. It scans
@@ -1630,9 +2184,11 @@ func (d *Driver) hasSupersedingAgentRun(ctx context.Context, owner, repo, agent 
 // Listing failures are recorded and reported on timeout, as in
 // WaitForHarnessAgent.
 func (d *Driver) WaitForFailedHarnessAgent(ctx context.Context, owner, repo, agent string, after time.Time) (*forge.WorkflowRun, error) {
-	deadline := d.now().Add(dispatchWait)
+	wd := d.deadlineFor(dispatchWait)
+	deadline := wd.at
 	interval := dispatchPollInit
 	var artifactErrs, runsErrs, lookupErrs pollErrors
+	head := fmt.Sprintf("harness agent %q did not complete with a failure", agent)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1644,14 +2200,20 @@ func (d *Driver) WaitForFailedHarnessAgent(ctx context.Context, owner, repo, age
 		if remaining < pollMinBudget {
 			break
 		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, nil); err != nil {
+			return nil, err
+		}
 		run, done, err := d.failedHarnessPollOnce(ctx, remaining, owner, repo, agent, after, &artifactErrs, &runsErrs, &lookupErrs)
 		if done {
 			return run, err
 		}
+		if err := d.quotaExhaustedError(ctx, head, owner, deadline, takeRateLimited(&artifactErrs, &runsErrs, &lookupErrs)); err != nil {
+			return nil, err
+		}
 	}
 
-	return nil, fmt.Errorf("harness agent %q did not complete with a failure; %s",
-		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, artifactErrs, lookupErrs))
+	return nil, wd.timeout(fmt.Errorf("harness agent %q did not complete with a failure; %s",
+		agent, d.harnessTimeoutDiagnostics(ctx, owner, repo, agent, after, runsErrs, artifactErrs, lookupErrs)))
 }
 
 // failedHarnessPollOnce performs one WaitForFailedHarnessAgent poll with
@@ -1731,23 +2293,36 @@ func (d *Driver) failedHarnessPollOnce(ctx context.Context, remaining time.Durat
 // classified by its final conclusion instead of being counted while its
 // cancellation is still in progress.
 func (d *Driver) CountHarnessDispatches(ctx context.Context, owner, repo, agent string, after time.Time) (int, error) {
-	deadline := d.now().Add(dispatchWait)
+	wd := d.deadlineFor(dispatchWait)
+	deadline := wd.at
 	completedJobs := make(map[forge.WorkflowRun][]forge.WorkflowJob)
+	lastPending := -1
 	for {
-		count, pending, err := d.settleHarnessDispatchCount(ctx, owner, repo, agent, after, completedJobs)
+		pollCtx, cancel := d.pollBound(ctx, wd)
+		count, pending, err := d.settleHarnessDispatchCount(pollCtx, owner, repo, agent, after, completedJobs)
+		cancel()
+		cut := pollCutShort(ctx, pollCtx, err)
+		if cut {
+			pending, err = lastPending, nil
+		}
 		if err != nil {
 			return 0, err
 		}
 		if pending == 0 {
 			return count, nil
 		}
-		if d.now().After(deadline) {
+		lastPending = pending
+		if cut || d.now().After(deadline) {
 			msg := fmt.Sprintf("harness %q dispatch count did not settle: %d run(s) still pending after %s",
-				agent, pending, dispatchWait)
+				agent, pending, wd.budget)
+			if pending < 0 {
+				msg = fmt.Sprintf("harness %q dispatch count did not settle: the run listing did not finish within %s",
+					agent, wd.budget)
+			}
 			if line := d.describeRateLimitState(); line != "" {
 				msg += "; " + line
 			}
-			return 0, errors.New(msg)
+			return 0, wd.timeout(errors.New(msg))
 		}
 		select {
 		case <-ctx.Done():
@@ -1784,6 +2359,15 @@ const (
 	// jobsFatal: the listing error is unexpected and must fail the caller.
 	jobsFatal
 )
+
+// runRanNoJob reports whether a completed run ran no job: skipped (every
+// job's if: was false, e.g. the shim's run for a fork pull request) or
+// action_required (held for a maintainer's approval, e.g. a first-time
+// contributor's fork pull request on pull_request, #9221). Such a run holds
+// no agent work and no dispatch decision, and its job listing can 404.
+func runRanNoJob(r forge.WorkflowRun) bool {
+	return r.Status == "completed" && (r.Conclusion == "skipped" || r.Conclusion == "action_required")
+}
 
 // classifyJobsError is the only place that maps a run's status and a
 // jobs-listing error to a tolerance rule. The dispatch-count and
@@ -1834,7 +2418,7 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 		return 0, 0, err
 	}
 	for _, r := range allRuns {
-		if r.Status == "completed" && r.Conclusion == "skipped" {
+		if runRanNoJob(r) {
 			continue
 		}
 		if runUnstarted(r.Status) {
@@ -1903,7 +2487,9 @@ func (d *Driver) settleHarnessDispatchCount(ctx context.Context, owner, repo, ag
 // not been created yet. Cancelled runs are concurrency noise and are
 // ignored.
 func (d *Driver) WaitForHarnessEmptyMatrix(ctx context.Context, owner, repo string, after time.Time) (*forge.WorkflowRun, error) {
-	deadline := d.now().Add(dispatchWait)
+	const emptyMatrixHead = "harness dispatch did not settle with an empty matrix"
+	wd := d.deadlineFor(dispatchWait)
+	deadline := wd.at
 	interval := dispatchPollInit
 	var lastErr error
 	var state string
@@ -1918,6 +2504,9 @@ func (d *Driver) WaitForHarnessEmptyMatrix(ctx context.Context, owner, repo stri
 		if remaining < pollMinBudget {
 			break
 		}
+		if qerr := d.quotaExhaustedError(ctx, emptyMatrixHead, owner, deadline, nil); qerr != nil {
+			return nil, qerr
+		}
 		run, done, err := d.emptyMatrixPollOnce(ctx, remaining, owner, repo, after, &state)
 		if done {
 			return run, err
@@ -1925,15 +2514,18 @@ func (d *Driver) WaitForHarnessEmptyMatrix(ctx context.Context, owner, repo stri
 		if err != nil {
 			lastErr = err
 		}
+		if qerr := d.quotaExhaustedError(ctx, emptyMatrixHead, owner, deadline, err); qerr != nil {
+			return nil, qerr
+		}
 	}
-	msg := fmt.Sprintf("harness dispatch did not settle with an empty matrix within %s: %s", dispatchWait, state)
+	msg := fmt.Sprintf("harness dispatch did not settle with an empty matrix within %s: %s", wd.budget, state)
 	if lastErr != nil {
 		msg += fmt.Sprintf(" (last lookup error: %v)", lastErr)
 	}
 	if line := d.describeRateLimitState(); line != "" {
 		msg += "; " + line
 	}
-	return nil, errors.New(msg)
+	return nil, wd.timeout(errors.New(msg))
 }
 
 // emptyMatrixPollOnce performs one WaitForHarnessEmptyMatrix poll with
@@ -1956,9 +2548,9 @@ func (d *Driver) emptyMatrixPollOnce(ctx context.Context, remaining time.Duratio
 	pending := 0
 	for i := range runs {
 		r := runs[i]
-		// A skipped run ran no job, e.g. the shim's run for a bot comment,
-		// so it holds no dispatch decision.
-		if r.Status == "completed" && (r.Conclusion == "cancelled" || r.Conclusion == "skipped") {
+		// A skipped or approval-held run ran no job, e.g. the shim's run
+		// for a bot comment, so it holds no dispatch decision.
+		if (r.Status == "completed" && r.Conclusion == "cancelled") || runRanNoJob(r) {
 			continue
 		}
 		if r.Status != "completed" {
@@ -2039,7 +2631,7 @@ func (d *Driver) AssertNoHarnessAgentArtifact(ctx context.Context, owner, repo, 
 		return err
 	}
 	for _, r := range allRuns {
-		if r.Status == "completed" && r.Conclusion == "skipped" {
+		if runRanNoJob(r) {
 			continue
 		}
 		jobs, err := d.Client.ListWorkflowRunJobs(ctx, owner, repo, r.ID)

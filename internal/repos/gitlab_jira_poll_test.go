@@ -45,7 +45,7 @@ func jiraGLRequest(fc *forge.FakeClient, dryRun bool) jiraPollRequest {
 func currentJiraSchedule(id int64) forge.PipelineSchedule {
 	return forge.PipelineSchedule{
 		ID: id, Description: jiraPollScheduleSpec.Description, Ref: "main",
-		Cron: jiraPollScheduleSpec.Cron, CronTimezone: "UTC", Active: true,
+		Cron: jiraPollScheduleSpec.ForRepo(jiraGLOwner, jiraGLRepo).Cron, CronTimezone: "UTC", Active: true,
 	}
 }
 
@@ -53,7 +53,7 @@ func currentJiraSchedule(id int64) forge.PipelineSchedule {
 // touch: the managed event-polling schedules and a user-owned one.
 func unrelatedSchedules() []forge.PipelineSchedule {
 	var out []forge.PipelineSchedule
-	for i, spec := range PipelineScheduleSpecs() {
+	for i, spec := range PipelineScheduleSpecsFor(jiraGLOwner, jiraGLRepo) {
 		out = append(out, forge.PipelineSchedule{
 			ID: int64(500 + i), Description: spec.Description, Ref: "main",
 			Cron: spec.Cron, CronTimezone: "UTC", Active: true,
@@ -121,7 +121,7 @@ func TestGitLabJiraPoll_EnsureCreatesSchedule(t *testing.T) {
 	created := fc.CreatedSchedules[0]
 	assert.Equal(t, "fullsend jira poll", created.Description)
 	assert.Equal(t, "main", created.Ref)
-	assert.Equal(t, jiraPollScheduleSpec.Cron, created.Cron)
+	assert.Equal(t, jiraPollScheduleSpec.ForRepo(jiraGLOwner, jiraGLRepo).Cron, created.Cron)
 	assert.True(t, created.Active)
 	assert.Empty(t, created.Variables, "no URL, project, or JQL override")
 	assert.Empty(t, fc.DeletedScheduleIDs)
@@ -166,7 +166,7 @@ func TestGitLabJiraPoll_EnsureReplacesOutOfDateSchedule(t *testing.T) {
 			got := jiraSchedulesOf(fc)
 			require.Len(t, got, 1)
 			assert.Equal(t, "main", got[0].Ref)
-			assert.Equal(t, jiraPollScheduleSpec.Cron, got[0].Cron)
+			assert.Equal(t, jiraPollScheduleSpec.ForRepo(jiraGLOwner, jiraGLRepo).Cron, got[0].Cron)
 			assertUnrelatedSchedulesKept(t, fc)
 		})
 	}

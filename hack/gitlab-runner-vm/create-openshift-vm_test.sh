@@ -305,6 +305,11 @@ if grep -qx "GITLAB_URL='${SELF_HOSTED}'" "${STATE}/env.0" \
 else
   fail "setup.sh env does not target ${SELF_HOSTED} with the shared token: $(tr '\n' '|' < "${STATE}/env.0")"
 fi
+if grep -Eqx "FULLSEND_COMMIT='([0-9a-f]{40}(-dirty)?|unknown)'" "${STATE}/env.0"; then
+  pass "create passes the checkout's fullsend commit to setup.sh"
+else
+  fail "setup.sh env has no FULLSEND_COMMIT: $(grep -v TOKEN "${STATE}/env.0" | tr '\n' '|')"
+fi
 if grep -rFq 'gitlab.com' "${STATE}" || grep -Fq 'gitlab.com' <<< "${RUN_OUT}"; then
   fail "gitlab.com appears in a self-hosted-only run"
 else
@@ -769,6 +774,102 @@ if [ "${RUN_RC}" -ne 0 ] && [ "$(post_count)" -eq 0 ] \
 else
   fail "registered-but-unconfigured VM should be refused (rc=${RUN_RC}): $(tail -5 <<< "${RUN_OUT}")"
 fi
+
+# check_vm_size CORES CPU_REQ CPU_LIM GUEST MEM_REQ MEM_LIM — the created
+# manifest has no unfilled placeholder, sets these CPU/memory values on the
+# VM's domain, and spreads VMs across nodes. The text checks need no PyYAML;
+# when it is installed, the manifest must also parse with the same values.
+check_vm_size() {
+  python3 - "${STATE}/manifest" "$@" <<'PY'
+import re, sys
+path, cores, cpu_req, cpu_lim, guest, mem_req, mem_lim = sys.argv[1:]
+text = open(path).read()
+problems = []
+left = sorted(set(re.findall(r"__[A-Z_]+__", text)))
+if left:
+    problems.append("unfilled placeholders: " + " ".join(left))
+if not re.search(rf"\n\s+cores: {cores}\n", text):
+    problems.append(f"cores != {cores}")
+if not re.search(rf"\n\s+guest: {guest}\n", text):
+    problems.append(f"guest memory != {guest}")
+want = (rf"resources:\n\s+requests:\n\s+cpu: \"{cpu_req}\"\n\s+memory: {mem_req}\n"
+        rf"\s+limits:\n\s+cpu: \"{cpu_lim}\"\n\s+memory: {mem_lim}\n")
+if not re.search(want, text):
+    problems.append(f"domain resources != requests {cpu_req}/{mem_req}, limits {cpu_lim}/{mem_lim}")
+if "whenUnsatisfiable: ScheduleAnyway" not in text:
+    problems.append("no soft topology spread")
+try:
+    import yaml
+except ImportError:
+    yaml = None
+if yaml is not None:
+    try:
+        spec = yaml.safe_load(text)["spec"]["template"]["spec"]
+        res = spec["domain"]["resources"]
+        if (spec["domain"]["cpu"]["cores"] != int(cores)
+                or res != {"requests": {"cpu": cpu_req, "memory": mem_req},
+                           "limits": {"cpu": cpu_lim, "memory": mem_lim}}):
+            problems.append(f"parsed domain differs: cores={spec['domain']['cpu']['cores']} resources={res}")
+        tsc = spec["topologySpreadConstraints"][0]
+        if (tsc["topologyKey"] != "kubernetes.io/hostname"
+                or tsc["labelSelector"]["matchLabels"] != {"app": "fullsend-gitlab-runner"}
+                or yaml.safe_load(text)["spec"]["template"]["metadata"]["labels"].get("app") != "fullsend-gitlab-runner"):
+            problems.append(f"topology spread does not select the VM pods: {tsc}")
+    except Exception as e:  # noqa: BLE001 — any parse/shape error is a failure
+        problems.append(f"manifest does not parse as the expected YAML: {e!r}")
+print("; ".join(problems))
+sys.exit(1 if problems else 0)
+PY
+}
+
+echo "== VM CPU and memory =="
+new_state
+run_create "${SHARED[@]}" 05
+if [ "${RUN_RC}" -eq 0 ] && problems=$(check_vm_size 4 2 4 14Gi 14848Mi 15Gi); then
+  pass "defaults: 4 vCPUs, CPU request 2 / limit 4, 14Gi guest, topology spread"
+else
+  fail "default VM size wrong (rc=${RUN_RC}): ${problems:-$(tail -5 <<< "${RUN_OUT}")}"
+fi
+
+new_state
+run_create "${SHARED[@]}" VM_CPU_CORES=8 VM_CPU_REQUEST=1500m VM_MEMORY_GIB=8 05
+problems=""
+if [ "${RUN_RC}" -eq 0 ] && problems=$(check_vm_size 8 1500m 8 8Gi 8704Mi 9Gi); then
+  pass "overrides: VM_CPU_CORES, VM_CPU_REQUEST (millicores), VM_MEMORY_GIB; limit follows cores"
+else
+  fail "overridden VM size wrong (rc=${RUN_RC}): ${problems:-$(tail -5 <<< "${RUN_OUT}")}"
+fi
+
+new_state
+run_create "${SHARED[@]}" VM_CPU_CORES=3 VM_CPU_LIMIT=6 05
+problems=""
+if [ "${RUN_RC}" -eq 0 ] && problems=$(check_vm_size 3 2 6 14Gi 14848Mi 15Gi); then
+  pass "default request is half of VM_CPU_CORES rounded up; VM_CPU_LIMIT override is used"
+else
+  fail "VM_CPU_CORES=3 / VM_CPU_LIMIT=6 wrong (rc=${RUN_RC}): ${problems:-$(tail -5 <<< "${RUN_OUT}")}"
+fi
+
+# reject_vm_size MESSAGE KEY=val... — the create is refused with MESSAGE
+# before any VM is created.
+reject_vm_size() {
+  local msg="$1"
+  shift
+  new_state
+  run_create "${SHARED[@]}" "$@" 05
+  if [ "${RUN_RC}" -ne 0 ] && [ ! -f "${STATE}/manifest" ] && grep -Fq "${msg}" <<< "${RUN_OUT}"; then
+    pass "rejects $*"
+  else
+    fail "$* should be rejected with '${msg}' before creating a VM (rc=${RUN_RC}): $(tail -3 <<< "${RUN_OUT}")"
+  fi
+}
+reject_vm_size "VM_CPU_CORES must be a positive whole number" VM_CPU_CORES=0
+reject_vm_size "VM_CPU_CORES must be a positive whole number" VM_CPU_CORES=four
+reject_vm_size "VM_CPU_REQUEST must be whole cores" VM_CPU_REQUEST=2.5
+reject_vm_size "VM_CPU_LIMIT must be whole cores" VM_CPU_LIMIT=4x
+reject_vm_size "must not exceed VM_CPU_LIMIT" VM_CPU_REQUEST=5
+reject_vm_size "is below VM_CPU_CORES" VM_CPU_LIMIT=1
+reject_vm_size "is below VM_CPU_CORES" VM_CPU_REQUEST=500m VM_CPU_LIMIT=3500m
+reject_vm_size "VM_MEMORY_GIB must be a positive whole number" VM_MEMORY_GIB=8Gi
 
 echo ""
 if [ "${FAILURES}" -gt 0 ]; then

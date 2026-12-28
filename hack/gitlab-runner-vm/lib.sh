@@ -5,12 +5,29 @@
 # Source this file at the top of any script that needs gl_curl(),
 # validate_runner_scope(), build_scope_args(), uses_runner_token(),
 # find_runner_ids(), runner_exists(), check_runner_registration(),
-# resume_registration_check(), or drain_runner_vm().
+# resume_registration_check(), drain_runner_vm(), or
+# fullsend_checkout_commit().
 
 # uses_runner_token reports whether RUNNER_TOKEN is set, selecting the
 # join-existing-pool (runner-hub) path over GitLab API registration.
 uses_runner_token() {
   [ -n "${RUNNER_TOKEN:-}" ]
+}
+
+# fullsend_checkout_commit prints the commit of the fullsend checkout at $1,
+# with a "-dirty" suffix when the files copied to the VM have local changes,
+# or "unknown" outside a git checkout. create-*-vm.sh passes it to setup.sh
+# as FULLSEND_COMMIT, which records it in the executor's version marker.
+fullsend_checkout_commit() {
+  local root="$1" commit
+  if ! commit=$(git -C "${root}" rev-parse --verify HEAD 2>/dev/null); then
+    printf 'unknown\n'
+    return 0
+  fi
+  if ! git -C "${root}" diff --quiet HEAD -- hack/gitlab-runner-vm .github/scripts 2>/dev/null; then
+    commit="${commit}-dirty"
+  fi
+  printf '%s\n' "${commit}"
 }
 
 # Wrap curl with GL_TOKEN passed via a temp config file to avoid

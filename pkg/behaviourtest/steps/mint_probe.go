@@ -109,7 +109,7 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 		"read":  {"contents": "read", "packages": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"review": {
-		"write": {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+		"write": {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
 		"read":  {"contents": "read", "pull_requests": "read", "issues": "read", "checks": "read", "metadata": "read"},
 	},
 	"retro": {
@@ -128,10 +128,22 @@ var mintProbeRolePermissions = map[string]map[string]map[string]string{
 
 // mintProbeOptionalPermissions duplicates optionalRolePermissions in
 // internal/mintcore/github.go: permissions the mint may drop while an
-// installation has not accepted an App permission update.
+// installation has not accepted an App permission update, or grant at the
+// lower level the installation has accepted.
 var mintProbeOptionalPermissions = map[string]map[string]bool{
 	"coder": {"packages": true},
 }
+
+// mintProbeDowngradeOnlyPermissions duplicates downgradeOnlyRolePermissions in
+// internal/mintcore/github.go: permissions that may be granted at a lower
+// level but never dropped entirely.
+var mintProbeDowngradeOnlyPermissions = map[string]map[string]bool{
+	"review": {"contents": true},
+}
+
+// mintProbePermRank orders GitHub permission levels, like permRank in
+// internal/mintcore/github.go.
+var mintProbePermRank = map[string]int{"read": 1, "write": 2, "admin": 3}
 
 // mintProbeScopeDenials are the mint's 403 messages for a same-org repos
 // scope it refuses (validateReposScope in internal/mintcore). Only these
@@ -761,8 +773,8 @@ func checkMintProbeClaims(res *world.MintProbeResult, org, shimRepo, host string
 }
 
 // checkMintProbePermissions compares the granted permissions with the
-// role's canonical set at the level. Optional permissions may be absent;
-// nothing else may differ.
+// role's canonical set at the level. Optional permissions may be absent
+// or granted at a lower level; nothing else may differ.
 func checkMintProbePermissions(res *world.MintProbeResult, role, level string) error {
 	want, err := mintProbeExpectedPermissions(role, level)
 	if err != nil {
@@ -773,6 +785,7 @@ func checkMintProbePermissions(res *world.MintProbeResult, role, level string) e
 		got, ok := res.GrantedPermissions[perm]
 		switch {
 		case !ok && mintProbeOptionalPermissions[role][perm]:
+		case ok && (mintProbeOptionalPermissions[role][perm] || mintProbeDowngradeOnlyPermissions[role][perm]) && mintProbePermRank[got] > 0 && mintProbePermRank[got] < mintProbePermRank[access]:
 		case !ok:
 			diffs = append(diffs, fmt.Sprintf("missing %s:%s", perm, access))
 		case got != access:
@@ -817,7 +830,8 @@ func requireMintProbeResults(w *world.World) (*world.MintProbe, error) {
 func verifyMintProbeControl(w *world.World, p *world.MintProbe) error {
 	v := classifyMintProbeResult(p.Control)
 	if v.infra != "" {
-		return fmt.Errorf("mint probe control: infrastructure failure (%s): %s", v.infra, v.detail)
+		return markPreviewMintHTML5xx(fmt.Errorf("mint probe control: infrastructure failure (%s): %s", v.infra, v.detail),
+			w.MintURL, mintProbeTokenHTML5xx(p.Control))
 	}
 	if v.outcome != mintProbeOutcomeMinted {
 		return fmt.Errorf("mint probe control: the same-repository request through the approved host %s/%s was denied (%s); "+
@@ -854,7 +868,8 @@ func thenMintProbeOutcome(w *world.World, expected string) error {
 
 	v := classifyMintProbeResult(p.Subject)
 	if v.infra != "" {
-		return fmt.Errorf("mint probe: infrastructure failure (%s): %s; it cannot satisfy expected outcome %q", v.infra, v.detail, expected)
+		return markPreviewMintHTML5xx(fmt.Errorf("mint probe: infrastructure failure (%s): %s; it cannot satisfy expected outcome %q", v.infra, v.detail, expected),
+			w.MintURL, mintProbeTokenHTML5xx(p.Subject))
 	}
 	if err := checkMintProbeClaims(p.Subject, w.Org, w.RepoName, p.SubjectHostRepo); err != nil {
 		return fmt.Errorf("mint probe: %w", err)
@@ -931,21 +946,57 @@ func thenMintProbeHSTS(w *world.World, want string) error {
 	if err != nil {
 		return err
 	}
+	// Every mismatch is reported, so a Cloudflare page on one response
+	// cannot hide a real header regression on another; the failure is
+	// infrastructure only when every mismatch is a Cloudflare HTML 5xx.
+	var mismatches []error
+	allCloudflare := true
 	for _, job := range []struct {
 		name string
 		res  *world.MintProbeResult
 	}{{"control", p.Control}, {"subject", p.Subject}} {
 		if job.res.HTTPStatus == 0 {
-			return fmt.Errorf("mint probe %s: no /v1/token response to check Strict-Transport-Security on (outcome %q)", job.name, job.res.Outcome)
-		}
-		if job.res.TokenHSTS != want {
-			return fmt.Errorf("mint probe %s: /v1/token response (HTTP %d) has Strict-Transport-Security %q, want %q",
-				job.name, job.res.HTTPStatus, job.res.TokenHSTS, want)
+			mismatches = append(mismatches, fmt.Errorf("mint probe %s: no /v1/token response to check Strict-Transport-Security on (outcome %q)", job.name, job.res.Outcome))
+			allCloudflare = false
+		} else if job.res.TokenHSTS != want {
+			mismatches = append(mismatches, fmt.Errorf("mint probe %s: /v1/token response (%s) has Strict-Transport-Security %q, want %q",
+				job.name, mintProbeResponse(job.res.HTTPStatus, job.res.TokenHTML), job.res.TokenHSTS, want))
+			allCloudflare = allCloudflare && mintProbeTokenHTML5xx(job.res)
 		}
 		if job.res.HealthHSTS != want {
-			return fmt.Errorf("mint probe %s: /health response has Strict-Transport-Security %q, want %q",
-				job.name, job.res.HealthHSTS, want)
+			mismatches = append(mismatches, fmt.Errorf("mint probe %s: /health response (%s) has Strict-Transport-Security %q, want %q",
+				job.name, mintProbeResponse(job.res.HealthStatus, job.res.HealthHTML), job.res.HealthHSTS, want))
+			allCloudflare = allCloudflare && mintProbeHealthHTML5xx(job.res)
 		}
 	}
-	return nil
+	if len(mismatches) == 0 {
+		return nil
+	}
+	return markPreviewMintHTML5xx(errors.Join(mismatches...), w.MintURL, allCloudflare)
+}
+
+// mintProbeTokenHTML5xx reports whether res's /v1/token response was a
+// 5xx HTML page carrying a Cloudflare error code, rather than the mint's
+// own response.
+func mintProbeTokenHTML5xx(res *world.MintProbeResult) bool {
+	return res != nil && res.HTTPStatus >= 500 && cloudflareErrorSummary.MatchString(res.TokenHTML)
+}
+
+// mintProbeHealthHTML5xx reports whether res's /health response was a
+// 5xx HTML page carrying a Cloudflare error code.
+func mintProbeHealthHTML5xx(res *world.MintProbeResult) bool {
+	return res != nil && res.HealthStatus >= 500 && cloudflareErrorSummary.MatchString(res.HealthHTML)
+}
+
+// mintProbeResponse describes a response the probe recorded: its HTTP
+// status and, for an HTML page, the page's Cloudflare error code and Ray
+// ID.
+func mintProbeResponse(status int, html string) string {
+	if status == 0 {
+		return "no HTTP status"
+	}
+	if html != "" {
+		return fmt.Sprintf("HTTP %d, HTML error page: %s", status, html)
+	}
+	return fmt.Sprintf("HTTP %d", status)
 }

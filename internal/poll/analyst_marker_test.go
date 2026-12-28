@@ -16,6 +16,10 @@ var (
 	distinctPoller  = UserRef{ID: 1, Username: "project_7_bot_poller", Bot: true}
 	distinctAnalyst = UserRef{ID: 2, Username: "project_7_bot_analyst", Bot: true}
 	unrelatedBot    = UserRef{ID: 3, Username: "project_7_bot_other", Bot: true}
+	// distinctCoder is the registered Coder identity (#7421): the MR
+	// author class exempt from the fullsend-fix opt-in gate on
+	// bot-triggered changes-requested markers.
+	distinctCoder = UserRef{ID: 4, Username: "project_7_bot_coder", Bot: true}
 	// analystServiceAccount is an Analyst provisioned as a service account:
 	// GitLab may omit its bot flag and its username defeats the project
 	// access token heuristic, so only the registered ID identifies it.
@@ -104,7 +108,7 @@ func TestRun_DistinctAnalystMarkerReachesFixStage(t *testing.T) {
 				IID: 3, State: "opened", Labels: []string{"bug"},
 				SourceProjectID: 7, TargetProjectID: 7,
 				SourceBranch: "feat", TargetBranch: "main",
-				Author:    alice,
+				Author:    distinctCoder,
 				CreatedAt: now.Add(-time.Hour),
 				UpdatedAt: now,
 			}}
@@ -114,6 +118,7 @@ func TestRun_DistinctAnalystMarkerReachesFixStage(t *testing.T) {
 				Mode:          "events",
 				BotUserID:     distinctPoller.ID,
 				AnalystUserID: tt.analystID,
+				CoderUserID:   distinctCoder.ID,
 			}))
 			if err := p.Run(context.Background()); err != nil {
 				t.Fatalf("Run: %v", err)
@@ -152,12 +157,14 @@ func TestRunWebhook_DistinctAnalystMarkerReachesFixStage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mc := newMockClient()
 			mc.mr[3] = sameProjectMR(3, "opened")
+			mc.mr[3].Author = distinctCoder
 			mc.projectPaths[7] = "group/project"
 			mc.mrNotes[3] = []Note{{ID: 21, Body: markerBody, Author: tt.author, CreatedAt: recent}}
 
 			p := New(mc, fixRouter(), "group/project", Options{
 				BotUserID:      distinctPoller.ID,
 				AnalystUserID:  tt.analystID,
+				CoderUserID:    distinctCoder.ID,
 				GitLabURL:      "https://gitlab.example.com",
 				PipelineRef:    "main",
 				DispatchSecret: testDispatchSecret,

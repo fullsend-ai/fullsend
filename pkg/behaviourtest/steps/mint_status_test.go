@@ -371,6 +371,78 @@ func TestThenMintStatusOutcome(t *testing.T) {
 	assert.Error(t, thenMintStatusOutcome(&world.World{}, "ok"), "mint status not run")
 }
 
+// TestThenMintStatusOutcome_PreviewMintHTML5xx covers #10471: Cloudflare's
+// HTML error page in front of a preview mint is an infrastructure failure
+// that names the HTTP status, error code and Ray ID; the Worker's own JSON
+// 500, a 4xx page and a mint off *.workers.dev stay scenario.
+func TestThenMintStatusOutcome_PreviewMintHTML5xx(t *testing.T) {
+	const previewURL = "https://fs-pr-1-mint.example.workers.dev"
+	statusErr := func(detail string) string {
+		return mintStatusTestBanner + "  ✗ Status query failed\n" +
+			"Error: querying mint status: calling /v1/status with GitHub token: giving up after 3 attempts: status endpoint returned " + detail + "\n"
+	}
+	cfPage := statusErr("HTTP 500: HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD)")
+	ran := func(mintURL, output string) *world.World {
+		return &world.World{Org: "halfsend-03", MintStatus: &world.MintStatus{
+			MintURL: mintURL, Credential: mintStatusCredentialWrite, Ran: true, ExitCode: 1, Output: output,
+		}}
+	}
+
+	for _, tc := range []struct {
+		name, mintURL, output string
+		want                  behaviourfail.Class
+	}{
+		{name: "cloudflare page from a preview mint", mintURL: previewURL, output: cfPage, want: behaviourfail.Infrastructure},
+		{name: "raw page from an older client", mintURL: previewURL,
+			output: statusErr(`HTTP 503: <!DOCTYPE html> <!--[if lt IE 7]> <html class="no-js ie6 oldie"`), want: behaviourfail.Scenario},
+		{name: "HTML 5xx without a Cloudflare error code", mintURL: previewURL,
+			output: statusErr("HTTP 500: HTML error page (no Cloudflare error code, Ray ID 8f1c2a3b4d5e6f70-IAD): <html>oops</html>"), want: behaviourfail.Scenario},
+		{name: "non-mint path on a preview mint", mintURL: previewURL + mintStatusNonMintPath, output: cfPage, want: behaviourfail.Infrastructure},
+		{name: "worker JSON 500", mintURL: previewURL, output: statusErr(`HTTP 500: {"error":"internal error"}`), want: behaviourfail.Scenario},
+		{name: "4xx page", mintURL: previewURL, output: statusErr("HTTP 403: HTML error page (Cloudflare Error 1020)"), want: behaviourfail.Scenario},
+		{name: "mint off workers.dev", mintURL: mintStatusTestURL, output: cfPage, want: behaviourfail.Scenario},
+		{name: "lookalike host", mintURL: "https://workers.dev.example.test", output: cfPage, want: behaviourfail.Scenario},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := thenMintStatusOutcome(ran(tc.mintURL, tc.output), "ok")
+			require.Error(t, err)
+			assert.Equal(t, tc.want, failclass.Classify(err))
+			assert.Equal(t, mintStatusClassDeployment, mintStatusClass(t, err), "the mint status class is kept")
+
+			facts := thenMintStatusReportsFacts(ran(tc.mintURL, tc.output))
+			require.Error(t, facts)
+			assert.Equal(t, tc.want, failclass.Classify(facts))
+		})
+	}
+
+	err := thenMintStatusOutcome(ran(previewURL, cfPage), "ok")
+	assert.ErrorContains(t, err, previewMintHTML5xxReason)
+	assert.ErrorContains(t, err, "HTTP 500: HTML error page (Cloudflare Error 1101, Ray ID 8f1c2a3b4d5e6f70-IAD)")
+
+	// An expected failure that happens is no failure at all.
+	assert.NoError(t, thenMintStatusOutcome(ran(previewURL, cfPage), "deployment"))
+	// A wrong-class failure is marked too: the 5xx page is the cause.
+	err = thenMintStatusOutcome(ran(previewURL, cfPage), "authentication")
+	assert.Equal(t, mintStatusClassAssertion, mintStatusClass(t, err))
+	assert.Equal(t, behaviourfail.Infrastructure, failclass.Classify(err))
+}
+
+func TestIsPreviewMintURL(t *testing.T) {
+	for u, want := range map[string]bool{
+		"https://fs-pr-1-mint.example.workers.dev":       true,
+		"https://FS-PR-1-MINT.EXAMPLE.WORKERS.DEV/path":  true,
+		" https://fs-pr-1-mint.example.workers.dev:443 ": true,
+		"https://mint.example.test":                      false,
+		"https://workers.dev.example.test":               false,
+		"https://evilworkers.dev":                        false,
+		"":                                               false,
+		"://bad":                                         false,
+	} {
+		assert.Equal(t, want, isPreviewMintURL(u), u)
+	}
+	assert.NoError(t, markPreviewMintHTML5xx(nil, "https://a.workers.dev", true), "marking never invents a failure")
+}
+
 func TestParseMintStatusOutput(t *testing.T) {
 	r := parseMintStatusOutput(mintStatusTestOK)
 	assert.Equal(t, "GitHub", r.AuthMethod)

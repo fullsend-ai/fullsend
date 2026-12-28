@@ -26,7 +26,7 @@ func stripHarnessEnv(t *testing.T, cmd string) string {
 // harnessEnvLoadFor is the harness environment load for the fixture
 // workspace f, with the .env.d and iteration.env paths pointed at it.
 func harnessEnvLoadFor(f envDataFixture) string {
-	return envDataTrustedPin() + " && " + envDataLoadWith(f.envFile, envDataControlLines(f.ws), nil)
+	return envDataTrustedPin(true) + " && " + envDataLoadWith(f.envFile, envDataControlLines(f.ws), nil)
 }
 
 // emptyHarnessEnvLoad loads an empty harness .env, for real-shell tests
@@ -75,7 +75,7 @@ func TestHarnessEnvCommand_Shape(t *testing.T) {
 	t.Parallel()
 
 	assert.Equal(t, "trap 'exit 112' EXIT; { LOAD; } || exit 112; trap - EXIT; op args", harnessEnvCommand("LOAD", "op args"))
-	assert.Equal(t, EnvDataLoad("/sandbox/workspace/.env"), DummyRuntime{}.harnessEnvLoad(), "the scenario commands read the sandbox .env as the probes do")
+	assert.Equal(t, EnvDataLoad("/sandbox/workspace/.env", false), DummyRuntime{}.harnessEnvLoad(), "the scenario commands read the sandbox .env as the probes do")
 	assert.Equal(t, "custom", DummyRuntime{envLoad: "custom"}.harnessEnvLoad())
 }
 

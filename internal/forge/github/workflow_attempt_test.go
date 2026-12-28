@@ -57,3 +57,31 @@ func TestWorkflowReaders_RunAttempt(t *testing.T) {
 	require.Len(t, jobs, 1)
 	assert.Equal(t, 2, jobs[0].RunAttempt)
 }
+
+// TestDispatchWorkflow_AcceptsBothSuccessCodes pins that GitHub's 204 and
+// its 200 with the run's details both count as an accepted event, and that
+// the workflow file name is escaped in the path.
+func TestDispatchWorkflow_AcceptsBothSuccessCodes(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{status: http.StatusNoContent},
+		{status: http.StatusOK, body: `{"workflow_run_id":42}`},
+		{status: http.StatusUnprocessableEntity, body: `{"message":"Unexpected inputs provided"}`, wantErr: true},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.EscapedPath()
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			err := newTestClient(t, srv).DispatchWorkflow(context.Background(), "org", "repo", "jira poll.yml", "main", map[string]string{"record": "{}"})
+			assert.Equal(t, tc.wantErr, err != nil, "err: %v", err)
+			assert.Equal(t, "/repos/org/repo/actions/workflows/jira%20poll.yml/dispatches", gotPath)
+		})
+	}
+}

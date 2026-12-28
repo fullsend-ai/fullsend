@@ -12,6 +12,7 @@ import (
 	gl "github.com/fullsend-ai/fullsend/internal/forge/gitlab"
 	"github.com/fullsend-ai/fullsend/internal/mintclient"
 	"github.com/fullsend-ai/fullsend/internal/mintcore"
+	"github.com/fullsend-ai/fullsend/internal/repos"
 	"github.com/fullsend-ai/fullsend/internal/statuscomment"
 	"github.com/fullsend-ai/fullsend/internal/tracker"
 )
@@ -29,9 +30,9 @@ var reconcileNewTrackerClient = func(fc forge.Client) tracker.Client {
 }
 
 // reconcileNewJiraTrackerClient creates a tracker.Client backed by Jira
-// from the effective tracker config. Extracted as a package-level var so
+// from the resolved connections.jira. Extracted as a package-level var so
 // tests can replace it.
-var reconcileNewJiraTrackerClient = newJiraTrackerClientFromConfig
+var reconcileNewJiraTrackerClient = newJiraTrackerClientFromConn
 
 func newReconcileStatusCmd() *cobra.Command {
 	var (
@@ -124,12 +125,8 @@ finalized, this is a no-op.`,
 			}
 
 			if trackerSource == "jira" {
-				var tracking *config.TrackingConfig
-				if orgCfg != nil {
-					tracking = orgCfg.IssueTracking()
-				}
 				var jErr error
-				tc, jErr = reconcileNewJiraTrackerClient(tracking)
+				tc, jErr = reconcileNewJiraTrackerClient(lookupJiraConn(orgCfg))
 				if jErr != nil {
 					return fmt.Errorf("creating Jira tracker client: %w", jErr)
 				}
@@ -141,11 +138,14 @@ finalized, this is a no-op.`,
 				owner, repoName := parts[0], parts[1]
 
 				var err error
-				forgePlatform, err = detectForgePlatform(forgeFlag, nil)
+				forgePlatform, err = detectForgePlatform(forgeFlag, orgCfg)
 				if err != nil {
 					return err
 				}
 
+				if forgePlatform == repos.ForgeForgejo {
+					return errForgejoStatusUnsupported
+				}
 				if forgePlatform == "gitlab" {
 					var gitlabErr error
 					statusForgeClient, gitlabErr = newGitLabClientFromEnv("status reconciliation")

@@ -284,7 +284,7 @@ func staleVendoredSummary(plan *staleVendoredPlan) string {
 // staleVendoredBlockedDetail explains why stale files were kept.
 func staleVendoredBlockedDetail(plan *staleVendoredPlan) string {
 	return fmt.Sprintf("kept %d stale vendored file(s): %s still call local reusable workflows from an earlier vendored install; "+
-		"point them at %s/.github/workflows/<name>@<ref> (for Fullsend's own callers, set fullsend_ref in repos.yaml or use a release build so repos install can rewrite them) and re-run repos install",
+		"point them at %s/.github/workflows/<name>@<ref>, or at the repository github.fullsend_repo names (for Fullsend's own callers, set fullsend_ref in repos.yaml or use a release build so repos install can rewrite them) and re-run repos install",
 		len(plan.stale), strings.Join(plan.blockedBy, ", "), config.DefaultUpstreamRepo)
 }
 
@@ -358,11 +358,12 @@ func applyStaleVendoredPlan(files []forge.TreeFile, plan *staleVendoredPlan, dry
 // staleVendoredDriftConfig is the DriftConfig convergence renders callers with.
 func staleVendoredDriftConfig(d convergeDiscovery, cfg ConvergeConfig) DriftConfig {
 	return DriftConfig{
-		UpstreamRef:       cfg.UpstreamRef,
-		UpstreamTag:       cfg.UpstreamTag,
-		ReviewAppClientID: d.reviewClientID,
-		AgentRunnerTags:   gitlabAgentRunnerTags(cfg.Manifest),
-		ControlRunnerTags: gitlabControlRunnerTags(cfg.Manifest),
+		UpstreamRef:            cfg.UpstreamRef,
+		UpstreamTag:            cfg.UpstreamTag,
+		ReviewAppClientID:      d.reviewClientID,
+		AgentRunnerTags:        gitlabAgentRunnerTags(cfg.Manifest),
+		ControlRunnerTags:      gitlabControlRunnerTags(cfg.Manifest),
+		ControlRunnerVariables: gitlabControlRunnerVariables(cfg.Manifest),
 	}
 }
 

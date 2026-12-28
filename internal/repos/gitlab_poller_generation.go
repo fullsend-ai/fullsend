@@ -641,7 +641,9 @@ func (g *pollerGenerationRun) revokeBootstrap(uid int64) error {
 }
 
 // restoreDeveloper sets the account back to Developer, retrying the update
-// once, and verifies the effective access level through an independent read.
+// once, and verifies the effective access level through independent reads,
+// re-read with bounded backoff because GitLab can briefly report the previous
+// level after accepting the update.
 // It runs on a bounded context detached from cancellation so a canceled
 // operation cannot leave the account above Developer.
 func (g *pollerGenerationRun) restoreDeveloper(uid int64) error {
@@ -654,7 +656,9 @@ func (g *pollerGenerationRun) restoreDeveloper(uid int64) error {
 	if setErr != nil {
 		setErr = safeAPIError("updating the replacement Poller membership to Developer", setErr)
 	}
-	level, err := g.client.GetProjectMemberAccessLevel(ctx, g.owner, g.repo, uid)
+	level, err := awaitGitLabAccessLevel(ctx, forge.GitLabAccessLevelDeveloper, func(c context.Context) (int, error) {
+		return g.client.GetProjectMemberAccessLevel(c, g.owner, g.repo, uid)
+	})
 	if err != nil {
 		return errors.Join(setErr, safeAPIError("verifying effective access", err))
 	}
@@ -789,6 +793,17 @@ func (g *pollerGenerationRun) triggerSafetyProblem() (string, error) {
 	return gitlabTriggerSafetyProblem(g.ctx, g.client, g.owner, g.repo, project.DefaultBranch)
 }
 
+// otherProtectedBranchProblem reports whether a protected branch other than
+// the default one may admit the replacement Poller uid at Developer access
+// (see gitlabOtherProtectedBranchProblem).
+func (g *pollerGenerationRun) otherProtectedBranchProblem(uid int64) (string, error) {
+	project, err := g.client.GetRepo(g.ctx, g.owner, g.repo)
+	if err != nil {
+		return "", safeAPIError("reading project", err)
+	}
+	return gitlabOtherProtectedBranchProblem(g.ctx, g.client, g.owner, g.repo, project.DefaultBranch, uid, fmt.Sprintf("the replacement GitLab Poller (user ID %d)", uid))
+}
+
 // attemptTrigger elevates the recorded never-exposed account, makes the
 // generation's single trigger-create request, and demotes and verifies it.
 func (g *pollerGenerationRun) attemptTrigger() (PollerHandoffResult, error) {
@@ -851,6 +866,17 @@ func (g *pollerGenerationRun) attemptTrigger() (PollerHandoffResult, error) {
 	if reason, safetyErr := g.triggerSafetyProblem(); safetyErr != nil || reason != "" {
 		if safetyErr != nil {
 			return PollerHandoffResult{Details: g.details}, safetyErr
+		}
+		return PollerHandoffResult{Details: g.details, DeferReason: reason + ". The polling schedules remain in effect"}, nil
+	}
+	// The trigger would be owned by this account at Developer access, so a
+	// protected branch other than the default one that admits it defers the
+	// handoff now, before any trigger exists. The safety check above judges
+	// only existing triggers' owners; the post-mint safety check repeats this
+	// one for the minted trigger.
+	if reason, branchErr := g.otherProtectedBranchProblem(uid); branchErr != nil || reason != "" {
+		if branchErr != nil {
+			return PollerHandoffResult{Details: g.details}, branchErr
 		}
 		return PollerHandoffResult{Details: g.details, DeferReason: reason + ". The polling schedules remain in effect"}, nil
 	}
