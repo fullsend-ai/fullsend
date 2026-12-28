@@ -80,7 +80,9 @@ func main() {
 	flag.Parse()
 
 	if err := run(*repo, *base, *head, *from, *record, *out); err != nil {
-		fmt.Fprintln(os.Stderr, "behaviour-select:", err)
+		// Quoted: a file name in it can hold a line break, and a line of its own
+		// could pass for a workflow command in a job's log.
+		fmt.Fprintf(os.Stderr, "behaviour-select: %q\n", err)
 		os.Exit(1)
 	}
 }
