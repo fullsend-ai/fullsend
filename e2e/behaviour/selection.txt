@@ -18,6 +18,8 @@
 
 # The documentation site, and tools no workflow or binary under test uses.
 ^docs/                                    none
+# The selection itself, which cannot judge a change to its own code.
+^hack/behaviour-select/                   all
 ^hack/                                    none
 
 # A feature file affects its own scenarios.

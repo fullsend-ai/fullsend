@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"math"
 	"path"
 	"regexp"
 	"slices"
@@ -173,9 +172,8 @@ func (s source) has(name string) bool {
 
 // use is code a change touches and the recorded scenarios that run it.
 type use struct {
-	what  string
-	by    []int
-	unrun bool // no recorded scenario ran it; by is a guess
+	what string
+	by   []int
 }
 
 // goFile returns what a change to one Go file touches. known is false when
@@ -236,19 +234,6 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 			}
 		}
 	}
-	for from := range cur.imports {
-		dir, own := strings.CutPrefix(from, modulePrefix)
-		if _, had := old.imports[from]; had || !own {
-			continue
-		}
-		// A package new to the recorded programs can change them by itself,
-		// when it is initialized.
-		linked := false
-		for f := range rec.Files {
-			linked = linked || path.Dir(f) == dir
-		}
-		missing = missing || !linked
-	}
 	inFunction := func(f function, line int) {
 		i := slices.IndexFunc(then.functions, func(g function) bool { return g.name == f.name })
 		if i < 0 { // newer than the recording
@@ -261,14 +246,8 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 			// took, though real GitHub may take it: whoever runs the function.
 			by, found = run(then.functions[i].first, then.functions[i].last)
 		}
-		unrun := len(by) == 0
-		if unrun {
-			// No recorded scenario ran it, but on real GitHub one may get
-			// there from the code around it: whoever runs the file.
-			by, _ = run(1, math.MaxInt)
-		}
 		missing = missing || !found
-		uses = append(uses, use{f.name + " in " + file, by, unrun})
+		uses = append(uses, use{f.name + " in " + file, by})
 	}
 	for _, h := range change {
 		touched := false
@@ -313,7 +292,7 @@ func (rec recording) goFile(file, recorded, before, after string, since, change 
 		return nil, false, nil
 	}
 	if outside { // a type, variable or constant: whoever runs the package
-		uses = append(uses, use{"a declaration in " + file, pkg, false})
+		uses = append(uses, use{"a declaration in " + file, pkg})
 	}
 	for i := range uses {
 		slices.Sort(uses[i].by)

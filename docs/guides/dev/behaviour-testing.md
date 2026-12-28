@@ -1162,26 +1162,23 @@ Three things answer, in this order:
    first rule that matches a file decides for it.
 2. **The recording.** For Go code no rule covers, it looks up which scenarios
    ran the changed lines. A branch none of them took needs those that run its
-   function, since real GitHub may take it. A function none of them ran needs
-   those that run its file. A change outside a function, such as a constant or an
-   import replaced by another, needs the scenarios that run the package.
+   function, since real GitHub may take it. A change outside a function, such as
+   a constant or an import replaced by another, needs the scenarios that run the
+   package.
 3. **Everything.** Any other file selects every scenario, such as a workflow, a
    script or a Go package that is in neither the suite nor the fullsend binary.
-   So does a change that starts to import such a package from this repository,
-   since Go initializes a package on import. So do a missing recording, code
-   newer than the recording, and code in `pkg/behaviourtest` that no recorded
-   scenario runs. The exception is a file
-   for which `e2e.yml` skips the live suite already: it needs nothing. The tool
-   reads that filter from `e2e.yml`.
+   So does a change that adds a package to the recorded programs or takes one
+   away, whoever owns it, since Go initializes a package just because something
+   imports it. So do a missing recording, code newer than the recording, code
+   that no recorded scenario runs, shared code, and the selection's own code.
+   Code is shared when at least three quarters of the recorded scenarios run
+   it, such as setup and dispatch. The exception is a file for which `e2e.yml`
+   skips the live suite already: it needs nothing. The tool reads that filter
+   from `e2e.yml`.
 
 Whenever the recording answers, two groups are added: the scenarios that
 `selection.txt` names as `basic`, and every scenario without a recording, such
 as those that only run on real GitHub.
-
-Code that at least three quarters of the recorded scenarios run is shared, such
-as setup and dispatch. The scenarios that a change needs only because of shared
-code are listed apart and not counted. This is the least certain part: a bug in
-shared code can break one scenario only.
 
 `behaviour-recording.yml` makes the recording each night on `main`. It runs
 every scenario of the emulator run alone on a VM, with `GOFLAGS=-cover`, so the
@@ -1191,10 +1188,8 @@ cannot see:
 
 - code that is not Go, or that runs in another program such as the mint
 - a process that is killed before it writes its counts
-- what a scenario runs only on real GitHub. A Go file that no recorded scenario
-  runs, such as GitLab code, gets no scenario beyond the two groups above. If
-  the live suite uses such a file, `selection.txt` has to name it, as it does
-  for the commands that deploy the live mint.
+- what a scenario runs only on real GitHub, when a recorded scenario runs the
+  same function for another reason.
 - a call that `main` gained since. If a change then breaks the called code, the
   scenarios that reach it only through the new call are missing. A recording
   older than three days therefore counts as none.

@@ -30,6 +30,8 @@ func Never() {
 }
 `
 
+const partGo = "package part\n\nconst limit = 1\n\nfunc F() {}\n"
+
 const testRules = `
 ^docs/ none
 ^e2e/behaviour/(features/.+\.feature)$ $1
@@ -75,7 +77,7 @@ func (r testRepo) commit(files map[string]string) string {
 }
 
 // newRepo has five recorded scenarios, a to e. All run Shared, only b runs
-// One, and none runs Never. The scenario "live" has no recording.
+// One, only c runs the package part, and none runs Never or idle. The scenario "live" has no recording.
 func newRepo(t *testing.T) (testRepo, recording) {
 	t.Helper()
 	r := testRepo{t, t.TempDir()}
@@ -90,14 +92,21 @@ func newRepo(t *testing.T) (testRepo, recording) {
 		suiteDir + "features/live.feature": "Feature: live\n  Scenario: live\n",
 		"internal/other/other.go":          "package other\n\nfunc F() {}\n",
 		"internal/app/late.go":             "package app\n",
+		"internal/part/part.go":            partGo,
+		"internal/idle/idle.go":            partGo,
+		// What the recorded programs link besides app.go's own imports.
+		"internal/app/own.go": "package app\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"example.org/fmt\"\n\t_ \"example.org/fmt.v2\"\n\t\"" + modulePrefix + "internal/app\"\n)\n",
 	}
 	names := []string{"a", "b", "c", "d", "e"}
 	records := t.TempDir()
 	for i, n := range names {
 		files[suiteDir+"features/"+n+".feature"] = "Feature: " + n + "\n  Scenario: " + n + "\n"
-		one := "0"
-		if n == "b" {
+		one, part := "0", "0"
+		switch n {
+		case "b":
 			one = "1"
+		case "c":
+			part = "1"
 		}
 		dir := filepath.Join(records, n)
 		if err := os.Mkdir(dir, 0o755); err != nil {
@@ -106,6 +115,8 @@ func newRepo(t *testing.T) (testRepo, recording) {
 		profile := modulePrefix + "internal/app/app.go:8.15,10.2 1 1\n" +
 			modulePrefix + "internal/app/app.go:12.12,14.2 1 " + one + "\n" +
 			modulePrefix + "internal/app/app.go:16.14,18.2 1 0\n" +
+			modulePrefix + "internal/part/part.go:5.10,5.12 1 " + part + "\n" +
+			modulePrefix + "internal/idle/idle.go:5.10,5.12 1 0\n" +
 			modulePrefix + "internal/app/own.go:" + strconv.Itoa(i+1) + ".1," + strconv.Itoa(i+1) + ".9 1 1\n"
 		for name, text := range map[string]string{"scenario": "features/" + n + ".feature:2\n", "profile.txt": profile} {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
@@ -140,26 +151,32 @@ func TestSelectScenarios(t *testing.T) {
 		change  map[string]string
 		wantAll string
 		want    string
-		shared  string
 	}{
 		{name: "code one scenario runs", change: edit(`"one"`, `"1"`), want: "a b live"},
-		{name: "code no scenario runs", change: edit(`"never"`, `"0"`), want: "a live", shared: "b c d e"},
-		{name: "code every scenario runs", change: edit(`"shared"`, `"s"`), want: "a live", shared: "b c d e"},
+		{name: "code no scenario runs", change: edit(`"never"`, `"0"`), wantAll: "no recorded scenario runs Never in internal/app/app.go"},
+		{name: "code every scenario runs", change: edit(`"shared"`, `"s"`), wantAll: "nearly every scenario runs Shared in internal/app/app.go"},
 		{name: "a line added to a function", change: edit("\tfmt.Println(\"one\")\n", "\tfmt.Println(\"one\")\n\tfmt.Println(\"two\")\n"), want: "a b live"},
 		{name: "a removed function", change: edit("func One() {\n\tfmt.Println(\"one\")\n}\n", ""), want: "a b live"},
 		{name: "a new function nothing calls yet", change: edit("func One", "func Two() {\n\tfmt.Println(2)\n}\n\nfunc One"), want: "a live"},
-		{name: "a new method can change behaviour by itself", change: edit("func One", "type T int\n\nfunc (T) String() string { return \"\" }\n\nfunc One"), want: "a live", shared: "b c d e"},
-		{name: "a constant", change: edit("limit = 3", "limit = 4"), want: "a live", shared: "b c d e"},
+		{name: "a new method can change behaviour by itself", change: edit("func One", "type T int\n\nfunc (T) String() string { return \"\" }\n\nfunc One"), wantAll: "nearly every scenario runs a declaration in internal/app/app.go"},
+		{name: "a constant", change: edit("limit = 3", "limit = 4"), wantAll: "nearly every scenario runs a declaration in internal/app/app.go"},
+		{name: "a constant of a package one scenario runs", change: map[string]string{"internal/part/part.go": strings.Replace(partGo, "1", "2", 1)}, want: "a c live"},
+		{name: "a constant of a package no scenario runs", change: map[string]string{"internal/idle/idle.go": strings.Replace(partGo, "1", "2", 1)}, wantAll: "no recorded scenario runs a declaration in internal/idle/idle.go"},
 		{name: "a comment", change: edit("is a setting", "is a limit"), want: "a live"},
 		{name: "a block comment's first and last line", since: edit("// limit is a setting.", "/* limit is\na setting. */"),
 			change: map[string]string{"internal/app/app.go": strings.Replace(appGo, "// limit is a setting.", "/* limit\nis a setting. */", 1)}, want: "a live"},
-		{name: "code beside a block comment", change: edit("const limit = 3", "/* x */ const limit = 4"), want: "a live", shared: "b c d e"},
-		{name: "a name imported from elsewhere", change: edit(`import "fmt"`, `import fmt "example.org/fmt"`), want: "a live", shared: "b c d e"},
-		{name: "an import replaced by one whose name is unknown", change: edit(`import "fmt"`, `import "example.org/fmt.v2"`), want: "a live", shared: "b c d e"},
+		{name: "code beside a block comment", change: edit("const limit = 3", "/* x */ const limit = 4"), wantAll: "nearly every scenario runs a declaration in internal/app/app.go"},
+		{name: "a name imported from elsewhere", change: edit(`import "fmt"`, `import fmt "example.org/fmt"`), wantAll: "nearly every scenario runs a declaration in internal/app/app.go"},
+		{name: "an import replaced by one whose name is unknown", change: edit(`import "fmt"`, `import "example.org/fmt.v2"`), wantAll: "nearly every scenario runs a declaration in internal/app/app.go"},
 		{name: "an import replaced by one with another name", change: edit(`import "fmt"`, `import "os"`), want: "a live"},
 		{name: "an import of a package new to the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \""+modulePrefix+"internal/other\""), wantAll: "no answer for internal/app/app.go"},
 		{name: "an import of a package already in the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \""+modulePrefix+"internal/app\""), want: "a live"},
 		{name: "one more import", change: edit(`import "fmt"`, "import \"fmt\"\nimport \"os\""), want: "a live"},
+		{name: "a library new to the binary", change: edit(`import "fmt"`, "import \"fmt\"\nimport \"net/http/pprof\""), wantAll: "no answer for internal/app/app.go"},
+		{name: "a library only code outside the binary imports", since: map[string]string{"internal/other/other.go": "package other\n\nimport \"net/http/pprof\"\n"},
+			change: edit(`import "fmt"`, "import \"fmt\"\nimport _ \"net/http/pprof\""), wantAll: "no answer for internal/app/app.go"},
+		{name: "the last import of a library", since: edit(`import "fmt"`, "import \"fmt\"\nimport \"net/http/pprof\""),
+			change: map[string]string{"internal/app/app.go": appGo}, wantAll: "no answer for internal/app/app.go"},
 		{name: "lines moved since the recording", since: edit("// limit", "// More.\n// Lines.\n// limit"),
 			change: map[string]string{"internal/app/app.go": strings.Replace(strings.Replace(appGo, "// limit", "// More.\n// Lines.\n// limit", 1), `"one"`, `"1"`, 1)}, want: "a b live"},
 		{name: "a function newer than the recording", since: edit("func One", "func Two() {\n\tfmt.Println(2)\n}\n\nfunc One"),
@@ -199,8 +216,8 @@ func TestSelectScenarios(t *testing.T) {
 				}
 				return
 			}
-			if got, shared := letters(sel.Scenarios), letters(sel.SharedOnly); sel.All || got != tt.want || shared != tt.shared {
-				t.Errorf("all %v (%s), scenarios %q, shared only %q; want %q, %q", sel.All, sel.Reason, got, shared, tt.want, tt.shared)
+			if got := letters(sel.Scenarios); sel.All || got != tt.want {
+				t.Errorf("all %v (%s), scenarios %q; want %q", sel.All, sel.Reason, got, tt.want)
 			}
 		})
 	}
@@ -210,16 +227,16 @@ func TestSelectScenarios(t *testing.T) {
 // recording cannot see.
 func TestScenarioWithoutCodeOfItsOwnIsAlwaysSelected(t *testing.T) {
 	r, rec := newRepo(t)
-	c := slices.Index(rec.Scenarios, "features/c.feature:2")
-	rec.Files["internal/app/own.go"] = slices.DeleteFunc(rec.Files["internal/app/own.go"], func(b []int) bool { return b[2] == c })
-	rec.Files["internal/forge/own.go"] = [][]int{{1, 1, c}} // the suite's client
+	d := slices.Index(rec.Scenarios, "features/d.feature:2")
+	rec.Files["internal/app/own.go"] = slices.DeleteFunc(rec.Files["internal/app/own.go"], func(b []int) bool { return b[2] == d })
+	rec.Files["internal/forge/own.go"] = [][]int{{1, 1, d}} // the suite's client
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
 	sel, err := selectScenarios(r.dir, rec.Commit, head, rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := letters(sel.Scenarios); got != "a b c live" {
-		t.Errorf("selected %q, want %q", got, "a b c live")
+	if got := letters(sel.Scenarios); got != "a b d live" {
+		t.Errorf("selected %q, want %q", got, "a b d live")
 	}
 }
 
@@ -248,7 +265,7 @@ func TestScenariosWithOneNameAreAlwaysSelected(t *testing.T) {
 	r, rec := newRepo(t)
 	r.commit(map[string]string{suiteDir + "features/b.feature": "Feature: b\n  Scenario: b\n\n  Scenario: b\n"})
 	base := r.commit(map[string]string{"README.md": "x\n"})
-	sel, err := selectScenarios(r.dir, base, r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, "limit = 3", "limit = 4", 1)}), rec)
+	sel, err := selectScenarios(r.dir, base, r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)}), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +376,8 @@ func TestSelectionRules(t *testing.T) {
 		"internal/cli/testdata/a/b.json":             {},
 		".github/scripts/retry-with-backoff-test.sh": {},
 		".github/scripts/retry-with-backoff.sh":      nil,
-		"hack/behaviour-select/main.go":              {},
+		"hack/lint-links":                            {},
+		"hack/behaviour-select/main.go":              {all: true},
 		"pkg/behaviourtest/suite/suite.go":           nil,
 		".github/workflows/e2e.yml":                  {all: true},
 		"go.mod":                                     {all: true},

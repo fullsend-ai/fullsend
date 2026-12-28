@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"html"
@@ -38,8 +39,7 @@ const (
 var suiteUses = regexp.MustCompile(`^(` + suiteCode + `|internal/(config|forge|security)/)`)
 
 // Code that at least this share of the recorded scenarios runs is shared:
-// setup, dispatch and the like. The selection leaves out the scenarios that
-// only run shared code the change touches, and counts them.
+// setup, dispatch and the like. A change to it selects every scenario.
 const sharedNum, sharedDen = 3, 4
 
 func (rec recording) shared(by []int) bool {
@@ -58,10 +58,6 @@ type selection struct {
 
 	Total     int    `json:"total"`
 	Scenarios []pick `json:"scenarios"`
-
-	// SharedOnly are the scenarios left out although they run code the
-	// change touches, because nearly every scenario runs that code.
-	SharedOnly []pick `json:"shared_only"`
 }
 
 type pick struct {
@@ -132,7 +128,7 @@ func writeJSON(file string, v any) error {
 }
 
 func selectScenarios(repo, base, head string, rec recording) (selection, error) {
-	sel := selection{Base: base, Head: head, Recorded: rec.Commit, Scenarios: []pick{}, SharedOnly: []pick{}}
+	sel := selection{Base: base, Head: head, Recorded: rec.Commit, Scenarios: []pick{}}
 	scenarios, err := readScenarios(repo, head)
 	if err != nil {
 		return sel, err
@@ -204,14 +200,17 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		if !known {
 			return all("the recording has no answer for " + file)
 		}
-		// The suite has code only a live run needs, such as its repo pool.
-		if strings.HasPrefix(file, suiteCode) && slices.ContainsFunc(found, func(u use) bool { return u.unrun }) {
-			return all("no recorded scenario runs all the changed code in " + file)
+		for _, u := range found {
+			if len(u.by) == 0 { // a live run may still need it
+				return all("no recorded scenario runs " + u.what)
+			}
+			if rec.shared(u.by) {
+				return all("nearly every scenario runs " + u.what)
+			}
 		}
 		uses, asked = append(uses, found...), true
 	}
 
-	var shared []use
 	if asked {
 		for _, name := range rules.basics {
 			found := named(scenarios, name)
@@ -236,21 +235,8 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 			}
 		}
 		for _, u := range uses {
-			if rec.shared(u.by) {
-				shared = append(shared, u)
-				continue
-			}
 			for _, i := range u.by {
 				need(now[i], "runs "+u.what)
-			}
-		}
-		for _, u := range shared {
-			for _, i := range u.by {
-				at := slices.IndexFunc(scenarios, func(s pick) bool { return s.Path == now[i] })
-				seen := slices.ContainsFunc(sel.SharedOnly, func(s pick) bool { return s.Path == now[i] })
-				if at >= 0 && !seen && needed[now[i]] == "" {
-					sel.SharedOnly = append(sel.SharedOnly, pick{scenarios[at].Path, scenarios[at].Name, "runs " + u.what})
-				}
 			}
 		}
 	}
@@ -295,7 +281,48 @@ func (rec recording) lookUp(repo, base, head, file string) ([]use, bool, error) 
 		}
 		hunks[i] = parseHunks(diff)
 	}
+	if new, err := rec.changesPackages(repo, base, head, file, texts[1], texts[2]); err != nil || new {
+		return nil, false, err
+	}
 	return rec.goFile(file, texts[0], texts[1], texts[2], hunks[0], hunks[1])
+}
+
+// changesPackages says whether a change to a file adds a package to the
+// recorded programs or takes one away. A package can change a program just by
+// being in it, when it is initialized, whichever scenario runs the file.
+func (rec recording) changesPackages(repo, base, head, file, before, after string) (bool, error) {
+	old, err := parseSource(before)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", file, err)
+	}
+	cur, err := parseSource(after)
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", file, err)
+	}
+	for _, side := range []struct {
+		has, had map[string]string
+		ref      string // where no recorded file imports a package that comes or goes
+	}{{cur.imports, old.imports, base}, {old.imports, cur.imports, head}} {
+		for from := range side.has {
+			if _, both := side.had[from]; both {
+				continue
+			}
+			files, err := git(repo, "grep", "-lE", `^[[:space:]]*(import )?([[:alnum:]_.]+ )?"`+regexp.QuoteMeta(from)+`"`, side.ref, "--", "*.go")
+			if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 1 {
+				return true, nil // no file at all
+			}
+			if err != nil {
+				return false, err
+			}
+			if !slices.ContainsFunc(strings.Fields(files), func(f string) bool {
+				_, compiled := rec.Files[strings.TrimPrefix(f, side.ref+":")]
+				return compiled
+			}) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // ownCode says of every recorded scenario whether it ran any code that is
@@ -401,19 +428,11 @@ func (sel selection) markdown() string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "%d of %d. %s\n", len(sel.Scenarios), sel.Total, shadow)
-	list := func(picks []pick) {
-		b.WriteString("\n")
-		for _, p := range picks {
-			fmt.Fprintf(&b, "- `%s` %s (%s)\n", p.Path, html.EscapeString(p.Name), cmp.Or(p.Why, "needed"))
-		}
-	}
 	if len(sel.Scenarios) > 0 {
-		list(sel.Scenarios)
+		b.WriteString("\n")
 	}
-	if n := len(sel.SharedOnly); n > 0 {
-		fmt.Fprintf(&b, "\n<details><summary>%d more only run code that nearly every scenario runs</summary>\n", n)
-		list(sel.SharedOnly)
-		b.WriteString("\n</details>\n")
+	for _, p := range sel.Scenarios {
+		fmt.Fprintf(&b, "- `%s` %s (%s)\n", p.Path, html.EscapeString(p.Name), cmp.Or(p.Why, "needed"))
 	}
 	return b.String()
 }
