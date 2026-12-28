@@ -766,9 +766,9 @@ func runReposInstallWithReport(ctx context.Context, opts *reposInstallConfig, re
 	return runReposInstallWithClient(ctx, opts, report, progress, nil)
 }
 
-// Managed apply supplies a repository-scoped client and must not use the
-// runner's ambient GitHub or Google credentials. In particular, a Vertex
-// installation must declare its WIF provider instead of looking it up.
+// runReposInstallWithClient accepts a repository-scoped client for managed
+// apply. In that mode the runner's GitHub and Google credentials are off
+// limits, so a Vertex installation must declare its WIF provider.
 func runReposInstallWithClient(ctx context.Context, opts *reposInstallConfig, report *installJSONReport, progress io.Writer, managed forge.Client) error {
 	if opts.concurrency < 1 || opts.concurrency > 32 {
 		return fmt.Errorf("--concurrency must be between 1 and 32, got %d", opts.concurrency)

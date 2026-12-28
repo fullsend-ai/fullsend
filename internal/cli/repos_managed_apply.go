@@ -28,9 +28,11 @@ type ManagedApply struct {
 }
 
 // ManagedApplyResult gives the run both PR links. On failure RecoveryPath
-// names the private local manifest for the runner to retain as an artifact.
+// names the private manifest for manual recovery. GeneratedPath, when set,
+// keeps the unmodified installer output for retrying only the write-back.
 type ManagedApplyResult struct {
-	ScaffoldURL, WritebackURL, RecoveryPath string
+	ScaffoldURL, WritebackURL   string
+	RecoveryPath, GeneratedPath string
 }
 
 // InstallerClient exchanges the request for a client scoped to one repo.
@@ -63,7 +65,7 @@ func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result Man
 		}
 	}()
 	path := filepath.Join(dir, "repos.yaml")
-	if err := os.WriteFile(path, a.Reviewed, 0600); err != nil {
+	if err := os.WriteFile(path, a.Reviewed, 0o600); err != nil {
 		return result, err
 	}
 
@@ -94,11 +96,25 @@ func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result Man
 	default:
 		return result, errors.New("managed install did not complete for the calling repository")
 	}
-	result.WritebackURL, err = a.writeBack(ctx, fc, path, result.ScaffoldURL)
+	// The recovery proposal can include another author's edits. Keep the
+	// installer's actual delta separate so retries can reconcile it again.
+	generated, err := os.ReadFile(path)
 	if err != nil {
-		return result, err
+		return result, errors.New("cannot read the installed manifest")
+	}
+	if !bytes.Equal(generated, a.Reviewed) {
+		source := filepath.Join(dir, "install-output.yaml")
+		if err := os.WriteFile(source, generated, 0o600); err != nil {
+			return result, errors.New("cannot preserve the install output for retry")
+		}
+		result.GeneratedPath = source
+		result.WritebackURL, err = a.writeBack(ctx, fc, result)
+		if err != nil {
+			return result, err
+		}
 	}
 	result.RecoveryPath = ""
+	result.GeneratedPath = ""
 	return result, nil
 }
 
@@ -144,10 +160,10 @@ func (a ManagedApply) snapshot(ctx context.Context, fc forge.Client) (string, []
 	return "", nil, errors.New("default branch kept moving while reading repos.yaml")
 }
 
-func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaffold string) (string, error) {
-	generated, err := os.ReadFile(path)
-	if err != nil || bytes.Equal(generated, a.Reviewed) {
-		return "", err
+func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, result ManagedApplyResult) (string, error) {
+	generated, err := os.ReadFile(result.GeneratedPath)
+	if err != nil {
+		return "", errors.New("cannot read the original install output")
 	}
 	t := a.Target
 	base, latest, err := a.snapshot(ctx, fc)
@@ -160,7 +176,7 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaf
 	}
 	// Recovery must include unrelated edits that landed during install.
 	// Save the exact proposed bytes before creating any remote resources.
-	if err := plan.SaveRecovery(path); err != nil {
+	if err := plan.SaveRecovery(result.RecoveryPath); err != nil {
 		return "", errors.New("could not save the reconciled manifest for recovery")
 	}
 
@@ -190,8 +206,8 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaf
 		return "", errors.New("default branch moved before the write-back PR")
 	}
 	body := "## Generated install values\n\n" + plan.Summary
-	if scaffold != "" {
-		body += "\nRelated scaffold PR: " + scaffold + "\n"
+	if result.ScaffoldURL != "" {
+		body += "\nRelated scaffold PR: " + result.ScaffoldURL + "\n"
 	}
 	pr, err := fc.CreateChangeProposal(ctx, t.Owner, t.Repo, "chore(repos): record generated install values", body, branch, a.DefaultBranch)
 	if err != nil || pr == nil || pr.URL == "" {

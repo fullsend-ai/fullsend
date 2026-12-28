@@ -102,6 +102,7 @@ func TestManagedApplyInstallAndWriteback(t *testing.T) {
 	result, err := a.Run(t.Context(), mint)
 	require.NoError(t, err)
 	require.Empty(t, result.RecoveryPath)
+	require.Empty(t, result.GeneratedPath)
 	require.Len(t, f.CreatedProposals, 2)
 	require.Equal(t, f.CreatedProposals[0].URL, result.ScaffoldURL)
 	require.Equal(t, f.CreatedProposals[1].URL, result.WritebackURL)
@@ -396,15 +397,39 @@ func TestManagedApplyRecoveryIncludesConcurrentEdits(t *testing.T) {
 	require.Contains(t, string(recovery), "app_set: none")
 	require.Contains(t, string(recovery), "trace_context")
 	requireNoTraceSeed(t, f.FakeClient, recovery)
+	require.NotEqual(t, result.RecoveryPath, result.GeneratedPath)
+	source, err := os.ReadFile(result.GeneratedPath)
+	require.NoError(t, err)
+	requireNoTraceSeed(t, f.FakeClient, source)
+	require.Contains(t, string(source), "trace_context")
+	require.NotContains(t, string(source), "app_set: none")
+	originalInfo, err := os.Stat(result.GeneratedPath)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), originalInfo.Mode().Perm())
 	commit := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
 	require.Equal(t, commit.Files[0].Content, recovery)
 	info, err := os.Stat(result.RecoveryPath)
 	require.NoError(t, err)
 	require.Zero(t, info.Mode().Perm()&0o077)
+
+	// Never fall back to treating the reconciled file as installer output.
+	require.NoError(t, os.Remove(result.GeneratedPath))
+	_, err = a.writeBack(t.Context(), f, result)
+	require.ErrorContains(t, err, "original install output")
+	intact, err := os.ReadFile(result.RecoveryPath)
+	require.NoError(t, err)
+	require.Equal(t, recovery, intact)
 }
 
 func TestManagedApplyRetryWriteback(t *testing.T) {
 	a, f, mint := setupApply(t)
+	// A concurrent change must survive in the proposal but must never
+	// become an apparent installer edit on either type of retry.
+	f.afterScaffold = func() {
+		f.BranchRefs["acme/api/main"] = applyNewer
+		f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = []byte(strings.Replace(
+			string(a.Reviewed), "github:", "github:\n  # concurrent\n  app_set: none", 1))
+	}
 	f.failPR = true
 	result, err := a.Run(t.Context(), mint)
 	require.ErrorContains(t, err, "could not open")
@@ -415,7 +440,7 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 	f.failPR = false
 	f.ExistingBranches = map[string]bool{"acme/api/" + first.Branch: true}
 	retry := func() (string, error) {
-		return a.writeBack(t.Context(), f, result.RecoveryPath, result.ScaffoldURL)
+		return a.writeBack(t.Context(), f, result)
 	}
 	url, err := retry()
 	require.NoError(t, err)
@@ -423,7 +448,9 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 	second := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
 	require.NotEqual(t, first.Branch, second.Branch)
 	require.Equal(t, first.Files, second.Files)
-	require.Equal(t, applyBase, f.CreatedBranchSHAs[len(f.CreatedBranchSHAs)-1].SHA)
+	require.Contains(t, string(second.Files[0].Content), "# concurrent")
+	require.Contains(t, string(second.Files[0].Content), "app_set: none")
+	require.Equal(t, applyNewer, f.CreatedBranchSHAs[len(f.CreatedBranchSHAs)-1].SHA)
 	require.Empty(t, f.DeletedBranches)
 
 	// The response might also have been lost after GitHub opened the PR.
@@ -438,12 +465,12 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 	}
 	info := forge.PullRequestInfo{
 		Number: 22, HeadRepo: repo, BaseRepo: repo, HeadRef: second.Branch, BaseRef: "main",
-		HeadSHA: applyNewer, BaseSHA: applyBase, ChangedFiles: 1, HTMLURL: url,
+		HeadSHA: "dddddddddddddddddddddddddddddddddddddddd", BaseSHA: applyNewer, ChangedFiles: 1, HTMLURL: url,
 	}
 	f.PullRequestInfos = map[string]forge.PullRequestInfo{key: info}
 	f.PullRequestHeadSHA = info.HeadSHA
 	f.PRFiles = map[string][]string{key: {"repos.yaml"}}
-	f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = second.Files[0].Content
+	f.FileContentsRef[repo+"/repos.yaml@"+info.HeadSHA] = second.Files[0].Content
 	branches := len(f.CreatedBranches)
 	actual, err := retry()
 	require.NoError(t, err)
@@ -454,7 +481,7 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 			delete(f.Errors, "ListRepoPullRequests")
 			f.PullRequestHeadSHA = info.HeadSHA
 			f.PRFiles[key] = []string{"repos.yaml"}
-			f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = second.Files[0].Content
+			f.FileContentsRef[repo+"/repos.yaml@"+info.HeadSHA] = second.Files[0].Content
 			switch scenario {
 			case "extra file":
 				changed.ChangedFiles++
@@ -465,7 +492,7 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 			case "unexpected file":
 				f.PRFiles[key] = []string{"other.yaml"}
 			case "different content":
-				f.FileContentsRef[repo+"/repos.yaml@"+applyNewer] = a.Reviewed
+				f.FileContentsRef[repo+"/repos.yaml@"+info.HeadSHA] = a.Reviewed
 			case "moved head":
 				f.PullRequestHeadSHA = applyPin
 			case "list failed":

@@ -56,8 +56,8 @@ type ManifestWriteback struct {
 	Summary string
 }
 
-// SaveRecovery replaces the installer's private working file atomically.
-// On failure the original generated values remain available for recovery.
+// SaveRecovery atomically updates the private proposal for manual recovery.
+// The caller retains the original installer output separately for retries.
 func (w ManifestWriteback) SaveRecovery(path string) error {
 	if len(w.Content) == 0 {
 		return errors.New("cannot replace a recovery manifest with an empty write-back")
@@ -174,7 +174,7 @@ func reviewValue(v any) string {
 	return "`" + strings.ReplaceAll(string(raw), "`", "\\u0060") + "`"
 }
 
-// Use the same path selector and byte-preserving editor as repos set.
+// setGeneratedValue uses the same path selector and byte-preserving editor as repos set.
 func setGeneratedValue(data []byte, key string, value any) ([]byte, error) {
 	segs, err := parseManifestPath(key)
 	if err != nil {
