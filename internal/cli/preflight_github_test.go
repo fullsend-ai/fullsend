@@ -134,12 +134,18 @@ func sumDurations(ds []time.Duration) time.Duration {
 // succeeded: capped backoff that ends exactly at the wait timeout.
 func assertWaitedOutTimeout(t *testing.T, slept []time.Duration, calls int) {
 	t.Helper()
+	assertWaitedOutLimit(t, slept, calls, preflightGitHubWaitTimeout)
+}
+
+// assertWaitedOutLimit is assertWaitedOutTimeout for a given wait limit.
+func assertWaitedOutLimit(t *testing.T, slept []time.Duration, calls int, limit time.Duration) {
+	t.Helper()
 	require.NotEmpty(t, slept)
 	assert.Equal(t, preflightGitHubInitialDelay, slept[0])
 	for _, d := range slept {
 		assert.LessOrEqual(t, d, preflightGitHubMaxDelay)
 	}
-	assert.Equal(t, preflightGitHubWaitTimeout, sumDurations(slept))
+	assert.Equal(t, limit, sumDurations(slept))
 	assert.Equal(t, len(slept)+1, calls, "one attempt before each wait plus the final attempt")
 }
 
@@ -444,10 +450,86 @@ func TestCheckSandboxGitHubConnectivity_FailsAfterWaitTimeoutOnPersistentGhDNSEr
 	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
 	require.Error(t, err)
 	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "wait timeout 1m0s exceeded")
+	assert.Contains(t, err.Error(), "wait timeout 20s exceeded")
 	assert.Contains(t, err.Error(), "DNS resolution failed")
 	assert.ErrorIs(t, err, errPreflightGitHubDNS, "the timeout error keeps the marker that replaces the sandbox")
-	assertWaitedOutTimeout(t, *slept, calls)
+	assertWaitedOutLimit(t, *slept, calls, preflightGitHubDNSWaitTimeout)
+}
+
+// The DNS wait limit is measured from the first attempt, and it follows the
+// latest failure: a check that was refused for a while and then hits a DNS
+// failure gives up at the DNS limit, not the full one.
+func TestCheckSandboxGitHubConnectivity_DNSWaitLimitFollowsLatestFailure(t *testing.T) {
+	slept, clock := useFakePreflightGitHubClock(t)
+	calls := 0
+	usePreflightGitHubExec(t, func(_, cmd string, _ time.Duration) (string, string, int, error) {
+		if strings.Contains(cmd, "echo NOTOKEN") {
+			return "OK", "", 0, nil
+		}
+		calls++
+		if clock.elapsed() < 10*time.Second {
+			return "", "dial tcp: Connection refused", 1, nil
+		}
+		return preflightGhDNSError, "", 1, nil
+	})
+	result, err := checkSandboxGitHubConnectivity("sb", true, nil)
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.ErrorIs(t, err, errPreflightGitHubDNS)
+	assert.Contains(t, err.Error(), "wait timeout 20s exceeded")
+	assert.Equal(t, preflightGitHubDNSWaitTimeout, sumDurations(*slept))
+	assert.Equal(t, preflightGitHubDNSWaitTimeout, clock.elapsed())
+}
+
+// A non-DNS failure keeps the full wait limit even though the DNS limit is
+// shorter.
+func TestCheckSandboxGitHubConnectivity_NonDNSKeepsFullWaitLimit(t *testing.T) {
+	slept := useNoSleepPreflightGitHub(t)
+	calls := 0
+	usePreflightGitHubExec(t, alwaysFailingConnectivityExec(t,
+		fakeExecResult{stderr: "dial tcp: Connection refused", exitCode: 1}, &calls))
+	_, err := checkSandboxGitHubConnectivity("sb", true, nil)
+	require.Error(t, err)
+	assert.Greater(t, sumDurations(*slept), preflightGitHubDNSWaitTimeout)
+	assert.Equal(t, preflightGitHubWaitTimeout, sumDurations(*slept))
+}
+
+func TestPreflightGitHubDNSWaitTimeout(t *testing.T) {
+	// Long enough for the ~15 s policy DNS publish window, and shorter than
+	// the general wait limit.
+	require.GreaterOrEqual(t, preflightGitHubDNSWaitTimeout, 15*time.Second)
+	require.Less(t, preflightGitHubDNSWaitTimeout, preflightGitHubWaitTimeout)
+}
+
+func TestPreflightGitHubWaitLimit(t *testing.T) {
+	assert.Equal(t, preflightGitHubDNSWaitTimeout, preflightGitHubWaitLimit(1, nil, preflightGhDNSError))
+	assert.Equal(t, preflightGitHubWaitTimeout, preflightGitHubWaitLimit(1, nil, "Connection refused"))
+	assert.Equal(t, preflightGitHubWaitTimeout, preflightGitHubWaitLimit(1, nil, "HTTP 403"))
+	assert.Equal(t, preflightGitHubWaitTimeout, preflightGitHubWaitLimit(1, nil, `dial tcp 1.2.3.4:443: i/o timeout`))
+}
+
+// The wait shown in the retry log is rounded, so the last, shortened wait
+// does not print as a long fraction of a second.
+func TestCheckSandboxGitHubConnectivity_RoundsLoggedWait(t *testing.T) {
+	_, clock := useFakePreflightGitHubClock(t)
+	var buf bytes.Buffer
+	calls := 0
+	usePreflightGitHubExec(t, func(_, cmd string, _ time.Duration) (string, string, int, error) {
+		if strings.Contains(cmd, "echo NOTOKEN") {
+			return "OK", "", 0, nil
+		}
+		calls++
+		if calls == 1 {
+			// The first attempt takes 1.734912 s short of the wait limit.
+			clock.now = clock.start.Add(preflightGitHubWaitTimeout - 1734912*time.Microsecond)
+		}
+		return "", "dial tcp: Connection refused", 1, nil
+	})
+	_, err := checkSandboxGitHubConnectivity("sb", true, ui.New(&buf))
+	require.Error(t, err)
+	logs := buf.String()
+	assert.Contains(t, logs, "retrying in 1.7s")
+	assert.NotContains(t, logs, "1.734912s")
 }
 
 func TestCheckSandboxGitHubConnectivity_RetriesOnTimeout(t *testing.T) {
@@ -547,6 +629,13 @@ func TestIsRetryablePreflightGitHubFailure(t *testing.T) {
 		{name: "file permission denied is not a connect error", exitCode: 1, output: "open /sandbox/workspace/.env: permission denied", want: false},
 		{name: "401 wins over connect permission denied", output: "HTTP 401 Unauthorized; connect: permission denied", want: false},
 		{name: "exec timeout", exitCode: 124, err: timeoutErr, want: true},
+		{name: "dial i/o timeout", exitCode: 1, output: `Get "https://api.github.com/rate_limit": dial tcp 140.82.112.5:443: i/o timeout`, want: true},
+		{name: "TLS handshake timeout", exitCode: 1, output: `Get "https://api.github.com/rate_limit": net/http: TLS handshake timeout`, want: true},
+		{name: "Client.Timeout exceeded", exitCode: 1, output: `Get "https://api.github.com/rate_limit": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`, want: true},
+		{name: "mixed-case i/o Timeout", exitCode: 1, output: "dial tcp: I/O Timeout", want: true},
+		{name: "401 wins over i/o timeout", exitCode: 1, output: "HTTP 401 Unauthorized; dial tcp: i/o timeout", want: false},
+		{name: "404 wins over TLS handshake timeout", exitCode: 1, output: "HTTP 404; net/http: TLS handshake timeout", want: false},
+		{name: "timeout word without a timeout phrase", exitCode: 1, output: "timeout flag is not set", want: false},
 		{name: "401", output: "HTTP 401 Unauthorized", want: false},
 		{name: "404", output: "HTTP 404", want: false},
 		{name: "dns", output: "Could not resolve host", want: false},
@@ -632,6 +721,9 @@ func TestPreflightGitHubRetryReason(t *testing.T) {
 	assert.Equal(t, "connect permission denied", preflightGitHubRetryReason(1, nil, preflightConnectDenied))
 	assert.Equal(t, "timeout", preflightGitHubRetryReason(124, errors.New("command timed out after 30s"), ""))
 	assert.Equal(t, "timeout", preflightGitHubRetryReason(1, nil, "Connection timed out"))
+	assert.Equal(t, "timeout", preflightGitHubRetryReason(1, nil, "dial tcp 1.2.3.4:443: i/o timeout"))
+	assert.Equal(t, "timeout", preflightGitHubRetryReason(1, nil, "net/http: TLS handshake timeout"))
+	assert.Equal(t, "timeout", preflightGitHubRetryReason(1, nil, "context deadline exceeded (Client.Timeout exceeded while awaiting headers)"))
 	assert.Equal(t, "EOF", preflightGitHubRetryReason(1, nil, `Get "https://api.github.com/rate_limit": EOF`))
 	assert.Equal(t, "connection reset", preflightGitHubRetryReason(1, nil, "connection reset by peer"))
 	assert.Equal(t, "connection reset", preflightGitHubRetryReason(1, nil, "Connection reset by peer"))
