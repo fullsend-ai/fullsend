@@ -1,0 +1,135 @@
+---
+title: "115. Ignore repo-level foreign grants where the installer App is installed"
+status: Accepted
+relates_to:
+  - agent-infrastructure
+  - security-threat-model
+topics:
+  - mint
+  - installation
+  - least-privilege
+  - cross-org
+---
+
+# 115. Ignore repo-level foreign grants where the installer App is installed
+
+Date: 2026-12-28
+
+Amends: [ADR 0101](0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md)
+and [ADR 0083](0083-repo-level-foreign-allow-list.md)
+
+## Status
+
+Accepted
+
+<!-- ADRs are point-in-time records, but not fully frozen after acceptance.
+     Minor annotations are welcome: cross-references to related ADRs, short
+     notes linking to newer decisions, or clarifying remarks. However, do not
+     substantially rewrite the Context, Decision, or Consequences sections. If
+     the decision itself needs to change, write a new ADR that supersedes this
+     one. For evolving design narrative, use docs/architecture.md. -->
+
+## Context
+
+[ADR 0101](0101-apply-repos-yaml-on-merge-under-a-mint-installer-role.md)
+gives the `installer`/`write` token the Variables permission, so that apply can
+write the repository variables of an install.
+[ADR 0083](0083-repo-level-foreign-allow-list.md) lets a repository variable,
+`FULLSEND_FOREIGN_<ROLE>_REPOS`, authorize another repository to receive tokens
+of that role for the repository. ADR 0101 stops the mint from honoring foreign
+grants for the `installer` role itself. It does not stop an `installer`/`write`
+token from writing the grant variable of another role, for example
+`FULLSEND_FOREIGN_CODER_REPOS`. A token that is misused during one apply could
+then let a repository of its choice receive `coder` tokens for this repository.
+The grant stays after the token expires, and the mint honors it on each later
+request (#10380).
+
+The org-level grant of
+[ADR 0060](0060-cross-org-mint-authorization-via-org-variables.md) does not
+have this problem: it is an org variable, and no `installer` level has an org
+permission. `repos install` writes no `FULLSEND_FOREIGN_*` variable, so apply
+does not need to write one.
+
+This ADR aims to stop an `installer` token from leaving behind a foreign grant,
+for any role, that outlives the token.
+
+## Options
+
+- **An authorization source that the installer cannot write.** Repo-scoped
+  grants move to a source that an `installer` token cannot reach, for example
+  the mint configuration, an org-level policy that names each repository, or a
+  reviewed file on the default branch. Repo-scoped grants stay available on
+  every repository. But fullsend must define, read and migrate to a new source,
+  and each candidate source has its own owner and review question. ADR 0083
+  chose the repository variable so that a repository admin can manage a grant
+  without org rights.
+- **Apply refuses to write `FULLSEND_FOREIGN_*` variables.** The reusable apply
+  workflow checks each variable that it writes. This needs no mint change. But
+  the check runs in the job that holds the token, which is the job that this
+  ADR does not trust, so it does not stop a misused token.
+- **The mint ignores repo-level grants where an `installer` token can write
+  variables.** The mint does not honor the repository variable when its
+  `installer` App is installed on the target repository. The mint can observe
+  this condition itself, and no new source is needed. But repositories with
+  the `installer` App lose repo-scoped foreign grants and intra-org cross-repo
+  grants.
+
+## Decision
+
+We make the mint ignore repo-level `FULLSEND_FOREIGN_<ROLE>_REPOS` grants on
+each repository where the mint's `installer` App is installed, so that a
+variable that an `installer` token can write never authorizes a token.
+
+- The rule applies to every role, and to both uses of the repo-level grant in
+  ADR 0083: a cross-org request for specific repositories, and an intra-org
+  request from a per-repo caller for other repositories. Before the mint
+  honors the variable of a target repository, it checks whether its
+  `installer` App has an installation that covers that repository. When it
+  does, the mint treats the grant as absent. A request for the calling
+  repository itself needs no foreign grant and does not change.
+- The condition is the installation of the `installer` App, not whether
+  privileged apply is enabled. Each `installer`/`write` token needs that
+  installation, so the rule covers each repository under privileged apply. The
+  mint cannot read whether privileged apply is enabled, but it can read the
+  installation. A repository that installs the App before it enables
+  privileged apply is also covered.
+- The check fails closed. When the mint cannot tell whether its `installer`
+  App is installed, it treats the grant as absent. The mint may cache the
+  result for the same time as the foreign-grant cache.
+- The mint checks only its own `installer` App. When the mint has no
+  `installer` role configured, it issues no `installer` token, and the rule
+  does not apply.
+- Org-level grants (ADR 0060) do not change. They still authorize only
+  installation-wide requests, as ADR 0083 decided, and an `installer` token
+  cannot write them.
+
+A repository that needs a repo-scoped foreign grant keeps the grant only when
+it does not install the `installer` App. A later ADR can add an authorization
+source that the installer cannot write, if repositories need both.
+
+## Forge scope
+
+- **GitHub:** This ADR decides GitHub. Foreign grants, repository variables and
+  the mint `installer` role are GitHub concepts.
+- **GitLab:** Not affected. GitLab has no mint foreign grants, and ADR 0101
+  gives GitLab apply a project access token, not a mint role.
+- **Forgejo:** Not affected. Forgejo has no mint foreign grants, and ADR 0101
+  does not decide Forgejo.
+
+## Consequences
+
+- An `installer` token cannot leave behind a foreign grant for any role. A
+  grant that the token writes to a repository variable has no effect while the
+  `installer` App is installed.
+- Installing the `installer` App disables the repo-level foreign grants that
+  the repository already has, so an admin must replace them or keep the App
+  off that repository. `repos install` and `fullsend admin foreign` should
+  report this.
+- When an admin removes the `installer` App, the mint honors the repository
+  variables again, also the ones that an `installer` token wrote. The admin
+  must check the `FULLSEND_FOREIGN_*` variables of the repository when the App
+  is removed.
+- A repository that receives `installer` tokens from a different mint is not
+  covered by the check of this mint.
+- Each uncached repo-level grant check adds one installation lookup for each
+  target repository.

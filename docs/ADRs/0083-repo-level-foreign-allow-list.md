@@ -23,6 +23,11 @@ Accepted
 Builds on [ADR 0060](0060-cross-org-mint-authorization-via-org-variables.md)
 and [ADR 0078](0078-simplified-mint-authorization-policy.md).
 
+*Amended by [ADR 0115](0115-ignore-repo-level-foreign-grants-where-the-installer-app-is-installed.md):
+the mint ignores repo-level grants on a repository where its `installer` App
+is installed, because an `installer`/`write` token can write repository
+variables.*
+
 ## Context
 
 [ADR 0060](0060-cross-org-mint-authorization-via-org-variables.md) introduced

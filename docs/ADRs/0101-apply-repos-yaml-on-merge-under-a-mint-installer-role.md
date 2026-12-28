@@ -28,6 +28,11 @@ push changed `repos.yaml`, before it requests `installer`/`write`.*
 the managed apply workflow must use a CLI that is verified to come from the
 same immutable commit as the reusable workflow.*
 
+*Amended by [ADR 0115](0115-ignore-repo-level-foreign-grants-where-the-installer-app-is-installed.md):
+the mint ignores repo-level `FULLSEND_FOREIGN_<ROLE>_REPOS` grants, for every
+role, on a repository where its `installer` App is installed, so an
+`installer`/`write` token cannot leave a foreign grant behind.*
+
 <!-- ADRs are point-in-time records, but not fully frozen after acceptance.
      Minor annotations are welcome: cross-references to related ADRs, short
      notes linking to newer decisions, or clarifying remarks. However, do not
