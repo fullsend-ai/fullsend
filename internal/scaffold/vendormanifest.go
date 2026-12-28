@@ -140,6 +140,7 @@ var vendoredReusableWorkflows = []string{
 	"reusable-poll-jira.yml",
 	"reusable-prioritize.yml",
 	"reusable-repos-preview.yml",
+	"reusable-repos-apply.yml",
 }
 
 // retiredVendoredReusableWorkflows are no longer shipped, but remain in the

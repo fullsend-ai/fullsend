@@ -25,6 +25,27 @@ list and cleanup use the manifest. Run
 `go test ./internal/scaffold -run 'TestVendoredReusableWorkflowsMatchRepo|TestEnumerateVendoredPathsMatchesCollectInCheckout'`
 to check that they agree.
 
+## Repository apply preflight
+
+The managed `.github/workflows/fullsend-repos.yml` caller invokes
+`reusable-repos-apply.yml` without inputs or secrets. Only a push to the
+default branch of a non-fork repository qualifies. The job checks the
+caller path and commit, compares the root trees of the push, and reads
+only the new `repos.yaml` blob. It skips a removed or unchanged file.
+
+This first stage handles a single GitHub repository with a `fullsend_ref`
+pinned to the upstream workflow commit. It rejects presets and unresolved
+refs. It builds the CLI from that commit and checks the current manifest
+again after the build. A later push to other files can leave the run valid.
+
+The job has only `contents: read`. A passing preflight means the request
+can be prepared. No token is requested and nothing is installed. Before
+enabling writes, verify the caller claims on a real push and rerun
+([ADR 0184](../ADRs/0184-bind-installer-write-to-the-caller-and-the-manifest-push.md)),
+connect the installer policy, and recheck freshness before the first write.
+Run `go test -v ./hack/check-repos-apply` with Node.js, Bash and jq to
+exercise the workflow and mint action with simulated responses.
+
 ## Repository preview comments
 
 `reusable-repos-preview.yml` publishes the result of a separate read-only
