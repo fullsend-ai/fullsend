@@ -93,15 +93,9 @@ func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result Man
 	default:
 		return result, errors.New("managed install did not complete for the calling repository")
 	}
-	generated, err := os.ReadFile(path)
+	result.WritebackURL, err = a.writeBack(ctx, fc, path, result.ScaffoldURL)
 	if err != nil {
 		return result, err
-	}
-	if !bytes.Equal(generated, a.Reviewed) {
-		result.WritebackURL, err = a.writeBack(ctx, fc, generated, result.ScaffoldURL)
-		if err != nil {
-			return result, err
-		}
 	}
 	result.RecoveryPath = ""
 	return result, nil
@@ -111,25 +105,49 @@ func validApplyCommit(s string) bool {
 	return commitSHAPattern.MatchString(s) && strings.Trim(s, "0") != ""
 }
 
-func (a ManagedApply) snapshot(ctx context.Context, fc forge.Client) (string, []byte, error) {
+func (a ManagedApply) defaultHead(ctx context.Context, fc forge.Client) (string, error) {
 	t := a.Target
 	repo, err := fc.GetRepo(ctx, t.Owner, t.Repo)
 	if err != nil || repo == nil || repo.ID != a.RepositoryID || repo.Fork || repo.Archived ||
 		!strings.EqualFold(repo.FullName, t.Owner+"/"+t.Repo) || repo.DefaultBranch != a.DefaultBranch {
-		return "", nil, errors.New("cannot verify the calling repository and default branch")
+		return "", errors.New("cannot verify the calling repository and default branch")
 	}
 	sha, err := fc.GetBranchRef(ctx, t.Owner, t.Repo, a.DefaultBranch)
 	if err != nil || !validApplyCommit(sha) {
-		return "", nil, errors.New("cannot verify the default branch commit")
+		return "", errors.New("cannot verify the default branch commit")
 	}
-	data, err := fc.GetFileContentAtRef(ctx, t.Owner, t.Repo, "repos.yaml", sha)
-	if err != nil {
-		return "", nil, errors.New("cannot read repos.yaml at the default branch commit")
-	}
-	return sha, data, nil
+	return sha, nil
 }
 
-func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, generated []byte, scaffold string) (string, error) {
+func (a ManagedApply) snapshot(ctx context.Context, fc forge.Client) (string, []byte, error) {
+	t := a.Target
+	// A pinned read can succeed after the branch moves. Retry once so an
+	// unrelated push (which doesn't trigger apply) won't lose this run.
+	for range 2 {
+		sha, err := a.defaultHead(ctx, fc)
+		if err != nil {
+			return "", nil, err
+		}
+		data, err := fc.GetFileContentAtRef(ctx, t.Owner, t.Repo, "repos.yaml", sha)
+		if err != nil {
+			return "", nil, errors.New("cannot read repos.yaml at the default branch commit")
+		}
+		head, err := fc.GetBranchRef(ctx, t.Owner, t.Repo, a.DefaultBranch)
+		if err != nil {
+			return "", nil, errors.New("cannot recheck the default branch after reading repos.yaml")
+		}
+		if head == sha {
+			return sha, data, nil
+		}
+	}
+	return "", nil, errors.New("default branch kept moving while reading repos.yaml")
+}
+
+func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, path, scaffold string) (string, error) {
+	generated, err := os.ReadFile(path)
+	if err != nil || bytes.Equal(generated, a.Reviewed) {
+		return "", err
+	}
 	t := a.Target
 	base, latest, err := a.snapshot(ctx, fc)
 	if err != nil {
@@ -138,6 +156,11 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, generated 
 	plan, err := t.Reconcile(a.Reviewed, generated, latest)
 	if err != nil || len(plan.Content) == 0 {
 		return "", err
+	}
+	// Recovery must include unrelated edits that landed during install.
+	// Save the exact proposed bytes before creating any remote resources.
+	if err := plan.SaveRecovery(path); err != nil {
+		return "", errors.New("could not save the reconciled manifest for recovery")
 	}
 
 	// Never reuse, overwrite or delete a pre-existing branch. A duplicate
@@ -157,7 +180,7 @@ func (a ManagedApply) writeBack(ctx context.Context, fc forge.Client, generated 
 	}
 
 	// A race after reconciliation must not turn into a stale proposal.
-	head, _, err := a.snapshot(ctx, fc)
+	head, err := a.defaultHead(ctx, fc)
 	if err != nil || head != base {
 		return "", errors.New("default branch moved before the write-back PR")
 	}

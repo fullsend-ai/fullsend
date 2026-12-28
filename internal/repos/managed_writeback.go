@@ -28,7 +28,7 @@ func (t ManagedTarget) ValidateManifest(data []byte) error {
 func (t ManagedTarget) parse(data []byte) (*Manifest, error) {
 	var m Manifest
 	invalid := errors.New("expected one valid GitHub manifest for the reviewed repository and revision")
-	if len(data) > 1<<20 || parseManifestBytes(data, &m) != nil || m.GitHub == nil ||
+	if len(data) > maxManifestBytes || parseManifestBytes(data, &m) != nil || m.GitHub == nil ||
 		len(m.GitHub.Repos) != 1 || m.GitLab != nil || m.Forgejo != nil || len(m.LegacyTrackingMigrations()) != 0 {
 		return nil, invalid
 	}
@@ -56,6 +56,15 @@ type ManifestWriteback struct {
 	Summary string
 }
 
+// SaveRecovery replaces the installer's private working file atomically.
+// On failure the original generated values remain available for recovery.
+func (w ManifestWriteback) SaveRecovery(path string) error {
+	if len(w.Content) == 0 {
+		return errors.New("cannot replace a recovery manifest with an empty write-back")
+	}
+	return writeManifestAtomic(path, w.Content)
+}
+
 // Reconcile replays install's generated values on the latest default branch.
 // The installer may have reformatted the whole file. Never publish that
 // rewrite, overwrite a concurrent value or copy unrelated fields into a PR.
@@ -76,6 +85,11 @@ func (t ManagedTarget) Reconcile(reviewed, generated, latest []byte) (ManifestWr
 
 	if before.GitHub.Repos[0].Name != current.GitHub.Repos[0].Name {
 		return none, errors.New("repository entry changed during install")
+	}
+	// A repository-level pin takes precedence in ResolveConfig. It must
+	// not hide a different platform default introduced by install.
+	if ref := after.GitHub.FullsendRef; ref != before.GitHub.FullsendRef && ref != t.Revision {
+		return none, errors.New("generated fullsend_ref does not match the reviewed revision")
 	}
 	entry := fmt.Sprintf("github.repos[%q].config.", before.GitHub.Repos[0].Name)
 	values := func(m *Manifest) (map[string]any, error) {

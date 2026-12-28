@@ -1,6 +1,8 @@
 package repos
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -68,6 +70,7 @@ github:`, 1)
 		{"removed during install", old, generated, ""},
 		{"changed target", old, generated, strings.Replace(old, "acme/api", "acme/other", 1)},
 		{"new upstream revision", old, generated, strings.Replace(old, managedRevision, "main", 1)},
+		{"wrong generated platform pin masked by repo pin", old, strings.Replace(generated, "github:", "github:\n  fullsend_ref: main", 1), old},
 		{"overlapping tracker", old, generated, other},
 		{"new inherited tracker", old, generated, inherited},
 		{"unexpected install edit", old, strings.Replace(generated, "github:", "github:\n  app_set: none", 1), old},
@@ -111,4 +114,22 @@ func TestManagedManifestOldAndNewValues(t *testing.T) {
 	require.Contains(t, plan.Summary, "from `\"v1.0.0\"` to `\""+managedRevision+"\"`")
 	_, err = target.Reconcile(withRef("v1.0.0"), withRef(managedRevision), withRef("v2.0.0"))
 	require.ErrorContains(t, err, "concurrent edit")
+}
+
+func TestManagedManifestSaveRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "repos.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(managedOriginal), 0o600))
+	require.Error(t, (ManifestWriteback{}).SaveRecovery(path))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, managedOriginal, string(got))
+
+	w := ManifestWriteback{Content: []byte(managedOriginal + managedTracker)}
+	require.NoError(t, w.SaveRecovery(path))
+	got, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, w.Content, got)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 }

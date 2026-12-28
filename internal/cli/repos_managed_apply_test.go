@@ -29,10 +29,19 @@ const applyNewer = "cccccccccccccccccccccccccccccccccccccccc"
 // edits and scaffold delivery. Only the mint and remote forge are fakes.
 type applyForge struct {
 	*forge.FakeClient
-	body            string
-	failPR          bool
-	moveAfterCommit bool
-	afterScaffold   func()
+	body              string
+	failPR            bool
+	moveAfterCommit   bool
+	afterManifestRead func()
+	afterScaffold     func()
+}
+
+func (f *applyForge) GetFileContentAtRef(ctx context.Context, owner, repo, path, ref string) ([]byte, error) {
+	data, err := f.FakeClient.GetFileContentAtRef(ctx, owner, repo, path, ref)
+	if path == "repos.yaml" && f.afterManifestRead != nil {
+		f.afterManifestRead()
+	}
+	return data, err
 }
 
 func (f *applyForge) CreateChangeProposal(ctx context.Context, owner, repo, title, body, head, base string) (*forge.ChangeProposal, error) {
@@ -316,6 +325,82 @@ func TestManagedApplyStopsBeforeInstall(t *testing.T) {
 			require.Empty(t, f.Variables)
 		})
 	}
+}
+
+func TestManagedApplyRechecksHeadAfterRead(t *testing.T) {
+	a, f, mint := setupApply(t)
+	// GitHub returns the requested immutable blob even if a newer push
+	// replaces the default branch while that request is in flight.
+	f.afterManifestRead = func() {
+		f.BranchRefs["acme/api/main"] = applyNewer
+		f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = []byte("superseded")
+	}
+	result, err := a.Run(t.Context(), mint)
+	require.ErrorContains(t, err, "superseded")
+	require.Empty(t, result)
+	require.Empty(t, f.CreatedProposals)
+	require.Empty(t, f.CreatedBranches)
+	require.Empty(t, f.CreatedSecrets)
+	require.Empty(t, f.VariableValues)
+}
+
+func TestManagedApplySnapshotStability(t *testing.T) {
+	for _, scenario := range []string{"unrelated push", "keeps moving", "recheck failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, f, _ := setupApply(t)
+			f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = a.Reviewed
+			reads := 0
+			f.afterManifestRead = func() {
+				reads++
+				f.BranchRefs["acme/api/main"] = applyNewer
+				if scenario == "keeps moving" && reads == 2 {
+					f.BranchRefs["acme/api/main"] = applyBase
+				}
+				if scenario == "recheck failed" {
+					f.Errors["GetBranchRef"] = errors.New("private diagnostics")
+				}
+			}
+			head, data, err := a.snapshot(t.Context(), f)
+			switch scenario {
+			case "unrelated push":
+				require.NoError(t, err)
+				require.Equal(t, applyNewer, head)
+				require.Equal(t, a.Reviewed, data)
+				require.Equal(t, 2, reads)
+			case "keeps moving":
+				require.ErrorContains(t, err, "kept moving")
+				require.Equal(t, 2, reads)
+			case "recheck failed":
+				require.ErrorContains(t, err, "cannot recheck")
+				require.NotContains(t, err.Error(), "private")
+				require.Equal(t, 1, reads)
+			}
+		})
+	}
+}
+
+func TestManagedApplyRecoveryIncludesConcurrentEdits(t *testing.T) {
+	a, f, mint := setupApply(t)
+	f.afterScaffold = func() {
+		f.BranchRefs["acme/api/main"] = applyNewer
+		f.FileContentsRef["acme/api/repos.yaml@"+applyNewer] = []byte(strings.Replace(string(a.Reviewed), "github:", "github:\n  # keep this change\n  app_set: none", 1))
+	}
+	f.failPR = true
+	result, err := a.Run(t.Context(), mint)
+	require.ErrorContains(t, err, "could not open")
+	require.NotEmpty(t, result.ScaffoldURL)
+	require.Empty(t, result.WritebackURL)
+	recovery, err := os.ReadFile(result.RecoveryPath)
+	require.NoError(t, err)
+	require.Contains(t, string(recovery), "# keep this change")
+	require.Contains(t, string(recovery), "app_set: none")
+	require.Contains(t, string(recovery), "trace_context")
+	requireNoTraceSeed(t, f.FakeClient, recovery)
+	commit := f.CommittedFilesToBranch[len(f.CommittedFilesToBranch)-1]
+	require.Equal(t, commit.Files[0].Content, recovery)
+	info, err := os.Stat(result.RecoveryPath)
+	require.NoError(t, err)
+	require.Zero(t, info.Mode().Perm()&0o077)
 }
 
 func TestManagedApplyRetainsManifestOnFailure(t *testing.T) {
