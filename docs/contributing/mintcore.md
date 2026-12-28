@@ -229,8 +229,9 @@ call `mintHTTP` include:
 - `github.go` — GitHub App installation token creation
 - `bot_role.go` — GitHub App lookup and installation verification for
   `POST /v1/bot-role`
-- `installer.go` — default-branch read before an `installer`/`write`
-  issuance
+- `installer.go` — `installer` request policy, the head-repository check
+  before an `installer`/`read` preview, and the default-branch read before an
+  `installer`/`write` issuance
 - `jwks_verifier.go` — JWKS key fetching
 - `sts_verifier.go` — GCP STS token exchange
 - `gcp_pem.go` — GCP Secret Manager access (`AccessGCPSecret` is the

@@ -52,7 +52,7 @@ func TestAuthorizeInstallerRequest(t *testing.T) {
 		{name: "repo name compares case-insensitively", claims: installerClaims(installerPlanRef, "pull_request"), level: LevelRead, repos: []string{"Test-Repo"}},
 		{name: "write from apply on a push", claims: installerClaims(installerApplyRef, "push"), level: LevelWrite, repos: own},
 
-		{name: "fork pull request event", claims: installerClaims(installerPlanRef, "pull_request_target"), level: LevelRead, repos: own, wantErr: "requires the pull_request event"},
+		{name: "pull_request_target event", claims: installerClaims(installerPlanRef, "pull_request_target"), level: LevelRead, repos: own, wantErr: "requires the pull_request event"},
 		{name: "preview on the schedule", claims: installerClaims(installerPlanRef, "schedule"), level: LevelRead, repos: own, wantErr: "requires the pull_request event"},
 		{name: "drift on a pull request", claims: installerClaims(installerDriftRef, "pull_request"), level: LevelRead, repos: own, wantErr: "requires the schedule event"},
 		{name: "drift on workflow_dispatch", claims: installerClaims(installerDriftRef, "workflow_dispatch"), level: LevelRead, repos: own, wantErr: "requires the schedule event"},
@@ -138,12 +138,19 @@ type installerGitHub struct {
 	covered       bool
 	defaultBranch string
 	repoStatus    int
+	// prHeadRepo is the head repository the fake pull request reports; ""
+	// reports a null head repository (a deleted fork).
+	prHeadRepo    string
+	prStatus      int
 	calls         []string
 	tokenRequests []map[string]any
 }
 
 func newInstallerGitHub(t *testing.T) (*installerGitHub, *httptest.Server) {
-	g := &installerGitHub{t: t, covered: true, defaultBranch: "main", repoStatus: http.StatusOK}
+	g := &installerGitHub{
+		t: t, covered: true, defaultBranch: "main", repoStatus: http.StatusOK,
+		prHeadRepo: "test-org/test-repo", prStatus: http.StatusOK,
+	}
 	srv := httptest.NewServer(g)
 	t.Cleanup(srv.Close)
 	return g, srv
@@ -180,6 +187,16 @@ func (g *installerGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(g.repoStatus)
 		json.NewEncoder(w).Encode(map[string]string{"default_branch": g.defaultBranch})
+	case r.Method == http.MethodGet && r.URL.Path == "/repos/test-org/test-repo/pulls/7":
+		if r.Header.Get("Authorization") != "Bearer ghs_installer" {
+			g.t.Errorf("pull request read used %q, want the internal token", r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(g.prStatus)
+		head := map[string]any{"repo": nil}
+		if g.prHeadRepo != "" {
+			head["repo"] = map[string]string{"full_name": g.prHeadRepo}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"head": head})
 	default:
 		g.t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNotFound)
@@ -204,11 +221,15 @@ func newInstallerHandlerEnv(t *testing.T) (*testOIDCEnv, *installerGitHub) {
 }
 
 func installerTokenClaims(ref, event string) map[string]any {
+	gitRef := "refs/heads/main"
+	if event == "pull_request" {
+		gitRef = "refs/pull/7/merge"
+	}
 	return map[string]any{
 		"job_workflow_ref": ref,
 		"job_workflow_sha": installerTestSHA,
 		"event_name":       event,
-		"ref":              "refs/heads/main",
+		"ref":              gitRef,
 	}
 }
 
@@ -223,12 +244,13 @@ func postInstallerRequest(t *testing.T, env *testOIDCEnv, token, body string) *h
 
 func TestHandler_InstallerRead_AllowedPaths(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		ref   string
-		event string
+		name          string
+		ref           string
+		event         string
+		tokenRequests int
 	}{
-		{name: "preview on a same-repository pull request", ref: installerPlanRef, event: "pull_request"},
-		{name: "drift on the daily schedule", ref: installerDriftRef, event: "schedule"},
+		{name: "preview on a same-repository pull request", ref: installerPlanRef, event: "pull_request", tokenRequests: 2},
+		{name: "drift on the daily schedule", ref: installerDriftRef, event: "schedule", tokenRequests: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, g := newInstallerHandlerEnv(t)
@@ -242,13 +264,138 @@ func TestHandler_InstallerRead_AllowedPaths(t *testing.T) {
 			assert.Equal(t, "ghs_installer", resp.Token)
 
 			_, reqs := g.snapshot()
-			require.Len(t, reqs, 1)
-			assert.Equal(t, []any{"test-repo"}, reqs[0]["repositories"])
+			// A preview first creates an internal pull_requests:read token
+			// to verify the head repository; the issued token is last.
+			require.Len(t, reqs, tc.tokenRequests)
+			issued := reqs[len(reqs)-1]
+			assert.Equal(t, []any{"test-repo"}, issued["repositories"])
 			assert.Equal(t, map[string]any{
 				"contents": "read", "pull_requests": "read", "actions_variables": "read", "secrets": "read", "metadata": "read",
-			}, reqs[0]["permissions"])
+			}, issued["permissions"])
 		})
 	}
+}
+
+// TestHandler_InstallerRead_PreviewHeadRepository covers a pull_request run
+// whose pull request head is outside the calling repository. GitHub can
+// issue an OIDC token to such a fork run (repositories may grant write
+// permissions to fork workflows), and its event_name and repository claims
+// match a same-repository run, so the mint refuses on the head repository.
+func TestHandler_InstallerRead_PreviewHeadRepository(t *testing.T) {
+	const body = `{"role":"installer","level":"read","repos":["test-repo"]}`
+	for _, tc := range []struct {
+		name       string
+		mutate     func(g *installerGitHub, claims map[string]any)
+		wantStatus int
+		wantErr    string
+	}{
+		{
+			name:       "fork pull request",
+			mutate:     func(g *installerGitHub, _ map[string]any) { g.prHeadRepo = "attacker/test-repo" },
+			wantStatus: http.StatusForbidden,
+			wantErr:    "requires a pull request from the calling repository",
+		},
+		{
+			name:       "head repository deleted",
+			mutate:     func(g *installerGitHub, _ map[string]any) { g.prHeadRepo = "" },
+			wantStatus: http.StatusBadGateway,
+			wantErr:    "mint failed",
+		},
+		{
+			name:       "pull request unreadable",
+			mutate:     func(g *installerGitHub, _ map[string]any) { g.prStatus = http.StatusInternalServerError },
+			wantStatus: http.StatusBadGateway,
+			wantErr:    "mint failed",
+		},
+		{
+			name:       "ref is not a pull request",
+			mutate:     func(_ *installerGitHub, claims map[string]any) { claims["ref"] = "refs/heads/main" },
+			wantStatus: http.StatusForbidden,
+			wantErr:    "requires a pull request ref",
+		},
+		{
+			name:       "head repository compares case-insensitively",
+			mutate:     func(g *installerGitHub, _ map[string]any) { g.prHeadRepo = "Test-Org/Test-Repo" },
+			wantStatus: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, g := newInstallerHandlerEnv(t)
+			claims := installerTokenClaims(installerPlanRef, "pull_request")
+			tc.mutate(g, claims)
+			token := env.signToken(t, claims)
+
+			rec := postInstallerRequest(t, env, token, body)
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			if tc.wantErr != "" {
+				assert.Contains(t, rec.Body.String(), tc.wantErr)
+				assert.NotContains(t, rec.Body.String(), "ghs_installer")
+				// Only the internal pull_requests:read token may exist.
+				_, reqs := g.snapshot()
+				for _, r := range reqs {
+					assert.Equal(t, map[string]any{"pull_requests": "read", "metadata": "read"}, r["permissions"])
+				}
+			}
+		})
+	}
+}
+
+func TestHandler_InstallerRead_PreviewInstallationNotFound(t *testing.T) {
+	env, g := newInstallerHandlerEnv(t)
+	g.covered = false
+	token := env.signToken(t, installerTokenClaims(installerPlanRef, "pull_request"))
+
+	rec := postInstallerRequest(t, env, token, `{"role":"installer","level":"read","repos":["test-repo"]}`)
+	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "not covered by the installer App installation")
+}
+
+func TestReadPullRequestHeadRepo_Errors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("token creation fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(srv.Close)
+		_, err := readPullRequestHeadRepo(ctx, srv.URL, "jwt", 77, "test-org", "test-repo", "7")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "creating pull request token")
+	})
+
+	t.Run("malformed body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				json.NewEncoder(w).Encode(installationTokenResponse{Token: "t", ExpiresAt: "2026-12-28T12:00:00Z"})
+				return
+			}
+			io.WriteString(w, "not json")
+		}))
+		t.Cleanup(srv.Close)
+		_, err := readPullRequestHeadRepo(ctx, srv.URL, "jwt", 77, "test-org", "test-repo", "7")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decoding pull request")
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				json.NewEncoder(w).Encode(installationTokenResponse{Token: "t", ExpiresAt: "2026-12-28T12:00:00Z"})
+				return
+			}
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+		_, err := readPullRequestHeadRepo(ctx, srv.URL, "jwt", 77, "test-org", "test-repo", "7")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reading pull request")
+	})
 }
 
 func TestHandler_Installer_Refusals(t *testing.T) {
@@ -259,7 +406,7 @@ func TestHandler_Installer_Refusals(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "fork pull request",
+			name:    "pull_request_target event",
 			claims:  installerTokenClaims(installerPlanRef, "pull_request_target"),
 			body:    `{"role":"installer","level":"read","repos":["test-repo"]}`,
 			wantErr: "requires the pull_request event",

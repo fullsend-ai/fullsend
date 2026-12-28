@@ -453,16 +453,15 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	var token, expiresAt string
 	var granted *GrantedScope
 
-	err = nil
-	if req.Role == RoleInstaller && req.Level == LevelWrite {
-		err = h.checkInstallerWritePrerequisites(ctx, claims, callerOrg, req.Repos[0])
+	if req.Role == RoleInstaller {
+		err = h.checkInstallerPrerequisites(ctx, claims, req.Level, callerOrg, req.Repos[0])
 	}
-	switch {
-	case err != nil:
-	case !isTargetForeign:
-		token, expiresAt, granted, err = h.mintToken(ctx, callerOrg, req.Role, req.Level, req.Repos)
-	default:
-		token, expiresAt, granted, err = h.mintTokenCrossOrg(ctx, claims, targetOrg, req.Role, req.Level, req.Repos)
+	if err == nil {
+		if !isTargetForeign {
+			token, expiresAt, granted, err = h.mintToken(ctx, callerOrg, req.Role, req.Level, req.Repos)
+		} else {
+			token, expiresAt, granted, err = h.mintTokenCrossOrg(ctx, claims, targetOrg, req.Role, req.Level, req.Repos)
+		}
 	}
 	if err != nil {
 		log.Printf("failed to mint token: org=%s target_org=%s role=%s err=%v", callerOrg, targetOrg, req.Role, err)

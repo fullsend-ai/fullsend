@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -21,10 +22,12 @@ const RoleInstaller = "installer"
 // must run on (ADR 0101, #10320). Every other workflow, and every other
 // event, is refused.
 //
-// Fork pull requests get no installer/read token: GitHub issues no OIDC
-// token to a pull_request run from a fork, and the pull_request_target
-// event, which does run with a token for a fork pull request, is not on
-// this list.
+// Fork pull requests get no installer/read token. The pull_request_target
+// event, which runs with a token for a fork pull request, is not on this
+// list. A fork pull_request run can still carry an OIDC token when the
+// repository grants write permissions to fork workflows, so the preview
+// also verifies against the GitHub API that the pull request's head belongs
+// to the calling repository (checkInstallerPreviewPrerequisites).
 var installerWorkflowEvents = map[string]map[string]string{
 	LevelRead: {
 		"reusable-repos-plan.yml":  "pull_request",
@@ -39,6 +42,14 @@ var installerWorkflowEvents = map[string]map[string]string{
 // that reads the calling repository's default branch before an
 // installer/write issuance. The token stays inside the mint.
 var installerMetadataPermissions = map[string]string{"metadata": "read"}
+
+// installerPullRequestPermissions is the permission set of the internal
+// token that reads the pull request behind an installer/read preview. The
+// token stays inside the mint.
+var installerPullRequestPermissions = map[string]string{"pull_requests": "read", "metadata": "read"}
+
+// installerPullRequestRefRE matches the ref claim of a pull_request run.
+var installerPullRequestRefRE = regexp.MustCompile(`^refs/pull/([0-9]+)/merge$`)
 
 // errInstallerWriteWithheld is returned for every installer/write request
 // that passes all the other checks. ADR 0113 gates issuance on the installer
@@ -127,6 +138,85 @@ func isFullCommitSHA(s string) bool {
 	return true
 }
 
+// checkInstallerPrerequisites runs the installer checks that need the GitHub
+// API. installer/write (every request, re-runs included, no cached result)
+// goes through checkInstallerWritePrerequisites, and an installer/read
+// preview on a pull_request through checkInstallerPreviewPrerequisites.
+// Other requests have none. Errors are *mintError.
+func (h *Handler) checkInstallerPrerequisites(ctx context.Context, claims *Claims, level, org, repo string) error {
+	switch {
+	case level == LevelWrite:
+		return h.checkInstallerWritePrerequisites(ctx, claims, org, repo)
+	case level == LevelRead && claims.EventName == "pull_request":
+		return h.checkInstallerPreviewPrerequisites(ctx, claims, org, repo)
+	}
+	return nil
+}
+
+// checkInstallerPreviewPrerequisites verifies that the pull request behind an
+// installer/read preview has its head in the calling repository. A
+// pull_request run from a fork has the same event name and base repository
+// claims as a same-repository one, so only the GitHub API tells them apart.
+// Issuance is refused when the head repository cannot be established.
+// Errors are *mintError.
+func (h *Handler) checkInstallerPreviewPrerequisites(ctx context.Context, claims *Claims, org, repo string) error {
+	ctx, span := startSpan(ctx, "mint.installer_preview_check", stageAuthorization)
+	err := h.checkInstallerPreviewPrerequisitesInner(ctx, claims, org, repo)
+	span.recordError(err)
+	span.end()
+	return err
+}
+
+func (h *Handler) checkInstallerPreviewPrerequisitesInner(ctx context.Context, claims *Claims, org, repo string) error {
+	m := installerPullRequestRefRE.FindStringSubmatch(claims.Ref)
+	if m == nil {
+		umsg := "installer/read for a preview requires a pull request ref"
+		return &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("%s: ref=%q", umsg, claims.Ref), userMsg: umsg}
+	}
+
+	jwt, installationID, err := h.installerInstallation(ctx, org, repo)
+	if err != nil {
+		return err
+	}
+	headRepo, err := readPullRequestHeadRepo(ctx, h.githubBaseURL, jwt, installationID, org, repo, m[1])
+	if err != nil {
+		return &mintError{status: http.StatusBadGateway, msg: err.Error()}
+	}
+	if !strings.EqualFold(headRepo, claims.Repository) {
+		umsg := "installer/read for a preview requires a pull request from the calling repository"
+		return &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("%s: head_repo=%q repository=%q", umsg, headRepo, claims.Repository), userMsg: umsg}
+	}
+	return nil
+}
+
+// installerInstallation authenticates as the installer App and finds its
+// installation covering org/repo. Errors are *mintError.
+func (h *Handler) installerInstallation(ctx context.Context, org, repo string) (jwt string, installationID int64, err error) {
+	appID, err := h.lookupRoleAppID(RoleInstaller)
+	if err != nil {
+		return "", 0, &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("looking up app ID for role %s: %v", RoleInstaller, err)}
+	}
+	pemData, err := h.pemAccessor.AccessPEM(ctx, RoleInstaller)
+	if err != nil {
+		return "", 0, &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("reading PEM secret for role %s: %v", RoleInstaller, err)}
+	}
+	defer zeroSlice(pemData)
+	jwt, err = GenerateAppJWT(appID, pemData)
+	if err != nil {
+		return "", 0, &mintError{status: http.StatusInternalServerError, msg: fmt.Sprintf("generating app JWT: %v", err)}
+	}
+
+	inst, err := findInstallationDetails(ctx, h.githubBaseURL, jwt, org, repo)
+	if err != nil {
+		if errors.Is(err, ErrInstallationNotFound) {
+			umsg := fmt.Sprintf("repository %s/%s is not covered by the installer App installation", org, repo)
+			return "", 0, &mintError{status: http.StatusUnprocessableEntity, msg: umsg, userMsg: umsg}
+		}
+		return "", 0, &mintError{status: http.StatusBadGateway, msg: err.Error()}
+	}
+	return jwt, inst.ID, nil
+}
+
 // checkInstallerWritePrerequisites runs the installer/write checks that need
 // the GitHub API, on every request (re-runs included) with no cached result.
 // With the installer App it finds the calling repository's installation and
@@ -143,30 +233,12 @@ func (h *Handler) checkInstallerWritePrerequisites(ctx context.Context, claims *
 }
 
 func (h *Handler) checkInstallerWritePrerequisitesInner(ctx context.Context, claims *Claims, org, repo string) error {
-	appID, err := h.lookupRoleAppID(RoleInstaller)
+	jwt, installationID, err := h.installerInstallation(ctx, org, repo)
 	if err != nil {
-		return &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("looking up app ID for role %s: %v", RoleInstaller, err)}
-	}
-	pemData, err := h.pemAccessor.AccessPEM(ctx, RoleInstaller)
-	if err != nil {
-		return &mintError{status: http.StatusForbidden, msg: fmt.Sprintf("reading PEM secret for role %s: %v", RoleInstaller, err)}
-	}
-	jwt, err := GenerateAppJWT(appID, pemData)
-	zeroSlice(pemData)
-	if err != nil {
-		return &mintError{status: http.StatusInternalServerError, msg: fmt.Sprintf("generating app JWT: %v", err)}
+		return err
 	}
 
-	inst, err := findInstallationDetails(ctx, h.githubBaseURL, jwt, org, repo)
-	if err != nil {
-		if errors.Is(err, ErrInstallationNotFound) {
-			umsg := fmt.Sprintf("repository %s/%s is not covered by the installer App installation", org, repo)
-			return &mintError{status: http.StatusUnprocessableEntity, msg: umsg, userMsg: umsg}
-		}
-		return &mintError{status: http.StatusBadGateway, msg: err.Error()}
-	}
-
-	defaultBranch, err := readDefaultBranch(ctx, h.githubBaseURL, jwt, inst.ID, org, repo)
+	defaultBranch, err := readDefaultBranch(ctx, h.githubBaseURL, jwt, installationID, org, repo)
 	if err != nil {
 		return &mintError{status: http.StatusBadGateway, msg: err.Error()}
 	}
@@ -178,6 +250,56 @@ func (h *Handler) checkInstallerWritePrerequisitesInner(ctx context.Context, cla
 	log.Printf("installer/write prerequisites met but issuance withheld: source_repo=%s workflow_ref=%s ref=%s",
 		claims.Repository, claims.JobWorkflowRef, claims.Ref)
 	return &mintError{status: http.StatusForbidden, msg: errInstallerWriteWithheld.Error(), userMsg: errInstallerWriteWithheld.Error()}
+}
+
+// pullRequestResponse is the subset of GET /repos/{owner}/{repo}/pulls/{n}
+// the mint reads. Head.Repo is null when the head repository was deleted.
+type pullRequestResponse struct {
+	Head struct {
+		Repo *struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"head"`
+}
+
+// readPullRequestHeadRepo reads the full name of a pull request's head
+// repository with a short-lived pull_requests:read installation token scoped
+// to the calling repository.
+func readPullRequestHeadRepo(ctx context.Context, githubBaseURL, jwt string, installationID int64, owner, repo, number string) (string, error) {
+	token, err := createInstallationTokenWithPermissions(ctx, githubBaseURL, jwt, installationID,
+		installerPullRequestPermissions, []string{repo})
+	if err != nil {
+		return "", fmt.Errorf("creating pull request token: %w", err)
+	}
+
+	reqURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%s", githubBaseURL, owner, repo, number)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("creating pull request request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", githubUserAgent())
+
+	resp, err := mintHTTP(req)
+	if err != nil {
+		return "", &githubStatusError{msg: fmt.Sprintf("reading pull request: %v", err), err: err}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", newGitHubStatusError(resp,
+			fmt.Sprintf("reading pull request %s/%s#%s returned status %d", owner, repo, number, resp.StatusCode))
+	}
+
+	var pr pullRequestResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pr); err != nil {
+		return "", fmt.Errorf("decoding pull request: %w", err)
+	}
+	if pr.Head.Repo == nil || pr.Head.Repo.FullName == "" {
+		return "", fmt.Errorf("pull request %s/%s#%s has no head repository", owner, repo, number)
+	}
+	return pr.Head.Repo.FullName, nil
 }
 
 // repositoryResponse is the subset of GET /repos/{owner}/{repo} the mint reads.
