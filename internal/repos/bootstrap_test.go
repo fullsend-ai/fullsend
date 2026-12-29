@@ -142,46 +142,50 @@ github:
 	}
 }
 
-func TestPrepareGitHubBootstrapGatewayFromPreset(t *testing.T) {
-	// The preset is an https:// URL, served here by a stub loader so the
-	// cases need no network. An empty preset stands for one that fails to
-	// load.
-	const presetURL = "https://example.com/preset.yaml"
-	prepare := func(t *testing.T, preset, extraDefaults string) error {
+// Managed Apply rejects a config_base preset, vendor: true and a manifest
+// with a second YAML document, so bootstrap must not propose them. A preset
+// or vendor setting that resolves to nothing for the repository is fine.
+func TestPrepareGitHubBootstrapMatchesManagedApply(t *testing.T) {
+	const (
+		head = "version: 1\n"
+		auth = "  inference:\n    auth: vertex-wif\n"
+		tail = "github:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
+	)
+	prepare := func(t *testing.T, manifest string) error {
 		t.Helper()
-		manifest := "version: 1\ndefaults:\n  config_base:\n    source: " + presetURL + "\n" + extraDefaults +
-			"github:\n  fullsend_ref: " + bootstrapCommit + "\n  repos:\n    - name: acme/api\n"
 		path := writeBootstrapManifest(t, manifest)
-		load := func(_ context.Context, source, _ string) ([]byte, error) {
-			if source != presetURL || preset == "" {
-				return nil, errors.New("preset unavailable")
-			}
-			return []byte(preset), nil
-		}
-		_, err := prepareGitHubBootstrap(context.Background(), completeBootstrapClient(), GitHubBootstrapInput{ManifestPath: path}, load)
+		_, err := PrepareGitHubBootstrap(context.Background(), completeBootstrapClient(), GitHubBootstrapInput{ManifestPath: path})
 		return err
 	}
 
-	t.Run("gateway supplied entirely by the preset", func(t *testing.T) {
-		require.NoError(t, prepare(t, gatewayManagedYAML, ""))
-	})
+	rejected := []struct {
+		name, manifest, want string
+	}{
+		{"remote preset", head + "defaults:\n" + auth + "  config_base:\n    source: https://example.com/preset.yaml\n" + tail, "does not support config_base"},
+		{"local preset", head + "defaults:\n" + auth + "  config_base:\n    source: preset.yaml\n" + tail, "does not support config_base"},
+		{"repository preset", head + "defaults:\n" + auth + tail + "      config_base:\n        source: https://example.com/preset.yaml\n", "does not support config_base"},
+		{"vendor default", head + "defaults:\n" + auth + "  vendor: true\n" + tail, "does not support vendor: true"},
+		{"vendor repository", head + "defaults:\n" + auth + tail + "      vendor: true\n", "does not support vendor: true"},
+		{"second document", head + "defaults:\n" + auth + tail + "---\nversion: 1\n", "single YAML document, got 2"},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			err := prepare(t, tt.manifest)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
 
-	t.Run("gateway completed by managed configuration", func(t *testing.T) {
-		managed := "  config:\n    inference:\n      gateway:\n        audience: fullsend-gateway\n"
-		require.NoError(t, prepare(t, gatewayPartialYAML, managed))
-	})
-
-	t.Run("partial gateway in the preset is rejected", func(t *testing.T) {
-		err := prepare(t, gatewayPartialYAML, "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "inference.gateway is partial")
-	})
-
-	t.Run("unloadable preset is reported", func(t *testing.T) {
-		err := prepare(t, "", "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "loading config preset for acme/api")
-	})
+	accepted := []struct{ name, manifest string }{
+		{"disabled preset", head + "defaults:\n" + auth + "  config_base:\n    source: https://example.com/preset.yaml\n" + tail + "      config_base:\n        source: none\n"},
+		{"vendor false", head + "defaults:\n" + auth + "  vendor: true\n" + tail + "      vendor: false\n"},
+		{"leading document marker", "---\n" + head + "defaults:\n" + auth + tail},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, prepare(t, tt.manifest))
+		})
+	}
 }
 
 func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
@@ -216,7 +220,6 @@ func TestPrepareGitHubBootstrapRejectsInputs(t *testing.T) {
 		{"tag fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, bootstrapCommit, "v1.2.3", 1))}, "full lowercase commit SHA"},
 		{"unset fullsend_ref", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "  fullsend_ref: "+bootstrapCommit+"\n", "", 1))}, "full lowercase commit SHA"},
 		{"different commit", GitHubBootstrapInput{ManifestPath: manifest(valid), FullsendRef: strings.Repeat("a", 40)}, "not the requested"},
-		{"relative local preset", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "defaults:\n", "defaults:\n  config_base:\n    source: preset.yaml\n", 1))}, "config_base for acme/api to be an https:// URL"},
 		{"fork workflows", GitHubBootstrapInput{ManifestPath: manifest(strings.Replace(valid, "  repos:\n", "  fullsend_repo: acme/fullsend\n  repos:\n", 1))}, "resolves fullsend_repo"},
 	}
 	for _, tt := range tests {

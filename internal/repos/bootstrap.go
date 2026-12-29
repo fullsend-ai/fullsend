@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/fullsend-ai/fullsend/internal/forge"
-	"github.com/fullsend-ai/fullsend/internal/preset"
 	"github.com/fullsend-ai/fullsend/internal/scaffold"
 )
 
@@ -82,19 +81,20 @@ func (b *GitHubBootstrap) Files() []scaffold.InstallFile {
 // canonical fullsend-ai/fullsend repository, which the caller references.
 // client must read that repository; the caller is rendered only when every
 // reusable workflow it calls exists at the pinned commit. Nothing is
-// written. A declared config_base preset must be an https:// URL: the
-// proposed files carry only the manifest and caller, so a local path would
-// not resolve in the fresh repository.
+// written. The manifest must be a single YAML document that resolves
+// neither a config_base preset nor vendor: true: managed Apply rejects both
+// for now, so a bootstrap PR declaring them would fail right after merge.
 func PrepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubBootstrapInput) (*GitHubBootstrap, error) {
-	return prepareGitHubBootstrap(ctx, client, in, newPresetCache().Load)
-}
-
-// prepareGitHubBootstrap is PrepareGitHubBootstrap with the preset loader
-// injected so tests need no network.
-func prepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubBootstrapInput, loadPreset func(ctx context.Context, source, hash string) ([]byte, error)) (*GitHubBootstrap, error) {
 	data, m, err := loadBootstrapManifest(ctx, in)
 	if err != nil {
 		return nil, err
+	}
+	count, err := yamlDocumentCount(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid bootstrap manifest: %w", err)
+	}
+	if count != 1 {
+		return nil, fmt.Errorf("a bootstrap manifest must be a single YAML document, got %d", count)
 	}
 	if err := m.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid bootstrap manifest: %w", err)
@@ -104,22 +104,13 @@ func prepareGitHubBootstrap(ctx context.Context, client forge.Client, in GitHubB
 		return nil, err
 	}
 	cfg, _ := m.ResolveConfig(owner, repo)
-	// The declared preset may supply the inference.gateway route, so load
-	// and validate it before the inference check, as convergence and status
-	// do.
+	// Managed Apply rejects a manifest that resolves a config_base preset
+	// (local or remote) or vendor: true. Support can follow once Apply has it.
 	if cfg.Config != "" {
-		// The bootstrap PR proposes only the manifest and caller, so a
-		// local preset (relative or absolute) would validate here but be
-		// missing from, or name a path on the initiating machine in, the
-		// fresh repository.
-		if !preset.IsRemote(cfg.Config) {
-			return nil, fmt.Errorf("bootstrap requires config_base for %s/%s to be an https:// URL, got the local path %q, which the proposed files do not include", owner, repo, cfg.Config)
-		}
-		base, err := loadPreset(ctx, cfg.Config, cfg.ConfigHash)
-		if err != nil {
-			return nil, fmt.Errorf("loading config preset for %s/%s: %w", owner, repo, err)
-		}
-		cfg.ProposedBase = base
+		return nil, fmt.Errorf("bootstrap does not support config_base for %s/%s yet, got %q; managed apply does not accept a config preset", owner, repo, cfg.Config)
+	}
+	if cfg.Vendor {
+		return nil, fmt.Errorf("bootstrap does not support vendor: true for %s/%s yet; managed apply has no release bundle to vendor", owner, repo)
 	}
 	if err := cfg.RequireInferenceAuth(); err != nil {
 		return nil, err
