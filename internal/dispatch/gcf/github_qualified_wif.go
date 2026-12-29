@@ -2,6 +2,7 @@ package gcf
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -113,13 +114,20 @@ type QualifiedRepoWIFResult struct {
 
 // QualifiedIdentityMismatchError reports existing GCP configuration that
 // differs from the forge-qualified identity plan. It is returned before any
-// write, so nothing was changed.
+// write, so nothing was changed, unless ChangesMade is set: the IAM policy
+// then changed between the preflight and the binding write, after this run
+// had already created the provider.
 type QualifiedIdentityMismatchError struct {
-	Mismatches []string
+	Mismatches  []string
+	ChangesMade bool
 }
 
 func (e *QualifiedIdentityMismatchError) Error() string {
-	return "existing configuration does not match forge-qualified identity mode; no changes were made:\n  - " +
+	outcome := "no changes were made"
+	if e.ChangesMade {
+		outcome = "the WIF provider was already created in this run, but no IAM binding was granted"
+	}
+	return "existing configuration does not match forge-qualified identity mode; " + outcome + ":\n  - " +
 		strings.Join(e.Mismatches, "\n  - ") +
 		"\nmigrating existing providers and IAM bindings is not supported; resolve the differences manually and re-run"
 }
@@ -192,25 +200,51 @@ func (p *Provisioner) ProvisionQualifiedGitHubRepoWIF(ctx context.Context) (*Qua
 		result.ProviderCreated = true
 	}
 	if !granted {
-		if err := p.gcpAPI.SetProjectIAMBinding(ctx, p.cfg.ProjectID, result.Principal, vertexAIUserRole); err != nil {
+		// Validate the policy snapshot the write is based on, not just the
+		// preflight read: another provisioner may have changed the policy
+		// since. The check repeats after every etag conflict.
+		legacy := plan.legacyPrincipal(projectNumber, pool)
+		wrote, err := p.gcpAPI.SetProjectIAMBindingValidated(ctx, p.cfg.ProjectID, result.Principal, vertexAIUserRole,
+			func(bindings []ProjectIAMRoleBinding) (bool, error) {
+				granted, mismatches := qualifiedBindingState(bindings, result.Principal, legacy)
+				if len(mismatches) > 0 {
+					return false, &QualifiedIdentityMismatchError{Mismatches: mismatches, ChangesMade: result.ProviderCreated}
+				}
+				return granted, nil
+			})
+		if err != nil {
+			var mismatch *QualifiedIdentityMismatchError
+			if errors.As(err, &mismatch) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("granting Agent Platform access for repo %s: %w", plan.Identity, err)
 		}
-		result.BindingGranted = true
-		log.Printf("granted %s to %s (propagation may take several minutes)", vertexAIUserRole, plan.Identity)
+		if wrote {
+			result.BindingGranted = true
+			log.Printf("granted %s to %s (propagation may take several minutes)", vertexAIUserRole, plan.Identity)
+		}
 	}
 	return result, nil
 }
 
 // qualifiedProviderMismatches lists how an existing provider differs from
 // the desired forge-qualified configuration. The condition and mapping are
-// compared exactly; audiences as a set.
+// compared exactly; audiences as a set. The provider must be ACTIVE and
+// must discover its signing keys from the issuer rather than pin static ones.
 func qualifiedProviderMismatches(providerID string, existing *WIFProviderInfo, desired OIDCProviderConfig) []string {
 	var out []string
 	if existing.Disabled {
 		out = append(out, fmt.Sprintf("WIF provider %s is disabled", providerID))
 	}
-	if existing.State != "" && existing.State != WIFProviderStateActive {
-		out = append(out, fmt.Sprintf("WIF provider %s state is %s", providerID, existing.State))
+	// An empty state is not ACTIVE: the provider's usability cannot be
+	// verified, so it is rejected like any other non-ACTIVE state.
+	if existing.State != WIFProviderStateActive {
+		out = append(out, fmt.Sprintf("WIF provider %s state is %q, want %q", providerID, existing.State, WIFProviderStateActive))
+	}
+	// The provider must verify tokens with keys discovered from the issuer.
+	// Static keys (oidc.jwksJson) go stale when the issuer rotates them.
+	if existing.JWKSJSON != "" {
+		out = append(out, fmt.Sprintf("WIF provider %s uses static OIDC signing keys (jwksJson), want keys discovered from issuer %s", providerID, desired.IssuerURI))
 	}
 	if existing.IssuerURI != desired.IssuerURI {
 		out = append(out, fmt.Sprintf("WIF provider %s issuer is %q, want %q", providerID, existing.IssuerURI, desired.IssuerURI))

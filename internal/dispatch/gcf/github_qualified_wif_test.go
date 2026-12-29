@@ -18,7 +18,7 @@ const (
 
 // gcpWriteCalls are the fake client methods that change GCP state in the
 // qualified-identity path.
-var gcpWriteCalls = []string{"CreateWIFPool", "CreateWIFProvider", "UpdateWIFProvider", "SetProjectIAMBinding"}
+var gcpWriteCalls = []string{"CreateWIFPool", "CreateWIFProvider", "UpdateWIFProvider", "SetProjectIAMBinding", "SetProjectIAMBindingValidated"}
 
 func newQualifiedTestProvisioner(fake *fakeGCFClient) *Provisioner {
 	return NewProvisioner(Config{ProjectID: "my-project", Repo: "acme/widget", WIFPoolName: DefaultInferencePool}, fake)
@@ -81,7 +81,7 @@ func TestProvisionQualifiedGitHubRepoWIF_CreatesProviderAndBinding(t *testing.T)
 		ProviderCreated: true,
 		BindingGranted:  true,
 	}, res)
-	assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBinding"}, fake.calls)
+	assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBindingValidated"}, fake.calls)
 
 	assert.Equal(t, "gh-acme-widget", fake.lastWIFProviderID)
 	cfg := fake.lastWIFProviderConfig
@@ -121,7 +121,7 @@ func TestProvisionQualifiedGitHubRepoWIF_GrantsMissingBindingOnly(t *testing.T) 
 	require.NoError(t, err)
 	assert.False(t, res.ProviderCreated)
 	assert.True(t, res.BindingGranted)
-	assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "SetProjectIAMBinding"}, fake.calls)
+	assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings", "SetProjectIAMBindingValidated"}, fake.calls)
 }
 
 func TestProvisionQualifiedGitHubRepoWIF_CreatesMissingProviderOnly(t *testing.T) {
@@ -177,7 +177,17 @@ func TestProvisionQualifiedGitHubRepoWIF_ProviderMismatchMakesNoWrites(t *testin
 		{
 			name:    "soft-deleted",
 			mutate:  func(p *WIFProviderInfo) { p.State = "DELETED" },
-			wantMsg: "state is DELETED",
+			wantMsg: `state is "DELETED"`,
+		},
+		{
+			name:    "state not reported",
+			mutate:  func(p *WIFProviderInfo) { p.State = "" },
+			wantMsg: `state is ""`,
+		},
+		{
+			name:    "static signing keys",
+			mutate:  func(p *WIFProviderInfo) { p.JWKSJSON = `{"keys":[]}` },
+			wantMsg: "static OIDC signing keys",
 		},
 	}
 	for _, tc := range tests {
@@ -243,6 +253,51 @@ func TestProvisionQualifiedGitHubRepoWIF_BindingMismatchMakesNoWrites(t *testing
 	}
 }
 
+// A conflicting binding that appears after the preflight read must stop the
+// write: the check runs against the policy snapshot the write is based on.
+func TestProvisionQualifiedGitHubRepoWIF_BindingChangedAfterPreflightIsNotGranted(t *testing.T) {
+	legacyAtWrite := []ProjectIAMRoleBinding{{Members: []string{legacyTestPrincipal}}}
+
+	t.Run("existing provider", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.wifProvider = matchingQualifiedProvider(t)
+		fake.iamWriteBindings = legacyAtWrite
+
+		_, err := newQualifiedTestProvisioner(fake).ProvisionQualifiedGitHubRepoWIF(context.Background())
+		var mismatch *QualifiedIdentityMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Contains(t, err.Error(), "already granted to "+legacyTestPrincipal)
+		assert.Contains(t, err.Error(), "no changes were made")
+		// The validated write was attempted but aborted before changing the policy.
+		assert.Empty(t, fake.projectIAMBindings)
+		assertNoWrites(t, slices.DeleteFunc(slices.Clone(fake.calls), func(c string) bool { return c == "SetProjectIAMBindingValidated" }))
+	})
+
+	t.Run("provider created in this run", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.iamWriteBindings = legacyAtWrite
+
+		_, err := newQualifiedTestProvisioner(fake).ProvisionQualifiedGitHubRepoWIF(context.Background())
+		var mismatch *QualifiedIdentityMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.True(t, mismatch.ChangesMade)
+		assert.Contains(t, err.Error(), "WIF provider was already created in this run")
+		assert.NotContains(t, err.Error(), "no changes were made")
+		assert.Empty(t, fake.projectIAMBindings)
+	})
+
+	t.Run("granted concurrently is not reported as granted by this run", func(t *testing.T) {
+		fake := newFakeGCFClient()
+		fake.wifProvider = matchingQualifiedProvider(t)
+		fake.iamWriteBindings = []ProjectIAMRoleBinding{{Members: []string{qualifiedTestPrincipal}}}
+
+		res, err := newQualifiedTestProvisioner(fake).ProvisionQualifiedGitHubRepoWIF(context.Background())
+		require.NoError(t, err)
+		assert.False(t, res.BindingGranted)
+		assert.Empty(t, fake.projectIAMBindings)
+	})
+}
+
 func TestProvisionQualifiedGitHubRepoWIF_ReportsProviderAndBindingMismatchesTogether(t *testing.T) {
 	fake := newFakeGCFClient()
 	fake.wifProvider = matchingQualifiedProvider(t)
@@ -285,7 +340,7 @@ func TestProvisionQualifiedGitHubRepoWIF_Errors(t *testing.T) {
 		}
 	})
 
-	for _, method := range []string{"GetProjectNumber", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBinding"} {
+	for _, method := range []string{"GetProjectNumber", "CreateWIFPool", "CreateWIFProvider", "SetProjectIAMBindingValidated"} {
 		t.Run(method, func(t *testing.T) {
 			fake := newFakeGCFClient()
 			fake.errs[method] = errors.New("boom")

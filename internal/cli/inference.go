@@ -291,8 +291,9 @@ func runInferenceProvisionQualifiedDryRun(printer *ui.Printer, plan *gcf.GitHubQ
 	printer.StepInfo(fmt.Sprintf("GCP project:  %s", project))
 	printer.StepInfo(fmt.Sprintf("WIF pool:     %s", pool))
 	printer.Blank()
+	printer.StepInfo("Requires (not enabled by this mode; the command fails if they are disabled):")
+	printer.StepInfo("  - GCP APIs already enabled: " + strings.Join(gcf.RequiredInferenceAPIs, ", "))
 	printer.StepInfo("Would create if missing (existing configuration is never modified):")
-	printer.StepInfo("  - GCP APIs (enabled if missing): " + strings.Join(gcf.RequiredInferenceAPIs, ", "))
 	printer.StepInfo(fmt.Sprintf("  - WIF pool: %s", pool))
 	printer.StepInfo(fmt.Sprintf("  - WIF OIDC provider: %s", plan.ProviderID))
 	printer.StepInfo(fmt.Sprintf("  - IAM binding: roles/aiplatform.user on %s", plan.PrincipalSetSuffix))
@@ -314,11 +315,13 @@ func runInferenceProvisionQualified(cmd *cobra.Command, printer *ui.Printer, rep
 		WIFPoolName: pool,
 	}, gcpClient)
 
-	apisEnabled := ensureInferenceAPIs(ctx, printer, serviceUsage, project)
+	if err := requireInferenceAPIsEnabled(ctx, printer, serviceUsage, project); err != nil {
+		return err
+	}
 
 	printer.StepStart("Provisioning WIF infrastructure")
 	var result *gcf.QualifiedRepoWIFResult
-	wifProvider, err := provisionWithAPIRetry(ctx, printer, project, apisEnabled, func() (string, error) {
+	wifProvider, err := provisionWithAPIRetry(ctx, printer, project, false, func() (string, error) {
 		r, err := provisioner.ProvisionQualifiedGitHubRepoWIF(ctx)
 		if err != nil {
 			return "", err
@@ -521,6 +524,34 @@ func ensureInferenceAPIs(ctx context.Context, printer *ui.Printer, client gcf.Se
 	}
 	printer.StepDone("Enabled GCP APIs: " + strings.Join(missing, ", "))
 	return true
+}
+
+// requireInferenceAPIsEnabled verifies, without changing anything, that the
+// GCP APIs inference provisioning needs are already enabled. Unlike
+// ensureInferenceAPIs it fails when an API is disabled or its state cannot
+// be read, so the opt-in forge-qualified mode makes no GCP write before the
+// project is verified.
+func requireInferenceAPIsEnabled(ctx context.Context, printer *ui.Printer, client gcf.ServiceUsageClient, project string) error {
+	printer.StepStart("Verifying required GCP APIs are enabled")
+	var missing []string
+	for _, api := range gcf.RequiredInferenceAPIs {
+		enabled, err := client.ServiceEnabled(ctx, project, api)
+		if err != nil {
+			printer.StepFail("Could not verify GCP API status")
+			printManualEnableAPIs(printer, project, gcf.RequiredInferenceAPIs)
+			return fmt.Errorf("verifying GCP APIs (no changes were made): %w", err)
+		}
+		if !enabled {
+			missing = append(missing, api)
+		}
+	}
+	if len(missing) > 0 {
+		printer.StepFail("Required GCP APIs are not enabled: " + strings.Join(missing, ", "))
+		printManualEnableAPIs(printer, project, missing)
+		return fmt.Errorf("required GCP APIs are not enabled (no changes were made): %s; enable them, then re-run", strings.Join(missing, ", "))
+	}
+	printer.StepDone("Required GCP APIs already enabled")
+	return nil
 }
 
 // provisionWithAPIRetry runs provision. When this run enabled APIs

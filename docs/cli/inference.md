@@ -50,13 +50,13 @@ In this mode the command creates the same `gh-<owner>-<repo>` provider ID, with 
 
 The condition and principal are case-sensitive, so pass the repository in its canonical case. `--dry-run` prints the condition, mapping, and principal (with a `<project-number>` placeholder) without calling GCP.
 
-The opt-in mode never changes existing configuration. It reads the provider and the project IAM policy first, and fails without writing anything if:
+The opt-in mode never changes existing configuration and never enables GCP APIs: `iam.googleapis.com`, `cloudresourcemanager.googleapis.com`, and `aiplatform.googleapis.com` must already be enabled, and the command fails before any write if one is disabled or its state cannot be read. It then reads the provider and the project IAM policy, and fails without writing anything if:
 
 - either read fails;
-- the provider exists but its issuer, condition, attribute mapping, or audiences differ, or it is disabled or deleted;
+- the provider exists but its issuer, condition, attribute mapping, or audiences differ, it is not `ACTIVE` (disabled, deleted, or of unknown state), or it pins static signing keys (`jwksJson`) instead of discovering them from the issuer. A provider that another run creates concurrently is checked the same way;
 - `roles/aiplatform.user` is already granted to this repository in another form: with an IAM condition, with different case, or on the unqualified `attribute.repository/<owner/repo>` principal that the default mode grants.
 
-Otherwise it creates whichever of the provider and the binding is missing. Re-running against a matching provider and binding makes no changes. Migrating providers or bindings created by the default mode is not supported: remove or fix them manually, then re-run. Without the flag, per-repo mode behaves as before.
+Otherwise it creates whichever of the provider and the binding is missing. The binding write adds the principal to the policy it just read, keeping every existing binding and condition, and repeats the check above against the current policy after each etag conflict. If another provisioner adds a conflicting binding in the meantime, the command fails without granting. Re-running against a matching provider and binding makes no changes. Migrating providers or bindings created by the default mode is not supported: remove or fix them manually, then re-run. Without the flag, per-repo mode behaves as before.
 
 `inference status` checks only the default-mode condition, so it reports a forge-qualified provider as a condition mismatch. `inference deprovision` deletes the provider in either mode; revoke the `attribute.repository/github.com/<owner/repo>` binding manually.
 
@@ -90,7 +90,7 @@ Find the numeric project ID on the project's **Settings → General** page. The 
 | `--forge` | `github` | Forge whose CI identities the provider trusts: `github` or `gitlab` |
 | `--gitlab-project-id` | | Numeric GitLab project ID. Required with `--forge gitlab` |
 | `--gitlab-url` | `https://gitlab.com` | GitLab instance URL used as the OIDC issuer. Must match the instance that signs the project's `id_tokens` (`--forge gitlab` only) |
-| `--forge-qualified-identity` | `false` | Opt in to a `github.com/<owner/repo>` identity with a condition that checks the issuer and repository. Never modifies existing configuration. GitHub `owner/repo` targets only |
+| `--forge-qualified-identity` | `false` | Opt in to a `github.com/<owner/repo>` identity with a condition that checks the issuer and repository. Never modifies existing configuration or enables APIs. GitHub `owner/repo` targets only |
 
 ### Required IAM roles
 

@@ -1226,6 +1226,8 @@ func TestInferenceProvisionCmd_QualifiedIdentityDryRun(t *testing.T) {
 	assert.Contains(t, out, "attribute.repository='github.com/' + assertion.repository")
 	assert.Contains(t, out, "principalSet://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/fullsend-inference/attribute.repository/github.com/acme/widget")
 	assert.Contains(t, out, "existing configuration is never modified")
+	assert.Contains(t, out, "GCP APIs already enabled: iam.googleapis.com")
+	assert.NotContains(t, out, "enabled if missing")
 }
 
 func TestInferenceProvisionCmd_DryRunRepoWithoutOptInUnchanged(t *testing.T) {
@@ -1333,6 +1335,38 @@ func TestRunInferenceProvisionQualified(t *testing.T) {
 		assert.Contains(t, err.Error(), "no changes were made")
 		assert.Contains(t, buf.String(), "WIF provisioning failed")
 		assert.Equal(t, []string{"GetProjectNumber", "GetWIFProvider", "GetProjectIAMRoleBindings"}, gcf.RecordedCalls(client))
+	})
+
+	t.Run("disabled APIs are not enabled and block provisioning", func(t *testing.T) {
+		su := newFakeServiceUsage("aiplatform.googleapis.com")
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, su)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "required GCP APIs are not enabled")
+		assert.Contains(t, err.Error(), "aiplatform.googleapis.com")
+		assert.Contains(t, buf.String(), "gcloud services enable aiplatform.googleapis.com --project=my-project")
+		assert.Empty(t, su.enableCalls)
+		assert.Empty(t, gcf.RecordedCalls(client), "no GCP call before the APIs are verified")
+	})
+
+	t.Run("unverifiable API state blocks provisioning", func(t *testing.T) {
+		su := newFakeServiceUsage()
+		su.checkErr = errors.New("serviceusage denied")
+		client := gcf.NewFakeGCFClient()
+		cmd, buf := newProvisionCmd()
+		err := runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", client, su)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "serviceusage denied")
+		assert.Empty(t, su.enableCalls)
+		assert.Empty(t, gcf.RecordedCalls(client))
+	})
+
+	t.Run("enabled APIs are never re-enabled", func(t *testing.T) {
+		su := newFakeServiceUsage()
+		cmd, buf := newProvisionCmd()
+		require.NoError(t, runInferenceProvisionQualified(cmd, ui.New(buf), "acme/widget", "my-project", "fullsend-inference", gcf.NewFakeGCFClient(), su))
+		assert.Empty(t, su.enableCalls)
 	})
 
 	t.Run("inconclusive read is reported without writes", func(t *testing.T) {

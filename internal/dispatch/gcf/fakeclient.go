@@ -64,6 +64,10 @@ type fakeGCFClient struct {
 
 	// projectIAMRoleBindings is returned by GetProjectIAMRoleBindings.
 	projectIAMRoleBindings []ProjectIAMRoleBinding
+	// iamWriteBindings, when non-nil, is the policy snapshot a validated
+	// write sees instead of projectIAMRoleBindings, to simulate a change
+	// between the preflight read and the write.
+	iamWriteBindings []ProjectIAMRoleBinding
 }
 
 type projectIAMBinding struct {
@@ -186,6 +190,21 @@ func (f *fakeGCFClient) GetProjectIAMRoleBindings(_ context.Context, _, _ string
 		return nil, err
 	}
 	return f.projectIAMRoleBindings, nil
+}
+func (f *fakeGCFClient) SetProjectIAMBindingValidated(_ context.Context, projectID, member, role string, validate ProjectIAMBindingValidator) (bool, error) {
+	if err := f.record("SetProjectIAMBindingValidated"); err != nil {
+		return false, err
+	}
+	bindings := f.projectIAMRoleBindings
+	if f.iamWriteBindings != nil {
+		bindings = f.iamWriteBindings
+	}
+	granted, err := validate(bindings)
+	if err != nil || granted {
+		return false, err
+	}
+	f.projectIAMBindings = append(f.projectIAMBindings, projectIAMBinding{projectID, member, role})
+	return true, nil
 }
 func (f *fakeGCFClient) SetCloudRunInvoker(_ context.Context, _, _, _ string) error {
 	return f.record("SetCloudRunInvoker")
