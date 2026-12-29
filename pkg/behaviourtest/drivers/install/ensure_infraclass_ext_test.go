@@ -188,9 +188,10 @@ func TestInfraClassSetup404Exhaustion(t *testing.T) {
 }
 
 // TestInfraClassSetupGitHubTransient pins #9497 and #10324: a `github
-// setup` subprocess that fails on a GitHub 5xx the client gave up on, on
-// an HTTP/2 CANCEL stream reset, or on a 404 from git data or the
-// secrets public key, is infrastructure, in a single attempt.
+// setup` subprocess that fails on a GitHub 5xx or timeout the client gave
+// up on, on a GraphQL server error, on an HTTP/2 CANCEL stream reset, or
+// on a 404 from git data, variables or the secrets public key, is
+// infrastructure, in a single attempt.
 // Any other setup failure stays scenario, and the same texts outside
 // setup — or beside a scenario cause in a join — stay scenario too.
 func TestInfraClassSetupGitHubTransient(t *testing.T) {
@@ -212,6 +213,11 @@ func TestInfraClassSetupGitHubTransient(t *testing.T) {
 			cliOutput:  refs500,
 			wantClass:  behaviourfail.Infrastructure,
 			wantReason: "setup: github server error",
+		},
+		"timeout on a graphql commit": {
+			cliOutput:  `Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`,
+			wantClass:  behaviourfail.Infrastructure,
+			wantReason: "setup: github timeout",
 		},
 		"404 on create commit of a fresh repo": {
 			cliOutput:  "Error: committing scaffold files: create commit: github api: 404 Not Found",

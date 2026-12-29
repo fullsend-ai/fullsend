@@ -4078,7 +4078,9 @@ func TestDoRetriesOnTimeout_Exhausted(t *testing.T) {
 	_, err := client.do(context.Background(), http.MethodGet, "/test", nil)
 	require.Error(t, err)
 	assert.Equal(t, int32(maxRetries), attempts.Load(), "expected all retry attempts to be used")
-	assert.Contains(t, err.Error(), "after 5 attempts")
+	// The behaviour suite matches this text to classify a failed
+	// `github setup` (githubSetupTransientSignatures).
+	assert.Regexp(t, `^http GET /test: .*\(Client\.Timeout exceeded while awaiting headers\) \(after 5 attempts\)$`, err.Error())
 }
 
 func TestDoDoesNotRetryOnCallerContextCancel(t *testing.T) {

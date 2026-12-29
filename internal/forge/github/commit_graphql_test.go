@@ -1115,4 +1115,7 @@ func TestCommitFiles_GraphQL_GenericServerErrorIsServerError(t *testing.T) {
 	var gqlErr *graphQLError
 	require.ErrorAs(t, err, &gqlErr)
 	assert.True(t, IsServerError(gqlErr))
+	// The behaviour suite matches this text to classify a failed
+	// `github setup` (githubSetupTransientSignatures).
+	assert.Contains(t, err.Error(), "github graphql: : "+GraphQLServerErrorPrefix)
 }

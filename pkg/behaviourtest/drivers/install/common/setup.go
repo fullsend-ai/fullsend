@@ -160,13 +160,15 @@ func RunGitHubSetupWithOpts(
 //     gh.IsServerError's GraphQL rule. Observed: on create commit on
 //     branch, in two repos within seconds of the suite's own calls
 //     failing the same way. A typed GraphQL error stays scenario.
-//   - "setup: github timeout" — the forge client gave up on a request
-//     GitHub never answered: every attempt ended in "Client.Timeout
-//     exceeded while awaiting headers". The client prints a path for a
-//     REST request and the full URL for a GraphQL one, such as create
-//     commit on branch. Observed: on create blob for the vendored
-//     binary. A request that always times out, such as an upload grown
-//     too large, fails the infrastructure retry too.
+//   - "setup: github timeout" — the forge client used up its attempts
+//     and the last one ended in "Client.Timeout exceeded while awaiting
+//     headers". The client prints a path for a REST request and the
+//     full URL for a GraphQL one, such as create commit on branch.
+//     Observed: on create blob for the vendored binary. The client's
+//     time limit includes sending the body, so an upload grown too
+//     large ends the same way; one that always times out fails the
+//     infrastructure retry too. Other timeouts, such as a TLS handshake
+//     or dial timeout, stay scenario.
 //   - "setup: github stream reset" — GitHub reset the HTTP/2 stream with
 //     CANCEL while the client read a response, rendered by the Go HTTP/2
 //     transport as "stream error: stream ID N; CANCEL; received from
@@ -188,11 +190,12 @@ func RunGitHubSetupWithOpts(
 //     App not installed on the repo, fails the infrastructure retry
 //     too, so it is still reported, labelled infrastructure.
 //
-// Any other GitHub 4xx — including a 404 on another step, such as a
-// repo lookup or an App installation — a validation error, a panic, or
-// any other message matches no pattern and stays scenario, so a real
-// `github setup` regression still fails the run without the automatic
-// retry.
+// Any other GitHub 4xx — including a 404 on another step, such as an
+// App installation — a validation error, a panic, or any other message
+// matches no pattern and stays scenario, so a real `github setup`
+// regression still fails the run without the automatic retry. The 404
+// on the repo lookup matches no pattern either: installFullsend re-runs
+// setup on it and marks it when that does not help.
 var githubSetupTransientSignatures = []struct {
 	re     *regexp.Regexp
 	reason string

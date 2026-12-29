@@ -666,6 +666,9 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 			err:        setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: : Something went wrong while executing your query on 2026-12-28T23:38:51Z. Please include `5808:2EB929` when reporting this issue."),
 			wantReason: "setup: github graphql server error",
 		},
+		"untyped graphql error with another message": {
+			err: setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: : Variable $input of type CreateCommitOnBranchInput! was provided invalid value"),
+		},
 		"typed graphql error": {
 			err: setupCLIErr("Error: committing scaffold files: create commit on branch: github graphql: FORBIDDEN: Something went wrong while executing your query"),
 		},
@@ -677,8 +680,11 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 			err:        setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
 			wantReason: "setup: github timeout",
 		},
-		"timeout on a request the client did not resend": {
-			err: setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (not retried: the request may have been applied)`),
+		"timeout of another client": {
+			err: setupCLIErr(`Error: fetching preset: Get "https://example.com/preset.yaml": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
+		},
+		"tls handshake timeout": {
+			err: setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": net/http: TLS handshake timeout (after 5 attempts)`),
 		},
 		"timeout the client did not give up on": {
 			err: setupCLIErr(`Error: fetching preset: Get "https://example.com/preset.yaml": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),

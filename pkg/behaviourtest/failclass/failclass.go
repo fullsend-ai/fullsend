@@ -32,12 +32,12 @@ import (
 //   - behaviourfail.Is: an error a producer explicitly marked as
 //     infrastructure (setup-poll exhaustion, GCP WIF quota, token
 //     mint/download, and a `fullsend github setup` subprocess whose
-//     final error is a GitHub 5xx or timeout the client gave up on, a
-//     GraphQL server error or an HTTP/2 CANCEL stream reset — the
-//     subprocess counterpart of the gh.IsServerError rule below, since
-//     the typed error does not cross the process boundary (#9497) — or
-//     a 404 on the fresh repo's git data, variables or secrets public
-//     key (#10324)), a not-dispatched
+//     final error is a GitHub 5xx the client gave up on or a GraphQL
+//     server error — the subprocess counterpart of the gh.IsServerError
+//     rule below, since the typed error does not cross the process
+//     boundary (#9497) — or a timeout the client gave up on, an HTTP/2
+//     CANCEL stream reset, or a 404 on the fresh repo's git data,
+//     variables or secrets public key (#10324)), a not-dispatched
 //     timeout whose workflow never ran in a repo installed fresh for
 //     the scenario (steps.CollectFailureLogs, #9779), an agent run
 //     whose GitHub API pre-flight check could not resolve the API host
