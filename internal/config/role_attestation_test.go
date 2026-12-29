@@ -230,3 +230,95 @@ func TestParseClientTrustConfigURL(t *testing.T) {
 		assert.Error(t, err, bad)
 	}
 }
+
+func TestCheckManagedSafetyGate_RoleAttestation(t *testing.T) {
+	altSigstore := "role_attestation:\n  sigstore:\n    client_trust_config: " + testCTCURL + "\n    oidc_issuer: https://token.actions.githubusercontent.com\n"
+	tests := []struct {
+		name      string
+		current   string
+		candidate string
+		base      string // under the candidate only
+		wantKeys  []string
+	}{
+		{name: "unchanged defaults"},
+		{
+			name:      "signing off declared locally is allowed",
+			candidate: "role_attestation:\n  signing: false\n",
+		},
+		{
+			name:     "signing off through the base",
+			base:     "role_attestation:\n  signing: false\n",
+			wantKeys: []string{"role_attestation.signing"},
+		},
+		{
+			name:      "signing on is not a relaxation",
+			current:   "role_attestation:\n  signing: false\n",
+			candidate: "role_attestation:\n  signing: true\n",
+		},
+		{
+			name:      "workflow files widened to any declared locally is allowed",
+			candidate: "role_attestation:\n  allowed_workflow_files: \"*\"\n",
+		},
+		{
+			name:     "workflow files widened to any through the base",
+			base:     "role_attestation:\n  allowed_workflow_files: \"*\"\n",
+			wantKeys: []string{"role_attestation.allowed_workflow_files"},
+		},
+		{
+			name:     "workflow files list gains a name through the base",
+			base:     "role_attestation:\n  allowed_workflow_files: [reusable-dispatch.yml, extra.yml]\n",
+			wantKeys: []string{"role_attestation.allowed_workflow_files"},
+		},
+		{
+			name:      "workflow files narrowed is not a relaxation",
+			current:   "role_attestation:\n  allowed_workflow_files: \"*\"\n",
+			candidate: "role_attestation:\n  allowed_workflow_files: [reusable-dispatch.yml]\n",
+		},
+		{
+			name:      "trusted repositories widened declared locally is allowed",
+			candidate: "role_attestation:\n  trusted_workflow_repositories: [acme/flows]\n",
+		},
+		{
+			name:     "trusted repositories widened through the base",
+			base:     "role_attestation:\n  trusted_workflow_repositories: [Acme/Flows]\n",
+			wantKeys: []string{"role_attestation.trusted_workflow_repositories"},
+		},
+		{
+			name:      "trusted repositories differing only in case are not widened",
+			current:   "role_attestation:\n  trusted_workflow_repositories: [acme/flows]\n",
+			candidate: "role_attestation:\n  trusted_workflow_repositories: [Acme/Flows]\n",
+		},
+		{
+			name:      "trusted repositories narrowed is not a relaxation",
+			current:   "role_attestation:\n  trusted_workflow_repositories: [acme/flows]\n",
+			candidate: "role_attestation:\n  trusted_workflow_repositories: []\n",
+		},
+		{
+			name:      "sigstore replaced declared locally is allowed",
+			candidate: altSigstore,
+		},
+		{
+			name:     "sigstore replaced through the base",
+			base:     altSigstore,
+			wantKeys: []string{"role_attestation.sigstore"},
+		},
+		{
+			name:      "sigstore removed through the parent chain",
+			current:   altSigstore,
+			candidate: "kill_switch: false\n",
+			wantKeys:  []string{"role_attestation.sigstore"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			current := mustLayer(t, tc.current, "")
+			candidate := mustLayer(t, tc.candidate, tc.base)
+			got := SafetyRelaxationKeys(CheckManagedSafetyGate(current, candidate))
+			if len(tc.wantKeys) == 0 {
+				assert.Empty(t, got)
+				return
+			}
+			assert.Equal(t, tc.wantKeys, got)
+		})
+	}
+}

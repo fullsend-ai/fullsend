@@ -2,13 +2,18 @@ package roleattest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
+	prototrustroot "github.com/sigstore/protobuf-specs/gen/pb-go/trustroot/v1"
 	rekortilespb "github.com/sigstore/rekor-tiles/v2/pkg/generated/protobuf"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -126,11 +131,52 @@ func TestNewRekorV1Client(t *testing.T) {
 	assert.NotNil(t, c)
 }
 
-// defaultServices gives every Sigstore service a hardened transport.
+// defaultServices gives every Sigstore service a hardened transport: each
+// real client built from a signing configuration naming a loopback HTTPS
+// server must refuse to dial it. A client wired with http.DefaultTransport
+// or without the hardened transport would reach the server.
 func TestDefaultServices_UsesHardenedTransports(t *testing.T) {
-	sc := testSigningConfig(t, "https://fulcio.example.com", "https://rekor.example.com", "https://tsa.example.com")
-	svc, err := (&Signer{}).defaultServices(&Trust{SigningConfig: sc}, &transientRecorder{})
+	var reached atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	keypair, err := sign.NewEphemeralKeypair(nil)
 	require.NoError(t, err)
-	assert.Len(t, svc.logs, 1)
-	assert.Len(t, svc.timestamps, 1)
+	keyPEM, err := keypair.GetPublicKeyPem()
+	require.NoError(t, err)
+	pb, err := sign.Bundle(&sign.DSSEData{Data: []byte("{}"), PayloadType: DSSEPayloadType}, keypair, sign.BundleOptions{})
+	require.NoError(t, err)
+
+	for _, version := range []uint32{1, 2} {
+		t.Run(fmt.Sprintf("rekor v%d", version), func(t *testing.T) {
+			start := time.Now().Add(-time.Hour)
+			svc := func(v uint32) []root.Service {
+				return []root.Service{{URL: srv.URL, MajorAPIVersion: v, ValidityPeriodStart: start}}
+			}
+			sc, err := root.NewSigningConfig(root.SigningConfigMediaType02,
+				svc(1), nil,
+				svc(version), root.ServiceConfiguration{Selector: prototrustroot.ServiceSelector_ANY},
+				svc(1), root.ServiceConfiguration{Selector: prototrustroot.ServiceSelector_ANY})
+			require.NoError(t, err)
+			services, err := (&Signer{}).defaultServices(&Trust{SigningConfig: sc}, &transientRecorder{})
+			require.NoError(t, err)
+			require.Len(t, services.logs, 1)
+			require.Len(t, services.timestamps, 1)
+
+			ctx := context.Background()
+			_, err = services.certificates.GetCertificate(ctx, keypair, &sign.CertificateProviderOptions{IDToken: testJWT(t, map[string]any{"sub": "repo:acme/widgets", "iss": "https://issuer.example.com"})})
+			// The test server's certificate is not trusted, so an unhardened
+			// client would also fail: the error must name the blocked
+			// address to show the dial itself was refused.
+			require.ErrorContains(t, err, "are blocked", "Fulcio")
+			err = services.logs[0].GetTransparencyLogEntry(ctx, []byte(keyPEM), pb)
+			require.ErrorContains(t, err, "are blocked", "Rekor")
+			_, err = services.timestamps[0].GetTimestamp(ctx, []byte("signature"))
+			require.ErrorContains(t, err, "are blocked", "timestamp authority")
+			assert.Zero(t, reached.Load(), "no service client may reach an internal address")
+		})
+	}
 }

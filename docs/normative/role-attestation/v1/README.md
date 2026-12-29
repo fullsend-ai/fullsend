@@ -642,6 +642,20 @@ service endpoints, not documents with fixed bytes. They must still use HTTPS.
 A `ClientTrustConfig` that lacks a `TrustedRoot` is invalid for receivers, and
 one that lacks a `SigningConfig` is invalid for writers.
 
+The writer reaches the alternate instance from the trusted host process, and
+the configuration decides where it connects. A writer therefore connects only
+to public addresses. It fetches the `ClientTrustConfig` document and sends
+requests to the Fulcio, Rekor, and timestamp-authority endpoints the
+`SigningConfig` names through a client that ignores environment proxies,
+follows no redirect to another host or to plain HTTP, and refuses loopback,
+private, link-local, and other reserved destination addresses, checked on
+every connection. An alternate instance that is reachable only on an internal
+network, such as the Sigstore services of a self-hosted GitHub Enterprise
+Server deployment on a private network, is not usable by a v1 writer and
+fails as a [trust failure](#trust-failures). v1 defines no opt-out. An
+operator hosts those services, or a front end for them, at a public address. A
+later version may define a narrowly scoped opt-in for internal instances.
+
 ### Trust failures
 
 The following conditions are trust failures:

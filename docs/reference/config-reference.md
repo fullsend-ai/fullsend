@@ -1937,13 +1937,30 @@ an event, or agent output.
     unless `oidc_issuer` is `https://token.actions.githubusercontent.com`, where
     it defaults to `https://github.com`.
 
+  The alternate instance's services must be reachable at public addresses.
+  The host-side signer fetches the `client_trust_config` document, and sends
+  requests to the Fulcio, Rekor, and timestamp-authority endpoints it names,
+  through a client that ignores environment proxies, refuses redirects to
+  another host or to plain HTTP, and refuses to connect to loopback, private,
+  link-local, and other reserved addresses. An instance that is reachable only
+  on an internal network, such as a self-hosted GitHub Enterprise Server
+  deployment with a Sigstore stack on a private network, fails with
+  `all resolved addresses for ... are blocked` on the first fetch, and there
+  is no opt-out in v1. Host those services, or a front end for them, at a
+  public address.
+
 Each field falls through to `config.base.yaml` and then to the default when
 the overlay omits it. The `sigstore` mapping is replaced as a whole. Unknown
 members are invalid, both in the block and in `sigstore`. Before it signs, the
 writer applies the token mint's workflow rules to the token's claims. The
 repository owner must be set, and the `job_workflow_ref` must name a trusted
 host and an allowed file under `.github/workflows/`. Writers retry transient
-signing failures at most three times within 60 seconds.
+signing failures at most three times within 60 seconds. The `fullsend repos`
+safety gate ([ADR 0122](../ADRs/0122-declarative-repo-configuration.md))
+treats turning `signing` off, widening `allowed_workflow_files` or
+`trusted_workflow_repositories`, and replacing or removing `sigstore` as
+relaxations that the manifest must declare in the overlay, as it does for
+`artifacts`.
 
 ## Installation model
 

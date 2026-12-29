@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +102,16 @@ type fakeFulcio struct {
 	pki *testPKI
 	san string
 	iss string
+	// invocation, when set, replaces the Run Invocation URI the
+	// certificate carries. By default it is built from the token's run
+	// claims in the form Fulcio documents for GitHub Actions,
+	// https://github.com/<owner>/<repo>/actions/runs/<id>/attempts/<n>.
+	invocation string
+	// server is the web base URL of the run platform; default
+	// https://github.com.
+	server string
+	// noInvocation omits the extension.
+	noInvocation bool
 
 	mu     sync.Mutex
 	tokens []string
@@ -126,16 +137,36 @@ func (f *fakeFulcio) GetCertificate(_ context.Context, kp sign.Keypair, opts *si
 	if err != nil {
 		return nil, err
 	}
+	extensions := []pkix.Extension{
+		{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}, Value: issuer},
+	}
+	if !f.noInvocation {
+		invocation := f.invocation
+		if invocation == "" {
+			var claims tokenClaims
+			if payload, derr := base64.RawURLEncoding.DecodeString(strings.Split(opts.IDToken, ".")[1]); derr == nil {
+				_ = json.Unmarshal(payload, &claims)
+			}
+			server := f.server
+			if server == "" {
+				server = "https://github.com"
+			}
+			invocation = server + "/" + claims.Repository + "/actions/runs/" + claims.RunID + "/attempts/" + claims.RunAttempt
+		}
+		value, merr := asn1.MarshalWithParams(invocation, "utf8")
+		if merr != nil {
+			return nil, merr
+		}
+		extensions = append(extensions, pkix.Extension{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 21}, Value: value})
+	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		NotBefore:    time.Now().Add(-time.Minute),
-		NotAfter:     time.Now().Add(10 * time.Minute),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-		URIs:         []*url.URL{san},
-		ExtraExtensions: []pkix.Extension{
-			{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}, Value: issuer},
-		},
+		SerialNumber:    big.NewInt(time.Now().UnixNano()),
+		NotBefore:       time.Now().Add(-time.Minute),
+		NotAfter:        time.Now().Add(10 * time.Minute),
+		KeyUsage:        x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		URIs:            []*url.URL{san},
+		ExtraExtensions: extensions,
 	}
 	return x509.CreateCertificate(rand.Reader, tmpl, f.pki.fulcio, kp.GetPublicKey(), f.pki.fulcioKey)
 }

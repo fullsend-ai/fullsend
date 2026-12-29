@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-openapi/runtime"
@@ -37,7 +38,9 @@ const maxRekorV2Response = 10 << 20
 // certificate checks still apply). The transport serves only HTTPS
 // requests to the endpoint's own host, so a redirect to another host or
 // to plain HTTP fails. A private Sigstore instance on an internal address
-// is not reachable by design.
+// is not reachable by design; the Role attestation v1 spec ("Alternate
+// Sigstore instance") and docs/reference/config-reference.md document the
+// public-address requirement.
 func newServiceTransport(endpoint string) (http.RoundTripper, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
@@ -104,10 +107,19 @@ func newRekorV1Client(rawURL string, rt http.RoundTripper) (sign.RekorClient, er
 	transport.Consumers["application/x-pem-file"] = runtime.TextConsumer()
 	transport.Producers["application/json"] = runtime.JSONProducer()
 
-	registry := strfmt.Default
-	registry.Add("signedCheckpoint", &util.SignedNote{}, util.SignedCheckpointValidator)
-	return rekorclient.New(transport, registry).Entries, nil
+	return rekorclient.New(transport, rekorFormats()).Entries, nil
 }
+
+// rekorFormats returns the format registry of the Rekor v1 clients. It is
+// built once per process and kept private: the Rekor library registers
+// signedCheckpoint in the process-global strfmt.Default on every client it
+// builds, which this package avoids so concurrent signers never write the
+// shared registry.
+var rekorFormats = sync.OnceValue(func() strfmt.Registry {
+	registry := strfmt.NewFormats()
+	registry.Add("signedCheckpoint", &util.SignedNote{}, util.SignedCheckpointValidator)
+	return registry
+})
 
 // rekorV2Client writes entries to a Rekor v2 log over a caller-supplied
 // transport. The Rekor v2 library client accepts none.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sigstore/sigstore-go/pkg/bundle"
+	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	"github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/sign"
 
@@ -37,6 +38,9 @@ var (
 	// ErrRepositoryNotPublic: the public Sigstore instance needs a public
 	// repository and the token does not confirm one.
 	ErrRepositoryNotPublic = errors.New("the public Sigstore instance requires a public repository")
+	// ErrCertificateMismatch: the issued certificate does not carry the
+	// run invocation the statement names.
+	ErrCertificateMismatch = errors.New("the issued certificate does not match the role attestation statement")
 	// ErrOversized: the encoded bundle exceeds MaxEncodedBundle.
 	ErrOversized = errors.New("role attestation bundle exceeds the carrier size limit")
 )
@@ -262,6 +266,9 @@ func (s *Signer) signOnce(ctx context.Context, t *Trust, st Statement, token str
 	if err != nil {
 		return nil, classifySigningError(ctx, err, rec, token)
 	}
+	if err := checkRunInvocation(&bundle.Bundle{Bundle: pb}, st.Predicate.Run.Invocation); err != nil {
+		return nil, err
+	}
 	data, err := (&bundle.Bundle{Bundle: pb}).MarshalJSON()
 	if err != nil {
 		return nil, fmt.Errorf("encoding bundle: %w", err)
@@ -270,6 +277,29 @@ func (s *Signer) signOnce(ctx context.Context, t *Trust, st Statement, token str
 		return nil, ErrOversized
 	}
 	return &Result{Statement: st, Bundle: data}, nil
+}
+
+// checkRunInvocation requires the issued certificate's Run Invocation URI
+// extension (1.3.6.1.4.1.57264.1.21) to equal the statement's
+// predicate.run.invocation, so a Fulcio that formats it differently fails
+// at signing time rather than producing a bundle a verifier rejects.
+func checkRunInvocation(b *bundle.Bundle, invocation string) error {
+	content, err := b.VerificationContent()
+	if err != nil {
+		return fmt.Errorf("%w: reading the issued certificate: %w", ErrCertificateMismatch, err)
+	}
+	cert := content.Certificate()
+	if cert == nil {
+		return fmt.Errorf("%w: the bundle has no certificate", ErrCertificateMismatch)
+	}
+	ext, err := certificate.ParseExtensions(cert.Extensions)
+	if err != nil {
+		return fmt.Errorf("%w: parsing the certificate extensions: %w", ErrCertificateMismatch, err)
+	}
+	if ext.RunInvocationURI != invocation {
+		return fmt.Errorf("%w: the certificate's Run Invocation URI %q differs from the statement's %q", ErrCertificateMismatch, ext.RunInvocationURI, invocation)
+	}
+	return nil
 }
 
 // defaultServices selects the Fulcio, Rekor and timestamp-authority

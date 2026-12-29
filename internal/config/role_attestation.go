@@ -456,3 +456,116 @@ func cloneSigstoreInstance(s *SigstoreInstanceConfig) *SigstoreInstanceConfig {
 	out.unknownKeys = cloneStringSlice(s.unknownKeys)
 	return &out
 }
+
+// roleAttestationRelaxations reports each role_attestation setting the
+// candidate loosens without declaring it locally (ADR 0122): signing turned
+// off, workflow files or trusted workflow repositories widened, or the
+// pinned sigstore mapping replaced or removed. A field counts as declared
+// only when the candidate overlay itself sets it, so a preset or base
+// replacement cannot weaken the block fleet-wide.
+func roleAttestationRelaxations(current PerRepoConfigReader, candidate PerRepoConfigWriter, local *perRepoConfig) []SafetyRelaxation {
+	cur := current.ConfigRoleAttestation()
+	cand := candidate.ConfigRoleAttestation()
+	var localRA RoleAttestationConfig
+	if local != nil && local.RoleAttestationBlock != nil {
+		localRA = *local.RoleAttestationBlock
+	}
+	var out []SafetyRelaxation
+
+	curSigning := cur.Signing == nil || *cur.Signing
+	candSigning := cand.Signing == nil || *cand.Signing
+	if curSigning && !candSigning && localRA.Signing == nil {
+		out = append(out, SafetyRelaxation{Key: "role_attestation.signing", Current: "true", Candidate: "false"})
+	}
+
+	curFiles, candFiles := effectiveWorkflowFiles(cur), effectiveWorkflowFiles(cand)
+	if workflowFilesWidened(curFiles, candFiles) && localRA.AllowedWorkflowFiles == nil {
+		out = append(out, SafetyRelaxation{
+			Key:       "role_attestation.allowed_workflow_files",
+			Current:   formatWorkflowFiles(curFiles),
+			Candidate: formatWorkflowFiles(candFiles),
+		})
+	}
+
+	if reposWidened(cur.TrustedWorkflowRepositories, cand.TrustedWorkflowRepositories) && localRA.TrustedWorkflowRepositories == nil {
+		out = append(out, SafetyRelaxation{
+			Key:       "role_attestation.trusted_workflow_repositories",
+			Current:   formatStringList(cur.TrustedWorkflowRepositories),
+			Candidate: formatStringList(cand.TrustedWorkflowRepositories),
+		})
+	}
+
+	if !equalSigstoreInstance(cur.Sigstore, cand.Sigstore) && localRA.Sigstore == nil {
+		out = append(out, SafetyRelaxation{
+			Key:       "role_attestation.sigstore",
+			Current:   formatSigstoreInstance(cur.Sigstore),
+			Candidate: formatSigstoreInstance(cand.Sigstore),
+		})
+	}
+	return out
+}
+
+// effectiveWorkflowFiles returns the block's allowed_workflow_files with
+// the default applied.
+func effectiveWorkflowFiles(c RoleAttestationConfig) WorkflowFiles {
+	if c.AllowedWorkflowFiles == nil {
+		return WorkflowFiles{Files: DefaultAllowedWorkflowFiles()}
+	}
+	return *c.AllowedWorkflowFiles
+}
+
+// workflowFilesWidened reports whether candidate admits a basename current
+// does not.
+func workflowFilesWidened(current, candidate WorkflowFiles) bool {
+	if current.Any {
+		return false
+	}
+	if candidate.Any {
+		return true
+	}
+	for _, f := range candidate.Files {
+		if !slices.Contains(current.Files, f) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatWorkflowFiles(w WorkflowFiles) string {
+	if w.Any {
+		return "*"
+	}
+	return formatStringList(w.Files)
+}
+
+// reposWidened reports whether candidate trusts a workflow repository
+// (compared case-insensitively) current does not.
+func reposWidened(current, candidate []string) bool {
+	have := make(map[string]struct{}, len(current))
+	for _, r := range current {
+		have[strings.ToLower(r)] = struct{}{}
+	}
+	for _, r := range candidate {
+		if _, ok := have[strings.ToLower(r)]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// equalSigstoreInstance reports whether a and b select the same instance
+// (both nil selects the public instance).
+func equalSigstoreInstance(a, b *SigstoreInstanceConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ClientTrustConfig == b.ClientTrustConfig && a.OIDCIssuer == b.OIDCIssuer &&
+		a.OIDCAudience == b.OIDCAudience && a.ServerURL == b.ServerURL
+}
+
+func formatSigstoreInstance(s *SigstoreInstanceConfig) string {
+	if s == nil {
+		return "public instance"
+	}
+	return s.ClientTrustConfig
+}

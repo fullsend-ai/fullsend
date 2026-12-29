@@ -441,8 +441,11 @@ overlay does not declare — `kill_switch`, `roles`,
 `connections` (reported when the managed configuration's connections and
 entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
-`artifacts.by_source.<source>`, `progress.verbosity`, or
-`progress.by_source.<source>` — that repository fails before any write and
+`artifacts.by_source.<source>`, `progress.verbosity`,
+`progress.by_source.<source>`, `role_attestation.signing`,
+`role_attestation.allowed_workflow_files`,
+`role_attestation.trusted_workflow_repositories`, or
+`role_attestation.sigstore` — that repository fails before any write and
 the output names the keys. Changing a preset source alone is not an
 explicit declaration of a less-restrictive setting.
 

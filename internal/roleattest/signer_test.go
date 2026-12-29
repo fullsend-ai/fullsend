@@ -264,6 +264,7 @@ func TestSign_PublicInstanceRequiresPublicRepository(t *testing.T) {
 		f.trust.trust.Issuer = "https://ghes.example.com/_services/token"
 		f.trust.trust.ServerURL = "https://ghes.example.com"
 		f.trust.trust.Audience = "ghes-sigstore"
+		f.fulcio.server = "https://ghes.example.com"
 		res, err := f.signer.Sign(context.Background(), testContent())
 		require.NoError(t, err)
 		assert.Equal(t, []string{"ghes-sigstore"}, f.tokens.audiences)
@@ -496,4 +497,39 @@ func TestSign_RetryAuthorizesRefreshedToken(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, f.fulcio.calls())
 	})
+}
+
+// The certificate's Run Invocation URI (1.3.6.1.4.1.57264.1.21) must equal
+// the statement's predicate.run.invocation; a mismatch or a missing
+// extension fails closed at signing time and is not retried.
+func TestSign_RunInvocationMustMatchCertificate(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*fakeFulcio)
+		match bool
+	}{
+		{name: "matches", setup: func(*fakeFulcio) {}, match: true},
+		{name: "different run", setup: func(f *fakeFulcio) {
+			f.invocation = "https://github.com/acme/widgets/actions/runs/99/attempts/1"
+		}},
+		{name: "different format", setup: func(f *fakeFulcio) {
+			f.invocation = "https://github.com/acme/widgets/actions/runs/12345678901"
+		}},
+		{name: "extension missing", setup: func(f *fakeFulcio) { f.noInvocation = true }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSignerFixture(t, testClaims())
+			tt.setup(f.fulcio)
+			res, err := f.signer.Sign(context.Background(), testContent())
+			if tt.match {
+				require.NoError(t, err)
+				assert.NotEmpty(t, res.Bundle)
+				return
+			}
+			require.ErrorIs(t, err, ErrCertificateMismatch)
+			assert.False(t, retry.IsRetryable(err))
+			assert.Equal(t, 1, f.fulcio.calls())
+		})
+	}
 }
