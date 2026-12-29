@@ -705,11 +705,17 @@ overlays:
 	require.Nil(t, cached, "the run must not have fetched the GitLab script")
 	preScript := h.PreScript
 
-	// An entry that also stands for the harness's own policy URL is needed.
-	needed := *h
-	needed.Policy = srv.URL + "/scripts/gitlab.sh"
-	_, err = resolveFromLock(&needed, state.entry, "fullsend lock --update", dir, allowlist, false, true, ui.New(io.Discard))
-	require.ErrorContains(t, err, "not in cache")
+	// An entry that also stands for the harness's own URL is needed.
+	for _, field := range []string{"agent", "policy"} {
+		needed := *h
+		if field == "agent" {
+			needed.Agent = srv.URL + "/scripts/gitlab.sh"
+		} else {
+			needed.Policy = srv.URL + "/scripts/gitlab.sh"
+		}
+		_, err = resolveFromLock(&needed, state.entry, "fullsend lock --update", dir, allowlist, false, true, ui.New(io.Discard))
+		require.ErrorContains(t, err, "has no entry of its own")
+	}
 
 	// Otherwise it is skipped, and so is an overlay's directory.
 	entry := *state.entry

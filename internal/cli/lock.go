@@ -1137,9 +1137,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 
 		var localPath string
 		var cachedContent []byte
-		// The lock records a URL once, so an overlay's entry may stand for the
-		// policy URL the harness itself names; that one is still needed.
-		unmatchedOverlay := strings.HasPrefix(lockDep.Field, "overlays[") && !lockFieldHolds(h.Policy, lockDep.URL)
+		isOverlayFile := strings.HasPrefix(lockDep.Field, "overlays[")
 
 		if lockDep.Type == "directory" {
 			treePath, _, err := fetch.CacheGetDir(workspaceRoot, lockDep.SHA256)
@@ -1147,7 +1145,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				return resolve.ResolveResult{}, fmt.Errorf("dir cache integrity check failed for %s: %w", lockDep.Field, err)
 			}
 			if treePath == "" {
-				if unmatchedOverlay {
+				if isOverlayFile {
 					continue
 				}
 				return resolve.ResolveResult{}, fmt.Errorf("dependency %s (%s) is pinned in lock file with sha256=%s but not in cache — %s, or run %s to re-pin to its source", lockDep.Field, lockDep.URL, lockDep.SHA256, cacheMissAdvice, lockUpdateCommand)
@@ -1181,7 +1179,7 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 				return resolve.ResolveResult{}, fmt.Errorf("cache integrity check failed for %s: %w", lockDep.Field, err)
 			}
 			if content == nil {
-				if unmatchedOverlay {
+				if isOverlayFile {
 					continue
 				}
 				return resolve.ResolveResult{}, fmt.Errorf("dependency %s (%s) is pinned in lock file with sha256=%s but not in cache — %s, or run %s to re-pin to its source", lockDep.Field, lockDep.URL, lockDep.SHA256, cacheMissAdvice, lockUpdateCommand)
@@ -1775,6 +1773,12 @@ func resolveFromLock(target *harness.Harness, entry *lock.HarnessLock, lockUpdat
 			}
 		}
 		h.OpenShell.Profiles = remaining
+	}
+
+	// The lock records a URL once. When an overlay's file is that entry, nothing
+	// above replaces the same URL in the harness's own agent or policy.
+	if h.HasURLReferences() {
+		return resolve.ResolveResult{}, fmt.Errorf("a URL the harness itself uses has no entry of its own in the lock file; resolving without the lock")
 	}
 
 	*target = *h

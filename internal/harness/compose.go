@@ -118,8 +118,8 @@ type ComposeOpts struct {
 	// those overlays with the same inputs, so the composed harness is the
 	// same, and a run on one forge does not fail on another forge's files.
 	// Set it to load a harness for one known event, or to read only fields no
-	// overlay sets. Lock, lint and the Jira poller leave it false: they need
-	// every overlay's files, whatever the event.
+	// overlay sets. Lock, an online lint and the Jira poller leave it false:
+	// they need every overlay's files, whatever the event.
 	SkipUnmatchedOverlays bool
 
 	// RunnerSecretNames are the names the run's FULLSEND_GITHUB_RUNNER_SECRETS
