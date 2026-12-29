@@ -560,6 +560,9 @@ runs:
     # refused, then with --ignore-installed as well when pip cannot replace a
     # distro-installed jsonschema (Ubuntu's python3-jsonschema has no RECORD
     # file); the new copy goes to /usr/local, ahead of the distro copy.
+    # Runners sharing a machine also share the system Python, so the install
+    # and its check hold a machine-wide flock, and a job that waited skips
+    # the install when another job already made jsonschema importable.
     # The python3 on PATH is required. /usr/local/bin/python3 and
     # /usr/bin/python3, when their site-packages differ from it, are also
     # prepared, best effort: a failure there is a warning.
@@ -573,16 +576,68 @@ runs:
         isolated_ok() {
           "$1" -I -c 'import importlib.metadata as m, re, sys, jsonschema; jsonschema.Draft202012Validator; v = re.match(r"(\d+)\.(\d+)", m.version("jsonschema")); sys.exit(0 if v and (int(v[1]), int(v[2])) >= (4, 18) else 1)' >/dev/null 2>&1
         }
+        # Jobs on one machine share the system Python, and a pip install
+        # (--ignore-installed above all) rewrites a jsonschema another job may
+        # be importing, so installs are serialized on a machine-wide lock.
+        install_lock=/tmp/fullsend-jsonschema-install.lock
+        # Holds the install lock on fd 9; returns non-zero when it cannot be
+        # taken. The file is opened read-only, so a lock file another user
+        # created still works.
+        lock_install() {
+          if ! command -v flock >/dev/null 2>&1; then
+            echo "flock is not available; installing jsonschema without the install lock"
+            return 1
+          fi
+          [ -e "$install_lock" ] || { : >> "$install_lock"; } 2>/dev/null || true
+          if ! { exec 9<"$install_lock"; } 2>/dev/null; then
+            echo "Cannot open $install_lock; installing jsonschema without the install lock"
+            return 1
+          fi
+          if ! flock -w 300 9; then
+            exec 9<&-
+            echo "Timed out waiting for $install_lock; installing jsonschema without the install lock"
+            return 1
+          fi
+        }
+        # Succeeds when isolated_ok "$1" passes within $2 checks, 2 seconds
+        # apart, giving an unserialized install by another job time to finish.
+        settled_ok() {
+          local i
+          for ((i = 1; i < $2; i++)); do
+            isolated_ok "$1" && return 0
+            sleep 2
+          done
+          isolated_ok "$1"
+        }
         # Makes jsonschema >=4.18.0 importable by "$1" -I; returns non-zero
-        # when it still is not after the install. pip runs isolated, so the
-        # working directory is not on its path, and with PIP_USER=0, so a pip
-        # config cannot send the install to the user site.
+        # when it still is not after the install. The install and its check
+        # run under the install lock, or without it but with a retried check
+        # when the lock cannot be taken.
         ensure_jsonschema() {
-          local py="$1" pip_cmd
+          local py="$1" rc=0
           if isolated_ok "$py"; then
             echo "jsonschema >=4.18.0 is already importable by $py -I, skipping install"
             return 0
           fi
+          if ! lock_install; then
+            install_jsonschema "$py" 3
+            return
+          fi
+          # Another job may have installed it while this one waited.
+          if isolated_ok "$py"; then
+            echo "jsonschema >=4.18.0 is importable by $py -I after waiting for the install lock, skipping install"
+          else
+            install_jsonschema "$py" 1 || rc=$?
+          fi
+          exec 9<&-
+          return "$rc"
+        }
+        # Installs jsonschema >=4.18.0 for "$1" and checks it is importable by
+        # "$1" -I, up to $2 times. pip runs isolated, so the working directory
+        # is not on its path, and with PIP_USER=0, so a pip config cannot send
+        # the install to the user site.
+        install_jsonschema() {
+          local py="$1" checks="$2" pip_cmd
           pip_cmd=(env PIP_USER=0 "$py" -I -m pip install --quiet)
           # Root installs directly. Otherwise check the site-packages directory,
           # or its nearest existing parent when pip has not created it yet.
@@ -605,7 +660,7 @@ runs:
               "${pip_cmd[@]}" --break-system-packages --ignore-installed "jsonschema>=4.18.0" || true
             fi
           fi
-          if ! isolated_ok "$py"; then
+          if ! settled_ok "$py" "$checks"; then
             # Show the import error behind the failure.
             "$py" -I -c 'import importlib.metadata as m, jsonschema; jsonschema.Draft202012Validator; print("found jsonschema", m.version("jsonschema"), "at", jsonschema.__file__)' || true
             return 1
