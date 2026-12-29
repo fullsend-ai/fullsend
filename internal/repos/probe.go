@@ -111,16 +111,18 @@ func ProbeComponentsForAuth(ctx context.Context, client forge.Client, owner, rep
 // then probed and must be present to match, because runs fail without it.
 // An oidc gateway-only repository needs no secret.
 func ProbeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string) ([]ComponentStatus, error) {
-	return probeComponentsForConfig(ctx, client, cfg, fc, expectedVarValues, false)
+	return probeComponentsForConfig(ctx, client, cfg, fc, expectedVarValues, false, false)
 }
 
 // probeComponentsForConfig checks the credentials selected by the manifest.
-// For a supplied OpenAI key, check only the local destination of the write.
-func probeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string, openAIKeySupplied bool) ([]ComponentStatus, error) {
+// For a supplied OpenAI key or GCP project (including a declared
+// inference.project), check only the local destination of the write.
+func probeComponentsForConfig(ctx context.Context, client forge.Client, cfg ResolvedConfig, fc ForgeConfig, expectedVarValues map[string]string, openAIKeySupplied, vertexSupplied bool) ([]ComponentStatus, error) {
 	creds := credentialProbe{
 		gatewayOnly:       cfg.InferenceAuth == "",
 		gatewayAPIKey:     cfg.requiresGatewayAPIKey(),
 		openAIKeySupplied: openAIKeySupplied,
+		vertexSupplied:    vertexSupplied || cfg.DeclaredInferenceProject != "",
 	}
 	return probeComponents(ctx, client, cfg.Owner, cfg.Repo, cfg.Forge, cfg.InferenceAuth, creds, fc, expectedVarValues)
 }
@@ -129,6 +131,46 @@ type credentialProbe struct {
 	gatewayOnly       bool
 	gatewayAPIKey     bool
 	openAIKeySupplied bool
+	vertexSupplied    bool
+}
+
+// mayInherit reports whether a shared GitHub organization secret may
+// satisfy the absent repository secret name: the selected configuration
+// requires it and this run does not write it as a repository secret.
+// Optional secrets (the GCP pair without vertex-wif) stay repository-local.
+func (c credentialProbe) mayInherit(forgeName, auth, name string) bool {
+	if forgeName != ForgeGitHub {
+		return false
+	}
+	switch name {
+	case forge.SecretOpenAIAPIKey:
+		return !c.openAIKeySupplied
+	case forge.SecretGCPProjectID, forge.SecretGCPWIFProvider:
+		return !c.vertexSupplied && inferenceAuthHas(auth, InferenceAuthVertexWIF)
+	case forge.SecretInferenceGatewayAPIKey:
+		return c.gatewayOnly
+	}
+	return false
+}
+
+// inheritSecret marks cs, whose repository secret is absent, as satisfied
+// when GitHub shares a matching organization secret with the repository.
+// Only the effective credential check may inherit a secret; cleanup and
+// orphan detection stay repository-local. A failed lookup is an error, not
+// an absent secret.
+func (c credentialProbe) inheritSecret(ctx context.Context, client forge.Client, owner, repo, forgeName, auth string, cs *ComponentStatus) error {
+	name := DriftFieldName(cs.Name)
+	if !c.mayInherit(forgeName, auth, name) {
+		return nil
+	}
+	shared, err := client.InheritedRepoSecretExists(ctx, owner, repo, name)
+	if err != nil {
+		return fmt.Errorf("checking %s shared with %s/%s: %w", name, owner, repo, err)
+	}
+	cs.Inherited = shared
+	cs.Present = shared
+	cs.Match = shared
+	return nil
 }
 
 // probeComponents implements ProbeComponents, ProbeComponentsForAuth, and
@@ -356,16 +398,10 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 				Present: prot.Exists,
 				Match:   prot.Exists,
 			}
-			if !prot.Exists && !creds.openAIKeySupplied && forgeName == ForgeGitHub && secretName == forge.SecretOpenAIAPIKey {
-				// Only the effective credential check may inherit a key.
-				// Cleanup and orphan detection must stay repository-local.
-				shared, err := client.InheritedRepoSecretExists(ctx, owner, repo, secretName)
-				if err != nil {
-					return nil, fmt.Errorf("checking %s shared with %s/%s: %w", secretName, owner, repo, err)
+			if !prot.Exists {
+				if err := creds.inheritSecret(ctx, client, owner, repo, forgeName, auth, &cs); err != nil {
+					return nil, err
 				}
-				cs.Inherited = shared
-				cs.Present = shared
-				cs.Match = shared
 			}
 			if defect := openAIKeyDefect(prot); defect != "" {
 				cs.Expected = "masked, protected environment variable"
@@ -379,11 +415,17 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 		if err != nil {
 			return nil, fmt.Errorf("checking secret %s: %w", secretName, err)
 		}
-		results = append(results, ComponentStatus{
+		cs := ComponentStatus{
 			Name:    "secret:" + secretName,
 			Present: exists,
 			Match:   exists,
-		})
+		}
+		if !exists {
+			if err := creds.inheritSecret(ctx, client, owner, repo, forgeName, auth, &cs); err != nil {
+				return nil, err
+			}
+		}
+		results = append(results, cs)
 	}
 	if inferenceAuthHas(auth, InferenceAuthOpenAIWIF) {
 		// Readiness is a complete identifier set on the default branch,
@@ -396,7 +438,7 @@ func probeComponents(ctx context.Context, client forge.Client, owner, repo, forg
 		}
 		results = append(results, ids)
 		if workflowPresent {
-			contract, err := probeOpenAIWIFWorkflows(ctx, client, owner, repo, fc)
+			contract, err := probeOpenAIWIFWorkflows(ctx, client, owner, repo, fc, creds.mayInherit(forgeName, auth, forge.SecretGCPProjectID))
 			if err != nil {
 				return nil, err
 			}

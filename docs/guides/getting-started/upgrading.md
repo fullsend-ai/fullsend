@@ -230,19 +230,23 @@ A custom harness with a `base:` URL, or an agent registered with a URL
 `source:`, pins a commit in the repository that the URL names. Check which
 repository each URL points to.
 
-For a URL that points to fullsend-ai/agents, move the pin to the commit of
-the agents release that matches your target:
+For a URL that points to fullsend-ai/agents, move the pin to the agents
+release tag that matches your target. The command resolves the tag to its
+commit and records it in the entry's `ref`:
 
 ```bash
-gh api repos/fullsend-ai/agents/commits/vX.Y.Z --jq .sha
-fullsend agent update <agent-name> <sha>
+fullsend agent update <agent-name> vX.Y.Z
 ```
 
+When every pinned agent points to fullsend-ai/agents, update them all in
+one run with `fullsend agent update --all vX.Y.Z`. An agent whose repository
+has no such tag fails and keeps its old pin; the others are still updated.
+
 For a URL that points to another repository, such as an agent you maintain
-or take from a third party, do not use a fullsend-ai/agents commit: it does
-not exist in that repository, so the update fails. Choose a release or
-commit of that repository that is compatible with your target fullsend
-release, and pass that repository's SHA to `fullsend agent update`.
+or take from a third party, do not use a fullsend-ai/agents tag or commit:
+it does not exist in that repository, so the update fails. Choose a release
+or commit of that repository that is compatible with your target fullsend
+release, and pass that repository's tag or SHA to `fullsend agent update`.
 
 `fullsend agent update` re-pins the agent and recomputes its integrity hash.
 It keeps the repository in the URL and replaces only the commit.
@@ -260,9 +264,11 @@ Where the command writes depends on how the agent is registered:
   `config.agents` entry in `repos.yaml`. Then run
   `fullsend repos install -f repos.yaml` to deploy it.
 - **Local-path agent with a harness `base:` URL.** The command rewrites the
-  `base:` URL in the repository's harness YAML file and leaves
-  `.fullsend/config.yaml` unchanged, so there is nothing to copy into
-  `repos.yaml`, even when the manifest manages the registration. Run
+  `base:` URL in the repository's harness YAML file. With a SHA argument it
+  leaves `.fullsend/config.yaml` unchanged, so there is nothing to copy into
+  `repos.yaml`, even when the manifest manages the registration. With a
+  branch or tag it also records the entry's `ref` in `.fullsend/config.yaml`;
+  the pin itself stays in the harness file. Run
   `fullsend agent update` in a checkout of the repository that holds the
   harness file, then commit the modified harness YAML and merge it.
   `repos install` does not deploy the harness file, so the old `base:` pin

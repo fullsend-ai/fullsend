@@ -286,9 +286,10 @@ effort, sub-agent models, the trigger, harness settings and entity bindings.
   (e.g., `triage.yaml` → `triage`). Must start with an alphanumeric character
   and contain only `[a-zA-Z0-9_-]`.
 - **`ref`** — Branch or tag resolved when the agent was adopted via
-  `fullsend agent add`. A branch uses its name (`ref: main`). A tag uses
-  `tag:<name>` (`ref: tag:v1.0.0`). `fullsend agent update` resolves only
-  that branch or tag. Empty for SHA-pinned or legacy entries.
+  `fullsend agent add`, or last given to `fullsend agent update`. A branch
+  uses its name (`ref: main`). A tag uses `tag:<name>` (`ref: tag:v1.0.0`).
+  `fullsend agent update` without an argument resolves only that branch or
+  tag. Empty for SHA-pinned or legacy entries.
 - **`enabled`** — Toggle the agent without removing its entry. A
   suppression-only entry (`enabled: false`, no source) disables a built-in or
   parent-layer agent by name. The Jira poller evaluates the enabled,
@@ -1350,7 +1351,8 @@ of the `vault_*` fields:
   `orgs` and `repos` for GitHub, `groups` and `repos` for GitLab, or
   `projects` for Jira. If you omit it, the connection grants no extra
   destinations. `fullsend issues create`, `fullsend issues move`,
-  `fullsend issues add-label`, and `fullsend issues remove-label` enforce
+  `fullsend issues transition`, `fullsend issues add-label`, and
+  `fullsend issues remove-label` enforce
   it for the selected connection (`--connection`, or the connection named
   after `--tracker`) before any request is sent. `fullsend issues
   set-fields --tracker github` enforces the `github` connection's `repos`

@@ -248,6 +248,27 @@ func TestForgeIssueURLProject(t *testing.T) {
 	}
 }
 
+func TestForgeURLProjectMarkers(t *testing.T) {
+	issuesAndPull := []string{"/issues/", "/pull/"}
+	for _, tt := range []struct {
+		name, tracker, url, want string
+		markers                  []string
+	}{
+		{"github pull request", trackerGitHub, "https://github.com/acme/widgets/pull/5", "acme/widgets", issuesAndPull},
+		{"github issue", trackerGitHub, "https://github.com/acme/widgets/issues/5", "acme/widgets", issuesAndPull},
+		{"pull request refused by default markers", trackerGitHub, "https://github.com/acme/widgets/pull/5", "", []string{"/issues/"}},
+		{"repository named like a marker", trackerGitHub, "https://github.com/acme/issues/pull/5", "acme/issues", issuesAndPull},
+		{"gitlab ignores markers", trackerGitLab, "https://gitlab.com/grp/proj/-/issues/5", "grp/proj", issuesAndPull},
+		{"gitlab merge request is not an issue", trackerGitLab, "https://gitlab.com/grp/proj/-/pull/5", "", issuesAndPull},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := forgeURLProject(tt.tracker, "", tt.url, tt.markers...)
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // TestRunIssuesLabel_GitHubRedirectOverHTTP drives the real GitHub client
 // against a server that redirects the old repository name: a move to a
 // denied owner must be refused before any mutation is sent, and a move to an

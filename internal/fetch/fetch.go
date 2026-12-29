@@ -46,11 +46,11 @@ type FetchPolicy struct {
 
 	// MaxRetries is the number of retry attempts for transient errors
 	// (connection resets, timeouts, HTTP 429/502/503). Nil uses the
-	// default of 3 retries. Zero disables retries.
+	// default of 5 retries. Zero disables retries.
 	MaxRetries *int
 
 	// RetryBackoff is the base duration for exponential backoff between
-	// retries. Zero or negative uses the default of 500 ms. The actual
+	// retries. Zero or negative uses the default of 1 s. The actual
 	// delay is jittered between 50–100% of the computed backoff to avoid
 	// thundering-herd effects.
 	RetryBackoff time.Duration
@@ -72,11 +72,16 @@ const (
 	// codebase convention where the retry constant controls loop
 	// iterations directly (e.g. github.go, gitlab.go, jira.go all
 	// use `for attempt := range maxRetries`).
-	defaultMaxAttempts = 4
+	//
+	// Together with defaultRetryBackoff this gives backoffs of 1, 2, 4,
+	// 8 and 16 s before jitter, so roughly 15.5–31 s of total waiting.
+	// That is long enough to outlast short upstream outages such as
+	// intermittent 503s from raw.githubusercontent.com (see #10751).
+	defaultMaxAttempts = 6
 
 	// defaultRetryBackoff is the base backoff duration used when
 	// RetryBackoff is zero or negative.
-	defaultRetryBackoff = 500 * time.Millisecond
+	defaultRetryBackoff = 1 * time.Second
 
 	// maxBackoff caps the computed backoff to prevent overflow when
 	// attempt counts are large.
@@ -104,7 +109,7 @@ var DefaultPolicy = FetchPolicy{
 	AllowedDomains: []string{"github.com", "raw.githubusercontent.com"},
 	MaxSizeBytes:   10 * 1024 * 1024, // 10 MB
 	Timeout:        30 * time.Second,
-	// MaxRetries: nil → uses default (4 total attempts).
+	// MaxRetries: nil → uses default (6 total attempts).
 }
 
 var (
