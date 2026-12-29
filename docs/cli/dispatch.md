@@ -16,8 +16,11 @@ fullsend dispatch [flags]
 
 ## Routing a built-in agent
 
-`--route <agent>` (`review`, `retro`, `triage` or `prioritize`) instead decides
-routing for that built-in agent and prints one JSON line:
+`--route <agent>` (`review`, `retro`, `triage`, `prioritize`, `code` or `fix`)
+instead decides routing for that built-in agent and prints one JSON line.
+`code` and `fix` have no CEL route, so `--route` only applies their
+[`trigger_modes`](../guides/user/customizing-agents.md#turning-routes-on-or-off)
+and otherwise returns `bash`:
 
 ```json
 {"agent":"<agent>","decision":"run|skip|bash","reason":"…","harness":"config:<source>|agents@<sha>"}
@@ -28,6 +31,10 @@ decision did not need it, as for `bash`.
 
 The decision is one of:
 
+- `skip` when the entry's `trigger_modes` turn off the mode that matches the
+  event, even when no `agents[].trigger` is set. A bot with no registered role
+  or a failed role lookup still gets `bash` for an entry that sets only
+  `trigger_modes`.
 - `run` or `skip` when the repository set `agents[].trigger` on the agent's
   entry
   ([Choosing when review runs](../guides/user/customizing-agents.md#choosing-when-review-runs),

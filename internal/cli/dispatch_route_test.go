@@ -1227,3 +1227,70 @@ func TestRouteBuiltinAgent_ErrorsAndEvaluationFailures(t *testing.T) {
 		})
 	}
 }
+
+// A bot the lookup denied keeps bash routing when the agent's entry sets
+// trigger_modes without agents[].trigger. The CEL-only bot-role denial still
+// applies to an entry with a trigger, and to one with neither.
+func TestRouteBuiltinAgent_BotRoleDenialSparesModeOnlyEntries(t *testing.T) {
+	verified := true
+	unverified := false
+	on := true
+	lookups := map[string]struct {
+		verified   *bool
+		wantReason string
+	}{
+		"no registered role": {&verified, "bot has no registered role"},
+		"failed lookup":      {&unverified, "bot-role lookup failed"},
+	}
+	for lookupName, lookup := range lookups {
+		newEvent := func(t *testing.T) *normevent.Event {
+			ev := routeEvent(t, routePROpened)
+			ev.Actor.Kind = normevent.ActorBot
+			ev.Actor.RoleVerified = lookup.verified
+			return ev
+		}
+		t.Run(lookupName+"/mode-only entry keeps bash", func(t *testing.T) {
+			dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+				Name: "review", TriggerModes: config.TriggerModes{Human: &on},
+			}}})
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: "review", configDir: dir, event: newEvent(t), printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, routeBash, got.Decision, "reason: %s", got.Reason)
+			assert.Equal(t, "no agents[].trigger", got.Reason)
+		})
+		t.Run(lookupName+"/entry with a trigger is still denied", func(t *testing.T) {
+			dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+				Name: "review", Trigger: "event.x ==", TriggerModes: config.TriggerModes{Human: &on},
+			}}})
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: "review", configDir: dir, event: newEvent(t), printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, routeSkip, got.Decision)
+			assert.Equal(t, lookup.wantReason, got.Reason)
+		})
+		t.Run(lookupName+"/entry without settings is still denied", func(t *testing.T) {
+			dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{Name: "review"}}})
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: "review", configDir: dir, event: newEvent(t), printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, routeSkip, got.Decision)
+			assert.Equal(t, lookup.wantReason, got.Reason)
+		})
+		t.Run(lookupName+"/mode-only entry still honors a disabled mode", func(t *testing.T) {
+			off := false
+			dir := writeRouteFixture(t, routeFixture{agents: []config.AgentEntry{{
+				Name: "review", TriggerModes: config.TriggerModes{Bot: &off},
+			}}})
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: "review", configDir: dir, event: newEvent(t), printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, routeSkip, got.Decision)
+			assert.Contains(t, got.Reason, "bot trigger mode is off")
+		})
+	}
+}

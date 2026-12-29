@@ -76,9 +76,15 @@ func mapGitHubWebhook(ctx context.Context, opts GHAEventOptions, raw map[string]
 	if actorID == "" {
 		actorID = opts.GitHubActor
 	}
-	actorKind := normevent.ActorHuman
-	if strings.HasSuffix(strings.ToLower(actorID), "[bot]") || stringField(sender, "type") == "Bot" {
+	// An empty or unknown sender.type with a login that does not end in
+	// [bot] is left unclassified (empty Kind) rather than defaulted to
+	// human, so trigger modes can skip it when only one automatic mode is on.
+	var actorKind normevent.ActorKind
+	switch senderType := stringField(sender, "type"); {
+	case strings.HasSuffix(strings.ToLower(actorID), "[bot]") || senderType == "Bot":
 		actorKind = normevent.ActorBot
+	case senderType == "User":
+		actorKind = normevent.ActorHuman
 	}
 
 	role := normevent.RoleNone

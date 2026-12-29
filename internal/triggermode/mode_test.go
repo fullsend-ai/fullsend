@@ -111,3 +111,26 @@ func openedEvent(id string, kind normevent.ActorKind) *normevent.Event {
 		Transition: normevent.Transition{Kind: normevent.TransitionOpened},
 	}
 }
+
+// An edited or deleted comment that still carries /fs-<agent> is not a manual
+// trigger: manual-off does not block it, and the stop command is not special.
+func TestDecideCommentEditedOrDeletedIsNotManual(t *testing.T) {
+	for _, kind := range []normevent.TransitionKind{normevent.TransitionCommentEdited, normevent.TransitionCommentDeleted} {
+		t.Run(string(kind), func(t *testing.T) {
+			ev := commentEvent("review", "/fs-review", "alice", normevent.ActorHuman)
+			ev.Transition.Kind = kind
+
+			d := Decide("review", Modes{Manual: false, Human: true, Bot: true}, ev)
+			assert.True(t, d.Allow, "manual off does not apply to a non-added comment")
+			assert.NotContains(t, d.Reason, "manual")
+
+			d = Decide("review", Modes{Manual: true, Human: false, Bot: false}, ev)
+			assert.False(t, d.Allow, "a non-added comment is automatic, so human and bot off skip it")
+
+			stop := commentEvent("fix", "/fs-fix-stop", "alice", normevent.ActorHuman)
+			stop.Transition.Kind = kind
+			d = Decide("fix", Modes{Manual: true, Human: false, Bot: false}, stop)
+			assert.False(t, d.Allow, "an edited stop command is not exempt")
+		})
+	}
+}

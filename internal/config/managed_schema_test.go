@@ -239,3 +239,41 @@ func TestRenderManagedConfigSchemaEntitySources(t *testing.T) {
 	assert.Equal(t, block, out)
 	require.NoError(t, CheckManagedConfigSchemaCompat(block, ManagedConfigSchemaAgentHarness))
 }
+
+// A schema before trigger modes fails on a non-empty trigger_modes: block, as
+// the harness (v3) and entities (v4) guards do for their own settings.
+func TestRenderManagedConfigSchemaTriggerModes(t *testing.T) {
+	block := []byte("agents:\n  - name: review\n    trigger_modes:\n      bot: false\n")
+	for _, v := range []int{ManagedConfigSchemaEntities, ManagedConfigSchemaAgentHarness, ManagedConfigSchemaTrackerMapping, ManagedConfigSchemaLegacy} {
+		_, err := RenderManagedConfigSchema(block, v)
+		require.ErrorContains(t, err, `agents entry "review": a trigger_modes: block cannot be expressed`, "schema %d", v)
+		require.ErrorContains(t, CheckManagedConfigSchemaCompat(block, v), `trigger_modes: block on the agents entry "review"`, "schema %d", v)
+	}
+	out, err := RenderManagedConfigSchema(block, ManagedConfigSchemaVersion)
+	require.NoError(t, err)
+	assert.Equal(t, block, out)
+	require.NoError(t, CheckManagedConfigSchemaCompat(block, ManagedConfigSchemaVersion))
+	assert.True(t, ManagedConfigSchemaDependent(block))
+
+	// An empty or absent block sets nothing, so older schemas read it the same.
+	for _, in := range []string{
+		"agents:\n  - name: review\n    trigger_modes: {}\n",
+		"agents:\n  - name: review\n    trigger_modes:\n",
+		"agents:\n  - name: review\n    model: opus\n",
+	} {
+		out, err := RenderManagedConfigSchema([]byte(in), ManagedConfigSchemaEntities)
+		require.NoError(t, err, in)
+		assert.Equal(t, in, string(out))
+		require.NoError(t, CheckManagedConfigSchemaCompat([]byte(in), ManagedConfigSchemaEntities), in)
+		assert.False(t, ManagedConfigSchemaDependent([]byte(in)), in)
+	}
+
+	// Entity-source configuration stays readable by the entities schema.
+	entities := []byte("agents:\n  - name: code\n    entities:\n      source: [native]\n")
+	out, err = RenderManagedConfigSchema(entities, ManagedConfigSchemaEntities)
+	require.NoError(t, err)
+	assert.Equal(t, entities, out)
+	require.NoError(t, CheckManagedConfigSchemaCompat(entities, ManagedConfigSchemaEntities))
+	_, err = RenderManagedConfigSchema(entities, ManagedConfigSchemaAgentHarness)
+	require.Error(t, err)
+}

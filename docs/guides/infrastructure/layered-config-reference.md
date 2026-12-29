@@ -175,10 +175,11 @@ repository's concrete `repos.yaml` entry is the only managed layer that may
 declare it, and install renders the whole block into the managed overlay. See
 [Config Reference — `trace_context`](../../reference/config-reference.md#trace_context).
 
-### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `harness`, `entities` on `agents:` entries
+### Per-agent `runtime`, `model`, `effort`, `subagents`, `trigger`, `trigger_modes`, `harness`, `entities` on `agents:` entries
 
 An `agents:` entry may set `runtime`, `model`, `effort`, `subagents`,
-`trigger`, a `harness:` block and `entities:` bindings for that agent. The `ref` field records the
+`trigger`, a `trigger_modes:` block, a `harness:` block and `entities:` bindings
+for that agent. The `ref` field records the
 branch or tag that was resolved when the agent was adopted via `agent add`;
 `agent update` re-resolves against this ref instead of the default branch
 when it is present (empty for SHA-pinned or legacy entries).
@@ -192,6 +193,18 @@ parent's. `subagents` uses
 per-key merge: overlay entries override or tombstone (`~`) individual
 persona keys while unstated keys inherit from the parent. There is no way to
 unset a parent's scalar value from the overlay short of restating the entry.
+
+The `trigger_modes:` block (`AgentEntry.TriggerModes`,
+[ADR 0110](../../ADRs/0110-per-agent-trigger-modes.md)) has three optional
+booleans: `manual`, `human` and `bot`. Each boolean inherits on its own. An
+overlay that sets `bot: false` replaces only the parent's `bot` value, and it
+keeps the parent's `manual` and `human` values. An omitted boolean inherits the
+parent's, and a boolean no layer sets stays on. The block accepts no other
+keys: an unknown key such as `humans` is a config error, not a silently
+ignored setting. A `repos.yaml` managed `config:` block takes the same
+keys. A `trigger_modes:` block needs configuration schema 5. See
+[Turning routes on or off](../user/customizing-agents.md#turning-routes-on-or-off)
+for what each switch does.
 
 The `harness:` block does not merge field by field like the other settings.
 Each layer's block stays a layer of the harness chain. The chain is the

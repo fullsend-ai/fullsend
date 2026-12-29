@@ -91,6 +91,22 @@ func Dispatch(ctx context.Context, opts Options) ([]ExecutionRef, error) {
 // built-in agent here as well would run it twice. Other sources are left
 // untouched: Jira polling has no stage routing and registers built-in names
 // with triggers on purpose.
+func dropGitHubRoutedBuiltins(matched []TriggeredHarness, event *normevent.Event) []TriggeredHarness {
+	if event.Source.System != normevent.SystemGitHub {
+		return matched
+	}
+	builtins := config.ValidAgentNames()
+	var kept []TriggeredHarness
+	for _, m := range matched {
+		if slices.Contains(builtins, strings.ToLower(m.Name)) {
+			log.Printf("harness dispatch: %s is a built-in agent; its GitHub stage routing handles this event", m.Name)
+			continue
+		}
+		kept = append(kept, m)
+	}
+	return kept
+}
+
 // dropGitHubTriggerModes removes custom agents whose trigger_modes block
 // this GitHub event (ADR 0110). Other forges keep their current routers.
 // Built-in GitHub stages are already removed; the route job gates those.
@@ -108,22 +124,6 @@ func dropGitHubTriggerModes(matched []TriggeredHarness, cfg config.ConfigReader,
 		decision := triggermode.Decide(m.Name, triggermode.FromEntry(ep), event)
 		if !decision.Allow {
 			log.Printf("harness dispatch: %s skipped: %s", m.Name, decision.Reason)
-			continue
-		}
-		kept = append(kept, m)
-	}
-	return kept
-}
-
-func dropGitHubRoutedBuiltins(matched []TriggeredHarness, event *normevent.Event) []TriggeredHarness {
-	if event.Source.System != normevent.SystemGitHub {
-		return matched
-	}
-	builtins := config.ValidAgentNames()
-	var kept []TriggeredHarness
-	for _, m := range matched {
-		if slices.Contains(builtins, strings.ToLower(m.Name)) {
-			log.Printf("harness dispatch: %s is a built-in agent; its GitHub stage routing handles this event", m.Name)
 			continue
 		}
 		kept = append(kept, m)

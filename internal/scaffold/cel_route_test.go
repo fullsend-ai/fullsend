@@ -227,6 +227,7 @@ func finalizeEnv(bashStage, configOutcome, routeOutcome, decision string) map[st
 		"CEL_ROUTE_DECISION":  decision,
 		"CEL_ROUTE_REASON":    "test reason",
 		"CEL_ROUTE_HARNESS":   "agents@abc",
+		"MODE_GATE":           "false",
 	}
 }
 
@@ -410,7 +411,7 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 		{"PR event with no bash stage", "pull_request_target", "false", "", "opened", "", "review"},
 		{"PR event routed to review", "pull_request_target", "false", "review", "synchronize", "", "review"},
 		{"PR comment", "issue_comment", "true", "", "created", "thanks", "review"},
-		{"PR event routed to another stage", "pull_request_target", "false", "fix", "opened", "", ""},
+		{"PR event routed to fix", "pull_request_target", "false", "fix", "opened", "", "fix"},
 		{"PR closed routed to retro", "pull_request_target", "false", "retro", "closed", "", "retro"},
 		{"PR closed with no bash stage", "pull_request_target", "false", "", "closed", "", "retro"},
 		{"/fs-retro on a PR routed to retro", "issue_comment", "true", "retro", "created", "/fs-retro", "retro"},
@@ -420,22 +421,22 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 		{"/fs-review on a PR", "issue_comment", "true", "review", "created", "/fs-review", "review"},
 		{"issue event with no bash stage", "issues", "false", "", "opened", "", "triage"},
 		{"issue event routed to triage", "issues", "false", "triage", "labeled", "", "triage"},
-		{"issue event routed to code", "issues", "false", "code", "labeled", "", ""},
+		{"issue event routed to code", "issues", "false", "code", "labeled", "", "code"},
 		{"issue comment", "issue_comment", "false", "", "created", "thanks", "triage"},
 		{"/fs-triage on an issue routed to triage", "issue_comment", "false", "triage", "created", "/fs-triage", "triage"},
 		{"/fs-triage on a PR with no bash stage", "issue_comment", "true", "", "created", "/fs-triage", "triage"},
 		{"/fs-triage on a PR routed to triage", "issue_comment", "true", "triage", "created", "/fs-triage", "triage"},
 		{"/fs-prioritize on an issue with no bash stage", "issue_comment", "false", "", "created", "/fs-prioritize now", "prioritize"},
 		{"/fs-prioritize on a PR routed to prioritize", "issue_comment", "true", "prioritize", "created", "/fs-prioritize", "prioritize"},
-		{"/fs-code on an issue routed to code", "issue_comment", "false", "code", "created", "/fs-code", ""},
-		{"/fs-fix on a PR routed to fix", "issue_comment", "true", "fix", "created", "/fs-fix", ""},
+		{"/fs-code on an issue routed to code", "issue_comment", "false", "code", "created", "/fs-code", "code"},
+		{"/fs-fix on a PR routed to fix", "issue_comment", "true", "fix", "created", "/fs-fix", "fix"},
 		{"review stage on an issue comment does not fit", "issue_comment", "false", "review", "created", "/fs-review", ""},
 		{"retro stage on an open PR event does not fit", "pull_request_target", "false", "retro", "opened", "", ""},
 		{"review stage on a closed PR does not fit", "pull_request_target", "false", "review", "closed", "", ""},
 		// pull_request (the shim trigger since #9221) selects like pull_request_target.
 		{"pull_request event with no bash stage", "pull_request", "false", "", "opened", "", "review"},
 		{"pull_request event routed to review", "pull_request", "false", "review", "synchronize", "", "review"},
-		{"pull_request event routed to another stage", "pull_request", "false", "fix", "opened", "", ""},
+		{"pull_request event routed to fix", "pull_request", "false", "fix", "opened", "", "fix"},
 		{"pull_request closed routed to retro", "pull_request", "false", "retro", "closed", "", "retro"},
 		{"pull_request closed with no bash stage", "pull_request", "false", "", "closed", "", "retro"},
 		{"retro stage on an open pull_request does not fit", "pull_request", "false", "retro", "opened", "", ""},
@@ -448,7 +449,10 @@ func TestCELRouteOptIn_EventGate(t *testing.T) {
 			env["COMMENT_BODY"] = tc.comment
 			got := runRouteStep(t, "Detect CEL route opt-in", env, files)
 			assert.Equal(t, tc.wantAgent, got.outputs["agent"])
-			assert.Equal(t, map[bool]string{true: "true", false: "false"}[tc.wantAgent != ""], got.outputs["opt_in"])
+			// Code and fix have no entry in files, so they do not opt in;
+			// the agent output alone sends them to the mode gate.
+			optsIn := tc.wantAgent != "" && tc.wantAgent != "code" && tc.wantAgent != "fix"
+			assert.Equal(t, map[bool]string{true: "true", false: "false"}[optsIn], got.outputs["opt_in"])
 		})
 	}
 }
@@ -765,7 +769,7 @@ func TestCELRouteStepsGatedAndIsolated(t *testing.T) {
 		assert.True(t, step.ContinueOnError, "step %q must continue on error", step.Name)
 		switch step.ID {
 		case "cel-opt-in":
-			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
+			assert.Equal(t, "${{ github.event_name == 'pull_request_target' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name && github.actor != 'dependabot[bot]')) || github.event_name == 'pull_request_review' || github.event_name == 'issue_comment' || github.event_name == 'issues' || (github.event_name == 'workflow_run' && steps.bash-route.outputs.event_action != '') }}", step.If,
 				"CEL routing covers same-repo pull_request events and never a fork or Dependabot PR on pull_request (#9221); a fork PR comes in as the shim's workflow_run once Determine stage rebuilt its event")
 		case "cel-config":
 			assert.Equal(t, "steps.cel-opt-in.outputs.opt_in == 'true'", step.If)

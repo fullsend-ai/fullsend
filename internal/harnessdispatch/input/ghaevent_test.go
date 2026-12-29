@@ -14,6 +14,7 @@ import (
 	"github.com/fullsend-ai/fullsend/internal/forge"
 	"github.com/fullsend-ai/fullsend/internal/harnessdispatch/input"
 	"github.com/fullsend-ai/fullsend/internal/normevent"
+	"github.com/fullsend-ai/fullsend/internal/triggermode"
 )
 
 func TestLoadGHAEvent_IssuesLabeled(t *testing.T) {
@@ -850,4 +851,65 @@ func writeEventFile(t *testing.T, raw map[string]any) string {
 	path := filepath.Join(t.TempDir(), "event.json")
 	require.NoError(t, os.WriteFile(path, data, 0o644))
 	return path
+}
+
+// An empty or unknown sender.type, for a login without [bot], is not
+// defaulted to human. The event keeps an empty actor kind, so trigger modes
+// skip it when only one automatic mode is on and allow it when both are on.
+func TestLoadGHAEvent_UnclassifiedActorKind(t *testing.T) {
+	for name, sender := range map[string]map[string]any{
+		"missing type": {"login": "alice"},
+		"unknown type": {"login": "alice", "type": "Mannequin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := map[string]any{
+				"action": "opened",
+				"pull_request": map[string]any{
+					"number":   float64(102),
+					"html_url": "https://github.com/o/r/pull/102",
+					"user":     map[string]any{"login": "alice"},
+					"labels":   []any{},
+					"head": map[string]any{
+						"ref":  "feature",
+						"sha":  "dddddddddddddddddddddddddddddddddddddddd",
+						"repo": map[string]any{"full_name": "fork/r"},
+					},
+					"base": map[string]any{
+						"ref":  "main",
+						"repo": map[string]any{"full_name": "o/r"},
+					},
+				},
+				"sender": sender,
+			}
+			ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+				EventPath:  writeEventFile(t, raw),
+				EventName:  "pull_request_target",
+				Repository: "o/r",
+				Forge:      forge.NewFakeClient(),
+			})
+			require.NoError(t, err)
+			assert.Empty(t, ev.Actor.Kind)
+
+			humanOnly := triggermode.Modes{Manual: true, Human: true, Bot: false}
+			botOnly := triggermode.Modes{Manual: true, Human: false, Bot: true}
+			both := triggermode.Modes{Manual: true, Human: true, Bot: true}
+			assert.False(t, triggermode.Decide("review", humanOnly, ev).Allow)
+			assert.False(t, triggermode.Decide("review", botOnly, ev).Allow)
+			assert.True(t, triggermode.Decide("review", both, ev).Allow)
+		})
+	}
+}
+
+func TestLoadGHAEvent_UserSenderIsHuman(t *testing.T) {
+	raw := map[string]any{
+		"action":     "opened",
+		"issue":      map[string]any{"number": float64(5), "html_url": "https://github.com/o/r/issues/5", "user": map[string]any{"login": "alice"}, "labels": []any{}},
+		"sender":     map[string]any{"login": "alice", "type": "User"},
+		"repository": map[string]any{"full_name": "o/r"},
+	}
+	ev, err := input.LoadGHAEvent(context.Background(), input.GHAEventOptions{
+		EventPath: writeEventFile(t, raw), EventName: "issues", Repository: "o/r", Forge: forge.NewFakeClient(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, normevent.ActorHuman, ev.Actor.Kind)
 }

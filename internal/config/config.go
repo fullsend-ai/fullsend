@@ -105,15 +105,48 @@ func (m TriggerModes) Set() bool {
 	return m.Manual != nil || m.Human != nil || m.Bot != nil
 }
 
+// UnmarshalYAML rejects unknown keys so a typo such as `humans: false` fails
+// config validation instead of silently leaving the mode on (fail open). An
+// omitted key stays nil and keeps inheriting.
+func (m *TriggerModes) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.AliasNode && value.Alias != nil {
+		value = value.Alias
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("trigger_modes must be a mapping of manual, human and bot booleans, got %v", value.Kind)
+	}
+	var out TriggerModes
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		var target **bool
+		switch key {
+		case "manual":
+			target = &out.Manual
+		case "human":
+			target = &out.Human
+		case "bot":
+			target = &out.Bot
+		default:
+			return fmt.Errorf("trigger_modes: unknown key %q (supported: manual, human, bot)", key)
+		}
+		var v *bool
+		if err := value.Content[i+1].Decode(&v); err != nil {
+			return fmt.Errorf("trigger_modes.%s must be a boolean: %w", key, err)
+		}
+		*target = v
+	}
+	*m = out
+	return nil
+}
+
 // mergeTriggerModes copies each mode the overlay sets. Unset overlay fields
 // keep the parent's value. Every copied bool is a new pointer, so the merge
 // does not alias the parent layer.
 func mergeTriggerModes(parent, overlay TriggerModes) TriggerModes {
-	out := TriggerModes{
-		Manual: copyBoolPtr(parent.Manual),
-		Human:  copyBoolPtr(parent.Human),
-		Bot:    copyBoolPtr(parent.Bot),
-	}
+	out := parent.clone()
 	if overlay.Manual != nil {
 		out.Manual = copyBoolPtr(overlay.Manual)
 	}
@@ -124,6 +157,15 @@ func mergeTriggerModes(parent, overlay TriggerModes) TriggerModes {
 		out.Bot = copyBoolPtr(overlay.Bot)
 	}
 	return out
+}
+
+// clone returns a copy that shares no pointers with m.
+func (m TriggerModes) clone() TriggerModes {
+	return TriggerModes{
+		Manual: copyBoolPtr(m.Manual),
+		Human:  copyBoolPtr(m.Human),
+		Bot:    copyBoolPtr(m.Bot),
+	}
 }
 
 func copyBoolPtr(v *bool) *bool {
@@ -1087,7 +1129,7 @@ func validateAgentEntriesAt(agents []AgentEntry, positions []int, allowlist []st
 			// merge (the merged entry carries the parent's source), so by the
 			// time an entry reaches validation without one it must be built in.
 			if !entry.HasSettings() {
-				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, harness or entities)", i)
+				return fmt.Errorf("agents[%d]: enabled agent entry must have a source (or, to tune a built-in agent, a name plus runtime, model, effort, subagents, trigger, trigger_modes, harness or entities)", i)
 			}
 			if entry.Name == "" {
 				return fmt.Errorf("agents[%d]: agent entry without a source must name the agent it tunes", i)

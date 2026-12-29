@@ -214,11 +214,15 @@ func (c *perRepoConfig) AgentEntries() []AgentEntry {
 		key := strings.ToLower(pa.DerivedName())
 		overlays, hasOverlay := overlayByName[key]
 		if !hasOverlay {
+			// Deep-copy the trigger_modes pointers so a caller that
+			// mutates the merged set cannot write to the parent layer.
+			pa.TriggerModes = pa.TriggerModes.clone()
 			result = append(result, pa)
 			continue
 		}
 		// Apply overlays in order (last wins per field).
 		merged := pa
+		merged.TriggerModes = pa.TriggerModes.clone()
 		for _, oi := range overlays {
 			oi.used = true
 			if oi.entry.Source != "" {
@@ -287,6 +291,7 @@ func (c *perRepoConfig) AgentEntries() []AgentEntry {
 	// Append overlay entries that did not match any parent agent.
 	for _, oi := range overlayOrder {
 		if !oi.used {
+			oi.entry.TriggerModes = oi.entry.TriggerModes.clone()
 			result = append(result, oi.entry)
 		}
 	}

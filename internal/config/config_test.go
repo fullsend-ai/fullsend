@@ -1154,6 +1154,7 @@ func TestValidateAgentEntries_EmptySource(t *testing.T) {
 	err := cfg.Validate()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "enabled agent entry must have a source")
+	assert.Contains(t, err.Error(), "trigger_modes", "the supported-settings list names trigger_modes")
 }
 
 func TestValidateAgentEntries_LocalPathAcceptedWithoutHash(t *testing.T) {

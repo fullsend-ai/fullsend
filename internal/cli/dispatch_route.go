@@ -184,7 +184,8 @@ type routeOpts struct {
 //
 // A bot denied by the bot-role lookup (no registered role, or a failed
 // lookup) returns routeSkip first, ahead of every error and bash decision
-// below. Without a config trigger the decision is routeBash, and so it is for
+// below, except when the agent's entry sets trigger_modes without
+// agents[].trigger: that entry keeps bash routing for the bot. Without a config trigger the decision is routeBash, and so it is for
 // the kill switch, a disabled entry and an event outside the agent's CEL
 // route. A bot's comment returns routeSkip. Otherwise the event must pass the
 // dispatch authorization gate, including the threshold for the harness
@@ -213,15 +214,26 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 	// validation can return an error or the bash decision, either of which
 	// keeps the route job's bash stage. The permanent label-added exception
 	// skips the denial the same way, as in harnessdispatch.authorizeEvent,
-	// which allows label-added before it reads the lookup fields.
-	if reason := botRoleDenialReason(o.event.Actor); reason != "" &&
-		!isGitHubLabelAdded(o.event) {
-		return withDecision(d, routeSkip, reason), nil
+	// which allows label-added before it reads the lookup fields. An entry
+	// that sets only trigger_modes (no agents[].trigger) is exempt: the
+	// denial gates CEL routing, so such an entry keeps bash routing for the
+	// bot, and bash applies its own bot-role checks.
+	denial := ""
+	if reason := botRoleDenialReason(o.event.Actor); reason != "" && !isGitHubLabelAdded(o.event) {
+		denial = reason
 	}
 
 	cfg, err := config.LoadConfig(o.configDir, config.LoadOpts{MissingOK: true})
 	if err != nil {
+		if denial != "" {
+			return withDecision(d, routeSkip, denial), nil
+		}
 		return d, err
+	}
+	entry := findConfigAgentEntry(cfg.AgentEntries(), o.agent)
+	modeOnly := entry != nil && strings.TrimSpace(entry.Trigger) == "" && entry.TriggerModes.Set()
+	if denial != "" && !modeOnly {
+		return withDecision(d, routeSkip, denial), nil
 	}
 	// The route job's own kill-switch and agent-enabled checks report these
 	// cases loudly, so leave the decision to the bash router.
@@ -231,7 +243,6 @@ func routeBuiltinAgent(ctx context.Context, o routeOpts) (routeDecision, error) 
 	if config.IsAgentExplicitlyDisabled(cfg.AgentEntries(), o.agent) {
 		return withDecision(d, routeBash, "agent disabled in config"), nil
 	}
-	entry := findConfigAgentEntry(cfg.AgentEntries(), o.agent)
 	if skip, reason := triggerModeSkip(o.agent, entry, o.event); skip {
 		return withDecision(d, routeSkip, reason), nil
 	}

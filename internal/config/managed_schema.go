@@ -30,11 +30,16 @@ const (
 	// entry may carry a harness: block (ADR 0162), which predates
 	// entity-source configuration.
 	ManagedConfigSchemaAgentHarness = 3
+	// ManagedConfigSchemaEntities is the schema in which entity-source
+	// configuration v1 (entity_sources, entity connection kinds, and
+	// agents[].entities bindings) is readable. It predates per-agent
+	// trigger modes.
+	ManagedConfigSchemaEntities = 4
 	// ManagedConfigSchemaVersion is the schema this binary reads and
-	// renders: entity-source configuration v1 (entity_sources, entity
-	// connection kinds, and agents[].entities bindings) is readable. It
-	// must equal the value declared in ManagedConfigSchemaDeclarationPath.
-	ManagedConfigSchemaVersion = 4
+	// renders: an agents: entry may carry a trigger_modes: block (ADR
+	// 0110). It must equal the value declared in
+	// ManagedConfigSchemaDeclarationPath.
+	ManagedConfigSchemaVersion = 5
 )
 
 // ManagedConfigSchemaDeclarationPath is the path, in the fullsend-ai/fullsend
@@ -89,7 +94,14 @@ func RenderManagedConfigSchema(data []byte, version int) ([]byte, error) {
 	switch version {
 	case ManagedConfigSchemaVersion:
 		return data, nil
-	case ManagedConfigSchemaAgentHarness, ManagedConfigSchemaTrackerMapping, ManagedConfigSchemaLegacy:
+	case ManagedConfigSchemaEntities, ManagedConfigSchemaAgentHarness, ManagedConfigSchemaTrackerMapping, ManagedConfigSchemaLegacy:
+		if name, ok := triggerModesEntry(data); ok {
+			return nil, fmt.Errorf("agents entry %q: a trigger_modes: block cannot be expressed in the configuration schema of the repository's fullsend_ref: "+
+				"upgrade fullsend_ref to a release that reads trigger_modes: blocks, or remove the block", name)
+		}
+		if version == ManagedConfigSchemaEntities {
+			return data, nil
+		}
 		if key, ok := entitySourceKey(data); ok {
 			return nil, fmt.Errorf("%s cannot be expressed in the configuration schema of the repository's fullsend_ref: "+
 				"upgrade fullsend_ref to a release that reads entity-source configuration, or remove the setting", key)
@@ -239,11 +251,36 @@ func harnessBlockEntry(data []byte) (string, bool) {
 	return "", false
 }
 
+// triggerModesEntry returns the name of the first agents: entry in data, a
+// per-repo configuration document, that carries a non-empty trigger_modes:
+// block (ADR 0110), and whether there is one. The block is read as a raw
+// node so a malformed block is still reported here; the regular parser
+// rejects it. Unparseable content has none.
+func triggerModesEntry(data []byte) (string, bool) {
+	var doc struct {
+		Agents []struct {
+			Name         string    `yaml:"name"`
+			Source       string    `yaml:"source"`
+			TriggerModes yaml.Node `yaml:"trigger_modes"`
+		} `yaml:"agents"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return "", false
+	}
+	for _, a := range doc.Agents {
+		if a.TriggerModes.Kind == yaml.MappingNode && len(a.TriggerModes.Content) > 0 {
+			return AgentEntry{Name: a.Name, Source: a.Source}.DerivedName(), true
+		}
+	}
+	return "", false
+}
+
 // ManagedConfigSchemaDependent reports whether data, a per-repo
 // configuration document, declares anything the known schema versions do
-// not all read the same way: tracker, create_issues, a harness: block on
-// an agents: entry, or entity-source configuration. A document without them
-// renders identically, and is read identically, under every known schema.
+// not all read the same way: tracker, create_issues, a harness: or
+// trigger_modes: block on an agents: entry, or entity-source configuration.
+// A document without them renders identically, and is read identically,
+// under every known schema.
 // Blank or unparseable content is not schema-dependent.
 func ManagedConfigSchemaDependent(data []byte) bool {
 	var doc yaml.Node
@@ -251,6 +288,9 @@ func ManagedConfigSchemaDependent(data []byte) bool {
 		return false
 	}
 	if _, ok := harnessBlockEntry(data); ok {
+		return true
+	}
+	if _, ok := triggerModesEntry(data); ok {
 		return true
 	}
 	if _, ok := entitySourceKey(data); ok {
@@ -264,8 +304,9 @@ func ManagedConfigSchemaDependent(data []byte) bool {
 // configuration document, uses only shapes schema version reads: the legacy
 // schema rejects the tracker mapping, later schemas reject the scalar
 // tracker key and the removed create_issues block, and schemas before the
-// current one do not read an agents: entry's harness: block. Blank or
-// unparseable content is not judged here; the regular parser reports it.
+// current one do not read an agents: entry's harness: or trigger_modes:
+// block. Blank or unparseable content is not judged here; the regular
+// parser reports it.
 func CheckManagedConfigSchemaCompat(data []byte, version int) error {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
@@ -281,7 +322,10 @@ func CheckManagedConfigSchemaCompat(data []byte, version int) error {
 	if name, ok := harnessBlockEntry(data); ok && version < ManagedConfigSchemaAgentHarness {
 		return fmt.Errorf("has a harness: block on the agents entry %q, which this configuration schema cannot read", name)
 	}
-	if key, ok := entitySourceKey(data); ok && version < ManagedConfigSchemaVersion {
+	if name, ok := triggerModesEntry(data); ok && version < ManagedConfigSchemaVersion {
+		return fmt.Errorf("has a trigger_modes: block on the agents entry %q, which this configuration schema cannot read", name)
+	}
+	if key, ok := entitySourceKey(data); ok && version < ManagedConfigSchemaEntities {
 		return fmt.Errorf("uses %s (entity-source configuration), which this configuration schema cannot read", key)
 	}
 	return nil

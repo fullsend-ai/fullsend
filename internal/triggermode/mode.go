@@ -55,8 +55,10 @@ func Decide(agent string, modes Modes, event *normevent.Event) Decision {
 	if event == nil {
 		return Decision{Allow: true, Reason: "no event; trigger modes do not apply"}
 	}
+	// Only a newly added comment carries a command. An edited or deleted
+	// comment that still contains /fs-<agent> is not a manual trigger.
 	command := ""
-	if event.Transition.Comment != nil {
+	if event.Transition.Kind == normevent.TransitionCommentAdded && event.Transition.Comment != nil {
 		command = event.Transition.Comment.Command
 	}
 	if isStopCommand(agent, command) {
