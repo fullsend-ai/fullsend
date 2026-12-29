@@ -33,6 +33,7 @@ func postTwiceOnGitHub(t *testing.T, fc *forge.FakeClient, marker string) []forg
 	if fc.AuthenticatedUser == "" {
 		fc.AuthenticatedUser = "bot"
 	}
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	cfg := &issuesPostCommentConfig{
 		trackerName: trackerGitHub,
 		project:     "acme/widgets",
@@ -97,6 +98,7 @@ func TestRunIssuesPostComment_DryRunMinimizesNothing(t *testing.T) {
 	const marker = "<!-- fullsend:triage-agent -->"
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{ID: 1, NodeID: "IC_1", Body: marker + "\nfirst", Author: "bot"}},
 	}
@@ -119,6 +121,7 @@ func TestRunIssuesPostComment_OnlyIfExistsNothingPostedMinimizesNothing(t *testi
 	fastSelfLookup(t)
 	fc := forge.NewFakeClient()
 	fc.AuthenticatedUser = "bot"
+	allowGitHubPostTarget(t, fc, "acme/widgets", 42)
 	// Another author's result does not open the gate, so nothing is posted.
 	fc.IssueComments = map[string][]forge.IssueComment{
 		"acme/widgets/42": {{ID: 1, NodeID: "IC_1", Body: marker + "\nplanted", Author: "mallory"}},
@@ -142,20 +145,22 @@ func TestRunIssuesPostComment_OnlyIfExistsNothingPostedMinimizesNothing(t *testi
 
 func TestRunIssuesPostComment_JiraSupersedingMarkerUnchanged(t *testing.T) {
 	// Jira does not implement tracker.SupersededMinimizer: both results stay.
-	tc, _, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
+	tc, fake, err := tracker.NewFakeJiraClientWithFake("https://acme.atlassian.net")
 	require.NoError(t, err)
+	jiraTargets := allowJiraPostTarget(t, fake, 42)
 	_, ok := any(tc).(tracker.SupersededMinimizer)
 	require.False(t, ok, "Jira cannot fold comments")
 
 	ctx := context.Background()
 	cfg := &issuesPostCommentConfig{
-		trackerName: trackerJira,
-		project:     "PROJ",
-		number:      42,
-		marker:      "<!-- fullsend:triage-agent -->",
-		testClient:  tc,
-		testPrinter: ui.New(io.Discard),
-		testBody:    "first run",
+		trackerName:      trackerJira,
+		project:          "PROJ",
+		number:           42,
+		marker:           "<!-- fullsend:triage-agent -->",
+		testClient:       tc,
+		testConfigReader: jiraTargets,
+		testPrinter:      ui.New(io.Discard),
+		testBody:         "first run",
 	}
 	require.NoError(t, runIssuesPostComment(ctx, cfg))
 	cfg.testBody = "second run"

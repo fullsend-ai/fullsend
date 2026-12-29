@@ -100,6 +100,9 @@ func TestIssuesPostCommentCmd_KeepHistoryRemovedOrSilentHiddenNoOp(t *testing.T)
 	t.Setenv("GH_TOKEN", "")
 	t.Setenv("GITHUB_TOKEN", "")
 	t.Setenv("PATH", "/nonexistent")
+	// owner/repo is the runner's source repository, so allowed_targets
+	// admits it and the run reaches the token lookup.
+	setIssueSourceEnv(t, "owner/repo", "")
 
 	bodyFile := filepath.Join(t.TempDir(), "body.md")
 	require.NoError(t, os.WriteFile(bodyFile, []byte("comment body"), 0o644))

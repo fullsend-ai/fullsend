@@ -41,7 +41,9 @@ type Option func(*LiveClient)
 // (CreateIssueComment, ListIssueComments, UpdateIssueComment, DeleteIssueComment)
 // operate on. Valid values are "issues" (default) and "merge_requests".
 // GitLab uses separate API endpoints for issue notes vs MR notes; this
-// option selects the correct one.
+// option selects the correct one. GetIssue follows the same target, so a
+// "merge_requests" client reads the merge request whose IID is the number
+// (reported with IsPullRequest set), never the issue with the same IID.
 func WithNoteTarget(target string) Option {
 	return func(c *LiveClient) {
 		c.noteTarget = target
