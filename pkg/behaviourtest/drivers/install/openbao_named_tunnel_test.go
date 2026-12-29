@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -436,6 +437,58 @@ func TestOpenBaoStart_NamedTunnelNeverReady(t *testing.T) {
 	assert.Contains(t, events, "DELETE /zones/"+testCFZoneID+"/dns_records/"+testCFRecordID)
 	assert.Contains(t, events, "DELETE /accounts/"+testCFAccountID+"/cfd_tunnel/"+testCFTunnelID)
 	assert.False(t, s.b.cleanupPending())
+}
+
+// A connector that exits before it is ready is started once more, on the
+// same tunnel. A second exit fails as before.
+func TestOpenBaoStart_NamedTunnelConnectorExit(t *testing.T) {
+	for name, recovers := range map[string]bool{"second start is ready": true, "exits again": false} {
+		t.Run(name, func(t *testing.T) {
+			s := newNamedTunnelSetup(t)
+			var up atomic.Bool
+			metrics := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				if !up.Load() {
+					panic(http.ErrAbortHandler) // no answer while the connector is down
+				}
+			}))
+			t.Cleanup(metrics.Close)
+			freePort := s.b.freePort
+			calls := 0
+			s.b.freePort = func() (int, error) {
+				if calls++; calls == 2 {
+					return serverPort(t, metrics), nil
+				}
+				return freePort()
+			}
+			if !recovers {
+				s.b.tunnelTimeout = 100 * time.Millisecond
+			}
+			run := s.b.run
+			s.b.run = func(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+				out, err := run(ctx, env, name, args...)
+				switch args[0] {
+				case "inspect":
+					return []byte("false\n"), nil
+				case "start":
+					up.Store(recovers)
+				}
+				return out, err
+			}
+
+			err := s.b.Start(context.Background())
+			events := s.recorded()
+			assert.Equal(t, 1, countContaining(events, "podman start "+s.b.tunnelName), "started again once only")
+			assert.Equal(t, 1, countContaining(events, "podman run -d --name "+s.b.tunnelName), "the same tunnel is kept")
+			assert.Contains(t, strings.Join(*s.logs, "\n"), "cloudflared exited before the named tunnel was ready")
+			if recovers {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, errOpenBaoPollTimeout)
+			assert.True(t, behaviourfail.Is(err))
+			assert.False(t, s.b.cleanupPending())
+		})
+	}
 }
 
 func TestOpenBaoStop_NamedTunnelDeleteRetried(t *testing.T) {

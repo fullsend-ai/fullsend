@@ -190,11 +190,16 @@ func givenActorFork(w *world.World, actor string) error {
 	// it; awaitForkRateLimit paces the repeats.
 	forkCtx := forge.WithoutRateLimitWait(ctx)
 	err = awaitForkRateLimit(ctx, func() error {
-		return awaitForkInProgress(ctx, func() error {
+		err := awaitForkInProgress(ctx, func() error {
 			var err error
 			forkOwner, forkRepo, err = actorSCM.CreateUserFork(forkCtx, w.RepoOwner, w.RepoName)
 			return err
 		}, forkInProgressMaxAttempts, forkInProgressPoll)
+		if gh.IsRateLimitError(err) {
+			// A scenario that passes after waiting would otherwise hide this.
+			worldLogf(w, "[fork] the %s's fork request was rate limited %s after the test binary started", actor, time.Since(processStart).Round(time.Second))
+		}
+		return err
 	}, forkRateLimitWaits, processStart.Add(forkRateLimitWaitsEndBy))
 	if err != nil {
 		return fmt.Errorf("creating fork of %s/%s as the %s: %w", w.RepoOwner, w.RepoName, actor, err)
