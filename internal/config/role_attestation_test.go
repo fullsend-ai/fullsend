@@ -188,6 +188,35 @@ func mustMarshal(t *testing.T, c *perRepoConfig) string {
 	return string(out)
 }
 
+func TestRoleAttestation_ExplicitPublicSigstoreResetsInherited(t *testing.T) {
+	base := parseRA(t, "role_attestation:\n  sigstore:\n    oidc_issuer: https://base.example.com\n    server_url: https://base.example.com\n    client_trust_config: "+testCTCURL+"\n")
+
+	// An empty mapping is valid and selects the public instance.
+	reset := parseRA(t, "role_attestation:\n  sigstore: {}\n")
+	require.NoError(t, reset.Validate())
+	reset.parent = base
+	p, err := ResolveRoleAttestation(reset)
+	require.NoError(t, err)
+	assert.Nil(t, p.Sigstore)
+
+	// An explicit null still inherits the alternate instance.
+	null := parseRA(t, "role_attestation:\n  sigstore: null\n")
+	null.parent = base
+	p, err = ResolveRoleAttestation(null)
+	require.NoError(t, err)
+	require.NotNil(t, p.Sigstore)
+
+	// The reset survives marshaling.
+	out := mustMarshal(t, parseRA(t, "role_attestation:\n  sigstore: {}\n"))
+	assert.Contains(t, out, "sigstore: {}")
+	back := parseRA(t, out)
+	require.NotNil(t, back.RoleAttestationBlock.Sigstore)
+	assert.True(t, back.RoleAttestationBlock.Sigstore.isPublicInstance())
+
+	// A mapping with unknown members is not the reset.
+	assert.Error(t, parseRA(t, "role_attestation:\n  sigstore:\n    bogus: 1\n").Validate())
+}
+
 func TestRoleAttestation_ManagedMergeAndEffective(t *testing.T) {
 	parent := parseRA(t, "role_attestation:\n  trusted_workflow_repositories: [acme/wf]\n  signing: false\n")
 	child := parseRA(t, "role_attestation:\n  allowed_workflow_files: [x.yml]\n")
@@ -301,6 +330,27 @@ func TestCheckManagedSafetyGate_RoleAttestation(t *testing.T) {
 			name:     "sigstore replaced through the base",
 			base:     altSigstore,
 			wantKeys: []string{"role_attestation.sigstore"},
+		},
+		{
+			name:      "sigstore reset to the public instance declared locally is allowed",
+			current:   altSigstore,
+			candidate: "role_attestation:\n  sigstore: {}\n",
+		},
+		{
+			name:     "sigstore reset to the public instance through the base",
+			current:  altSigstore,
+			base:     "role_attestation:\n  sigstore: {}\n",
+			wantKeys: []string{"role_attestation.sigstore"},
+		},
+		{
+			name:      "explicit public instance over the public default is not a relaxation",
+			candidate: "role_attestation:\n  sigstore: {}\n",
+		},
+		{
+			name:      "sigstore null does not declare a reset",
+			current:   altSigstore,
+			candidate: "role_attestation:\n  sigstore: null\n",
+			wantKeys:  []string{"role_attestation.sigstore"},
 		},
 		{
 			name:      "sigstore removed through the parent chain",

@@ -570,7 +570,7 @@ role_attestation:
 | `signing` | `true` | When `true`, writers sign. When `false`, writers post without a carrier and without the unsigned notice, except that a writer refuses to update a Jira comment or issue that still carries a `fullsend.attestation` property (see [Signing failures](#signing-failures-and-unsigned-posts)). Receivers verify every present attestation whatever this value is. |
 | `trusted_workflow_repositories` | empty | Repositories, as `owner/repo`, that may host the signing workflow, on the server of the run platform. `fullsend-ai/fullsend` is always trusted, as in the mint. |
 | `allowed_workflow_files` | `reusable-dispatch.yml`, `reusable-prioritize.yml` | Either a list of explicit workflow file basenames, or the scalar `*`. `*` authorizes any basename; the [workflow host and file location rules](#workflow-authorization) still apply. A `*` inside a list, or any other scalar, is an invalid configuration. |
-| `sigstore` | omitted | Omitted selects the [public Sigstore instance](#public-sigstore-default). Otherwise a mapping that selects an [alternate Sigstore instance](#alternate-sigstore-instance). |
+| `sigstore` | omitted | Omitted selects the [public Sigstore instance](#public-sigstore-default), unless a parent layer sets an alternate one, which an omitted field inherits. An empty mapping (`{}`) explicitly selects the public instance and overrides an inherited alternate one. Otherwise a mapping that selects an [alternate Sigstore instance](#alternate-sigstore-instance). |
 
 The effective configuration for a repository whose configuration has no
 `role_attestation` block is the default column: signing is on, the explicit

@@ -417,8 +417,11 @@ relaxation. The compared keys are `kill_switch`, `roles`,
 `connections` (reported when the managed configuration's connections and
 entity sources do not resolve), `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
-`artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`. The output names the affected keys. When the
+`artifacts.by_source.<source>`, `progress.verbosity`,
+`progress.by_source.<source>`, `role_attestation.signing`,
+`role_attestation.allowed_workflow_files`,
+`role_attestation.trusted_workflow_repositories`, and
+`role_attestation.sigstore`. The output names the affected keys. When the
 current configuration does not resolve it is treated as granting nothing, so
 every `allowed_targets` grant in the candidate must be declared in `repos.yaml`.
 

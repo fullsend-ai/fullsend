@@ -38,7 +38,9 @@ func DefaultAllowedWorkflowFiles() []string {
 // (Role attestation v1, ADR 0168). Each field falls through to the parent
 // layer when unset, so a block that sets only some fields keeps the parent
 // (and finally the default) for the rest. The sigstore mapping is one
-// unit: a layer that sets it replaces the parent's whole mapping.
+// unit: a layer that sets it replaces the parent's whole mapping. An empty
+// mapping (sigstore: {}) explicitly selects the public instance, so a layer
+// can reset an inherited alternate instance.
 type RoleAttestationConfig struct {
 	// Signing turns host-side signing on or off; nil inherits (default on).
 	Signing *bool `yaml:"signing,omitempty"`
@@ -50,7 +52,8 @@ type RoleAttestationConfig struct {
 	// "*"; nil inherits.
 	AllowedWorkflowFiles *WorkflowFiles `yaml:"allowed_workflow_files,omitempty"`
 	// Sigstore selects an alternate Sigstore instance; nil inherits (and
-	// finally selects the public instance).
+	// finally selects the public instance). An empty mapping selects the
+	// public instance explicitly, overriding an inherited alternate one.
 	Sigstore *SigstoreInstanceConfig `yaml:"sigstore,omitempty"`
 
 	// unknownKeys records members the block does not define, so
@@ -164,6 +167,14 @@ type SigstoreInstanceConfig struct {
 	unknownKeys []string
 }
 
+// isPublicInstance reports whether s is the explicit public-instance
+// selection: an empty mapping (sigstore: {}). A nil s is not explicit, it
+// inherits.
+func (s *SigstoreInstanceConfig) isPublicInstance() bool {
+	return s != nil && s.ClientTrustConfig == "" && s.OIDCIssuer == "" &&
+		s.OIDCAudience == "" && s.ServerURL == "" && len(s.unknownKeys) == 0
+}
+
 var sigstoreInstanceKeys = []string{"client_trust_config", "oidc_issuer", "oidc_audience", "server_url"}
 
 // UnmarshalYAML decodes the mapping and records unknown members.
@@ -247,9 +258,10 @@ func validateRoleAttestation(c *RoleAttestationConfig) error {
 	return validateSigstoreInstance(c.Sigstore)
 }
 
-// validateSigstoreInstance checks role_attestation.sigstore; nil is valid.
+// validateSigstoreInstance checks role_attestation.sigstore; nil and the
+// explicit public-instance selection (an empty mapping) are valid.
 func validateSigstoreInstance(s *SigstoreInstanceConfig) error {
-	if s == nil {
+	if s == nil || s.isPublicInstance() {
 		return nil
 	}
 	if len(s.unknownKeys) > 0 {
@@ -359,7 +371,7 @@ func ResolveRoleAttestation(r PerRepoConfigReader) (RoleAttestationPolicy, error
 	if block.AllowedWorkflowFiles != nil {
 		p.AllowedWorkflowFiles = block.AllowedWorkflowFiles.List()
 	}
-	if s := block.Sigstore; s != nil {
+	if s := block.Sigstore; s != nil && !s.isPublicInstance() {
 		inst := cloneSigstoreInstance(s)
 		if inst.OIDCAudience == "" {
 			inst.OIDCAudience = DefaultSigstoreAudience
@@ -461,7 +473,8 @@ func cloneSigstoreInstance(s *SigstoreInstanceConfig) *SigstoreInstanceConfig {
 // candidate loosens without declaring it locally (ADR 0122): signing turned
 // off, workflow files or trusted workflow repositories widened, or the
 // pinned sigstore mapping replaced or removed. A field counts as declared
-// only when the candidate overlay itself sets it, so a preset or base
+// only when the candidate overlay itself sets it (for sigstore, an
+// explicit sigstore: {} declares the return to the public instance), so a preset or base
 // replacement cannot weaken the block fleet-wide.
 func roleAttestationRelaxations(current PerRepoConfigReader, candidate PerRepoConfigWriter, local *perRepoConfig) []SafetyRelaxation {
 	cur := current.ConfigRoleAttestation()
@@ -554,8 +567,14 @@ func reposWidened(current, candidate []string) bool {
 }
 
 // equalSigstoreInstance reports whether a and b select the same instance
-// (both nil selects the public instance).
+// (nil and an empty mapping both select the public instance).
 func equalSigstoreInstance(a, b *SigstoreInstanceConfig) bool {
+	if a.isPublicInstance() {
+		a = nil
+	}
+	if b.isPublicInstance() {
+		b = nil
+	}
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -564,7 +583,7 @@ func equalSigstoreInstance(a, b *SigstoreInstanceConfig) bool {
 }
 
 func formatSigstoreInstance(s *SigstoreInstanceConfig) string {
-	if s == nil {
+	if s == nil || s.isPublicInstance() {
 		return "public instance"
 	}
 	return s.ClientTrustConfig

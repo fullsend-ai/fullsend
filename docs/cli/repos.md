@@ -193,8 +193,11 @@ false` suppressions, the selected provider's
 `tracker.<provider>.allowed_targets`,
 `connections.<name>.allowed_targets` for an explicit connection, `inference.gateway.url`,
 `inference.gateway.audience`, `artifacts.content`,
-`artifacts.by_source.<source>`, `progress.verbosity`, and
-`progress.by_source.<source>`; a candidate whose connections and entity sources
+`artifacts.by_source.<source>`, `progress.verbosity`,
+`progress.by_source.<source>`, `role_attestation.signing`,
+`role_attestation.allowed_workflow_files`,
+`role_attestation.trusted_workflow_repositories`, and
+`role_attestation.sigstore`; a candidate whose connections and entity sources
 do not resolve is reported under the key `connections`; a current configuration
 that does not resolve is treated as granting nothing, so every
 `allowed_targets` grant in the candidate must then be declared in `repos.yaml`).

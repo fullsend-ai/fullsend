@@ -1919,7 +1919,11 @@ an event, or agent output.
   scalar `"*"`, which allows any basename. A `"*"` inside a list, or any other
   scalar, is invalid. `"*"` never relaxes the host or the
   `.github/workflows/` location rule.
-- **`sigstore`** — Omit it to use the public Sigstore instance. Its trusted
+- **`sigstore`** — Omit it to use the public Sigstore instance. An empty
+  mapping (`sigstore: {}`) selects the public instance explicitly, which is how
+  an overlay returns to it from an alternate instance that a parent layer or
+  the installed base sets; `sigstore: null` is the same as omitting it and
+  inherits. Its trusted
   root and signing configuration come through the TUF root that `sigstore-go`
   embeds, and the Fulcio audience is `sigstore`. The public instance publishes
   each signing certificate, so a writer signs with it only when the workflow
