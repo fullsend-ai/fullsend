@@ -22,7 +22,7 @@ import (
 func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 	t.Parallel()
 
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "triage", "triage-re-run-append.feature"))
+	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "pipeline", "triage-re-run-append.feature"))
 	require.NoError(t, err)
 	defer f.Close()
 
@@ -75,7 +75,7 @@ func TestTriageReRunAppendFeature_StepsMatchPatterns(t *testing.T) {
 func TestReviewReRunMinimizeFeature_StepsMatchPatterns(t *testing.T) {
 	t.Parallel()
 
-	data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "review", "review-re-run-minimize.feature"))
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "pipeline", "review-re-run-minimize.feature"))
 	require.NoError(t, err)
 
 	visible := regexp.MustCompile(stepTargetVisibleCommentCountContains)

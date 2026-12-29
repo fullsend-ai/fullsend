@@ -1,6 +1,7 @@
 # Behaviour tests request triage via the fs:triage:ready label (issues event).
 # The per-repo shim ignores /fs-triage issue_comment events from bot users; CI
 # uses minted e2e installation tokens, so label dispatch is the supported path.
+@layer:tracker
 Feature: Manual triage via fs:triage:ready label
 
   Scenario: Triage queues Code and sandbox blocks disallowed URL

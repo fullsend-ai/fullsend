@@ -50,26 +50,26 @@ func TestBuild_FixtureDirectory(t *testing.T) {
 	}
 	want := []row{
 		{
-			Name: "untagged scenario", Path: "features/code/a.feature", Line: 3, Area: "code", Layer: behaviourtest.LayerForge,
+			Name: "untagged scenario", Path: "features/pipeline/a.feature", Line: 3, Area: "pipeline", Layer: behaviourtest.LayerForge,
 			Statuses: []Status{StatusTested, StatusNotRunInCI, StatusNoDriver},
 		},
 		{
-			Name: "scenario skipped on GitLab", Path: "features/code/a.feature", Line: 7, Area: "code", Layer: behaviourtest.LayerForge,
+			Name: "scenario skipped on GitLab", Path: "features/pipeline/a.feature", Line: 7, Area: "pipeline", Layer: behaviourtest.LayerForge,
 			Statuses: []Status{StatusTested, StatusKnownGap, StatusNoDriver},
 		},
 		{
-			Name: "scenario gated on capability x", Path: "features/code/a.feature", Line: 11, Area: "code", Layer: behaviourtest.LayerForge,
+			Name: "scenario gated on capability x", Path: "features/pipeline/a.feature", Line: 11, Area: "pipeline", Layer: behaviourtest.LayerForge,
 			Gates:    []string{"@requires:capability:x"},
 			Statuses: []Status{StatusTested, StatusNotRunInCI, StatusNoDriver},
 		},
 		{
-			Name: "Jira-only scenario", Path: "features/dispatch/jira.feature", Line: 5, Area: "dispatch", Layer: behaviourtest.LayerTracker,
-			Statuses: []Status{StatusNotApplicable, StatusNotApplicable, StatusTested},
-		},
-		{
-			Name: "outline for <actor>", Path: "features/triage/b.feature", Line: 6, Area: "triage", Layer: behaviourtest.LayerTracker,
+			Name: "outline for <actor>", Path: "features/jira/b.feature", Line: 6, Area: "jira", Layer: behaviourtest.LayerTracker,
 			Gates:    []string{"@playback"},
 			Statuses: []Status{StatusTested, StatusNoDriver, StatusNoDriver},
+		},
+		{
+			Name: "Jira-only scenario", Path: "features/triggers/jira.feature", Line: 5, Area: "triggers", Layer: behaviourtest.LayerTracker,
+			Statuses: []Status{StatusNotApplicable, StatusNotApplicable, StatusTested},
 		},
 	}
 	assert.Equal(t, want, got)
@@ -107,14 +107,14 @@ func TestRender_FixtureDirectory(t *testing.T) {
 		"| ✅ Tested in CI |",
 		"- **GitHub** (forge layer, driver state: real)\n  - Drivers: SCM: [`pkg/drivers/github`](https://github.com/fullsend-ai/fullsend/tree/main/pkg/drivers/github) (real)\n  - CI job: ci | job\n",
 		"- **GitLab Issues** (work-item tracker layer, driver state: none)\n  - Drivers: None\n  - CI job: None\n",
-		"| Capability area | GitHub | GitLab | Forgejo |\n| --- | --- | --- | --- |\n| code | 3 ✅ | 2 🟡 · 1 ⏭ | 3 ❌ |\n",
-		"| dispatch | 1 — | 1 — | 1 ✅ |\n| triage | 1 ✅ | 1 ❌ | 1 ❌ |\n",
-		"## Forge layer scenarios\n\n### code\n\n| Scenario | GitHub | GitLab | Forgejo | Gate |\n",
-		"| [untagged scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L3) | ✅ | 🟡 | ❌ |  |\n",
-		"| [scenario skipped on GitLab](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L7) | ✅ | ⏭ | ❌ |  |\n",
-		"| [scenario gated on capability x](https://github.com/fullsend-ai/fullsend/blob/main/features/code/a.feature#L11) | ✅ | 🟡 | ❌ | `x` |\n",
-		"| [Jira-only scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/dispatch/jira.feature#L5) | — | — | ✅ |  |\n",
-		"| [outline for &lt;actor&gt;](https://github.com/fullsend-ai/fullsend/blob/main/features/triage/b.feature#L6) | ✅ | ❌ | ❌ | `playback` |\n",
+		"| Capability area | GitHub | GitLab | Forgejo |\n| --- | --- | --- | --- |\n| pipeline | 3 ✅ | 2 🟡 · 1 ⏭ | 3 ❌ |\n",
+		"| jira | 1 ✅ | 1 ❌ | 1 ❌ |\n| triggers | 1 — | 1 — | 1 ✅ |\n",
+		"## Forge layer scenarios\n\n### pipeline\n\n| Scenario | GitHub | GitLab | Forgejo | Gate |\n",
+		"| [untagged scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/pipeline/a.feature#L3) | ✅ | 🟡 | ❌ |  |\n",
+		"| [scenario skipped on GitLab](https://github.com/fullsend-ai/fullsend/blob/main/features/pipeline/a.feature#L7) | ✅ | ⏭ | ❌ |  |\n",
+		"| [scenario gated on capability x](https://github.com/fullsend-ai/fullsend/blob/main/features/pipeline/a.feature#L11) | ✅ | 🟡 | ❌ | `x` |\n",
+		"| [Jira-only scenario](https://github.com/fullsend-ai/fullsend/blob/main/features/triggers/jira.feature#L5) | — | — | ✅ |  |\n",
+		"| [outline for &lt;actor&gt;](https://github.com/fullsend-ai/fullsend/blob/main/features/jira/b.feature#L6) | ✅ | ❌ | ❌ | `playback` |\n",
 		"## How this page is built\n",
 	} {
 		assert.Contains(t, page, want)
@@ -124,13 +124,13 @@ func TestRender_FixtureDirectory(t *testing.T) {
 	tracker := strings.Index(page, "## Work-item tracker layer scenarios")
 	built := strings.Index(page, "## How this page is built")
 	assert.True(t, forge < tracker && tracker < built, "section order")
-	assert.Less(t, strings.Index(page, "jira.feature#L5"), strings.Index(page, "b.feature#L6"))
+	assert.Less(t, strings.Index(page, "b.feature#L6"), strings.Index(page, "jira.feature#L5"))
 }
 
 func TestRender_EmptyLayer(t *testing.T) {
 	t.Parallel()
 
-	fsys := fstest.MapFS{"f/code/a.feature": {Data: []byte("Feature: a\n  Scenario: s\n    Given x\n")}}
+	fsys := fstest.MapFS{"f/pipeline/a.feature": {Data: []byte("Feature: a\n  Scenario: s\n    Given x\n")}}
 	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
 	page := string(Render(m))
@@ -152,7 +152,7 @@ func TestBuild_LayerOverrideAndSkipValues(t *testing.T) {
 	fsys := fstest.MapFS{
 		// An explicit layer tag overrides the directory default. @skip:jira
 		// skips one platform; @skip:per-repo skips every platform.
-		"f/code/a.feature": {Data: []byte("@layer:tracker @layer:tracker\nFeature: a\n  @skip:jira\n  Scenario: s\n    Given x\n  @skip:per-repo\n  Scenario: t\n    Given x\n")},
+		"f/pipeline/a.feature": {Data: []byte("@layer:tracker @layer:tracker\nFeature: a\n  @skip:jira\n  Scenario: s\n    Given x\n  @skip:per-repo\n  Scenario: t\n    Given x\n")},
 	}
 	m, err := Build(fsys, "f", fixturePlatforms(), nil)
 	require.NoError(t, err)
@@ -183,72 +183,72 @@ func TestBuild_FailsClosed(t *testing.T) {
 		},
 		{
 			name:    "mixed directory without a layer tag",
-			files:   fstest.MapFS{"f/dispatch/a.feature": feature("Feature: a\n  Scenario: s\n    Given x\n")},
-			wantErr: "f/dispatch/a.feature: its directory mixes layers, so the feature needs a feature-level @layer:forge or @layer:tracker tag",
+			files:   fstest.MapFS{"f/triggers/a.feature": feature("Feature: a\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/triggers/a.feature: its directory mixes layers, so the feature needs a feature-level @layer:forge or @layer:tracker tag",
 		},
 		{
 			name:    "unknown layer",
-			files:   fstest.MapFS{"f/dispatch/a.feature": feature("@layer:ci\nFeature: a\n  Scenario: s\n    Given x\n")},
+			files:   fstest.MapFS{"f/triggers/a.feature": feature("@layer:ci\nFeature: a\n  Scenario: s\n    Given x\n")},
 			wantErr: "unknown layer tag @layer:ci",
 		},
 		{
 			name:    "conflicting layers",
-			files:   fstest.MapFS{"f/dispatch/a.feature": feature("@layer:forge @layer:tracker\nFeature: a\n  Scenario: s\n    Given x\n")},
+			files:   fstest.MapFS{"f/triggers/a.feature": feature("@layer:forge @layer:tracker\nFeature: a\n  Scenario: s\n    Given x\n")},
 			wantErr: "conflicting layer tags @layer:forge and @layer:tracker",
 		},
 		{
 			name:    "scenario-level layer",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @layer:tracker\n  Scenario: s\n    Given x\n")},
-			wantErr: "f/code/a.feature:3: @layer:tracker must be a feature-level tag",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  @layer:tracker\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/pipeline/a.feature:3: @layer:tracker must be a feature-level tag",
 		},
 		{
 			name:    "only names a platform outside the layer",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @only:jira\n  Scenario: s\n    Given x\n")},
-			wantErr: "f/code/a.feature:3: @only:jira names no platform of this scenario's layer",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  @only:jira\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/pipeline/a.feature:3: @only:jira names no platform of this scenario's layer",
 		},
 		{
 			name:    "capability name with markup",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @requires:capability:x`<b>\n  Scenario: s\n    Given x\n")},
-			wantErr: "f/code/a.feature:3: malformed tag @requires:capability:x`<b>",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  @requires:capability:x`<b>\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/pipeline/a.feature:3: malformed tag @requires:capability:x`<b>",
 		},
 		{
 			name:    "rule-level layer",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @layer:tracker\n  Rule: r\n    Scenario: s\n      Given x\n")},
-			wantErr: "f/code/a.feature:3: @layer:tracker must be a feature-level tag",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  @layer:tracker\n  Rule: r\n    Scenario: s\n      Given x\n")},
+			wantErr: "f/pipeline/a.feature:3: @layer:tracker must be a feature-level tag",
 		},
 		{
 			name:    "skip names no platform",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  @skip:gitab\n  Scenario: s\n    Given x\n")},
-			wantErr: "f/code/a.feature:3: @skip:gitab names no platform and no install mode",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  @skip:gitab\n  Scenario: s\n    Given x\n")},
+			wantErr: "f/pipeline/a.feature:3: @skip:gitab names no platform and no install mode",
 		},
 		{
 			name:    "tags on an Examples block",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  Scenario Outline: s <x>\n    Given <x>\n    @skip:gitlab\n    Examples:\n      | x |\n      | 1 |\n")},
-			wantErr: "f/code/a.feature:5: tags on an Examples block are not supported",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  Scenario Outline: s <x>\n    Given <x>\n    @skip:gitlab\n    Examples:\n      | x |\n      | 1 |\n")},
+			wantErr: "f/pipeline/a.feature:5: tags on an Examples block are not supported",
 		},
 		{
 			name:    "capability tag without a name",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  Rule: r\n    @requires:capability:\n    Scenario: s\n      Given x\n")},
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  Rule: r\n    @requires:capability:\n    Scenario: s\n      Given x\n")},
 			wantErr: "malformed tag @requires:capability:",
 		},
 		{
 			name:    "rule scenario with a layer tag",
-			files:   fstest.MapFS{"f/code/a.feature": feature("Feature: a\n  Rule: r\n    @layer:forge\n    Scenario: s\n      Given x\n")},
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("Feature: a\n  Rule: r\n    @layer:forge\n    Scenario: s\n      Given x\n")},
 			wantErr: "must be a feature-level tag",
 		},
 		{
 			name:    "unparseable feature",
-			files:   fstest.MapFS{"f/code/a.feature": feature("not gherkin\n")},
-			wantErr: "parsing f/code/a.feature",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("not gherkin\n")},
+			wantErr: "parsing f/pipeline/a.feature",
 		},
 		{
 			name:    "feature file without a Feature",
-			files:   fstest.MapFS{"f/code/a.feature": feature("# only a comment\n")},
-			wantErr: "f/code/a.feature: no Feature",
+			files:   fstest.MapFS{"f/pipeline/a.feature": feature("# only a comment\n")},
+			wantErr: "f/pipeline/a.feature: no Feature",
 		},
 		{
 			name:    "no feature files",
-			files:   fstest.MapFS{"f/code/readme.md": feature("x")},
+			files:   fstest.MapFS{"f/pipeline/readme.md": feature("x")},
 			wantErr: "no feature files under f",
 		},
 		{
@@ -305,6 +305,6 @@ func TestFeatureURL_EscapesSegments(t *testing.T) {
 	t.Parallel()
 
 	assert.Equal(t,
-		"https://github.com/fullsend-ai/fullsend/blob/main/f/code/a%20%28b%29%3C%3E.feature#L3",
-		featureURL("f/code/a (b)<>.feature", 3))
+		"https://github.com/fullsend-ai/fullsend/blob/main/f/pipeline/a%20%28b%29%3C%3E.feature#L3",
+		featureURL("f/pipeline/a (b)<>.feature", 3))
 }

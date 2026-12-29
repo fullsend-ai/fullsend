@@ -166,7 +166,7 @@ func TestBotRoleLookupFeature_RowsMatchSteps(t *testing.T) {
 	defaultAppSet(t)
 	useSuiteLogin(t, testSuiteBotLogin, nil)
 
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "bot-role-lookup.feature"))
+	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "mint", "bot-role-lookup.feature"))
 	require.NoError(t, err)
 	defer f.Close()
 

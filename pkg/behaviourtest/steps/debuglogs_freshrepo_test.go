@@ -35,7 +35,7 @@ func freshRepoWorld(fake *forge.FakeClient) *world.World {
 		Org: freshOrg, RepoName: freshRepo, LeasedRepoName: freshRepo, LeasedRepoOrg: freshOrg,
 		RepoFreshlyInstalled: true,
 		ScenarioName:         "OWNERS approver is not authorized when not opted in",
-		ScenarioURI:          "features/dispatch/owners-auth.feature",
+		ScenarioURI:          "features/authorization/owners-auth.feature",
 		CI:                   &githubactions.Driver{Client: fake},
 		Logf:                 func(string, ...any) {},
 	}
@@ -77,7 +77,7 @@ func TestCollectFailureLogs_FreshRepoNoRunIsInfrastructure(t *testing.T) {
 	require.NoError(t, err)
 	reportPath := filepath.Join(t.TempDir(), "failure-class.json")
 	require.NoError(t, os.WriteFile(reportPath, data, 0o600))
-	fsys := fstest.MapFS{"features/dispatch/owners-auth.feature": {Data: []byte(`Feature: OWNERS
+	fsys := fstest.MapFS{"features/authorization/owners-auth.feature": {Data: []byte(`Feature: OWNERS
 
   Scenario: OWNERS approver is authorized when opted in
     Given the enrolled test repository
@@ -88,7 +88,7 @@ func TestCollectFailureLogs_FreshRepoNoRunIsInfrastructure(t *testing.T) {
 	sel, err := retryselect.Select(fsys, []string{"features"}, reportPath)
 	require.NoError(t, err)
 	assert.True(t, sel.Targeted)
-	assert.Equal(t, []string{"features/dispatch/owners-auth.feature:6"}, sel.Paths)
+	assert.Equal(t, []string{"features/authorization/owners-auth.feature:6"}, sel.Paths)
 }
 
 // TestCollectFailureLogs_FreshRepoNoRunMarkIsNarrow covers the cases

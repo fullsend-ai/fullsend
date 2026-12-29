@@ -476,9 +476,9 @@ The test confirms the default-branch workflow contract, creates a smoke issue, w
 successful run, requires the OpenAI credential setup in its logs, and closes its issue.
 It leaves the installed configuration in place and prints the workflow URL as evidence.
 A skipped test is not live validation. No live success is asserted by the ordinary unit
-suite. The capability-gated `features/runtime/pi-openai.feature` and
-`features/runtime/codex-openai.feature` additionally exercise tools and metrics on OpenAI;
-`features/runtime/pi.feature` exercises Vertex.
+suite. The capability-gated `features/runtimes/pi-openai.feature` and
+`features/runtimes/codex-openai.feature` additionally exercise tools and metrics on OpenAI;
+`features/runtimes/pi.feature` exercises Vertex.
 
 ## 5. Pick a GPT model for an agent
 

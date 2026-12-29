@@ -17,7 +17,7 @@ import (
 
 // Acceptance tests for AISDLC-654: declare the
 // runner-secret-overlay-guard behaviour capability so the gated refused
-// scenario in e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature
+// scenario in e2e/behaviour/features/runner-secrets/runner-secret-overlay-guard.feature
 // runs in the default behaviour suite (make behaviour-test) instead of
 // being skipped, and the Makefile's capability comment stops naming the
 // issue as pending work.
@@ -29,7 +29,7 @@ import (
 
 const (
 	runnerSecretOverlayGuardCapability = "runner-secret-overlay-guard"
-	runnerSecretOverlayGuardFeatureRel = "e2e/behaviour/features/dispatch/runner-secret-overlay-guard.feature"
+	runnerSecretOverlayGuardFeatureRel = "e2e/behaviour/features/runner-secrets/runner-secret-overlay-guard.feature"
 )
 
 // repoRoot is the repository root as seen from this package's test

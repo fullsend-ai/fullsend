@@ -115,7 +115,7 @@ func mintStatusClass(t *testing.T, err error) string {
 }
 
 func TestMintStatusFeature_StepsMatchPatterns(t *testing.T) {
-	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "platform", "mint-status.feature"))
+	f, err := os.Open(filepath.Join("..", "..", "..", "e2e", "behaviour", "features", "mint", "mint-status.feature"))
 	require.NoError(t, err)
 	defer f.Close()
 

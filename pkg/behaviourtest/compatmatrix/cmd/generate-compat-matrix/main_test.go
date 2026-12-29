@@ -35,7 +35,7 @@ func TestRun_DefaultOutputUnderRoot(t *testing.T) {
 	// A root with one feature file, a Makefile and the docs directory: the page goes
 	// to <root>/docs/reference/platform-compatibility.md.
 	root := t.TempDir()
-	features := filepath.Join(root, filepath.FromSlash(compatmatrix.FeaturesDir), "code")
+	features := filepath.Join(root, filepath.FromSlash(compatmatrix.FeaturesDir), "pipeline")
 	require.NoError(t, os.MkdirAll(features, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(features, "a.feature"), []byte("Feature: a\n  Scenario: s\n    Given x\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "docs", "reference"), 0o755))

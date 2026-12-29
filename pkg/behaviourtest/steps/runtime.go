@@ -28,7 +28,7 @@ const suiteInstallRuntime = "dummy"
 // for granted: the repo's `runtime:` selects the backend (core, runs under
 // the dummy runtime on every suite run), and a real runtime can be
 // exercised end to end on the same leased repo by flipping that key for
-// one scenario (pi today — see features/runtime/pi.feature).
+// one scenario (pi today — see features/runtimes/pi.feature).
 func registerRuntimeSteps(sc *godog.ScenarioContext) {
 	sc.Step(`^the repository runtime is "([^"]+)"$`, func(ctx context.Context, name string) (context.Context, error) {
 		return ctx, givenRepositoryRuntime(world.FromContext(ctx), name)
