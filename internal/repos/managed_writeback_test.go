@@ -12,6 +12,7 @@ import (
 const managedRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const managedOriginal = `version: 1
 github:
+  inference: {auth: vertex-wif}
   repos:
     - name: acme/api
       fullsend_ref: ` + managedRevision + "\n"
@@ -24,7 +25,7 @@ const managedTracker = `      config:
 `
 
 func TestManagedManifestReconcile(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	generated := strings.Replace(managedOriginal, "github:", "github:\n  fullsend_ref: "+managedRevision, 1) + managedTracker
 	current := strings.Replace(managedOriginal, "github:", "github:\n  # keep this\n  app_set: none", 1)
 	plan, err := target.Reconcile([]byte(managedOriginal), []byte(generated), []byte(current))
@@ -53,7 +54,7 @@ func TestManagedManifestReconcile(t *testing.T) {
 }
 
 func TestManagedManifestReconcileKeepsLatestSpelling(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	latest := strings.Replace(managedOriginal, "acme/api", "Acme/API # reviewed", 1)
 	plan, err := target.Reconcile([]byte(managedOriginal), []byte(managedOriginal+managedTracker), []byte(latest))
 	require.NoError(t, err)
@@ -63,7 +64,7 @@ func TestManagedManifestReconcileKeepsLatestSpelling(t *testing.T) {
 }
 
 func TestManagedManifestReconcileRejectsSharedTraceContext(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	generated := managedOriginal + "      config:\n" + nestedYAML(traceBlock(traceInstallA, newTraceKey(1)), 8)
 	require.NoError(t, target.ValidateManifest([]byte(generated)))
 
@@ -81,7 +82,7 @@ func TestManagedManifestReconcileRejectsSharedTraceContext(t *testing.T) {
 }
 
 func TestManagedManifestReconcilePreservesConcurrentChanges(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	old := managedOriginal
 	generated := old + managedTracker
 	other := strings.Replace(generated, "fullsend-ai/agents", "acme/other", 1)
@@ -112,16 +113,34 @@ github:`, 1)
 	}
 }
 
+func TestManagedManifestReconcileRejectsMergeKey(t *testing.T) {
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
+	// The manifest is valid, but inserting a config next to a merge key
+	// could shadow inherited values. The editor must refuse the proposal.
+	latest := []byte(managedOriginal + "      <<: {config: {runtime: pi}}\n")
+	require.NoError(t, target.ValidateManifest(latest))
+	plan, err := target.Reconcile([]byte(managedOriginal), []byte(managedOriginal+managedTracker), latest)
+	require.ErrorContains(t, err, "cannot reconcile")
+	require.Empty(t, plan)
+}
+
+func TestManagedManifestReviewValueEscapesBackticks(t *testing.T) {
+	require.Equal(t, "`\"before\\u0060after\"`", reviewValue("before`after"))
+}
+
 func TestManagedManifestValidation(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	require.NoError(t, target.ValidateManifest([]byte(managedOriginal)))
+	inherited := strings.Replace(managedOriginal, "github:", "defaults:\n  vendor: true\ngithub:", 1)
 	for _, data := range []string{
+		managedOriginal + "      vendor: true\n",
+		inherited,
 		managedOriginal + "---\nsecret: never-log-this\n",
 		managedOriginal + "    - name: acme/second\n",
 		managedOriginal + "      config_base:\n        source: https://example.invalid/preset\n",
 		strings.Replace(managedOriginal, "github:", "github:\n  url: https://example.invalid", 1),
 		strings.Replace(managedOriginal, "github:", "github:\n  fullsend_repo: acme/other", 1),
-		strings.Replace(managedOriginal, "github:", "github:\n  inference:\n    auth: never-log-this", 1),
+		strings.Replace(managedOriginal, "vertex-wif", "never-log-this", 1),
 		strings.Replace(managedOriginal, managedRevision, "main", 1),
 		strings.Repeat("x", (1<<20)+1),
 	} {
@@ -129,10 +148,69 @@ func TestManagedManifestValidation(t *testing.T) {
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "never-log-this")
 	}
+	require.NoError(t, target.ValidateManifest([]byte(inherited+"      vendor: false\n")))
+}
+
+func TestManagedManifestPreflight(t *testing.T) {
+	target := ManagedTarget{Owner: "Acme", Repo: "API", Revision: managedRevision}
+	noAuth := strings.Replace(managedOriginal, "  inference: {auth: vertex-wif}\n", "", 1)
+	gateway := noAuth + "      config:\n        inference:\n          gateway:\n            url: https://gateway.example.org\n"
+	for _, tc := range []struct {
+		name, manifest string
+		valid          bool
+	}{
+		{"missing auth", noAuth, false},
+		{"incomplete gateway", gateway, false},
+		{"complete gateway", gateway + "            audience: fullsend-gateway\n", true},
+		{"inherited auth", "defaults:\n  inference: {auth: vertex-wif}\n" + noAuth, true},
+		{"repository auth", noAuth + "      inference: {auth: openai-api-key}\n", true},
+		{"upstream casing", managedOriginal + "      fullsend_repo: Fullsend-AI/Fullsend\n", true},
+		{"another upstream", managedOriginal + "      fullsend_repo: another/fullsend\n", false},
+		{"pin casing", strings.Replace(managedOriginal, managedRevision, strings.ToUpper(managedRevision), 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := target.ValidateManifest([]byte(tc.manifest))
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestManagedManifestResolvesConfigBase(t *testing.T) {
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
+	const disabled = "      config_base: {source: none}\n"
+	preset := strings.Replace(managedOriginal, "github:", "defaults:\n  config_base: {source: https://example.org/base.yaml}\ngithub:", 1)
+	require.Error(t, target.ValidateManifest([]byte(preset)))
+	require.NoError(t, target.ValidateManifest([]byte(managedOriginal+disabled)))
+	require.NoError(t, target.ValidateManifest([]byte(preset+disabled)))
+}
+
+func TestManagedManifestBindsGitHubServer(t *testing.T) {
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
+	const enterprise = "https://github.example.org"
+	withServer := func(url string) []byte {
+		return []byte(strings.Replace(managedOriginal, "github:", "github:\n  url: "+url, 1))
+	}
+	require.NoError(t, target.ValidateManifest(withServer(DefaultGitHubURL+"/")))
+	require.NoError(t, target.ValidateManifest(withServer("https://GitHub.com")))
+	require.Error(t, target.ValidateManifest(withServer(DefaultGitHubURL+":8443")))
+	require.Error(t, target.ValidateManifest(withServer(DefaultGitHubURL+"/extra")))
+	require.Error(t, target.ValidateManifest(withServer(enterprise)))
+	target.ServerURL = enterprise + "/"
+	require.NoError(t, target.ValidateManifest(withServer(enterprise)))
+	require.Error(t, target.ValidateManifest([]byte(managedOriginal)))
+	require.Error(t, target.ValidateManifest(withServer(DefaultGitHubURL)))
+	require.Error(t, target.ValidateManifest(withServer(enterprise+".other.org")))
+	target.ServerURL = "https://GitHub.example.org:8443/"
+	require.NoError(t, target.ValidateManifest(withServer(enterprise+":8443")))
+	require.Error(t, target.ValidateManifest(withServer(enterprise)))
 }
 
 func TestManagedManifestOldAndNewValues(t *testing.T) {
-	target := ManagedTarget{"acme", "api", managedRevision}
+	target := ManagedTarget{Owner: "acme", Repo: "api", Revision: managedRevision}
 	// The explicit repo pin remains in effect while the platform default changes.
 	withRef := func(ref string) []byte {
 		return []byte(strings.Replace(managedOriginal, "github:", "github:\n  fullsend_ref: "+ref, 1))
@@ -160,4 +238,24 @@ func TestManagedManifestSaveRecovery(t *testing.T) {
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestManagedManifestSaveRecoveryAlwaysPrivate(t *testing.T) {
+	for _, name := range []string{"new file", "replace readable file"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "repos.yaml")
+			if name == "replace readable file" {
+				require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+				require.NoError(t, os.Chmod(path, 0o644))
+			}
+			w := ManifestWriteback{Content: []byte(managedOriginal)}
+			require.NoError(t, w.SaveRecovery(path))
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, w.Content, got)
+		})
+	}
 }

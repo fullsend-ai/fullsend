@@ -44,7 +44,7 @@ type InstallerClient func(context.Context, mintclient.MintRequest) (forge.Client
 func (a ManagedApply) Run(ctx context.Context, mint InstallerClient) (result ManagedApplyResult, err error) {
 	t := a.Target
 	if mint == nil || a.RepositoryID <= 0 || a.DefaultBranch == "" || !validApplyCommit(t.Revision) ||
-		upstreamRefOverride != t.Revision || t.Repo == "" || t.Owner == "" || strings.ContainsAny(t.Owner+t.Repo, "/*") {
+		upstreamRefOverride != t.Revision || t.Repo == "" || t.Owner == "" || strings.ContainsAny(t.Owner+t.Repo, "/*?[") {
 		return result, errors.New("expected the reviewed repository and verified apply build")
 	}
 	if err := t.ValidateManifest(a.Reviewed); err != nil {
@@ -229,8 +229,9 @@ func (a ManagedApply) findOpenWriteback(ctx context.Context, fc forge.Client, pr
 		if pr.Head != prefix && !strings.HasPrefix(pr.Head, prefix+"-") {
 			continue
 		}
-		if pr.HeadRepo != "" && !strings.EqualFold(pr.HeadRepo, origin) {
-			continue // A fork can choose the same branch name.
+		// A fork can choose the same branch name. A deleted fork has no HeadRepo.
+		if !strings.EqualFold(pr.HeadRepo, origin) {
+			continue
 		}
 		conflict := errors.New("cannot verify the existing write-back PR")
 		info, err := fc.GetPullRequestInfo(ctx, t.Owner, t.Repo, pr.Number)

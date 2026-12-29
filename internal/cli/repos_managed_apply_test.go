@@ -328,6 +328,42 @@ func TestManagedApplyStopsBeforeInstall(t *testing.T) {
 	}
 }
 
+func TestManagedApplyRejectsUnsupportedTargetsBeforeMint(t *testing.T) {
+	for _, tc := range []struct{ name, repo, extra string }{
+		{"question mark", "ap?", ""},
+		{"character class", "ap[i]", ""},
+		{"wildcard", "ap*", ""},
+		{"vendored install", "api", "      vendor: true\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := setupApply(t)
+			a.Target.Repo = tc.repo
+			a.Reviewed = []byte(strings.Replace(string(a.Reviewed), "acme/api", "acme/"+tc.repo, 1) + tc.extra)
+			result, err := a.Run(t.Context(), func(context.Context, mintclient.MintRequest) (forge.Client, error) {
+				t.Fatal("unsupported target reached the mint")
+				return nil, nil
+			})
+			require.Error(t, err)
+			require.Empty(t, result)
+		})
+	}
+}
+
+func TestManagedApplyRequiresAuthBeforeMint(t *testing.T) {
+	a, _, _ := setupApply(t)
+	withoutAuth := strings.Replace(string(a.Reviewed), "defaults:\n  inference:\n    auth: openai-api-key\n", "", 1)
+	require.NotEqual(t, string(a.Reviewed), withoutAuth)
+	for _, extra := range []string{"", "      config:\n        inference:\n          gateway:\n            url: https://gateway.example.org\n"} {
+		a.Reviewed = []byte(withoutAuth + extra)
+		result, err := a.Run(t.Context(), func(context.Context, mintclient.MintRequest) (forge.Client, error) {
+			t.Fatal("missing inference authentication reached the mint")
+			return nil, nil
+		})
+		require.Error(t, err)
+		require.Empty(t, result)
+	}
+}
+
 func TestManagedApplyRechecksHeadAfterRead(t *testing.T) {
 	a, f, mint := setupApply(t)
 	// GitHub returns the requested immutable blob even if a newer push
@@ -460,6 +496,8 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 		repo: {
 			{Number: 20, Head: "unrelated", HeadRepo: repo, Base: "main"},
 			{Number: 21, Head: second.Branch, HeadRepo: "fork/api", Base: "main"},
+			// GitHub returns a null head repository after the fork is deleted.
+			{Number: 23, Head: second.Branch, HeadRepo: "", Base: "main"},
 			{Number: 22, Head: second.Branch, HeadRepo: repo, Base: "main"},
 		},
 	}
@@ -467,7 +505,10 @@ func TestManagedApplyRetryWriteback(t *testing.T) {
 		Number: 22, HeadRepo: repo, BaseRepo: repo, HeadRef: second.Branch, BaseRef: "main",
 		HeadSHA: "dddddddddddddddddddddddddddddddddddddddd", BaseSHA: applyNewer, ChangedFiles: 1, HTMLURL: url,
 	}
-	f.PullRequestInfos = map[string]forge.PullRequestInfo{key: info}
+	f.PullRequestInfos = map[string]forge.PullRequestInfo{
+		repo + "/23": {Number: 23, IsFork: true},
+		key:          info,
+	}
 	f.PullRequestHeadSHA = info.HeadSHA
 	f.PRFiles = map[string][]string{key: {"repos.yaml"}}
 	f.FileContentsRef[repo+"/repos.yaml@"+info.HeadSHA] = second.Files[0].Content

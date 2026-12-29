@@ -16,6 +16,8 @@ import (
 // revision verified by the managed push preflight (ADRs 0184 and 0185).
 type ManagedTarget struct {
 	Owner, Repo, Revision string
+	// ServerURL is the trusted Actions server URL. An empty value means GitHub.com.
+	ServerURL string
 }
 
 // ValidateManifest checks the exact input again at the install boundary.
@@ -36,14 +38,18 @@ func (t ManagedTarget) parse(data []byte) (*Manifest, error) {
 	if count, err := yamlDocumentCount(data); err != nil || count != 1 {
 		return nil, invalid
 	}
-	gh := m.GitHub
-	entry := gh.Repos[0]
-	if !strings.EqualFold(entry.Name, t.Owner+"/"+t.Repo) || (gh.URL != "" && strings.TrimSuffix(gh.URL, "/") != DefaultGitHubURL) ||
-		m.Defaults.ConfigBase.Source != "" || entry.ConfigBase.Source != "" || m.Validate() != nil {
+	server := firstNonEmpty(t.ServerURL, DefaultGitHubURL)
+	manifestServer := firstNonEmpty(m.GitHub.URL, DefaultGitHubURL)
+	if m.Validate() != nil || !strings.EqualFold(strings.TrimSuffix(manifestServer, "/"), strings.TrimSuffix(server, "/")) {
 		return nil, invalid
 	}
+	// Resolve the exact repository and its effective overrides. A source of
+	// "none" disables a preset. Managed apply has no release bundle to vendor.
 	cfg, ok := m.ResolveConfig(t.Owner, t.Repo)
-	if !ok || cfg.Config != "" || cfg.FullsendRepo != config.DefaultUpstreamRepo || cfg.FullsendRef != t.Revision {
+	if !ok || cfg.Forge != ForgeGitHub || cfg.Config != "" || cfg.Vendor || cfg.RequireInferenceAuth() != nil {
+		return nil, invalid
+	}
+	if !strings.EqualFold(cfg.FullsendRepo, config.DefaultUpstreamRepo) || cfg.FullsendRef != t.Revision {
 		return nil, invalid
 	}
 	return &m, nil
@@ -62,7 +68,7 @@ func (w ManifestWriteback) SaveRecovery(path string) error {
 	if len(w.Content) == 0 {
 		return errors.New("cannot replace a recovery manifest with an empty write-back")
 	}
-	return writeManifestAtomic(path, w.Content)
+	return replaceManifestAtomic(path, w.Content, 0o600)
 }
 
 // Reconcile replays install's generated values on the latest default branch.
