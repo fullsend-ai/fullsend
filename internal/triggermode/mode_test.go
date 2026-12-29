@@ -92,13 +92,25 @@ func TestDecideAutomaticModes(t *testing.T) {
 }
 
 func TestDecideCustomAgentCommand(t *testing.T) {
-	ev := commentEvent("lint", "/fs-lint", "alice", normevent.ActorHuman)
-	d := Decide("lint", Modes{Manual: false, Human: true, Bot: true}, ev)
-	assert.False(t, d.Allow)
-
-	other := commentEvent("lint", "/fs-review", "alice", normevent.ActorHuman)
-	d = Decide("lint", Modes{Manual: false, Human: true, Bot: true}, other)
-	assert.True(t, d.Allow, "another agent's command is not a manual request for lint")
+	for _, tc := range []struct {
+		agent, command string
+		manual         bool
+	}{
+		{"Lint", "/fs-Lint", true},
+		{"Lint", "/fs-lint", true},
+		{"lint", "/fs-LINT", true},
+		{"Lint", "/fs-review", false},
+		{"Lint", "/FS-Lint", false},
+		{"Review", "/fs-review", true},
+		{"Review", "/fs-Review", false},
+	} {
+		t.Run(tc.agent+tc.command, func(t *testing.T) {
+			ev := commentEvent(tc.agent, tc.command, "alice", normevent.ActorHuman)
+			assert.Equal(t, tc.manual, Decide(tc.agent, Modes{Manual: true}, ev).Allow)
+			assert.Equal(t, !tc.manual, Decide(tc.agent, Modes{Human: true}, ev).Allow)
+			assert.Equal(t, tc.command, ev.Transition.Comment.Command)
+		})
+	}
 }
 
 func TestRunCommandEmptyName(t *testing.T) {

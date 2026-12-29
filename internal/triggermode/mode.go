@@ -64,7 +64,7 @@ func Decide(agent string, modes Modes, event *normevent.Event) Decision {
 	if isStopCommand(agent, command) {
 		return Decision{Allow: true, Reason: "stop command is outside trigger modes"}
 	}
-	if command != "" && command == runCommand(agent) {
+	if isRunCommand(agent, command) {
 		if modes.Manual {
 			return Decision{Allow: true, Reason: "manual trigger mode allows the command"}
 		}
@@ -92,19 +92,18 @@ func Decide(agent string, modes Modes, event *normevent.Event) Decision {
 	return Decision{Allow: true, Reason: "bot trigger mode allows the event"}
 }
 
-// runCommand is the slash command that asks this agent to run.
-// Built-in names use their existing commands. Any other agent uses /fs-<name>.
-func runCommand(agent string) string {
-	switch strings.ToLower(agent) {
-	case "triage", "code", "review", "fix", "retro", "prioritize":
-		return "/fs-" + strings.ToLower(agent)
-	default:
-		name := strings.ToLower(strings.TrimSpace(agent))
-		if name == "" {
-			return ""
-		}
-		return "/fs-" + name
+// Built-in commands match the Bash router exactly. Custom agent names match
+// case-insensitively, like config.AgentSettingsFor, without changing CEL input.
+func isRunCommand(agent, command string) bool {
+	target, ok := strings.CutPrefix(command, "/fs-")
+	name := strings.TrimSpace(agent)
+	if !ok || name == "" {
+		return false
 	}
+	if config.IsBuiltinAgentName(name) {
+		return target == strings.ToLower(name)
+	}
+	return strings.EqualFold(target, name)
 }
 
 func isStopCommand(agent, command string) bool {

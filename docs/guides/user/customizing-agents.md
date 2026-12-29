@@ -595,7 +595,9 @@ existing routers.
 A new comment whose command asks that agent to run counts only as `manual`. With
 `manual: false`, `/fs-review` does not start review even when `human: true`.
 The same rule applies to `/fs-triage`, `/fs-code`, `/fs-fix`, `/fs-retro`,
-`/fs-prioritize`, and, for a custom agent, `/fs-<name>`. `/fs-fix-stop` stays
+`/fs-prioritize`, and, for a custom agent, `/fs-<name>`. The mode check matches
+custom agent names case-insensitively, so both `/fs-Lint` and `/fs-lint` count
+as manual for `Lint`. CEL still sees the original command. `/fs-fix-stop` stays
 available when manual runs are off. A direct `fullsend run`, and a scheduled
 evaluation that has no event, stay outside these switches, so a command-only
 review can still run from a scheduled evaluation with no event.
