@@ -432,12 +432,20 @@ func plannedGCPSecrets(components []ComponentStatus, cfg ConvergeConfig) gcpSecr
 }
 
 // liveGCPSecrets returns the GCP secrets that exist on the repository now.
-func liveGCPSecrets(ctx context.Context, client forge.Client, owner, repo string) (gcpSecretSet, error) {
+// With inherit, a shared organization secret counts when the repository
+// secret is absent: Actions delivers it to the workflows either way.
+func liveGCPSecrets(ctx context.Context, client forge.Client, owner, repo string, inherit bool) (gcpSecretSet, error) {
 	set := gcpSecretSet{}
 	for _, name := range openAIWIFGCPSecrets {
 		exists, err := client.RepoSecretExists(ctx, owner, repo, name)
 		if err != nil {
 			return nil, fmt.Errorf("checking secret %s: %w", name, err)
+		}
+		if !exists && inherit {
+			exists, err = client.InheritedRepoSecretExists(ctx, owner, repo, name)
+			if err != nil {
+				return nil, fmt.Errorf("checking %s shared with %s/%s: %w", name, owner, repo, err)
+			}
 		}
 		if exists {
 			set[name] = true
@@ -883,8 +891,8 @@ func checkEstablishedOpenAIWIFContract(ctx context.Context, resolved ResolvedCon
 
 // probeOpenAIWIFWorkflows checks the live callers and their actual targets,
 // rather than a manifest pin that may not yet be on the default branch.
-func probeOpenAIWIFWorkflows(ctx context.Context, client forge.Client, owner, repo string, fc ForgeConfig) (ComponentStatus, error) {
-	gcp, err := liveGCPSecrets(ctx, client, owner, repo)
+func probeOpenAIWIFWorkflows(ctx context.Context, client forge.Client, owner, repo string, fc ForgeConfig, inheritGCP bool) (ComponentStatus, error) {
+	gcp, err := liveGCPSecrets(ctx, client, owner, repo, inheritGCP)
 	if err != nil {
 		return ComponentStatus{}, err
 	}

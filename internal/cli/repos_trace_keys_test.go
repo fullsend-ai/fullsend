@@ -657,7 +657,12 @@ func TestRunReposInstall_ScopeOrIdentityFailureLeavesManifestUnchanged(t *testin
 				fc.TokenScopes = []string{"repo"}
 			}},
 		{name: "sign-off without a user identity", manifest: strings.Replace(githubUnmanagedManifestYAML, "github:\n", "github:\n  signoff: true\n", 1),
-			want: "signoff requires a GitHub user identity"},
+			want: "signoff requires a GitHub user identity",
+			// A user token: only App installation tokens skip the trailer.
+			setup: func(fc *forge.FakeClient) {
+				fc.InstallationToken = false
+				fc.TokenScopes = []string{"repo", "workflow"}
+			}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

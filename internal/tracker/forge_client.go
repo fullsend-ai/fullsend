@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,10 @@ type ForgeClient struct {
 	// githubProject, when set, selects the GitHub project whose fields are
 	// the issue's visible fields (see WithGitHubProject).
 	githubProject *forge.GitHubProjectRef
+	// instanceRoot is the path of the instance URL (a GitLab relative URL
+	// root, lowercased, no trailing slash). MoveIssue strips exactly this
+	// prefix from an issue's web URL before comparing the project path.
+	instanceRoot string
 }
 
 // NewForgeClient returns a tracker.Client backed by fc.
@@ -42,6 +47,19 @@ func NewForgeClient(fc forge.Client) *ForgeClient {
 func (c *ForgeClient) WithExactLabels() *ForgeClient {
 	cp := *c
 	cp.exactLabels = true
+	return &cp
+}
+
+// WithInstanceURL returns a copy of c that knows the instance URL of its
+// forge. The path of that URL (a GitLab relative URL root) is the only
+// prefix MoveIssue ignores when it compares the project an issue reports in
+// its web URL with the project the caller authorized.
+func (c *ForgeClient) WithInstanceURL(instanceURL string) *ForgeClient {
+	cp := *c
+	cp.instanceRoot = ""
+	if u, err := url.Parse(strings.TrimSpace(instanceURL)); err == nil {
+		cp.instanceRoot = strings.ToLower(strings.TrimRight(u.Path, "/"))
+	}
 	return &cp
 }
 

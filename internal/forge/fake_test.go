@@ -920,6 +920,9 @@ func fakeClientCalls(ctx context.Context) map[string]func(fc *FakeClient) []any 
 		"IsInstallationToken":          func(fc *FakeClient) []any { return pack(fc.IsInstallationToken(ctx)) },
 		"CreateRepoSecret":             func(fc *FakeClient) []any { return pack(fc.CreateRepoSecret(ctx, "o", "r", "n", "v")) },
 		"RepoSecretExists":             func(fc *FakeClient) []any { return pack(fc.RepoSecretExists(ctx, "o", "r", "n")) },
+		"InheritedRepoSecretExists": func(fc *FakeClient) []any {
+			return pack(fc.InheritedRepoSecretExists(ctx, "o", "r", "n"))
+		},
 		"GetRepoSecretProtection": func(fc *FakeClient) []any {
 			return pack(fc.GetRepoSecretProtection(ctx, "o", "r", "n"))
 		},

@@ -540,7 +540,15 @@ quoted and may use `$NAME`, `${NAME}` and a leading `~`), and any other line is
 ignored with a warning that names the file and line number. Shell forms that
 these launches ignore include `${NAME:-default}` and every other `${...}` form
 beyond `${NAME}`, `export A=1 B=2` (put one assignment on each line), `FOO=x;
-export FOO` (write `export FOO=x`), and a value containing a NUL byte. An
+export FOO` (write `export FOO=x`), and a value containing a NUL byte. As in a
+shell, only exported names reach the agent: a plain `NAME=value` without
+`export` is kept only as a shell variable for later `$NAME` expansion. When an
+`.env.d` file assigns a name without `export` and no later `export` line in any
+of these files exports it (and it was not already in the launch environment),
+the launch prints a warning on stderr that names the file, line and variable,
+never its value: `<file> line <n>: NAME is set without export, so it is not
+exported to the agent`. Write `export NAME=value` if the agent needs it; a
+helper used only for expansion can ignore the warning. An
 `.env.d` directory or an included file that exists but cannot be read fails the
 launch. `.env` itself stays valid shell, and a shell that sources it (such as an
 agent running `. /sandbox/workspace/.env`) runs these files too, so still treat

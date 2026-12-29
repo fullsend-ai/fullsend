@@ -110,7 +110,9 @@ When you install with `fullsend repos install`, a complete block replaces
 `inference.auth`. Gateway-only `oidc` is GitHub only; on GitLab use
 `auth: api-key`. In the `api-key` mode install does not write the key and
 checks that `FULLSEND_INFERENCE_GATEWAY_API_KEY` exists before changing
-anything (`repos status` reports its absence as drift). On GitLab it must be
+anything (`repos status` reports its absence as drift). On GitHub, an
+organization secret of that name shared with the repository also satisfies
+the check. On GitLab it must be
 a masked, protected CI/CD variable available to all environments, not a
 file-type variable. See
 [Inference gateway route](../../cli/repos.md#inference-gateway-route).

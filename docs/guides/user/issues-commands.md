@@ -75,7 +75,7 @@ tracker:
   variables never change which site or gateway is called.
 - `issues create`, `issues transition`, `issues add-label`,
   `issues remove-label`, `issues add-component`,
-  `issues remove-component`, and `issues set-fields` may target only `project` or a project listed
+  `issues remove-component`, `issues set-fields`, and `issues link` may target only `project` or a project listed
   in `allowed_targets.projects`. Any other project is refused before Jira
   is called.
 
@@ -88,7 +88,7 @@ project is the default. If they scope several projects, the default is
 ambiguous and `--project` is required. Only the connection's
 `allowed_targets.projects` lists the projects that `issues create`,
 `issues transition`, `issues add-label`, `issues remove-label`,
-`issues add-component`, `issues remove-component`, and `issues set-fields` may target. The default project only fills in an omitted
+`issues add-component`, `issues remove-component`, `issues set-fields`, and `issues link` may target. The default project only fills in an omitted
 `--project` and grants no destination, so list it in
 `allowed_targets.projects` too if it must be targetable:
 
@@ -144,7 +144,7 @@ The URL's shape selects the tracker:
 | Tracker | Accepted URL |
 |---------|--------------|
 | GitHub (github.com or Enterprise) | `https://<host>/<owner>/<repo>/issues/<number>`, or `/pull/<number>` where the command supports pull requests |
-| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>`, or `/-/merge_requests/<iid>` where the command supports merge requests |
+| GitLab (gitlab.com or self-managed) | `https://<host>[/<relative root>]/<group>[/<subgroup>...]/<project>/-/issues/<number>` or `/-/work_items/<number>` (the same issue), or `/-/merge_requests/<iid>` where the command supports merge requests |
 | Jira | `<base_url>/browse/<PROJECT>-<number>` |
 
 A trailing slash, a query string, and a fragment (such as a comment
@@ -595,7 +595,8 @@ an error rather than being silently ignored.
 `issues remove-label` check the destination (`--project` or `--target`)
 against the selected connection's `allowed_targets` before they build a
 tracker client or send any request. A denied destination makes no call to
-the tracker. The settings are read from
+the tracker. `issues move` checks its `--source` repository or project
+the same way. The settings are read from
 the `config.yaml` under `--fullsend-dir` and the `config.base.yaml` it
 layers over. A connection declared under
 [`connections`](../../reference/config-reference.md#connections), a legacy
@@ -741,14 +742,29 @@ different repositories or Jira projects.
 
 The destination must be an [allowed destination](#allowed-destinations).
 A denied `--target` exits with status `12` and does not create, comment,
-or close anything. On Jira the source is checked the same way: both the
-`--source` project and the project the source issue currently lives in
-(Jira resolves an issue's old keys after a move) must be in
-`allowed_targets.projects`, otherwise the command exits `12` before any
-write. A Jira source that already lives in the destination project is
-refused. A tracker 403 while creating the destination also
-exits `12`. Failures after the destination exists (comment or close)
-are ordinary errors, not exit `12`.
+or close anything. The source is checked the same way, because the move
+edits, comments on, and closes it. On GitHub and GitLab, the `--source`
+repository must be allowed by the connection's `allowed_targets` (the
+source repository, `$GITHUB_REPOSITORY` or `$CI_PROJECT_PATH`, is always
+allowed). This check runs before any request is sent, including with
+`--dry-run`. Before any write, the source issue is read and the
+repository it currently lives in must be allowed too. That repository
+can differ from `--source` after a repository rename or an issue
+transfer. If the new location is allowed, the move uses its current name
+and issue number. GitLab can report the same issue as `/-/issues/12` or
+`/-/work_items/12`. The second read must confirm the authorized project
+and issue number. The command exits `12` without writing if the location
+changes between reads, or if either read returns a missing or unusable
+location or HTTP 403.
+
+On Jira, both the `--source` project and the
+project the source issue currently lives in (Jira resolves an issue's
+old keys after a move) must be in `allowed_targets.projects`, otherwise
+the command exits `12` before any write. A Jira source that already
+lives in the destination project is refused. A tracker 403 while
+creating the destination also exits `12`. Failures after the
+destination exists (comment or close) are ordinary errors, not exit
+`12`.
 
 A private issue is not moved into a public repository. A GitLab
 confidential issue is refused, because destination create cannot
@@ -763,7 +779,9 @@ Closing the source uses the same Done/Closed/Resolved discovery as
 A recorded Jira destination is reused only while it still lives in the
 `--target` project. If that issue later moved (Jira keeps the old key),
 the command refuses instead of commenting on the relocated issue or
-closing the source against it.
+closing the source against it. For Jira, the JSON output reports the
+canonical (current) `source_project` and `source_number`, even when the
+command was called with an earlier key of the issue.
 
 `--dry-run` prints the plan as JSON (`dry_run: true`, no destination
 number or URL) without mutating issues.
@@ -790,7 +808,7 @@ after a rename), the move is refused before anything is created.
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` |
-| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira |
+| `--source` | Yes | Source issue as `owner/repo#number`, or `PROJECT-123` / `PROJECT#123` for Jira. Its repository or project must be allowed by [`allowed_targets`](#allowed-destinations) |
 | `--target` | Yes | Destination repository as `owner/repo`, or Jira project key. Must be an [allowed destination](#allowed-destinations) |
 | `--method` | No | `close-and-recreate` (default). `native` is not implemented |
 | `--connection` | No | Named connection whose `allowed_targets` and `base_url` apply. Its kind must match `--tracker` (default: the connection named after `--tracker`) |
@@ -930,16 +948,33 @@ validating it; an unknown name fails with Jira's error. The link is
 created in the type's outward direction: the example above records that
 `PROJ-123` blocks `PROJ-456`.
 
+The projects of both `--from` and `--to` must be listed in the Jira
+connection's `allowed_targets.projects`. The command checks them before it
+sends any request. Jira keeps an issue's old keys after the issue moves to
+another project. So the command then reads each issue once and checks the
+project it belongs to now, before it creates the link. The command exits
+with code `12` and creates no link when:
+
+- `allowed_targets` does not list the project of `--from` or `--to`, or
+  does not list the project either issue belongs to now.
+- Jira does not report an issue's project.
+- Jira refuses the read of either issue, or the request that creates the
+  link, with HTTP 403.
+
+A move that happens after those reads, before Jira creates the link,
+cannot be guarded. Restrict the Jira credential's projects to the ones in
+`allowed_targets` as well. Every other failure exits with code `1`.
+
 ### Flags
 
 | Flag | Required | Description |
 |------|----------|-------------|
 | `--tracker` | Yes (unless config default set) | Tracker backend: `github`, `gitlab`, or `jira` (only `jira` supports links) |
-| `--from` | Yes | Source issue key (e.g. `PROJ-123`) |
-| `--to` | Yes | Target issue key (e.g. `PROJ-456`) |
+| `--from` | Yes | Source issue key (e.g. `PROJ-123`). Its project must be listed in `allowed_targets.projects` |
+| `--to` | Yes | Target issue key (e.g. `PROJ-456`). Its project must be listed in `allowed_targets.projects` |
 | `--type` | Yes | Link type name (e.g. `Blocks`), passed through verbatim |
 | `--token` | No | Rejected for Jira, which reads `FULLSEND_JIRA_TOKEN` or the OAuth client credentials |
-| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings) |
+| `--fullsend-dir` | Jira | Path to `.fullsend` config directory. Supplies the default `--tracker` and the [Jira connection settings](#jira-connection-settings), including the `allowed_targets.projects` list enforced for `--from` and `--to`. An HTTP 403 from Jira on a read or on linking exits `12` |
 
 ## `fullsend issues add-label` and `remove-label`
 

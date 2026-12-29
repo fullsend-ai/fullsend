@@ -262,7 +262,8 @@ The behaviour test step tees job output to `behaviour-test.log` in that director
 
 Redaction covers:
 
-- Plain text artifacts (JSON, JSONL, logs, feature output) — literal env secrets (including multi-line PEM lines), common token patterns, and PEM blocks
+- Plain text artifacts (JSON, JSONL, logs, feature output) — PEM blocks, then literal env secrets, then common token patterns. Literal secrets include the lines of multi-line secrets, JSON- and Go-escaped forms, the inference gateway's hostname, and the GCP project number
+- File and directory names, including names inside archives — renamed when they contain a literal secret or token pattern. A name with a line break fails the step, or replaces the archive that holds it with a stub
 - Nested archives (zip, tar.gz, gzip) — extract, redact, re-pack with the same size limits as behaviour artifact downloads
 - Encrypted blobs (`.gpg`, `.age`, `.enc`) — replaced with a stub (cannot scan ciphertext)
 - Binary and media files (images, video, PDF, opaque blobs, NUL-containing `.log` files) — replaced with a stub
@@ -270,7 +271,9 @@ Redaction covers:
 
 The job-scoped trace collector's bearer token ([Job-scoped trace collection](../guides/dev/behaviour-testing.md#job-scoped-trace-collection)) is generated inside the behaviour test process. It is not a job secret, so the redaction script's literal secret list cannot include it. The install driver never prints it (so it never reaches the tee'd job log) and scrubs literal occurrences of it from every file under the artifact directory when the collector stops, before the redaction step runs. The scrub matches the token's raw bytes only, so a token inside a compressed or archived file (for example gzip or ZIP) is not found. Collector output is plain-text JSONL and log files, so this is not expected. The collected trace files are then redacted like any other artifact.
 
-**Residual limitations:** content scanning cannot catch every encoding or obfuscation of a secret in a text-classified file (base64, hex, split tokens). Same-job PR-head code could theoretically race the upload step after redaction; isolating redaction in a separate job would narrow that window further.
+The step makes unreadable directories readable first. If it still cannot list a directory, it fails and nothing is uploaded, which also fails the job.
+
+**Residual limitations:** content scanning cannot catch every encoding or obfuscation of a secret in a text-classified file (base64, hex, split tokens). Names are checked one path component at a time, so a secret split across directories by a `/` is not found. Same-job PR-head code could theoretically race the upload step after redaction; isolating redaction in a separate job would narrow that window further.
 
 ## Scaffold-sync dispatch recursion
 
