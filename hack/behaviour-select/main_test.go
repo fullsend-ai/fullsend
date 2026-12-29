@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -131,6 +132,7 @@ func newRepo(t *testing.T) (testRepo, recording) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec.Planned = len(names)
 	return r, rec
 }
 
@@ -283,12 +285,28 @@ func TestRunWithoutRecordingSelectsEveryScenario(t *testing.T) {
 	r, rec := newRepo(t)
 	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
 	out := filepath.Join(t.TempDir(), "selection.json")
-	if err := run(r.dir, rec.Commit, head, "", "", out); err != nil {
+	if err := run(r.dir, rec.Commit, head, "", "", out, 0); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)
 	if err != nil || !strings.Contains(string(data), `"all":true`) {
 		t.Errorf("selection %s, %v; want every scenario", data, err)
+	}
+}
+
+// One recording job failed or was cancelled, or nobody said how many there were.
+func TestIncompleteRecordingSelectsEveryScenario(t *testing.T) {
+	r, rec := newRepo(t)
+	head := r.commit(map[string]string{"internal/app/app.go": strings.Replace(appGo, `"one"`, `"1"`, 1)})
+	for _, planned := range []int{0, len(rec.Scenarios) + 1} {
+		rec.Planned = planned
+		sel, err := selectScenarios(r.dir, rec.Commit, head, rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sel.All || len(sel.Scenarios) != sel.Total || !strings.Contains(sel.Reason, fmt.Sprintf("5 of %d planned", planned)) {
+			t.Errorf("%d planned: all %v (%s), %d of %d", planned, sel.All, sel.Reason, len(sel.Scenarios), sel.Total)
+		}
 	}
 }
 

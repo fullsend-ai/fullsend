@@ -18,6 +18,7 @@ const modulePrefix = "github.com/fullsend-ai/fullsend/"
 type recording struct {
 	Commit    string   `json:"commit"`
 	Scenarios []string `json:"scenarios"` // "features/a.feature:12", as at Commit
+	Planned   int      `json:"planned"`   // how many there should be: one per recording job
 
 	// Files holds every block of every compiled file, run or not:
 	// {first line, last line, index into Scenarios...}.

@@ -166,8 +166,9 @@ jobs:
           if-no-files-found: warn
 
   join:
-    needs: record
-    # Scenarios that failed are left out of the recording.
+    needs: [list, record]
+    # Scenarios that failed are left out, and the recording says how many of
+    # the planned ones it has. An incomplete one selects every scenario.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -190,7 +191,10 @@ jobs:
           path: ${{ runner.temp }}/recorded
 
       - name: Join them
-        run: go run ./hack/behaviour-select -record "$RUNNER_TEMP/recorded" -o "$RUNNER_TEMP/recording.json" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail, or tee hides a failure
+        env:
+          SCENARIOS: ${{ needs.list.outputs.scenarios }}
+        run: go run ./hack/behaviour-select -record "$RUNNER_TEMP/recorded" -planned "$(jq length <<<"$SCENARIOS")" -o "$RUNNER_TEMP/recording.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the recording
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

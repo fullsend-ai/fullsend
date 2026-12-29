@@ -76,10 +76,11 @@ func main() {
 	head := flag.String("head", "HEAD", "commit with the change")
 	from := flag.String("recording", "", "recording `file`; empty selects every scenario unless the rules answer")
 	record := flag.String("record", "", "make a recording from this `directory` instead, one subdirectory per scenario")
+	planned := flag.Int("planned", 0, "with -record: `how many` scenarios were to be recorded")
 	out := flag.String("o", "", "`file` to write the selection or the recording to, as JSON")
 	flag.Parse()
 
-	if err := run(*repo, *base, *head, *from, *record, *out); err != nil {
+	if err := run(*repo, *base, *head, *from, *record, *out, *planned); err != nil {
 		// Quoted: a file name in it can hold a line break, and a line of its own
 		// could pass for a workflow command in a job's log.
 		fmt.Fprintf(os.Stderr, "behaviour-select: %q\n", err)
@@ -87,7 +88,7 @@ func main() {
 	}
 }
 
-func run(repo, base, head, from, record, out string) error {
+func run(repo, base, head, from, record, out string, planned int) error {
 	headSHA, err := git(repo, "rev-parse", "--verify", head+"^{commit}")
 	if err != nil {
 		return err
@@ -98,7 +99,8 @@ func run(repo, base, head, from, record, out string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Recorded %d scenarios over %d files at %s.\n", len(rec.Scenarios), len(rec.Files), headSHA)
+		rec.Planned = planned
+		fmt.Printf("Recorded %d of %d planned scenarios over %d files at %s.\n", len(rec.Scenarios), planned, len(rec.Files), headSHA)
 		return writeJSON(out, rec)
 	}
 	// From the merge base, so what main gained since is not part of the change.
@@ -196,6 +198,11 @@ func selectScenarios(repo, base, head string, rec recording) (selection, error) 
 		}
 		if rec.Commit == "" {
 			return all("there is no recording to look up " + file)
+		}
+		// What is shared is a share of the recorded scenarios, so a few missing
+		// ones can turn a full answer into a partial one.
+		if len(rec.Scenarios) != rec.Planned {
+			return all(fmt.Sprintf("the recording has %d of %d planned scenarios", len(rec.Scenarios), rec.Planned))
 		}
 		found, known, err := rec.lookUp(repo, base, head, file)
 		if err != nil {

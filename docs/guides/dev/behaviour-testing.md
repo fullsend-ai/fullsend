@@ -1183,7 +1183,9 @@ as those that only run on real GitHub.
 `behaviour-recording.yml` makes the recording each night on `main`. It runs
 every scenario of the emulator run alone on a VM, with `GOFLAGS=-cover`, so the
 suite and each fullsend process write the lines they ran to `GOCOVERDIR`. A
-scenario that fails there is left out, and so is always selected. The recording
+scenario that fails there is left out. The recording says how many scenarios
+were planned, and one with fewer counts as none: every scenario is selected.
+The report job takes the newest run that recorded them all. The recording
 cannot see:
 
 - code that is not Go, or that runs in another program such as the mint
