@@ -1229,6 +1229,37 @@ func TestRouteBuiltinAgent_ErrorsAndEvaluationFailures(t *testing.T) {
 	}
 }
 
+// A null-only overlay does not opt in on its own. When the base does opt in,
+// the CLI must still enforce its modes and the bot-role check for CEL.
+func TestRouteBuiltinAgent_NullModesInheritBotPolicy(t *testing.T) {
+	const overlay = "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n"
+	for _, tc := range []struct {
+		base, decision, reason string
+	}{
+		{"trigger_modes: {human: true}", routeBash, "no agents[].trigger"},
+		{"trigger_modes: {bot: false}", routeSkip, "bot trigger mode is off"},
+		{"trigger: 'true'", routeSkip, "bot has no registered role"},
+	} {
+		t.Run(tc.base, func(t *testing.T) {
+			dir := t.TempDir()
+			base := "agents:\n  - name: review\n    " + tc.base + "\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.base.yaml"), []byte(base), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(overlay), 0o644))
+			ev := routeEvent(t, routePROpened)
+			verified := true
+			ev.Actor.ID = "updater[bot]"
+			ev.Actor.Kind = normevent.ActorBot
+			ev.Actor.RoleVerified = &verified
+			got, err := routeBuiltinAgent(context.Background(), routeOpts{
+				agent: "review", configDir: dir, event: ev, printer: ui.New(io.Discard),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.decision, got.Decision)
+			assert.Contains(t, got.Reason, tc.reason)
+		})
+	}
+}
+
 // A bot the lookup denied keeps bash routing when the agent's entry sets
 // trigger_modes without agents[].trigger. The CEL-only bot-role denial still
 // applies to an entry with a trigger, and to one with neither.

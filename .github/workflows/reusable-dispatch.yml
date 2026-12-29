@@ -882,7 +882,7 @@ jobs:
           fi
 
           # A candidate is the agent's entry with an agents[].trigger, or with
-          # a trigger_modes block (ADR 0110). A harness trigger: never routes
+          # a trigger_modes setting (ADR 0110). A harness trigger: never routes
           # a built-in. Names match config.AgentEntry.DerivedName: the name,
           # else the source file name without its last #fragment and extension,
           # case-insensitive. `fullsend dispatch --route` makes the decision.
@@ -896,10 +896,17 @@ jobs:
           query='[.agents[]? | explode(.) | select((tag == "!!map")
             and has("trigger") and ((.trigger | tostring) != "") and ((.trigger | tostring) != "null")
             and ('"${name_match}"'))] | length'
-          mode_query='[.agents[]? | explode(.) | select((tag == "!!map")
-            and (.trigger_modes != null)
-            and (((.trigger_modes | type) != "!!map") or ((.trigger_modes | length) > 0))
-            and ('"${name_match}"'))] | length'
+          # Match TriggerModes.Set(): an empty map or only inherited (null)
+          # switches must leave the Bash route alone. Send malformed blocks
+          # to the CLI too. Check for unsupported merge keys before explode
+          # resolves aliases and removes the keys.
+          # shellcheck disable=SC2016
+          mode_query='[.agents[]? | (.trigger_modes | has("<<")) as $merge
+            | explode(.) | select(tag == "!!map" and ('"${name_match}"'))
+            | .trigger_modes | explode(.) | select(tag != "!!null")
+            | select($merge or tag != "!!map" or (keys | unique | length) != length or
+                (to_entries | any_c((.key != "manual" and .key != "human" and .key != "bot")
+                  or (.value | tag != "!!null"))))] | length'
           # gha_text makes a value safe inside a ::notice::/::warning::/::error::
           # message: it drops control characters (CR/LF included), encodes %
           # and breaks up ::. Copied verbatim into each CEL route step that

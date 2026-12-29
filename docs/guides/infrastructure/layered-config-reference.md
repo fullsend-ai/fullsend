@@ -198,8 +198,10 @@ The `trigger_modes:` block (`AgentEntry.TriggerModes`,
 [ADR 0110](../../ADRs/0110-per-agent-trigger-modes.md)) has three optional
 booleans: `manual`, `human` and `bot`. Each boolean inherits on its own. An
 overlay that sets `bot: false` replaces only the parent's `bot` value, and it
-keeps the parent's `manual` and `human` values. An omitted boolean inherits the
-parent's, and a boolean no layer sets stays on. Both the repository file and
+keeps the parent's `manual` and `human` values. An omitted or `null` switch
+inherits the parent's value and defaults to on if no layer sets it. An empty
+block or one containing only `null` values leaves GitHub routing unchanged.
+Both the repository file and
 the `repos.yaml` managed `config:` block reject unknown keys such as `humans`
 and repeated keys, even if one value is null. A non-empty `trigger_modes:`
 block needs configuration schema 5 or later. See

@@ -398,15 +398,52 @@ func TestCELRouteOptIn(t *testing.T) {
 	}
 }
 
+// An updater without a Fullsend role can still open a same-repo PR. An
+// inherited mode must not send that Bash route through CEL's bot-role gate.
+func TestTriggerModeNullOnlyKeepsUpdaterReview(t *testing.T) {
+	requireBash4(t)
+	requireYQ(t)
+	event := map[string]string{
+		"EVENT_NAME": "pull_request", "EVENT_ACTION": "opened",
+		"PR_HEAD_REPO": "acme/widgets", "PR_BASE_REPO": "acme/widgets",
+		"PR_USER_LOGIN": "updater[bot]", "EVENT_ACTOR": "updater[bot]", "ORG_NAME": "acme",
+	}
+	files := map[string]string{".fullsend/config.yaml": "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: {human: null}\n"}
+	bash := runRouteStep(t, "Determine stage", event, files)
+	require.Equal(t, "review", bash.outputs["stage"])
+	opt := runRouteStep(t, "Detect CEL route opt-in", optInEnv("pull_request", "false", bash.outputs["stage"]), files)
+	require.Equal(t, "false", opt.outputs["opt_in"], opt.stdout)
+	require.Equal(t, "false", opt.outputs["mode_gate"])
+	env := finalizeEnv(bash.outputs["stage"], "skipped", "skipped", "")
+	env["MODE_GATE"] = opt.outputs["mode_gate"]
+	env["ROUTE_AGENT"] = opt.outputs["agent"]
+	got := runRouteStep(t, "Finalize stage", env, nil)
+	assert.Equal(t, "review", got.outputs["stage"], got.stdout)
+}
+
 func TestTriggerModeOptInAndFallback(t *testing.T) {
 	requireYQ(t)
 	const review = "agents:\n  - name: review\n    trigger_modes: {bot: false}\n"
+	const modes = "agents:\n  - name: review\n    model: sonnet\n    trigger_modes: "
+	const inherited = modes + "{human: null}\n"
 	const cel = "agents:\n  - name: review\n    trigger: 'true'\n"
 	const invalid = "agents: [unterminated\n"
 	for _, tc := range []struct {
 		name, event, agent, overlay, base, mode, optIn string
 	}{
 		{"explicit false", "pull_request", "review", review, "", "true", "true"},
+		{"explicit true", "pull_request", "review", modes + "{human: true}", "", "true", "true"},
+		{"only nulls", "pull_request", "review", modes + "{manual: null, human: ~, bot: }", "", "false", "false"},
+		{"null alias", "pull_request", "review", "modes: &m {bot: null}\n" + modes + "*m", "", "false", "false"},
+		{"null base", "pull_request", "review", "", inherited, "false", "false"},
+		{"null over mode", "pull_request", "review", inherited, review, "true", "true"},
+		{"null over CEL", "pull_request", "review", inherited, cel, "false", "true"},
+		{"mixed null and false", "pull_request", "review", modes + "{human: null, bot: false}", "", "true", "true"},
+		{"unknown null key", "pull_request", "review", modes + "{humans: null}", "", "true", "true"},
+		{"duplicate null key", "pull_request", "review", modes + "{human: null, human: null}", "", "true", "true"},
+		{"merge key", "pull_request", "review", modes + "{<<: {human: null}}", "", "true", "true"},
+		{"quoted null", "pull_request", "review", modes + "{human: 'null'}", "", "true", "true"},
+		{"scalar", "pull_request", "review", modes + "false", "", "true", "true"},
 		{"base after overlay trigger", "pull_request", "review", cel, review, "true", "true"},
 		{"base before read failure", "pull_request", "review", invalid, review, "unknown", "true"},
 		{"unreadable base", "pull_request", "review", cel, invalid, "unknown", "true"},
