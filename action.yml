@@ -237,14 +237,21 @@ runs:
         # Resolve a full commit SHA to its release tag (if any).
         # Dereference annotated tag objects first: job.workflow_sha may be
         # a tag object SHA; the /tags listing returns peeled commit SHAs.
-        # A commit SHA gets a 404 here, so use curl's own retry, which
-        # repeats only transient errors; retry_curl would sleep 20s first.
+        # A commit SHA gets a 404 here: that is an answer, not a failure to
+        # retry, which would sleep 20s on every install.
         if [[ "${VERSION}" =~ ^[0-9a-f]{40}$ ]]; then
-          commit_sha=$(curl -fsSL --retry 2 --retry-delay 5 --retry-connrefused \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            "${API_URL}/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null \
-            | jq -r '.object.sha // empty') || true
+          commit_sha=""
+          for delay in 5 15 0; do
+            out=$(curl -sSL -w '\n%{http_code}' \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${API_URL}/repos/fullsend-ai/fullsend/git/tags/${VERSION}" 2>/dev/null) || true
+            case "${out##*$'\n'}" in
+              200) commit_sha=$(jq -r '.object.sha // empty' <<< "${out%$'\n'*}") || true; break ;;
+              404) break ;;
+            esac
+            sleep "${delay}"
+          done
           if [[ -n "${commit_sha}" ]]; then
             echo "Dereferenced annotated tag object ${VERSION:0:12} to commit ${commit_sha:0:12}"
             VERSION="${commit_sha}"
