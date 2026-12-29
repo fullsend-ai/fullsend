@@ -162,9 +162,11 @@ func RunGitHubSetupWithOpts(
 //     failing the same way. A typed GraphQL error stays scenario.
 //   - "setup: github timeout" — the forge client gave up on a request
 //     GitHub never answered: every attempt ended in "Client.Timeout
-//     exceeded while awaiting headers". Observed: on create blob for the
-//     vendored binary. A request that always times out, such as an
-//     upload grown too large, fails the infrastructure retry too.
+//     exceeded while awaiting headers". The client prints a path for a
+//     REST request and the full URL for a GraphQL one, such as create
+//     commit on branch. Observed: on create blob for the vendored
+//     binary. A request that always times out, such as an upload grown
+//     too large, fails the infrastructure retry too.
 //   - "setup: github stream reset" — GitHub reset the HTTP/2 stream with
 //     CANCEL while the client read a response, rendered by the Go HTTP/2
 //     transport as "stream error: stream ID N; CANCEL; received from
@@ -206,7 +208,7 @@ var githubSetupTransientSignatures = []struct {
 		reason: "setup: github graphql server error",
 	},
 	{
-		re: regexp.MustCompile(`\bhttp [A-Z]+ /.*` +
+		re: regexp.MustCompile(`\bhttp [A-Z]+ (?:https?:/)?/.*` +
 			regexp.QuoteMeta(`(Client.Timeout exceeded while awaiting headers)`) + ` \(after \d+ attempts\)$`),
 		reason: "setup: github timeout",
 	},

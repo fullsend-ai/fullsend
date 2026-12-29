@@ -673,6 +673,13 @@ func TestMarkGitHubSetupTransient(t *testing.T) {
 			err:        setupCLIErr(`Error: committing scaffold files: create blob for .fullsend/bin/fullsend: create blob: http POST /repos/org/repo/git/blobs: Post "https://api.github.com/repos/org/repo/git/blobs": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
 			wantReason: "setup: github timeout",
 		},
+		"timeout on a graphql commit after every attempt": {
+			err:        setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (after 5 attempts)`),
+			wantReason: "setup: github timeout",
+		},
+		"timeout on a request the client did not resend": {
+			err: setupCLIErr(`Error: committing scaffold files: create commit on branch: http POST https://api.github.com/graphql: Post "https://api.github.com/graphql": context deadline exceeded (Client.Timeout exceeded while awaiting headers) (not retried: the request may have been applied)`),
+		},
 		"timeout the client did not give up on": {
 			err: setupCLIErr(`Error: fetching preset: Get "https://example.com/preset.yaml": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),
 		},
